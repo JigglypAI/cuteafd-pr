@@ -300,6 +300,39 @@ impl StartupAdmission {
     }
 }
 
+/// Offline planner decision for V4.1 `HOST_CACHE_PLACEMENT`: explicitly marks Spark selections as
+/// pending live commit (`status = "spark (pending live commit)"`) so offline `cuteafd plan` and
+/// live serving startup cannot silently disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedHostCachePlacement {
+    pub requested: cuteafd_core::remote_arena::HostCachePlacementMode,
+    pub resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement,
+    pub pending_live_commit: bool,
+    pub status: String,
+    pub reason: String,
+}
+
+impl PlannedHostCachePlacement {
+    pub fn from_decision(
+        decision: &cuteafd_core::remote_arena::HostCachePlacementDecision,
+    ) -> Self {
+        let pending_live_commit =
+            decision.resolved == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark;
+        let status = if pending_live_commit {
+            "spark (pending live commit)".to_owned()
+        } else {
+            decision.resolved.as_str().to_owned()
+        };
+        Self {
+            requested: decision.requested,
+            resolved: decision.resolved,
+            pending_live_commit,
+            status,
+            reason: decision.reason.clone(),
+        }
+    }
+}
+
 /// Offline planner decision for V4.1 `ENGRAM_PLACEMENT`: explicitly marks Spark selections as
 /// pending live commit (`status = "spark (pending live commit)"`) so offline `cuteafd plan` and
 /// live serving startup cannot silently disagree.
@@ -344,6 +377,9 @@ pub struct PlanReport {
     pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
     pub fp8_prefill: Vec<fp8_prefill::Resolution>,
     pub mapped_placement: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
+    /// Offline V4.1 HostCache placement decision (`None` for non-V4.1 or unlaid-out reports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cache_placement: Option<PlannedHostCachePlacement>,
     /// Offline V4.1 Engram placement decision (`None` for non-V4.1 or unlaid-out reports).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engram_placement: Option<PlannedEngramPlacement>,
@@ -1252,6 +1288,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
         mapped_placement: Default::default(),
+        host_cache_placement: None,
         engram_placement: None,
         unqualified_work_warnings: Vec::new(),
         spark_remote_arena_plan: None,
@@ -2177,6 +2214,13 @@ pub fn render(report: &PlanReport) -> String {
         let p = &report.mapped_placement;
         let _ = writeln!(out, "{}; scales {} bytes / cap {} bytes; host preload {} bytes / budget {} bytes ({})",
             p.label(), p.scale_bytes, p.cap_bytes, p.preloaded_bytes, p.host_budget_bytes, p.reason);
+    }
+    if let Some(host_cache) = &report.host_cache_placement {
+        let _ = writeln!(
+            out,
+            "host cache {} (requested {}; {})",
+            host_cache.status, host_cache.requested, host_cache.reason
+        );
     }
     if let Some(engram) = &report.engram_placement {
         let _ = writeln!(

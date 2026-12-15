@@ -334,7 +334,7 @@ spark_prefill_reply_format="$(get SPARK_PREFILL_REPLY_FORMAT "")"
 spark_decode_reply_format="$(get SPARK_DECODE_REPLY_FORMAT "")"
 for phase in prefill decode; do
   key="spark_${phase}_reply_format"
-  case "${!key}" in ""|bf16|fp8|nvfp4|i8) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4 or i8" ;; esac
+  case "${!key}" in ""|bf16|fp8|nvfp4|i8|i6) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4, i8 or i6" ;; esac
 done
 ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
 case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
@@ -721,8 +721,13 @@ release_validate_tp2_options
 [[ -z "$HTTP_QUEUE_DEPTH" || ( "$HTTP_QUEUE_DEPTH" =~ ^[1-9][0-9]*$ && "$HTTP_QUEUE_DEPTH" -le 4096 ) ]] || release_die "HTTP_QUEUE_DEPTH must be in 1..4096"
 [[ "$HTTP_QUEUE_WAIT_MS" =~ ^[0-9]+$ ]] || release_die "HTTP_QUEUE_WAIT_MS must be non-negative"
 [[ "$HOST_CACHE_BYTES" == auto || "$HOST_CACHE_BYTES" =~ ^[0-9]+([.][0-9]{1,6})?(B|MB|GB|MiB|GiB)?$ ]] || release_die "HOST_CACHE_BYTES must be auto, 0, or a byte size"
-# HOST_CACHE_PLACEMENT (auto|local|spark; default auto): auto/local pin coordinator host RAM;
-# spark attaches 2 MiB-striped Spark remote-arena/kv arenas via GPUDirect dma-buf RDMA
+# HOST_CACHE_PLACEMENT (auto|local|spark; default auto): local pins coordinator host RAM;
+# auto prefers coordinator pinned RAM whenever host admission fits the quota, and promotes to
+# Spark remote-arena/kv when local host admission cannot fit the quota, Spark attic fits without
+# starving ENGRAM_PLACEMENT=auto, and RDMA + GPUDirect dma-buf checks pass (emitting
+# [UNQUALIFIED_WORK] on promotion, and falling back cleanly to off with full host-off GPU
+# prefix snapshots if live Spark setup/attach fails before commit or after confirmed cleanup); explicit spark attaches 2 MiB-striped Spark remote-arena/kv arenas
+# first per SPARK_ADMISSION_ORDER via GPUDirect dma-buf RDMA
 # (forwarded to `serve-native --host-cache-placement` below; all non-V4.1 families reject spark).
 v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
@@ -1632,12 +1637,17 @@ case "$described_status" in
   *) exit 2 ;;
 esac
 read -r detected model_type first_layer last_layer <<<"$described"
-[[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
-  release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"
-# Only off until the referenced reply kernels are bound (docs/options.md).
+case "$detected:$(get SPARK_PREFILL_REPLY_FORMAT):$(get SPARK_DECODE_REPLY_FORMAT)" in
+  ergo:*|*:i8:*|*:i6:*|*:*:i8|*:*:i6)
+    [[ "$detected" == ergo ]] ||
+      release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 or i6 is an Ergo reply format" ;;
+esac
+# Ergo resolves mean per phase at startup against its checkpoint (docs/options.md); svd is not bound yet.
 case "$(get SPARK_REPLY_TRANSFORM "")" in
   ""|off) ;;
-  mean|svd) release_die "SPARK_REPLY_TRANSFORM=$(get SPARK_REPLY_TRANSFORM) is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
+  mean) [[ "$detected" == ergo ]] ||
+    release_die "SPARK_REPLY_TRANSFORM=mean applies to Ergo's per-expert partial replies; leave it off" ;;
+  svd) release_die "SPARK_REPLY_TRANSFORM=svd is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
   *) release_die "SPARK_REPLY_TRANSFORM must be off, mean or svd" ;;
 esac
 [[ -z "$family" || "$family" == "$detected" ]] ||

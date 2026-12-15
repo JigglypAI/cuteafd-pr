@@ -13,7 +13,12 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader_ergo::{families::ergo::replies::ErgoPartialPolicy, placement::families::ergo::MAX_COMBINE_RANKS, placement::families::ergo::combine_ordered_upload_bytes, placement::families::ergo::combine_tables_bytes};
+use cuteafd_loader_ergo::{
+    families::ergo::replies::ErgoPhases,
+    placement::families::ergo::{
+        MAX_COMBINE_RANKS, combine_ordered_upload_bytes, combine_tables_bytes,
+    },
+};
 use cuteafd_transport::{
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind,
@@ -39,7 +44,7 @@ pub struct Origin {
     pub position: u64,
 }
 
-fn request(
+pub(super) fn request(
     sequence: u64,
     placement_version: u64,
     layer: usize,
@@ -78,7 +83,7 @@ fn request(
             route_count: K as u32,
         })
         .collect();
-    ExpertProtocolV2Request::new_bytes(
+    let request = ExpertProtocolV2Request::new_bytes(
         sequence,
         placement_version,
         layer as u32,
@@ -88,7 +93,9 @@ fn request(
         routes,
         hidden,
     )?
-    .with_partial_replies(reply.wire(rows)?)
+    .with_partial_replies(reply.wire(rows)?)?;
+    // Bit 22 iff this step's phase carries the reference (RFC #573 §1a, contract C5).
+    if reply.reference() { request.with_partial_reference() } else { Ok(request) }
 }
 
 /// The caller holds the shared link and admitted rank resources. Fixed table
@@ -98,7 +105,7 @@ pub struct Exchange<'a> {
     unit: usize,
     decode_rows: usize,
     waves: usize,
-    policy: ErgoPartialPolicy,
+    phases: ErgoPhases,
     sequence: u64,
     placement_version: u64,
     stream: *mut c_void,
@@ -109,6 +116,12 @@ pub struct Sent {
     ticket: WaveTicket,
     reply: Reply,
 }
+impl Sent {
+    /// The transport's return slot for this unit (RFC #573 C7: the gather's staging slot).
+    pub fn slot(&self) -> usize {
+        self.ticket.slot()
+    }
+}
 pub struct Landed {
     slot: usize,
     pub reply: Reply,
@@ -117,13 +130,19 @@ pub struct Landed {
     pub rank_regions: Buffer,
     pub row_map: Buffer,
 }
+impl Landed {
+    /// The return slot the unit landed in.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+}
 impl<'a> Exchange<'a> {
     pub fn allocate(
         device: Device<'a>,
         unit: usize,
         decode_rows: usize,
         waves: usize,
-        policy: ErgoPartialPolicy,
+        phases: ErgoPhases,
         placement_version: u64,
         stream: *mut c_void,
     ) -> Result<Self> {
@@ -151,7 +170,7 @@ impl<'a> Exchange<'a> {
             unit,
             decode_rows,
             waves,
-            policy,
+            phases,
             sequence: 0,
             placement_version,
             stream,
@@ -277,8 +296,8 @@ impl<'a> Exchange<'a> {
                 && (1..=if prefill { self.unit } else { self.decode_rows }).contains(&rows),
             "Ergo wave outside admitted capacity"
         );
-        let reply = Reply::spark(self.policy, prefill);
-        let payload = reply.wire(rows)?.payload(K, H)?.3;
+        let reply = Reply::spark(self.phases, prefill);
+        let payload = reply.payload_bytes(rows)?;
         let input = cuteafd_core::ergo_expert_input();
         let layout = RouteStaging::new(rows, K, input.ingress().request_row_bytes(H))?;
         let sequence = self
@@ -395,12 +414,27 @@ impl<'a> Exchange<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::{SparkReplyFormat, spark_reply::SparkReplyFormats};
-    #[test]
-    fn phase_static_protocol_preserves_real_origins_and_rank_extent() -> Result<()> {
-        // Protocol-only fixture, not a numerical/reference row oracle: same
-        // generated routes and payload encoding used in shared Wave tests.
-        let rows = 9usize;
+    use cuteafd_core::{
+        SparkReplyFormat,
+        spark_reply::{SparkReplyFormats, SparkReplyTransform},
+    };
+    use cuteafd_loader_ergo::families::ergo::{
+        NativeSparkFormat,
+        replies::{ErgoPartialPolicy, PartialFormat, ReplyInputs},
+    };
+
+    fn phases(prefill: SparkReplyFormat, decode: SparkReplyFormat, transform: SparkReplyTransform) -> ErgoPhases {
+        ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
+            transform,
+            experts: NativeSparkFormat::Exl3,
+            sidecar: true,
+            spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+        })
+        .unwrap()
+    }
+
+    fn fixture(rows: usize) -> (Vec<Origin>, Vec<ExpertProtocolV2RouteEntry>) {
         let origins = (0..rows)
             .map(|i| Origin {
                 request: if i == 0 { 11 } else { 12 },
@@ -414,27 +448,30 @@ mod tests {
                 gate_weight: 0.125,
             })
             .collect::<Vec<_>>();
+        (origins, routes)
+    }
+
+    #[test]
+    fn phase_static_protocol_preserves_real_origins_and_rank_extent() -> Result<()> {
+        // Protocol-only fixture, not a numerical/reference row oracle: same
+        // generated routes and payload encoding used in shared Wave tests.
+        let rows = 9usize;
+        let (origins, routes) = fixture(rows);
         for (input, dtype, row_bytes) in [
             (cuteafd_core::ErgoExpertInput::Fp8, ExpertV2Dtype::Fp8E4m3Ue8m0K32, 8448),
             (cuteafd_core::ErgoExpertInput::Bf16, ExpertV2Dtype::Bf16, 16384),
         ] {
         let wire = bytes::Bytes::from(vec![0; rows * row_bytes]);
-        for prefill in [
+        let formats = [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
             SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
-        ] {
-            for decode in [
-                SparkReplyFormat::Bf16,
-                SparkReplyFormat::Nvfp4,
-                SparkReplyFormat::I8,
-                SparkReplyFormat::Fp8,
-            ] {
-                let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
-                    prefill: Some(prefill),
-                    decode: Some(decode),
-                }, cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3);
+            SparkReplyFormat::I6,
+        ];
+        for prefill in formats {
+            for decode in formats {
+                let policy = phases(prefill, decode, SparkReplyTransform::Off);
                 for (kind, selected) in [
                     (ExpertV2SourceKind::Prefill, prefill),
                     (ExpertV2SourceKind::Decode, decode),
@@ -458,17 +495,65 @@ mod tests {
                         assert_eq!(r.token_position, o.position);
                         assert_eq!(r.source_kind, kind);
                     }
+                    assert!(!req.partial_reference());
                     let partial = req.partial.as_ref().unwrap();
-                    reply.validate_wire(partial, rows)?;
+                    reply.validate_wire(partial, rows, req.partial_reference())?;
                     assert_eq!(
                         partial.layout(K, H)?.total,
-                        rows * K * cuteafd_loader_ergo::families::ergo::replies::PartialFormat::from(selected).row_bytes(H)
+                        rows * K * PartialFormat::from(selected).row_bytes(H)
                     );
                     assert_eq!(ExpertProtocolV2Request::decode(&req.encode()?)?, req);
                 }
             }
         }
         }
+        Ok(())
+    }
+
+    /// RFC #573 C3/C4: same-format i8 in both phases with `mean`. Prefill (and Score, which
+    /// sends `Prefill` rows) records are 8592 B under flag bit 22; decode and MtpVerify
+    /// records are 8576 B without it. The intake plane and the endpoint ring are the max
+    /// over the phases, so a full referenced prefill unit never trips `validate_payload`.
+    #[test]
+    fn referenced_i8_prefill_fits_its_return_slot_and_ring() -> Result<()> {
+        use cuteafd_loader_ergo::{
+            families::ergo::ErgoConfig, placement::families::ergo as fit,
+        };
+        use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
+        let (unit, decode_rows, waves) = (2752usize, 64usize, 3usize);
+        let policy = phases(SparkReplyFormat::I8, SparkReplyFormat::I8, SparkReplyTransform::Mean);
+        let plain = phases(SparkReplyFormat::I8, SparkReplyFormat::I8, SparkReplyTransform::Off);
+        assert_eq!((policy.prefill.record_bytes(H), policy.decode.record_bytes(H)), (8592, 8576));
+        let row = policy.intake_row_bytes(unit, decode_rows, K, H);
+        let slot = crate::shared::wave_geometry::SlotGeometry::new(waves, unit)?;
+        let capacity = slot.slice(waves - 1, row).1;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let prefill_plan = PrefillPlan { unit_rows: unit as u64, waves: waves as u64, span_rows: (unit * waves) as u64 };
+        let (endpoint, rings) = fit::spark_endpoint(&cfg, prefill_plan, policy, decode_rows)?;
+        let (intake_row, _) = fit::intake(&cfg, prefill_plan, policy, decode_rows, 4)?;
+        assert_eq!(intake_row, row);
+        for (kind, rows, flagged, record) in [
+            (ExpertV2SourceKind::Prefill, unit, true, 8592),
+            (ExpertV2SourceKind::Decode, decode_rows, false, 8576),
+            (ExpertV2SourceKind::MtpVerify, decode_rows, false, 8576),
+        ] {
+            let (origins, routes) = fixture(rows);
+            let input = cuteafd_core::ErgoExpertInput::Fp8;
+            let wire = bytes::Bytes::from(vec![0; rows * input.ingress().request_row_bytes(H)]);
+            let reply = Reply::spark(policy, kind == ExpertV2SourceKind::Prefill);
+            let req = request(1, 17, 1, kind, input, &origins, reply, routes, wire)?;
+            assert_eq!(req.partial_reference(), flagged, "{kind:?}");
+            reply.validate_wire(req.partial.as_ref().unwrap(), rows, req.partial_reference())?;
+            let payload = req.partial_payload_bytes(K, H)?.unwrap();
+            assert_eq!((payload, reply.payload_bytes(rows)?), (rows * K * record, rows * K * record));
+            crate::shared::spark_waves::validate_payload(payload, capacity)?;
+            assert!(payload as u64 <= endpoint.partial_reply_bytes.unwrap());
+            let frame = endpoint.frame_bytes(cuteafd_core::ExpertGeometry::ERGO, rings).unwrap();
+            assert!(frame >= payload, "{kind:?} reply of {payload} B exceeds its {frame}-byte ring frame");
+        }
+        // The plain-sized plane would under-size the referenced prefill unit by 16 B a record.
+        let plain_capacity = slot.slice(0, plain.intake_row_bytes(unit, decode_rows, K, H)).1;
+        assert!(crate::shared::spark_waves::validate_payload(unit * K * 8592, plain_capacity).is_err());
         Ok(())
     }
 

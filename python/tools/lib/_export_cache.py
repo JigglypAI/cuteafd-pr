@@ -2596,32 +2596,13 @@ def _kernel_records_active() -> bool:
     return any(monitoring.get_tool(tool_id) == "cuteafd-kernel-records" for tool_id in range(6))
 
 
-def _module_dict(module) -> dict:
-    try:
-        data = object.__getattribute__(module, "__dict__")
-    except AttributeError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _standalone_program_cache_suppressed() -> bool:
+    """standalone_program_cache_disabled() (counter, and its env var for spawned children)
+    or an installed kernel-records recorder; no module-name scans."""
     if _STANDALONE_PROGRAM_CACHE_DISABLED > 0 or _kernel_records_active():
         return True
     with paused():
-        if os.environ.get(DISABLE_STANDALONE_PROGRAM_CACHE_ENV) == "1":
-            return True
-    main_dict = _module_dict(sys.modules.get("__main__"))
-    if (main_dict.get("PROGRAM_RECORDER") is not None
-            or main_dict.get("PROGRAM_PLANS") is not None
-            or main_dict.get("_disable_program_cache")
-            or main_dict.get("_program_records") is not None
-            or main_dict.get("_placement_mode")):
-        return True
-    for module in list(sys.modules.values()):
-        mod_dict = _module_dict(module)
-        if mod_dict.get("PROGRAM_RECORDER") is not None or mod_dict.get("PROGRAM_PLANS") is not None:
-            return True
-    return False
+        return os.environ.get(DISABLE_STANDALONE_PROGRAM_CACHE_ENV) == "1"
 
 
 class standalone_program_cache_disabled:

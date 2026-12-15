@@ -312,12 +312,19 @@ release_wip_serving_layout() {
 release_record_wip_slot() {
   release_validate_wip_instance
   local item_id="${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+  local owner="${PEERSWARM_PEER:-}"
+  local task="${CUTEAFD_WIP_TASK:-}"
+  local revision="${CUTEAFD_WIP_REVISION:-${source_revision:-}}"
+  local cloned_from="${CUTEAFD_WIP_CLONED_FROM:-${from_slot:-}}"
+  local req_instance="${CUTEAFD_WIP_REQUESTED_INSTANCE:-}"
+  local req_slot="${CUTEAFD_WIP_REQUESTED_SLOT:-}"
   local workdir="${repo_root:-$PWD}"
   local branch=""
   if [[ -n "$workdir" && -d "$workdir" ]]; then
     branch="$(git -C "$workdir" symbolic-ref --short HEAD 2>/dev/null || true)"
   fi
-  python3 - "$(cuteafd_cache_root)/wip-slots" "$1" "${WIP_INSTANCE:-}" "$item_id" "$workdir" "$branch" <<'PYMETA'
+  python3 - "$(cuteafd_cache_root)/wip-slots" "$1" "${WIP_INSTANCE:-}" "$item_id" "$workdir" "$branch" \
+    "$owner" "$task" "$revision" "$cloned_from" "$req_instance" "$req_slot" <<'PYMETA'
 import json, os, pathlib, sys, tempfile
 root = pathlib.Path(sys.argv[1]); root.mkdir(parents=True, exist_ok=True)
 payload = {'slot': sys.argv[2], 'wip_instance': sys.argv[3]}
@@ -333,6 +340,17 @@ if raw_workdir:
 raw_branch = sys.argv[6].strip()
 if raw_branch:
     payload['branch'] = raw_branch
+for idx, key in (
+    (7, 'owner'),
+    (8, 'task'),
+    (9, 'revision'),
+    (10, 'cloned_from'),
+    (11, 'requested_instance'),
+    (12, 'requested_slot'),
+):
+    val = sys.argv[idx].strip() if len(sys.argv) > idx else ''
+    if val and not (key == 'revision' and val == 'unknown'):
+        payload[key] = val
 with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:
     json.dump(payload, f)
     name = f.name

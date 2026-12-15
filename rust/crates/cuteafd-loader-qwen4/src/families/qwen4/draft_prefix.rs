@@ -165,67 +165,11 @@ fn frame(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// Require the normal HF snapshot symlink, pointing directly to a regular named
-/// blob inside this model's immutable cache. Mutable local copies are refused.
+/// [`cuteafd_loader_io::published_blob::published_blob`], pinned to the reviewed blob id.
 fn published_blob(repo: &Path, file: &Path, expected_id: &str) -> Result<String> {
-    let link = fs::read_link(file).with_context(|| {
-        format!(
-            "warm DFlash2 requires a published blob link: {}",
-            file.display()
-        )
-    })?;
-    let id = link
-        .file_name()
-        .and_then(|v| v.to_str())
-        .context("missing published blob digest")?;
-    ensure!(
-        id == expected_id,
-        "DFlash2 blob link differs from the reviewed revision"
-    );
-    ensure!(
-        link == Path::new("../../blobs").join(id),
-        "DFlash2 snapshot link is not its own model's blob"
-    );
-    let blob = repo.join("blobs").join(id);
-    let meta = fs::symlink_metadata(&blob)?;
-    if !meta.is_file() {
-        // SparkNest deduplicates HF LFS names into hub/blobs/xx/content-id. The
-        // reviewed logical blob identity stays the same; validate the exact
-        // relative shape and forbid arbitrary symlink chains/local substitutions.
-        ensure!(
-            meta.file_type().is_symlink(),
-            "DFlash2 published blob is not a file or SparkNest link"
-        );
-        let shared = fs::read_link(&blob)?;
-        let key = shared
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("missing SparkNest blob key")?;
-        ensure!(
-            key.len() == 64
-                && key
-                    .as_bytes()
-                    .iter()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "invalid SparkNest blob key"
-        );
-        ensure!(
-            shared == Path::new("../../blobs").join(&key[..2]).join(key),
-            "DFlash2 blob link must stay in the shared content store"
-        );
-        let backing = repo
-            .parent()
-            .context("missing HF hub")?
-            .join("blobs")
-            .join(&key[..2])
-            .join(key);
-        let meta = fs::symlink_metadata(backing)?;
-        ensure!(
-            meta.is_file() && meta.permissions().readonly(),
-            "SparkNest backing must be a read-only file"
-        );
-    }
-    Ok(id.to_owned())
+    let id = cuteafd_loader_io::published_blob::published_blob(repo, file)?;
+    ensure!(id == expected_id, "DFlash2 blob link differs from the reviewed revision");
+    Ok(id)
 }
 
 pub use cuteafd_loader_plan::{warm_admission::CombinedMarks, warm_admission::CommittedInterval, warm_admission::PlaneCopyPlan, warm_admission::WarmAdmission, warm_admission::WarmDflashContext, warm_admission::WarmMarkRule, warm_admission::WarmRingIdentity, warm_admission::WarmRingLayout, warm_admission::WarmTargetIdentity};

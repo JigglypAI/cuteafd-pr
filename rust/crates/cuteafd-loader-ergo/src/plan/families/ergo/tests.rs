@@ -279,6 +279,87 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     }
 }
 
+/// `cuteafd plan` (and so the launcher's dry-run) resolves the reply wires with the same
+/// resolver as serve-ergo and the workers: `mean` on EXL3 i8 prefill admits with the
+/// package's `reply_ref` entry and charges each Spark its directions; without the entry,
+/// or with a BF16 prefill, it refuses with the resolver's refusal. The grouped EXL3 backend
+/// supports mean on i6 prefill only. The backend is process-global, so each runs in its own process.
+#[test]
+fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
+    use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
+    const CHILD: &str = "CUTEAFD_TEST_PLAN_REPLY_BACKEND";
+    let Ok(backend) = std::env::var(CHILD) else {
+        let test = std::thread::current().name().unwrap().to_owned();
+        for backend in [Rank, Grouped] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, backend.label()).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{}:\n{stdout}{}", backend.label(),
+                String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let grouped = backend == Grouped.label();
+    cuteafd_core::set_ergo_spark_exl3_mode(if grouped { Grouped } else { Rank }).unwrap();
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_core::spark_reply::{ReplyTransformRefusal, SparkReplyTransform};
+    let (dir, manifest) = mc_snapshot();
+    let plan = |formats: SparkReplyFormats, transform| {
+        let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let input = testing::BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES).unwrap();
+        let mut opts = with_cluster(1, 6, &manifest);
+        let layout = opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.spark_reply_formats = formats;
+        layout.spark_reply_transform = transform;
+        input.plan(&opts).unwrap()
+    };
+    let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
+    let refused = |report: &PlanReport, refusal: ReplyTransformRefusal| {
+        assert!(!report.placement_supported, "{refusal:?} admitted");
+        assert!(report.hints.iter().any(|hint| hint.what.contains(&refusal.to_string())), "{:?}", report.hints);
+    };
+    let reply_q = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices.iter()
+        .filter(|device| device.kind == DeviceKind::Spark)
+        .map(|device| device.items.iter().filter(|item| item.group == "reply-ref/q").map(|item| item.bytes).sum::<u64>())
+        .collect::<Vec<_>>();
+    let off = plan(i8, SparkReplyTransform::Off);
+    assert!(off.fits && off.placement_supported, "{:?}", off.hints);
+    assert!(reply_q(&off).iter().all(|&bytes| bytes == 0));
+    if grouped {
+        let i6_prefill = SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 };
+        refused(&plan(i6_prefill, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
+        testing::add_ergo_reply_ref(dir.path());
+        refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
+        for i6 in [SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 },
+            SparkReplyFormats { decode: Some(SparkReplyFormat::I6), ..i8 }] {
+            let plain = plan(i6, SparkReplyTransform::Off);
+            assert!(plain.fits && plain.placement_supported, "{:?}", plain.hints);
+            assert_eq!(reply_q(&plain), reply_q(&off));
+            let on = plan(i6, SparkReplyTransform::Mean);
+            if i6.prefill == Some(SparkReplyFormat::I6) {
+                assert!(on.fits && on.placement_supported, "{:?}", on.hints);
+                let layers = on.spark_expert_layers().len() as u64;
+                assert!(layers > 0);
+                assert_eq!(reply_q(&on), vec![layers * 256 * 8192 * 2; 6]);
+            } else {
+                refused(&on, ReplyTransformRefusal::GroupedReplies);
+            }
+        }
+        return;
+    }
+    refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
+    testing::add_ergo_reply_ref(dir.path());
+    refused(&plan(SparkReplyFormats { prefill: Some(SparkReplyFormat::Bf16), ..i8 }, SparkReplyTransform::Mean),
+        ReplyTransformRefusal::PhaseFormat);
+    refused(&plan(i8, SparkReplyTransform::Svd), ReplyTransformRefusal::KernelsNotBound);
+    let on = plan(i8, SparkReplyTransform::Mean);
+    assert!(on.fits && on.placement_supported, "{:?}", on.hints);
+    let layers = on.spark_expert_layers().len() as u64;
+    assert!(layers > 0);
+    assert_eq!(reply_q(&on), vec![layers * 256 * 8192 * 2; 6]);
+}
+
 #[test]
 fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
     use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
@@ -1339,9 +1420,10 @@ fn check_ergo_prefill_4096_rows(
     let (endpoint, rings) = crate::placement::families::ergo::spark_endpoint(
         &cfg,
         prefill,
-        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            SparkReplyFormats::default(),
-            crate::families::ergo::NativeSparkFormat::Mxfp4,
+        // The omitted selection on MXFP4 experts: i8 prefill, BF16 decode.
+        crate::families::ergo::replies::ErgoPhases::plain(
+            crate::families::ergo::replies::PartialFormat::I8,
+            crate::families::ergo::replies::PartialFormat::Bf16,
         ),
         64,
     )

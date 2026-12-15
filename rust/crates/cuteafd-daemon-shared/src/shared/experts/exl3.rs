@@ -21,6 +21,7 @@ pub mod partial;
 mod partial_screen;
 pub mod worker;
 pub mod ergo;
+pub mod reply_ref;
 pub mod local;
 
 /// Family-qualified package name for one decoder-tier pair and codebook.

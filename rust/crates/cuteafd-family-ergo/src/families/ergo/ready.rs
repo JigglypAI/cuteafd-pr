@@ -192,7 +192,10 @@ mod tests {
             mark_slots: 0,
             context,
             pool,
-            partial_reply_formats: SparkReplyFormats::default(),
+            // The omitted selection on MXFP4 experts: i8 prefill, BF16 decode.
+            partial_replies: cuteafd_loader_ergo::families::ergo::replies::ErgoPhases::plain(
+                cuteafd_loader_ergo::families::ergo::replies::PartialFormat::I8,
+                cuteafd_loader_ergo::families::ergo::replies::PartialFormat::Bf16),
             local: fit::LocalPackage::Installed(134_283_968),
             fixed: Vec::new(),
             decode_graphs: true,

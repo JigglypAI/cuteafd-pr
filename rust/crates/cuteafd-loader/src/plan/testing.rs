@@ -12,7 +12,9 @@ pub use cuteafd_loader_deepseek::plan::testing::{
     write_v4_pro_exl3_snapshot, write_v4_pro_mxfp4_snapshot, write_v4_snapshot,
     write_v4_snapshot_with_dspark,
 };
-pub use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
+pub use cuteafd_loader_ergo::plan::testing::{
+    add_ergo_reply_ref, publish_ergo_reply_ref, write_ergo_mc_snapshot,
+};
 pub use cuteafd_loader_glm5::plan::testing::{glm5_native_programs, glm_k6_programs};
 pub use cuteafd_loader_glm5_flash::plan::testing::{glm5_flash_tensors, glm5_flash_vision_tensors};
 pub use cuteafd_loader_kimi_k3::plan::testing::{

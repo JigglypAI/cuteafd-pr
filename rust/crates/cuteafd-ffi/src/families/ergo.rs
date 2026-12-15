@@ -11,7 +11,7 @@ use crate::{
     CuteafdDeviceBuffer as Buffer,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{GqaRowServingLayout as KvLayout, SparkReplyFormat};
+use cuteafd_core::{reply_ref::ReferenceFormat, ErgoSparkExl3Mode, GqaRowServingLayout as KvLayout, SparkReplyFormat};
 use std::ffi::c_void;
 
 pub mod core_ops;
@@ -183,6 +183,30 @@ pub const EXL3_ROT_PARTIAL_POINTERS: &[&str] = &[
     "out",
     "nonfinite_flag",
 ];
+/// `expert_partial_{i8,i6}_ref` (RFC #573): the plain ABI plus the canonical BF16 direction
+/// per local expert, `q [local_experts, 8192]`, before `out`.
+const EXL3_PARTIAL_REF_POINTERS: &[&str] = &["fc2", "svh", "ids", "expert_map", "row_map", "q", "out"];
+/// `ergo_tp_combine_{i8,i6}_ref` (RFC #573): the plain ABI plus the unit's staging slot,
+/// `staging [256, ranks, 8192]` BF16, before `out`.
+const TP_COMBINE_REF_POINTERS: &[&str] = &["rank_regions", "row_map", "ids", "weights", "scale", "staging", "out"];
+const REPLY_REF_GATHER_POINTERS: &[&str] = &["host", "ids", "staging"];
+const EXL3_DOWN_POINTERS: &[&str] = &[
+    "x",
+    "down_trellis",
+    "down_suh",
+    "down_svh",
+    "down_rotated",
+    "rotation_table",
+    "down_scales",
+    "partial",
+    "down_accum",
+    "output",
+];
+const EXL3_DOWN_SCRATCH: [&str; 5] = ["down_rotated", "rotation_table", "down_scales", "partial", "down_accum"];
+/// Ranks one `reply_ref_gather` launch copies at most (the kernel's guard).
+pub const REPLY_REF_MAX_RANKS: usize = 16;
+/// CTAs one `reply_ref_gather` launch may use at most (the kernel's guard).
+pub const REPLY_REF_MAX_CTAS: usize = 64;
 
 /// Partial reply wire format emitted by an expert rank (`PartialWriter(8192, format)`).
 /// `Nvfp4` is the row-scaled record (`cuteafd_core::nvfp4_row`, SparkInfer `nvfp4r`):
@@ -194,6 +218,9 @@ pub enum PartialFormat {
     Fp8,
     /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
     I8,
+    /// Row-scaled signed 6-bit codes (`cuteafd_core::i6_row`). EXL3 experts only; not in
+    /// `ALL`, which lists the formats every expert format exports.
+    I6,
 }
 
 impl PartialFormat {
@@ -205,6 +232,7 @@ impl PartialFormat {
             Self::Nvfp4 => "nvfp4",
             Self::Fp8 => "fp8",
             Self::I8 => "i8",
+            Self::I6 => "i6",
         }
     }
 
@@ -215,6 +243,7 @@ impl PartialFormat {
             Self::Nvfp4 => "nvfp4r",
             Self::Fp8 => "fp8",
             Self::I8 => "i8",
+            Self::I6 => "i6",
         }
     }
 
@@ -224,7 +253,39 @@ impl PartialFormat {
             Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => HIDDEN + HIDDEN / 32,
             Self::I8 => HIDDEN + HIDDEN / 32 + HIDDEN / 64,
+            Self::I6 => HIDDEN * 6 / 8 + HIDDEN / 32 + cuteafd_core::i6_row::TRAILER_BYTES,
         }
+    }
+
+    /// The reference record of a referenced program Ergo exports: RFC #573 PR5 qualifies
+    /// only `i8` and `i6` (fp8 and nvfp4r references are not exported).
+    pub fn reference_format(self) -> Result<ReferenceFormat> {
+        match self {
+            Self::I8 => Ok(ReferenceFormat::I8),
+            Self::I6 => Ok(ReferenceFormat::I6),
+            other => anyhow::bail!(
+                "Ergo exports no referenced {} reply program (RFC #573 PR5 references i8 and i6 only)",
+                other.label()
+            ),
+        }
+    }
+
+    /// Bytes of one record, with (`reference`) or without the trailer gain: referenced
+    /// `i8` appends 16 bytes (8592), `i6` carries the gain in its own trailer (6416).
+    pub fn record_bytes(self, reference: bool) -> Result<usize> {
+        if !reference {
+            return Ok(self.row_bytes());
+        }
+        self.reference_format()?
+            .record_bytes(HIDDEN, true)
+            .context("Ergo referenced record width")
+    }
+
+    /// Byte offset of the trailer gain in a referenced record.
+    pub fn gain_offset(self) -> Result<usize> {
+        self.reference_format()?
+            .gain_offset(HIDDEN)
+            .context("Ergo referenced record width")
     }
 
     pub const fn from_reply_format(format: SparkReplyFormat) -> Result<Self> {
@@ -233,6 +294,7 @@ impl PartialFormat {
             SparkReplyFormat::Nvfp4 => Ok(Self::Nvfp4),
             SparkReplyFormat::Fp8 => Ok(Self::Fp8),
             SparkReplyFormat::I8 => Ok(Self::I8),
+            SparkReplyFormat::I6 => Ok(Self::I6),
         }
     }
 }
@@ -701,10 +763,10 @@ pub struct Mxfp4Partials<'a> {
 
 impl<'a> Mxfp4Partials<'a> {
     /// The tiled MXFP4 epilogue stores each tile as it finishes, before the row maximum
-    /// that the row-scaled NVFP4 record needs is known. MXFP4 experts reply in BF16, FP8 or
+    /// that the row-scaled NVFP4 and i6 records need is known. MXFP4 experts reply in BF16, FP8 or
     /// `i8` (the epilogue joins each group of 64 across its two 32-column warps).
     pub fn require_writable(output: PartialFormat) -> Result<()> {
-        ensure!(!matches!(output, PartialFormat::Nvfp4),
+        ensure!(!matches!(output, PartialFormat::Nvfp4 | PartialFormat::I6),
             "Ergo MXFP4 experts have no {} partial reply; use SPARK_PREFILL_REPLY_FORMAT=i8, fp8 or bf16", output.label());
         Ok(())
     }
@@ -876,27 +938,43 @@ pub struct TpCombineBatch {
     pub ids: Buffer,
     pub weights: Buffer,
     pub scale: Buffer,
+    /// The unit's staging slot `[256, ranks, 8192]` BF16 (canonical `q` per expert and
+    /// rank, written by [`ReplyRefGather`]): `Some` exactly for a referenced combine.
+    pub staging: Option<Buffer>,
     pub out: Buffer,
 }
 
-/// Bound `ergo_tp_combine_{format}` program.
+/// Bound `ergo_tp_combine_{format}` program, or the referenced
+/// `ergo_tp_combine_{i8,i6}_ref` (RFC #573) that adds each rank's `g * q` back.
 pub struct TpCombine<'a> {
     program: Program<'a>,
     live: Option<Program<'a>>,
     format: PartialFormat,
+    reference: bool,
 }
 
 impl<'a> TpCombine<'a> {
-    pub fn load(programs: &'a Programs<'a>, format: PartialFormat) -> Result<Self> {
-        let name = format!("ergo_tp_combine_{}", format.label());
-        let program = programs.program(&name, TP_COMBINE_POINTERS)?;
-        Self::validate_manifest(program.spec(), format)?;
-        Ok(Self { program, live: None, format })
+    /// The exported combine for `(format, reference)`: every plain format (i6 included,
+    /// Spark replies only) and the referenced i8/i6. Any other pair is refused.
+    pub fn program_name(format: PartialFormat, reference: bool) -> Result<String> {
+        if reference {
+            format.reference_format()?;
+        }
+        Ok(format!("ergo_tp_combine_{}{}", format.label(), if reference { "_ref" } else { "" }))
     }
 
-    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<()> {
-        let name = format!("ergo_tp_combine_{}", format.label());
-        check_program_abi(spec, &name, TP_COMBINE_POINTERS, b"iii")?;
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, reference: bool) -> Result<Self> {
+        let name = Self::program_name(format, reference)?;
+        let pointers = if reference { TP_COMBINE_REF_POINTERS } else { TP_COMBINE_POINTERS };
+        let program = programs.program(&name, pointers)?;
+        Self::validate_manifest(program.spec(), format, reference)?;
+        Ok(Self { program, live: None, format, reference })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, reference: bool) -> Result<()> {
+        let name = Self::program_name(format, reference)?;
+        let pointers = if reference { TP_COMBINE_REF_POINTERS } else { TP_COMBINE_POINTERS };
+        check_program_abi(spec, &name, pointers, b"iii")?;
         let g = &spec.geometry;
         ensure!(
             g["width"].as_u64() == Some(HIDDEN as u64)
@@ -905,32 +983,66 @@ impl<'a> TpCombine<'a> {
             "{name}: geometry differs"
         );
         ensure_f64_approx(g["eps"].as_f64(), NORM_EPS, "eps", &name)?;
+        if reference || format == PartialFormat::I6 {
+            // SparkInfer ergo_tp_ref: the record stride, the gain and the locked rank order.
+            let gain = if reference { serde_json::json!(format.gain_offset()?) } else { serde_json::Value::Null };
+            let order = if format == PartialFormat::I8 { "ranks_first" } else { "interleaved" };
+            ensure!(
+                g["reference"].as_bool() == Some(reference)
+                    && g["row_bytes"].as_u64() == Some(format.record_bytes(reference)? as u64)
+                    && g["gain_offset"] == gain
+                    && g["order"].as_str() == Some(order),
+                "{name}: reference geometry differs"
+            );
+        }
         ensure!(spec.scratch.is_empty(), "{name}: expects zero scratch");
         Ok(())
     }
 
     pub fn format(&self) -> PartialFormat { self.format }
+    pub fn reference(&self) -> bool { self.reference }
+
+    /// Bytes of one rank record this combine reads.
+    pub fn record_bytes(&self) -> usize {
+        self.format.record_bytes(self.reference).expect("validated at load")
+    }
+
+    /// The i6 and referenced combines read Spark replies only, and the Spark combine runs
+    /// eagerly outside the decode graphs: SparkInfer exports no `_live` twin for them.
+    fn eager_only(&self) -> bool { self.reference || self.format == PartialFormat::I6 }
 
     fn validate_launch(&self, b: &TpCombineBatch) -> Result<()> {
         ensure!((1..=MAX_RANKS).contains(&b.ranks), "ergo_tp_combine: ranks {} outside 1..={MAX_RANKS}", b.ranks);
         ensure!((1..=MAX_ROWS).contains(&b.rows) && b.region_rows <= b.rows,
             "ergo_tp_combine: rows={} region_rows={} invalid", b.rows, b.region_rows);
-        let ops = [
+        let mut ops = vec![
             OperandCheck::read(b.rank_regions, b.ranks * 8, 8),
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
             OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.weights, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.scale, EXPERTS * HIDDEN * 4, 16),
-            OperandCheck::write(b.out, b.rows * HIDDEN * 2, 16),
         ];
+        match (self.reference, b.staging) {
+            (true, Some(staging)) => ops.push(OperandCheck::read(staging, EXPERTS * b.ranks * HIDDEN * 2, 16)),
+            (false, None) => {}
+            (true, None) => anyhow::bail!("{}: a referenced combine needs its staging slot", self.program.spec().name),
+            (false, Some(_)) => anyhow::bail!("{}: a plain combine takes no staging slot", self.program.spec().name),
+        }
+        ops.push(OperandCheck::write(b.out, b.rows * HIDDEN * 2, 16));
         validate_program_operands(&self.program, "ergo_tp_combine", &ops)
     }
 
-    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    /// The `_live` twin a bucketed decode graph needs and the package lacks. The i6 and
+    /// referenced combines have none.
     pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
 
-    /// Loads the validated `_live` twin once bucketed decode resolves active.
-    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, TP_COMBINE_POINTERS) }
+    /// Loads the validated `_live` twin once bucketed decode resolves active. Refused for the
+    /// i6 and referenced combines, which run only eagerly.
+    pub fn bind_live(&mut self) -> Result<()> {
+        ensure!(!self.eager_only(), "{} has no _live twin: the Spark combine runs eagerly outside the decode graphs",
+            self.program.spec().name);
+        bind_live_twin(&self.program, &mut self.live, TP_COMBINE_POINTERS)
+    }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -938,7 +1050,7 @@ impl<'a> TpCombine<'a> {
     ///   through `stream` completion.
     /// - `rank_regions[0..b.ranks]` must contain valid non-null,
     ///   16-byte-aligned device pointers on that same device, each backing at
-    ///   least `b.region_rows * TOPK * self.format.row_bytes()` bytes,
+    ///   least `b.region_rows * TOPK * self.record_bytes()` bytes,
     ///   **strictly disjoint from `b.out`**, and unmodified through `stream`
     ///   completion.
     /// - `row_map[0..b.region_rows]` entries (`u32`) are unsigned token row
@@ -948,6 +1060,9 @@ impl<'a> TpCombine<'a> {
     /// - `ids[0..b.rows, 0..TOPK]` entries (`u32`) for active rows are valid
     ///   expert indices in `0..EXPERTS` (`0..256`); sentinel values `>= EXPERTS`
     ///   skip reading `rank_regions` and `scale`.
+    /// - A referenced combine's `staging[e][0..b.ranks]` holds the canonical
+    ///   directions of every expert `e` the active rows route to, gathered for this
+    ///   layer and ordered before the launch on `stream`.
     pub unsafe fn launch(&self, b: &TpCombineBatch, stream: *mut c_void) -> Result<()> {
         // SAFETY: forwarded caller contract; a null live word is the exact program.
         unsafe { self.launch_live(b, std::ptr::null(), stream) }
@@ -955,17 +1070,23 @@ impl<'a> TpCombine<'a> {
 
     /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
     /// `_live` twin runs at the same bucket scalars and skips rows at or above
-    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`]. The i6 and referenced
+    /// combines refuse a non-null pointer (no twin; they run eagerly).
     ///
     /// # Safety
     /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
     /// device word on the launch device that outlives every graph replay.
     pub unsafe fn launch_live(&self, b: &TpCombineBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        ensure!(live_rows_ptr.is_null() || !self.eager_only(),
+            "{} has no _live twin: the Spark combine runs eagerly outside the decode graphs",
+            self.program.spec().name);
         self.validate_launch(b)?;
-        let ptrs = [
+        let mut ptrs = vec![
             b.rank_regions.ptr, b.row_map.ptr, b.ids.ptr,
-            b.weights.ptr, b.scale.ptr, b.out.ptr,
+            b.weights.ptr, b.scale.ptr,
         ];
+        ptrs.extend(b.staging.map(|staging| staging.ptr));
+        ptrs.push(b.out.ptr);
         let scalars = [
             Scalar::I32(b.ranks as i32),
             Scalar::I32(b.region_rows as i32),
@@ -973,6 +1094,124 @@ impl<'a> TpCombine<'a> {
         ];
         // SAFETY: pointer order, scalar types, alignments, extents, device identity, and writer disjointness checked above.
         unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
+    }
+}
+
+/// Batch arguments for [`ReplyRefGather::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReplyRefGatherBatch {
+    /// Live unit rows (`origins.len()`, never the padded bucket rows), `1..=max_rows`.
+    pub rows: usize,
+    /// Spark ranks in the host table, `1..=REPLY_REF_MAX_RANKS`.
+    pub ranks: usize,
+    /// The layer's index in the host table's served suffix (`layer - first_served`).
+    pub layer: usize,
+    /// Spark-served layers in the host table.
+    pub layers: usize,
+    /// CTAs, `1..=REPLY_REF_MAX_CTAS`.
+    pub cta_limit: usize,
+    /// The pinned, mapped host table `[ranks][layers][256][8192]` BF16 (its device address).
+    pub host: Buffer,
+    /// The unit's route IDs `[rows, 8]` U32 (IDs `>= 256` are ignored).
+    pub ids: Buffer,
+    /// The unit's staging slot `[256, ranks, 8192]` BF16; rows of unrouted experts are untouched.
+    pub staging: Buffer,
+}
+
+/// Bound `ergo_tp_reply_ref_gather` (SparkInfer `reply_ref_gather`, RFC #573 §6): copies the
+/// canonical directions of the experts one unit routes to from the coordinator's pinned host
+/// table into that unit's staging slot, which `ergo_tp_combine_*_ref` reads.
+pub struct ReplyRefGather<'a> {
+    program: Program<'a>,
+    max_rows: usize,
+}
+
+impl<'a> ReplyRefGather<'a> {
+    pub const PROGRAM: &'static str = "ergo_tp_reply_ref_gather";
+
+    /// Loads the gather at its compiled capacity ([`Self::max_rows`]).
+    pub fn load(programs: &'a Programs<'a>) -> Result<Self> {
+        let program = programs.program(Self::PROGRAM, REPLY_REF_GATHER_POINTERS)?;
+        let max_rows = program.spec().capacity_rows as usize;
+        Self::validate_manifest(program.spec(), max_rows)?;
+        Ok(Self { program, max_rows })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, max_rows: usize) -> Result<()> {
+        let name = Self::PROGRAM;
+        ensure!((1..=MAX_ROWS).contains(&max_rows), "{name}: max_rows {max_rows} invalid");
+        check_program_abi(spec, name, REPLY_REF_GATHER_POINTERS, b"iiiii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let g = &spec.geometry;
+        for (key, value) in [
+            ("width", HIDDEN),
+            ("topk", TOPK),
+            ("experts", EXPERTS),
+            ("max_rows", max_rows),
+            ("max_ranks", REPLY_REF_MAX_RANKS),
+            ("max_ctas", REPLY_REF_MAX_CTAS),
+        ] {
+            ensure!(g[key].as_u64() == Some(value as u64), "{name}: geometry {key} differs");
+        }
+        ensure!(
+            g["host_layout"].as_str() == Some("rank_major")
+                && g["staging_layout"].as_str() == Some("expert_rank")
+                && spec.scratch.is_empty(),
+            "{name}: layout geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    pub fn max_rows(&self) -> usize { self.max_rows }
+
+    /// Bytes of the host table for `ranks` Spark ranks and `layers` served layers.
+    pub fn host_bytes(ranks: usize, layers: usize) -> Result<usize> {
+        ranks.checked_mul(layers)
+            .and_then(|v| v.checked_mul(EXPERTS * HIDDEN * 2))
+            .context("reply_ref host table extent overflow")
+    }
+
+    /// Bytes of one staging slot for `ranks` Spark ranks.
+    pub fn staging_bytes(ranks: usize) -> Result<usize> {
+        ranks.checked_mul(EXPERTS * HIDDEN * 2).context("reply_ref staging extent overflow")
+    }
+
+    fn validate_launch(&self, b: &ReplyRefGatherBatch) -> Result<()> {
+        ensure!(
+            (1..=self.max_rows).contains(&b.rows)
+                && (1..=REPLY_REF_MAX_RANKS).contains(&b.ranks)
+                && b.layer < b.layers
+                && b.layers <= i32::MAX as usize
+                && (1..=REPLY_REF_MAX_CTAS).contains(&b.cta_limit),
+            "{}: rows={} (1..={}) ranks={} (1..={REPLY_REF_MAX_RANKS}) layer={} layers={} cta_limit={} (1..={REPLY_REF_MAX_CTAS}) invalid",
+            Self::PROGRAM, b.rows, self.max_rows, b.ranks, b.layer, b.layers, b.cta_limit
+        );
+        let ops = [
+            OperandCheck::read(b.host, Self::host_bytes(b.ranks, b.layers)?, 16).allow_mapped_host(),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::write(b.staging, Self::staging_bytes(b.ranks)?, 16),
+        ];
+        validate_program_operands(&self.program, Self::PROGRAM, &ops)
+    }
+
+    /// # Safety
+    /// - `b.host` is the device address of the pinned, mapped host table (or a device
+    ///   table), live and unmodified through `stream` completion; `b.ids` and `b.staging`
+    ///   belong to the CUDA device where `self` was loaded (active at launch).
+    /// - No combine still reads `b.staging` when the gather runs: the caller orders it after
+    ///   the slot's previous `combine_done`.
+    pub unsafe fn launch(&self, b: &ReplyRefGatherBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.host.ptr, b.ids.ptr, b.staging.ptr];
+        let scalars = [
+            Scalar::I32(b.rows as i32),
+            Scalar::I32(b.ranks as i32),
+            Scalar::I32(b.layer as i32),
+            Scalar::I32(b.layers as i32),
+            Scalar::I32(b.cta_limit as i32),
+        ];
+        // SAFETY: validated scalar bounds (the kernel's guards), extents, alignments, device id and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
 }
 
@@ -2035,33 +2274,45 @@ pub struct Exl3PartialBatch {
     pub ids: Buffer,
     pub expert_map: Buffer,
     pub row_map: Buffer,
+    /// The canonical BF16 direction per local expert, `q [local_experts, 8192]` (RFC #573):
+    /// `Some` exactly for a referenced writer.
+    pub q: Option<Buffer>,
     pub out: Buffer,
 }
 
-/// Bound `ergo_exl3_partial_{bf16,nvfp4,fp8}` program (`nvfp4` writes the row-scaled record) converting F32 rank outputs
-/// (`[rows, topk, 8192]`) into unweighted packed/BF16 partial replies (`[region_rows, topk, record]`).
+/// Bound `ergo_exl3_partial_{bf16,nvfp4,fp8,i8,i6}` program (`nvfp4` writes the row-scaled record) converting F32 rank outputs
+/// (`[rows, topk, 8192]`) into unweighted packed/BF16 partial replies (`[region_rows, topk, record]`), or the
+/// referenced `ergo_exl3_partial_{i8,i6}_ref` (RFC #573) that sends `fma(-g, q, y)` and the gain `g`.
 pub struct Exl3Partial<'a> {
     program: Program<'a>,
     format: PartialFormat,
+    reference: bool,
     max_rows: usize,
 }
 
 impl<'a> Exl3Partial<'a> {
-    pub fn program_name(format: PartialFormat) -> String {
-        format!("ergo_exl3_partial_{}", format.label())
+    /// The exported writer for `(format, reference)`: every plain format (i6 included) and the
+    /// referenced i8/i6. Any other pair is refused.
+    pub fn program_name(format: PartialFormat, reference: bool) -> Result<String> {
+        if reference {
+            format.reference_format()?;
+        }
+        Ok(format!("ergo_exl3_partial_{}{}", format.label(), if reference { "_ref" } else { "" }))
     }
 
-    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, max_rows: usize) -> Result<Self> {
-        let name = Self::program_name(format);
-        let program = programs.program(&name, EXL3_PARTIAL_POINTERS)?;
-        Self::validate_manifest(program.spec(), format, max_rows)?;
-        Ok(Self { program, format, max_rows })
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, reference: bool, max_rows: usize) -> Result<Self> {
+        let name = Self::program_name(format, reference)?;
+        let pointers = if reference { EXL3_PARTIAL_REF_POINTERS } else { EXL3_PARTIAL_POINTERS };
+        let program = programs.program(&name, pointers)?;
+        Self::validate_manifest(program.spec(), format, reference, max_rows)?;
+        Ok(Self { program, format, reference, max_rows })
     }
 
-    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, max_rows: usize) -> Result<()> {
+    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, reference: bool, max_rows: usize) -> Result<()> {
         ensure!((1..=MAX_ROWS).contains(&max_rows), "ergo_exl3_partial max_rows {max_rows} invalid");
-        let name = Self::program_name(format);
-        check_program_abi(spec, &name, EXL3_PARTIAL_POINTERS, b"iiii")?;
+        let name = Self::program_name(format, reference)?;
+        let pointers = if reference { EXL3_PARTIAL_REF_POINTERS } else { EXL3_PARTIAL_POINTERS };
+        check_program_abi(spec, &name, pointers, b"iiii")?;
         ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
         let g = &spec.geometry;
         ensure!(
@@ -2069,11 +2320,25 @@ impl<'a> Exl3Partial<'a> {
                 && g["topk"].as_u64() == Some(TOPK as u64)
                 && g["format"].as_str() == Some(format.record())
                 && g["rotated"].as_bool() == Some(false)
-                && g["row_bytes"].as_u64() == Some(format.row_bytes() as u64)
+                && g["row_bytes"].as_u64() == Some(format.record_bytes(reference)? as u64)
                 && spec.scratch.is_empty(),
             "{name}: geometry/scratch mismatch"
         );
+        if reference || format == PartialFormat::I6 {
+            // SparkInfer expert_partial_ref: the reference flag and the trailer gain offset.
+            let gain = if reference { serde_json::json!(format.gain_offset()?) } else { serde_json::Value::Null };
+            ensure!(g["reference"].as_bool() == Some(reference) && g["gain_offset"] == gain,
+                "{name}: reference geometry differs");
+        }
         Ok(())
+    }
+
+    pub fn format(&self) -> PartialFormat { self.format }
+    pub fn reference(&self) -> bool { self.reference }
+
+    /// Bytes of one record this writer stores.
+    pub fn record_bytes(&self) -> usize {
+        self.format.record_bytes(self.reference).expect("validated at load")
     }
 
     fn validate_launch(&self, b: &Exl3PartialBatch) -> Result<()> {
@@ -2085,14 +2350,20 @@ impl<'a> Exl3Partial<'a> {
             "ergo_exl3_partial: rows={} region_rows={} local_experts={} invalid",
             b.rows, b.region_rows, b.local_experts
         );
-        let ops = [
+        let mut ops = vec![
             OperandCheck::read(b.fc2, b.rows * TOPK * HIDDEN * 4, 16),
             OperandCheck::read(b.svh, b.local_experts * HIDDEN * 2, 16),
             OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.expert_map, EXPERTS * 4, 4),
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
-            OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16).allow_mapped_output(),
         ];
+        match (self.reference, b.q) {
+            (true, Some(q)) => ops.push(OperandCheck::read(q, b.local_experts * HIDDEN * 2, 16)),
+            (false, None) => {}
+            (true, None) => anyhow::bail!("{}: a referenced writer needs its direction table q", self.program.spec().name),
+            (false, Some(_)) => anyhow::bail!("{}: a plain writer takes no direction table", self.program.spec().name),
+        }
+        ops.push(OperandCheck::write(b.out, b.region_rows * TOPK * self.record_bytes(), 16).allow_mapped_output());
         validate_program_operands(&self.program, "ergo_exl3_partial", &ops)
     }
 
@@ -2106,13 +2377,16 @@ impl<'a> Exl3Partial<'a> {
     ///   and leave `b.out[region]` untouched.
     /// - `ids[0..b.rows, 0..TOPK]` (`i32`) and `expert_map[0..EXPERTS]` (`i32`)
     ///   must remain in `0..EXPERTS` and `0..b.local_experts` respectively (or
-    ///   carry out-of-range sentinels `< 0` / `>=` bound when unmapped).
+    ///   carry out-of-range sentinels `< 0` / `>=` bound when unmapped; a referenced
+    ///   writer sends an unmapped route with `g = 0`).
     pub unsafe fn launch(&self, b: &Exl3PartialBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
-        let ptrs = [
+        let mut ptrs = vec![
             b.fc2.ptr, b.svh.ptr, b.ids.ptr,
-            b.expert_map.ptr, b.row_map.ptr, b.out.ptr,
+            b.expert_map.ptr, b.row_map.ptr,
         ];
+        ptrs.extend(b.q.map(|q| q.ptr));
+        ptrs.push(b.out.ptr);
         let scalars = [
             Scalar::I32(b.region_rows as i32),
             Scalar::I32(b.rows as i32),
@@ -2120,6 +2394,170 @@ impl<'a> Exl3Partial<'a> {
             Scalar::I32(EXPERTS as i32),
         ];
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Exact scratch sizes `[down_rotated, rotation_table, down_scales, partial, down_accum]` of
+/// `ergo_exl3_down_{width}` at `rows`.
+pub fn exl3_down_scratch_extents(width: usize, rows: usize) -> Result<[usize; 5]> {
+    ensure!(EXL3_WIDTHS.contains(&width), "Ergo EXL3 width {width} must be one of {EXL3_WIDTHS:?}");
+    ensure!((1..=MAX_ROWS).contains(&rows), "Ergo EXL3 down rows {rows} must be in 1..={MAX_ROWS}");
+    let stride = exl3_rank_partial_stride(width)?;
+    Ok([
+        rows.checked_mul(width * 2).context("down_rotated overflow")?,
+        16,
+        (width / EXL3_UNIT) * 2,
+        rows.checked_mul(stride).and_then(|v| v.checked_mul(4)).context("partial overflow")?,
+        rows.checked_mul(HIDDEN).and_then(|v| v.checked_mul(4)).context("down_accum overflow")?,
+    ])
+}
+
+/// One scratch set every width in `widths` can launch from at `rows`: 256-byte aligned
+/// offsets of the five regions `[down_rotated, rotation_table, down_scales, partial,
+/// down_accum]` (each the largest over `widths`) and the total bytes.
+pub fn exl3_down_workspace(widths: &[usize], rows: usize) -> Result<([usize; 5], usize)> {
+    ensure!(!widths.is_empty(), "Ergo EXL3 down workspace needs a width");
+    let mut extents = [0usize; 5];
+    for &width in widths {
+        for (slot, bytes) in extents.iter_mut().zip(exl3_down_scratch_extents(width, rows)?) {
+            *slot = (*slot).max(bytes);
+        }
+    }
+    let mut offsets = [0; 5];
+    let mut cursor = 0usize;
+    for (slot, bytes) in offsets.iter_mut().zip(extents) {
+        cursor = cursor.checked_add(255).context("Ergo EXL3 down alignment overflow")? / 256 * 256;
+        *slot = cursor;
+        cursor = cursor.checked_add(bytes).context("Ergo EXL3 down workspace overflow")?;
+    }
+    Ok((offsets, cursor.checked_add(255).context("Ergo EXL3 down workspace alignment overflow")? / 256 * 256))
+}
+
+/// Batch arguments for [`Exl3Down::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3DownBatch {
+    /// Rows of `x` (the reply-direction derivation launches one expert per launch, rows = 1).
+    pub rows: usize,
+    pub cta_limit: usize,
+    /// F32 `[rows, width]`, prescaled by the caller to `max|x|` in `[1, 2)`.
+    pub x: Buffer,
+    pub down_trellis: Buffer,
+    pub down_suh: Buffer,
+    pub down_svh: Buffer,
+    pub down_rotated: Buffer,
+    pub rotation_table: Buffer,
+    pub down_scales: Buffer,
+    pub partial: Buffer,
+    pub down_accum: Buffer,
+    /// F32 `[rows, 8192]`: `W_r x` in the rank's restored output basis.
+    pub output: Buffer,
+}
+
+/// Bound `ergo_exl3_down_{width}` (SparkInfer `ergo_exl3_down`, RFC #573 §2): the exact
+/// `down_in -> down -> down_out` chain of `ergo_exl3_rank_{width}` over an F32 input, for a
+/// Spark rank's reply-direction derivation at load.
+pub struct Exl3Down<'a> {
+    program: Program<'a>,
+    width: usize,
+    max_rows: usize,
+}
+
+impl<'a> Exl3Down<'a> {
+    fn program_name(width: usize, mode: ErgoSparkExl3Mode) -> Result<String> {
+        match mode {
+            ErgoSparkExl3Mode::Rank => Ok(format!("ergo_exl3_down_{width}")),
+            ErgoSparkExl3Mode::Grouped => {
+                ensure!(matches!(width, 640 | 768), "grouped Ergo down requires a TP6 width");
+                Ok(format!("ergo_exl3_down_grouped_{width}"))
+            }
+        }
+    }
+
+    /// The two layouts share the same one-row scratch and arithmetic. Their tile
+    /// addressing differs, so never fall back to the other program on a miss.
+    pub fn load(programs: &'a Programs<'a>, width: usize, mode: ErgoSparkExl3Mode) -> Result<Self> {
+        let name = Self::program_name(width, mode)?;
+        let program = programs.program(&name, EXL3_DOWN_POINTERS)?;
+        let max_rows = program.spec().capacity_rows as usize;
+        Self::validate_manifest(program.spec(), width, max_rows, mode)?;
+        Ok(Self { program, width, max_rows })
+    }
+
+    fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize, mode: ErgoSparkExl3Mode) -> Result<()> {
+        let name = Self::program_name(width, mode)?;
+        let route = match mode {
+            ErgoSparkExl3Mode::Rank => "native_legacy_m16",
+            ErgoSparkExl3Mode::Grouped => "native_legacy_m16_k16n16",
+        };
+        let scratch = exl3_down_scratch_extents(width, max_rows)?;
+        check_program_abi(spec, &name, EXL3_DOWN_POINTERS, b"ii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let g = &spec.geometry;
+        for (key, value) in [
+            ("hidden", HIDDEN as u64),
+            ("width", width as u64),
+            ("units", (width / EXL3_UNIT) as u64),
+            ("max_rows", max_rows as u64),
+            ("multiplier", u64::from(EXL3_MUL1_MULTIPLIER)),
+            ("bits", EXL3_BITS as u64),
+            ("payload_bytes", (HIDDEN * width * EXL3_BITS / 8) as u64),
+        ] {
+            ensure!(g[key].as_u64() == Some(value), "{name}: geometry {key} differs");
+        }
+        for (key, expected) in [
+            ("codebook", "mul1"),
+            ("arithmetic_route", route),
+            ("input_dtype", "f32"),
+            ("output_dtype", "f32"),
+        ] {
+            ensure!(g[key].as_str() == Some(expected), "{name}: geometry {key} differs");
+        }
+        ensure!(g["projections"] == serde_json::json!(["down"]) && g["identity"].as_bool() == Some(false),
+            "{name}: geometry must be the plain down projection");
+        ensure!(spec.scratch.len() == EXL3_DOWN_SCRATCH.len(), "{name}: scratch key count mismatch");
+        for (key, expected) in EXL3_DOWN_SCRATCH.into_iter().zip(scratch) {
+            ensure!(spec.scratch.get(key) == Some(&(expected as u64)),
+                "{name}: scratch {key} expected {expected}");
+        }
+        Ok(())
+    }
+
+    pub fn width(&self) -> usize { self.width }
+    pub fn max_rows(&self) -> usize { self.max_rows }
+
+    fn validate_launch(&self, b: &Exl3DownBatch) -> Result<()> {
+        ensure!((1..=self.max_rows).contains(&b.rows) && (1..=i32::MAX as usize).contains(&b.cta_limit),
+            "ergo_exl3_down: rows={} (1..={}) cta_limit={} invalid", b.rows, self.max_rows, b.cta_limit);
+        let scratch = exl3_down_scratch_extents(self.width, b.rows)?;
+        let ops = [
+            OperandCheck::read(b.x, b.rows * self.width * 4, 16),
+            OperandCheck::read(b.down_trellis, HIDDEN * self.width * EXL3_BITS / 8, 16),
+            OperandCheck::read(b.down_suh, self.width * 2, 16),
+            OperandCheck::read(b.down_svh, HIDDEN * 2, 16),
+            OperandCheck::write(b.down_rotated, scratch[0], 16),
+            OperandCheck::write(b.rotation_table, scratch[1], 16),
+            OperandCheck::write(b.down_scales, scratch[2], 16),
+            OperandCheck::write(b.partial, scratch[3], 16),
+            OperandCheck::write(b.down_accum, scratch[4], 16),
+            OperandCheck::write(b.output, b.rows * HIDDEN * 4, 16),
+        ];
+        validate_program_operands(&self.program, "ergo_exl3_down", &ops)
+    }
+
+    /// # Safety
+    /// All weight, scratch, input and output buffers in `b` and `stream` belong to the CUDA
+    /// device where `self` was loaded (active at launch) and stay live and unmodified until
+    /// `stream` completes.
+    pub unsafe fn launch(&self, b: &Exl3DownBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.x.ptr, b.down_trellis.ptr, b.down_suh.ptr, b.down_svh.ptr,
+            b.down_rotated.ptr, b.rotation_table.ptr, b.down_scales.ptr,
+            b.partial.ptr, b.down_accum.ptr, b.output.ptr,
+        ];
+        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.cta_limit as i32)];
+        // SAFETY: validated all 10 operand extents, alignments, device id, and pairwise writer disjointness.
         unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
 }
@@ -2135,16 +2573,18 @@ pub struct Exl3RotPartialBatch {
     pub ids: Buffer,
     pub expert_map: Buffer,
     pub row_map: Buffer,
+    pub q: Option<Buffer>,
     pub out: Buffer,
     pub nonfinite_flag: Buffer,
 }
 
-/// Bound 7-pointer checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8}`
-/// program consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
+/// Bound checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8,i6}`
+/// program (8 pointers for i6 with mean, 7 otherwise) consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
 /// unweighted partial replies plus a device `u32` non-finite completion flag.
 pub struct Exl3RotPartial<'a> {
     program: Program<'a>,
     format: PartialFormat,
+    reference: bool,
     max_region_rows: usize,
 }
 
@@ -2153,31 +2593,46 @@ impl<'a> Exl3RotPartial<'a> {
         format!("ergo_exl3_rot_partial_{}", format.label())
     }
 
-    pub fn load(programs: &'a Programs<'a>, format: PartialFormat) -> Result<Self> {
-        let name = Self::program_name(format);
-        let program = programs.program(&name, EXL3_ROT_PARTIAL_POINTERS)?;
-        let max_region_rows = Self::validate_manifest(program.spec(), format)?;
-        Ok(Self { program, format, max_region_rows })
+    fn abi(format: PartialFormat, reference: bool) -> Result<(String, &'static [&'static str])> {
+        if reference {
+            ensure!(format == PartialFormat::I6, "grouped referenced replies require i6");
+            Ok(("ergo_exl3_rot_partial_i6_ref".into(),
+                &["fc2", "svh", "ids", "expert_map", "row_map", "q", "out", "nonfinite_flag"]))
+        } else {
+            Ok((Self::program_name(format), EXL3_ROT_PARTIAL_POINTERS))
+        }
     }
 
-    pub fn validate_exports(programs: &Programs<'_>, formats: &[PartialFormat]) -> Result<()> {
-        for &format in formats {
-            let name = Self::program_name(format);
-            let spec = programs.spec(&name).with_context(|| {
-                format!("Ergo Spark grouped EXL3 requires checked rotated partial program {name}")
-            })?;
-            Self::validate_manifest(spec, format)?;
-        }
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, reference: bool) -> Result<Self> {
+        let (name, pointers) = Self::abi(format, reference)?;
+        let program = programs.program(&name, pointers)?;
+        let max_region_rows = Self::validate_manifest(program.spec(), format, reference)?;
+        Ok(Self { program, format, reference, max_region_rows })
+    }
+
+    pub fn validate_export(programs: &Programs<'_>, format: PartialFormat, reference: bool) -> Result<()> {
+        let (name, _) = Self::abi(format, reference)?;
+        let spec = programs.spec(&name).with_context(|| {
+            format!("Ergo Spark grouped EXL3 requires checked rotated partial program {name}")
+        })?;
+        Self::validate_manifest(spec, format, reference)?;
         Ok(())
     }
 
     pub fn format(&self) -> PartialFormat { self.format }
     pub fn max_region_rows(&self) -> usize { self.max_region_rows }
 
-    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<usize> {
-        let name = Self::program_name(format);
-        check_program_abi(spec, &name, EXL3_ROT_PARTIAL_POINTERS, b"iiii")?;
+    fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, reference: bool) -> Result<usize> {
+        let (name, pointers) = Self::abi(format, reference)?;
+        check_program_abi(spec, &name, pointers, b"iiii")?;
         let g = &spec.geometry;
+        if reference {
+            ensure!(g["reference"] == true && g["gain_offset"] == format.gain_offset()?,
+                "{name}: referenced gain geometry mismatch");
+        } else {
+            ensure!(g["reference"].is_null() && g["gain_offset"].is_null(),
+                "{name}: unexpected reference geometry");
+        }
         let max_region_rows = g["max_region_rows"]
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
@@ -2202,14 +2657,15 @@ impl<'a> Exl3RotPartial<'a> {
             .as_str()
             .with_context(|| format!("{}: missing format", spec.name))?;
         let format = parse_partial_format(fmt)?;
-        let max_region_rows = Self::validate_manifest(spec, format)?;
-        let name = Self::program_name(format);
+        let reference = entry["op"] == "ergo_exl3_rot_partial_ref";
+        let max_region_rows = Self::validate_manifest(spec, format, reference)?;
+        let name = &spec.name;
         let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
         let out_shape = format!(
             "[region_rows,{TOPK},{}]",
             if format == PartialFormat::Bf16 { HIDDEN } else { format.row_bytes() }
         );
-        let expected_pointers = [
+        let mut expected_pointers = vec![
             ("fc2", "bfloat16", format!("[rows,{TOPK},{HIDDEN}]"), "in"),
             ("svh", "float16", format!("[local_experts,{HIDDEN}]"), "in"),
             ("ids", "int32", format!("[rows,{TOPK}]"), "in"),
@@ -2218,6 +2674,9 @@ impl<'a> Exl3RotPartial<'a> {
             ("out", out_dtype, out_shape, "out"),
             ("nonfinite_flag", "uint32", "[1]".to_owned(), "inout"),
         ];
+        if reference {
+            expected_pointers.insert(5, ("q", "bfloat16", format!("[local_experts,{HIDDEN}]"), "in"));
+        }
         let pointers = entry["pointers"]
             .as_array()
             .with_context(|| format!("{name}: missing pointers manifest"))?;
@@ -2255,6 +2714,7 @@ impl<'a> Exl3RotPartial<'a> {
             "ergo_exl3_rot_partial: rows={} region_rows={} max_region_rows={} local_experts={} invalid",
             b.rows, b.region_rows, self.max_region_rows, b.local_experts
         );
+        ensure!(b.q.is_some() == self.reference, "grouped reply direction binding mismatch");
         let ops = [
             OperandCheck::read(b.fc2, b.rows * TOPK * HIDDEN * 2, 16),
             OperandCheck::read(b.svh, b.local_experts * HIDDEN * 2, 16),
@@ -2264,7 +2724,13 @@ impl<'a> Exl3RotPartial<'a> {
             OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16).allow_mapped_output(),
             OperandCheck::inout(b.nonfinite_flag, 4, 4),
         ];
-        validate_program_operands(&self.program, "ergo_exl3_rot_partial", &ops)
+        if let Some(q) = b.q {
+            let q = OperandCheck::read(q, b.local_experts * HIDDEN * 2, 16);
+            validate_program_operands(&self.program, "ergo_exl3_rot_partial_ref",
+                &[ops[0], ops[1], ops[2], ops[3], ops[4], q, ops[5], ops[6]])
+        } else {
+            validate_program_operands(&self.program, "ergo_exl3_rot_partial", &ops)
+        }
     }
 
     /// # Safety
@@ -2278,18 +2744,23 @@ impl<'a> Exl3RotPartial<'a> {
     ///   must remain in range or carry out-of-range sentinels when unmapped.
     pub unsafe fn launch(&self, b: &Exl3RotPartialBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
-        let ptrs = [
-            b.fc2.ptr, b.svh.ptr, b.ids.ptr,
-            b.expert_map.ptr, b.row_map.ptr, b.out.ptr, b.nonfinite_flag.ptr,
+        let mut ptrs = [
+            b.fc2.ptr, b.svh.ptr, b.ids.ptr, b.expert_map.ptr, b.row_map.ptr,
+            b.out.ptr, b.nonfinite_flag.ptr, std::ptr::null_mut(),
         ];
+        let count = if let Some(q) = b.q {
+            ptrs[5..].rotate_right(1);
+            ptrs[5] = q.ptr;
+            8
+        } else { 7 };
         let scalars = [
             Scalar::I32(b.region_rows as i32),
             Scalar::I32(b.rows as i32),
             Scalar::I32(b.local_experts as i32),
             Scalar::I32(EXPERTS as i32),
         ];
-        // SAFETY: validated all 7 operand extents, alignments, device id, and pairwise writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        // SAFETY: validated all operand extents, alignments, device id, and pairwise writer disjointness.
+        unsafe { self.program.launch(&ptrs[..count], &scalars, stream) }
     }
 }
 
@@ -2300,6 +2771,7 @@ fn parse_partial_format(record: &str) -> Result<PartialFormat> {
         "nvfp4r" => Ok(PartialFormat::Nvfp4),
         "fp8" => Ok(PartialFormat::Fp8),
         "i8" => Ok(PartialFormat::I8),
+        "i6" => Ok(PartialFormat::I6),
         other => anyhow::bail!("unsupported Ergo partial record {other}"),
     }
 }
@@ -2356,12 +2828,13 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
                 row_addresses,
             )
         }
-        "ergo_tp_combine" => {
+        "ergo_tp_combine" | "ergo_tp_combine_ref" => {
             let fmt = g["format"]
                 .as_str()
                 .with_context(|| format!("{}: missing format", spec.name))?;
-            TpCombine::validate_manifest(spec, parse_partial_format(fmt)?)
+            TpCombine::validate_manifest(spec, parse_partial_format(fmt)?, op == "ergo_tp_combine_ref")
         }
+        "reply_ref_gather" => ReplyRefGather::validate_manifest(spec, cap),
         "ergo_qkv_post" | "ergo_gqa" | "ergo_swa_commit" => {
             let heads = g["heads"]
                 .as_u64()
@@ -2454,13 +2927,24 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
         }
         "ergo_exl3_gather" => Exl3Route::validate_manifest(spec, Exl3RouteKind::Gather, cap),
         "ergo_exl3_scatter" => Exl3Route::validate_manifest(spec, Exl3RouteKind::Scatter, cap),
-        "ergo_exl3_partial" => {
+        "ergo_exl3_partial" | "ergo_exl3_partial_ref" => {
             let fmt = g["format"]
                 .as_str()
                 .with_context(|| format!("{}: missing format", spec.name))?;
-            Exl3Partial::validate_manifest(spec, parse_partial_format(fmt)?, cap)
+            Exl3Partial::validate_manifest(spec, parse_partial_format(fmt)?, op == "ergo_exl3_partial_ref", cap)
         }
-        "ergo_exl3_rot_partial" => {
+        "ergo_exl3_down" | "ergo_exl3_down_grouped" => {
+            let width = g["width"]
+                .as_u64()
+                .with_context(|| format!("{}: missing width", spec.name))? as usize;
+            let mode = if op == "ergo_exl3_down_grouped" {
+                ErgoSparkExl3Mode::Grouped
+            } else {
+                ErgoSparkExl3Mode::Rank
+            };
+            Exl3Down::validate_manifest(spec, width, cap, mode)
+        }
+        "ergo_exl3_rot_partial" | "ergo_exl3_rot_partial_ref" => {
             Exl3RotPartial::validate_entry(spec, entry)?;
             Ok(())
         }
@@ -2988,10 +3472,10 @@ mod tests {
                     "eps": NORM_EPS,
                 }),
             };
-            TpCombine::validate_manifest(&tp_spec, fmt).unwrap();
+            TpCombine::validate_manifest(&tp_spec, fmt, false).unwrap();
 
             let exl3_partial_spec = ProgramSpec {
-                name: Exl3Partial::program_name(fmt),
+                name: Exl3Partial::program_name(fmt, false).unwrap(),
                 pointers: EXL3_PARTIAL_POINTERS.iter().map(|s| s.to_string()).collect(),
                 scalar_kinds: b"iiii".to_vec(),
                 scratch: Default::default(),
@@ -3004,7 +3488,7 @@ mod tests {
                     "row_bytes": fmt.row_bytes(),
                 }),
             };
-            Exl3Partial::validate_manifest(&exl3_partial_spec, fmt, EXL3_DEFAULT_MAX_ROWS).unwrap();
+            Exl3Partial::validate_manifest(&exl3_partial_spec, fmt, false, EXL3_DEFAULT_MAX_ROWS).unwrap();
         }
 
         for norm in [NormKind::Pre, NormKind::Post] {
@@ -3433,7 +3917,7 @@ mod tests {
     }
 
     #[test]
-    fn exl3_rot_partial_validates_7ptr_checked_abi_and_rejects_drifted_manifests() -> Result<()> {
+    fn exl3_rot_partial_validates_checked_abis_and_rejects_drifted_manifests() -> Result<()> {
         let make_entry = |format: PartialFormat| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
             let out_shape = format!(
@@ -3477,14 +3961,15 @@ mod tests {
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 20)?;
         library.cuda_set_device(0)?;
-        let entries: Vec<_> = PartialFormat::ALL.into_iter().map(&make_entry).collect();
+        let formats = [PartialFormat::ALL.as_slice(), &[PartialFormat::I6]].concat();
+        let entries: Vec<_> = formats.iter().copied().map(&make_entry).collect();
         fixture.register_programs(&library, &entries)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({
             "programs": entries
         }))?;
-        Exl3RotPartial::validate_exports(&programs, &PartialFormat::ALL)?;
-        for format in PartialFormat::ALL {
-            let bound = Exl3RotPartial::load(&programs, format)?;
+        for format in formats {
+            Exl3RotPartial::validate_export(&programs, format, false)?;
+            let bound = Exl3RotPartial::load(&programs, format, false)?;
             assert_eq!(bound.format(), format);
             assert_eq!(bound.max_region_rows(), 4096);
         }
@@ -3501,8 +3986,22 @@ mod tests {
             geometry: entry["geometry"].clone(),
         };
         assert_eq!(Exl3RotPartial::validate_entry(&spec_from(&base), &base)?, 4096);
+        let mut mean = make_entry(PartialFormat::I6);
+        mean["name"] = "ergo_exl3_rot_partial_i6_ref".into();
+        mean["op"] = "ergo_exl3_rot_partial_ref".into();
+        mean["geometry"]["reference"] = true.into();
+        mean["geometry"]["gain_offset"] = 6404.into();
+        mean["pointers"].as_array_mut().unwrap().insert(5, serde_json::json!({
+            "name": "q", "dtype": "bfloat16", "shape": "[local_experts,8192]", "role": "in"
+        }));
+        assert_eq!(Exl3RotPartial::validate_entry(&spec_from(&mean), &mean)?, 4096);
 
         let mutations: Vec<(&str, serde_json::Value)> = vec![
+            ("reference_off", { let mut v = mean.clone(); v["geometry"]["reference"] = false.into(); v }),
+            ("wrong_gain", { let mut v = mean.clone(); v["geometry"]["gain_offset"] = 6400.into(); v }),
+            ("wrong_q", { let mut v = mean.clone(); v["pointers"][5]["dtype"] = "float16".into(); v }),
+            ("missing_q", { let mut v = mean.clone(); v["pointers"].as_array_mut().unwrap().remove(5); v }),
+            ("wrong_op", { let mut v = mean.clone(); v["op"] = "ergo_exl3_rot_partial".into(); v }),
             ("6-ptr", { let mut v = base.clone(); v["pointers"].as_array_mut().unwrap().pop(); v }),
             ("fc2_fp16", { let mut v = base.clone(); v["geometry"]["fc2_dtype"] = "fp16".into(); v }),
             ("unrotated", { let mut v = base.clone(); v["geometry"]["rotated"] = false.into(); v }),
@@ -3519,6 +4018,297 @@ mod tests {
                 Exl3RotPartial::validate_entry(&spec_from(&mutated), &mutated).is_err(),
                 "expected refusal for mutation {label}"
             );
+        }
+        Ok(())
+    }
+
+    /// The RFC #573 PR5 manifest entries as SparkInfer `bdddd34e` declares them (record sizes
+    /// written out, not derived, so they cross-check `cuteafd_core::reply_ref`).
+    fn reply_reference_entries() -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let named = |names: &[&str]| names.iter().map(|n| json!({"name": n})).collect::<Vec<_>>();
+        let ints = |names: &[&str]| names.iter().map(|n| json!({"name": n, "type": "int32"})).collect::<Vec<_>>();
+        let partial = |name: &str, op: &str, pointers: &[&str], geometry: serde_json::Value| json!({
+            "name": name, "op": op, "pointers": named(pointers),
+            "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 4096, "geometry": geometry});
+        let combine = |name: &str, op: &str, pointers: &[&str], geometry: serde_json::Value| json!({
+            "name": name, "op": op, "pointers": named(pointers), "scalars": ints(&["ranks", "region_rows", "rows"]),
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 4096, "geometry": geometry});
+        let width: usize = 768;
+        let stride = (8 * width).max(width.div_ceil(1024) * 8192);
+        vec![
+            partial("ergo_exl3_partial_i8_ref", "ergo_exl3_partial_ref", EXL3_PARTIAL_REF_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i8", "rotated": false, "reference": true,
+                "row_bytes": 8592, "gain_offset": 8576})),
+            partial("ergo_exl3_partial_i6_ref", "ergo_exl3_partial_ref", EXL3_PARTIAL_REF_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i6", "rotated": false, "reference": true,
+                "row_bytes": 6416, "gain_offset": 6404})),
+            partial("ergo_exl3_partial_i6", "ergo_exl3_partial", EXL3_PARTIAL_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i6", "rotated": false, "reference": false,
+                "row_bytes": 6416, "gain_offset": null})),
+            combine("ergo_tp_combine_i8_ref", "ergo_tp_combine_ref", TP_COMBINE_REF_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i8", "eps": NORM_EPS, "reference": true,
+                "row_bytes": 8592, "gain_offset": 8576, "order": "ranks_first"})),
+            combine("ergo_tp_combine_i6_ref", "ergo_tp_combine_ref", TP_COMBINE_REF_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i6", "eps": NORM_EPS, "reference": true,
+                "row_bytes": 6416, "gain_offset": 6404, "order": "interleaved"})),
+            combine("ergo_tp_combine_i6", "ergo_tp_combine", TP_COMBINE_POINTERS, json!({
+                "width": 8192, "topk": 8, "format": "i6", "eps": NORM_EPS, "reference": false,
+                "row_bytes": 6416, "gain_offset": null, "order": "interleaved"})),
+            json!({"name": "ergo_tp_reply_ref_gather", "op": "reply_ref_gather",
+                "pointers": named(REPLY_REF_GATHER_POINTERS),
+                "scalars": ints(&["rows", "ranks", "layer", "layers", "cta_limit"]),
+                "scratch_bytes_at_capacity": {}, "capacity_rows": 4096,
+                "geometry": {"width": 8192, "topk": 8, "experts": 256, "max_rows": 4096, "max_ranks": 16,
+                    "max_ctas": 64, "host_layout": "rank_major", "staging_layout": "expert_rank"}}),
+            json!({"name": format!("ergo_exl3_down_{width}"), "op": "ergo_exl3_down",
+                "pointers": named(EXL3_DOWN_POINTERS), "scalars": ints(&["rows", "cta_limit"]),
+                "scratch_bytes_at_capacity": {"down_rotated": 256 * width * 2, "rotation_table": 16,
+                    "down_scales": width / 128 * 2, "partial": 256 * stride * 4, "down_accum": 256 * 8192 * 4},
+                "capacity_rows": 256,
+                "geometry": {"hidden": 8192, "width": width, "units": width / 128, "max_rows": 256,
+                    "codebook": "mul1", "multiplier": 0x83DC_D12D_u32, "bits": 4, "projections": ["down"],
+                    "payload_bytes": 8192 * width / 2, "arithmetic_route": "native_legacy_m16",
+                    "input_dtype": "f32", "output_dtype": "f32", "identity": false}}),
+        ]
+    }
+
+    #[test]
+    fn grouped_down_rejects_rank_tile_order_and_non_tp6_widths() {
+        let mut entry = reply_reference_entries().into_iter()
+            .find(|e| e["name"] == "ergo_exl3_down_768").unwrap();
+        entry["name"] = "ergo_exl3_down_grouped_768".into();
+        entry["op"] = "ergo_exl3_down_grouped".into();
+        assert!(validate_entry(&spec_from_entry(&entry), &entry).is_err());
+        entry["geometry"]["arithmetic_route"] = "native_legacy_m16_k16n16".into();
+        validate_entry(&spec_from_entry(&entry), &entry).unwrap();
+        entry["op"] = "ergo_exl3_down".into();
+        assert!(validate_entry(&spec_from_entry(&entry), &entry).is_err());
+        assert!(Exl3Down::program_name(512, ErgoSparkExl3Mode::Grouped).is_err());
+    }
+
+    #[test]
+    fn reply_reference_manifests_validate_and_refuse_drift_and_unexported_pairs() {
+        let entries = reply_reference_entries();
+        for entry in &entries {
+            validate_entry(&spec_from_entry(entry), entry)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", entry["name"]));
+        }
+        let by_name = |name: &str| entries.iter().find(|e| e["name"] == name).unwrap().clone();
+        let mutate = |name: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut entry = by_name(name);
+            edit(&mut entry);
+            entry
+        };
+        let drifted = [
+            ("i8 ref stride without trailer", mutate("ergo_exl3_partial_i8_ref", &|e| e["geometry"]["row_bytes"] = 8576.into())),
+            ("i8 ref gain missing", mutate("ergo_exl3_partial_i8_ref", &|e| e["geometry"]["gain_offset"] = serde_json::Value::Null)),
+            ("i6 ref gain offset", mutate("ergo_exl3_partial_i6_ref", &|e| e["geometry"]["gain_offset"] = 6400.into())),
+            ("i8 ref without q", mutate("ergo_exl3_partial_i8_ref", &|e| { e["pointers"].as_array_mut().unwrap().remove(5); })),
+            ("plain i6 flagged referenced", mutate("ergo_exl3_partial_i6", &|e| e["geometry"]["reference"] = true.into())),
+            ("plain i6 rotated", mutate("ergo_exl3_partial_i6", &|e| e["geometry"]["rotated"] = true.into())),
+            ("fp8 ref writer", mutate("ergo_exl3_partial_i8_ref", &|e| {
+                e["name"] = "ergo_exl3_partial_fp8_ref".into();
+                e["geometry"]["format"] = "fp8".into();
+            })),
+            ("i8 ref combine order", mutate("ergo_tp_combine_i8_ref", &|e| e["geometry"]["order"] = "interleaved".into())),
+            ("i8 ref combine plain abi", mutate("ergo_tp_combine_i8_ref", &|e| { e["pointers"].as_array_mut().unwrap().remove(5); })),
+            ("i6 combine reference unknown", mutate("ergo_tp_combine_i6", &|e| { e["geometry"].as_object_mut().unwrap().remove("reference"); })),
+            ("nvfp4 ref combine", mutate("ergo_tp_combine_i6_ref", &|e| {
+                e["name"] = "ergo_tp_combine_nvfp4_ref".into();
+                e["geometry"]["format"] = "nvfp4r".into();
+            })),
+            ("gather capacity", mutate("ergo_tp_reply_ref_gather", &|e| e["capacity_rows"] = 2048.into())),
+            ("gather ranks", mutate("ergo_tp_reply_ref_gather", &|e| e["geometry"]["max_ranks"] = 8.into())),
+            ("gather layout", mutate("ergo_tp_reply_ref_gather", &|e| e["geometry"]["host_layout"] = "layer_major".into())),
+            ("gather scalars", mutate("ergo_tp_reply_ref_gather", &|e| { e["scalars"].as_array_mut().unwrap().pop(); })),
+            ("dequant as down", mutate("ergo_exl3_down_768", &|e| e["geometry"]["identity"] = true.into())),
+            ("down scratch", mutate("ergo_exl3_down_768", &|e| e["scratch_bytes_at_capacity"]["partial"] = 4.into())),
+            ("down capacity", mutate("ergo_exl3_down_768", &|e| e["capacity_rows"] = 64.into())),
+            ("down width", mutate("ergo_exl3_down_768", &|e| {
+                e["name"] = "ergo_exl3_down_384".into();
+                e["geometry"]["width"] = 384.into();
+            })),
+        ];
+        for (label, entry) in drifted {
+            assert!(validate_entry(&spec_from_entry(&entry), &entry).is_err(), "expected refusal: {label}");
+        }
+
+        // PR5 exports referenced i8/i6 only; plain i6 exists, and MXFP4 experts write no i6.
+        for format in [PartialFormat::Bf16, PartialFormat::Nvfp4, PartialFormat::Fp8] {
+            assert!(Exl3Partial::program_name(format, true).is_err());
+            assert!(TpCombine::program_name(format, true).is_err());
+            assert!(format.record_bytes(true).is_err());
+        }
+        assert_eq!(Exl3Partial::program_name(PartialFormat::I6, false).unwrap(), "ergo_exl3_partial_i6");
+        assert_eq!(TpCombine::program_name(PartialFormat::I8, true).unwrap(), "ergo_tp_combine_i8_ref");
+        assert_eq!(PartialFormat::I8.record_bytes(true).unwrap(), 8592);
+        assert_eq!(PartialFormat::I8.record_bytes(false).unwrap(), 8576);
+        assert_eq!(PartialFormat::I6.record_bytes(true).unwrap(), 6416);
+        assert!(Mxfp4Partials::require_writable(PartialFormat::I6).is_err());
+
+        // One scratch set serves every width: each region is the largest over the widths.
+        let (offsets, total) = exl3_down_workspace(&[640, 768], 1).unwrap();
+        assert_eq!((offsets, total), ([0, 1536, 1792, 2048, 34816], 67584));
+        assert_eq!(exl3_down_workspace(&EXL3_WIDTHS, 1).unwrap(), exl3_down_workspace(&[4096], 1).unwrap());
+        assert!(exl3_down_workspace(&[], 1).is_err() && exl3_down_scratch_extents(384, 1).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reply_reference_bindings_launch_in_abi_order_and_refuse_mismatched_operands() -> anyhow::Result<()> {
+        use serde_json::json;
+        let entries = reply_reference_entries();
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        library.cuda_set_device(0)?;
+        fixture.register_programs(&library, &entries)?;
+        let ready = 0x0573_u32;
+        for index in 0..entries.len() {
+            fixture.register_reply(&library, index as u32, ready, b'r')?;
+        }
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        fixture.record_program_launches(&library)?;
+        let index = |name: &str| entries.iter().position(|e| e["name"] == name).unwrap() as u32;
+        // The first operand is real host memory carrying the fixture's ready word; the rest are
+        // distinct fake addresses (validated for extent and aliasing, never dereferenced).
+        let mut first = vec![0u128; 1 << 14];
+        first[0] = u128::from(ready);
+        let first_ptr = first.as_mut_ptr();
+        let head = |bytes: usize| Buffer { ptr: first_ptr.cast(), bytes, device_id: 0, flags: 0 };
+        let mut next = 0x1000_0000usize;
+        let mut fake = |bytes: usize| {
+            let b = buf(next, bytes);
+            next += bytes.next_multiple_of(1 << 20);
+            b
+        };
+        let last = |library: &crate::NativeLibrary| fixture.program_launches(library).map(|l| l.last().cloned());
+        let null = std::ptr::null_mut();
+
+        // Writers.
+        assert!(Exl3Partial::load(&programs, PartialFormat::Fp8, true, 4096).is_err());
+        let writer = Exl3Partial::load(&programs, PartialFormat::I8, true, 4096)?;
+        assert_eq!(writer.record_bytes(), 8592);
+        let (rows, local) = (2, 4);
+        let mut batch = Exl3PartialBatch {
+            region_rows: rows, rows, local_experts: local,
+            fc2: head(rows * TOPK * HIDDEN * 4), svh: fake(local * HIDDEN * 2), ids: fake(rows * TOPK * 4),
+            expert_map: fake(EXPERTS * 4), row_map: fake(rows * 4), q: Some(fake(local * HIDDEN * 2)),
+            out: fake(rows * TOPK * 8592),
+        };
+        // SAFETY: fixture launch; it reads only the ready word of the first operand.
+        unsafe { writer.launch(&batch, null)? };
+        let launch = last(&library)?.unwrap();
+        assert_eq!(launch.index, index("ergo_exl3_partial_i8_ref"));
+        assert_eq!(launch.ptrs, [batch.fc2, batch.svh, batch.ids, batch.expert_map, batch.row_map,
+            batch.q.unwrap(), batch.out].map(|b| b.ptr as usize));
+        assert_eq!(launch.scalars, [2, 2, 4, 256]);
+        let short = Exl3PartialBatch { out: Buffer { bytes: rows * TOPK * 8576, ..batch.out }, ..batch };
+        // SAFETY: refused before any launch.
+        assert!(unsafe { writer.launch(&short, null) }.is_err(), "the 16-byte trailer is part of the extent");
+        batch.q = None;
+        let error = unsafe { writer.launch(&batch, null) }.unwrap_err();
+        assert!(error.to_string().contains("needs its direction table"), "{error:#}");
+        let plain = Exl3Partial::load(&programs, PartialFormat::I6, false, 4096)?;
+        assert!(!plain.reference() && plain.record_bytes() == 6416);
+        unsafe { plain.launch(&batch, null)? };
+        assert_eq!(last(&library)?.unwrap().ptrs.len(), 6);
+        batch.q = Some(fake(local * HIDDEN * 2));
+        let error = unsafe { plain.launch(&batch, null) }.unwrap_err();
+        assert!(error.to_string().contains("takes no direction table"), "{error:#}");
+
+        // Combines: eager only, staging exactly for the referenced form.
+        assert!(TpCombine::load(&programs, PartialFormat::Nvfp4, true).is_err());
+        let mut combine = TpCombine::load(&programs, PartialFormat::I6, true)?;
+        assert_eq!(combine.missing_live().as_deref(), Some("ergo_tp_combine_i6_ref_live"));
+        assert!(combine.bind_live().unwrap_err().to_string().contains("runs eagerly"));
+        let ranks = 2;
+        let mut batch = TpCombineBatch {
+            ranks, region_rows: rows, rows,
+            rank_regions: head(ranks * 8), row_map: fake(rows * 4), ids: fake(rows * TOPK * 4),
+            weights: fake(rows * TOPK * 4), scale: fake(EXPERTS * HIDDEN * 4),
+            staging: Some(fake(EXPERTS * ranks * HIDDEN * 2)), out: fake(rows * HIDDEN * 2),
+        };
+        unsafe { combine.launch(&batch, null)? };
+        let launch = last(&library)?.unwrap();
+        assert_eq!(launch.index, index("ergo_tp_combine_i6_ref"));
+        assert_eq!(launch.ptrs, [batch.rank_regions, batch.row_map, batch.ids, batch.weights, batch.scale,
+            batch.staging.unwrap(), batch.out].map(|b| b.ptr as usize));
+        assert_eq!(launch.scalars, [2, 2, 2]);
+        let live = 1u32;
+        let error = unsafe { combine.launch_live(&batch, &live, null) }.unwrap_err();
+        assert!(error.to_string().contains("runs eagerly"), "{error:#}");
+        let small = TpCombineBatch { staging: Some(Buffer { bytes: EXPERTS * HIDDEN * 2, ..batch.staging.unwrap() }), ..batch };
+        assert!(unsafe { combine.launch(&small, null) }.is_err(), "staging covers every rank");
+        batch.staging = None;
+        let error = unsafe { combine.launch(&batch, null) }.unwrap_err();
+        assert!(error.to_string().contains("needs its staging slot"), "{error:#}");
+        let mut plain = TpCombine::load(&programs, PartialFormat::I6, false)?;
+        assert!(plain.bind_live().is_err());
+        unsafe { plain.launch(&batch, null)? };
+        assert_eq!(last(&library)?.unwrap().index, index("ergo_tp_combine_i6"));
+        batch.staging = Some(fake(EXPERTS * ranks * HIDDEN * 2));
+        assert!(unsafe { plain.launch(&batch, null) }.unwrap_err().to_string().contains("takes no staging slot"));
+
+        // Gather: the kernel's guards, refused before launch; mapped host table admitted.
+        let gather = ReplyRefGather::load(&programs)?;
+        assert_eq!(gather.max_rows(), 4096);
+        let (ranks, layers) = (2, 3);
+        let ok = ReplyRefGatherBatch {
+            rows: 5, ranks, layer: 2, layers, cta_limit: 64,
+            host: Buffer { flags: crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST,
+                ..head(ReplyRefGather::host_bytes(ranks, layers)?) },
+            ids: fake(5 * TOPK * 4), staging: fake(ReplyRefGather::staging_bytes(ranks)?),
+        };
+        unsafe { gather.launch(&ok, null)? };
+        let launch = last(&library)?.unwrap();
+        assert_eq!(launch.index, index("ergo_tp_reply_ref_gather"));
+        assert_eq!(launch.ptrs, [ok.host, ok.ids, ok.staging].map(|b| b.ptr as usize));
+        assert_eq!(launch.scalars, [5, 2, 2, 3, 64]);
+        for (label, bad) in [
+            ("rows 0", ReplyRefGatherBatch { rows: 0, ..ok }),
+            ("rows over capacity", ReplyRefGatherBatch { rows: 4097, ids: fake(4097 * TOPK * 4), ..ok }),
+            ("ranks 0", ReplyRefGatherBatch { ranks: 0, ..ok }),
+            ("ranks 17", ReplyRefGatherBatch { ranks: 17, ..ok }),
+            ("layer past the table", ReplyRefGatherBatch { layer: 3, ..ok }),
+            ("cta 0", ReplyRefGatherBatch { cta_limit: 0, ..ok }),
+            ("cta 65", ReplyRefGatherBatch { cta_limit: 65, ..ok }),
+            ("short staging", ReplyRefGatherBatch { staging: Buffer { bytes: EXPERTS * HIDDEN * 2, ..ok.staging }, ..ok }),
+            ("short host", ReplyRefGatherBatch { host: Buffer { bytes: ReplyRefGather::host_bytes(ranks, 2)?, ..ok.host }, ..ok }),
+        ] {
+            assert!(unsafe { gather.launch(&bad, null) }.is_err(), "expected refusal: {label}");
+        }
+
+        // Down: one expert per launch, scratch from the shared workspace helper.
+        assert!(Exl3Down::load(&programs, 640, ErgoSparkExl3Mode::Rank).is_err(), "not exported in this manifest");
+        assert!(Exl3Down::load(&programs, 768, ErgoSparkExl3Mode::Grouped).is_err());
+        let down = Exl3Down::load(&programs, 768, ErgoSparkExl3Mode::Rank)?;
+        assert_eq!((down.width(), down.max_rows()), (768, 256));
+        let (offsets, total) = exl3_down_workspace(&[640, 768], 1)?;
+        let scratch = fake(total);
+        let extents = exl3_down_scratch_extents(768, 1)?;
+        let region = |i: usize| Buffer { ptr: (scratch.ptr as usize + offsets[i]) as *mut c_void, bytes: extents[i], ..scratch };
+        let ok = Exl3DownBatch {
+            rows: 1, cta_limit: 48, x: head(768 * 4), down_trellis: fake(HIDDEN * 768 / 2),
+            down_suh: fake(768 * 2), down_svh: fake(HIDDEN * 2),
+            down_rotated: region(0), rotation_table: region(1), down_scales: region(2), partial: region(3),
+            down_accum: region(4), output: fake(HIDDEN * 4),
+        };
+        unsafe { down.launch(&ok, null)? };
+        let launch = last(&library)?.unwrap();
+        assert_eq!(launch.index, index("ergo_exl3_down_768"));
+        assert_eq!(launch.ptrs.len(), 10);
+        assert_eq!(launch.scalars, [1, 48]);
+        for (label, bad) in [
+            ("rows 0", Exl3DownBatch { rows: 0, ..ok }),
+            ("rows over capacity", Exl3DownBatch { rows: 257, ..ok }),
+            ("cta 0", Exl3DownBatch { cta_limit: 0, ..ok }),
+            ("short x", Exl3DownBatch { x: head(767 * 4), ..ok }),
+            ("aliased scratch", Exl3DownBatch { partial: region(4), ..ok }),
+        ] {
+            assert!(unsafe { down.launch(&bad, null) }.is_err(), "expected refusal: {label}");
         }
         Ok(())
     }

@@ -132,9 +132,20 @@ def test_build_scripts_pass_the_isa_list_to_cargo_and_cmake():
     assert 'lib-variants' in wip.split('native_items=(')[1].split(')')[0]
 
 
+def _wip_build_key_inputs_body(wip):
+    start = wip.index('wip_print_build_key_inputs() {')
+    body = wip[start:wip.index('\n}\n', start)]
+    call_start = wip.index('wip_build_key="$(')
+    call = wip[call_start:wip.index('\n  )"', call_start)]
+    normalized_call = ' '.join(call.split())
+    assert 'wip_print_build_key_inputs ' in normalized_call
+    assert '| sha256sum' in normalized_call
+    return body
+
+
 def test_wip_build_key_and_staging_carry_the_variants():
     wip = (ROOT / 'wip.sh').read_text()
-    key = wip[wip.index('wip_build_key="$('):wip.index('} | sha256sum', wip.index('wip_build_key="$('))]
+    key = _wip_build_key_inputs_body(wip)
     assert 'host-isa coordinator' in key
     for path in ('scripts/lib/release-common.sh', 'scripts/launch/run-family.sh'):
         text = (ROOT / path).read_text()
@@ -157,7 +168,7 @@ def test_cmake_knows_each_isa_and_keeps_fp_contraction_off():
 
 def test_wip_cargo_features_are_allowlisted_keyed_and_reach_cargo():
     wip = (ROOT / 'wip.sh').read_text()
-    key = wip[wip.index('wip_build_key="$('):wip.index('} | sha256sum', wip.index('wip_build_key="$('))]
+    key = _wip_build_key_inputs_body(wip)
     assert 'CARGO_FEATURES; do' in key
     assert 'expected jemalloc or dev-* features' in wip
     assert '-e "CUTEAFD_WIP_CARGO_FEATURES=${wip_cargo_features:-}"' in wip

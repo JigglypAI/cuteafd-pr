@@ -68,6 +68,8 @@ DEFAULT_PLAN_TIMEOUT = 420
 DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
 WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
+CLOSED_ITEM_STATUSES = frozenset({'done', 'closed', 'cancelled'})
+_BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:/|$)')
 _JOB_SCRIPT_EXTENSIONS = host_agent._JOB_SCRIPT_EXTENSIONS
 _JOB_SCRIPT_MAX_BYTES = host_agent._JOB_SCRIPT_MAX_BYTES
 _JOB_SCRIPT_MAX_FILES = host_agent._JOB_SCRIPT_MAX_FILES
@@ -181,6 +183,16 @@ class PeerswarmLiveness:
     worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
+    closed_item_ids: set[int] = field(default_factory=set)
+    item_owner_by_id: dict[int, str] = field(default_factory=dict)
+    item_last_job_end_ts: dict[int, float] = field(default_factory=dict)
+    item_unparseable_job_ts: set[int] = field(default_factory=set)
+    itemless_live_peers: set[str] = field(default_factory=set)
+    itemless_live_unknown_owner: bool = False
+    has_job_item_id: bool = False
+    has_job_finished_at: bool = False
+    job_task_attribution: dict[str, dict[str, set]] = field(default_factory=dict)
+    job_path_attribution: dict[str, dict[str, set]] = field(default_factory=dict)
 
 
 def validate_session_id(raw: str | None) -> str | None:
@@ -955,15 +967,47 @@ def load_peerswarm_liveness(
         job_select = ['id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status']
         has_peer_id = 'peer_id' in job_cols
         has_item_id = 'item_id' in job_cols
-        if has_peer_id:
-            job_select.append('peer_id')
-        if has_item_id:
-            job_select.append('item_id')
+        has_finished_at = 'finished_at' in job_cols
+        has_last_checked_at = 'last_checked_at' in job_cols
+        liveness.has_job_item_id = has_item_id
+        liveness.has_job_finished_at = has_finished_at
+        for opt_col, present in (
+            ('peer_id', has_peer_id), ('item_id', has_item_id),
+            ('finished_at', has_finished_at), ('last_checked_at', has_last_checked_at),
+        ):
+            if present:
+                job_select.append(opt_col)
         all_jobs_by_id: dict[int, dict] = {}
         try:
             rows = conn.execute(f'SELECT {", ".join(job_select)} FROM jobs').fetchall()
         except sqlite3.Error as error:
             raise LivenessError(f'failed querying jobs table: {error}') from error
+
+        def _record_job_builds_attr(path_or_cmd: str, item_id_val: int, peer_val: str, *, is_path: bool) -> None:
+            if not path_or_cmd:
+                return
+            if is_path:
+                matches = _BUILDS_TASK_PATH_RE.findall(path_or_cmd)
+                task_name = matches[-1] if matches else ''
+                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
+                    tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
+                    tb['item_ids'].add(item_id_val)
+                    if peer_val:
+                        tb['owners'].add(peer_val.strip().lower())
+                    for pkey in _normalized_abs_path_keys(path_or_cmd):
+                        pb = liveness.job_path_attribution.setdefault(pkey, {'item_ids': set(), 'owners': set()})
+                        pb['item_ids'].add(item_id_val)
+                        if peer_val:
+                            pb['owners'].add(peer_val.strip().lower())
+            else:
+                for task_name in _BUILDS_TASK_PATH_RE.findall(path_or_cmd):
+                    if task_name in host_agent.PROTECTED_BUILD_STORES or task_name.startswith('wip-'):
+                        continue
+                    tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
+                    tb['item_ids'].add(item_id_val)
+                    if peer_val:
+                        tb['owners'].add(peer_val.strip().lower())
+
         for row in rows:
             rec_j = dict(zip(job_select, row))
             jid = int(rec_j['id'])
@@ -980,13 +1024,35 @@ def load_peerswarm_liveness(
                 'id': jid, 'name': jname, 'host': jhost, 'workdir': jworkdir,
                 'command': jcmd, 'status': jstatus, 'peer_id': jpeer, 'item_id': jitem_id,
             }
+            if jitem_id is not None:
+                _record_job_builds_attr(jworkdir, jitem_id, jpeer, is_path=True)
+                _record_job_builds_attr(jcmd, jitem_id, jpeer, is_path=False)
             if jstatus not in ('running', 'staging', 'dispatching', 'queued'):
+                if jitem_id is not None and has_finished_at:
+                    raw_end = rec_j.get('finished_at') or (rec_j.get('last_checked_at') if has_last_checked_at else None)
+                    if raw_end is None or not str(raw_end).strip():
+                        liveness.item_unparseable_job_ts.add(jitem_id)
+                    else:
+                        try:
+                            end_ts = host_agent._parse_utc(str(raw_end)).timestamp()
+                        except ValueError:
+                            liveness.item_unparseable_job_ts.add(jitem_id)
+                        else:
+                            prev = liveness.item_last_job_end_ts.get(jitem_id)
+                            if prev is None or end_ts > prev:
+                                liveness.item_last_job_end_ts[jitem_id] = end_ts
                 continue
             if jid in excluded_job_ids:
                 continue
             liveness.active_jobs_count += 1
             if jitem_id is not None:
                 liveness.active_item_ids.add(jitem_id)
+            else:
+                peer_norm = jpeer.strip().lower()
+                if peer_norm:
+                    liveness.itemless_live_peers.add(peer_norm)
+                else:
+                    liveness.itemless_live_unknown_owner = True
             if jworkdir:
                 liveness.active_job_workdirs.add(jworkdir)
             try:
@@ -1104,7 +1170,7 @@ def load_peerswarm_liveness(
 
         # 2. Active resource tickets (held AND queued).
         t_cols = ['seq', 'resources_json', 'exclusive', 'state', 'owner', 'command']
-        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id']
+        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id', 'item_id']
         present_opt = [c for c in opt_t_cols if c in ticket_cols]
         query_cols = t_cols + present_opt
         try:
@@ -1198,7 +1264,18 @@ def load_peerswarm_liveness(
                         linked_jobs.append(linked)
             ticket_workdir = next((lj['workdir'] for lj in linked_jobs if lj.get('workdir')), '')
             effective_ticket_workdir = ticket_workdir or str(inventory.repo_root)
-            ticket_item_id = next((lj['item_id'] for lj in linked_jobs if lj.get('item_id') is not None), None)
+            ticket_item_id = _parse_positive_item_id(rec.get('item_id'))
+            if ticket_item_id is None:
+                ticket_item_id = next((lj['item_id'] for lj in linked_jobs if lj.get('item_id') is not None), None)
+            if ticket_item_id is not None:
+                liveness.active_item_ids.add(ticket_item_id)
+            else:
+                t_peer = next((lj['peer_id'] for lj in linked_jobs if lj.get('peer_id')), '') or owner
+                t_peer_norm = t_peer.strip().lower()
+                if t_peer_norm:
+                    liveness.itemless_live_peers.add(t_peer_norm)
+                else:
+                    liveness.itemless_live_unknown_owner = True
             first_linked = linked_jobs[0] if linked_jobs else None
             remote_exec_host, remote_exec_inner = _extract_remote_exec_host_and_inner(
                 command, inventory.coordinator_host,
@@ -1325,18 +1402,25 @@ def load_peerswarm_liveness(
                 raise LivenessError(
                     f'PeerSwarm items table missing required columns {sorted(req_i - icols)}: {db_path}'
                 )
+            has_owner_peer = 'owner_peer' in icols
+            i_select = 'id, status, worktree_path, branch' + (', owner_peer' if has_owner_peer else '')
             try:
-                i_rows = conn.execute(
-                    "SELECT id, worktree_path, branch FROM items WHERE status NOT IN ('done', 'cancelled')"
-                ).fetchall()
+                i_rows = conn.execute(f'SELECT {i_select} FROM items').fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying items table: {error}') from error
-            for iid, wp, br in i_rows:
+            for row in i_rows:
+                iid, istatus, wp, br = row[0], row[1], row[2], row[3]
+                iid_int = int(iid)
+                if has_owner_peer and row[4] and str(row[4]).strip():
+                    liveness.item_owner_by_id[iid_int] = str(row[4]).strip().lower()
+                if str(istatus or '').strip().lower() in CLOSED_ITEM_STATUSES:
+                    liveness.closed_item_ids.add(iid_int)
+                    continue
                 paths = [str(wp)] if wp else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
                     liveness.global_active_refs.append({
-                        'label': f'active_item:#{iid}', 'paths': paths, 'tokens': tokens, 'text': '',
+                        'label': f'active_item:#{iid_int}', 'paths': paths, 'tokens': tokens, 'text': '',
                     })
 
         if 'merges' in tables:
@@ -1870,6 +1954,207 @@ def _resolve_worktree_item_id(
     return None
 
 
+def _parse_superseded_by(raw: object, default_instance: str) -> dict | None:
+    """Parse #829 superseded_by ({wip_instance, slot, revision} dict or string form)."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        slot = str(raw.get('slot') or '').strip()
+        inst_raw = raw.get('wip_instance') if 'wip_instance' in raw else raw.get('instance')
+        inst = str(inst_raw or '').strip()
+        rev = str(raw.get('revision') or '').strip() or None
+        if not slot:
+            return {'valid': False}
+        return {'valid': True, 'wip_instance': inst, 'slot': slot, 'revision': rev}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if ':' in text:
+            inst, slot = (p.strip() for p in text.split(':', 1))
+        else:
+            inst, slot = default_instance, text
+        if not slot:
+            return {'valid': False}
+        return {'valid': True, 'wip_instance': inst, 'slot': slot, 'revision': None}
+    return {'valid': False}
+
+
+def _read_wip_slot_records(cache_root: Path) -> list[tuple[Path, float, dict]]:
+    """Read & validate all ROOT/wip-slots/**/*.json files (fail closed on symlink/unreadable/bad JSON)."""
+    slots_dir = cache_root / 'wip-slots'
+    try:
+        st_slots = os.lstat(slots_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise LivenessError(f'cannot stat wip-slots directory ({slots_dir}): {error}') from error
+    if not stat.S_ISDIR(st_slots.st_mode):
+        raise LivenessError(f'wip-slots is not a real directory (symlink or non-dir): {slots_dir}')
+    try:
+        entries = sorted(slots_dir.iterdir())
+    except OSError as error:
+        raise LivenessError(f'cannot read wip-slots directory ({slots_dir}): {error}') from error
+    json_files: list[Path] = []
+    for entry in entries:
+        try:
+            est = os.lstat(entry)
+        except OSError as error:
+            raise LivenessError(f'cannot stat wip-slots entry ({entry}): {error}') from error
+        if stat.S_ISLNK(est.st_mode):
+            raise LivenessError(f'refusing symlink inside wip-slots ({entry})')
+        if stat.S_ISREG(est.st_mode) and entry.suffix == '.json':
+            json_files.append(entry)
+        elif stat.S_ISDIR(est.st_mode):
+            try:
+                sub_entries = sorted(entry.iterdir())
+            except OSError as error:
+                raise LivenessError(f'cannot read wip-slots subdirectory ({entry}): {error}') from error
+            for sub in sub_entries:
+                try:
+                    sst = os.lstat(sub)
+                except OSError as error:
+                    raise LivenessError(f'cannot stat wip-slots file ({sub}): {error}') from error
+                if stat.S_ISLNK(sst.st_mode):
+                    raise LivenessError(f'refusing symlink inside wip-slots ({sub})')
+                if stat.S_ISREG(sst.st_mode) and sub.suffix == '.json':
+                    json_files.append(sub)
+    records: list[tuple[Path, float, dict]] = []
+    for path in json_files:
+        try:
+            st = path.lstat()
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise LivenessError(f'unreadable or malformed wip-slots file ({path}): {error}') from error
+        if not isinstance(data, dict):
+            raise LivenessError(f'wip-slots file root must be a JSON object ({path})')
+        records.append((path, st.st_mtime, data))
+    return records
+
+
+def _build_item_policy_payload(liveness: PeerswarmLiveness) -> dict:
+    return {
+        'has_job_item_id': liveness.has_job_item_id,
+        'has_job_finished_at': liveness.has_job_finished_at,
+        'active_item_ids': sorted(liveness.active_item_ids),
+        'closed_item_ids': sorted(liveness.closed_item_ids),
+        'item_last_job_end_ts': {str(k): v for k, v in liveness.item_last_job_end_ts.items()},
+        'item_unparseable_job_ts': sorted(liveness.item_unparseable_job_ts),
+        'item_owner_by_id': {str(k): v for k, v in liveness.item_owner_by_id.items()},
+        'itemless_live_peers': sorted(liveness.itemless_live_peers),
+        'itemless_live_unknown_owner': liveness.itemless_live_unknown_owner,
+    }
+
+
+def _build_superseded_and_source_payload(
+    wip_records: list[tuple[Path, float, dict]],
+    liveness: PeerswarmLiveness,
+    active_refs: list[dict],
+    *,
+    now_ts: float,
+    ignore_workdirs: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict, list[dict], dict]:
+    """Evaluate simple Review #3045 policy for superseded WIP slots and build source-checkout attribution."""
+    item_policy = _build_item_policy_payload(liveness)
+    norm_wt = _build_worktree_item_map(liveness.worktree_item_ids.items()) if liveness.worktree_item_ids else {}
+    norm_ign = {k for iw in ignore_workdirs if iw for k in _normalized_abs_path_keys(iw)}
+    norm_act_wd = {k for w in liveness.active_job_workdirs if w and not (_normalized_abs_path_keys(w) & norm_ign) for k in _normalized_abs_path_keys(w)}
+    live_br_refs = [r for r in active_refs if not str(r.get('label') or '').startswith(('active_item:#', 'active_review:#', 'active_merge:#'))]
+
+    task_attr = {k: {'item_ids': set(v['item_ids']), 'owners': set(v['owners'])} for k, v in liveness.job_task_attribution.items()}
+    path_attr = {k: {'item_ids': set(v['item_ids']), 'owners': set(v['owners'])} for k, v in liveness.job_path_attribution.items()}
+    slot_attr: dict[str, dict] = {}
+    merged_sup: dict[tuple[str, str], dict] = {}
+    sup_graph: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _add_attr(bucket_map: dict, key: str, iid: int, owners: set[str]) -> None:
+        b = bucket_map.setdefault(key, {'item_ids': set(), 'owners': set()})
+        b['item_ids'].add(iid)
+        b['owners'].update(owners)
+
+    for _path, _mtime, data in wip_records:
+        inst, slot = str(data.get('wip_instance') or '').strip(), str(data.get('slot') or '').strip()
+        if not slot:
+            continue
+        raw_item = data.get('item_id')
+        has_exp = raw_item is not None and (not isinstance(raw_item, str) or raw_item.strip() != '')
+        item_id = _parse_positive_item_id(raw_item) if has_exp else None
+        wd_sets: list[set[str]] = []
+        slot_act = ''
+        for k in ('workdir', 'worktree', 'worktree_path'):
+            if isinstance(v := data.get(k), str) and v.strip():
+                wkeys = _normalized_abs_path_keys(v.strip())
+                wd_sets.append(wkeys)
+                if not (wkeys & norm_ign) and (wkeys & norm_act_wd):
+                    slot_act = f'active_workdir:{v.strip()}'
+        if not has_exp and norm_wt and wd_sets:
+            item_id = _resolve_worktree_item_id(wd_sets, norm_wt, norm_ign)
+        owners = {o.strip().lower() for o in (data.get('owner'), liveness.item_owner_by_id.get(item_id) if item_id is not None else None) if isinstance(o, str) and o.strip()}
+        sa = slot_attr.setdefault(f'{inst}:{slot}', {'item_id': item_id, 'owners': set()})
+        sa['item_id'] = sa['item_id'] if sa['item_id'] is not None else item_id
+        sa['owners'].update(owners)
+        if item_id is not None:
+            if tname := str(data.get('task') or '').strip():
+                _add_attr(task_attr, tname, item_id, owners)
+            for pkey in (pk for ws in wd_sets for pk in ws):
+                matches = _BUILDS_TASK_PATH_RE.findall(pkey)
+                task_name = matches[-1] if matches else ''
+                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
+                    _add_attr(task_attr, task_name, item_id, owners)
+                    _add_attr(path_attr, pkey, item_id, owners)
+        parsed_sb = _parse_superseded_by(data.get('superseded_by'), inst)
+        if parsed_sb is None:
+            continue
+        br = str(data.get('branch') or '').strip()
+        if not slot_act and br and br.lower() not in _WIP_TOKEN_NOISE:
+            if hits := host_agent._active_ref_reasons(live_br_refs, tokens=(br,)):
+                slot_act = hits[0]
+        pair = (inst, slot)
+        if ex := merged_sup.get(pair):
+            if ex['superseded_by'] != parsed_sb or (ex['item_id'] is not None and item_id is not None and ex['item_id'] != item_id):
+                ex['conflict'] = True
+            ex['item_id'] = ex['item_id'] if ex['item_id'] is not None else item_id
+            ex['owners'].update(owners)
+            ex['slot_active_reason'] = ex['slot_active_reason'] or slot_act
+        else:
+            merged_sup[pair] = {'wip_instance': inst, 'slot': slot, 'item_id': item_id, 'owners': set(owners),
+                                'superseded_by': parsed_sb, 'conflict': False, 'slot_active_reason': slot_act}
+        if parsed_sb.get('valid'):
+            sup_graph[pair] = (parsed_sb['wip_instance'], parsed_sb['slot'])
+
+    superseded_list: list[dict] = []
+    for pair, rec in sorted(merged_sup.items()):
+        sb = rec['superseded_by']
+        has_cycle = False
+        if sb.get('valid'):
+            seen, cur = {pair}, sup_graph.get(pair)
+            for _ in range(16):
+                if cur is None:
+                    break
+                if cur in seen:
+                    has_cycle = True
+                    break
+                seen.add(cur)
+                cur = sup_graph.get(cur)
+        if rec['conflict'] or not sb.get('valid') or has_cycle:
+            msg = 'conflicting wip-slots metadata' if rec['conflict'] else ('malformed superseded_by' if not sb.get('valid') else 'superseded_by cycle')
+            elig, istate, preason, hprot = False, '', f'protected: {msg}', False
+        else:
+            elig, istate, preason, hprot = host_agent._evaluate_simple_item_policy(rec['item_id'], rec['owners'], item_policy, now_ts)
+        superseded_list.append({
+            'wip_instance': rec['wip_instance'], 'slot': rec['slot'], 'item_id': rec['item_id'], 'owners': sorted(rec['owners']),
+            'superseded_by': {'wip_instance': sb['wip_instance'], 'slot': sb['slot'], 'revision': sb.get('revision')} if sb.get('valid') else None,
+            'policy_eligible': elig, 'item_state': istate, 'protect_reason': preason, 'hard_protect': hprot,
+            'slot_active_reason': rec['slot_active_reason'],
+        })
+    src_attr = {
+        'task_attribution': {k: {'item_ids': sorted(v['item_ids']), 'owners': sorted(v['owners'])} for k, v in task_attr.items() if v['item_ids']},
+        'path_attribution': {k: {'item_ids': sorted(v['item_ids']), 'owners': sorted(v['owners'])} for k, v in path_attr.items() if v['item_ids']},
+        'slot_attribution': {k: {'item_id': v['item_id'], 'owners': sorted(v['owners'])} for k, v in slot_attr.items() if v['item_id'] is not None},
+    }
+    return item_policy, superseded_list, src_attr
+
+
 def _load_wip_slots_state(
     cache_root: Path,
     cutoff: float,
@@ -1881,6 +2166,7 @@ def _load_wip_slots_state(
     active_workdirs: set[str] | frozenset[str] = frozenset(),
     ignore_workdirs: set[str] | frozenset[str] = frozenset(),
     worktree_item_ids: Mapping[str, int | None] | None = None,
+    wip_records: list[tuple[Path, float, dict]] | None = None,
 ) -> tuple[dict[str, list[str]], set[str], set[str], dict[str, list[int]]]:
     """Inspect ROOT/wip-slots (fail closed on unreadable dir or malformed JSON: I5).
 
@@ -1922,54 +2208,12 @@ def _load_wip_slots_state(
             if w_cands & norm_ignored_workdirs:
                 continue
             norm_active_workdirs.update(w_cands)
-    slots_dir = cache_root / 'wip-slots'
-    try:
-        st_slots = os.lstat(slots_dir)
-    except FileNotFoundError:
+
+    records = _read_wip_slot_records(cache_root) if wip_records is None else wip_records
+    if not records:
         return slots_map, recent_instances, active_instances, {}
-    except OSError as error:
-        raise LivenessError(f'cannot stat wip-slots directory ({slots_dir}): {error}') from error
-    if not stat.S_ISDIR(st_slots.st_mode):
-        raise LivenessError(f'wip-slots is not a real directory (symlink or non-dir): {slots_dir}')
 
-    json_files: list[Path] = []
-    try:
-        entries = sorted(slots_dir.iterdir())
-    except OSError as error:
-        raise LivenessError(f'cannot read wip-slots directory ({slots_dir}): {error}') from error
-
-    for entry in entries:
-        try:
-            est = os.lstat(entry)
-        except OSError as error:
-            raise LivenessError(f'cannot stat wip-slots entry ({entry}): {error}') from error
-        if stat.S_ISLNK(est.st_mode):
-            raise LivenessError(f'refusing symlink inside wip-slots ({entry})')
-        if stat.S_ISREG(est.st_mode) and entry.suffix == '.json':
-            json_files.append(entry)
-        elif stat.S_ISDIR(est.st_mode):
-            try:
-                sub_entries = sorted(entry.iterdir())
-            except OSError as error:
-                raise LivenessError(f'cannot read wip-slots subdirectory ({entry}): {error}') from error
-            for sub in sub_entries:
-                try:
-                    sst = os.lstat(sub)
-                except OSError as error:
-                    raise LivenessError(f'cannot stat wip-slots file ({sub}): {error}') from error
-                if stat.S_ISLNK(sst.st_mode):
-                    raise LivenessError(f'refusing symlink inside wip-slots ({sub})')
-                if stat.S_ISREG(sst.st_mode) and sub.suffix == '.json':
-                    json_files.append(sub)
-
-    for path in json_files:
-        try:
-            st = path.lstat()
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, UnicodeDecodeError, ValueError) as error:
-            raise LivenessError(f'unreadable or malformed wip-slots file ({path}): {error}') from error
-        if not isinstance(data, dict):
-            raise LivenessError(f'wip-slots file root must be a JSON object ({path})')
+    for _path, mtime, data in records:
         inst = str(data.get('wip_instance') or '').strip()
         slot = str(data.get('slot') or '').strip()
         if not inst:
@@ -1978,7 +2222,7 @@ def _load_wip_slots_state(
             slots_map.setdefault(inst, [])
             if slot not in slots_map[inst]:
                 slots_map[inst].append(slot)
-        if st.st_mtime >= slot_recent_cutoff:
+        if mtime >= slot_recent_cutoff:
             recent_instances.add(inst)
         raw_slot_item = data.get('item_id')
         has_explicit_item = (
@@ -2018,12 +2262,19 @@ def _load_wip_slots_state(
         else:
             unattributed_instances.add(inst)
         branch_val = str(data.get('branch') or '').strip()
-        if (
-            branch_val
-            and branch_val.lower() not in _WIP_TOKEN_NOISE
-            and host_agent._active_ref_reasons(active_refs, tokens=(branch_val,))
-        ):
-            active_instances.add(inst)
+        if branch_val and branch_val.lower() not in _WIP_TOKEN_NOISE:
+            has_sup = data.get('superseded_by') is not None
+            branch_refs = (
+                [
+                    r for r in active_refs
+                    if str(r.get('label') or '') != f'active_item:#{slot_item_int}'
+                    and not str(r.get('label') or '').startswith(('active_review:#', 'active_merge:#'))
+                ]
+                if (has_sup and slot_item_int is not None)
+                else active_refs
+            )
+            if host_agent._active_ref_reasons(branch_refs, tokens=(branch_val,)):
+                active_instances.add(inst)
 
     pin_rels = {str(p.get('rel', '')) for p in coordinator_pins}
     for inst, s_list in slots_map.items():
@@ -3097,7 +3348,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                             'wip_liveness_incomplete', 'container_removed_this_run',
-                            'active_script_scan_incomplete',
+                            'active_script_scan_incomplete', 'protected:',
+                            'locked by active wip-cards',
                         ))
                         for r in rs
                     ):
@@ -3435,6 +3687,7 @@ def run_multihost_gc(
     all_active_refs = list(liveness.global_active_refs)
     for h_refs in liveness.active_refs_by_host.values():
         all_active_refs.extend(h_refs)
+    wip_slot_records = _read_wip_slot_records(cache_root)
     wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids = _load_wip_slots_state(
         cache_root, cutoff, all_active_refs, coordinator_pins_payload,
         now_ts=now_dt.timestamp(),
@@ -3442,6 +3695,7 @@ def run_multihost_gc(
         active_workdirs=liveness.active_job_workdirs,
         ignore_workdirs={str(inventory.repo_root)},
         worktree_item_ids=liveness.worktree_item_ids,
+        wip_records=wip_slot_records,
     )
     remote_script_allowed_roots = [
         str(p) for p in dict.fromkeys(
@@ -3548,6 +3802,16 @@ def run_multihost_gc(
             if cleanup_class in ('build-caches', 'all') and not allow_busy
             else []
         )
+        cur_all_refs = list(cur_liveness.global_active_refs)
+        for h_refs in cur_liveness.active_refs_by_host.values():
+            cur_all_refs.extend(h_refs)
+        item_policy, superseded_wip_slots, source_checkout_attribution = _build_superseded_and_source_payload(
+            wip_slot_records,
+            cur_liveness,
+            cur_all_refs,
+            now_ts=now_dt.timestamp(),
+            ignore_workdirs={str(inventory.repo_root)},
+        )
         host_scan_failures = [
             sf for sf in cur_liveness.script_scan_failures
             if not sf.get('scope_hosts') or spec.name in sf['scope_hosts']
@@ -3578,6 +3842,9 @@ def run_multihost_gc(
             'wip_slots_map': wip_slots_map,
             'wip_slot_item_ids': wip_slot_item_ids,
             'active_item_ids': sorted(cur_liveness.active_item_ids),
+            'superseded_wip_slots': superseded_wip_slots,
+            'item_policy': item_policy,
+            'source_checkout_attribution': source_checkout_attribution,
             'active_refs': refs,
             'build_cache_host_block_reasons': bc_blocks,
             'wip_liveness_block_reasons': wip_blocks,
@@ -3686,11 +3953,12 @@ def run_multihost_gc(
             lease_info: dict,
             lease_log_label: str,
         ) -> None:
-            nonlocal wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids
+            nonlocal wip_slot_records, wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids
             # Refresh wip-slots with live drivers right before apply on this host.
             fresh_all_refs = list(fresh_liveness.global_active_refs)
             for h_refs in fresh_liveness.active_refs_by_host.values():
                 fresh_all_refs.extend(h_refs)
+            wip_slot_records = _read_wip_slot_records(cache_root)
             wip_slots_map, recent_wip_instances, active_wip_instances, wip_slot_item_ids = _load_wip_slots_state(
                 cache_root, cutoff, fresh_all_refs, coordinator_pins_payload,
                 now_ts=now_dt.timestamp(),
@@ -3698,6 +3966,7 @@ def run_multihost_gc(
                 active_workdirs=fresh_liveness.active_job_workdirs,
                 ignore_workdirs={str(inventory.repo_root)},
                 worktree_item_ids=fresh_liveness.worktree_item_ids,
+                wip_records=wip_slot_records,
             )
 
             apply_payload = build_host_payload(

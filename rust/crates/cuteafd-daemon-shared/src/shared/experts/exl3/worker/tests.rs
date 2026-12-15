@@ -916,7 +916,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         ergo::{Exl3RotPartial, PartialFormat, HIDDEN as ERGO_HIDDEN, TOPK as ERGO_TOPK},
         native_library_lifetime_fixture::Fixture,
     };
-    use cuteafd_loader_ergo::{families::ergo::replies::ErgoPartialPolicy, families::ergo::NativeSparkFormat};
+    use cuteafd_loader_ergo::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
     let make_entry = |format: PartialFormat| {
         let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -1020,22 +1020,25 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         Ok(worker)
     };
 
-    let policy = ErgoPartialPolicy::from_formats(
-        SparkReplyFormats {
+    let policy = ErgoPartialPolicy::resolve(ReplyInputs {
+        formats: SparkReplyFormats {
             prefill: Some(SparkReplyFormat::I8),
             decode: Some(SparkReplyFormat::Bf16),
         },
-        NativeSparkFormat::Exl3,
-    );
+        transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
+        experts: NativeSparkFormat::Exl3,
+        sidecar: false,
+        spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+    })?;
     let decode_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, false);
     let prefill_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, true);
 
     // Decode-depth (capacity 1) worker installs a 1-slot checked epilogue and rejects mismatched depths.
     let mut decode_worker = make_worker(1, ExecutionOwner::Decode(0))?;
     assert_eq!(decode_worker.pending.slots(), 1);
-    let wrong_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 4, decode_reply)?;
+    let wrong_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 4, decode_reply, None)?;
     assert!(decode_worker.install_partial_epilogue(wrong_decode).is_err());
-    let ok_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 1, decode_reply)?;
+    let ok_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 1, decode_reply, None)?;
     decode_worker.install_partial_epilogue(ok_decode)?;
     assert!(decode_worker.defer(2, 16, ExecutionOwner::Prefill).is_err());
 
@@ -1043,9 +1046,9 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
     for (depth, wrong_depth) in [(2usize, 4usize), (4usize, 2usize)] {
         let mut prefill_worker = make_worker(depth, ExecutionOwner::Prefill)?;
         assert_eq!(prefill_worker.pending.slots(), depth);
-        let wrong = PartialEpilogue::load_ergo(&library, &programs, 16, wrong_depth, prefill_reply)?;
+        let wrong = PartialEpilogue::load_ergo(&library, &programs, 16, wrong_depth, prefill_reply, None)?;
         assert!(prefill_worker.install_partial_epilogue(wrong).is_err());
-        let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply)?;
+        let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply, None)?;
         prefill_worker.install_partial_epilogue(ok)?;
     }
     Ok(())

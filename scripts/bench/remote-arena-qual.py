@@ -1543,6 +1543,37 @@ def derive_pair_seeds(base_seed: str, stage: str, repeats: int) -> list[str]:
     return [f"{base_seed}-{stage}-p{idx}" for idx in range(repeats)]
 
 
+MAX_CONTEXT_TOKENS_LIMIT = 1_048_576
+
+
+def g3_context_tokens(config: Mapping[str, str], pool_tokens: int) -> int | None:
+    """`MAX_CONTEXT_TOKENS` cap for a G3 arm whose pool is bounded at `pool_tokens`.
+
+    A serving launch refuses a selected context larger than its pool (`pool.maximum_tokens() <
+    context` in V4.1 admission; V4.1's default `auto` context reaches 1M tokens). Cap
+    `MAX_CONTEXT_TOKENS` to `min(existing_max_context, pool_tokens)`, or `pool_tokens` when
+    unset/`auto` and below `MAX_CONTEXT_TOKENS_LIMIT` (`1048576`, the launcher's upper bound).
+    Returns `None` only when `MAX_CONTEXT_TOKENS` is unset/`auto` and `pool_tokens >= 1048576`
+    (so `auto` already fits without exceeding `run-family.sh`'s `1..1048576` validator).
+    """
+    if pool_tokens < 1:
+        raise ValueError(f"--g3-pool-tokens must be >= 1, got {pool_tokens}")
+    raw = config.get("MAX_CONTEXT_TOKENS", "").strip()
+    if not raw or raw == "auto":
+        return pool_tokens if pool_tokens < MAX_CONTEXT_TOKENS_LIMIT else None
+    try:
+        explicit = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"--g3-pool-tokens {pool_tokens}: the config's MAX_CONTEXT_TOKENS={raw!r} is not a token count"
+        ) from None
+    if explicit < 1:
+        raise ValueError(
+            f"--g3-pool-tokens {pool_tokens}: the config's MAX_CONTEXT_TOKENS={raw!r} must be >= 1"
+        )
+    return min(explicit, pool_tokens)
+
+
 def validate_host_cache_bytes(value: str, *, require_enabled: bool = False) -> str:
     raw = value.strip()
     if raw != "auto" and not BYTE_SIZE_RE.fullmatch(raw):
@@ -1854,6 +1885,8 @@ def build_qual_plan(
         raise ValueError(f"--g3-prefix-chars must be >= 256, got {args.g3_prefix_chars}")
     if args.g3_eviction_fillers < 1:
         raise ValueError(f"--g3-eviction-fillers must be >= 1, got {args.g3_eviction_fillers}")
+    if args.g3_pool_tokens is not None and args.g3_pool_tokens < 1:
+        raise ValueError(f"--g3-pool-tokens must be >= 1, got {args.g3_pool_tokens}")
     if not (0.0 <= args.max_throttle_fraction <= 1.0):
         raise ValueError(f"--max-throttle-fraction must be in [0.0, 1.0], got {args.max_throttle_fraction}")
     if args.memory_leak_tolerance_bytes < 0:
@@ -2078,6 +2111,9 @@ def build_qual_plan(
             common_pairs: list[tuple[str, str]] = [("HOST_CACHE_BYTES", host_cache_bytes)]
             if args.g3_pool_tokens is not None:
                 common_pairs.append(("POOL_TOKENS", str(args.g3_pool_tokens)))
+                capped_ctx = g3_context_tokens(config, args.g3_pool_tokens)
+                if capped_ctx is not None:
+                    common_pairs.append(("MAX_CONTEXT_TOKENS", str(capped_ctx)))
             if args.g3_prefix_entries is not None:
                 common_pairs.append(("PREFIX_CACHE_ENTRIES", str(args.g3_prefix_entries)))
 
@@ -3558,7 +3594,12 @@ def compute_hostcache_metrics(
     """Computes HostCache spill/restore deltas, latency, effective GB/s, and idle page conservation."""
     b_hc = before_stats.get("host_cache") if isinstance(before_stats.get("host_cache"), Mapping) else {}
     a_hc = after_stats.get("host_cache") if isinstance(after_stats.get("host_cache"), Mapping) else {}
-    a_pc = after_stats.get("prefix_cache") if isinstance(after_stats.get("prefix_cache"), Mapping) else {}
+    # Generic families export `prefix_cache`; DeepSeek V4.1 native serve exports `prefix`.
+    a_pc = (
+        after_stats.get("prefix_cache")
+        if isinstance(after_stats.get("prefix_cache"), Mapping)
+        else (after_stats.get("prefix") if isinstance(after_stats.get("prefix"), Mapping) else {})
+    )
 
     def delta(key: str) -> int:
         bv = int(b_hc.get(key) or 0)
@@ -10595,7 +10636,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--g3-pool-tokens",
         type=int,
         default=None,
-        help="Optional POOL_TOKENS cap for G3 to bound device KV capacity and guarantee host eviction",
+        help="Optional POOL_TOKENS cap for G3 to bound device KV capacity and guarantee host eviction (also caps MAX_CONTEXT_TOKENS to fit)",
     )
     parser.add_argument(
         "--g3-prefix-entries",

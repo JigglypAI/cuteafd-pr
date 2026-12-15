@@ -858,15 +858,45 @@ pub enum ErgoPartialFormat {
     Fp8,
     /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
     I8,
+    /// Row-scaled signed 6-bit codes (`cuteafd_core::i6_row`). EXL3 experts only.
+    I6,
 }
 
 impl ErgoPartialFormat {
+    /// Bytes of one `width`-element partial record (`8192` -> BF16 `16384`, FP8 `8448`,
+    /// `i8` `8576`, row-scaled NVFP4 `4624`).
     pub const fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::Bf16 => width * 2,
             Self::Nvfp4 => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => width + width / 32,
             Self::I8 => width + width / 32 + width / 64,
+            Self::I6 => width * 6 / 8 + width / 32 + cuteafd_core::i6_row::TRAILER_BYTES,
+        }
+    }
+
+    /// Bytes of one record at `width`, with or without the reference transform: FP8 and
+    /// `i8` append the 16-byte gain trailer (`cuteafd_core::reply_ref::TRAILER_BYTES`);
+    /// row-scaled NVFP4 and `i6` carry the gain in their own trailer.
+    pub const fn record_bytes(self, width: usize, reference: bool) -> usize {
+        let appended = if reference && matches!(self, Self::Fp8 | Self::I8) {
+            cuteafd_core::reply_ref::TRAILER_BYTES
+        } else {
+            0
+        };
+        self.row_bytes(width) + appended
+    }
+
+    /// The record codec a referenced phase writes (`cuteafd_core::reply_ref`); BF16 never
+    /// carries a reference, and Ergo's NVFP4 is the row-scaled record.
+    pub const fn reference_format(self) -> Option<cuteafd_core::reply_ref::ReferenceFormat> {
+        use cuteafd_core::reply_ref::ReferenceFormat;
+        match self {
+            Self::Bf16 => None,
+            Self::Nvfp4 => Some(ReferenceFormat::Nvfp4Row),
+            Self::Fp8 => Some(ReferenceFormat::Fp8),
+            Self::I8 => Some(ReferenceFormat::I8),
+            Self::I6 => Some(ReferenceFormat::I6),
         }
     }
 }
@@ -878,6 +908,7 @@ impl From<cuteafd_core::SparkReplyFormat> for ErgoPartialFormat {
             cuteafd_core::SparkReplyFormat::Fp8 => Self::Fp8,
             cuteafd_core::SparkReplyFormat::Nvfp4 => Self::Nvfp4,
             cuteafd_core::SparkReplyFormat::I8 => Self::I8,
+            cuteafd_core::SparkReplyFormat::I6 => Self::I6,
         }
     }
 }
@@ -889,6 +920,7 @@ impl From<ErgoPartialFormat> for cuteafd_core::SparkReplyFormat {
             ErgoPartialFormat::Nvfp4 => Self::Nvfp4,
             ErgoPartialFormat::Fp8 => Self::Fp8,
             ErgoPartialFormat::I8 => Self::I8,
+            ErgoPartialFormat::I6 => Self::I6,
         }
     }
 }

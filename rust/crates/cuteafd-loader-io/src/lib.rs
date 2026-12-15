@@ -6,6 +6,7 @@ pub mod engram_tokenizer;
 pub mod expert_reader;
 pub mod formats;
 pub mod media;
+pub mod published_blob;
 pub mod qwen;
 pub mod routed_shape;
 pub mod shared;

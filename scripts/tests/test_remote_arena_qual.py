@@ -332,6 +332,7 @@ def test_exact_473_wiring_locked_defaults_container_gpus_and_leases(tmp_path: Pa
     assert "HOST_CACHE_PLACEMENT=spark" in g3_spark.launch_command
     assert "HOST_CACHE_BYTES=4GiB" in g3_spark.launch_command
     assert "POOL_TOKENS=32768" in g3_spark.launch_command
+    assert "MAX_CONTEXT_TOKENS=32768" in g3_spark.launch_command
     assert "PREFIX_CACHE_ENTRIES=8" in g3_spark.launch_command
     assert g3_local.launch_env["CUTEAFD_BENCH_NONCE_SEED"] == g3_spark.launch_env["CUTEAFD_BENCH_NONCE_SEED"]
     assert g3_spark.expected_spark_owners == ["remote-arena/kv", "remote-arena/registration"]
@@ -612,6 +613,27 @@ def test_hostcache_metrics_computation_and_page_conservation():
     assert bad["pages_conserved"] is False
     assert any("restore_failures=1" in v for v in bad["violations"])
     assert any("pages leaked" in v for v in bad["violations"])
+
+    # Item #821: V4.1 native serve exports `prefix` instead of `prefix_cache`; verify both
+    # clean page conservation and leak detection under the V4.1 `prefix` key.
+    v41_before = {
+        "host_cache": before["host_cache"],
+        "prefix": {"pages": 100, "pages_free": 100, "pages_retained": 0},
+    }
+    v41_after = {
+        "host_cache": after["host_cache"],
+        "prefix": {"pages": 100, "pages_free": 80, "pages_retained": 20},
+    }
+    v41_ok = mod.compute_hostcache_metrics(v41_before, v41_after)
+    assert v41_ok["ok"] is True
+    assert v41_ok["pages_conserved"] is True
+
+    v41_leaked = json.loads(json.dumps(v41_after))
+    v41_leaked["prefix"]["pages_free"] = 78
+    v41_bad = mod.compute_hostcache_metrics(v41_before, v41_leaked)
+    assert v41_bad["ok"] is False
+    assert v41_bad["pages_conserved"] is False
+    assert any("pages leaked" in v for v in v41_bad["violations"])
 
 
 # ---------------------------------------------------------------------------
@@ -9177,6 +9199,95 @@ def test_rtx_card_class_detection_never_assumes_96gb(tmp_path: Path):
             assert summary["rtx_card_class"] == want_class
             assert summary["verified_engram_cell"] is want_verified
             assert summary["emits_unqualified_work_warning"] is (not want_verified)
+
+
+def test_g3_pool_tokens_caps_max_context_tokens_cleanly(tmp_path: Path):
+    """#821: --g3-pool-tokens must also cap MAX_CONTEXT_TOKENS so V4.1 admission
+    (`pool.maximum_tokens() < context`) does not reject the launch, while preserving a smaller
+    explicit MAX_CONTEXT_TOKENS from the base config."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # Direct helper checks across unset, auto, larger, smaller, >=1M, and invalid configs.
+    assert mod.g3_context_tokens({}, 65536) == 65536
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "auto"}, 65536) == 65536
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "131072"}, 65536) == 65536
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "1048576"}, 65536) == 65536
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "32768"}, 65536) == 32768
+    assert mod.g3_context_tokens({}, 2097152) is None
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "auto"}, 1048576) is None
+    assert mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "131072"}, 2097152) == 131072
+    with pytest.raises(ValueError, match="MAX_CONTEXT_TOKENS='bogus' is not a token count"):
+        mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "bogus"}, 65536)
+    with pytest.raises(ValueError, match="MAX_CONTEXT_TOKENS='0' must be >= 1"):
+        mod.g3_context_tokens({"MAX_CONTEXT_TOKENS": "0"}, 65536)
+    with pytest.raises(ValueError, match="--g3-pool-tokens must be >= 1"):
+        mod.g3_context_tokens({}, 0)
+
+    def _plan_g3(extra_cfg_lines: list[str], extra_cli: list[str]):
+        cfg = write_sample_config(tmp_path, spark_count=4)
+        if extra_cfg_lines:
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8") + "\n".join(extra_cfg_lines) + "\n",
+                encoding="utf-8",
+            )
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-821-g3ctx",
+                "--stages",
+                "g2-engram,g3-hostcache",
+                "--nonce-seed",
+                "seed-821-g3ctx",
+                "--output-dir",
+                str(tmp_path / "out"),
+                *extra_cli,
+            ]
+        )
+        return mod.build_qual_plan(args, session_id="s-g3ctx", env={}, repo_root=fake_repo)
+
+    def _set_map(arm) -> dict[str, str]:
+        cmd = arm.launch_command
+        pairs = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--set"]
+        return dict(p.split("=", 1) for p in pairs)
+
+    # 1. Base config has larger MAX_CONTEXT_TOKENS=262144 -> capped to g3_pool_tokens=65536.
+    plan_larger = _plan_g3(["MAX_CONTEXT_TOKENS=262144"], ["--g3-pool-tokens", "65536"])
+    for arm in plan_larger.g3_arms:
+        sets = _set_map(arm)
+        assert sets["POOL_TOKENS"] == "65536"
+        assert sets["MAX_CONTEXT_TOKENS"] == "65536"
+    for arm in plan_larger.g2_arms:
+        sets = _set_map(arm)
+        assert "POOL_TOKENS" not in sets
+        assert "MAX_CONTEXT_TOKENS" not in sets
+
+    # 2. Base config omits MAX_CONTEXT_TOKENS (defaults to auto -> 1M) -> capped to 65536.
+    plan_unset = _plan_g3([], ["--g3-pool-tokens", "65536"])
+    for arm in plan_unset.g3_arms:
+        sets = _set_map(arm)
+        assert sets["POOL_TOKENS"] == "65536"
+        assert sets["MAX_CONTEXT_TOKENS"] == "65536"
+
+    # 3. Base config has smaller MAX_CONTEXT_TOKENS=32768 -> preserved (NOT raised to 65536).
+    plan_smaller = _plan_g3(["MAX_CONTEXT_TOKENS=32768"], ["--g3-pool-tokens", "65536"])
+    for arm in plan_smaller.g3_arms:
+        sets = _set_map(arm)
+        assert sets["POOL_TOKENS"] == "65536"
+        assert sets["MAX_CONTEXT_TOKENS"] == "32768"
+
+    # 4. Without --g3-pool-tokens, neither POOL_TOKENS nor MAX_CONTEXT_TOKENS is injected.
+    plan_none = _plan_g3(["MAX_CONTEXT_TOKENS=262144"], [])
+    for arm in plan_none.g3_arms:
+        sets = _set_map(arm)
+        assert "POOL_TOKENS" not in sets
+        assert "MAX_CONTEXT_TOKENS" not in sets
+
+    # 5. Non-positive --g3-pool-tokens is rejected cleanly.
+    with pytest.raises(ValueError, match="--g3-pool-tokens must be >= 1"):
+        _plan_g3([], ["--g3-pool-tokens", "0"])
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():

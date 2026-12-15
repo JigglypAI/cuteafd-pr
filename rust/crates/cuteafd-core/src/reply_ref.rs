@@ -293,6 +293,52 @@ fn fp8_decode(record: &[u8], row: &mut [f32]) {
     }
 }
 
+/// Version of the direction derivation below; bound into every shipped table's digest.
+pub const DERIVATION_VERSION: u32 = 1;
+
+/// The integer `k` with `max|x| * 2^-k` in `[1, 2)` (0 for an all-zero or empty `x`): the
+/// power-of-two prescale that keeps the down program's F16 input rotation in range. Scaling
+/// by `2^-k` and back by `2^k` is exact in F32.
+pub fn prescale_exponent(x: &[f32]) -> i32 {
+    let max = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if max == 0.0 || !max.is_finite() {
+        return 0;
+    }
+    let bits = max.to_bits();
+    let exponent = (bits >> 23 & 0xFF) as i32;
+    if exponent == 0 {
+        // Subnormal (`m * 2^-149`): the leading set bit of the mantissa is bit `31 - lz`.
+        -118 - bits.leading_zeros() as i32
+    } else {
+        exponent - 127
+    }
+}
+
+/// Multiplies every value by the exact power of two `2^k`.
+pub fn scale_pow2(values: &mut [f32], k: i32) {
+    // Two steps keep each factor a normal F32 for |k| up to 252.
+    let (a, b) = (k / 2, k - k / 2);
+    for value in values {
+        *value = *value * 2f32.powi(a) * 2f32.powi(b);
+    }
+}
+
+/// The canonical BF16 unit direction of a rank's mean output `m` (RFC #573 R3 section 2):
+/// `q = bf16(m / ||m||)`, with `||m||^2` summed in F64 in ascending index order, the square
+/// root in F64, each quotient rounded once to F32 and then to BF16 (nearest even). `None`
+/// when `m` has a non-finite value or `||m|| <= 1e-12 * sqrt(len)`: the direction is
+/// degenerate and the caller must not send against it.
+pub fn direction(m: &[f32]) -> Option<Vec<u16>> {
+    if m.is_empty() || m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let norm = m.iter().fold(0f64, |sum, &v| sum + f64::from(v) * f64::from(v)).sqrt();
+    if !(norm > 1e-12 * (m.len() as f64).sqrt()) {
+        return None;
+    }
+    Some(m.iter().map(|&v| to_bf16((f64::from(v) / norm) as f32)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,4 +597,40 @@ mod tests {
     fn residual_refuses_mismatched_widths() {
         residual(&[0.0; 512], &[0; 256], 1.0);
     }
+
+    #[test]
+    fn prescale_puts_the_maximum_in_one_to_two_exactly() {
+        for max in [1e-30f32, 3.0e-39, 1e-3, 0.75, 1.0, 1.5, 2.0, 3.99, 6.5e4, 1e30] {
+            let x = [max * -0.25, -max, max * 0.5];
+            let k = prescale_exponent(&x);
+            let mut scaled = x;
+            scale_pow2(&mut scaled, -k);
+            let top = scaled.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!((1.0..2.0).contains(&top), "{max:e}: k {k} -> {top}");
+            let mut back = scaled;
+            scale_pow2(&mut back, k);
+            assert_eq!(back, x, "power-of-two scaling round-trips exactly");
+        }
+        assert_eq!(prescale_exponent(&[0.0, -0.0]), 0);
+        assert_eq!(prescale_exponent(&[]), 0);
+    }
+
+    #[test]
+    fn direction_is_a_canonical_bf16_unit_vector_or_refused() {
+        let mut rng = Lcg(5);
+        let m: Vec<f32> = (0..WIDTH).map(|_| rng.unit() * 37.0).collect();
+        let q = super::direction(&m).unwrap();
+        let norm2: f64 = q.iter().map(|&b| f64::from(bf16(b)).powi(2)).sum();
+        assert!((norm2 - 1.0).abs() < 1e-2, "{norm2}");
+        // Scale invariant up to the guard and deterministic.
+        let scaled: Vec<f32> = m.iter().map(|v| v * 0.5).collect();
+        assert_eq!(super::direction(&scaled).unwrap(), q);
+        assert_eq!(super::direction(&m).unwrap(), q);
+        assert_eq!(super::direction(&vec![0.0; WIDTH]), None);
+        assert_eq!(super::direction(&vec![1e-20; WIDTH]), None);
+        let mut bad = m.clone();
+        bad[17] = f32::NAN;
+        assert_eq!(super::direction(&bad), None);
+    }
+
 }

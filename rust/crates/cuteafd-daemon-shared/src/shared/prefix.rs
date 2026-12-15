@@ -13,7 +13,7 @@ pub mod host_copy;
 pub mod remote_copy;
 pub use copy_stream::{PrefixCopies, Reader};
 pub use cuda_copy::CudaCopyEngine;
-pub use host_copy::{HostCopyEngine, HostTier, SparkKvTierSpec};
+pub use host_copy::{HostCopyEngine, HostTier, SparkKvAttachOutcome, SparkKvTierSpec};
 
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
@@ -39,9 +39,14 @@ pub struct PrefixArgs {
     #[arg(long, default_value_t = HostBudget::DEFAULT)]
     pub host_cache_bytes: HostBudget,
     /// Retained-prefix host tier placement (`auto`, `local`, or `spark`).
-    /// `auto` and `local` are accepted on every family (`auto` stays local until hardware G2-G6
-    /// qualification completes); `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via
-    /// GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
+    /// `auto` and `local` are accepted on every family. On DeepSeek V4.1, `auto` prefers
+    /// coordinator-local pinned RAM whenever host admission fits the quota and promotes to Spark
+    /// `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits
+    /// without starving `ENGRAM_PLACEMENT=auto`, and RDMA + `GpuLandingProbe` checks pass (emitting
+    /// `[UNQUALIFIED_WORK]` on promotion, reserving host-off device mark slots so live Spark
+    /// setup/attach failure before commit or after confirmed Spark cleanup falls back cleanly to
+    /// `off` with full GPU prefix retention). `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas
+    /// via GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
     pub host_cache_placement: HostCachePlacementArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
@@ -135,10 +140,23 @@ impl PrefixArgs {
         Ok(args)
     }
 
+    /// The device mark arena's knobs for `lanes` decoding sequences with an explicit host-tier flag.
+    pub fn mark_rule_with_host(&self, lanes: usize, host: bool) -> MarkRule {
+        MarkRule {
+            lanes,
+            entries: if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES {
+                cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize
+            } else {
+                self.prefix_cache_entries
+            },
+            budget_bytes: (self.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
+            host,
+        }
+    }
+
     /// The device mark arena's knobs for `lanes` decoding sequences.
     pub fn mark_rule(&self, lanes: usize) -> MarkRule {
-        MarkRule { lanes, entries: if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES { cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize } else { self.prefix_cache_entries },
-            budget_bytes: (self.prefix_cache_mark_mib as u64).saturating_mul(1 << 20), host: self.host_cache_bytes.enabled() }
+        self.mark_rule_with_host(lanes, self.host_cache_bytes.enabled())
     }
 
     pub fn points(&self) -> PointPolicy {

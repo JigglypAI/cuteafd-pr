@@ -561,7 +561,12 @@ pub(crate) struct PlanArgs {
     #[arg(long, default_value_t = crate::shared::prefix::HostBudget::DEFAULT)]
     pub(crate) host_cache_bytes: crate::shared::prefix::HostBudget,
     /// Retained-prefix host tier placement (`auto`, `local`, or `spark`) for --layout.
-    /// `auto` and `local` are accepted on every family; `spark` is DeepSeek V4.1 only.
+    /// `auto` and `local` are accepted on every family. On DeepSeek V4.1, `auto` prefers
+    /// coordinator-local pinned RAM whenever host admission fits the quota and promotes to Spark
+    /// `remote-arena/kv` (`spark (pending live commit)`) when host admission cannot fit the quota
+    /// locally and Spark attic fits without starving `ENGRAM_PLACEMENT=auto` (emitting a
+    /// structured `[UNQUALIFIED_WORK]` warning on promotion). `spark` is DeepSeek V4.1 only
+    /// and reserves `remote-arena/kv` first per `SPARK_ADMISSION_ORDER`.
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
     pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
     /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).

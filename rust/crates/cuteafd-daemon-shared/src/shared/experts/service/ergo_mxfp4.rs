@@ -20,7 +20,11 @@ use cuteafd_ffi::{
     ergo::{EXPERTS, ExpertActivations, HIDDEN, INTERMEDIATE, Mxfp4InputFormat, TOPK},
     programs::Programs,
 };
-use cuteafd_loader_placement::{OfficialV41Catalog, formats::fp8_experts::ExpertFormat, formats::fp8_experts::Slicing};
+use cuteafd_loader_ergo::families::ergo::replies::ErgoPhases;
+use cuteafd_loader_placement::{
+    OfficialV41Catalog,
+    formats::fp8_experts::{ExpertFormat, Slicing},
+};
 use std::collections::BTreeMap;
 
 pub(super) fn is_checkpoint(catalog: &OfficialV41Catalog) -> Result<bool> {
@@ -28,16 +32,6 @@ pub(super) fn is_checkpoint(catalog: &OfficialV41Catalog) -> Result<bool> {
         .fp8()
         .is_some_and(|t| t.format() == ExpertFormat::Mxfp4)
         && catalog.routed_experts().geometry()?.family() == Some("ergo"))
-}
-
-fn reply(prefill: bool) -> Reply {
-    Reply::spark(
-        cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested(),
-            cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Mxfp4,
-        ),
-        prefill,
-    )
 }
 
 /// Whole K32 slices; only actual widths from the sealed E1 geometry.
@@ -55,6 +49,7 @@ fn widths(world: usize) -> Result<Vec<usize>> {
 
 pub(super) fn validate_exports<'a>(
     programs: &'a Programs<'a>,
+    phases: ErgoPhases,
     world: usize,
     capacity: usize,
     merged_wave_rows: Option<usize>,
@@ -68,7 +63,7 @@ pub(super) fn validate_exports<'a>(
                 programs,
                 width,
                 Mxfp4InputFormat::Fp8,
-                reply(prefill),
+                Reply::spark(phases, prefill),
                 capacity,
             )?;
         }
@@ -78,7 +73,7 @@ pub(super) fn validate_exports<'a>(
                     programs,
                     width,
                     Mxfp4InputFormat::Fp8,
-                    reply(true),
+                    Reply::spark(phases, true),
                     wave_rows.max(capacity),
                 )?;
             }
@@ -229,6 +224,7 @@ fn validate_partial_request(
     reply.validate_wire(
         plan.context("Ergo MXFP4 needs per-expert partial reply")?,
         rows,
+        partial_reference,
     )
 }
 
@@ -372,12 +368,13 @@ impl<'w, 'a> Worker<'w, 'a> {
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
         layers: &'w [Fp8Layer<'a>],
+        phases: ErgoPhases,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
         budget: usize,
     ) -> Result<Self> {
         ensure!(!layers.is_empty(), "Ergo MXFP4 owner lacks resident layers");
-        let reply = reply(matches!(
+        let reply = Reply::spark(phases, matches!(
             extent.owner,
             cuteafd_core::ExecutionOwner::Prefill
         ));
@@ -973,7 +970,16 @@ mod tests {
         let programs = library.programs()?.with_manifest(&manifest_path)?;
 
         // validate_exports admits TP6 with merged_wave_rows = Some(128).
-        validate_exports(&programs, 6, 64, Some(128))?;
+        let phases = cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::resolve(
+            cuteafd_loader_ergo::families::ergo::replies::ReplyInputs {
+                formats: cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: None },
+                transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
+                experts: cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Mxfp4,
+                sidecar: false,
+                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+            },
+        )?;
+        validate_exports(&programs, phases, 6, 64, Some(128))?;
 
         let width = 704usize;
         let alloc_plane = |bytes: usize| {
@@ -1000,7 +1006,7 @@ mod tests {
             buffered_units: 3,
         };
         let planned = cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, 6, extent)?;
-        let mut worker = Worker::new(&programs, &library, &layers, 6, extent, 1usize << 32)?;
+        let mut worker = Worker::new(&programs, &library, &layers, phases, 6, extent, 1usize << 32)?;
         worker.defer(3, 64, extent.owner)?;
         worker.prepare_waves(extent)?;
         worker.bind_layer(0)?;
@@ -1246,7 +1252,8 @@ mod tests {
         assert!(worker.complete()?.is_some());
         assert!(worker.complete()?.is_some());
 
-        // 5. Referenced partial replies (PARTIAL_REFERENCE) are refused at both wire parse and worker validation.
+        // 5. Referenced partial replies (PARTIAL_REFERENCE) are valid on the wire (Ergo EXL3 sends them, #573);
+        //    this worker has no referenced writer and refuses them before staging anything.
         fixture.record_program_launches(&library)?;
         let ref_rows = 4;
         let ref_descriptors = (0..ref_rows)
@@ -1283,12 +1290,15 @@ mod tests {
         .with_partial_replies(ref_plan.clone())?
         .with_partial_reference()?
         .encode()?;
-        assert!(
-            BackboneRequest::parse(&raw_ref, 64).is_err(),
-            "BackboneRequest::parse must reject PARTIAL_REFERENCE on native batches"
-        );
+        let parsed_ref = BackboneRequest::parse(&raw_ref, 64)?;
+        assert!(parsed_ref.partial_reference());
         let worker_err = validate_partial_request(worker.reply, true, Some(&ref_plan), ref_rows)
             .unwrap_err();
+        // SAFETY: the request is refused before any buffer is read.
+        let refused = unsafe {
+            worker.execute_mapped_request(&parsed_ref, 7, &mut exchange, slot5.buffer, Some(in2.buffer))
+        };
+        assert!(refused.is_err(), "the MXFP4 worker executed a referenced request");
         assert!(
             worker_err.to_string().contains("PARTIAL_REFERENCE"),
             "unexpected error for referenced partial reply: {worker_err:#}"

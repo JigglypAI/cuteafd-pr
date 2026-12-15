@@ -55,9 +55,10 @@ slower arm. The same headroom and cap apply. For a known 30-minute whole turn,
 `--run-timeout CARD=SECONDS`. If an enclosing resource hold already owns the
 locks, set the limit there instead; the inner driver cannot change that lease.
 
-Dry-run prints the selected turn limit and `plan.json` records the source,
-estimate and old bound per launch, plus the resulting total and any
-override. A live `--resume` reserves only jobs that are not kept. No running
+Dry-run prints the selected turn limit (writing only to an ephemeral temporary
+directory so `--state` is never modified), and live runs record the source,
+estimate and old bound per launch, plus the resulting total and any override in
+`plan.json`. A live `--resume` reserves only jobs that are not kept. No running
 lease's release-by timestamp is edited.
 
 Fabric attribution reads each serving host's SparkNest 0.4.1 schema-1 stream.
@@ -171,10 +172,54 @@ next alternating pair, 1 is final failure and 2 invalid evidence. Supply
 all existing summaries in launch order using repeated `--summary` options;
 retain the kit's pinned slot/commit and family-specific correctness gates.
 
-Optional `--build baseline=REV --build candidate=REV` freezes separate source
-worktrees, uses identical family scopes, stages sealed slots to the union of
-selected Spark hosts, and checks every card's local/remote seals before launch.
-Builds use `build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
+Optional `--build baseline=REV --build candidate=REV` freezes separate commit-scoped
+source worktrees (`source-<arm>-<sha12>`, reusing a clean legacy `source-<arm>`
+only when it already matches `REV`, verifying submodules on both legacy and
+commit-scoped reuse, and never creating a mutable `source-<arm>` symlink), uses
+identical family scopes, stages sealed slots to the union of selected Spark
+hosts, and checks every card's local/remote seals and
+`.cuteafd-source-revision == build_revision` after build completion and in
+preflight on coordinator and every Spark. For non-built WIP arms (`--arm` or
+`--arm-wip`) that also pass `--arm-repo`, preflight likewise checks the
+launcher checkout's revision against the slot's sealed `.cuteafd-source-revision`
+strictly on coordinator (`raptor`) and on every non-cloned Spark host (accepting
+a different Spark commit with a note when the Spark role's `META.json` carries
+`cloned_from`, as in `--role coordinator --from-slot`), refuses on mismatch
+unless `--allow-arm-repo-mismatch` is passed, and records each host's
+`sealed_source_revision` in the job artifacts. Sealed slots are immutable per clean
+commit and build options: rebuilding the exact same commit under the same
+`--task` reuses the root/slot idempotently (and unsealed roots from failed
+compiles can be reused directly by the same task/owner), whereas building a
+different commit against an existing sealed root/slot (same task or prior task
+of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`) fails closed by default and
+prints the deterministic `<name>-<sha8>` suggestion. Dirty working trees
+(`<sha> dirty`) remain mutable across edit loops (`wip.sh` prints
+`# note: dirty working tree — slot <slot> is mutable across edit loops`).
+Pass `--auto-name` to opt in to deriving immutable `<name>-<sha8>` without
+touching the earlier slot; when `--auto-name` is set and `--state` is omitted,
+the default state directory is `builds/<task>/<sha8>` (or a deterministic
+multi-arm revision hash when `--build` arms differ), so re-running the same
+`--task` on a new commit or continuing with `--resume` works without state
+folder collisions. Resolved `{slot, instance, source_dir, revision,
+requested_slot, requested_instance, auto_named, sealed}` metadata is printed and
+recorded in `<state>/build-<arm>.json` so downstream scripts read the exact
+checkout path and slot instead of assuming `source-<arm>` or a fixed slot name.
+Foreign owners, different items, and pre-change legacy roots without owner
+metadata (`.wip-card-meta.json` or `owner` in `wip-slots`) always fail closed in
+`--build` even with `--auto-name` until rebuilt under the new format. Superseded
+same-lineage registrations are annotated with `superseded_by` while preserving
+their original mtime, 24-hour grace window, and active-item protection in
+`cache-gc` so queued or chained jobs never lose their slot. Live runs hold a
+non-blocking exclusive `flock` on `<state>/.wip-cards.lock` for the lifetime of
+the run (never during `--dry-run`) and refuse concurrent live runs or
+conflicting `plan.json` (with serving jobs; a build-only `plan.json` with no
+jobs may be replaced cleanly), `build-*.json`, `job.json`, or `matrix.json`
+targets for both `--build` and `--arm-wip` runs; `--dry-run` never mutates
+`--state` (remote Spark WIP roots are not probed over SSH during `--dry-run`).
+Each commit adds a separate
+`source-<arm>-<sha12>` checkout (~700 MB), retained for inspection and reclaimed
+by `scripts/dev/cache-gc` once unreferenced and past grace. Builds use
+`build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
 locking take the specifically mounted raptor GPU lock only during native/AOT
 work. Legacy frozen sources hold that lock for the full build instead; the
 mode is logged and recorded per arm. No scripts are overlaid into frozen arms.
@@ -377,7 +422,8 @@ and arms for cleanup. Source worktrees are retained for inspection.
   resolved per arm, so a PATH without cuteafd needs no manual flag; a missing
   slot binary names the path to build.
 - A state directory holds one run. `--resume` keeps passed jobs and reruns the
-  failed or missing ones, moving the earlier attempt to `attempt-N/`. Without
+  failed or missing ones, moving the earlier attempt to `attempt-N/`; passing
+  `--resume` with fewer arms than the existing `plan.json` is refused. Without
   `--state`/`--task`, each run gets a fresh time-stamped state.
 - `summary.md`: before -> after per card and metric with ratios and paired
   medians, then each job's spec/cache/trace/profile status and its first real
