@@ -55,7 +55,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     let remote_memory = layout_for_experts(report, model, input, options, exlr8,
         remote_world, physical_sparks, false, routed);
     let remote_fits = layout_pass_fits(report, &remote_memory);
-    if !remote_fits && has_invalid_spark_policy(&original_options, physical_sparks) {
+    if !remote_fits && (has_invalid_spark_policy(&original_options, physical_sparks) || configured_spark_rings().is_err()) {
         return remote_memory;
     }
     let mut local_report = original_report;

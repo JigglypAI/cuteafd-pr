@@ -54,7 +54,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let original_options = options.clone();
     let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed);
     let remote_fits = layout_pass_fits(report, &remote_memory);
-    if !remote_fits && has_invalid_spark_policy(&original_options, remote_world) {
+    if !remote_fits && (has_invalid_spark_policy(&original_options, remote_world) || configured_spark_rings().is_err()) {
         return remote_memory;
     }
     let mut local_report = original_report;

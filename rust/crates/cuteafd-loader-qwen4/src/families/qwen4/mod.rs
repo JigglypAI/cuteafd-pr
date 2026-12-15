@@ -489,7 +489,7 @@ pub const MAX_DECODE_ROWS: usize = 128;
 
 /// Compiled decode program capacity covering `decode_rows` live rows (`64` or `128`).
 pub const fn decode_capacity(decode_rows: usize) -> usize {
-    if decode_rows <= VERIFY_ROWS { VERIFY_ROWS } else { MAX_DECODE_ROWS }
+    cuteafd_loader_plan::plan::spark_executions::flash_program_decode_rows(decode_rows as u64) as usize
 }
 
 /// The one predicate for packed prefill (#340 D), shared by host pricing, the

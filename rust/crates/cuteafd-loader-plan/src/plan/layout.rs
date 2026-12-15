@@ -687,7 +687,8 @@ pub fn planned_spark_executions_for_world(family: &str, backend: super::spark_ex
     // FlashNext binds one shared link. Its prefill execution owner is
     // selected at the same width as the coordinator's request slot.
     let (unit, decode_rows) = if family == "qwen4" {
-        let rows = if decode_rows.unwrap_or(options.decode_rows) <= 64 { 64 } else { 128 };
+        let rows = super::spark_executions::flash_program_decode_rows(
+            u64::from(decode_rows.unwrap_or(options.decode_rows))) as u32;
         (unit.max(u64::from(rows)), Some(rows))
     } else { (unit, decode_rows) };
     if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {

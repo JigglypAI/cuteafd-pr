@@ -7,4 +7,4 @@ pub use glmf_cache::*;
 pub use glmf_graphs::*;
 #[allow(unused_imports)]
 pub use glmf_workspace::*;
-pub use cuteafd_loader_plan::plan::spark_executions::glmf_program_decode_rows;
+pub use cuteafd_loader_plan::plan::spark_executions::flash_program_decode_rows as glmf_program_decode_rows;

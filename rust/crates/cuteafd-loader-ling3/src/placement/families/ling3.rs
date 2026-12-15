@@ -532,21 +532,13 @@ pub(crate) fn worker_transport(working: &placement::SparkWorkingSet, rank: usize
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
-    let mut rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
-    // Match the environment overrides accepted by daemon shared::placement::spark_rings.
-    for (key, field) in [("CUTEAFD_VERBS_HOST_RING_DEPTH", &mut rings.depth),
-        ("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", &mut rings.slot_bytes)] {
-        if let Some(value) = std::env::var_os(key) {
-            *field = value.to_str().and_then(|s| s.parse().ok())
-                .ok_or_else(|| invalid(format!("invalid {key}")))?;
-        }
-    }
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)
+        .map_err(|error| invalid(error.to_string()))?;
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,
             ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None },
-        rings: cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-            slot_bytes: rings.slot_bytes, alignment: rings.alignment } },
+        rings },
         usize::try_from(s.prefill.waves).map_err(|_| Refusal::Overflow("ling3 transport waves"))?,
         true, true, SparkIntakeCandidates::Probed, s.replies.prefill(false), Lifetime::TARGET)?])
 }

@@ -466,12 +466,11 @@ pub fn configured_spark_rings() -> anyhow::Result<cuteafd_core::SparkRings> {
             Err(error) => Err(error).with_context(|| format!("invalid {name}")),
         }
     };
-    Ok(cuteafd_core::SparkRings {
-        max_frame_bytes: defaults.max_frame_bytes,
-        depth: configured("CUTEAFD_VERBS_HOST_RING_DEPTH", defaults.depth)?,
-        slot_bytes: configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", defaults.slot_bytes)?,
-        alignment: defaults.alignment,
-    })
+    let depth = configured("CUTEAFD_VERBS_HOST_RING_DEPTH", defaults.depth)?;
+    let slot_bytes = configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", defaults.slot_bytes)?;
+    anyhow::ensure!((1..=8).contains(&depth), "invalid CUTEAFD_VERBS_HOST_RING_DEPTH: expected 1..=8");
+    anyhow::ensure!(slot_bytes > 0, "invalid CUTEAFD_VERBS_HOST_RING_SLOT_BYTES: expected positive bytes");
+    Ok(cuteafd_core::SparkRings { depth, slot_bytes, ..defaults })
 }
 
 /// Local and tower-only placements do not open expert links.

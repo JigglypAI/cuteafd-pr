@@ -482,18 +482,6 @@ impl SparkAdmissionBudget {
     }
 }
 
-fn env_usize(name: &str, default: usize) -> Result<usize> {
-    match std::env::var_os(name) {
-        None => Ok(default),
-        Some(value) => value
-            .to_str()
-            .with_context(|| format!("{name} is not valid UTF-8"))?
-            .trim()
-            .parse::<usize>()
-            .with_context(|| format!("{name} must be an unsigned integer")),
-    }
-}
-
 #[cfg(test)]
 fn align_up(value: usize, alignment: usize) -> Result<usize> {
     ensure!(alignment > 0, "ring alignment must be non-zero");
@@ -2010,12 +1998,13 @@ mod tests {
         set_model(&mut config, 4096, false, 2);
         let limit = spark_transport_bytes(&config).unwrap();
         // One capacity-sized endpoint is half the allowance; two fit exactly.
+        let rings = crate::shared::placement::spark_rings(config.max_frame_bytes).unwrap();
         let planned_endpoint = spark_ring_bytes(
             config.capacity,
             config.max_frame_bytes,
-            env_usize("CUTEAFD_VERBS_HOST_RING_DEPTH", 8).unwrap(),
-            env_usize("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", 8 << 20).unwrap(),
-            cuteafd_transport::verbs_host_capabilities().preferred_alignment,
+            rings.depth,
+            rings.slot_bytes,
+            rings.alignment,
             1,
         )
         .unwrap();

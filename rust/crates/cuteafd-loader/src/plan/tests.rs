@@ -6187,6 +6187,35 @@ fn v4_pro_exl3_tp6_and_explicit_refusal_keep_default_fallback_reason() {
 }
 
 #[test]
+fn auto_onboard_preserves_invalid_ring_refusals() -> anyhow::Result<()> {
+    const CHILD: &str = "CUTEAFD_TEST_INVALID_RING_CHILD";
+    const KEY: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["bad", "0", "9"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["auto_onboard_preserves_invalid_ring_refusals", "--nocapture"])
+                .env(CHILD, "1").env(KEY, value).output()?;
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{value}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    }
+    let cfg = glm5_flash_config(2);
+    for (dir, ranks) in [(qwen_snapshot(4), 1), (snapshot(cfg.clone(), &glm5_flash_tensors(&cfg)), 4)] {
+        let report = plan(dir.path(), &PlanOptions {
+            layout: Some(layout::LayoutOptions {
+                rtx_bytes: vec![96 << 30], context_tokens: 131_072, pool_tokens: Some(262_144),
+                prefill_waves: 1, prefill_rows: 4096, host_cache_bytes: Some(0),
+                host_memory: Some(SimulatedHost::raptor().host_ram), ..Default::default()
+            }), ..sparks(ranks)
+        })?;
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(KEY)),
+            "ranks={ranks}: {:?}", report.hints);
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen_flashnext_shared_link_covers_decode_without_widening_prefill() -> anyhow::Result<()> {
     use cuteafd_core::{memory_layout::DeviceKind, ExpertGeometry, SparkEndpoint, SparkIngress};
     let dir = qwen_snapshot(4);
