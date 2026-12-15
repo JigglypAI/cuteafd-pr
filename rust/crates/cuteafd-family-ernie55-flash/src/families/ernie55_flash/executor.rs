@@ -1009,7 +1009,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         let rank = self.rank()?;
         if deferred {
             let mut buffer = self.owner.deferred.as_ref().context("ERNIE missing target deferred owner")?.try_borrow_mut()?;
-            unsafe { forward::attention_with_commits(self.owner.cfg, layer, &self.input.get().batch, &[rank], None, Some(&mut [&mut buffer]))?; }
+            unsafe { forward::attention_with_commits(self.owner.cfg, layer, &self.input.get().batch, &[rank], None, Some(&mut [&mut buffer]), None)?; }
         } else {
             unsafe { forward::ordinary_attention(self.owner.cfg, layer, &self.input.get().batch, &[rank], None)?; }
         }
@@ -1891,7 +1891,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             // SAFETY: the caller initialized the visible cache and retained
             // both expert halves. The same pair stages serve packed prefill.
             unsafe {
-                self.attention_resident_mode(0, input, layer, false, input.batch.prefill)?;
+                self.attention_resident_mode(0, input, layer, false, input.batch.prefill,
+                    cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 self.ffn_unit(0, input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                     for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
@@ -1934,13 +1935,19 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     unsafe fn attention_resident(&mut self, slot: usize, input: &UnitInput, layer: usize) -> Result<()> {
         // Every complete layer writes the second residual in attention and
         // restores the first in its FFN. The head reads the first residual.
-        unsafe { self.attention_resident_mode(slot, input, layer, false, true) }
+        unsafe {
+            self.attention_resident_mode(slot, input, layer, false, true,
+                cuteafd_transport::ExpertV2SourceKind::Prefill)
+        }
     }
 
-    unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize, deferred: bool, prefill: bool) -> Result<()> {
+    unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize,
+        deferred: bool, prefill: bool, kind: cuteafd_transport::ExpertV2SourceKind) -> Result<()> {
         let cfg = self.ranks[0].cfg;
+        let off_home = forward::sum_off_home(kind, !deferred && self.remote_layer(layer));
         self.enter(match cfg.mla_owner(layer, 2) {
             Some(owner) => receive::Shape::mla(owner)?,
+            None if off_home.is_some() => receive::Shape::HCA_OFF_HOME,
             None => receive::Shape::HCA,
         })?;
         let prev_dense = layer > 0 && layer - 1 < cfg.first_dense;
@@ -1985,9 +1992,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         if deferred {
             let mut a = self.ranks[0].deferred.as_ref().context("ERNIE deferred lead owner")?.try_borrow_mut()?;
             let mut b = self.ranks[1].deferred.as_ref().context("ERNIE deferred peer owner")?.try_borrow_mut()?;
-            unsafe { forward::attention_with_commits(cfg, layer, &input.batch, &ranks, exchange, Some(&mut [&mut a, &mut b]))?; }
+            unsafe { forward::attention_with_commits(cfg, layer, &input.batch, &ranks, exchange, Some(&mut [&mut a, &mut b]), None)?; }
         } else {
-            unsafe { forward::ordinary_attention(cfg, layer, &input.batch, &ranks, exchange)?; }
+            unsafe { forward::attention_with_commits(cfg, layer, &input.batch, &ranks, exchange, None, off_home)?; }
         }
         Ok(())
     }
@@ -2041,7 +2048,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     /// until its ticket is landed by the shared prefill schedule.
     unsafe fn send_remote(&mut self, slot: usize, input: &UnitInput, layer: usize,
         kind: cuteafd_transport::ExpertV2SourceKind) -> Result<crate::shared::spark_waves::WaveTicket> {
-        self.enter(receive::Shape::REMOTE_ROUTE)?;
+        let off_home = forward::sum_off_home(kind, true);
+        if off_home.is_some() {
+            self.enter(receive::Shape::REMOTE_ROUTE_OFF_HOME)?;
+        } else {
+            self.enter(receive::Shape::REMOTE_ROUTE)?;
+        }
         let rows = input.tokens.len();
         let phase = StepPhase::from_prefill(input.batch.prefill);
         let ranks = [
@@ -2055,8 +2067,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         unsafe { b.route(layer, rows)?; }
         let ticket = unsafe { self.remote.as_mut().context("ERNIE missing pair Spark link")?
             .send(layer, input, route, &self.ranks[0].stream, kind)? };
+        let shared_slot = if off_home.is_some() {
+            receive::REMOTE_ROUTE_OFF_HOME_SLOT
+        } else {
+            receive::ROUTED_SLOTS[0]
+        };
         unsafe {
-            forward::ordinary_pair_shared_ffn(layer, rows, &ranks, &self.exchange, &self.meet, receive::ROUTED_SLOTS[0])?;
+            forward::ordinary_pair_shared_ffn(layer, rows, &ranks, &self.exchange, &self.meet, shared_slot, off_home)?;
         }
         Ok(ticket)
     }
