@@ -6205,7 +6205,7 @@ fn auto_onboard_preserves_invalid_ring_refusals() -> anyhow::Result<()> {
         let report = plan(dir.path(), &PlanOptions {
             layout: Some(layout::LayoutOptions {
                 rtx_bytes: vec![96 << 30], context_tokens: 131_072, pool_tokens: Some(262_144),
-                prefill_waves: 1, prefill_rows: 4096, host_cache_bytes: Some(0),
+                prefill_waves: 1, prefill_lanes: 1, prefill_rows: 4096, host_cache_bytes: Some(0),
                 host_memory: Some(SimulatedHost::raptor().host_ram), ..Default::default()
             }), ..sparks(ranks)
         })?;
