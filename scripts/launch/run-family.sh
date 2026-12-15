@@ -2109,7 +2109,45 @@ fi
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
-if [[ ( "$family" == lfm3 || "$family" == ling3 ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# Ling-3.2-flash drafts with its bundled native NextN layer by default when layer-N eh_proj weights exist (#516);
+# explicit SPECULATOR=off serves without it.
+if [[ "$family" == ling3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=off
+  if python3 -c '
+import json, os, struct, sys
+snap, cfg_name = sys.argv[1], sys.argv[2]
+cfg = json.load(open(os.path.join(snap, cfg_name)))
+layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
+if type(layers) is not int or layers <= 0:
+    sys.exit(1)
+target = f"model.layers.{layers}.eh_proj.weight"
+idx = os.path.join(snap, "model.safetensors.index.json")
+if os.path.isfile(idx):
+    wm = json.load(open(idx)).get("weight_map") or {}
+    sys.exit(0 if target in wm else 1)
+for name in sorted(os.listdir(snap)):
+    if not name.endswith(".safetensors"):
+        continue
+    path = os.path.join(snap, name)
+    if not os.path.isfile(path):
+        continue
+    with open(path, "rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            continue
+        n = struct.unpack("<Q", raw)[0]
+        if n > (64 << 20):
+            continue
+        hdr = json.loads(f.read(n))
+    if target in hdr:
+        sys.exit(0)
+sys.exit(1)
+' "$snapshot" "$selected_config"; then
+    speculator=mtp
+    echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
+  fi
+fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
 # native MTP on qualified non-BMS FP8 layouts unless the launcher selects DFlash2 below.
 if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
@@ -3361,7 +3399,9 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   if [[ "$family" == ling3 ]]; then
-    [[ "$speculator" != mtp ]] || plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH "$mtp_depth")")
+    plan_mtp_depth=0
+    [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
+    plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth")
     plan_draft_args+=(--mla-kv-cache "$ling_kv" --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")

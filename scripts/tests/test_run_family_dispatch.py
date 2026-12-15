@@ -3622,9 +3622,30 @@ LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
 LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
 
 
-def _ling_launch(tmp_path, extra=""):
+def _ling_launch(tmp_path, extra="", *, mtp_weights="index"):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
-    return _family_launch_result(tmp_path, config, LING_MODEL, LING_KEYS + extra, extra_args=("--wip", "ling-test"))
+    ckpt = tmp_path / "ling_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps(config))
+    if "CORE_VIEW=k8-compact" in extra:
+        (ckpt / "config.k8.json").write_text(json.dumps(config))
+    if mtp_weights == "index":
+        (ckpt / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {"model.layers.72.eh_proj.weight": "model-00054-of-00054.safetensors"}}
+        ))
+    elif mtp_weights == "none":
+        (ckpt / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {"model.layers.71.attention.dense.weight": "model-00053-of-00053.safetensors"}}
+        ))
+    elif mtp_weights == "single":
+        import struct
+        header = json.dumps({
+            "model.layers.72.eh_proj.weight": {"dtype": "BF16", "shape": [4096, 8192], "data_offsets": [0, 0]}
+        }).encode()
+        (ckpt / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    return _family_launch_result(
+        tmp_path, config, LING_MODEL, LING_KEYS + extra, extra_args=("--wip", "ling-test"), checkpoint_source=ckpt
+    )
 
 
 def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
@@ -3635,7 +3656,9 @@ def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "fp8", "--rtx-expert-layers": "0", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
-    assert "--speculator off" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
+    assert "--speculator mtp" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
+    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
+    assert "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" in result.stderr
     assert _kv_flag(serve, "--peers").count(",") == 3
     assert "--decode-graphs true" in serve and "--prefix-partial off" in serve
     # serve-ling3 has no such options.
@@ -3645,7 +3668,7 @@ def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
 
 
 def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
-    result = _ling_launch(tmp_path, "MLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
+    result = _ling_launch(tmp_path, "SPECULATOR=off\nMLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
                           "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=0\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
@@ -3654,18 +3677,33 @@ def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
                   "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
         assert token in serve and token in plan, token
+    assert "--speculator off" in plan and _kv_flag(plan, "--native-mtp-layers") == "0"
     assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
 
 
-@pytest.mark.parametrize("extra,depth", [("", "3"), ("SPECULATOR_DEPTH=2\n", "2")])
-def test_ling_native_mtp_reaches_plan_and_serve(tmp_path, extra, depth):
-    result = _ling_launch(tmp_path, "SPECULATOR=mtp\n" + extra)
+@pytest.mark.parametrize("mtp_weights,extra,want_spec,want_depth", [
+    ("index", "", "mtp", "3"),
+    ("index", "SPECULATOR=auto\n", "mtp", "3"),
+    ("single", "SPECULATOR=auto\n", "mtp", "3"),
+    ("index", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
+    ("index", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
+    ("index", "SPECULATOR=off\n", "off", "0"),
+    ("none", "", "off", "0"),
+    ("none", "SPECULATOR=auto\n", "off", "0"),
+    (None, "", "off", "0"),
+])
+def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, mtp_weights, extra, want_spec, want_depth):
+    result = _ling_launch(tmp_path, extra, mtp_weights=mtp_weights)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == depth
-    assert "--speculator mtp" in plan
+    assert f"--speculator {want_spec}" in plan
+    assert _kv_flag(plan, "--native-mtp-layers") == want_depth
+    if want_spec == "mtp":
+        assert _kv_flag(serve, "--mtp") == want_depth
+    else:
+        assert "--mtp" not in serve
 
 
 @pytest.mark.parametrize("extra,message", [

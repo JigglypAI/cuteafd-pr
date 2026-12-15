@@ -1629,6 +1629,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
     }
+    if family == "ling3" {
+        if args.speculator == "off" {
+            args.native_mtp_layers = 0;
+        } else if args.speculator == "mtp" {
+            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
+            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
+            let depth = explicit.or(configured).unwrap_or(3);
+            anyhow::ensure!((1..=3).contains(&depth), "Ling SPECULATOR_DEPTH must be 1 to 3, not {depth}");
+            args.native_mtp_layers = depth;
+        }
+    }
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
         if args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
             let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
@@ -2254,6 +2266,40 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::
         && Qwen4MoeFp8::geometry(&config).is_ok())
 }
 
+fn ling3_has_mtp(snapshot: &std::path::Path) -> Result<bool> {
+    let config_path = snapshot.join("config.json");
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+    let Some(layers) = config.get("text_config").unwrap_or(&config).get("num_hidden_layers").and_then(serde_json::Value::as_u64) else {
+        return Ok(false);
+    };
+    if layers == 0 {
+        return Ok(false);
+    }
+    let target = format!("model.layers.{layers}.eh_proj.weight");
+    let index_path = snapshot.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let index = cuteafd_loader_io::read_json_file::<serde_json::Value>(&index_path)?;
+        return Ok(index.get("weight_map").and_then(serde_json::Value::as_object).is_some_and(|map| map.contains_key(&target)));
+    }
+    if let Ok(entries) = std::fs::read_dir(snapshot) {
+        let mut shards: Vec<_> = entries.flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .collect();
+        shards.sort();
+        for shard in shards {
+            if let Ok(meta) = cuteafd_loader_io::read_safetensors_metadata(&shard) {
+                if meta.iter().any(|t| t.name == target) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
@@ -2294,6 +2340,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
+        // Ling-3.2-flash drafts with its bundled native NextN layer by default when layer-N eh_proj weights exist (#516).
+        "ling3" if args.native_mtp_layers > 0 && ling3_has_mtp(snapshot)? => "mtp",
         // Qwen4 MoE drafts with its native MTP by default only on qualified non-BMS layouts (#551),
         // and only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
@@ -2373,6 +2421,18 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             } else {
                 args.native_mtp_layers = depth;
             }
+        }
+    }
+    if family == "ling3" {
+        if args.speculator == "off" {
+            args.native_mtp_layers = 0;
+        } else if args.speculator == "mtp" {
+            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
+            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
+            let depth = explicit.or(configured).unwrap_or(3);
+            anyhow::ensure!((1..=3).contains(&depth), "Ling SPECULATOR_DEPTH must be 1 to 3, not {depth}");
+            args.native_mtp_layers = depth;
         }
     }
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
@@ -2892,6 +2952,56 @@ mod tests {
     }
 
     /// #530 (TJ #210): Ergo drafts with its dSpark by default; auto resolves to dspark, off
+    /// Ling-3.2-flash defaults to native MTP (depth 3) when layer-N NextN weights exist, falls
+    /// back to off when absent, honors explicit off and SPECULATOR_DEPTH overrides, and refuses
+    /// unsupported drafter kinds (#516).
+    #[test]
+    fn ling3_speculator_defaults_to_mtp_when_weights_present() {
+        let with_index = tempfile::tempdir().unwrap();
+        std::fs::write(with_index.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":72}}"#).unwrap();
+        std::fs::write(
+            with_index.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.72.eh_proj.weight":"model-00054-of-00054.safetensors"}}"#,
+        ).unwrap();
+        let without_mtp = tempfile::tempdir().unwrap();
+        std::fs::write(without_mtp.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":72}}"#).unwrap();
+        std::fs::write(
+            without_mtp.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.71.attention.dense.weight":"model-00053-of-00053.safetensors"}}"#,
+        ).unwrap();
+        let with_single = tempfile::tempdir().unwrap();
+        std::fs::write(with_single.path().join("config.json"), r#"{"text_config":{"num_hidden_layers":8}}"#).unwrap();
+        let hdr = br#"{"model.layers.8.eh_proj.weight":{"dtype":"BF16","shape":[256,512],"data_offsets":[0,0]}}"#;
+        let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(hdr);
+        std::fs::write(with_single.path().join("model.safetensors"), raw).unwrap();
+
+        let empty = std::collections::BTreeMap::new();
+        for (dir, selected, cfg, want_spec, want_depth) in [
+            (with_index.path(), "auto", empty.clone(), Ok("mtp"), 3usize),
+            (with_single.path(), "auto", empty.clone(), Ok("mtp"), 3usize),
+            (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "2".into())]), Ok("mtp"), 2usize),
+            (with_index.path(), "off", empty.clone(), Ok("off"), 0usize),
+            (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR".into(), "off".into())]), Ok("off"), 0usize),
+            (without_mtp.path(), "auto", empty.clone(), Ok("off"), 0usize),
+            (with_index.path(), "dspark", empty.clone(), Err("SPECULATOR=dspark does not apply to ling3"), 0usize),
+            (with_index.path(), "mtp", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "4".into())]), Err("Ling SPECULATOR_DEPTH must be 1 to 3"), 0usize),
+        ] {
+            let mut request = args(dir, 4, false);
+            request.speculator = selected.into();
+            let resolved = resolve_speculator(&mut request, dir, "ling3", &cfg)
+                .map(|()| (request.speculator.clone(), request.native_mtp_layers));
+            match (resolved, want_spec) {
+                (Ok((spec, depth)), Ok(want)) => {
+                    assert_eq!(spec, want, "{selected} {cfg:?}");
+                    assert_eq!(depth, want_depth, "{selected} {cfg:?}");
+                }
+                (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
+                (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),
+            }
+        }
+    }
+
     /// stays off, and other drafter kinds are refused before admission.
     #[test]
     fn ergo_speculator_defaults_to_dspark_only() {
