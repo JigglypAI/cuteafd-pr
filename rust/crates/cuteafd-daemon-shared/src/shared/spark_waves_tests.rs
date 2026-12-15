@@ -2714,3 +2714,27 @@ fn healthy_multi_wave_prefill_lands_in_order_without_quiesce_or_health_fault() {
         assert!(cuteafd_transport::health::failure_reason().is_none());
     }
 }
+
+/// A link session registers the whole host pages that hold a request plane;
+/// a plane whose pages reach outside its allocation is refused when it is made.
+#[test]
+fn a_request_plane_keeps_its_host_pages_inside_its_allocation() {
+    // SAFETY: no arguments; reads a system constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let buffer = |ptr: usize, bytes: usize, device_id| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id, flags: 0 };
+    // SAFETY (all): the addresses are never read; only the bounds check runs.
+    let plane = |start: usize, bytes: usize, base: usize, extent: usize| unsafe {
+        super::RequestPlane::new(buffer(start, bytes, 0), buffer(base, extent, 0)) };
+    let base = 64 * page;
+    assert!(plane(base, 8 * page, base, 8 * page).is_ok());
+    assert!(plane(base + page + 256, 1000, base, 8 * page).is_ok());
+    assert!(plane(base + 256, 8 * page - 256, base, 8 * page).is_ok());
+    // The last page is cut short by the allocation's end.
+    assert!(plane(base + 7 * page, page - 100, base, 8 * page - 100).is_err());
+    // The first page starts before the allocation.
+    assert!(plane(base + 256, page, base + 256, 8 * page).is_err());
+    assert!(plane(base + 8 * page, page, base, 8 * page).is_err());
+    assert!(plane(base, 0, base, 8 * page).is_err());
+    assert!(unsafe { super::RequestPlane::new(buffer(base, page, 1), buffer(base, 8 * page, 0)) }.is_err());
+    assert_eq!(plane(base + page, 3 * page, base, 8 * page).unwrap().buffer().ptr as usize, base + page);
+}

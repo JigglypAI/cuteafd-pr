@@ -1059,6 +1059,8 @@ struct Workspace<'a> {
     route_ids: Dev<'a>,
     route_weights: Dev<'a>,
     wire: Dev<'a>,
+    /// A prefill lane's `wire` as the plane its FP8 requests are sent from.
+    request: Option<crate::shared::spark_waves::RequestPlane>,
     /// Shared 16-byte `DecodeStepHeader` device scalar uploaded once per bucketed decode/verify step
     /// (`live_rows` at byte offset 0 doubles as `const uint32_t* live_rows_ptr`); decode lane only.
     step_header: Option<Dev<'a>>,
@@ -1338,12 +1340,23 @@ impl<'a> StepPlan<'_, 'a> {
             Tag::workspace("glmf/prefill-slots"))?);
         let temps = Rc::new(self.temporaries(rank, rows, false)?);
         let mut offset = 0;
-        (0..count).map(|_| self.slot(rank, rows, false, temps.clone(), &mut |bytes| {
-            let bytes = usize::try_from(bytes)?.max(256);
-            let view = Dev::view(owner.clone(), offset, bytes)?;
-            offset += bytes.next_multiple_of(256);
-            Ok(view)
-        })).collect()
+        (0..count).map(|_| {
+            let mut w = self.slot(rank, rows, false, temps.clone(), &mut |bytes| {
+                let bytes = usize::try_from(bytes)?.max(256);
+                let view = Dev::view(owner.clone(), offset, bytes)?;
+                offset += bytes.next_multiple_of(256);
+                Ok(view)
+            })?;
+            if w.wire.buffer.bytes > 256 {
+                // SAFETY: only this lane's `moe_front` writes `wire`, on the engine's stream, and
+                // the shared prefill pipeline gives a unit nothing between its send and its land,
+                // also after a failure. The arena is freed only after `shutdown_submission`
+                // released the link's registrations; a teardown that cannot keeps the storage
+                // (`Retained`) or aborts the process.
+                w.request = Some(unsafe { crate::shared::spark_waves::RequestPlane::new(w.wire.buffer, owner.buffer)? });
+            }
+            Ok(w)
+        }).collect()
     }
 
     fn slot(&self, rank: usize, rows: usize, decode: bool, temps: Rc<Temporaries<'a>>,
@@ -1364,6 +1377,7 @@ impl<'a> StepPlan<'_, 'a> {
             // Between larger planes, never at the arena's end: the Sparks' sessions register the
             // host pages that hold this plane, and those must lie inside the allocation.
             wire: alloc(bytes.wire)?,
+            request: None,
             post: alloc(bytes.post)?,
             comb: alloc(bytes.comb)?,
             x: alloc(bytes.x)?,
@@ -5560,21 +5574,15 @@ impl<'a> GlmfEngine<'a> {
             Ok(request)
         });
         // SAFETY: ids, weights and wire rows hold this layer's `first..first + t` rows in
-        // stream order; the copies read them before later stream work. A prefill wave is sent
-        // from its lane's whole `wire` plane in place: only this lane's next `moe_front`
-        // rewrites it, on this stream behind the wave's `Landed` wait. After a failure or
-        // cancellation the terminal-owned link only marks itself failed and the waits are
-        // released, so that rewrite may meet a SEND that is still queued; the Sparks then get
-        // undefined rows and the failed submission discards every result. The lane is freed
-        // only after `shutdown_submission` destroyed the link's queue pairs; a teardown that
-        // cannot keeps the storage (`Retained`) or aborts the process.
+        // stream order; the copies read them before later stream work. A prefill lane's FP8
+        // rows go out from its request plane (`Workspace::request`).
         let ticket = unsafe {
-            if decode || bf16 {
-                exchange.send(t, payload, layout, [ids, weights, wire], self.stream, combined_reply, build)?
-            } else {
-                ensure!(first == 0, "a GLM Flash prefill wave starts at its lane's first row");
-                exchange.send_in_place(t, payload, layout, [ids, weights, w.wire.buffer], self.stream,
-                    combined_reply, build)?
+            match &w.request {
+                Some(plane) if !decode && !bf16 => {
+                    ensure!(first == 0, "a GLM Flash prefill wave starts at its lane's first row");
+                    exchange.send_from(t, payload, layout, [ids, weights], plane, self.stream, combined_reply, build)?
+                }
+                _ => exchange.send(t, payload, layout, [ids, weights, wire], self.stream, combined_reply, build)?,
             }
         };
         shared()?;
@@ -6000,6 +6008,23 @@ mod prefill_lane_tests {
         assert_eq!(glmf_step_workspaces(&cfg, 2, 4096, 64, &shape, decode, prefill).device_bytes(), shared);
     }
 
+    /// The links' sessions register the prefill lanes' request planes. Every drop of the engine
+    /// runs the submission teardown first, which releases the links' registrations after the
+    /// streams drained, or aborts: no field order decides when the lanes' arena is freed.
+    #[test]
+    fn the_engine_releases_link_registrations_before_any_field_is_freed() {
+        let source = include_str!("engine.rs").split("\n#[cfg(test)]").next().unwrap();
+        let drop = source.split("impl Drop for GlmfEngine<'_> {").nth(1).unwrap();
+        let first = drop.split("fn drop(&mut self) {").nth(1).unwrap().lines()
+            .map(str::trim).find(|line| !line.is_empty() && !line.starts_with("//")).unwrap();
+        assert_eq!(first, "crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), \"GLM Flash engine\");");
+        let teardown = source.split("fn shutdown_submission(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let at = |needle: &str| teardown.find(needle).unwrap_or_else(|| panic!("teardown lost {needle}"));
+        assert!(at("ranks: || self.drain_streams()") < at("link.terminal_quiesce()"));
+        assert!(at("link.terminal_quiesce()") < at("link.terminal_release()"));
+        assert!(at("fatal_drain(result, \"GLM Flash submission shutdown\")") > at("link.terminal_release()"));
+    }
+
     /// A link session registers the host pages that hold a lane's `wire` plane and refuses a
     /// range past the allocation, whatever the lane's rows, count and table sizes.
     #[test]
@@ -6031,6 +6056,8 @@ mod prefill_lane_tests {
                         let arena = w.wire._owner.buffer;
                         let start = w.wire.buffer.ptr as usize - arena.ptr as usize;
                         assert!(w.wire.buffer.bytes >= rows * (cfg.hidden + cfg.hidden / 32));
+                        // `slots` made the lane's request plane, which checks the same containment.
+                        assert!(w.request.is_some());
                         // The arena itself starts on a page: it is far above the allocator's small sizes.
                         assert!((start + w.wire.buffer.bytes).next_multiple_of(PAGE) <= arena.bytes,
                             "lane {lane} of {lanes}, {rows} rows, context {context}");

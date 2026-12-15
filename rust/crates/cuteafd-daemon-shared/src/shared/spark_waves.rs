@@ -104,10 +104,48 @@ use crate::shared::memory::Tag;
 pub type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, bytes::Bytes)
     -> Result<ExpertProtocolV2Request> + Send>;
 
-/// The smallest expert input a wave sends in place ([`Waves::send_in_place`]).
+/// The smallest expert input a wave sends in place ([`Waves::send_from`]).
 /// Decode-sized requests stay staged: reading them from the host costs
 /// nothing measurable, and a staged request leaves its plane free at once.
 pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
+
+/// A device plane a family's prefill waves send their expert input rows
+/// from ([`Waves::send_from`]): one per unit workspace, made once.
+pub struct RequestPlane {
+    plane: CuteafdDeviceBuffer,
+    /// A wave is out from this plane in place and its land is not queued yet.
+    out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RequestPlane {
+    /// `plane`, inside the device allocation `allocation`. Refused when the host pages that hold the plane reach outside the
+    /// allocation: a link session registers whole pages.
+    ///
+    /// # Safety
+    /// - Every write of `plane` is queued on one stream, the one its waves
+    ///   are sent on. A wave's rows are written before its
+    ///   [`Waves::send_from`], and the next write is queued only after that
+    ///   wave's [`Waves::land`] (or one of its variants), also when the
+    ///   wave fails or is cancelled.
+    /// - `allocation` stays allocated until every link the plane is sent on
+    ///   has released its registrations, after the streams drained.
+    pub unsafe fn new(plane: CuteafdDeviceBuffer, allocation: CuteafdDeviceBuffer) -> Result<Self> {
+        // SAFETY: no arguments; reads a system constant.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).context("host page size")?;
+        let (start, base) = (plane.ptr as usize, allocation.ptr as usize);
+        let end = start.checked_add(plane.bytes).context("Spark request plane extent overflow")?;
+        let limit = base.checked_add(allocation.bytes).context("Spark request plane allocation overflow")?;
+        ensure!(page.is_power_of_two() && start != 0 && plane.bytes > 0
+            && plane.device_id == allocation.device_id, "Spark request plane is empty or on another device");
+        ensure!(start / page * page >= base && end.checked_next_multiple_of(page).is_some_and(|end| end <= limit),
+            "Spark request plane's host pages reach outside its allocation ({} bytes at offset {} of {})",
+            plane.bytes, start.wrapping_sub(base), allocation.bytes);
+        Ok(Self { plane, out: Arc::default() })
+    }
+
+    /// The plane, for the kernel that writes its rows.
+    pub fn buffer(&self) -> CuteafdDeviceBuffer { self.plane }
+}
 
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
 pub fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
@@ -322,7 +360,7 @@ impl Words {
 pub enum Source {
     /// Staged by the engine stream into the slot's arena; built on the worker.
     /// `in_place`: the expert input rows were not staged and go out from
-    /// that device plane ([`Waves::send_in_place`]).
+    /// that device plane ([`Waves::send_from`]).
     Staged { layout: RouteStaging, build: BuildRequest, combined_reply: bool,
         in_place: Option<cuteafd_transport::DevicePayload> },
     /// Built on the host already (warm-ups, gates): posted as is.
@@ -1363,8 +1401,10 @@ pub struct Waves<'a> {
     /// [`Self::release_waits`] ran; no wave is sent
     /// until the link resets (a new exchange).
     released: bool,
-    /// The transport sends device payloads ([`Self::send_in_place`]).
+    /// The transport sends device payloads ([`Self::send_from`]).
     in_place: bool,
+    /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
+    sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -1471,7 +1511,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, sent_from: Vec::new() })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1570,23 +1610,27 @@ impl<'a> Waves<'a> {
             Some((stream, layout, sources)))
     }
 
-    /// [`Self::send`] for a prefill-sized wave whose expert input rows
-    /// (`sources[2]`) are not copied to the host: on a link whose NIC reads
-    /// device memory, every rank's request takes them straight from that
-    /// plane. Route ids and gate weights are staged as in `send`. A link
-    /// without that path, and any wave under [`IN_PLACE_MIN_BYTES`], stages
-    /// all three.
+    /// [`Self::send`] for a wave whose expert input rows are in `plane`. A
+    /// wave of at least [`IN_PLACE_MIN_BYTES`], on a link whose NIC reads
+    /// device memory, is sent in place: its rows are not copied to the host
+    /// and every rank's request takes them straight from the plane. Any
+    /// other wave is staged exactly as by `send`. Route ids and gate weights
+    /// are staged either way.
     ///
     /// The NIC reading a prefill request from host memory while the replies
     /// land in the same GPU halves the landing rate (#820); reading it from
     /// the GPU does not.
     ///
     /// Fence between the GPU's write and the NIC's read: the kernel that
-    /// writes `sources[2]` precedes this call on `stream`, which then runs
+    /// writes the plane precedes this call on `stream`, which then runs
     /// the route copies and writes `staged[slot]`. The worker posts the
     /// SENDs only after it reads that word, so the writing kernel has
     /// completed, and a completed kernel's writes are in device memory,
     /// which is what the NIC reads. Nothing is ordered on the host.
+    ///
+    /// A plane with a wave out in place refuses a second one until the
+    /// first one's land is queued: a lane that routes and sends again
+    /// before that would rewrite rows a SEND may still read.
     ///
     /// If a wave fails or is cancelled with requests in flight, the worker
     /// stops every queue pair before releasing stream waits in `finish_worker`.
@@ -1594,19 +1638,26 @@ impl<'a> Waves<'a> {
     /// cannot be stopped, the process aborts before the GPU can reuse a plane.
     ///
     /// # Safety
-    /// As [`Self::send`], and `sources[2]` is a whole plane that is
-    /// rewritten only by `stream` work queued behind this wave's `Landed`
-    /// wait, also after a failure or cancellation. Keep the plane allocated
-    /// until the link releases its registrations after the streams drain.
-    pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
-        sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
-        -> Result<WaveTicket> {
-        ensure!(sources[2].bytes >= layout.wire_bytes && !sources[2].ptr.is_null(), "Spark in-place source is short or null");
-        // SAFETY: this function's contract and fence are `DevicePayload::new`'s.
-        let in_place = (self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES).then(|| unsafe {
-            cuteafd_transport::DevicePayload::new(sources[2].ptr as u64, sources[2].bytes, layout.wire_bytes) });
-        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place },
-            Some((stream, layout, sources)))
+    /// As [`Self::send`] for `routes` (ids, then gate weights); `stream` is
+    /// the plane's one stream ([`RequestPlane::new`]).
+    pub unsafe fn send_from(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
+        routes: [CuteafdDeviceBuffer; 2], plane: &RequestPlane, stream: *mut c_void, combined_reply: bool,
+        build: BuildRequest) -> Result<WaveTicket> {
+        ensure!(plane.plane.bytes >= layout.wire_bytes, "Spark request plane holds {} bytes; the wave has {}",
+            plane.plane.bytes, layout.wire_bytes);
+        let sources = [routes[0], routes[1], plane.plane];
+        if !(self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES) {
+            // SAFETY: forwarded; the staging copies read the plane in stream order.
+            return unsafe { self.send(rows, payload_bytes, layout, sources, stream, combined_reply, build) };
+        }
+        ensure!(!plane.out.load(Ordering::Relaxed), "Spark request plane already has a wave out whose land is not queued");
+        // SAFETY: `RequestPlane::new`'s contract is `DevicePayload::new`'s; the fence is above.
+        let payload = unsafe { cuteafd_transport::DevicePayload::new(plane.plane.ptr as u64, plane.plane.bytes, layout.wire_bytes) };
+        let ticket = self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: Some(payload) },
+            Some((stream, layout, sources)))?;
+        plane.out.store(true, Ordering::Relaxed);
+        self.sent_from.push((ticket.sequence, plane.out.clone()));
+        Ok(ticket)
     }
 
     /// Queues a wave whose request the host already built (warm-ups, gates):
@@ -1646,6 +1697,11 @@ impl<'a> Waves<'a> {
             unsafe { self.pull(ticket.sequence, slot, ticket.payload_bytes, rest, false, stream)? };
         }
         self.unread[slot] = true;
+        // The plane's next write is queued from here on, behind the wait above.
+        self.sent_from.retain(|(sequence, out)| {
+            if *sequence == ticket.sequence { out.store(false, Ordering::Relaxed); }
+            *sequence != ticket.sequence
+        });
         Ok(())
     }
 
@@ -1892,6 +1948,8 @@ impl Drop for Waves<'_> {
                 self.library.quarantine_module_after_failed_drain();
             }
         }
+        // No wave of this exchange is out any more: its planes take sends again.
+        for (_, out) in self.sent_from.drain(..) { out.store(false, Ordering::Relaxed); }
     }
 }
 
