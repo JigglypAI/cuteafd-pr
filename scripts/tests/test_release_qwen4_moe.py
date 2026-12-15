@@ -1,4 +1,4 @@
-"""Release images carry the Qwen4 MoE ProgramKit and the FITQ expert packages (#875)."""
+"""Release images carry the Qwen4 MoE ProgramKit and the expert packages of its cards (#875)."""
 import hashlib
 import importlib.util
 import json
@@ -73,36 +73,60 @@ def test_kit_contract_is_the_packagers_inventory(release, packager):
     assert contract["sm"] == {"coordinator": 120, "spark": 121} and contract["schema"] == packager.KIT_SCHEMA
 
 
-def test_release_scope_adds_only_the_fitq_packages(release, tmp_path):
+@pytest.fixture(scope="module")
+def grown(release, tmp_path_factory):
+    """The release scope before the FITQ and MUL1 entries, with the FITQ ones, and as it ships."""
     payload = json.loads(MATRIX.read_text())
-    added = [entry for entry in payload["export_only_entries"] if "-fitq-" in entry["name"]]
-    assert len(added) == 6
-    without = {**payload, "export_only_entries": [e for e in payload["export_only_entries"] if e not in added]}
-    (tmp_path / "scripts/bench").mkdir(parents=True)
-    matrix = tmp_path / "scripts/bench" / MATRIX.name
-    matrix.write_text(json.dumps(without))
-    (matrix.with_name("release-smoke-v6.json")).write_bytes(MATRIX.with_name("release-smoke-v6.json").read_bytes())
-    before, _ = release.derive(ROOT, matrix, "all", {})
-    after, _ = release.derive(ROOT, MATRIX, "all", {})
-    changed = {key.removeprefix(PREFIX): (release.tokens(after[key]) - release.tokens(before[key]),
-                                          release.tokens(before[key]) - release.tokens(after[key]))
-               for key in after if after[key] != before[key]}
+    folder = tmp_path_factory.mktemp("matrix") / "scripts/bench"
+    folder.mkdir(parents=True)
+    folder.joinpath("release-smoke-v6.json").write_bytes(MATRIX.with_name("release-smoke-v6.json").read_bytes())
+    scopes = []
+    for left_out in (("-fitq-", "-k45-mul1-"), ("-k45-mul1-",), ()):
+        entries = [entry for entry in payload["export_only_entries"] if not any(key in entry["name"] for key in left_out)]
+        matrix = folder / MATRIX.name
+        matrix.write_text(json.dumps({**payload, "export_only_entries": entries}))
+        scopes.append((release.derive(ROOT, matrix, "all", {})[0],
+                       {entry["name"]: entry for entry in release.requirements(ROOT, matrix, "all")}))
+    return scopes
+
+
+def _added(release, before, after):
+    """What the derived switches gained and lost, and the new entries; every other entry is unchanged."""
+    (old, old_wanted), (new, wanted) = before, after
+    assert {name: wanted.get(name) for name in old_wanted} == old_wanted
+    gained = lambda a, b: release.tokens(a) - release.tokens(b)
+    return {key.removeprefix(PREFIX): (gained(new[key], old[key]), gained(old[key], new[key]))
+            for key in new if new[key] != old[key]}, {name: wanted[name] for name in wanted if name not in old_wanted}
+
+
+def test_release_scope_adds_only_the_fitq_packages(release, grown):
+    changed, wanted = _added(release, *grown[:2])
     assert changed == {
         "QWEN4_MOE_AOT": ({"ON"}, {"OFF"}),
         "EXPERT_FAMILIES": ({"glmf:exl3-k46-fitq", "qwen4moe:exl3-k23q3-fitq", "qwen4moe:exl3-k46-fitq"}, set()),
         "GENERIC_SPARK_COUNTS": ({"glmf:fitq=2", "glmf:fitq=4", "glmf:fitq=8", "qwen4moe=1",
                                   "qwen4moe:fitq=1", "qwen4moe:fitq=2", "qwen4moe:fitq=4"}, set()),
     }
-    wanted = {entry["name"]: entry for entry in release.requirements(ROOT, MATRIX, "all")}
-    old = release.requirements(ROOT, matrix, "all")
-    assert [entry for entry in old if wanted.get(entry["name"]) != entry] == []
-    assert set(wanted) - {entry["name"] for entry in old} == {entry["name"] for entry in added}
+    assert len(wanted) == 6
     for pair in ("k23q3", "k46"):
         package = f"qwen4moe:exl3-{pair}-fitq"
         spark, dual = (wanted[f"qwen4-moe-{pair}-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
         assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
         assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
     assert wanted["glmf-fitq-k4-export-min"]["spark_layouts"] == {"glmf:exl3-k46-fitq": ["tp2-rank0", "tp2-rank1"]}
+
+
+def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
+    changed, wanted = _added(release, *grown[1:])
+    package = "qwen4moe:exl3-k45-mul1"
+    assert changed == {
+        "EXPERT_FAMILIES": ({package}, set()),
+        "GENERIC_SPARK_COUNTS": ({"qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4"}, set()),
+    }
+    assert set(wanted) == {"qwen4-moe-k45-mul1-export-1rtx-1spark", "qwen4-moe-k45-mul1-export-2rtx"}
+    spark, dual = (wanted[f"qwen4-moe-k45-mul1-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
+    assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
+    assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
 
 
 def test_publication_requirements_derive_the_kit_contract_from_the_revision(release):

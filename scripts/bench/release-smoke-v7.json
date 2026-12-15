@@ -37,6 +37,16 @@
       "config": "examples/configs/lfm3-1.7b-nvfp4-max.config"
     },
     {
+      "name": "qwen4-moe-k45-mul1-export-1rtx-1spark",
+      "family": "qwen4_moe",
+      "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config"
+    },
+    {
+      "name": "qwen4-moe-k45-mul1-export-2rtx",
+      "family": "qwen4_moe",
+      "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config"
+    },
+    {
       "name": "qwen4-moe-k23q3-fitq-export-1rtx-1spark",
       "family": "qwen4_moe",
       "config": "cuteafd.config",
