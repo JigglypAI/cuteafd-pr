@@ -150,7 +150,7 @@ pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&
     )
 }
 
-/// Whether an RTX package rank root (`<package>/rtx-tp<n>`) ships FITQ WS A8 prefill programs:
+/// Whether a package rank root (`<package>/rtx-tp<n>` or `tp<world>-rank<r>`) ships FITQ WS A8 prefill programs:
 /// any `m<capacity>-a8` export with its manifest. Which capacities need one is checked where
 /// they bind ([`routed_capacity_manifest`]).
 pub fn package_ships_a8(root: &std::path::Path) -> Result<bool> {

@@ -541,14 +541,22 @@ impl Manifest {
                 // tiers); only tiers the pinned kernel cannot certify are refused (#680).
                 super::fitq_ws_a8::check_tiers(&self.bits)?;
                 if cuteafd_loader_io::formats::exl3_storage::fitq_q(self.bits[0]) {
-                    // mixed_trellis selects the SyAv core for shared_fc1_rotation,
-                    // even when the export advertises Q tiers. Require the Q path.
-                    ensure!(self.warp_specialized && contract.broadcast_suh && !contract.shared_fc1_rotation,
-                        "FITQ Q WS A8 requires broadcast SUH without shared FC1 rotation and refuses PerExpertGU");
-                    ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
-                        && contract.prerotate && contract.accum_bits == 32 && !contract.in_kernel_finalize
+                    ensure!(self.warp_specialized && contract.broadcast_suh != contract.shared_fc1_rotation,
+                        "FITQ Q WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
+                         PerExpertGU");
+                    ensure!(contract.prerotate && contract.accum_bits == 32
                         && self.capacity > Exl3Prefill::DECODE_ROWS as usize && self.route_block == 64,
-                        "FITQ Q WS A8 requires the SM120 FP32 prefill contract");
+                        "FITQ Q WS A8 requires the packed 64-row prefill contract");
+                    // Separate rows are the RTX coordinator's programs, the shared row the Spark
+                    // workers' (#830; SM120 only as a loopback build).
+                    if contract.shared_fc1_rotation {
+                        ensure!(matches!(self.compute, Some([12, 0 | 1])) && self.output_dtype == "bf16",
+                            "FITQ Q WS A8 with a shared FC1 row requires the Spark BF16 contract");
+                    } else {
+                        ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
+                            && !contract.in_kernel_finalize,
+                            "FITQ Q WS A8 with separate FC1 rows requires the SM120 FP32 contract");
+                    }
                 }
                 contract.validate(self.intermediate, self.buffers.get("workspace")
                     .filter(|buffer| buffer.allocation == "workspace")
@@ -2818,7 +2826,7 @@ mod tests {
                         if mode.a8(capacity) {
                             let rejected: Manifest = serde_json::from_value(read(&controls)?)?;
                             let error = rejected.validate_native_contract().unwrap_err();
-                            assert!(error.to_string().contains("shared FC1 rotation"), "{error}");
+                            assert!(error.to_string().contains("shared FC1 row"), "{error}");
                         }
                         for rank in 0..world {
                             let layout = catalog.exl3().unwrap().residency(V41Exl3Layer::Backbone(0), world, rank)?;
@@ -2885,7 +2893,25 @@ mod tests {
             q["fitq_ws_a8"]["shared_fc1_rotation"] = true.into();
             assert!(validate(q.clone()).is_err());
             q["fitq_ws_a8"]["broadcast_suh"] = false.into();
-            assert!(validate(q.clone()).is_err());
+            assert!(validate(q.clone()).is_err(), "a shared row with the RTX's FP32 sums");
+            // The Spark form (#830): one shared row, BF16 sums, every even world's width.
+            let mut spark = q.clone();
+            spark["output_dtype"] = "bf16".into();
+            spark["compute"] = serde_json::json!([12, 1]);
+            for (width, stride) in [(512, 544), (256, 272), (128, 144)] {
+                spark["intermediate"] = width.into();
+                spark["fitq_ws_a8"]["activated_stride_bytes"] = stride.into();
+                validate(spark.clone()).unwrap();
+            }
+            for (key, invalid) in [("compute", serde_json::Value::Null), ("compute", serde_json::json!([12, 2])),
+                ("output_dtype", "fp32".into()), ("capacity", 128.into()), ("intermediate", 64.into()),
+                ("warp_specialized", false.into())] {
+                let mut bad = spark.clone();
+                bad[key] = invalid;
+                assert!(validate(bad).is_err(), "Spark {key}");
+            }
+            spark["fitq_ws_a8"]["prerotate"] = false.into();
+            assert!(validate(spark).is_err());
             q["fitq_ws_a8"]["shared_fc1_rotation"] = false.into();
             assert!(validate(q).is_err());
         }

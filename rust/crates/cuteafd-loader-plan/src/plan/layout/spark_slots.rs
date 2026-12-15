@@ -210,7 +210,9 @@ pub fn catalog_owner_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalo
 }
 
 /// Shared catalog-owner dispatch with explicit `fitq_prefill` policy and optional
-/// `PROGRAMS.json` manifest path. When an installed `tp<world>-rank<rank>` EXL3
+/// `PROGRAMS.json` manifest path. The package decides whether `int8` runs: one without
+/// `m<capacity>-a8` programs prefills A16 ([`cuteafd_loader_placement::plan::fitq_prefill::Policy::routed_for`]),
+/// as its worker does. When an installed `tp<world>-rank<rank>` EXL3
 /// package exists beside `manifest`, reads and validates its capacity manifests via
 /// [`cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest`]; otherwise reads and
 /// validates the sealed SM121 census row matching `(family, codebook, width, compact)`.
@@ -251,6 +253,9 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let decoder_tiers = exl3.decoder_tiers();
     let layout = format!("tp{}-rank{rank}", working.spark_ranks);
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, &layout)? {
+        let requested = fitq_prefill;
+        let fitq_prefill = requested.routed_for(codebook, cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?);
+        log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
         let manifests = capacities.iter().map(|&cap|
@@ -264,12 +269,24 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
         Some(codebook), Some(decoder_tiers), fitq_prefill, extent)
 }
 
+/// The planner's half of the worker's "EXL3 Spark routed prefill" line.
+fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
+    if codebook == cuteafd_loader_io::Exl3Codebook::Fitq
+        && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
+        tracing::info!(%requested, %resolved, %package, "EXL3 Spark routed prefill plan");
+    }
+}
+
 pub fn exl3_census() -> &'static [serde_json::Value] {
     static RECORDED: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
     RECORDED.get_or_init(|| serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json"))
         .expect("bundled Spark owner census is valid JSON"))
 }
 
+/// The census manifests a capacity set runs, and the prefill policy they run at: a row records the
+/// standard package, so one without `a8_manifests` is a package that prefills A16.
 fn select_recorded_exl3_manifests(
     rows: &[serde_json::Value],
     family: &str,
@@ -280,7 +297,7 @@ fn select_recorded_exl3_manifests(
     tiers: Option<&[usize]>,
     capacities: &[u32],
     fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-) -> anyhow::Result<Vec<serde_json::Value>> {
+) -> anyhow::Result<(Vec<serde_json::Value>, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
     let matches_shape = |row: &&serde_json::Value| {
         row["family"] == family
             && row["format"] == "exl3"
@@ -325,15 +342,16 @@ fn select_recorded_exl3_manifests(
     };
     let a16_pool = row["manifests"].as_array().context("EXL3 census manifests absent")?;
     let a8_pool = row.get("a8_manifests").and_then(serde_json::Value::as_array);
-    capacities.iter().map(|&capacity| {
+    let requested = fitq_prefill;
+    let fitq_prefill = codebook.map_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+        |cb| requested.routed_for(cb, a8_pool.is_some()));
+    if let (Some(cb), Some(&capacity)) = (codebook, capacities.last()) {
+        log_spark_prefill(cb, capacity, requested, fitq_prefill,
+            &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
+    }
+    let manifests = capacities.iter().map(|&capacity| {
         let a8 = codebook.is_some_and(|cb| fitq_prefill.routed_a8(cb, capacity));
-        let pool = if a8 {
-            a8_pool.with_context(|| format!(
-                "EXL3 census lacks FITQ WS A8 siblings for {family} width{width}; set FITQ_PREFILL=exact"
-            ))?
-        } else {
-            a16_pool
-        };
+        let pool = a8_pool.filter(|_| a8).unwrap_or(a16_pool);
         pool.iter()
             .find(|manifest| manifest["capacity"].as_u64() == Some(u64::from(capacity)))
             .cloned()
@@ -341,7 +359,8 @@ fn select_recorded_exl3_manifests(
                 "EXL3 census lacks {family} width{width}/m{capacity}{}",
                 if a8 { "-a8" } else { "" }
             ))
-    }).collect()
+    }).collect::<anyhow::Result<_>>()?;
+    Ok((manifests, fitq_prefill))
 }
 
 fn validate_exl3_owner_manifests(
@@ -440,7 +459,7 @@ pub fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: &str,
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
     anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
-    let manifests = select_recorded_exl3_manifests(
+    let (manifests, fitq_prefill) = select_recorded_exl3_manifests(
         rows, family, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill,
     )?;
     validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
@@ -461,7 +480,7 @@ pub fn recorded_exl3_manifests(
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(capacity as usize)?;
     select_recorded_exl3_manifests(
         exl3_census(), family, geometry, width, compact, Some(codebook), tiers, &capacities, fitq_prefill,
-    )
+    ).map(|(manifests, _)| manifests)
 }
 
 /// One native NVFP4 owner on the shared FP8-family worker: the installed

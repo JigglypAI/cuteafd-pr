@@ -182,8 +182,8 @@ verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
 without those exports refuses the view by name. fp8-compact runs on the RTX only (no
 Spark layout).
 
-**Spark experts (#614, priced in #691; FITQ SyAv K2/K3 in #726).** The MC quants also run their
-K4 and FITQ SyAv K2/K3 routed experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC
+**Spark experts (#614, priced in #691; FITQ SyAv K2/K3 in #726, the FITQ Q pairs in #830).** The MC quants also run their
+K4 and FITQ K2/K3 routed experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC
 does: the RTX keeps the core and attention (and any onboarded prefix), and the Spark
 workers read the same catalog and run the `exl3-qwen4moe` Spark package
 (BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
@@ -269,11 +269,13 @@ codebook that encoded the weights. The loader writes `fp32(unit) / 2` into the 1
 front of each Q tier's row scales, where the kernels read it, and refuses a Q package whose file,
 entry or unit is missing or invalid (#802). K2 and K3 Q experts resolve the decoder
 tiers [1032, 1033] (package `exl3-qwen4moe-k23q3-fitq`) or [1022, 1023]
-(`exl3-qwen4moe-k23q2-fitq`); Q beside any other code, or Q2 beside Q3, is refused. The Q
-packages run the cooperative kernel only (like t2p5: no warp-specialized prefill, A8 siblings
-or row-addressed segments, so `FITQ_PREFILL` does not apply) and need a SparkInfer pin that
-registers `FITQ_Q_WIDTHS`; the packager refuses older pins. They are RTX-only until their
-Spark layouts are qualified. Every FITQ code's `suh` may carry real input-channel scales
+(`exl3-qwen4moe-k23q2-fitq`); Q beside any other code, or Q2 beside Q3, is refused. Both
+packages run on the RTX coordinators (cooperative A16 for decode and prefill) and on 1, 2 or 4
+Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode and
+warp-specialized A16 prefill above 128 rows. They have no row-addressed segments. Their
+INT8 prefill siblings are built only with `package_exl3_aot.py build --fitq-q-a8` while their
+quality is being qualified, so `FITQ_PREFILL=int8` prefills A16 on a standard package. They need a
+SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales
 (signs times per-channel magnitudes), which the kernels read as stored. FITQp gives each core
 matrix its own scales; a layer's routed experts share one gate / up vector (the RMS over every
 expert's gate and up weights, which A8 prefill's shared FC1 rotation requires and checks at

@@ -602,6 +602,17 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
     assert not pinned.supports_routed_fitq_q(tmp_path / "missing")
     assert pinned.supports_routed_fitq_q()
 
+    # #830: Spark Q packages also need the general WS A8 kernel that decodes each tier by its code.
+    kernel = registered / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "fitq_ws_a8.py"
+    kernel.parent.mkdir(parents=True)
+    kernel.write_text("kind = FITQ_T2 if bits == 2 else FITQ_T3\n", encoding="utf-8")
+    assert not pinned.supports_routed_fitq_q_spark_a8(registered)
+    with pytest.raises(ValueError, match=r"FITQ Q Spark packages require a newer SparkInfer pin \(current revision fixture"):
+        pinned.require_routed_fitq_q_spark_a8(registered, "fixture")
+    kernel.write_text("import struct\n\n\ndef fitq_ws_a8_code(code, bits):\n    return code\n", encoding="utf-8")
+    assert pinned.supports_routed_fitq_q_spark_a8(registered)
+    assert pinned.supports_routed_fitq_q_spark_a8()
+
 
 def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
     """#631: the t2p5 pin probe accepts a SparkInfer tree whose FITQ registry defines

@@ -455,7 +455,7 @@ impl FamilyModel for Model {
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
             let package = mc_package(bits, codebook, self.fitq_t2p5, self.fitq_q)?;
             return Some(ExpertContract {
-                // Spark ranks take the even worlds of the K4 and FITQ SyAv K2/K3 exl3-qwen4moe
+                // Spark ranks take the even worlds of the K4 and FITQ K2/K3 (SyAv or Q) exl3-qwen4moe
                 // packages (1, 2 or 4): no compact storage. MCG/MUL1 K2 and FITQ t2p5 have no
                 // Spark layouts yet (#630, #631).
                 spark_worlds: cuteafd_loader_placement::plan::experts_core::spark_worlds(&package, self.cfg.moe_intermediate),

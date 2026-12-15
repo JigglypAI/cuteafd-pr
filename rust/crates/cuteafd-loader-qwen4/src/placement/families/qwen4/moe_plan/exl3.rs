@@ -1,5 +1,5 @@
-//! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691, #726): an MC quant's
-//! K4 and FITQ SyAv K2/K3 routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
+//! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691, #726, #830): an MC quant's
+//! K4 and FITQ K2/K3 (SyAv or Q) routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
 //! executor on the coordinators' onboarded prefix and, with Spark ranks at an even world
 //! (1, 2 or 4; no compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
 //!
@@ -114,7 +114,6 @@ pub struct Exl3Spark {
     pub prefill_waves: usize,
     pub decode_rows: usize,
     pub mount_mode: MountMode,
-    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     pub io: SparkIoBytes,
     pub ranks: Vec<Exl3SparkRank>,
 }
@@ -333,13 +332,6 @@ impl Exl3Experts {
             "Qwen4 MoE EXL3 Spark bound rows ({bound_rows}) differ from coordinator rows ({})",
             self.rows
         );
-        let spark_fitq_prefill = if self.codebook == cuteafd_loader_io::Exl3Codebook::Fitq
-            && requested_fitq_prefill.routed()
-        {
-            cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8
-        } else {
-            cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact
-        };
         let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
             cuteafd_core::Exl3RowPolicy::for_geometry(geometry),
         );
@@ -424,7 +416,7 @@ impl Exl3Experts {
                         &probe_working,
                         rank,
                         extent,
-                        spark_fitq_prefill,
+                        requested_fitq_prefill,
                         manifest,
                     )?;
                     let route_staging_bytes = bytes
@@ -452,7 +444,6 @@ impl Exl3Experts {
             prefill_waves,
             decode_rows,
             mount_mode,
-            fitq_prefill: spark_fitq_prefill,
             io,
             ranks: spark_ranks,
         });

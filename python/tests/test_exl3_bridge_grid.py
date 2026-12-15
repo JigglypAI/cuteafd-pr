@@ -34,7 +34,7 @@ class FitqQExportTests(unittest.TestCase):
             'torch': SimpleNamespace(cuda=SimpleNamespace(get_device_properties=lambda _: props), int32='int32'),
             'b12x.moe._shared.kernels.w4a16.host': SimpleNamespace(route_pack_capacity=lambda *a, **kw: (0, a[0])),
             'b12x.moe._shared.kernels.w4a16.mixed_trellis': SimpleNamespace(
-                EXL3_AOT_MAX_SMS={(12, 0): 1}, compile_mixed_trellis=compile_core, make_mixed_trellis_buffers=None),
+                EXL3_AOT_MAX_SMS={(12, 0): 1, (12, 1): 1}, compile_mixed_trellis=compile_core, make_mixed_trellis_buffers=None),
             'b12x.moe.fused_moe._impl': SimpleNamespace(
                 _projection_mixed_direct_topk_routes=lambda *a, **kw: False,
                 _projection_mixed_tile_config=lambda *a, **kw: None),
@@ -47,10 +47,9 @@ class FitqQExportTests(unittest.TestCase):
                             warp_specialized=True, broadcast_suh=True)
                 compile_core.reset_mock()
                 for change, error in [
-                        (dict(shared_fc1_rotation=True), 'separate FC1 rows'),
-                        (dict(broadcast_suh=False), 'separate FC1 rows'),
-                        (dict(row_addresses=True), 'without row addresses'),
-                        (dict(activations='a16', broadcast_suh=False), 'cooperative A16'),
+                        (dict(shared_fc1_rotation=True), 'requires BF16 SiLU Spark prefill'),
+                        (dict(broadcast_suh=False), 'no PerExpertGU'),
+                        (dict(row_addresses=True), 'no row-address'),
                         (dict(capacity=128), 'coordinator prefill'),
                         (dict(output_dtype='bf16'), 'coordinator prefill'),
                         (dict(route_block=32), 'coordinator prefill')]:
@@ -66,7 +65,14 @@ class FitqQExportTests(unittest.TestCase):
                                                                 fitq_ws_a8_shared_rotation=shared)
                     with self.assertRaisesRegex(ValueError, 'compiler did not bind'):
                         tool.export(**{**args, 'intermediate': 128})
-                self.assertEqual(compile_core.call_count, 3)
+                # The Spark form: one shared row, BF16 sums.
+                spark = {**args, 'shared_fc1_rotation': True, 'output_dtype': 'bf16', 'broadcast_suh': False}
+                for compiled, shared in [(codes[::-1], True), (codes, False)]:
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=True,
+                                                                fitq_ws_a8_shared_rotation=shared)
+                    with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'compiler did not bind'):
+                        tool.export(**spark)
+                self.assertEqual(compile_core.call_count, 5)
                 self.assertFalse(args['output'].exists())
 
 

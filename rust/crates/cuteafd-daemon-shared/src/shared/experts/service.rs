@@ -1060,6 +1060,100 @@ mod tests {
         assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mul1, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
     }
 
+    /// The worker's package decides `int8` (#830): one without `m<capacity>-a8` programs (a
+    /// standard FITQ Q package) prefills A16 under the default policy.
+    #[test]
+    fn int8_prefill_follows_the_rank_package() -> Result<()> {
+        use crate::shared::experts::exl3::execution::Exl3Prefill;
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg};
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        let root = tempfile::tempdir()?;
+        let install = |name: &str| -> Result<()> {
+            std::fs::create_dir_all(root.path().join(name))?;
+            Ok(std::fs::write(root.path().join(name).join("v41_exl3.json"), "{}")?)
+        };
+        install("m256")?;
+        let mut worker = config(2, 0);
+        assert_eq!(worker.fitq_prefill, Policy::Int8);
+        assert_eq!(worker.exl3_exports(Fitq, root.path())?.prefill, Exl3Prefill::A16);
+        install("m256-a8")?;
+        assert_eq!(worker.exl3_exports(Fitq, root.path())?.prefill, Exl3Prefill::A8);
+        assert_eq!(worker.exl3_exports(Mcg, root.path())?.prefill, Exl3Prefill::A16);
+        worker.fitq_prefill = Policy::Exact;
+        assert_eq!(worker.exl3_exports(Fitq, root.path())?.prefill, Exl3Prefill::A16);
+        Ok(())
+    }
+
+    /// A standard FITQ Q package on one Spark under the default int8 policy (#830): the plan reserves
+    /// the A16 programs' scratch, and the worker's start-up check accepts that package and sizes
+    /// exactly the same owners from it.
+    #[test]
+    fn standard_fitq_q_package_plans_a16_scratch_and_the_worker_starts_with_it() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_FITQ_Q_SPARK_START";
+        const CENSUS: &str = include_str!("../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json");
+        if std::env::var_os(CHILD).is_none() {
+            // The expert geometry is fixed per process; isolate it from parallel tests.
+            let output = std::process::Command::new(std::env::current_exe()?).args(["--exact",
+                "shared::experts::service::tests::standard_fitq_q_package_plans_a16_scratch_and_the_worker_starts_with_it",
+                "--nocapture"]).env(CHILD, "1").output()?;
+            let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            ensure!(output.status.success() && out.contains("1 passed"), "worker start child: {}\n{out}\n{err}", output.status);
+            return Ok(());
+        }
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K3};
+        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
+        use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+        use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        cuteafd_core::set_expert_geometry(geometry).map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
+        let census: Vec<serde_json::Value> = serde_json::from_str(CENSUS)?;
+        for (code, package) in [(FITQ_Q3K3, "exl3-qwen4moe-k23q3-fitq"), (FITQ_Q2K3, "exl3-qwen4moe-k23q2-fitq")] {
+            let root = tempfile::tempdir()?;
+            let snapshot = root.path().join("snapshot");
+            std::fs::create_dir(&snapshot)?;
+            testing::write_qwen4_moe_mc_snapshot(&snapshot, "fitq", code);
+            let programs = root.path().join("PROGRAMS.json");
+            let row = census.iter().find(|row| row["package"] == format!("{package}/tp1-width512")).context("census row")?;
+            assert!(row.get("a8_manifests").is_none(), "{package} ships no int8 programs");
+            for manifest in row["manifests"].as_array().context("manifests")? {
+                let capacity = manifest["capacity"].as_u64().context("capacity")?;
+                let directory = root.path().join(format!("exl3/{package}/tp1-rank0/m{capacity}"));
+                std::fs::create_dir_all(&directory)?;
+                let mut manifest = manifest.clone();
+                manifest["objects"] = serde_json::json!([]);
+                manifest["trellis_lut"]["sha256"] = "unread".into();
+                manifest["decode_capacity"] = (capacity <= 128).into();
+                std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?;
+            }
+            let catalog = cuteafd_loader::read_expert_catalog_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+            testing::install_qwen4_moe_exl3_rtx_package(&programs, "fitq", [code - 1, code]);
+            let planned = |policy| -> Result<_> {
+                Ok(Exl3Experts::read(&catalog, Some(&programs), 40, 1, 2752, policy)?
+                    .with_sparks(&catalog, Some(&programs), 1, 2752, 3, 64, MountMode::DirectMount, policy)?
+                    .spark.context("priced Spark")?.ranks[0].workspace)
+            };
+            let backend = SparkBackend::for_catalog(&catalog)?;
+            let mut worker = config(1, 0);
+            worker.library = root.path().join("libcuteafd.so");
+            worker.snapshot = snapshot;
+            worker.capacity = 2752;
+            worker.selected_layers = Some((0..40).collect());
+            let admission = worker.model_admission.as_mut().context("admission")?;
+            admission.executions = admit_family("qwen4_moe", &backend.exports(), Some(64), 2752, 3)?;
+            for endpoint in &mut admission.endpoints {
+                (endpoint.capacity, endpoint.ingress) = (2752, cuteafd_core::SparkIngress::Bf16);
+            }
+            assert_eq!(worker.fitq_prefill, Policy::Int8);
+            let plan = planned(Policy::Int8)?;
+            // The A16 prefill owner alone; the int8 programs would need 54 MB.
+            assert!(plan.device_bytes > 198_682_692, "{package}: {plan:?}");
+            assert_eq!(plan, planned(Policy::Exact)?, "{package}");
+            assert_eq!(backend::exl3_execution_workspace(&catalog, &worker, false)?, plan, "{package}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn unqualified_transport_worlds_are_rejected_before_shard_selection() {
         for world in [0, cuteafd_core::MAX_SPARK_WORLD + 1] {
@@ -2068,11 +2162,16 @@ impl NativeExpertServiceConfig {
         })
     }
 
-    /// The export sibling each capacity of a `codebook` checkpoint runs on this worker.
-    pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
-        -> crate::shared::experts::exl3::execution::Exl3Exports {
-        crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
-            prefill: crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(self.fitq_prefill, codebook) }
+    /// The export sibling each capacity of a `codebook` checkpoint runs from the package rank
+    /// `directory`: `int8` prefill only when the package ships its A8 programs, as on the RTX.
+    pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook, directory: &std::path::Path)
+        -> Result<crate::shared::experts::exl3::execution::Exl3Exports> {
+        let policy = if codebook == cuteafd_loader_io::Exl3Codebook::Fitq && self.fitq_prefill.routed() {
+            self.fitq_prefill.routed_for(codebook,
+                cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(directory)?)
+        } else { cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact };
+        Ok(crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
+            prefill: crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(policy, codebook) })
     }
 
     fn exl3_directory(&self, catalog: &OfficialV41Catalog) -> Result<PathBuf> {
@@ -2089,7 +2188,7 @@ impl NativeExpertServiceConfig {
             let plan = crate::shared::experts::exl3::planned_residency(catalog,
                 self.exl3_selection(layer)?)?;
             crate::shared::experts::exl3::worker::Exl3Worker::validate_planned_residency(
-                directory, self.capacity, self.exl3_exports(plan.codebook), &plan, geometry)?;
+                directory, self.capacity, self.exl3_exports(plan.codebook, directory)?, &plan, geometry)?;
         }
         Ok(())
     }

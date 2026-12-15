@@ -1372,8 +1372,8 @@ impl<'a> QwenMoe<'a> {
         ensure!(self.model.publication() == Publication::Exl3,
             "EXL3 routed owners need an MC EXL3 checkpoint");
         if s.sparks > 0 {
-            // The exact package (codebook and routed width): the K2/K3 packages have no Spark
-            // layouts yet and are refused by name (#630); the K4 ones take 1, 2 or 4 Sparks (#614).
+            // The exact package (codebook and routed width): the MCG/MUL1 K2/K3 and FITQ t2p5 ones
+            // have no Spark layouts yet and are refused by name (#630); the others take 1, 2 or 4.
             let package = experts.package();
             cuteafd_loader_placement::plan::experts_core::spark_serving_recipe(&package, self.model.geometry().moe_intermediate, s.sparks)
                 .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;

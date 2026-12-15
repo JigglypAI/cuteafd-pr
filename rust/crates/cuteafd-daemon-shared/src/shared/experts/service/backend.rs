@@ -323,16 +323,15 @@ impl<'a> Weights<'a> {
                     config.capacity as usize, remaining, ling.modules.take())?)
             }
             Self::Exl3(weights) => {
+                let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
+                let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout());
                 let execution = Exl3Worker::with_modules(
                     library,
                     weights.clone(),
-                    &{
-                        let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
-                        config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout())
-                    },
+                    &directory,
                     config.capacity,
                     remaining,
-                    config.exl3_exports(weights.first().context("EXL3 worker has no resident weights")?.layout.codebook),
+                    config.exl3_exports(plan.codebook, &directory)?,
                     epilogue,
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
@@ -947,6 +946,46 @@ fn ergo_rank_input(config: &NativeExpertServiceConfig) -> Result<cuteafd_core::E
     })
 }
 
+/// Validate this rank's installed EXL3 package and size the owners of its admitted executions,
+/// before any allocation.
+pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig, ergo_grouped: bool)
+    -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let exl3_directory = config.exl3_directory(catalog)?;
+    let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook(), &exl3_directory)?;
+    tracing::info!(rank = config.rank, requested = %config.fitq_prefill, resolved = ?exports.prefill,
+        package = %exl3_directory.display(), "EXL3 Spark routed prefill");
+    Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank, exports)?;
+    config.validate_exl3_residency(catalog, &exl3_directory)?;
+
+    let epilogue = Exl3Epilogue::for_catalog(catalog);
+    let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+    let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format, exports.prefill);
+    spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+        let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
+            .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
+        let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
+            .context("EXL3 route staging overflow")?;
+        // A prefill owner's merged waves: segments arena, staged slices and
+        // tables (device) plus row-address descriptors per queued unit.
+        let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
+        let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
+        let (partial_device, partial_pinned) = if ergo_grouped {
+            let owners = cuteafd_loader_placement::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
+            (
+                usize::try_from(owners.device_bytes()?)?,
+                usize::try_from(owners.pinned_bytes_per_unit()?)?,
+            )
+        } else if epilogue == Exl3Epilogue::PartialReplies {
+            // Muse: one device set of three u32 row maps, pinned maps per queued unit.
+            let maps = crate::shared::experts::exl3::partial::muse_staging_bytes(capacity as usize, 1)?;
+            (maps, maps)
+        } else {
+            (0, 0)
+        };
+        Ok((device, waves + partial_device, staging + descriptors + partial_pinned))
+    })
+}
+
 pub(super) fn load_exl3<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
@@ -974,38 +1013,7 @@ pub(super) fn load_exl3<'a>(
             Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
         })?
     } else {
-        let exl3_directory = config.exl3_directory(catalog)?;
-        let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
-        Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank, exports)?;
-        config.validate_exl3_residency(catalog, &exl3_directory)?;
-
-        let epilogue = Exl3Epilogue::for_catalog(catalog);
-        let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format, exports.prefill);
-        spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-            let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
-                .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
-            let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
-                .context("EXL3 route staging overflow")?;
-            // A prefill owner's merged waves: segments arena, staged slices and
-            // tables (device) plus row-address descriptors per queued unit.
-            let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
-            let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
-            let (partial_device, partial_pinned) = if ergo_grouped {
-                let owners = cuteafd_loader_placement::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
-                (
-                    usize::try_from(owners.device_bytes()?)?,
-                    usize::try_from(owners.pinned_bytes_per_unit()?)?,
-                )
-            } else if epilogue == Exl3Epilogue::PartialReplies {
-                // Muse: one device set of three u32 row maps, pinned maps per queued unit.
-                let maps = crate::shared::experts::exl3::partial::muse_staging_bytes(capacity as usize, 1)?;
-                (maps, maps)
-            } else {
-                (0, 0)
-            };
-            Ok((device, waves + partial_device, staging + descriptors + partial_pinned))
-        })?
+        exl3_execution_workspace(catalog, config, ergo_grouped)?
     };
     let workspace = usize::try_from(workspace.total().context("EXL3 owner workspace overflow")?)?;
     let layers = config.resident_layers(catalog.routed_experts().layers)?;
@@ -1031,7 +1039,6 @@ pub(super) fn load_exl3<'a>(
     tracing::info!(rank=config.rank, world=config.world, layer_ids=?config.resident_layers(catalog.routed_experts().layers)?,
         layer_count=plans.len(), resident_bytes=resident, workspace_bytes=workspace,
         device_budget_bytes=config.device_budget, schedule=config.exl3_schedule.name(),
-        fitq_prefill=%config.fitq_prefill,
         "EXL3 Spark residency plan");
     let staging = plans.iter().map(|p| p.device_staging_bytes).max().unwrap_or(0);
     let pinned = plans.iter().map(|p| p.pinned_host_bytes).max().unwrap_or(0);
