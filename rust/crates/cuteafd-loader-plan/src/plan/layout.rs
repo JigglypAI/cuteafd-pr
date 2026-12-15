@@ -1354,11 +1354,22 @@ pub fn spark_geometry(model: &dyn super::FamilyModel) -> Option<cuteafd_core::Ex
     ))
 }
 
+/// Worker links with uniform capacity or independently selected decode and prefill shapes.
+#[derive(Clone, Copy)]
+pub enum SparkLinks {
+    Uniform(usize),
+    Split([cuteafd_core::SparkEndpoint; 2]),
+}
+
+impl From<usize> for SparkLinks {
+    fn from(count: usize) -> Self { Self::Uniform(count) }
+}
+
 /// The Spark ranks of `report.placement`: host footprint, routed slices and
 /// worker runtime, then the selected rank I/O for `working`.
 #[allow(clippy::too_many_arguments)]
 pub fn spark_devices(report: &mut PlanReport, model: &dyn super::FamilyModel, input: &super::PlanInput,
-    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: usize,
+    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: impl Into<SparkLinks> + Copy,
     waste: &mut Vec<Waste>, notes: &mut Vec<String>) -> Vec<DeviceLayout> {
     let ExpertPlacement::Sparks { ranks } = report.placement else { return Vec::new() };
     let routed: u64 = report.components.iter().filter(|c| c.owner == Owner::SparkSliced
@@ -1393,7 +1404,7 @@ pub fn ensure_tower_spark(devices: &mut Vec<DeviceLayout>, rank: usize, options:
 /// admission has selected its Spark layers and lanes.
 #[allow(clippy::too_many_arguments)]
 pub fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::FamilyModel, input: &super::PlanInput,
-    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: usize,
+    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: impl Into<SparkLinks> + Copy,
     devices: &mut [DeviceLayout], notes: &mut Vec<String>, what: impl Fn(&DeviceLayout) -> String) {
     let checkpoint = input.checkpoint();
     for device in devices {
@@ -1411,25 +1422,36 @@ pub fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::FamilyMo
                 notes.push(format!("{} native resident admission: {error:#}", what(device)));
             }
         }
-        let io = if report.family.as_deref() == Some("qwen4") {
-            (|| -> anyhow::Result<()> {
-                use anyhow::Context as _;
-                let unit = u32::try_from(options.spark_capacity_rows).context("Qwen Spark prefill capacity")?;
-                let endpoint = cuteafd_core::SparkEndpoint {
-                    capacity: unit.max(options.decode_rows), ring_depth: None,
-                    ingress: if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
-                        else { cuteafd_core::SparkIngress::Fp8K32 }, partial_reply_bytes: None };
-                charge_spark_links(device, working, cuteafd_core::ExpertGeometry::QWEN4, unit, &[endpoint],
-                    configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
-                Ok(())
-            })()
-        } else {
-            spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))
-                .and_then(|geometry| u32::try_from(options.spark_capacity_rows)
-                    .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Overflow("Spark capacity"))
-                    .and_then(|capacity| charge_spark_io(device, working, geometry, capacity,
-                        checkpoint.spark_input_is_bf16(), spark_ring_geometry(endpoints),
-                        charges.wave_bytes * options.spark_capacity_rows / 4096))).map_err(anyhow::Error::from)
+        let io = match endpoints.into() {
+            SparkLinks::Split(links) => {
+                (|| -> anyhow::Result<()> {
+                    let geometry = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
+                    charge_spark_links(device, working, geometry, links[1].capacity, &links,
+                        configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
+                    Ok(())
+                })()
+            }
+            SparkLinks::Uniform(_) if report.family.as_deref() == Some("qwen4") => {
+                (|| -> anyhow::Result<()> {
+                    use anyhow::Context as _;
+                    let unit = u32::try_from(options.spark_capacity_rows).context("Qwen Spark prefill capacity")?;
+                    let endpoint = cuteafd_core::SparkEndpoint {
+                        capacity: unit.max(options.decode_rows), ring_depth: None,
+                        ingress: if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
+                            else { cuteafd_core::SparkIngress::Fp8K32 }, partial_reply_bytes: None };
+                    charge_spark_links(device, working, cuteafd_core::ExpertGeometry::QWEN4, unit, &[endpoint],
+                        configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
+                    Ok(())
+                })()
+            }
+            SparkLinks::Uniform(endpoints) => {
+                spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))
+                    .and_then(|geometry| u32::try_from(options.spark_capacity_rows)
+                        .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Overflow("Spark capacity"))
+                        .and_then(|capacity| charge_spark_io(device, working, geometry, capacity,
+                            checkpoint.spark_input_is_bf16(), spark_ring_geometry(endpoints),
+                            charges.wave_bytes * options.spark_capacity_rows / 4096))).map_err(anyhow::Error::from)
+            }
         };
         if let Err(error) = io {
             report.placement_supported = false;

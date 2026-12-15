@@ -578,6 +578,10 @@ mod tests {
         let startup = SparkAdmission::plan_view(view, cuteafd_core::ExpertGeometry::STEP5,
             Some(catalog), &working, sparks, model, None)?;
         let (_, assignments) = startup.admitted();
+        let host_rings = report.host_ledger.as_ref().context("Step-5 host ledger")?.items.iter()
+            .filter(|item| item.group == "Step-5 host transport rings").map(|item| item.bytes).sum::<u64>();
+        assert_eq!(host_rings, assignments.iter().map(|rank| rank.io.mapped_rings).sum::<u64>(),
+            "{kind}: coordinator rings must match the selected worker assignments");
         for device in report.memory_layout.as_ref().context("joint memory")?.devices.iter()
             .filter(|device| device.kind == DeviceKind::Spark) {
             let assignment = &assignments[device.index as usize];

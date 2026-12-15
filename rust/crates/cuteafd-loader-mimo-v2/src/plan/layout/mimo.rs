@@ -219,10 +219,9 @@ const SPARK_WAVE_BYTES: u64 = gib(51);
 /// format (`--expert-input`), beside the non-I/O wave residual.
 fn spark_io(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel, options: &LayoutOptions,
     working: &cuteafd_loader_placement::placement::SparkWorkingSet, sparks: &mut [DeviceLayout], notes: &mut Vec<String>) {
-    let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
-        slot_bytes: 8 << 20, alignment: 4096 };
     for device in sparks {
-        let io = (|| -> Result<(), cuteafd_loader_placement::placement::PlacementError> {
+        let io = (|| -> anyhow::Result<()> {
+            let rings = configured_spark_rings()?;
             let geometry = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
             let capacity = u32::try_from(options.spark_capacity_rows)
                 .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Overflow("Spark capacity"))?;
@@ -230,19 +229,8 @@ fn spark_io(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fami
                 .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Inventory("MiMo decode capacity"))?;
             let endpoints = crate::families::mimo_v2::admission::spark_endpoints(capacity as usize, options.mimo_expert_input, decode)
                 .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Inventory("MiMo Spark endpoint geometry"))?;
-            charge_spark_io(device, working, geometry, capacity, options.mimo_expert_input.bf16(false),
-                spark_ring_geometry(1), SPARK_WAVE_BYTES * options.spark_capacity_rows / 4096)?;
-            let exact = working.rank_endpoints_io(device.index as usize, geometry, &endpoints, rings)?;
-            for item in &mut device.items {
-                match item.group.as_str() {
-                    "expert intake" => item.bytes = exact.intake,
-                    "host expert exchange" => item.bytes = exact.host_exchange,
-                    "expert row indices" => item.bytes = exact.row_indices,
-                    "rdma rings" => item.bytes = exact.mapped_rings,
-                    "endpoint response prefixes" => item.bytes = exact.endpoint_staging,
-                    _ => {},
-                }
-            }
+            charge_spark_links(device, working, geometry, capacity, &endpoints, rings,
+                SPARK_WAVE_BYTES * options.spark_capacity_rows / 4096)?;
             Ok(())
         })();
         if let Err(error) = io {

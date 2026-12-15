@@ -182,7 +182,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
     let original_options = opts.clone();
     let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false);
     let remote_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(report, &remote_memory);
-    if !remote_fits && cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world) {
+    if !remote_fits && (cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world)
+        || cuteafd_loader_plan::plan::layout::configured_spark_rings().is_err()) {
         return remote_memory;
     }
     let mut local_report = original_report;

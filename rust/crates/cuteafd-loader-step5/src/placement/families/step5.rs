@@ -803,7 +803,7 @@ impl Recipe for Step5Recipe<'_> {
             1, self.inputs.inventory.spark_ranks, false, false, false,
             self.inputs.unit_rows() as u64, self.inputs.unit_rows() as u64, self.inputs.waves as u64, None)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))? };
-        for (kind, bytes) in ["rings", "egress", "intake"].into_iter().zip(transport) {
+        for (kind, bytes) in [("egress", transport[1]), ("intake", transport[2])] {
             let owner = Allocation::buffer(format!("step5.host.transport.{kind}"), Location::PINNED,
                 bytes, Lifetime::RESIDENT, Category::Transport, format!("Step-5 host transport {kind}"));
             contract.components.push(Component::allocation(owner,
@@ -862,7 +862,18 @@ impl Recipe for Step5Recipe<'_> {
                 return Err(Refusal::InvalidFact("Step-5 remote owner rank count".into()));
             }
             let activation = onboard.map_or_else(Activation::always, |variable| Activation::choice(variable, count));
-            for (rank, items) in ranks.iter().enumerate() {
+            // Both sides register the same endpoint spans. The chosen suffix fixes
+            // which ranks are active and whether native ingress reserves BF16 width.
+            let rings = ranks.iter().try_fold(0u64, |n, rank| n.checked_add(rank.ring_bytes))
+                .ok_or(Refusal::Overflow("Step-5 coordinator rings"))?;
+            if rings > 0 {
+                let owner = Allocation::buffer(format!("step5.host.transport.rings.{count}"), Location::PINNED,
+                    rings, Lifetime::RESIDENT, Category::Transport, "Step-5 host transport rings");
+                contract.components.push(Component { activation: activation.clone(),
+                    ..Component::allocation(owner, ByteCurve::fixed(rings, self.maximum_pages), false, self.maximum_pages) });
+            }
+            for (rank, selected) in ranks.iter().enumerate() {
+                let items = &selected.items;
                 let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
                 for (index, item) in items.iter().enumerate() {
                     let owner = Allocation::buffer(format!("step5.spark.{count}.{rank}.{index}"), location,

@@ -276,17 +276,9 @@ pub(super) fn layout(
     }
     let capacity = u32::try_from(shape.unit_rows)?;
     let endpoints = (0..admitted.ownership.routed_endpoints()?)
-        .map(|_| cuteafd_core::SparkEndpoint { ring_depth: None,
-            capacity,
-            ingress: if nvfp4 && !exl3 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Native }, partial_reply_bytes: None
-        })
+        .map(|_| admission::spark_endpoint(&catalog, capacity))
         .collect::<Vec<_>>();
-    let rings = cuteafd_core::SparkRings {
-        max_frame_bytes: 64 << 20,
-        depth: 8,
-        slot_bytes: 8 << 20,
-        alignment: 4096,
-    };
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(working.selected_ranks().len())?;
     let recipe = (!working.spark_layers.is_empty()).then(|| cuteafd_loader_plan::plan::expert_catalog::checkpoint_spark_recipe_with_family(
         input.checkpoint(), &super::STEP5, spark_ranks, &working.spark_layers)).transpose()?;
     for rank in 0..if working.spark_layers.is_empty() { 0 } else { spark_ranks } {

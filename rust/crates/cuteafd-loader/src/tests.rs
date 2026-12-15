@@ -1085,6 +1085,16 @@ fn installed_spark_census_plan() -> anyhow::Result<()> {
                 assert!(bytes > 0 && items.next().is_none(), "{family} rank {rank} {group}");
                 bytes
             };
+            if family == "glm5" {
+                let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+                let span = |wire: u64| wire.max(rings.slot_bytes as u64).min(64 << 20).next_multiple_of(4096) * rings.depth as u64;
+                let expected = [64, unit].into_iter().map(|rows| {
+                    let request = (96u64 + rows * (40 + 12 * 8)).next_multiple_of(16) + rows * (6144 + 192);
+                    let reply = 96 + rows * (4 + 2 * 6144);
+                    span(request) + span(reply)
+                }).sum::<u64>();
+                assert_eq!(owner("rdma rings"), expected);
+            }
             assert!(device.items.iter().all(|i| i.group != "expert intake"));
             // Wave residency offsets only the prefill owner, never decode.
             let waves = owner("expert waves");

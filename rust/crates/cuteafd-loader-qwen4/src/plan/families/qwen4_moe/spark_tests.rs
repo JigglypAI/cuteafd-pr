@@ -42,6 +42,32 @@ fn options(rtx: usize, sparks: usize, onboard: Option<usize>, manifest: &std::pa
     }
 }
 
+#[test]
+fn auto_onboard_preserves_malformed_ring_diagnostic() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
+    const DEPTH: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+    const SLOT: &str = "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES";
+    const CASE: &str = "CUTEAFD_TEST_INVALID_AUTO_RING";
+    let Ok(key) = std::env::var(CASE) else {
+        for (key, value) in [(DEPTH, "9"), (SLOT, "bad")] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env_remove(DEPTH).env_remove(SLOT).env(key, value).env(CASE, key).status()?;
+            assert!(status.success());
+        }
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+    let report = input.plan(&options(1, 2, None, &manifest))?;
+    assert!(!report.fits && report.hints.iter().any(|hint| hint.what.contains(&key)), "{:?}", report.hints);
+    Ok(())
+}
+
 /// Min (1 RTX + 2 Sparks), TP1/TP4, and max (2 RTX + 4 Sparks), with every routed layer on
 /// the Sparks or a partial onboarded prefix, plus K8/K6 compact core views: every K4 Spark
 /// layout admits with exact Spark-side EXL3 owners (weights, SM121 workspace/I/O/route staging,
@@ -555,7 +581,17 @@ fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> any
             13_857_452 + 198_722_628,
             "{label} exact ws"
         );
-        assert_eq!(group_bytes(spark0, "EXL3 Spark RDMA rings"), 183_468_032, "{label}");
+        let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+        let span = |wire: u64| wire.max(rings.slot_bytes as u64).min(64 << 20).next_multiple_of(4096) * rings.depth as u64;
+        let request = (96u64 + 2752 * (40 + 12 * 8)).next_multiple_of(16) + 2752 * 2048 * 2;
+        let reply = 96 + 2752 * (4 + 2 * 2048);
+        let expected = span(request) + span(reply);
+        for rep in [&int8_rep, &exact_rep, &k8_rep] {
+            assert_eq!(group_bytes(spark0_of(rep), "EXL3 Spark RDMA rings"), expected, "{label}");
+            let host = rep.host_ledger.as_ref().unwrap().items.iter()
+                .filter(|i| i.group == "transport/rdma-rings").map(|i| i.bytes).sum::<u64>();
+            assert_eq!(host, expected, "{label}");
+        }
         assert_eq!(group_bytes(spark0, "EXL3 Spark host exchange"), 11_448_320, "{label}");
         assert_eq!(group_bytes(spark0, "EXL3 Spark row indices"), 11_008, "{label}");
         assert_eq!(group_bytes(spark0, "EXL3 Spark endpoint staging"), 11_136, "{label}");

@@ -733,7 +733,7 @@ mod draft_cli_tests {
                     let (decode_link, prefill_link) = production_links(
                         &cfg, spark_ranks, prefill,
                         if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
-                        cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
+                        cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(spark_ranks).unwrap(),
                         opts.spark_reply_formats,
                     ).unwrap();
                     let serving = serving::ServingOwners {
@@ -847,6 +847,10 @@ mod draft_cli_tests {
 
     #[test]
     fn spark_contract_matches_decode_link_and_parallel_prefill_lanes() -> Result<()> {
+        use cuteafd_loader_glm5::placement::families::glm5::admission::production_links;
+        use cuteafd_loader_placement::placement::planner::{Lifetime, PrefillShape};
+        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config())?;
+        let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(6)?;
         for (waves, unit) in [(1, 4096), (2, 4096), (3, 2752), (4, 2048)] {
             for bf16 in [false, true] {
                 let model = spark_model("glm5", SparkBackend::Fp8, waves, unit, bf16)?;
@@ -857,6 +861,21 @@ mod draft_cli_tests {
                 assert_eq!(model.endpoints[1].capacity, unit);
                 assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == if bf16 { cuteafd_core::SparkIngress::Bf16 }
                         else { cuteafd_core::SparkIngress::Fp8K32 }));
+                let (decode, prefill) = production_links(&cfg, 6, PrefillShape {
+                    rows: u64::from(unit), waves: waves as u64,
+                }, model.endpoints[0].ingress, rings, Default::default())?;
+                for (link, ep) in [decode.unwrap(), prefill.unwrap()].iter().zip(&model.endpoints) {
+                    let owners = link.geometry().endpoints.allocations("glm.test", Lifetime::TARGET)?;
+                    let (send, reply) = cuteafd_transport::protocol_v2::compact_expert_wire_bytes(
+                        cuteafd_core::ExpertGeometry::GLM5, ep.capacity, bf16)?;
+                    let registered = cuteafd_transport::verbs_host_persistent_ring_bytes(
+                        model.rings.max_frame_bytes, send, reply, model.rings.slot_bytes,
+                        model.rings.alignment, model.rings.depth)?;
+                    assert_eq!(owners.len(), 12);
+                    for pair in owners.chunks_exact(2) {
+                        assert_eq!(pair[0].bytes + pair[1].bytes, registered as u64);
+                    }
+                }
                 // One prefill owner at the selected unit's covering export; k only buffers units.
                 assert_eq!(model.executions.prefill, cuteafd_core::PrefillExecution { capacity: unit,
                     compiled_capacity: 4096, unit_rows: unit, buffered_units: waves as u8 });
@@ -2260,7 +2279,8 @@ impl Opened {
             u32::try_from(args.prefill_rows.max(decode_rows))?)? } else { 64 << 20 };
         let (decode_link, prefill_link) = production_links_rows(&self.cfg, spark_ranks, prefill, spark_decode_rows as u64,
             if !native && spark_bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
-            cuteafd_core::SparkRings { max_frame_bytes: frame_bytes, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
+            cuteafd_core::SparkRings { max_frame_bytes: frame_bytes,
+                ..cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(spark_ranks)? },
             cuteafd_core::spark_reply::requested())?;
         let mut budgets = production_budgets(&cards, cuteafd_loader_placement::placement::reserve::gpu("glm5"), host,
             cuteafd_loader_placement::placement::reserve::host(host.0, serving.map_or(cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, |(prefix, _)| prefix.host_cache_headroom_bytes)),
