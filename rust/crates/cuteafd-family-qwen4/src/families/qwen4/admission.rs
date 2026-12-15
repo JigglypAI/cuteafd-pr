@@ -547,13 +547,13 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         _ => (0, 0),
     };
     let spark = if spark_ranks > 0 {
-        let intake_rows = if waves == 1 { unit_rows } else { shape.units().slot_rows() };
+        let intake_rows = unit_rows.checked_mul(waves).context("Qwen Spark intake rows overflow")?;
         let geometry = cuteafd_core::ExpertGeometry { hidden: u32::try_from(cfg.hidden)?,
             experts: u32::try_from(cfg.experts)?, topk: u32::try_from(cfg.topk)?,
             intermediate: u32::try_from(cfg.moe_intermediate)?, layers: u32::try_from(cfg.layers)?,
             activation: cuteafd_core::ExpertActivation::SiluUnclamped };
         cuteafd_loader_placement::serving_capacity::spark_host_transport(geometry,
-            cuteafd_loader_plan::plan::layout::spark_endpoints("qwen4", 1), spark_ranks, false, true,
+            cuteafd_loader_plan::plan::layout::spark_endpoints("qwen4", 1), spark_ranks, false, spark_bf16,
             spark_bf16, unit_rows, intake_rows, waves, None)?
     } else { [0; 3] };
     Ok(QwenHost {
@@ -1244,12 +1244,63 @@ mod tests {
     }
 
     #[test]
+    fn flashnext_coordinator_transport_matches_the_plan_and_wire() -> anyhow::Result<()> {
+        use clap::Parser;
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions};
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] engine: super::super::EngineArgs }
+        let (mut tensors, manifest) = testing::qwen4_exl3(1, 4);
+        let mut config = testing::qwen4_config(1);
+        config["quantization_config"] = testing::exl3_compact(4);
+        tensors.extend(testing::qwen4_coordinator(&config, false));
+        let dir = tempfile::tempdir()?;
+        testing::write_snapshot(dir.path(), &config, &tensors, None);
+        testing::write_quantize_config(dir.path(), &manifest);
+        let cfg = cuteafd_loader_qwen4::families::qwen4::Qwen4Config::from_hf(&config)?;
+        let memory = testing::SimulatedHost::raptor().host_ram;
+        for (unit, decode, waves) in [(2752u64, 64u32, 1u64), (4096, 64, 1), (64, 96, 3), (64, 128, 3)] {
+            let mut args = Cli::parse_from(["test", "--snapshot", ".", "--native-lib", "native.so",
+                "--slots", "32", "--decode-rows", &decode.to_string()]).engine;
+            args.prefill_rows = unit as usize;
+            args.prefill_waves = waves as u8;
+            args.local_experts = false;
+            args.peers = Some("host0:9000".into());
+            let live = super::host_owners_with_memory(&args, &cfg, 1, false, 1, 1, false, None, 0, memory)?;
+            let report = testing::plan(dir.path(), &PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(1), decode_rows: Some(decode),
+                inventory_host_memory: Some(memory), mapped_scale_host_budget_bytes: Some(64 << 30),
+                layout: Some(LayoutOptions {
+                    onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
+                    rtx_bytes: vec![32 << 30], pool_tokens: Some(262_144), context_tokens: 262_144,
+                    concurrency: 32, prefill_rows: unit, prefill_waves: waves, prefill_lanes: waves,
+                    host_cache_bytes: Some(0), host_memory: Some(memory), ..Default::default()
+                }), ..Default::default()
+            })?;
+            assert!(report.executable(), "{:?}", report.hints);
+            let ledger = report.host_ledger.unwrap();
+            let planned = ["transport/rdma-rings", "transport/egress", "spark-intake"].map(|name|
+                ledger.items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>());
+            assert_eq!(live.spark, planned, "unit={unit}, decode={decode}, waves={waves}");
+            let rows = unit.max(if decode > 64 { 128 } else { 64 });
+            let (request, reply) = cuteafd_transport::protocol_v2::compact_expert_wire_bytes(
+                cuteafd_core::ExpertGeometry::QWEN4, rows as u32, false)?;
+            let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+            let bytes = cuteafd_transport::verbs_host_persistent_ring_bytes(rings.max_frame_bytes,
+                request, reply, rings.slot_bytes, rings.alignment, rings.depth)?;
+            assert_eq!(planned, [bytes as u64, request as u64 * waves, 2 * cfg.hidden as u64 * rows * waves]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn planner_and_serve_admit_identical_spark_owners() -> anyhow::Result<()> {
         use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         for backend in [SparkBackend::Fp8, SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)] {
-            for (waves, unit) in [(1u64, 4096usize), (2, 2048), (2, 4096)] {
-                for decode in [64usize, 128] {
-                    assert_eq!(super::spark_model(backend, unit, waves, decode, false)?.executions,
+            for (waves, unit) in [(1u64, 64usize), (2, 64), (1, 4096), (2, 2048), (2, 4096)] {
+                for decode in [64usize, 96, 128] {
+                    let width = cuteafd_loader_qwen4::families::qwen4::decode_capacity(decode);
+                    assert_eq!(super::spark_model(backend, unit.max(width), waves, width, false)?.executions,
                         planned("qwen4", backend, (decode != 64).then_some(decode as u32), unit as u64, waves));
                 }
             }
