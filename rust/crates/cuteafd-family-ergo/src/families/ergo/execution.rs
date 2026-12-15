@@ -1029,43 +1029,80 @@ impl<'r, 'a> Mounted<'r, 'a> {
             .attention_ordinal
             .checked_add(1)
             .context("Ergo exchange ordinal overflow")?;
-        let nbytes = super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 4);
-        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
-        for (i, r) in self.ranks.iter().enumerate() {
-            peer.push(i, slot, r.p("o_core", wave)?.ptr, nbytes)?;
-        }
-        for (i, r) in self.ranks.iter().enumerate() {
-            peer.wait(i, slot)?;
-            self.segment(i, layer, wave, Section::AttentionFinish(parity == 1), || {
-                let own = r.p("o_core", wave)?;
-                let remote = peer.recv_buffer(i, slot)?;
-                let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
-                let attended = r.p("attended", wave)?;
-                r.core.reduce(
-                    &r.weights,
-                    layer,
-                    ProjectionId::AttentionOut,
-                    rows,
-                    a,
-                    b,
-                    r.p("o_reduced", wave)?,
-                    r.p("hidden", wave)?,
-                    attended,
-                    r.raw(),
-                )?;
-                r.core.finish_branch(
-                    &r.weights,
-                    layer,
-                    Branch::Attention,
-                    rows,
-                    attended,
-                    r.p("residual", wave)?,
-                    r.p("hidden", wave)?,
-                    r.raw(),
-                )
-            })?;
-        }
+        let section = Section::AttentionFinish(parity == 1);
+        self.exchange_halves(layer, wave, ProjectionId::AttentionOut, slot, section, |r, attended| {
+            r.core.finish_branch(
+                &r.weights,
+                layer,
+                Branch::Attention,
+                rows,
+                attended,
+                r.p("residual", wave)?,
+                r.p("hidden", wave)?,
+                r.raw(),
+            )
+        })?;
         Ok(())
+    }
+
+    /// Adds both ranks' FP32 halves of `id` in exchange slot `slot` and runs `finish` on each
+    /// rank over its BF16 sum, in [`exchange_steps`] order. Returns the Spark home's sum, which
+    /// in a sum-off-home exchange is its receive slot: valid until the channel's next exchange
+    /// but one.
+    fn exchange_halves(
+        &self,
+        layer: usize,
+        wave: usize,
+        id: ProjectionId,
+        slot: usize,
+        section: Section,
+        finish: impl Fn(&Rank<'a>, Buffer) -> Result<()>,
+    ) -> Result<Buffer> {
+        let (half, reduced, out) = match id {
+            ProjectionId::AttentionOut => ("o_core", "o_reduced", "attended"),
+            ProjectionId::SharedDown => ("down_core", "down_reduced", "shared_out"),
+            _ => anyhow::bail!("Ergo projection {id:?} has no halves to exchange"),
+        };
+        let (rows, kind) = {
+            let w = self.work(wave)?;
+            (w.rows, w.kind)
+        };
+        let live = self.push_live(wave)?;
+        let bytes = |step: ExchangeStep| super::live_rows::push_bytes(live, rows, step.row_bytes(self.cfg.hidden));
+        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
+        let mut home_sum = self.ranks[self.spark].p(out, wave)?;
+        for (i, step) in exchange_steps(sum_off_home(kind, self.route(layer), self.spark)) {
+            let r = &self.ranks[i];
+            match step {
+                ExchangeStep::PushHalf => peer.push(i, slot, r.p(half, wave)?.ptr, bytes(step))?,
+                ExchangeStep::Wait => peer.wait(i, slot)?,
+                ExchangeStep::Sum => self.segment(i, layer, wave, section, || {
+                    let own = r.p(half, wave)?;
+                    let remote = peer.recv_buffer(i, slot)?;
+                    let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+                    let sum = r.p(out, wave)?;
+                    r.core.reduce(
+                        &r.weights,
+                        layer,
+                        id,
+                        rows,
+                        a,
+                        b,
+                        r.p(reduced, wave)?,
+                        r.p("hidden", wave)?,
+                        sum,
+                        r.raw(),
+                    )?;
+                    finish(r, sum)
+                })?,
+                ExchangeStep::PushSum => peer.push(i, slot, r.p(out, wave)?.ptr, bytes(step))?,
+                ExchangeStep::TakeSum => {
+                    home_sum = peer.recv_buffer(i, slot)?;
+                    self.segment(i, layer, wave, section, || finish(r, home_sum))?;
+                }
+            }
+        }
+        Ok(home_sum)
     }
 
     fn next_ffn_slot(&mut self) -> Result<(usize, usize)> {
@@ -1258,6 +1295,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         layer: usize,
         wave: usize,
         rows: usize,
+        shared: Buffer,
         routed_buf: Buffer,
     ) -> Result<()> {
         let hidden = r.p("hidden", wave)?;
@@ -1267,7 +1305,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             &r.weights,
             layer,
             rows,
-            r.p("shared_out", wave)?,
+            shared,
             routed_buf,
             hidden,
             r.p("normed", wave)?,
@@ -1293,7 +1331,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             let w = self.work(wave)?;
             (w.rows, w.live_rows, w.kind)
         };
-        if self.ranks.len() == 1 {
+        let shared = if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             self.segment(0, layer, wave, Section::SharedFfn, || {
                 Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, normed_ready)?;
@@ -1307,6 +1345,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     r.raw(),
                 )
             })?;
+            r.p("shared_out", wave)?
         } else {
             for (i, r) in self.ranks.iter().enumerate() {
                 self.segment(i, layer, wave, Section::SharedProduce, || {
@@ -1324,32 +1363,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 })?;
             }
             let (slot, parity) = self.next_ffn_slot()?;
-            let nbytes = super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 4);
-            let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
-            for (i, r) in self.ranks.iter().enumerate() {
-                peer.push(i, slot, r.p("down_core", wave)?.ptr, nbytes)?;
-            }
-            for (i, r) in self.ranks.iter().enumerate() {
-                peer.wait(i, slot)?;
-                self.segment(i, layer, wave, Section::SharedFinish(parity == 1), || {
-                    let own = r.p("down_core", wave)?;
-                    let remote = peer.recv_buffer(i, slot)?;
-                    let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
-                    r.core.reduce(
-                        &r.weights,
-                        layer,
-                        ProjectionId::SharedDown,
-                        rows,
-                        a,
-                        b,
-                        r.p("down_reduced", wave)?,
-                        r.p("hidden", wave)?,
-                        r.p("shared_out", wave)?,
-                        r.raw(),
-                    )
-                })?;
-            }
-        }
+            self.exchange_halves(layer, wave, ProjectionId::SharedDown, slot, Section::SharedFinish(parity == 1),
+                |_, _| Ok(()))?
+        };
         let r = &self.ranks[self.spark];
         let landed = self.exchange.land(
             self.link
@@ -1427,7 +1443,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             landed,
             r.raw(),
         )?;
-        self.finish_moe(layer, wave, rows)
+        self.finish_moe(layer, wave, rows, shared)
     }
 
     fn local_moe(&mut self, layer: usize, wave: usize) -> Result<()> {
@@ -1495,7 +1511,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                         r.raw(),
                     )?;
                 }
-                self.enqueue_shared_and_combine_finish(r, layer, wave, rows, routed)
+                self.enqueue_shared_and_combine_finish(r, layer, wave, rows, r.p("shared_out", wave)?, routed)
             });
         }
 
@@ -1629,7 +1645,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     r0.raw(),
                 )?;
             }
-            self.enqueue_shared_and_combine_finish(r0, layer, wave, rows, routed)
+            self.enqueue_shared_and_combine_finish(r0, layer, wave, rows, r0.p("shared_out", wave)?, routed)
         })?;
 
         let ro_parity = (self.routed_ordinal % 2) as usize;
@@ -1643,11 +1659,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let r1 = &self.ranks[1];
         let remote_routed = peer.recv_buffer(1, ro_slot)?;
         self.segment(1, layer, wave, Section::Residual(ro_parity == 1), || {
-            self.enqueue_shared_and_combine_finish(r1, layer, wave, rows, remote_routed)
+            self.enqueue_shared_and_combine_finish(r1, layer, wave, rows, r1.p("shared_out", wave)?, remote_routed)
         })
     }
 
-    fn finish_moe(&mut self, layer: usize, wave: usize, rows: usize) -> Result<()> {
+    /// `shared` is the Spark home's shared-expert output; the other rank's is its own plane.
+    fn finish_moe(&mut self, layer: usize, wave: usize, rows: usize, shared: Buffer) -> Result<()> {
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             return self.segment(0, layer, wave, Section::Residual(false), || {
@@ -1656,6 +1673,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     layer,
                     wave,
                     rows,
+                    shared,
                     r.p("routed_out", wave)?,
                 )
             });
@@ -1677,17 +1695,17 @@ impl<'r, 'a> Mounted<'r, 'a> {
         )?;
         peer.wait(other, ro_slot)?;
         for (i, r) in self.ranks.iter().enumerate() {
-            let routed = if i == home {
-                r.p("routed_out", wave)?
+            let (sum, routed) = if i == home {
+                (shared, r.p("routed_out", wave)?)
             } else {
-                peer.recv_buffer(other, ro_slot)?
+                (r.p("shared_out", wave)?, peer.recv_buffer(other, ro_slot)?)
             };
             self.segment(
                 i,
                 layer,
                 wave,
                 Section::Residual(i == other && ro_parity == 1),
-                || self.enqueue_shared_and_combine_finish(r, layer, wave, rows, routed),
+                || self.enqueue_shared_and_combine_finish(r, layer, wave, rows, sum, routed),
             )?;
         }
         Ok(())
@@ -2229,6 +2247,54 @@ impl Terminal {
     }
 }
 
+/// One step of a TP2 exchange of FP32 halves, on one rank's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExchangeStep {
+    /// Copy this rank's FP32 half into the other rank's receive slot.
+    PushHalf,
+    /// Hold this rank's stream until the other rank's push into the slot has landed.
+    Wait,
+    /// Add both halves, narrow once to BF16 and finish on the sum.
+    Sum,
+    /// Copy the BF16 sum into the other rank's receive slot.
+    PushSum,
+    /// Finish on the received BF16 sum.
+    TakeSum,
+}
+impl ExchangeStep {
+    /// Bytes per row a push copies.
+    fn row_bytes(self, hidden: usize) -> usize {
+        match self {
+            Self::PushHalf => hidden * 4,
+            Self::PushSum => hidden * 2,
+            Self::Wait | Self::Sum | Self::TakeSum => 0,
+        }
+    }
+}
+
+/// The Spark home whose halves add on the other rank: prefill waves of Spark layers (#833).
+/// Spark replies land in the home's memory meanwhile, and a copy of the other rank's FP32 half
+/// into it takes enough of its PCIe link to make the network port pause.
+fn sum_off_home(kind: ExpertV2SourceKind, route: FfnRoute, home: usize) -> Option<usize> {
+    (kind == ExpertV2SourceKind::Prefill && route == FfnRoute::Spark).then_some(home)
+}
+
+/// Both ranks' steps in queue order. `None`: each rank sends its half and adds both.
+/// `Some(home)`: only the other rank adds, and returns the BF16 sum, half the bytes of its half.
+/// A rank's copy, the kernels before it and those after it share that rank's stream, so a plane
+/// is final when its copy starts and is not rewritten before the copy ends. Each rank waits once
+/// per exchange, so a receive slot is read before its next push, two exchanges later.
+fn exchange_steps(sum_off_home: Option<usize>) -> [(usize, ExchangeStep); 6] {
+    use ExchangeStep::{PushHalf, PushSum, Sum, TakeSum, Wait};
+    match sum_off_home {
+        None => [(0, PushHalf), (1, PushHalf), (0, Wait), (0, Sum), (1, Wait), (1, Sum)],
+        Some(home) => {
+            let other = 1 - home;
+            [(home, PushHalf), (other, Wait), (other, Sum), (other, PushSum), (home, Wait), (home, TakeSum)]
+        }
+    }
+}
+
 /// Scratch sequences that pad to `bucket`: live rows fill up to `slots`
 /// sequences of at most `per_slot` rows each and the step pads the rest.
 /// `None` when no admitted live row count reaches this bucket.
@@ -2252,6 +2318,294 @@ impl Drop for Mounted<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{ExchangeStep, exchange_steps, sum_off_home};
+    use crate::shared::prefill_pipeline::FfnRoute;
+    use cuteafd_transport::ExpertV2SourceKind;
+
+    /// F32 to BF16, nearest even, as the engine's one narrow per sum.
+    fn narrow(value: f32) -> u32 {
+        let bits = value.to_bits();
+        (bits + 0x7fff + (bits >> 16 & 1)) >> 16
+    }
+    /// Rank `rank`'s FP32 half of exchange `k`, whose sums need rounding.
+    fn half(k: usize, rank: usize, at: usize) -> f32 {
+        let x = (k * 7919 + rank * 104_729 + at * 31 + 1) as f32;
+        (x * 0.618_034).fract() * 3.0 - 1.5 + x * 1e-5
+    }
+
+    const HIDDEN: usize = 4;
+    const SLOT_ROWS: usize = 3;
+    const STALE: u32 = 0x7fc0_dead;
+    /// Device operations of the two streams; a copy is two, so a reader can meet half of it.
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Produce(usize),
+        Copy { slot: usize, from_sum: bool, range: (usize, usize), last: bool },
+        Wait(usize),
+        Sum { slot: usize, rows: usize },
+        /// The exchange's consumer reads its sum: a plane, or the receive slot.
+        Use { k: usize, slot: Option<usize>, rows: usize },
+    }
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct Card {
+        half: Vec<u32>,
+        sum: Vec<u32>,
+        recv: [Vec<u32>; 2],
+        published: [usize; 2],
+        taken: [usize; 2],
+        at: usize,
+    }
+
+    /// Queues `exchanges` (sum-off-home choice, rows) with the engine's steps on two in-order
+    /// streams, runs every order the two cards can execute them in, and checks on both cards
+    /// that each consumer reads exactly `narrow(rank 0's half + rank 1's half)`. `Err` names
+    /// the first wrong read or a deadlock.
+    fn run_every_order(exchanges: &[(Option<usize>, usize)],
+        steps: impl Fn(Option<usize>) -> Vec<(usize, ExchangeStep)>) -> Result<usize, String> {
+        let mut streams: [Vec<Op>; 2] = Default::default();
+        for (k, &(home, rows)) in exchanges.iter().enumerate() {
+            let slot = k % 2;
+            let mut taken = [None; 2];
+            for stream in &mut streams {
+                stream.push(Op::Produce(k));
+            }
+            for (rank, step) in steps(home) {
+                let words = rows * step.row_bytes(HIDDEN) / if step == ExchangeStep::PushSum { 2 } else { 4 };
+                match step {
+                    ExchangeStep::PushHalf | ExchangeStep::PushSum => {
+                        let from_sum = step == ExchangeStep::PushSum;
+                        for (range, last) in [((0, words / 2), false), ((words / 2, words), true)] {
+                            streams[rank].push(Op::Copy { slot, from_sum, range, last });
+                        }
+                    }
+                    ExchangeStep::Wait => streams[rank].push(Op::Wait(slot)),
+                    ExchangeStep::Sum => streams[rank].push(Op::Sum { slot, rows }),
+                    ExchangeStep::TakeSum => {
+                        taken[rank] = Some(slot);
+                        streams[rank].push(Op::Use { k, slot: Some(slot), rows });
+                    }
+                }
+            }
+            // The shared expert's sum is read again after the Spark combine.
+            for (stream, slot) in streams.iter_mut().zip(taken) {
+                stream.push(Op::Use { k, slot, rows });
+            }
+        }
+        let stale = || vec![STALE; SLOT_ROWS * HIDDEN];
+        let card = Card { half: stale(), sum: stale(), recv: [stale(), stale()], published: [0; 2], taken: [0; 2], at: 0 };
+        let mut open = vec![[card.clone(), card]];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cards) = open.pop() {
+            if !seen.insert(cards.clone()) {
+                continue;
+            }
+            let mut moved = false;
+            for rank in 0..2 {
+                let Some(&op) = streams[rank].get(cards[rank].at) else { continue };
+                let mut next = cards.clone();
+                let [a, b] = &mut next;
+                let (me, peer) = if rank == 0 { (a, b) } else { (b, a) };
+                me.at += 1;
+                match op {
+                    Op::Produce(k) => {
+                        for (at, word) in me.half.iter_mut().enumerate() {
+                            *word = half(k, rank, at).to_bits();
+                        }
+                        // The lane's scratch is free again once the exchange before is used.
+                        me.sum = stale();
+                    }
+                    Op::Copy { slot, from_sum, range: (from, to), last } => {
+                        let source = if from_sum { &me.sum } else { &me.half };
+                        peer.recv[slot][from..to].copy_from_slice(&source[from..to]);
+                        peer.published[slot] += usize::from(last);
+                    }
+                    Op::Wait(slot) => {
+                        if me.published[slot] <= me.taken[slot] {
+                            continue;
+                        }
+                        me.taken[slot] += 1;
+                    }
+                    Op::Sum { slot, rows } => {
+                        for at in 0..rows * HIDDEN {
+                            let (own, remote) = (f32::from_bits(me.half[at]), f32::from_bits(me.recv[slot][at]));
+                            let (a, b) = if rank == 0 { (own, remote) } else { (remote, own) };
+                            me.sum[at] = narrow(a + b);
+                        }
+                    }
+                    Op::Use { k, slot, rows } => {
+                        let sum = slot.map_or(&me.sum, |slot| &me.recv[slot]);
+                        for at in 0..rows * HIDDEN {
+                            let want = narrow(half(k, 0, at) + half(k, 1, at));
+                            if sum[at] != want {
+                                return Err(format!("exchange {k}, card {rank}, word {at}: {:#x}, not {want:#x}", sum[at]));
+                            }
+                        }
+                    }
+                }
+                moved = true;
+                open.push(next);
+            }
+            if !moved && (0..2).any(|rank| cards[rank].at < streams[rank].len()) {
+                return Err(format!("both cards wait at {:?}", [cards[0].at, cards[1].at]));
+            }
+        }
+        Ok(seen.len())
+    }
+
+    /// #833: both cards read the sum they read when each adds for itself, bit for bit, in every
+    /// order their streams can run: one row, odd and full waves, a short last wave into a slot
+    /// that held a longer one, and layers that keep the two-way exchange in between.
+    #[test]
+    fn sum_off_home_gives_both_cards_the_same_bits_in_every_stream_order() {
+        let steps = |home| exchange_steps(home).to_vec();
+        for home in [0, 1] {
+            let (off, both) = (Some(home), None);
+            for exchanges in [
+                vec![(both, 3), (both, 3), (both, 2), (both, 1)],
+                vec![(off, 3), (off, 3), (off, 2), (off, 1)],
+                vec![(off, 1), (off, 3), (off, 1), (off, 3), (off, 2)],
+                vec![(both, 3), (off, 3), (off, 2), (both, 2), (both, 1), (off, 1)],
+                vec![(off, 3), (both, 3), (off, 3), (both, 1), (off, 1)],
+            ] {
+                assert!(run_every_order(&exchanges, steps).unwrap() > exchanges.len());
+            }
+            // The check sees what it is for: adding before the home's half has landed, taking
+            // the sum before it has, and sending it before it is added.
+            let broken = |edit: fn(&mut Vec<(usize, ExchangeStep)>, usize)| {
+                run_every_order(&[(off, 3), (off, 3), (off, 2)], |choice| {
+                    let mut steps = exchange_steps(choice).to_vec();
+                    edit(&mut steps, home);
+                    steps
+                })
+            };
+            assert!(broken(|steps, home| steps.retain(|&s| s != (1 - home, ExchangeStep::Wait))).is_err());
+            assert!(broken(|steps, home| steps.retain(|&s| s != (home, ExchangeStep::Wait))).is_err());
+            assert!(broken(|steps, _| steps.swap(2, 3)).is_err());
+            assert!(broken(|steps, _| steps.swap(0, 4)).unwrap_err().contains("wait"));
+        }
+    }
+
+    /// #833: while Spark replies land in the home's memory, a prefill wave of a Spark layer
+    /// copies one BF16 sum into it per exchange and no FP32 half. Decode and the layers with
+    /// RTX experts keep the exchange in which each card adds.
+    #[test]
+    fn prefill_waves_of_spark_layers_send_no_f32_half_into_the_spark_home() {
+        let into = |card: usize, kind, route, home| -> Vec<usize> {
+            exchange_steps(sum_off_home(kind, route, home)).iter()
+                .filter(|(from, _)| *from != card)
+                .map(|(_, step)| step.row_bytes(8192)).filter(|&bytes| bytes > 0).collect()
+        };
+        for home in [0, 1] {
+            let spark = (ExpertV2SourceKind::Prefill, FfnRoute::Spark, home);
+            assert_eq!(into(home, spark.0, spark.1, spark.2), [8192 * 2]);
+            assert_eq!(into(1 - home, spark.0, spark.1, spark.2), [8192 * 4]);
+            for (kind, route) in [(ExpertV2SourceKind::Prefill, FfnRoute::Local),
+                (ExpertV2SourceKind::Decode, FfnRoute::Spark), (ExpertV2SourceKind::Decode, FfnRoute::Local)] {
+                for card in [0, 1] {
+                    assert_eq!(into(card, kind, route, home), [8192 * 4]);
+                }
+                assert_eq!(exchange_steps(sum_off_home(kind, route, home)), exchange_steps(None));
+            }
+        }
+        // Attention and the Spark layers' shared expert both go through these steps, the copies
+        // run on the sending rank's stream (`PeerExchange::push_to`), and the residual reads
+        // the sum the exchange returned.
+        let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let body = |name: &str| source.split(&format!("    fn {name}(")).nth(1).unwrap().split("\n    fn ").next().unwrap();
+        for name in ["attn", "land"] {
+            assert!(body(name).contains("self.exchange_halves(") && !body(name).contains("peer.push("), "{name}");
+        }
+        assert!(body("exchange_halves").contains("in exchange_steps(sum_off_home(kind, self.route(layer), self.spark))"));
+        assert!(body("land").contains("self.finish_moe(layer, wave, rows, shared)"));
+        assert!(body("finish_moe").contains("(shared, r.p(\"routed_out\", wave)?)"));
+    }
+
+    /// #833 on two cards: the real FP32 add, trellis output transform and narrow through the
+    /// real peer exchange give both cards the bits the two-way exchange gives them.
+    #[test]
+    #[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST with the Ergo core programs, and two peer GPUs"]
+    fn sum_off_home_matches_the_two_way_exchange_on_two_cards() -> anyhow::Result<()> {
+        use crate::shared::{dense_trellis::Projection, peer_split::{PeerExchange, RankDevice},
+            memory::{TEST, device::{Allocation, Device, Stream}}};
+        use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary, dense_trellis::TrellisDType};
+        const N: usize = 8192;
+        const ROWS: usize = 2752;
+        // SAFETY: every owner below drops before the library.
+        let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_PROGRAM_MANIFEST")?);
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let programs = devices.iter().map(|d| d.run(|| library.programs()?.with_manifest(&manifest)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let streams = devices.map(Stream::new).into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let peer = PeerExchange::new(&library, [0, 1].map(|i| RankDevice { device: i as i32, stream: streams[i].raw }),
+            2, ROWS * N * 4, 64 * N * 4)?;
+        let allocate = |i: usize, bytes| Allocation::new(devices[i], bytes, TEST);
+        struct Ops<'a> {
+            projection: Projection<'a>, add: cuteafd_ffi::F32Add<'a>, narrow: cuteafd_ffi::F32Bf16Narrow<'a>,
+            svh: Allocation<'a>, half: Allocation<'a>, reduced: Allocation<'a>, egress: Allocation<'a>, sum: Allocation<'a>,
+        }
+        // Output scales in F16: 1 to 2, either sign.
+        let svh: Vec<u8> = (0..N).flat_map(|i| (0x3c00u16 | (i * 37 % 1024) as u16 | ((i as u16 * 5 & 1) << 15)).to_le_bytes())
+            .collect();
+        let mut ops = Vec::new();
+        for i in 0..2 {
+            ops.push(devices[i].run(|| anyhow::Ok(Ops {
+                projection: Projection::load_geometry_bits_static(&programs[i], 4096, N, 2, 8, "mul1", ROWS, TrellisDType::F32)?,
+                add: library.f32_add()?, narrow: library.f32_bf16_narrow()?,
+                svh: allocate(i, N * 2)?, half: allocate(i, ROWS * N * 4)?, reduced: allocate(i, ROWS * N * 4)?,
+                egress: allocate(i, ROWS * N * 4)?, sum: allocate(i, ROWS * N * 2)?,
+            }))?);
+            devices[i].run(|| library.copy_h2d(ops[i].svh.buffer, &svh))?;
+        }
+        let mut slot = 0;
+        let mut exchange = |rows: usize, home: Option<usize>| -> anyhow::Result<[Vec<u8>; 2]> {
+            let mut sums: [Buffer; 2] = [ops[0].sum.buffer, ops[1].sum.buffer];
+            for (i, step) in exchange_steps(home) {
+                let (o, raw) = (&ops[i], streams[i].raw);
+                match step {
+                    ExchangeStep::PushHalf => peer.push(i, slot, o.half.buffer.ptr, rows * step.row_bytes(N))?,
+                    ExchangeStep::PushSum => peer.push(i, slot, o.sum.buffer.ptr, rows * step.row_bytes(N))?,
+                    ExchangeStep::Wait => peer.wait(i, slot)?,
+                    ExchangeStep::TakeSum => sums[i] = peer.recv_buffer(i, slot)?,
+                    ExchangeStep::Sum => {
+                        let (own, remote) = (o.half.buffer, peer.recv_buffer(i, slot)?);
+                        let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+                        devices[i].run(|| {
+                            o.projection.program.reduce_f32_output(&o.add, rows, a, b, o.reduced.buffer, o.svh.buffer,
+                                o.egress.buffer, raw)?;
+                            // SAFETY: live disjoint planes of this card, ordered on its stream.
+                            unsafe { o.narrow.launch(o.egress.buffer.ptr, o.sum.buffer.ptr, rows * N, raw) }
+                        })?;
+                    }
+                }
+            }
+            slot = 1 - slot;
+            let mut out = [vec![0; rows * N * 2], vec![0; rows * N * 2]];
+            for i in 0..2 {
+                streams[i].drain()?;
+                devices[i].run(|| library.copy_d2h_quiescent(&mut out[i], Buffer { bytes: rows * N * 2, ..sums[i] }))?;
+            }
+            Ok(out)
+        };
+        for (k, rows) in [ROWS, 2687, 2688, 1, 3, 65, ROWS].into_iter().enumerate() {
+            for (i, o) in ops.iter().enumerate() {
+                let bytes: Vec<u8> = (0..rows * N).flat_map(|at| half(k, i, at).to_le_bytes()).collect();
+                devices[i].run(|| library.copy_h2d(Buffer { bytes: bytes.len(), ..o.half.buffer }, &bytes))?;
+            }
+            let today = exchange(rows, None)?;
+            assert!(today[0] == today[1], "{rows} rows: the cards differ in the two-way exchange");
+            assert!(today[0].chunks(N * 2).all(|row| row.iter().any(|&b| b != 0)), "{rows} rows: an empty sum");
+            for home in [0, 1] {
+                let sums = exchange(rows, Some(home))?;
+                for card in [0, 1] {
+                    assert!(sums[card] == today[0], "{rows} rows, home {home}, card {card}");
+                }
+            }
+            println!("{rows} rows: {} sum bytes equal on both cards, both homes", today[0].len());
+        }
+        Ok(())
+    }
+
     /// Unset, `auto` and `off` run dev's exact launch path. Everything live
     /// hangs off one switch: `JoinedGraphs::use_live_ladder` (the only writer
     /// of `live`) and the twin binding run once, inside `resolve_live_rows`,
