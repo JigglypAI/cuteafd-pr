@@ -50,7 +50,9 @@ fn compare_small_worker_rings(full: bool) -> Result<()> {
                     glmf_drafter_disabled: true,
                     onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
                     rtx_bytes: vec![96 << 30], spark_rank_bytes: vec![110 << 30; world],
-                    pool_tokens: Some(262_144), context_tokens: 262_144, concurrency: 16,
+                    pool_tokens: Some(262_144), context_tokens: 262_144,
+                    // FlashNext admits four verify rows per concurrent request.
+                    concurrency: if family == "qwen4" { 32 } else { 16 },
                     host_cache_bytes: Some(0), ..options.clone()
                 }), ..Default::default()
             })?;
