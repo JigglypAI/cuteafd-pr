@@ -498,7 +498,7 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The v9 `FITQ-K3-MC` 1× RTX + 1 Spark comparison card (`CORE_VIEW=k8-compact` & `original`,
+/// The `FITQ-K3-MC` 1× RTX + 1 Spark layout (`CORE_VIEW=k8-compact` & `original`,
 /// `RTX_EXPERT_LAYERS=0`, `SPECULATOR=off`, `DECODE_GRAPHS=off`, #726): plans cleanly with
 /// `fits && native_serving_admitted`, zero `"other"` items, exact Spark weight arena + SM121
 /// A8/Exact prefill workspace + RDMA owners. Also exercises the pinned real snapshot when
