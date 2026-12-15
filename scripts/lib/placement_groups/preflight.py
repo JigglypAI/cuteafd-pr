@@ -59,7 +59,7 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
 GC_SCRIPTS = {
     'scripts/dev/cache-gc': '0504bd00d6755332819c3fd92f206ab2b162ea1f1c3536fd3eae25f9a4e3a1a9',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    'scripts/lib/cache_gc_multihost.py': '9c4880e0b6301a68e174a13f7c73030225edddd0799391b37ff2e97cc6b84227',
+    'scripts/lib/cache_gc_multihost.py': '77747ee8a0a8456cd432554c8487de904d48362e00a03d5c73adc5eeafd6ec61',
     'scripts/lib/cache_gc_host_agent.py': '1fb96ecf0e39a0a1a9ff681066021a624032ee74880d08adafb0942cfcd93daa',
 }
 

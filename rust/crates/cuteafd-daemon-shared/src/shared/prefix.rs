@@ -26,8 +26,11 @@ pub struct PrefixArgs {
     /// Device snapshots per bank; the host tier is limited only by --host-cache-bytes.
     #[arg(long, env = "CUTEAFD_PREFIX_CACHE_ENTRIES", default_value_t = cuteafd_core::concurrency::AUTO_ENTRIES)]
     pub prefix_cache_entries: usize,
-    /// Device mark budget in MiB. With host retention, two staging marks are reserved;
-    /// host-off retains the legacy entry/budget count with two per decoding sequence plus two.
+    /// Device mark budget in MiB. With host retention, explicit `local`/`spark` and `auto -> local`
+    /// reserve two device staging marks; on DeepSeek V4.1 `auto -> spark`, admission reserves the
+    /// full host-off mark count (at least two) so a live Spark KV attach fallback to `off` retains
+    /// full GPU prefix snapshots. Host-off retains the legacy entry/budget count with two per
+    /// decoding sequence plus two.
     #[arg(long, env = "CUTEAFD_PREFIX_CACHE_MARK_MIB", default_value_t = 2048)]
     pub prefix_cache_mark_mib: usize,
     /// Shortest prompt or turn worth a snapshot.
@@ -43,10 +46,11 @@ pub struct PrefixArgs {
     /// coordinator-local pinned RAM whenever host admission fits the quota and promotes to Spark
     /// `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits
     /// without starving `ENGRAM_PLACEMENT=auto`, and RDMA + `GpuLandingProbe` checks pass (emitting
-    /// `[UNQUALIFIED_WORK]` on promotion, reserving host-off device mark slots so live Spark
-    /// setup/attach failure before commit or after confirmed Spark cleanup falls back cleanly to
-    /// `off` with full GPU prefix retention). `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas
-    /// via GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
+    /// `[UNQUALIFIED_WORK]` on promotion, reserving the full host-off device mark slot count (at
+    /// least two) so live Spark setup/attach failure before commit or after confirmed Spark cleanup
+    /// falls back cleanly to `off` with full GPU prefix retention). `spark` attaches 2 MiB-striped
+    /// Spark `remote-arena/kv` arenas via GPUDirect RDMA and is supported for DeepSeek V4.1 only
+    /// (rejected fail-closed elsewhere).
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
     pub host_cache_placement: HostCachePlacementArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
