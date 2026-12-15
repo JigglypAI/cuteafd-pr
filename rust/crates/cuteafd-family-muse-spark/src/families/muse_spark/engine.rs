@@ -372,7 +372,14 @@ impl<'r, 'a: 'r> MuseEngine<'r, 'a> {
         let world = cuteafd_transport::expert::SparkWorld::canonical(peers.len())?;
         let config = cuteafd_transport::TcpTransportConfig { max_frame_bytes: link.spark.max_frame_bytes,
             timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() };
-        let path = super::spark::MuseSparkPath::connect(library_owner, Rc::clone(&streams[0]), world, peers, config, link.cutoff, link.unit_rows, link.waves, link.intake_row_bytes)?;
+        // SAFETY: rank 0 writes each prefill slot's `expert_wire` slice on `streams[0]`
+        // before `MuseSparkPath::send` and the shared scheduler never rewrites that slot
+        // before its `land` (on failure or cancellation, queue pairs quiesce before waits
+        // release); `MuseEngine<'r, 'a>` borrows `ranks: &'r [RankResources<'a>]` and
+        // releases all link registrations under `fatal_drain` before `ranks` can drop.
+        let request_planes = unsafe { ranks[0].lane.request_planes("expert_wire")? };
+        let path = super::spark::MuseSparkPath::connect(library_owner, Rc::clone(&streams[0]), world, peers, config,
+            link.cutoff, link.unit_rows, link.waves, link.intake_row_bytes, request_planes)?;
         Ok(Self { link: path, peer, streams, ranks })
     }
 }

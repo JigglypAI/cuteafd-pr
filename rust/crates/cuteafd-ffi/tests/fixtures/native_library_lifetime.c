@@ -1041,6 +1041,18 @@ int cuteafd_sm_copy_regions(void *const *destinations, const void *const *source
     return pack_status;
 }
 
+int cuteafd_cuda_stream_wait_value32(void *stream, const uint32_t *word, uint32_t value) {
+    if (!immediate_copies || extent_only || !stream || !word) return 1;
+    (void)value;
+    return pack_status;
+}
+
+int cuteafd_cuda_stream_write_value32(void *stream, uint32_t *word, uint32_t value) {
+    if (!immediate_copies || extent_only || !stream || !word) return 1;
+    __atomic_store_n(word, value, __ATOMIC_RELEASE);
+    return pack_status;
+}
+
 /* Zero-waste live rows on host memory: only the first min(rows, *live_rows_ptr)
    rows are copied (or zeroed without a source); the rest stay untouched. */
 static int fixture_rows_live(void *dst, const void *src, uint64_t width, uint64_t rows,

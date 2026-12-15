@@ -215,6 +215,8 @@ pub struct Mounted<'r, 'a> {
     prefill_combine: Option<CoordinatorCombine<'a>>,
     decode_combine: Option<CoordinatorCombine<'a>>,
     quant: Option<Quantizer<'a>>,
+    /// Per wave, the Spark home's `expert_wire` plane: FP8 requests are sent from it.
+    request_planes: Vec<crate::shared::spark_waves::RequestPlane>,
     local: Vec<super::local::LocalRank<'a>>,
     local_combine: Option<CoordinatorCombine<'a>>,
     onboarded: usize,
@@ -286,6 +288,15 @@ impl<'r, 'a> Mounted<'r, 'a> {
                         && link.waves() == shape.waves),
             "Ergo mounted rank/transport extent"
         );
+        // SAFETY: a wave's `expert_wire` is written only by its RouteQuant on the Spark
+        // home's stream, inside `send`, and the shared scheduler gives a unit nothing
+        // between its send and its land, also after a failure. The lane's backing is a
+        // field of this owner, whose drop runs `terminal_teardown` first: the link releases
+        // its registrations after the streams drained, or the process aborts.
+        let request_planes = if link.is_some() && cuteafd_core::ergo_expert_input() == cuteafd_core::ErgoExpertInput::Fp8 {
+            (0..shape.waves).map(|wave| unsafe { ranks[spark].lane.request_plane("expert_wire", wave) })
+                .collect::<Result<Vec<_>>>()?
+        } else { Vec::new() };
         let onboarded = local.first().map_or(0, |owner| owner.layers());
         ensure!(
             (local.is_empty()
@@ -427,6 +438,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             prefill_combine,
             decode_combine,
             quant,
+            request_planes,
             local,
             onboarded,
             local_combine,
@@ -1266,8 +1278,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         } else {
             None
         };
-        // SAFETY: ids, weights and the FP8 wire are wave-private until the shared scheduler
-        // lands and commits this unit; BF16 rows are covered by the stream order above.
+        // SAFETY: ids and weights are wave-private until the shared scheduler lands and
+        // commits this unit; the FP8 wire is the wave's request plane; BF16 rows are
+        // covered by the stream order above.
         let sent = unsafe {
             self.exchange.send(
                 self.link
@@ -1278,6 +1291,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 kind,
                 origins,
                 [ids, weights, wire],
+                // Decode requests stay staged, whatever their size.
+                (!bf16_rows && kind == ExpertV2SourceKind::Prefill).then(|| &self.request_planes[wave]),
                 lane,
             )
         }?;
@@ -2675,6 +2690,12 @@ mod tests {
         let teardown = body("    fn terminal_teardown(&mut self)");
         assert!(teardown.find("self.drain_ranks()?").unwrap() < teardown.find("clear_drained()").unwrap());
         assert!(teardown.find("terminal_quiesce()?").unwrap() < teardown.find("self.drain_ranks()?").unwrap());
+        // The link's sessions register the lanes' request planes. Every drop of the owner
+        // runs this teardown before any field is freed (or aborts), and the teardown releases
+        // the link's registrations after the drain, so field order never decides it.
+        assert!(teardown.find("self.drain_ranks()?").unwrap() < teardown.find("link.terminal_release()?").unwrap());
+        let drop = source.split("impl Drop for Mounted").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(drop.contains("fatal_drain(self.shutdown(), \"Ergo mounted owner drop\")"));
         assert!(!complete.contains("r.stream.drain()"));
         assert!(!source.contains("const PARTIAL: usize = 4"));
     }

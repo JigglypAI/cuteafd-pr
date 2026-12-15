@@ -872,10 +872,11 @@ pub struct MimoEngine<'a> {
     exchange: Option<Rc<PeerExchange<'a>>>,
     /// Per layer: the paged record pool (full) or the rings (SWA).
     kv: Vec<Rc<Allocation<'a>>>,
+    /// Drop Spark links before the workspaces that own `x` and `wire` are freed.
+    experts: Option<Experts<'a>>,
     workspace: RefCell<Option<Workspace<'a>>>,
     decode_workspace: RefCell<Option<Workspace<'a>>>,
     prefill_kv_wide: RefCell<Option<Rc<Dev<'a>>>>,
-    experts: Option<Experts<'a>>,
     pub(super) expert_usage: Option<cuteafd_ffi::expert_usage::ExpertUsage<'a>>,
     packed_row_cap: Cell<Option<usize>>,
     packed_programs: crate::shared::prefill_packing::ProgramInventory,
@@ -4590,6 +4591,8 @@ mod bms_route_tests {
         let engine = fields("MimoEngine");
         let at = |field: &str| engine.iter().position(|f| f == field).unwrap_or_else(|| panic!("{field} in {engine:?}"));
         assert!(at("bms") < at("peer") && at("bms") < at("kv"));
+        assert!(at("graphs") < at("experts") && at("experts") < at("workspace") && at("experts") < at("decode_workspace"),
+            "Spark links (experts) must drop after graphs and before workspaces");
         assert_eq!(engine.last().map(String::as_str), Some("stream_owner"));
         assert_eq!(fields("Peer").last().map(String::as_str), Some("stream_owner"));
     }

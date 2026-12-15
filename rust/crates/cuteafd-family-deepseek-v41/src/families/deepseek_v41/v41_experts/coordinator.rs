@@ -40,6 +40,7 @@ impl<'a> V41Link<'a> {
     /// (a cancelled prefill unit chain, before its drain); the call's failure
     /// then resets the link ([`Self::reset_connections`]).
     pub fn release_waits(&mut self) { self.link.release_waits() }
+    pub(crate) fn close_exchange(&mut self) { self.link.close_exchange() }
     pub fn reset_connections(&mut self) -> Result<()> { self.link.reset_connections() }
     /// Opens reply planes at capacity without naming or executing an expert layer.
     pub fn bootstrap(&mut self, nvfp4: bool) -> Result<()> {
@@ -323,13 +324,46 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn synchronize(&self) -> Result<()> {
         unsafe { self.library.cuda_stream_synchronize(self.stream.raw) }
     }
+    /// Closes the Spark exchange worker (releasing any queued waits if waves
+    /// are outstanding), drains this wave's stream so no pull/reduce still reads
+    /// its intake planes, and drops the Spark link (destroying QPs and device
+    /// request-plane registrations) before any owning `BackboneRouterStorage`
+    /// is freed.
+    pub fn retire_link(&mut self) {
+        if let Some(link) = self.link.as_mut() {
+            link.close_exchange();
+            crate::shared::decode_graph::fatal_drain(
+                self.synchronize(),
+                "draining native coordinator TP wave before dropping link",
+            );
+            drop(self.link.take());
+        }
+    }
 }
+
+fn prefill_request_plane<'r>(
+    routed: &'r crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
+    rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow],
+) -> Result<Option<&'r crate::shared::spark_waves::RequestPlane>> {
+    // Decode and mixed waves stay staged so decode keeps strict bitwise invariance.
+    let prefill = !rows.is_empty()
+        && rows.iter().all(|row| row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill);
+    if !prefill { return Ok(None); }
+    routed.request_plane()
+}
+
 /// Sends a remote layer's wave on `link`'s exchange (see
 /// [`NativeTp4Wave::dispatch_ffn`]), staging on `stream` when the router shares
 /// the link's GPU.
 ///
 /// # Safety
-/// As [`NativeTp4Wave::dispatch_ffn`].
+/// As [`NativeTp4Wave::dispatch_ffn`]. Pure prefill waves send their expert
+/// input rows straight from `BackboneRouterStorage` in place
+/// ([`crate::shared::spark_waves::Waves::send_from`]): each in-flight unit
+/// owns a disjoint row window of the storage arena and rewrites it only behind
+/// this wave's `Landed` wait (on failure or cancellation, queue pairs quiesce
+/// before waits release), and `PrefillSlots::drop` (and decode-lane drop order)
+/// retires the Spark link before freeing router storage.
 unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link: &mut V41Link<'a>,
     routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
     router_stream: *mut std::ffi::c_void, placement: u64,
@@ -339,6 +373,7 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
     ensure!(routed.rows > 0 && routed.rows <= capacity, "native dispatched FFN rows exceed capacity");
     let (binding, build) = routed.request_builder(placement, rows)?;
     let (layout, sources) = routed.wave_sources()?;
+    let request_plane = prefill_request_plane(routed, rows)?;
     // Stage on this wave's own stream when the router shares its GPU: the
     // lane's owners (the router among them) then carry nothing past their
     // per-layer host waits, which a host-ordered pass relies on when it
@@ -346,19 +381,34 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
     // GPU (TP2 shared, device-ordered passes) stages from its own stream.
     let stage = if sources[0].device_id == link.link.device() { stream.raw } else { router_stream };
     let exchange = link.link.exchange()?;
+    let combined_reply = crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(|row|
+        (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill)));
     // SAFETY: the sources are the router's live device outputs, complete in
     // chain order: `stage` joins the chain head, which the router's stage
-    // finished (caller contract).
+    // finished (caller contract). Pure prefill waves read `sources[2]` in place
+    // from their slot's `RequestPlane` over `BackboneRouterStorage`; each slot's
+    // next rewrite runs behind `Landed` on that slot's chain (on failure or
+    // cancellation, queue pairs quiesce before waits release), and
+    // `PrefillSlots::drop` destroys the link's queue pairs before router storage
+    // is freed.
     let ticket = unsafe {
         crate::shared::memory::chain::join(library, stage)?;
-        exchange.send(routed.rows as usize, exchange.compact_payload(routed.rows as usize), layout, sources, stage,
-            crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(|row|
-                (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill))), build)?
+        match request_plane {
+            Some(plane) => {
+                ensure!(plane.slice().ptr == sources[2].ptr && plane.slice().bytes == sources[2].bytes,
+                    "V4.1 request plane differs from router output slice");
+                exchange.send_from(routed.rows as usize, exchange.compact_payload(routed.rows as usize),
+                    layout, [sources[0], sources[1]], plane, stage, combined_reply, build)?
+            }
+            None => exchange.send(routed.rows as usize, exchange.compact_payload(routed.rows as usize),
+                layout, sources, stage, combined_reply, build)?,
+        }
     };
     Ok((ticket, binding))
 }
 impl Drop for NativeTp4Wave<'_> {
     fn drop(&mut self) {
+        self.retire_link();
         if let Err(error) = self.synchronize() {
             tracing::error!(%error, "draining native coordinator TP wave");
         }
@@ -502,6 +552,59 @@ mod upload_tests {
                 + capacity as u64 * 2 * 10240);
             assert!(reserved >= capacity as usize * (2 * V41_PARTIAL_ROW_BYTES as usize + 2 * 10240));
         }
+        Ok(())
+    }
+
+    /// Decode and mixed waves stay staged (`None`), preserving strict
+    /// `spec == decode` bitwise invariance; pure prefill waves select the
+    /// router's `RequestPlane` (both FP8 K32 and NVFP4 BF16) via `send_from`.
+    #[test]
+    fn decode_and_mixed_waves_stay_staged_while_prefill_uses_request_plane() -> Result<()> {
+        use crate::families::deepseek_v41::v41_backbone_router::{BackboneRouterStorage, ExpertRow};
+        use cuteafd_transport::ExpertV2SourceKind;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 1 << 40)?;
+        let storage = BackboneRouterStorage::new(&lib, 512, 256)?;
+        for nvfp4 in [false, true] {
+            // SAFETY: test-only fixture buffers; no RDMA transfer is posted.
+            let plane = unsafe { storage.request_plane(nvfp4)? };
+            let expected_region = plane.region();
+            let routed = crate::families::deepseek_v41::v41_backbone_router::test_router_output(
+                Some(plane), nvfp4, 256);
+            let prefill_rows: Vec<_> = (0..256).map(|p| ExpertRow {
+                request_id: 1, position: p, kind: ExpertV2SourceKind::Prefill,
+            }).collect();
+            let decode_rows: Vec<_> = (0..8).map(|p| ExpertRow {
+                request_id: 1, position: p, kind: ExpertV2SourceKind::Decode,
+            }).collect();
+            let mixed_rows: Vec<_> = (0..256).map(|p| ExpertRow {
+                request_id: 1, position: p,
+                kind: if p == 0 { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill },
+            }).collect();
+
+            let selected = prefill_request_plane(&routed, &prefill_rows)?
+                .expect("pure prefill must select RequestPlane");
+            assert_eq!(selected.region().ptr, expected_region.ptr);
+            assert_eq!(selected.region().bytes, expected_region.bytes);
+            assert!(prefill_request_plane(&routed, &decode_rows)?.is_none());
+            assert!(prefill_request_plane(&routed, &mixed_rows)?.is_none());
+            assert!(prefill_request_plane(&routed, &[])?.is_none());
+
+            // Decode-lane RouterOutput (`request_plane: None`) stays cleanly staged even on short prefill.
+            let decode_lane_routed = crate::families::deepseek_v41::v41_backbone_router::test_router_output(
+                None, nvfp4, 32);
+            let short_prefill: Vec<_> = (0..32).map(|p| ExpertRow {
+                request_id: 1, position: p, kind: ExpertV2SourceKind::Prefill,
+            }).collect();
+            assert!(prefill_request_plane(&decode_lane_routed, &short_prefill)?.is_none());
+        }
+        let source = include_str!("coordinator.rs");
+        let send_on = &source[source.find("unsafe fn send_on<").unwrap()..source.find("impl Drop for NativeTp4Wave").unwrap()];
+        assert!(send_on.contains("exchange.send_from("));
+        assert!(send_on.contains("exchange.send("), "decode/mixed fallback must remain staged");
+        let retire = &source[source.find("pub fn retire_link(").unwrap()..source.find("fn prefill_request_plane").unwrap()];
+        assert!(retire.contains("fatal_drain("), "retire_link must fatal_drain on synchronize failure (N5)");
         Ok(())
     }
 

@@ -278,13 +278,9 @@ impl<'a> Exchange<'a> {
 
     /// # Safety
     /// All sources are admitted slot planes, are produced on `stream`, and
-    /// remain alive until the shared wave link is dropped. With FP8 input,
-    /// a prefill wave is sent from `sources[2]` in place
-    /// ([`Waves::send_in_place`]): it is the wave's own whole plane, and
-    /// every rewrite of it is queued on `stream` behind this wave's `Landed`
-    /// wait, also when the wave fails or is cancelled and never lands. The
-    /// plane stays allocated until terminal teardown releases the link's
-    /// registrations after the streams drain.
+    /// remain alive until the shared wave link is dropped. `plane`, when
+    /// given, is `sources[2]` as the wave's request plane on `stream`
+    /// ([`Waves::send_from`]).
     pub unsafe fn send(
         &mut self,
         waves: &mut Waves<'a>,
@@ -292,9 +288,11 @@ impl<'a> Exchange<'a> {
         kind: ExpertV2SourceKind,
         origins: Vec<Origin>,
         sources: [Buffer; 3],
+        plane: Option<&crate::shared::spark_waves::RequestPlane>,
         stream: *mut c_void,
     ) -> Result<Sent> {
         let prefill = kind == ExpertV2SourceKind::Prefill;
+        ensure!(plane.is_none_or(|plane| plane.buffer().ptr == sources[2].ptr), "Ergo request plane differs from its wave's rows");
         let rows = origins.len();
         ensure!(
             stream == self.stream
@@ -328,14 +326,12 @@ impl<'a> Exchange<'a> {
                     wire,
                 )
             });
-            // Decode requests are small and stay staged. BF16 rows come from
-            // the lane's `normed` plane, which every wave shares and later
-            // stream work rewrites, so they are staged too.
+            // BF16 rows come from the lane's `normed` plane, which every wave
+            // shares and later stream work rewrites, so they have no request plane.
             unsafe {
-                if prefill && input == cuteafd_core::ErgoExpertInput::Fp8 {
-                    waves.send_in_place(rows, payload, layout, sources, stream, false, build)
-                } else {
-                    waves.send(rows, payload, layout, sources, stream, false, build)
+                match plane {
+                    Some(plane) => waves.send_from(rows, payload, layout, [sources[0], sources[1]], plane, stream, false, build),
+                    None => waves.send(rows, payload, layout, sources, stream, false, build),
                 }
             }
         })?;

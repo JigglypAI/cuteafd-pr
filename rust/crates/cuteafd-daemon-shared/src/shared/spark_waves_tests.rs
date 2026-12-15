@@ -2714,3 +2714,364 @@ fn healthy_multi_wave_prefill_lands_in_order_without_quiesce_or_health_fault() {
         assert!(cuteafd_transport::health::failure_reason().is_none());
     }
 }
+
+/// A link session registers the whole host pages that hold a request plane;
+/// a plane whose pages reach outside its allocation is refused when it is made.
+#[test]
+fn a_request_plane_keeps_its_host_pages_inside_its_allocation() {
+    // SAFETY: no arguments; reads a system constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let buffer = |ptr: usize, bytes: usize, device_id| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id, flags: 0 };
+    // SAFETY (all): the addresses are never read; only the bounds check runs.
+    let plane = |start: usize, bytes: usize, base: usize, extent: usize| unsafe {
+        super::RequestPlane::new(buffer(start, bytes, 0), buffer(base, extent, 0)) };
+    let base = 64 * page;
+    assert!(plane(base, 8 * page, base, 8 * page).is_ok());
+    assert!(plane(base + page + 256, 1000, base, 8 * page).is_ok());
+    assert!(plane(base + 256, 8 * page - 256, base, 8 * page).is_ok());
+    // The last page is cut short by the allocation's end.
+    assert!(plane(base + 7 * page, page - 100, base, 8 * page - 100).is_err());
+    // The first page starts before the allocation.
+    assert!(plane(base + 256, page, base + 256, 8 * page).is_err());
+    assert!(plane(base + 8 * page, page, base, 8 * page).is_err());
+    assert!(plane(base, 0, base, 8 * page).is_err());
+    assert!(unsafe { super::RequestPlane::new(buffer(base, page, 1), buffer(base, 8 * page, 0)) }.is_err());
+    assert_eq!(plane(base + page, 3 * page, base, 8 * page).unwrap().buffer().ptr as usize, base + page);
+}
+
+/// `RequestPlane::new_at` and `RequestPlane::view` allow multi-slot slices
+/// (including non-4K inner offsets like Kimi slot 1 at `1024 mod 4096`) to
+/// share one registered `region` (1 MR per Spark rank) while validating region
+/// host-page containment and slice bounds fail-closed.
+#[test]
+fn request_plane_new_at_supports_non_4k_inner_offsets_and_bounds_checks() -> Result<()> {
+    let page = super::host_page_size()?;
+    let buffer = |ptr: usize, bytes: usize, device_id: i32| CuteafdDeviceBuffer {
+        ptr: ptr as *mut c_void, bytes, device_id, flags: 0,
+    };
+    let base = 64 * page;
+    // Kimi K3 `unit=2752, waves=3`: wire = 8256 * 3696 = 30,514,176 B (3072 mod 4096),
+    // paired with combined = 8256 * 7168 = 59,179,008 B in one allocation.
+    let (unit_rows, waves, wire_stride, combined_stride) = (2752usize, 3usize, 3696usize, 7168usize);
+    let wire_bytes = waves * unit_rows * wire_stride;
+    let total_bytes = wire_bytes + waves * unit_rows * combined_stride;
+    assert_eq!(wire_bytes % 4096, 3072, "standalone wire has 1 KiB trailing page overrun");
+    let alloc = buffer(base, total_bytes, 0);
+    let region = buffer(base, wire_bytes, 0);
+
+    // Standalone wire allocation fails host-page containment; paired allocation succeeds.
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, unit_rows * wire_stride, region) }.is_err());
+
+    let unit_bytes = unit_rows * wire_stride;
+    assert_eq!(unit_bytes % 4096, 1024, "slot 1 starts at a non-4K inner offset");
+    assert_eq!((2 * unit_bytes) % 4096, 2048, "slot 2 starts at a non-4K inner offset");
+
+    let slots: Vec<_> = (0..waves).map(|slot| unsafe {
+        super::RequestPlane::new_at(region, slot * unit_bytes, unit_bytes, alloc)
+    }).collect::<Result<_>>()?;
+    for (slot, plane) in slots.iter().enumerate() {
+        assert_eq!(plane.region().ptr, region.ptr);
+        assert_eq!(plane.region().bytes, region.bytes);
+        assert_eq!(plane.offset(), slot * unit_bytes);
+        assert_eq!(plane.slice().ptr as usize, base + slot * unit_bytes);
+        assert_eq!(plane.slice().bytes, unit_bytes);
+        assert_eq!(plane.buffer().ptr, plane.slice().ptr);
+        assert_eq!(plane.buffer().bytes, plane.slice().bytes);
+    }
+
+    // Narrowing view inside `slots[1]` keeps the single registered region and shares `slots[1].out`.
+    let sub_offset = unit_bytes + 64 * wire_stride;
+    let sub_len = 1344 * wire_stride;
+    let view = unsafe { slots[1].view(buffer(base + sub_offset, sub_len, 0)) }?;
+    assert_eq!(view.region().ptr, region.ptr);
+    assert_eq!(view.offset(), sub_offset);
+    assert_eq!(view.slice().bytes, sub_len);
+    assert!(Arc::ptr_eq(&view.out, &slots[1].out), "view must share its slot's in-flight guard");
+    assert!(!Arc::ptr_eq(&slots[0].out, &slots[1].out), "distinct slots must keep independent guards");
+
+    // N2: `view` validates against the slot slice, never the whole region — cross-slot aliasing
+    // and widening back out of a narrowed view both fail closed.
+    assert!(unsafe { slots[0].view(slots[1].slice()) }.is_err(), "slot 0 must refuse slot 1's slice");
+    assert!(unsafe { slots[1].view(slots[0].slice()) }.is_err(), "slot 1 must refuse slot 0's slice");
+    assert!(unsafe { slots[1].view(slots[2].slice()) }.is_err(), "slot 1 must refuse slot 2's slice");
+    assert!(unsafe { slots[0].view(buffer(base + unit_bytes - 16, 32, 0)) }.is_err(),
+        "straddling slot 0/1 boundary must fail closed");
+    assert!(unsafe { view.view(slots[1].slice()) }.is_err(),
+        "narrowed view must not widen back to parent slot");
+
+    // Bounds, overflow, zero-length, null-pointer, and device mismatches all fail closed.
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, 0, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, wire_bytes, 1, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, wire_bytes - unit_bytes + 1, unit_bytes, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, usize::MAX, 1, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(buffer(0, page, 0), 0, page, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, unit_bytes, buffer(base, total_bytes, 1)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base, 0, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base - 16, unit_bytes, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base + wire_bytes - 16, 32, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base, unit_bytes, 1)) }.is_err());
+    Ok(())
+}
+
+/// N6 CPU verification of the real `Waves::send_from` -> worker -> `Waves::land` ->
+/// `Drop for Waves` lifecycle across multi-slot offsets:
+/// - Multi-slot `RequestPlane::new_at` waves >= `IN_PLACE_MIN_BYTES` (including
+///   non-4K inner offsets and narrowed `.view()` slices) emit `DevicePayload::at`
+///   sharing ONE `(plane, plane_bytes)` registration across slots without copying
+///   wire bytes into the staging arena;
+/// - `Waves::send_from` arms each slot's `out` guard independently, refuses a
+///   second in-place wave on the same slot (direct or via `.view()`), `Waves::land`
+///   clears only that landed slot's guard, and `Drop for Waves` clears every
+///   remaining unlanded slot's guard after joining the worker;
+/// - Waves below `IN_PLACE_MIN_BYTES` or on a non-in-place transport fall back to
+///   staging from `plane.slice()` (verified via real `sm_copy_regions` sentinel
+///   bytes at the non-4K slot offset) and leave `out` false.
+#[test]
+fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() -> Result<()> {
+    use crate::shared::memory::DeviceAllocation;
+    struct EmptyFrame;
+    impl ReplyFrame for EmptyFrame {
+        fn len(&self) -> usize { 0 }
+        fn device_address(&self) -> Option<u64> { None }
+    }
+    struct Captured {
+        payload: Option<cuteafd_transport::DevicePayload>,
+        first_wire_byte: u8,
+        last_wire_byte: u8,
+    }
+    struct CaptureTransport {
+        sends_device: bool,
+        captured: Arc<Mutex<Vec<Captured>>>,
+    }
+    impl Transport for CaptureTransport {
+        type Wave = ();
+        type Frame = EmptyFrame;
+        fn dispatch(&mut self, request: &ExpertProtocolV2Request, _landing: Option<&[cuteafd_transport::LandingSlice]>) -> Result<()> {
+            self.captured.lock().unwrap().push(Captured {
+                payload: request.device_payload(),
+                first_wire_byte: request.hidden_payload.first().copied().unwrap_or(0),
+                last_wire_byte: request.hidden_payload.last().copied().unwrap_or(0),
+            });
+            Ok(())
+        }
+        fn poll(&mut self, _wave: &mut (), _sink: &mut dyn FnMut(usize, u32, EmptyFrame) -> Result<()>) -> Result<Option<u8>> {
+            Ok(Some(1))
+        }
+        fn timeout(&self) -> Duration { HANG }
+        fn abandon(&mut self) {}
+        fn retained_reply_slots(&self) -> Vec<usize> { vec![0] }
+        fn sends_device_payloads(&self) -> bool { self.sends_device }
+    }
+
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+
+    // Non-4K inner offsets (unit = 304 rows -> 304 * 3696 = 1,123,584 B >= 1 MiB,
+    // 1,123,584 % 4096 == 1280 != 0) paired with trailing BF16 combined rows.
+    let (slots, unit_rows, hidden, topk) = (3usize, 304usize, 3584usize, 16usize);
+    let wire_row = hidden + hidden / 32; // 3696 B
+    let reply_row = hidden * 2;
+    let wire_unit = unit_rows * wire_row;
+    assert!(wire_unit >= IN_PLACE_MIN_BYTES && wire_unit % 4096 != 0);
+    let wire_total = slots * wire_unit;
+    let combined_total = slots * unit_rows * reply_row;
+    let arena = DeviceAllocation::new(&library, wire_total + combined_total, crate::shared::memory::TEST)?;
+    let wire_region = CuteafdDeviceBuffer { bytes: wire_total, ..arena.buffer };
+    // Stamp each slot with a distinct sentinel byte so staged fallback proves `plane.slice()` is copied.
+    for slot in 0..slots {
+        let slice = CuteafdDeviceBuffer {
+            ptr: (wire_region.ptr as usize + slot * wire_unit) as *mut c_void,
+            bytes: wire_unit, ..wire_region
+        };
+        library.copy_h2d(slice, &vec![0x31 + slot as u8; wire_unit])?;
+    }
+    let route_ids = DeviceAllocation::new(&library, unit_rows * topk * 4, crate::shared::memory::TEST)?;
+    let route_weights = DeviceAllocation::new(&library, unit_rows * topk * 4, crate::shared::memory::TEST)?;
+    library.copy_h2d(route_ids.buffer, &vec![0u8; route_ids.buffer.bytes])?;
+    library.copy_h2d(route_weights.buffer, &vec![0u8; route_weights.buffer.bytes])?;
+    let intake_range = DeviceAllocation::new(&library, slots * unit_rows * reply_row, crate::shared::memory::TEST)?;
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) { let _ = unsafe { self.0.cuda_stream_destroy(self.1) }; }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    let planes: Vec<_> = (0..slots).map(|slot| unsafe {
+        super::RequestPlane::new_at(wire_region, slot * wire_unit, wire_unit, arena.buffer)
+    }).collect::<Result<_>>()?;
+
+    let make_build = |rows: usize| -> BuildRequest {
+        Box::new(move |routes, wire| {
+            let descriptors = (0..rows as u32).map(|r| cuteafd_transport::ExpertProtocolV2RowDescriptor {
+                row_id: u64::from(r), source_kind: cuteafd_transport::ExpertV2SourceKind::Prefill,
+                source_request_id: 1, token_position: u64::from(r),
+                route_offset: r * topk as u32, route_count: topk as u32,
+            }).collect();
+            ExpertProtocolV2Request::new_bytes(1, 1, 0, hidden as u32,
+                cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32, descriptors, routes, wire)
+        })
+    };
+
+    for sends_device in [true, false] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let max_layout = RouteStaging::new(unit_rows, topk, wire_row)?;
+        let arenas: Vec<_> = (0..slots).map(|_| StagingArena::with_library(library.clone(), max_layout.bytes)).collect::<Result<_>>()?;
+        let arena_alias: Vec<usize> = arenas.iter()
+            .map(|a| library.cuda_host_buffer_device_alias(a.host()).map(|buf| buf.ptr as usize))
+            .collect::<Result<_>>()?;
+        let geometry = crate::shared::wave_geometry::SlotGeometry::new(slots, unit_rows)?;
+        let storage = std::rc::Rc::new(ExchangeStorage {
+            control: HostAllocation::new(&library, Counter::words(slots) * LINE, crate::shared::memory::TEST)?,
+            pull_block: None, reply_reduce: None, geometry: geometry.clone(),
+            prefill: true, format: cuteafd_core::SparkReplyFormat::Bf16,
+        });
+        let words = Words { base: storage.control.buffer.ptr as usize, slots };
+        let mut native = Native {
+            transport: CaptureTransport { sends_device, captured: captured.clone() },
+            reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            reply_payloads: vec![0; slots], prefill_rows: 0, compressed_prefill_rows: 0,
+            mixed_decode_rows: 0, timing: false, arenas: arenas.clone(),
+            unstaged_rows: bytes::Bytes::from(vec![0u8; if sends_device { max_layout.bytes } else { 0 }]),
+            words, pulls: Pulls { base: 0 }, slots, ranks: 1, row_bytes: reply_row, landing: 1,
+            placed: true, receiving: vec![(0, Vec::new(), Vec::new())], retained: VecDeque::new(),
+        };
+        let (jobs, inbox) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("test-send-from".into()).spawn(move || {
+            let (result, highest) = run_worker(&mut native, &inbox, HANG, false);
+            let result = finish_worker(&mut native, &inbox, result, highest);
+            let frames = native.frames();
+            (Box::new((native.transport, frames)) as Box<dyn std::any::Any + Send>, result)
+        })?;
+        let mut waves = Waves {
+            library: &library, jobs: Some(Arc::new(jobs)), worker: Some(worker),
+            _storage: storage, words, arenas: arenas.clone(), arena_alias, pulls: None,
+            pinned: 0, ranges: vec![intake_range.buffer], geometry, layouts: vec![None; slots],
+            unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,
+            next_slot: 0, sequence: 0, outstanding: VecDeque::new(), grouping: Vec::new(),
+            released: false, in_place: sends_device, sent_from: Vec::new(),
+        };
+        let wait_captured = |expected_len: usize| -> Result<()> {
+            let started = Instant::now();
+            while captured.lock().unwrap().len() < expected_len {
+                ensure!(started.elapsed() < HANG, "timed out waiting for captured dispatch {expected_len}");
+                std::thread::yield_now();
+            }
+            Ok(())
+        };
+
+        // 1) Small prefill wave (< 1 MiB) on slot 1 falls back to staged from slot 1's slice (`0x32`).
+        let small_rows = 64usize;
+        let small_layout = RouteStaging::new(small_rows, topk, wire_row)?;
+        let small_ticket = unsafe {
+            waves.send_from(small_rows, small_rows * reply_row, small_layout,
+                [route_ids.buffer, route_weights.buffer], &planes[1], stream, false, make_build(small_rows))?
+        };
+        assert!(!planes[1].out.load(Ordering::Relaxed), "sub-threshold wave must stay staged without arming out");
+        wait_captured(1)?;
+        {
+            let got = &captured.lock().unwrap()[0];
+            assert_eq!(got.payload, None);
+            assert_eq!((got.first_wire_byte, got.last_wire_byte), (0x32, 0x32),
+                "staged fallback must copy from slot 1's non-4K offset slice");
+        }
+        let small_slot = small_ticket.slot();
+        waves.land(small_ticket, stream)?;
+        waves.consumed(small_slot, stream)?;
+
+        // 2) Oversized wave exceeding the plane's slice fails closed.
+        let over_layout = RouteStaging::new(unit_rows, topk, wire_row)?;
+        let narrowed = unsafe { planes[0].view(CuteafdDeviceBuffer { bytes: wire_unit - wire_row, ..planes[0].slice() })? };
+        assert!(unsafe {
+            waves.send_from(unit_rows, unit_rows * reply_row, over_layout,
+                [route_ids.buffer, route_weights.buffer], &narrowed, stream, false, make_build(unit_rows))
+        }.is_err());
+
+        // 3) Full concurrent waves across slots 0, 1 (non-4K offset), and 2 (288-row tail >= 1 MiB).
+        // Zero arena wire regions first to verify in-place waves never stage wire bytes to host.
+        for arena in &arenas {
+            unsafe { std::ptr::write_bytes(arena.host().ptr.cast::<u8>(), 0, arena.bytes()); }
+        }
+        let mut tickets = VecDeque::new();
+        for (i, (slot_idx, rows)) in [(0usize, unit_rows), (1, unit_rows), (2, 288)].into_iter().enumerate() {
+            let layout = RouteStaging::new(rows, topk, wire_row)?;
+            let ticket = unsafe {
+                waves.send_from(rows, rows * reply_row, layout,
+                    [route_ids.buffer, route_weights.buffer], &planes[slot_idx], stream, false, make_build(rows))?
+            };
+            if sends_device {
+                assert!(planes[slot_idx].out.load(Ordering::Relaxed), "in-place send_from must arm slot {slot_idx} out");
+                // Same slot (direct or via a narrowed view) refuses a second concurrent wave.
+                let dup = RouteStaging::new(rows, topk, wire_row)?;
+                assert!(unsafe {
+                    waves.send_from(rows, rows * reply_row, dup,
+                        [route_ids.buffer, route_weights.buffer], &planes[slot_idx], stream, false, make_build(rows))
+                }.is_err());
+                let view = unsafe { planes[slot_idx].view(planes[slot_idx].slice()) }?;
+                let dup_view = RouteStaging::new(rows, topk, wire_row)?;
+                assert!(unsafe {
+                    waves.send_from(rows, rows * reply_row, dup_view,
+                        [route_ids.buffer, route_weights.buffer], &view, stream, false, make_build(rows))
+                }.is_err());
+            } else {
+                assert!(!planes[slot_idx].out.load(Ordering::Relaxed));
+            }
+            wait_captured(2 + i)?;
+            {
+                let got = &captured.lock().unwrap()[1 + i];
+                if sends_device {
+                    let p = got.payload.expect("transport must receive DevicePayload::at");
+                    assert_eq!((p.plane(), p.plane_bytes(), p.offset(), p.bytes()),
+                        (wire_region.ptr as u64, wire_total, slot_idx * wire_unit, rows * wire_row));
+                    // Wire staging region in host arena stayed untouched (2 SM copy regions only).
+                    let wire_offset = 2 * layout.route_bytes;
+                    let host_wire = unsafe {
+                        std::slice::from_raw_parts(arenas[ticket.slot()].host().ptr.cast::<u8>().add(wire_offset), 16)
+                    };
+                    assert!(host_wire.iter().all(|&b| b == 0), "in-place wave must not stage wire bytes to host");
+                } else {
+                    assert_eq!(got.payload, None);
+                    let expected = 0x31 + slot_idx as u8;
+                    assert_eq!((got.first_wire_byte, got.last_wire_byte), (expected, expected),
+                        "non-in-place fallback must stage slot {slot_idx}'s exact offset slice");
+                }
+            }
+            tickets.push_back(ticket);
+        }
+
+        // 4) Real `Waves::land` on ticket 0 clears ONLY slot 0's `out` guard while slots 1 & 2 stay armed.
+        let t0 = tickets.pop_front().unwrap();
+        let t0_slot = t0.slot();
+        waves.land(t0, stream)?;
+        waves.consumed(t0_slot, stream)?;
+        if sends_device {
+            assert!(!planes[0].out.load(Ordering::Relaxed), "land must clear landed slot 0");
+            assert!(planes[1].out.load(Ordering::Relaxed), "unlanded slot 1 must stay guarded");
+            assert!(planes[2].out.load(Ordering::Relaxed), "unlanded slot 2 must stay guarded");
+            // Slot 0 immediately accepts a fresh `send_from` while slot 1 still refuses.
+            let reuse = RouteStaging::new(unit_rows, topk, wire_row)?;
+            let ticket0_again = unsafe {
+                waves.send_from(unit_rows, unit_rows * reply_row, reuse,
+                    [route_ids.buffer, route_weights.buffer], &planes[0], stream, false, make_build(unit_rows))?
+            };
+            assert!(planes[0].out.load(Ordering::Relaxed));
+            wait_captured(5)?;
+            let dup1 = RouteStaging::new(unit_rows, topk, wire_row)?;
+            assert!(unsafe {
+                waves.send_from(unit_rows, unit_rows * reply_row, dup1,
+                    [route_ids.buffer, route_weights.buffer], &planes[1], stream, false, make_build(unit_rows))
+            }.is_err());
+            let _ = ticket0_again;
+        }
+
+        // 5) Real `Drop for Waves` with unlanded waves joins the worker cleanly and clears every guard.
+        drop(waves);
+        for (slot, plane) in planes.iter().enumerate() {
+            assert!(!plane.out.load(Ordering::Relaxed), "Waves::drop must clear slot {slot}'s out guard");
+        }
+    }
+    Ok(())
+}

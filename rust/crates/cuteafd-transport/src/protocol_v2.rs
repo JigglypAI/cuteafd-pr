@@ -431,14 +431,16 @@ pub struct ExpertProtocolV2ResponseHeader {
     pub pace: Option<(u32, u32)>,
 }
 
-/// A request payload that stays in device memory: the first `bytes` of the
-/// device plane at `plane` (`plane_bytes` long). A registered RDMA session
-/// registers the plane once and its NIC reads the payload from there, so no
-/// host copy of it exists.
+/// A request payload that stays in device memory: `bytes` at `offset` inside
+/// the device region at `plane` (`plane_bytes` long). A registered RDMA
+/// session registers the whole region once and its NIC reads each wave's
+/// payload from `plane + offset`, so no host copy of it exists and multi-slot
+/// contiguous planes reuse a single registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DevicePayload {
     plane: u64,
     plane_bytes: usize,
+    offset: usize,
     bytes: usize,
 }
 
@@ -446,17 +448,29 @@ impl DevicePayload {
     /// The first `bytes` of the `plane_bytes`-long device plane at `plane`.
     ///
     /// # Safety
+    /// As [`Self::at`] with `offset = 0`.
+    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::at(plane, plane_bytes, 0, bytes) }
+    }
+
+    /// `bytes` at byte `offset` inside the `plane_bytes`-long device region at `plane`.
+    ///
+    /// # Safety
     /// - `plane` is live device memory of `plane_bytes` bytes and stays
     ///   allocated until every session that registered it releases its MR;
-    /// - whatever wrote the payload has completed on the device;
-    /// - nothing rewrites the payload until all ranks reply or the transport
-    ///   stops all of their queue pairs on failure or cancellation. Stopping
-    ///   a queue pair permits reuse but does not release the registration.
-    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
-        Self { plane, plane_bytes, bytes }
+    /// - whatever wrote `[plane + offset, plane + offset + bytes)` has
+    ///   completed on the device;
+    /// - nothing rewrites `[plane + offset, plane + offset + bytes)` until
+    ///   all ranks reply or the transport stops all of their queue pairs on
+    ///   failure or cancellation. Stopping a queue pair permits reuse but
+    ///   does not release the registration.
+    pub unsafe fn at(plane: u64, plane_bytes: usize, offset: usize, bytes: usize) -> Self {
+        Self { plane, plane_bytes, offset, bytes }
     }
     pub fn plane(&self) -> u64 { self.plane }
     pub fn plane_bytes(&self) -> usize { self.plane_bytes }
+    pub fn offset(&self) -> usize { self.offset }
     pub fn bytes(&self) -> usize { self.bytes }
 }
 

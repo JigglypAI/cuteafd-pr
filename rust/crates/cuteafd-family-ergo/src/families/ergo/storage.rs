@@ -41,6 +41,14 @@ impl<'a> LaneStorage<'a> {
             at,
         })
     }
+    /// A wave's plane as the plane its prefill requests are sent from.
+    ///
+    /// # Safety
+    /// As [`crate::shared::spark_waves::RequestPlane::new`], for this lane's backing.
+    pub unsafe fn request_plane(&self, name: &str, wave: usize) -> Result<crate::shared::spark_waves::RequestPlane> {
+        // SAFETY: forwarded; the plane lies in this lane's one backing.
+        unsafe { crate::shared::spark_waves::RequestPlane::new(self.plane(name, wave)?, self.backing.buffer) }
+    }
     pub fn plane(&self, name: &str, wave: usize) -> Result<Buffer> {
         ensure!(wave < self.layout.waves, "Ergo wave outside allocated span");
         let base = *self

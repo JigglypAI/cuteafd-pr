@@ -61,6 +61,17 @@ impl LaneViews {
     pub fn plane(&self, name: &str) -> Result<Buffer> {
         self.views.get(name).copied().with_context(|| format!("Muse lane has no plane {name}"))
     }
+
+    /// Number of in-flight wave slots carved in this lane.
+    pub fn waves(&self) -> usize { self.waves }
+
+    /// The whole contiguous span of a span plane (`LanePlanes::SPAN`) across all `waves` slots.
+    pub fn span(&self, name: &str) -> Result<Buffer> {
+        ensure!(LanePlanes::SPAN.contains(&name), "Muse lane plane {name} is not a span plane");
+        let slot0 = self.plane(name)?;
+        let bytes = slot0.bytes.checked_mul(self.waves).context("Muse lane span extent overflow")?;
+        Ok(Buffer { bytes, ..slot0 })
+    }
 }
 
 /// The lane's owning allocation and its views.
@@ -74,6 +85,23 @@ impl<'a> Lane<'a> {
         let owner = Allocation::new(device, planes.bytes()?, Tag::workspace("muse/lane"))?;
         let views = LaneViews::carve(planes, owner.buffer)?;
         Ok(Self { _owner: owner, views })
+    }
+
+    /// The lane's whole backing device allocation holding all carved views.
+    pub fn backing(&self) -> Buffer { self._owner.buffer }
+
+    /// Per-slot [`crate::shared::spark_waves::RequestPlane`]s over the whole
+    /// `name` span inside this lane's backing allocation (1 MR per Spark rank).
+    ///
+    /// # Safety
+    /// As [`crate::shared::spark_waves::RequestPlane::new_at`].
+    pub unsafe fn request_planes(&self, name: &str) -> Result<Vec<crate::shared::spark_waves::RequestPlane>> {
+        let region = self.views.span(name)?;
+        let unit = self.views.plane(name)?.bytes;
+        (0..self.views.waves()).map(|slot| {
+            // SAFETY: forwarded from caller; each slot owns a disjoint `unit`-byte slice.
+            unsafe { crate::shared::spark_waves::RequestPlane::new_at(region, slot * unit, unit, self._owner.buffer) }
+        }).collect()
     }
 }
 
@@ -119,6 +147,42 @@ mod tests {
         let planes = LanePlanes::new(&cfg, 1, 64)?;
         let small = Buffer { ptr: 0x1000usize as *mut _, bytes: planes.bytes()? - 1, device_id: 0, flags: 0 };
         assert!(LaneViews::carve(&planes, small).is_err());
+        Ok(())
+    }
+
+    /// `"expert_wire"` sits between other lane planes in `LanePlanes::offsets()`,
+    /// so its whole span across all wave slots is 100% 4 KiB host-page contained
+    /// for every row count, wave count, and TP rank count, sharing ONE registered
+    /// region at disjoint `slot * unit * 4224` offsets.
+    #[test]
+    fn expert_wire_span_is_host_page_contained_and_single_mr_across_all_slots() -> Result<()> {
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
+        let page = crate::shared::spark_waves::host_page_size()?;
+        for ranks in [1usize, 2] {
+            for waves in 1..=4usize {
+                for rows in [1usize, 64, 256, 2048, 2752, 4096] {
+                    let planes = LanePlanes::with_waves(&cfg, ranks, rows, waves)?;
+                    let base = Buffer { ptr: (64 * page) as *mut _, bytes: planes.bytes()?, device_id: 0, flags: 0 };
+                    let views = LaneViews::carve(&planes, base)?;
+                    let span = views.span("expert_wire")?;
+                    let unit = rows * super::super::experts::WIRE_ROW_BYTES;
+                    assert_eq!(span.bytes, waves * unit);
+                    for slot in 0..waves {
+                        // SAFETY: synthetic page-aligned address; only bounds and page checks run.
+                        let rp = unsafe {
+                            crate::shared::spark_waves::RequestPlane::new_at(span, slot * unit, unit, base)?
+                        };
+                        assert_eq!(rp.region().ptr, span.ptr);
+                        assert_eq!(rp.region().bytes, span.bytes);
+                        assert_eq!(rp.offset(), slot * unit);
+                        let slot_wire = views.slot(slot)?.plane("expert_wire")?;
+                        assert_eq!(rp.slice().ptr, slot_wire.ptr);
+                        assert_eq!(rp.slice().bytes, slot_wire.bytes);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

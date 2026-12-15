@@ -759,6 +759,12 @@ pub struct GlmEngine<'a> {
     kv: Vec<Dev<'a>>,
     index: Vec<Option<Dev<'a>>>,
     cos_sin: Dev<'a>,
+    /// The one prefill transport: every unit's waves, up to `prefill_lanes`
+    /// outstanding, each landing in its own return slot. Declared before
+    /// `prefill_slots` so link QPs and device request-plane MRs always drop
+    /// before prefill slot arenas are freed. Decode keeps its own link (its
+    /// captured graphs bake one intake's planes).
+    pub prefill_link: RefCell<Option<SparkLink<'a>>>,
     decode_workspace: RefCell<Option<Workspace<'a>>>,
     /// Prefill slot views (a serial prefill uses slot 0): every unit in
     /// flight on the one Spark transport owns a slot (PLAN "Prefill
@@ -783,10 +789,6 @@ pub struct GlmEngine<'a> {
     pub last_prefill_units: Cell<usize>,
     /// The prefill unit whose attention runs next (its context gather/commit plan).
     context_unit: Cell<usize>,
-    /// The one prefill transport: every unit's waves, up to `prefill_lanes`
-    /// outstanding, each landing in its own return slot. Decode keeps its own
-    /// link (its captured graphs bake one intake's planes).
-    pub prefill_link: RefCell<Option<SparkLink<'a>>>,
     /// Its tokio runtime (receives poll on the engine thread).
     pub prefill_runtime: Option<tokio::runtime::Runtime>,
     terminal: Cell<crate::shared::peer_split::TerminalState>,
@@ -2210,15 +2212,20 @@ impl<'a> GlmEngine<'a> {
     fn step(&self, tables: &StepTables, tokens: &[u32], logit_rows: usize,
         experts: Option<(&mut SparkLink<'_>, &tokio::runtime::Runtime)>,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>) -> Result<Option<DeviceLogits>> {
+        let experts = std::cell::RefCell::new(experts);
         crate::shared::experts::rtx::pair::submit_scoped(
             || self.require_live(), || {
-                crate::shared::decode_graph::fatal_drain(self.retire_tp2(), "GLM submission shutdown");
+                let mut guard = experts.borrow_mut();
+                let link = guard.as_mut().map(|(link, _)| &mut **link);
+                crate::shared::decode_graph::fatal_drain(self.retire_tp2_with(link), "GLM submission shutdown");
                 Ok(())
             },
             |scope| {
                 self.graph_boundary()?;
                 if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() { cycles.begin(); }
-                let result = self.step_inner(scope, tables, tokens, logit_rows, experts, on_layer)?;
+                let mut guard = experts.borrow_mut();
+                let result = self.step_inner(scope, tables, tokens, logit_rows,
+                    guard.as_mut().map(|(link, rt)| (&mut **link, *rt)), on_layer)?;
                 self.graphs.borrow_mut().cache_tick();
                 if let Some(peer) = &self.peer { peer.graphs.borrow_mut().cache_tick(); }
                 if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() {
@@ -2938,22 +2945,24 @@ impl<'a> GlmEngine<'a> {
         self.shared_on_local(0, layer_index, w, layer, Scalar::I32(t as i32), cap)
     }
 
-    /// A prefill unit's wave on the link's transport worker: the routes and
-    /// wire rows copy into the wave slot's pinned staging on the stream, the
-    /// shared expert queues behind them, and the worker builds and posts the
-    /// request once the copies complete. This thread never waits for the GPU.
+    /// A prefill unit's wave on the link's transport worker: routes and expert
+    /// input rows copy into the wave slot's pinned staging on the stream, the
+    /// shared expert queues behind them (reading `w.x` only), and the worker
+    /// builds and posts the request once the copies complete. This thread never
+    /// waits for the GPU.
     fn moe_wave(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize, cap: &str,
         transport: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, if bf16 { h * 2 } else { h + h / 32 })?;
         self.route_sample(w, index, t, cap)?;
-        // SAFETY: ids, weights and wire rows hold this unit's `t` rows in
-        // stream order; the copies read them before later stream work.
+        let sources = [w.route_ids.buffer, w.route_weights.buffer, if bf16 { w.x.buffer } else { w.wire.buffer }];
+        let combined_reply = origins.as_ref().map_or_else(
+            || crate::shared::spark_waves::single_reply_eligible(t, ExpertV2SourceKind::Prefill),
+            crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
+        // SAFETY: ids, weights and wire/x rows hold this unit's `t` rows in
+        // stream order; the staging copies read them before any later write.
         let ticket = unsafe {
-            transport.send(t, transport.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer,
-                if bf16 { w.x.buffer } else { w.wire.buffer }], self.stream, origins.as_ref().map_or_else(
-                    || crate::shared::spark_waves::single_reply_eligible(t, ExpertV2SourceKind::Prefill),
-                    crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible),
+            transport.send(t, transport.compact_payload(t), layout, sources, self.stream, combined_reply,
                 Box::new(move |routes, wire| {
                     let mut request = expert_request_parts(routes, wire, index, t, h, topk, false, bf16)?;
                     if let Some(origins) = origins { origins.apply(&mut request)?; }
@@ -3024,12 +3033,14 @@ impl<'a> GlmEngine<'a> {
     fn step_lanes_with(&self, lanes: &[StepTables], chunks: &[&[u32]], depth: crate::shared::prefill_depth::PrefillDepth,
         logit_rows: usize, link: &mut SparkLink<'_>, runtime: &tokio::runtime::Runtime,
         scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
+        let link = std::cell::RefCell::new(link);
         crate::shared::experts::rtx::pair::submit_scoped(
             || self.require_live(), || {
-                crate::shared::decode_graph::fatal_drain(self.retire_tp2(), "GLM submission shutdown");
+                crate::shared::decode_graph::fatal_drain(
+                    self.retire_tp2_with(Some(*link.borrow_mut())), "GLM submission shutdown");
                 Ok(())
             },
-            |scope| self.step_lanes_inner(scope, lanes, chunks, depth, logit_rows, link, runtime, scoring))
+            |scope| self.step_lanes_inner(scope, lanes, chunks, depth, logit_rows, *link.borrow_mut(), runtime, scoring))
     }
 
     fn join_peer_reader(&self) -> Result<()> {
@@ -4459,8 +4470,15 @@ impl Drop for GlmEngine<'_> {
     fn drop(&mut self) {
         if self.tp2.is_some() || self.layer_execution.is_some() || self.core_admission.is_some()
             || (!self.native_experts.is_empty() && self.peer.is_some())
-            || self.drafter.as_ref().is_some_and(|drafter| drafter.is_remote() || drafter.is_tp2()) {
+            || self.drafter.as_ref().is_some_and(|drafter| drafter.is_remote() || drafter.is_tp2())
+            || self.prefill_link.borrow().is_some() {
             crate::shared::decode_graph::fatal_drain(self.retire_tp2(), "GLM peer engine retirement");
+            if let Ok(mut slot) = self.prefill_link.try_borrow_mut() {
+                if let Some(link) = slot.take() {
+                    crate::shared::decode_graph::fatal_drain(
+                        self.on(0, || { drop(link); Ok(()) }), "GLM prefill link drop");
+                }
+            }
         }
         if self.graphs.borrow().len() > 0 || self.peer.as_ref().is_some_and(|peer| peer.graphs.borrow().len() > 0) {
             crate::shared::decode_graph::fatal_drain(self.synchronize(), "GLM graph retirement");
@@ -6179,6 +6197,59 @@ mod live_bucket_tests {
             && outcomes.contains(&("On".into(), true, None)));
         assert!(outcomes.contains(&("On".into(), false, None))
             && !outcomes.contains(&("On".into(), false, Some(false))));
+    }
+}
+
+#[cfg(test)]
+mod spark_link_teardown_tests {
+    /// Drop-order and terminal-ownership contract for GLM 5.3 / ML4:
+    /// - `transport` and `prefill_link` both enable terminal ownership before bootstrap;
+    /// - `GlmEngine` declares `prefill_link` before `prefill_slots` and `decode_workspace`;
+    /// - `GlmEngine::drop` runs `retire_tp2` under `fatal_drain` whenever `prefill_link` is set;
+    /// - `retire_tp2_with` quiesces QPs -> drains streams -> drains copies -> releases & takes
+    ///   `prefill_link` before any workspace arena can drop;
+    /// - `moe_wave` and `moe_exchange` stay host-staged until clean 3-pair hardware evidence lands.
+    #[test]
+    fn drop_order_terminal_ownership_and_staged_waves_contract() {
+        let engine = include_str!("engine.rs").split("\nmod spark_link_teardown_tests").next().unwrap();
+        let fields = engine.split_once("pub struct GlmEngine<'a> {").unwrap().1
+            .split_once("\n}\n").unwrap().0
+            .lines()
+            .filter_map(|line| line.trim().trim_start_matches("pub(super) ").trim_start_matches("pub ")
+                .split_once(':').map(|(field, _)| field.to_owned()))
+            .filter(|field| !field.starts_with("//"))
+            .collect::<Vec<_>>();
+        let at = |field: &str| fields.iter().position(|f| f == field).unwrap_or_else(|| panic!("missing {field}"));
+        assert!(at("prefill_link") < at("prefill_slots"), "prefill_link must drop before prefill_slots");
+        assert!(at("prefill_link") < at("decode_workspace"), "prefill_link must drop before decode_workspace");
+
+        let drop_impl = engine.split("impl Drop for GlmEngine<'_> {").nth(1).unwrap();
+        assert!(drop_impl.contains("self.prefill_link.borrow().is_some()"));
+        assert!(drop_impl.contains("fatal_drain(self.retire_tp2(), \"GLM peer engine retirement\")"));
+
+        let tp2 = include_str!("engine/tp2.rs");
+        let retire = tp2.split("pub(super) fn retire_tp2_with(").nth(1).unwrap()
+            .split("pub fn prime_tp2(").next().unwrap();
+        assert!(retire.find("terminal_quiesce").unwrap() < retire.find("cuda_stream_synchronize").unwrap());
+        assert!(retire.find("cuda_stream_synchronize").unwrap() < retire.find("terminal_drain_copies").unwrap());
+        assert!(retire.find("terminal_drain_copies").unwrap() < retire.find("terminal_release").unwrap());
+        assert!(retire.find("terminal_release").unwrap() < retire.find("drop(guard.take())").unwrap());
+
+        let glm_mod = include_str!("mod.rs");
+        let links_block = glm_mod.split("let mut transport = selected_peers").nth(1).unwrap()
+            .split("let runtime = tokio::runtime").next().unwrap();
+        assert_eq!(links_block.matches("link.enable_terminal_ownership(self.library.clone())?;").count(), 2,
+            "both decode transport and prefill_link must enable terminal ownership");
+        let teardown_block = glm_mod.split("let result = body(&engine").nth(1).unwrap()
+            .split("std::rc::Rc::into_inner(stream_owner)").next().unwrap();
+        assert!(teardown_block.contains("link.terminal_quiesce()?"));
+        assert!(teardown_block.contains("link.terminal_release()?"));
+
+        let moe_wave = engine.split("fn moe_wave(").nth(1).unwrap().split("fn wave_staging_bytes(").next().unwrap();
+        assert!(moe_wave.contains("transport.send(") && !moe_wave.contains("send_from("));
+        let moe_exchange = engine.split("pub(super) fn moe_exchange(").nth(1).unwrap()
+            .split("pub(super) fn moe_skip(").next().unwrap();
+        assert!(!moe_exchange.contains("send_from("), "decode/serial moe_exchange must stay strictly staged");
     }
 }
 

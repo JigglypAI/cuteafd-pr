@@ -9,8 +9,10 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 use crate::shared::memory::device::Stream;
 
 struct Lanes<'a> {
-    local: Vec<Vec<LocalLane<'a>>>,
+    // Routed Spark links precede local lanes so RDMA registrations and QPs
+    // tear down before any local `"expert wire"` backing can be freed (`#839`).
     routed: Vec<RoutedLane<'a>>,
+    local: Vec<Vec<LocalLane<'a>>>,
     io: Vec<Vec<TokenIo<'a>>>,
     experts: Vec<Vec<Option<LocalExpert<'a>>>>,
 }

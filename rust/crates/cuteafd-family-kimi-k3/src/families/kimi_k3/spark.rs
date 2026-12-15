@@ -319,6 +319,10 @@ mod tests {
         assert!(release.contains("self.stream.device.run(||"));
         assert!(source.contains("link.terminal_quiesce()?"));
         assert!(!source.contains("not failure-safe"));
+        let engine = include_str!("engine.rs").split("#[cfg(test)]").next().unwrap();
+        let lanes = engine.split("struct Lanes").nth(1).unwrap().split('}').next().unwrap();
+        assert!(lanes.find("routed:").unwrap() < lanes.find("local:").unwrap(),
+            "Kimi Lanes must drop RoutedLane before LocalLane");
     }
 
     #[test]

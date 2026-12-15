@@ -218,6 +218,14 @@ impl<'a> Allocation<'a> {
         self.dmabuf.map_or(self.buffer, |backing| backing.raw)
     }
 
+    /// Outermost physical allocation backing this buffer (or `self.raw_buffer()` when unviewed).
+    pub fn backing_buffer(&self) -> CuteafdDeviceBuffer {
+        match &self.backing {
+            Some(backing) => backing.backing_buffer(),
+            None => self.raw_buffer(),
+        }
+    }
+
     /// Logical byte request before dma-buf host-page padding.
     pub fn logical_bytes(&self) -> usize {
         self.dmabuf.map_or(self.buffer.bytes, |backing| backing.logical_bytes)

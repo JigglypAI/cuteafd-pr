@@ -19,8 +19,8 @@ def test_nvfp4_router_skips_fp8_producer():
     assert enqueue.count("self.input_quantizer") == 1
     assert "copy_d2h" not in enqueue
     output = source.split("pub fn output(&self)", 1)[1].split("pub fn clear_graph(", 1)[0]
-    assert "input: b(0, 10240)," in output
-    assert "expert_input: b(5, 5280)," in output
+    assert "let input = b(0, 10240);" in output
+    assert "let expert_input = b(5, 5280);" in output
     assert "request_nvfp4: self.weights.nvfp4," in output
     wave_sources = source.split("pub fn wave_sources(&self)", 1)[1].split("pub fn request_builder(", 1)[0]
     assert "let input = if self.request_nvfp4 { self.input } else { self.expert_input };" in wave_sources

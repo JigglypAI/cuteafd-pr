@@ -235,6 +235,27 @@ Reference ports:
 The ordering, row-ownership and head rules are in
 [PLAN "Prefill contract"](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-contract-tj-2026-10-23).
 
+### Prefill requests from GPU memory
+
+A prefill wave's expert input rows go to the Sparks straight from the GPU
+plane the router wrote them to, not through host staging: the NIC reading a
+large request from host memory while replies land in the same GPU halves the
+landing rate (#820). A family declares that plane once per unit workspace as
+a `RequestPlane` (`shared/spark_waves.rs`: `RequestPlane::new` for a whole
+slot plane, or `RequestPlane::new_at` / `RequestPlane::view` for offset slices
+inside one multi-slot region registered as a single MR per Spark rank) and
+sends with `Waves::send_from`. Decode and mixed waves stay host-staged so
+decode preserves strict `spec == decode` bitwise invariance. Shared code
+decides the rest: a wave of at least 1 MiB on a link whose NIC reads device
+memory goes out in place, anything else is staged from `plane.slice()` as by
+`Waves::send`; the region's host pages must lie inside its allocation (checked
+when the plane is made); and each slot's plane refuses a second in-place wave
+until the first one's land is queued. The family's part is the contract of
+`RequestPlane::new_at`: one writer stream, no write between a wave's send and
+its land (on error or cancellation, queue pairs quiesce before waits release),
+and link registrations released after streams drain before freeing the backing
+allocation. Ergo, GLM Flash, DeepSeek V4.1, and Muse Spark use it.
+
 ### Never block the issuing thread
 
 The executor walks its steps on one thread, one hook at a time, so a hook that
