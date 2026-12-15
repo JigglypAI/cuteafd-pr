@@ -2182,6 +2182,7 @@ impl Opened {
                     )?;
                     recipe.with_exl3_experts(experts)?
                 }
+                None if cand_plan.shape.sparks > 0 => recipe.with_fp8_spark_rings(crate::shared::placement::spark_rings(64 << 20)?),
                 None => recipe,
             };
             let recipe = match &compact {

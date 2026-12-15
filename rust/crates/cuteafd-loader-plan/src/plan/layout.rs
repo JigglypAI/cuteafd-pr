@@ -589,6 +589,26 @@ pub fn spark_ring_geometry(endpoints: usize) -> cuteafd_loader_placement::placem
         slot_bytes: 8 << 20, alignment: 4096, endpoints }
 }
 
+/// Verbs host ring overrides shared by offline placement and worker admission.
+/// Callers with a different frame budget or transport alignment supply those separately.
+pub fn configured_spark_rings() -> anyhow::Result<cuteafd_core::SparkRings> {
+    use anyhow::Context as _;
+    let defaults = spark_ring_geometry(1);
+    let configured = |name: &str, default| -> anyhow::Result<usize> {
+        match std::env::var(name) {
+            Ok(value) => value.parse().with_context(|| format!("invalid {name}")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).with_context(|| format!("invalid {name}")),
+        }
+    };
+    Ok(cuteafd_core::SparkRings {
+        max_frame_bytes: defaults.max_frame_bytes,
+        depth: configured("CUTEAFD_VERBS_HOST_RING_DEPTH", defaults.depth)?,
+        slot_bytes: configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", defaults.slot_bytes)?,
+        alignment: defaults.alignment,
+    })
+}
+
 /// Split the old combined wave allowance into its non-I/O residual and the
 /// selected rank's explicit allocations. BF16 replaces input bytes; it is not
 /// a second wire buffer or an RTX/world-size side subtraction.
