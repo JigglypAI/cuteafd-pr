@@ -524,7 +524,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
         peers: (0..4).map(|rank| format!("worker-{rank}:19441")).collect(), ..Default::default() };
     let spec = serde_json::to_value(cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()).unwrap();
     assert_eq!(spec["spark_expert_world"], 4);
-    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(64), &json!(3)));
+    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(2752), &json!(3)));
     assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
@@ -565,7 +565,8 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     // The official FP8 experts have no Spark backend.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
     let refusal = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
-    assert!(refusal.to_string().contains("EXL3 K4 class banks only"), "{refusal}");
+    assert_eq!(refusal.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>(),
+        Some(&cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal::UnknownPackage(super::PACKAGE_FP8.into())));
 }
 
 // Review #1483 R1 findings, one named test each.
@@ -918,5 +919,33 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
             .filter(|a| a.source.starts_with(p::SUB_MIB_POOL_GROUP)).cloned().collect();
         assert_eq!(actual_pooled, expected_pooled, "pooled rounding must persist under GPU_RESERVE={reserve}");
         assert_eq!(plan.budgets[0].headroom, reserve);
+    }
+}
+
+#[test]
+fn worker_transport_matches_admission_once_per_rank() {
+    let release = Ling3Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap();
+    let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
+        slot_bytes: 8 << 20, alignment: 4096 };
+    for ranks in [2, 3, 4] {
+        let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: release.routed_layers(),
+            spark_ranks: ranks, prefill_lanes: 1 };
+        for (capacity, expected) in [(64, [134_217_728, 528_384, 256, 384]),
+            (2752, [363_823_104, 22_720_512, 11_008, 11_136])] {
+            let endpoint = cuteafd_core::SparkEndpoint { capacity, ring_depth: None,
+                ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None };
+            for rank in 0..ranks {
+                let owners = recipe::worker_transport(&working, rank, recipe::geometry(&release), &[endpoint], rings).unwrap();
+                assert_eq!(owners.map(|(_, bytes)| bytes), expected);
+            }
+            let mut s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+            s.prefill.rows = u64::from(capacity);
+            let plan = solve(1, ranks, &s, 110 * GIB).unwrap();
+            for rank in 0..ranks {
+                let prefix = format!("ling3.spark{rank}.io.");
+                assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.starts_with(&prefix)).count(), 4);
+            }
+        }
     }
 }

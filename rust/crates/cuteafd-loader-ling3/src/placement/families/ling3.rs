@@ -17,6 +17,7 @@
 //! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
 //! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
+//! | `ling3.spark{r}.io.*` | Spark ranks | worker exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
 //! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
 //! | graph envelope | each GPU | provisional assumed allowance until the W1 census |
@@ -298,10 +299,12 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let width = |layer: usize, rank: usize| cuteafd_core::tp_units::LayerShard::new(cfg.moe_intermediate,
         crate::families::ling3::weights::BLOCK, layer, inv.sparks, rank).map(|shard| shard.width as u64)
         .map_err(|error| invalid(format!("ling3 Spark slice: {error:?}")));
-    // Only the fixed m80 K4 export serves today. Wider rows, non-package
-    // geometries and FP8 are sizing-only and keep their explicit forecast.
+    // Decode stays on m80. The family decides which prefill capacities
+    // are admitted; unsupported geometries retain the sizing-only forecast.
+    let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64;
+    let prefill = crate::plan::families::ling3::prefill_limits(inv.sparks).max_unit_rows;
     let k4 = if inv.spark_k4 && (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280)
-        && rows.max(s.decode_rows) <= cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64 {
+        && s.decode_rows <= decode && rows <= decode.max(prefill) {
         Some(crate::plan::families::ling3::spark_executions(s.decode_rows as u32, rows, s.prefill.waves)
             .map_err(refusal)?)
     } else { None };
@@ -339,7 +342,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                     let workspace = workspace::spark_k4_workspace(banks, executions).map_err(refusal)?;
                     for (name, bytes) in [("execution", workspace.device_bytes), ("staging", workspace.pinned_bytes)] {
                         components.extend(when(fixed(format!("ling3.spark{rank}.experts.{count}.{name}"), spark(rank), bytes,
-                            live, Category::Workspace, "Ling m80 class banks and route staging", maximum)
+                            live, Category::Workspace, "Ling class programs and route staging", maximum)
                             .into_iter().collect(), &activation));
                     }
                 }
@@ -372,7 +375,20 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.extend(fixed(format!("ling3.spark{rank}.runtime"), spark(rank), runtime, Lifetime::RESIDENT,
                 Category::Runtime, cuteafd_core::memory_layout::spark_runtime_reserve_group(), maximum));
         }
-        for link in spark_link(cfg, inv.sparks, s)? {
+        // Prepared links charge coordinator buffers. Each selected worker also
+        // owns rings and a shared intake/exchange across its connections.
+        let links = spark_link(cfg, inv.sparks, s)?;
+        let endpoints: Vec<_> = links.iter().map(|link| link.geometry().endpoints.endpoint).collect();
+        let working = placement::SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: layers,
+            spark_ranks: inv.sparks, prefill_lanes: 1 };
+        let rings = links.first().ok_or_else(|| invalid("missing Ling Spark endpoint"))?.geometry().endpoints.rings;
+        for rank in working.selected_ranks() {
+            for (name, bytes) in worker_transport(&working, rank, geometry(cfg), &endpoints, rings)? {
+                components.extend(fixed(format!("ling3.spark{rank}.io.{name}"), spark(rank), bytes,
+                    live, Category::Transport, name, maximum));
+            }
+        }
+        for link in links {
             components.extend(link.components(maximum)?);
         }
     }
@@ -496,11 +512,30 @@ pub fn geometry(cfg: &Ling3Config) -> cuteafd_core::ExpertGeometry {
         activation: cuteafd_core::ExpertActivation::SiluUnclamped }
 }
 
+/// The EXL3 workspace already owns input, routes and output. Match the four
+/// additional allocations in spark_admission_budget_for_geometry.
+pub(crate) fn worker_transport(working: &placement::SparkWorkingSet, rank: usize,
+    geometry: cuteafd_core::ExpertGeometry, endpoints: &[cuteafd_core::SparkEndpoint],
+    rings: cuteafd_core::SparkRings) -> Result<[(&'static str, u64); 4], Refusal> {
+    let io = working.rank_endpoints_io(rank, geometry, endpoints, rings)
+        .map_err(|error| invalid(format!("Ling Spark worker transport: {error:?}")))?;
+    Ok([("rdma-rings", io.mapped_rings), ("host-expert-exchange", io.host_exchange),
+        ("expert-row-indices", io.row_indices), ("endpoint-response-prefixes", io.endpoint_staging)])
+}
+
 /// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress).
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
+    let mut rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
+    // Match the environment overrides accepted by daemon shared::placement::spark_rings.
+    for (key, field) in [("CUTEAFD_VERBS_HOST_RING_DEPTH", &mut rings.depth),
+        ("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", &mut rings.slot_bytes)] {
+        if let Some(value) = std::env::var_os(key) {
+            *field = value.to_str().and_then(|s| s.parse().ok())
+                .ok_or_else(|| invalid(format!("invalid {key}")))?;
+        }
+    }
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(s.prefill.rows).map_err(|_| Refusal::Overflow("ling3 transport rows"))?,

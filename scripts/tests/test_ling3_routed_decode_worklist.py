@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_compare_sm_exports import compare_sm, cuda_elf
-from test_ling3_decode_package import ROOT, ling, manifest
+from test_ling3_decode_package import ROOT, _script, ling, manifest
 
 
 PIN = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
@@ -24,12 +24,12 @@ def test_explicit_list_and_legacy_isolation(tmp_path):
     output = tmp_path / "private"
     args = ["--ling3-routed-decode", "--list", "--output-dir", str(output)]
     payloads = json.loads(subprocess.check_output(cmd + args))
-    assert len(payloads) == 60
-    assert len({p["output"] for p in payloads}) == 60
+    assert len(payloads) == 86
+    assert len({p["output"] for p in payloads}) == 86
     assert Counter((i.format, i.role) for i, _, _ in
                    map(ling.validate_worker_payload, payloads)) == {
-                       (fmt, role): count for fmt in ling.FORMATS
-                       for role, count in (("spark", 26), ("rtx", 4))}
+                       ("exl3-k45-mul1", "spark"): 52, ("exl3-k45-mul1", "rtx"): 4,
+                       ("fp8", "spark"): 26, ("fp8", "rtx"): 4}
     for payload in payloads:
         identity, revision, tree = ling.validate_worker_payload(payload)
         assert (revision, tree) == (REV, TREE)
@@ -101,7 +101,8 @@ def write_json(path, value):
 def capture_fixture(tmp_path, identity, small_prefix):
     # Existing cuda_elf fixture generator with exact target flag; no CUDA code.
     payload = ling.candidate_worklist(tmp_path / "private", REV, TREE, format=identity.format,
-        role=identity.role, world=identity.world, width=identity.width, activation_class=identity.activation_class)[0]
+        role=identity.role, world=identity.world, width=identity.width, activation_class=identity.activation_class,
+        prefill=identity.prefill)[0]
     directory = Path(payload["output"])
     raw = directory / "raw"
     raw.mkdir(parents=True)
@@ -147,7 +148,7 @@ def capture_fixture(tmp_path, identity, small_prefix):
         stages = ["small_prefix", "sort"] if small_prefix else ["count", "prefix", "post_prefix", "sort"]
         route_manifest = raw / "routes/v41_exl3_routes.json"
         write_json(route_manifest, dict(schema="cuteafd.v41-exl3-routes-aot.v1", sparkinfer_revision=REV,
-                    compute=identity.compute, capacity=80, topk=8, experts=512, block_size=8, small_prefix=small_prefix,
+                    compute=identity.compute, capacity=identity.capacity, topk=8, experts=512, block_size=identity.route_block, small_prefix=small_prefix,
                     objects=[object_fixture("routes/" + s + ".cubin", "routes/libv41_exl3_routes.so", route=True)
                              for s in stages]))
         (raw / "routes/v41_exl3_routes.cc").write_text("fixture route bridge")
@@ -258,6 +259,7 @@ LINK_ARGS = SimpleNamespace(cxx="fixture-cxx", cuda_include="/fixture/include", 
                             runtime=Path("/fixture/runtime/libcute_dsl_runtime.so"),
                             cuda_driver="/fixture/lib/libcuda.so")
 SPARK_BANKS = [ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 2, 640, "post10-v1"),
+               ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 2, 640, "post10-v1", True),
                ling.LingDecodeIdentity("fp8", "spark", 2, 640, "once0-v1")]
 
 
@@ -298,8 +300,8 @@ def test_publish_kit_lists_every_sealed_byte_once_and_never_overwrites(tmp_path)
                                   "substituted dso", "substituted lut", "receipt class", "receipt fork",
                                   "symlink", "wrong role", "duplicate"])
 def test_publish_kit_refuses_missing_unlisted_or_substituted_inputs(tmp_path, case):
-    exl3, fp8 = SPARK_BANKS
-    installed = [exl3] if case == "missing bank" else SPARK_BANKS
+    exl3, wide, fp8 = SPARK_BANKS
+    installed = [exl3, wide] if case == "missing bank" else SPARK_BANKS
     root = sealed_banks(tmp_path, installed)
     listed = list(SPARK_BANKS)
     directory = root / exl3.artifact_directory
@@ -333,3 +335,55 @@ def test_publish_kit_refuses_missing_unlisted_or_substituted_inputs(tmp_path, ca
     with pytest.raises(ValueError):
         ling.publish_kit("spark", root, listed)
     assert not (root / "spark").exists() or not any((root / "spark").iterdir())
+
+def test_spark_union_installs_and_verifies_all_class_receipts(tmp_path, monkeypatch):
+    spark = _script("scripts/build/package-ling3-spark.py", "_ling_spark_union")
+    worlds = [2, 3, 4, 6]
+    path = tmp_path / "PROGRAMS.json"
+    original = dict(schema=1, capability=[12, 1], sparkinfer_revision=REV, programs=[dict(name="existing")])
+    write_json(path, original)
+
+    def build(identity, work, root, links, revision, tree):
+        assert (revision, tree) == (REV, TREE)
+        payload, images = capture_fixture(work, identity, small_prefix=True)
+        plan = ling.prepare_link(payload, root, links)
+        install_linked(plan, images)
+        ling.seal_link_receipt(payload, root, links, plan)
+
+    monkeypatch.setattr(spark, "build_bank", build)
+    monkeypatch.setattr(spark, "link_args", lambda _: LINK_ARGS)
+    spark.package(path, worlds, tmp_path)
+    union = json.loads(path.read_text())
+    kit = spark.verify(path, worlds)
+    assert union == dict(original, ling3_spark=kit)
+    assert not (tmp_path / "ling3/spark/kit.json").exists()
+    assert len(kit["banks"]) == 28
+    for world, widths in {2: [640], 3: [384, 512], 4: [256, 384], 6: [128, 256]}.items():
+        for width in widths:
+            for cls in ling.CLASSES:
+                key = dict(role="spark", format="exl3-k45-mul1", world=world, width=width, activation_class=cls)
+                programs = {b["identity"]["capacity"]: b for b in kit["banks"] if b["key"] == key}
+                assert set(programs) == {80, 2752}
+                for capacity, bank in programs.items():
+                    identity = ling.LingDecodeIdentity(**key, prefill=capacity == 2752)
+                    assert bank["native_words"] == identity.native_words()
+                    assert bank["identity"] == identity.identity()
+                    assert bank["directory"] == identity.artifact_directory
+    subprocess.run([sys.executable, str(ROOT / "scripts/build/package-ling3-spark.py"),
+                    "--verify", "--manifest", str(path), "--worlds", "2,3,4,6"], check=True)
+    scopes = _script("scripts/lib/wip_aot_scopes.py", "_ling_wip_scopes")
+    monkeypatch.setenv("CUTEAFD_WIP_LING3_SPARK_WORLDS", "2,3,4,6")
+    write_json(path, dict(union, programs=[]))
+    scopes.check_programs("ling3", path, role="spark")
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        spark.verify(path, [2, 3, 4])
+    union["ling3_spark"]["banks"].pop()
+    write_json(path, union)
+    with pytest.raises(ValueError, match="cannot seal Ling Spark slot"):
+        scopes.check_programs("ling3", path, role="spark")
+    with pytest.raises(ValueError, match="does not match"):
+        spark.verify(path, worlds)
+    write_json(path, dict(original, ling3_spark=kit))
+    (tmp_path / "ling3" / kit["banks"][0]["directory"] / "trellis_lut.bin").write_bytes(b"altered")
+    with pytest.raises(ValueError, match="differ from"):
+        spark.verify(path, worlds)

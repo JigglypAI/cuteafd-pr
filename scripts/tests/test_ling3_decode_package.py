@@ -15,7 +15,7 @@ import ling3_decode_package as ling
 
 def test_worklist_class_world_role_and_legacy_isolation():
     work = ling.worklist()
-    assert len(work) == 60
+    assert len(work) == 86
     assert len({i.artifact_directory for i in work}) == len(work)
     for i in work:
         assert i.activation_class in i.artifact_directory
@@ -23,7 +23,8 @@ def test_worklist_class_world_role_and_legacy_isolation():
         if i.format == "exl3-k45-mul1":
             assert i.exl3_options()["activation"] == ("silu" if i.once else "silu_post_clamp")
             assert i.native_words()[3] == int(not i.once)
-            assert i.native_words()[7] == 80
+            assert i.native_words()[6:] == ([0, 2752] if i.prefill else [1, 80])
+            assert i.artifact_directory == f"{i.directory}/m{i.capacity}"
         else:
             assert i.fp8_options()["route"] == "decode"
             assert i.fp8_options()["max_rows"] == 64
@@ -32,7 +33,9 @@ def test_worklist_class_world_role_and_legacy_isolation():
     for bad in [("fp8", "rtx", 3, 384, "once0-v1"),
                 ("fp8", "spark", 3, 640, "once0-v1"),
                 ("fp8", "spark", 3, 384, "silu_bf16_product"),
-                ("fp8", "spark", 9, 128, "once0-v1")]:
+                ("fp8", "spark", 9, 128, "once0-v1"),
+                ("fp8", "spark", 3, 384, "once0-v1", True),
+                ("exl3-k45-mul1", "rtx", 2, 640, "once0-v1", True)]:
         with pytest.raises(ValueError):
             ling.LingDecodeIdentity(*bad)
 
@@ -44,13 +47,36 @@ def manifest(i):
                     arithmetic_routes=[dict(end_rows=64, route_id=1)],
                     weight_read_grouping=dict(contract="exact_grouping",
                                               segments=[dict(end_rows=64, group_rows=64)]))
-    return dict(descriptor, hidden=4096, intermediate=i.width, experts=512, top_k=8,
-                capacity=80, bits=[4, 5], codebook="mul1", tile=[64, 128, 64, 128],
+    wide = dict(route_block=64, warp_specialized=True, ws_dynamic_tiles=True) if i.prefill else {}
+    return dict(descriptor, **wide, hidden=4096, intermediate=i.width, experts=512, top_k=8,
+                capacity=i.capacity, decode_capacity=not i.prefill, bits=[4, 5], codebook="mul1", tile=list(i.tile),
                 compute=i.compute, output_dtype="bf16", direct=False,
                 activation=i.activation, swiglu_limit=i.limit, blocks_per_sm=1, sms=32,
                 objects=[dict(label=f"v41_exl3_{part}", wrapper=f"wrapper_{part}",
                               parameters=["void *module", "void *weight", "int32_t active_m", "cudaStream_t stream"])
                          for part in ("core", "sum")])
+
+
+def test_prefill_program_sits_beside_its_decode_program():
+    decode = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 4, 384, "post10-v1")
+    prefill = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 4, 384, "post10-v1", True)
+    assert decode.directory == prefill.directory
+    assert (decode.capacity, prefill.capacity) == (80, 2752)
+    assert [ling.LingDecodeIdentity("exl3-k45-mul1", "spark", world, width, "once0-v1", True).tile[1]
+            for world, width in ((4, 256), (4, 384), (2, 640))] == [256, 192, 128]
+    for identity, other in ((decode, prefill), (prefill, decode)):
+        ling.validate_export_descriptor(identity, manifest(identity))
+        # One program's arithmetic or schedule never passes as the other's.
+        for field in ("capacity", "decode_capacity", "tile", "ling_class"):
+            with pytest.raises(ValueError):
+                ling.validate_export_descriptor(identity, {**manifest(identity), field: manifest(other)[field]})
+        for field in ("route_block", "warp_specialized", "ws_dynamic_tiles"):
+            flipped = {**manifest(identity), field: manifest(other).get(field)}
+            with pytest.raises(ValueError):
+                ling.validate_export_descriptor(identity, flipped)
+    for field, value in (("input_format", "e4m3_k32"), ("row_addresses", True)):
+        with pytest.raises(ValueError):
+            ling.validate_export_descriptor(prefill, {**manifest(prefill), field: value})
 
 
 def test_exl3_bridge_additive_symbol_and_legacy_isolation(tmp_path):
@@ -79,6 +105,8 @@ def test_exl3_bridge_additive_symbol_and_legacy_isolation(tmp_path):
                        ("intermediate", 512), ("capacity", 128)]:
         with pytest.raises(ValueError):
             write(tmp_path, {**actual, field: bad})
+    write(tmp_path, manifest(ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1", True)))
+    assert "const uint32_t info[8] = {1,1,1,0,0,384,0,2752}" in (tmp_path / "v41_exl3_bridge.cc").read_text()
 
 
 # Pinned identically in rust/crates/cuteafd-loader-ling3/src/families/ling3/kit/tests.rs.
@@ -212,11 +240,15 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
     exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), namespace)
     export = namespace["export"]
     i = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1")
-    with pytest.raises(BeforeNativeSetup):
-        export(tmp_path, **i.exl3_options(), ling_identity=i)
-    assert called == ["mul1"]
-    called.clear()
-    with pytest.raises(ValueError, match="Ling FIXED64 decode options"):
+    wide = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1", True)
+    for identity in (i, wide):
+        with pytest.raises(BeforeNativeSetup):
+            export(tmp_path, **identity.exl3_options(), ling_identity=identity)
+        assert called == ["mul1"]
+        called.clear()
+    with pytest.raises(ValueError, match="Ling EXL3 options"):
+        export(tmp_path, **wide.exl3_options(), ling_identity=i)
+    with pytest.raises(ValueError, match="Ling EXL3 options"):
         export(tmp_path, **i.exl3_options(), ling_identity=i, activations="a8")
     assert called == []
 
@@ -244,13 +276,14 @@ def _script(path, name):
 def test_spark_kit_builds_every_bank_its_world_can_hold():
     """A slot's kit covers each whole-block width of the world in both classes, and only the
     Spark EXL3 format; the widths are LayerShard's floor and ceiling of ten 128-row blocks."""
-    kit = _script("scripts/build/package-ling3-decode-kit.py", "_ling3_decode_kit")
-    for world, widths in {1: [1280], 2: [640], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
-        banks = kit.spark_banks(world)
-        assert [(b.width, b.activation_class) for b in banks] == [(w, c) for w in widths for c in ling.CLASSES]
+    kit = _script("scripts/build/package-ling3-spark.py", "_ling3_decode_kit")
+    for world, widths in {1: [1280], 2: [640], 3: [384, 512], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
+        banks = kit.spark_banks([world])
+        assert [(b.width, b.activation_class, b.capacity) for b in banks] == [
+            (w, c, rows) for w in widths for c in ling.CLASSES for rows in (80, 2752)]
         assert all((b.format, b.role, b.world) == ("exl3-k45-mul1", "spark", world) for b in banks)
-    with pytest.raises(SystemExit):
-        kit.spark_banks(9)
+    with pytest.raises(ValueError):
+        kit.spark_banks([2, 9])
 
 
 def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit():
@@ -258,26 +291,27 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
     import wip_aot_scopes
     card = dict(family="ling3", name="", config=None)
     scopes = lambda sparks: wip_aot_scopes.family_scopes([card], lambda _: dict(SPARK_COUNT=str(sparks), RTX_GPUS="1"))
-    assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
-    assert "CUTEAFD_WIP_LING3_SPARK_WORLD" not in scopes(0)
+    assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
+    assert "CUTEAFD_WIP_LING3_SPARK_WORLDS" not in scopes(0)
     assert scopes(4)["CUTEAFD_WIP_LING3_AOT"] == scopes(0)["CUTEAFD_WIP_LING3_AOT"] == "ON"
-    # One slot holds one kit: cards of two Spark counts are refused in either order.
     worlds = lambda *counts: wip_aot_scopes.family_scopes(
         [dict(card, resolved_values=dict(SPARK_COUNT=str(count), RTX_GPUS="1")) for count in counts], None)
-    for counts in ((2, 4), (4, 2), (0, 4, 2)):
-        with pytest.raises(ValueError, match="one Spark count"):
-            worlds(*counts)
+    for counts in ((2, 3, 4, 6), (6, 4, 3, 2), (0, 4, 2, 3, 4, 6)):
+        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "2,3,4,6"
+    with pytest.raises(ValueError, match="invalid Ling Spark TP"):
+        worlds(2, 9)
     for counts in ((4, 4), (0, 4), (4, 0)):
-        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
+        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLDS"] == "4"
     build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert '[[ "$role" == expert ]] || ling3_spark_world=""' in build
+    assert '[[ "$role" == expert ]] || ling3_spark_worlds=""' in build
     assert "native_items+=(ling3)" in build and "find ling3 -type f" in build
-    assert "file ling3/spark/kit.json" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
+    assert build.index("package-ling3-spark.py") < build.index("package-qwen4moe-program-kit.py")
+    assert "dir ling3" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
     assert 'cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"' in (
         ROOT / "scripts/build/finalize-wip-slot.sh").read_text()
     wip = (ROOT / "wip.sh").read_text()
-    assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLD=$CUTEAFD_WIP_LING3_SPARK_WORLD'" in wip
-    assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLD=%s" in wip
+    assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'" in wip
+    assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s" in wip
 
 
 def test_the_launch_family_table_names_ling():
@@ -289,3 +323,28 @@ def test_the_launch_family_table_names_ling():
     config["text_config"]["first_k_dense_replace"] = 72
     with pytest.raises(SystemExit):
         table.describe(config)
+
+
+def test_spark_index_keeps_one_receipt_per_class_and_capacity():
+    key = ("exl3-k45-mul1", "spark", 4, 384, "once0-v1")
+    decode = ling.LingDecodeIdentity(*key)
+    programs = [decode, ling.LingDecodeIdentity(*key, prefill=True)]
+    entries = [ling.kit_entry(i, dict.fromkeys(ling.bank_files(i))) for i in programs]
+    kit = ling.kit_document("spark", "1" * 40, "2" * 64, entries)
+    assert len(kit["banks"]) == 2
+    for entry in kit["banks"]:
+        rows = entry["identity"]["capacity"]
+        assert entry["key"] == entries[0]["key"]
+        assert entry["directory"] == f"{decode.directory}/m{rows}"
+        assert entry["native_words"][-2:] == [int(rows == 80), rows]
+        assert entry["identity"]["policy"] == ("ling-fixed64-v1" if rows == 80 else "ling-prefill-v1")
+    for invalid in (entries[1:], entries + entries[-1:]):
+        with pytest.raises(ValueError):
+            ling.kit_document("spark", "1" * 40, "2" * 64, invalid)
+    with pytest.raises(ValueError):
+        ling.LingDecodeIdentity(*key, 128)
+    args = ling.worker_args(programs[-1], "1" * 40, "2" * 64)
+    assert ling.parse_worker_args(args)[0] == programs[-1]
+    args[args.index("--phase") + 1] = "unknown"
+    with pytest.raises(ValueError):
+        ling.parse_worker_args(args)

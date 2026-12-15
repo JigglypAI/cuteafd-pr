@@ -818,16 +818,18 @@ impl<'a> Exl3Workspace<'a> {
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
-    /// Same-capacity class banks over one arena planned from `shared` (the
+    /// Class banks over one arena planned from one manifest per capacity (the
     /// banks' widest shared buffers): that scratch once, plus each bank's
     /// private storage.
-    pub fn plan_banks(shared: &serde_json::Value, banks: &[serde_json::Value], format: Exl3InputFormat,
+    pub fn plan_banks(shared: &[serde_json::Value], banks: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        let scratch = |manifest: &serde_json::Value| -> Result<usize> {
-            Ok(Self::layout(std::slice::from_ref(manifest), epilogue)?.values().map(|(bytes, _)| bytes).sum())
+        let scratch = |manifests: &[serde_json::Value]| -> Result<usize> {
+            Self::layout(manifests, epilogue)?.values().try_fold(0usize, |total, (bytes, _)|
+                total.checked_add(*bytes).context("EXL3 shared bank workspace overflow"))
         };
         banks.iter().try_fold(scratch(shared)?, |total, bank| {
-            let private = Self::plan_manifests(std::slice::from_ref(bank), format, epilogue)?.checked_sub(scratch(bank)?)
+            let program = std::slice::from_ref(bank);
+            let private = Self::plan_manifests(program, format, epilogue)?.checked_sub(scratch(program)?)
                 .context("EXL3 bank plan is smaller than its shared arena")?;
             total.checked_add(private).context("EXL3 bank workspace overflow")
         })
@@ -1105,7 +1107,8 @@ impl PartialSources {
 }
 
 /// Native contexts retained from inventory through the last execution/graph.
-/// Each capacity and independently scheduled lane owns a distinct instance.
+/// Ling's sealed BF16 banks share these immutable handles on one device thread.
+/// Launch arguments, streams and scratch belong to individual executions.
 pub struct Exl3Modules<'a> {
     owner: crate::shared::memory::device::DeviceOwner<'a, LoadedModules<'a>>,
 }
@@ -1301,7 +1304,7 @@ pub struct Exl3Execution<'a> {
     row_addresses: bool,
     /// The core finalizes the top-k sum (no sum launch, no FC2 rows after it).
     fused_sum: bool,
-    modules: Exl3Modules<'a>,
+    modules: Rc<Exl3Modules<'a>>,
     wire: Option<DeviceAllocation<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
     wire_rows: bool,
@@ -1447,7 +1450,7 @@ impl<'a> Exl3Execution<'a> {
     ) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, None, modules, epilogue, Scratch::Owned(shared)) }
+        unsafe { Self::bind(library, weights, None, Rc::new(modules), epilogue, Scratch::Owned(shared)) }
     }
 
     /// One sealed class bank over `members` (ascending indices into
@@ -1458,7 +1461,7 @@ impl<'a> Exl3Execution<'a> {
     /// # Safety
     /// As `with_modules`; every bank sharing the workspace serializes.
     pub unsafe fn with_bank(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
-        members: Vec<usize>, modules: Exl3Modules<'a>, shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
+        members: Vec<usize>, modules: Rc<Exl3Modules<'a>>, shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 class banks bind fixed decode exports only");
         ensure!(modules.owner.sealed.is_some(), "EXL3 class banks bind authenticated exports only");
         // SAFETY: forwarded caller contract.
@@ -1484,7 +1487,7 @@ impl<'a> Exl3Execution<'a> {
             .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
-        unsafe { Self::bind(library, weights, None, modules, Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
             Scratch::Segment { arena, regions, rows }) }
     }
 
@@ -1492,7 +1495,7 @@ impl<'a> Exl3Execution<'a> {
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
         bank: Option<Vec<usize>>,
-        modules: Exl3Modules<'a>,
+        modules: Rc<Exl3Modules<'a>>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
     ) -> Result<Self> {
@@ -2584,7 +2587,7 @@ mod tests {
         let banks = [bank("silu"), bank("silu_post_clamp")];
         let one = Exl3Workspace::plan_manifests(&banks[..1], Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
         assert_eq!(one, 4096 + 1280 + 32);
-        assert_eq!(Exl3Workspace::plan_banks(&banks[0], &banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+        assert_eq!(Exl3Workspace::plan_banks(&banks[..1], &banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
             one + 32);
         Ok(())
     }

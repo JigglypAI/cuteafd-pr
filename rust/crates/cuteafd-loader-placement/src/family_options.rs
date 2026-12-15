@@ -1224,6 +1224,7 @@ impl LingBankKey {
         format!("{root}/{}/tp{}-w{}-{}", self.role.tag(), self.world, self.width, self.class.tag())
     }
 
+    /// The decode program directory. Spark prefill programs are siblings of m80.
     pub fn artifact_directory(self) -> String {
         match self.format {
             LingRoutedFormat::Exl3K45Mul1 => format!("{}/m80", self.directory()),
