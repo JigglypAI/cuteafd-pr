@@ -1,0 +1,95 @@
+"""A failing helper never prints the job's environment (#846).
+
+Each case runs a nested pytest whose own environment carries a fake secret, the way a
+job's API key reaches a direct pytest run, and makes a helper fail inside it. pytest's
+long traceback prints every frame's argument values, so a helper handed a copy of
+os.environ would put the secret in the report. The fake value must appear in no
+output and no saved report. A control case that does copy os.environ shows the check
+can see a leak, so a passing guard is not vacuous.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import uuid
+
+import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+ROOT = Path(__file__).resolve().parents[2]
+SECRET_NAME = "FAKE_SECRET_846"
+
+INNER = '''
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path[:0] = [{lib!r}, {tests!r}]
+from hermetic_env import minimal_env
+import test_export_cache_narrowing as narrowing
+
+BROKEN = Path({broken!r})
+
+
+def test_native_key_helper_fails():
+    """The real #846 helper: its harness cannot source wip-native-store.sh here."""
+    narrowing._eval_wip_native_key(BROKEN, "coordinator", {{}})
+
+
+def test_minimal_env_child_fails():
+    subprocess.run(["bash", "-c", "exit 3"], env=minimal_env(CHILD_SETTING="1"), check=True)
+
+
+def test_control_copy_of_os_environ_fails():
+    subprocess.run(["bash", "-c", "exit 3"], env={{**os.environ, "CHILD_SETTING": "1"}}, check=True)
+'''
+
+
+def _run_inner(tmp_path: Path, secret: str, selection: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    broken = tmp_path / "broken-repo"
+    (broken / "scripts/build").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/build/build-wip-artifacts.sh", broken / "scripts/build")
+    inner = tmp_path / "inner"
+    inner.mkdir(exist_ok=True)
+    (inner / "test_leak_inner.py").write_text(INNER.format(
+        lib=str(ROOT / "scripts/lib"), tests=str(ROOT / "scripts/tests"), broken=str(broken)))
+    report = tmp_path / f"report-{selection}.xml"
+    # First in the block and printed untruncated (-vv), so a copied environment cannot hide it
+    # behind pytest's argument-length limit.
+    env = {SECRET_NAME: secret, **minimal_env(PYTHONDONTWRITEBYTECODE="1")}
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-vv", "-p", "no:cacheprovider", "-o", "addopts=", "--tb=long",
+         "-rA", "--rootdir", str(inner), "--basetemp", str(tmp_path / f"bt-{selection}"),
+         "--junitxml", str(report), "-k", selection, str(inner / "test_leak_inner.py")],
+        cwd=inner, env=env, capture_output=True, text=True, timeout=300)
+    saved = report.read_text() if report.exists() else ""
+    return result, result.stdout + result.stderr + saved
+
+
+@pytest.mark.parametrize("selection", ["native_key_helper", "minimal_env_child"])
+def test_failing_helper_output_never_contains_an_inherited_secret(tmp_path: Path, selection: str) -> None:
+    secret = f"fake-{uuid.uuid4().hex}"
+    result, output = _run_inner(tmp_path, secret, selection)
+    assert result.returncode == 1, "the inner helper must fail for this check to mean anything"
+    assert "CalledProcessError" in output
+    assert secret not in output, f"{SECRET_NAME}'s fake value reached the failure output of {selection}"
+
+
+def test_control_copy_of_os_environ_does_leak(tmp_path: Path) -> None:
+    secret = f"fake-{uuid.uuid4().hex}"
+    result, output = _run_inner(tmp_path, secret, "control_copy")
+    assert result.returncode == 1
+    assert secret in output, "pytest stopped printing frame arguments; the guard above would pass vacuously"
+
+
+def test_minimal_env_keeps_test_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fixtures and monkeypatch settings still reach children; overrides win."""
+    monkeypatch.setenv("HERMETIC_ENV_846_SET_BY_TEST", "1")
+    env = minimal_env({"EXTRA": "2"}, EXTRA="3")
+    assert env["HERMETIC_ENV_846_SET_BY_TEST"] == "1" and env["EXTRA"] == "3"
+    assert env["PATH"] == os.environ["PATH"] and env["HOME"] == os.environ["HOME"]

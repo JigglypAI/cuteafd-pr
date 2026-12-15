@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('cdi_gpus', ROOT / 'scripts/lib/cdi_gpus.py')
@@ -42,7 +43,7 @@ def test_python_missing_name_or_spec_fails(spec, tmp_path):
 
 def run_sh(spec, request):
     script = f'source "{SH}"; cuteafd_cdi_gpu_args "{request}" && printf "%s\\n" "${{CUTEAFD_CDI_ARGS[@]}}"'
-    return subprocess.run(['bash', '-c', script], text=True, capture_output=True, env={**os.environ, 'CUTEAFD_CDI_SPECS': str(spec)})
+    return subprocess.run(['bash', '-c', script], text=True, capture_output=True, env={**minimal_env(), 'CUTEAFD_CDI_SPECS': str(spec)})
 
 
 def test_shell_args_and_failure(spec):

@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -74,7 +75,7 @@ def run(tree, *extra, env=None, mode="plain"):
     source, build = tree
     environment = {
         key: value
-        for key, value in os.environ.items()
+        for key, value in minimal_env().items()
         if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_"))
     }
     environment.update(

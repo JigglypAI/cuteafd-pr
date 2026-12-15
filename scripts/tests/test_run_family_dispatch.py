@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from launcher_sandbox import copy_input, serialized_stub_log
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,7 +66,7 @@ def _namespace(tmp_path: Path) -> Path:
 
 
 def _run(repo: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(repo / "empty-namespace")}
+    env = {**minimal_env(), "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(repo / "empty-namespace")}
     return subprocess.run(["bash", str(repo / "run.sh"), *args], cwd=repo, env=env,
                           capture_output=True, text=True, timeout=60)
 
@@ -635,7 +636,7 @@ def test_public_launcher_resolves_family_from_selected_namespace(tmp_path: Path)
     config = repo / "selected.config"
     config.write_text(f"MODEL_ID={model}\n")
     result = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(config)],
-        env={**os.environ, "HF_HOME": str(tmp_path / "missing"), "CUTEAFD_NAMESPACE_ROOT": str(namespace)},
+        env={**minimal_env(), "HF_HOME": str(tmp_path / "missing"), "CUTEAFD_NAMESPACE_ROOT": str(namespace)},
         capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert "--family glm5_flash" in result.stdout
@@ -2097,7 +2098,7 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
         "--gpu-memory-cap", argv[argv.index("--gpu-memory-cap") + 1],
         *(["--spark-memory-samples", json.dumps(launched["spark_memory_measurements"])]
           if "--spark-memory-samples" in argv else [])],
-        capture_output=True, text=True, timeout=plan_timeout, env={**os.environ, "HF_HOME": str(hf_home)})
+        capture_output=True, text=True, timeout=plan_timeout, env={**minimal_env(), "HF_HOME": str(hf_home)})
     assert direct.returncode == 0, direct.stderr
     planned = json.loads(direct.stdout)
     for key in launched["resolved_settings"]:
@@ -2530,7 +2531,7 @@ def capture_speculator_override_parity(checkpoint: Path, binary: Path, temporary
 
     def planned_drafters(case: Path, snapshot: Path, *args: str) -> list[Path]:
         run = subprocess.run([str(binary), "plan", str(snapshot), "--files", "--json", *args],
-                             env={**os.environ, "HF_HOME": str(case / "hf")},
+                             env={**minimal_env(), "HF_HOME": str(case / "hf")},
                              capture_output=True, text=True, timeout=300)
         assert run.returncode == 0, run.stderr
         return [Path(extra["snapshot"]).resolve()
@@ -2843,7 +2844,7 @@ def test_custom_hosts_reject_out_of_transport_range_worlds(count):
     ("spark;bad", "192.0.2.6", "comma-separated Spark pool host list"),
 ])
 def test_explicit_custom_hosts_fail_closed(host, lane_a, message):
-    env = {**os.environ, "SPARK_5_HOST": "spark-5.example", "SPARK_5_LANE_A": lane_a}
+    env = {**minimal_env(), "SPARK_5_HOST": "spark-5.example", "SPARK_5_LANE_A": lane_a}
     result = subprocess.run(["bash", "-c", 'set -eu; source "$1"; release_spark_host_rows "$2" "$3"',
                              "test", str(ROOT / "scripts/lib/release-common.sh"), host,
                              str(len(host.split(",")))], env=env,

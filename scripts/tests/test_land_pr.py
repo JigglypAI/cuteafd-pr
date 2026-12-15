@@ -14,6 +14,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 LOADER = importlib.machinery.SourceFileLoader('land_pr', str(ROOT / 'scripts/dev/land-pr'))
@@ -28,7 +29,7 @@ FINGERPRINT = {'sparkinfer_revision': 'f' * 40, 'source_tree_sha256': 'e' * 64,
 
 def git(cwd, *args):
     return subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True, text=True,
-                          env={**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+                          env={**minimal_env(), 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
                                'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}).stdout.strip()
 
 

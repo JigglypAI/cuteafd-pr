@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -71,7 +72,7 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
 
         # Competing sibling subprocess waiting 1s on gpu0 must time out with exit 75
         argv = ps.exec_argv(['gpu0'], ['true'], wait=1, owner='pytest-contender')
-        env = {**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}
+        env = {**minimal_env(), 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}
         res = subprocess.run(argv, env=env, capture_output=True, text=True)
         assert res.returncode == 75
 
@@ -80,7 +81,7 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
     outer = ps.exec_argv(['gpu0'], inner, wait=5, owner='pytest-nested-outer')
     res_nested = subprocess.run(
         outer,
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)},
+        env={**minimal_env(), 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)},
         capture_output=True,
         text=True,
     )
@@ -88,7 +89,7 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
 
     # After exiting the context manager, gpu0 is free immediately
     argv = ps.exec_argv(['gpu0'], ['bash', '-c', 'echo "$CUTEAFD_HW_LOCKS_HELD:$PEERSWARM_LOCKS_HELD"'], wait=5, owner='pytest-after')
-    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}, capture_output=True, text=True, check=True)
+    res = subprocess.run(argv, env={**minimal_env(), 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}, capture_output=True, text=True, check=True)
     assert res.stdout.strip() == 'gpu0:gpu0'
 
 
@@ -101,7 +102,7 @@ def test_preflight_failure_exits_78(tmp_path, monkeypatch):
             pass
 
     argv = ps.exec_argv(['gpu1'], ['true'], wait=5, preflight='exit 1', owner='pytest-pf-cli')
-    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)})
+    res = subprocess.run(argv, env={**minimal_env(), 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)})
     assert res.returncode == 78
 
 

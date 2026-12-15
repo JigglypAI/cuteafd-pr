@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,7 +82,7 @@ def test_unedited_example_templates_fail_before_hwlock_or_ssh(tmp_path: Path, ex
         script = stub_bin / tool
         script.write_text(f"#!/usr/bin/env bash\necho {tool} \"$*\" >> {marker}\nexit 99\n")
         script.chmod(0o755)
-    env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+    env = {**minimal_env(), "PATH": f"{stub_bin}:{os.environ['PATH']}"}
 
     wip = subprocess.run(
         ["bash", "wip.sh", "--slot", "placeholder-test", "--role", "both", "--config", example],

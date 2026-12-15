@@ -15,6 +15,7 @@ import sys
 import tomllib
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 REPO = Path(__file__).resolve().parents[2]
 HELPER_PY = REPO / "scripts" / "lib" / "wip_export_memory.py"
@@ -501,7 +502,7 @@ esac
         f"{func}\nensure_local_container\n"
     )
     env_create = {
-        **os.environ,
+        **minimal_env(),
         "PATH": f"{stub_create}:{os.environ['PATH']}",
         "RUN_LOG": str(run_log),
         "COORDINATOR_DOCKER_DEV": "img",
@@ -550,7 +551,7 @@ esac
         f"{func}\nensure_local_container\n"
     )
     env_reuse = {
-        **os.environ,
+        **minimal_env(),
         "PATH": f"{stub_reuse}:{os.environ['PATH']}",
         "CALLS_LOG": str(calls_log),
         "STUB_MOUNT": str(wip_root),
@@ -716,7 +717,7 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
 
     base_env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in minimal_env().items()
         if k not in ("CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT", "CUTEAFD_EXPORT_JOBS", "CUTEAFD_WIP_BUILD_SLOT", "PEERSWARM_ROOT")
     }
     base_env["PATH"] = f"{stub_bin}:{base_env['PATH']}"
@@ -942,7 +943,7 @@ def test_wip_dry_run_resolves_peerswarm_item_id_from_worktree(tmp_path: Path):
     mem120, cgm120, cgr120 = _write_host_mem_fixtures(tmp_path / "m120-item", total_gib=183.8, avail_gib=120.0)
     base_env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in minimal_env().items()
         if k not in (
             "PEERSWARM_ITEM_ID",
             "PEERSWARM_ITEM",
@@ -1146,7 +1147,7 @@ exec "{sys.executable}" "$@"
         "build_coordinator native /tmp/src\n"
     )
     env = {
-        **os.environ,
+        **minimal_env(),
         "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "PEERSWARM_BIN": str(stub_bin / "peerswarm"),
         "PEERSWARM_ROOT": str(ws_with_lock),
@@ -1256,7 +1257,7 @@ exec "{sys.executable}" "$@"
             "build_coordinator native /tmp/src\n"
         )
         env = {
-            **os.environ,
+            **minimal_env(),
             "PATH": f"{stub_bin}:{os.environ['PATH']}",
             "PEERSWARM_BIN": str(stub_bin / "peerswarm"),
             "PEERSWARM_ROOT": str(ws_with_lock),
@@ -1337,7 +1338,7 @@ def test_peerswarm_binary_export_mem_canonical_serialization_and_non_nesting(tmp
     ps_bin = ps.peerswarm_bin()
     ws_root, state_dir = _isolated_peerswarm_workspace(tmp_path, "export-mem-bin", include_export_mem=True)
     env = {
-        **os.environ,
+        **minimal_env(),
         "PEERSWARM_ROOT": str(ws_root),
         "PEERSWARM_STATE_DIR": str(state_dir),
     }

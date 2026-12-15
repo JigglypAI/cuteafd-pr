@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'dev' / 'prune-worktrees'
 sys.path.insert(0, str(ROOT / 'scripts' / 'lib'))
 import worktree_safety  # noqa: E402
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 
 def git(path, *args):
@@ -22,7 +23,7 @@ def git(path, *args):
         capture_output=True,
         text=True,
         env={
-            **os.environ,
+            **minimal_env(),
             'GIT_AUTHOR_NAME': 'Test',
             'GIT_AUTHOR_EMAIL': 'test@example.invalid',
             'GIT_COMMITTER_NAME': 'Test',
@@ -92,7 +93,7 @@ def trees(tmp_path):
 
 def test_dry_run_and_apply_keep_protected_candidates_and_orphans(trees):
     root, paths, home, orphan = trees
-    env = {**os.environ, 'HOME': str(home)}
+    env = {**minimal_env(), 'HOME': str(home)}
 
     dry = subprocess.run([sys.executable, str(SCRIPT)], cwd=root, env=env, capture_output=True, text=True)
     assert dry.returncode == 0, dry.stderr

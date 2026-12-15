@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "scripts/lib/release-common.sh"
@@ -33,7 +34,7 @@ printf '%s' "${{API_KEY_FILE:-}}"
 '''
     return subprocess.run(
         ["bash", "-c", script, "test", enabled, instance, str(supplied)],
-        env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+        env={**minimal_env(), "HOME": str(home)}, capture_output=True, text=True)
 
 
 def test_disabled_benchmark_does_not_create_key_or_cache(tmp_path):
@@ -71,12 +72,12 @@ source "{COMMON}"
 release_prepare_console test
 release_console_link_command http://host:8391
 '''
-    result = subprocess.run(["bash", "-c", script], env={**os.environ, "HOME": str(tmp_path)}, capture_output=True, text=True)
+    result = subprocess.run(["bash", "-c", script], env={**minimal_env(), "HOME": str(tmp_path)}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     secret = (tmp_path / ".cache/cuteafd/console/secret").read_text().strip()
     assert result.stdout == 'echo "http://host:8391/console/unlock?token=$(cat ~/.cache/cuteafd/console/secret)"'
     assert secret not in result.stdout
-    printed = subprocess.run(["bash", "-c", result.stdout], env={**os.environ, "HOME": str(tmp_path)}, capture_output=True, text=True)
+    printed = subprocess.run(["bash", "-c", result.stdout], env={**minimal_env(), "HOME": str(tmp_path)}, capture_output=True, text=True)
     assert printed.stdout == f"http://host:8391/console/unlock?token={secret}\n"
 
 
@@ -102,7 +103,7 @@ source "{COMMON}"
 release_prepare_console test
 printf '%s' "$CONSOLE_SECRET_FILE"
 '''
-    env = {**os.environ, "HOME": str(tmp_path)}
+    env = {**minimal_env(), "HOME": str(tmp_path)}
     first = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
     path = Path(first.stdout)
@@ -143,7 +144,7 @@ if release_console_supported test-image "${{BINARY:-}}"; then printf supported; 
         ("", "--console-secret-file", "/wip/cuteafd", "supported"),
     ]:
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                                env={**os.environ, "HOME": str(tmp_path), "LABEL": label,
+                                env={**minimal_env(), "HOME": str(tmp_path), "LABEL": label,
                                      "HELP": help_text, "BINARY": binary})
         assert result.returncode == 0, result.stderr
         assert result.stdout == expected
@@ -191,7 +192,7 @@ def test_shared_stores_must_be_owned_by_the_launching_user(tmp_path):
     shim.mkdir()
     (shim / "stat").write_text("#!/bin/sh\necho 0\n")  # what a root-owned directory reports
     (shim / "stat").chmod(0o755)
-    result = run(bench, env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    result = run(bench, env={**minimal_env(), "PATH": f"{shim}:{os.environ['PATH']}"})
     assert result.returncode == 2 and "ok" not in result.stdout
     assert f"{bench} is owned by uid 0" in result.stderr and "chown" in result.stderr
     fidelity.symlink_to(bench)
@@ -215,7 +216,7 @@ def as_other_owner(tmp_path):
     (shim / "python3").write_text(
         f"#!/bin/sh\nexec {sys.executable} -c 'import os, sys; os.getuid = lambda: 4242; exec(sys.stdin.read())' \"$@\"\n")
     (shim / "python3").chmod(0o755)
-    return {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+    return {**minimal_env(), "PATH": f"{shim}:{os.environ['PATH']}"}
 
 
 ANY_STATE = pytest.mark.parametrize("flags", [(), ("--allow-read-only-files",)], ids=["in-place", "read-only-ok"])
@@ -284,7 +285,7 @@ def shared_api_state(home):
     family = (ROOT / "scripts/launch/run-family.sh").read_text()
     body = family[family.index("shared_api_state() {"):family.index("\napi_args=() api_mount_args=()")]
     script = f'set -euo pipefail; source "{COMMON}"\n{body}\n}}\nshared_api_state image test; echo accepted'
-    return subprocess.run(["bash", "-c", script], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+    return subprocess.run(["bash", "-c", script], env={**minimal_env(), "HOME": str(home)}, capture_output=True, text=True)
 
 
 def test_shared_stores_accept_finished_references_and_refuse_with_exit_78(tmp_path):

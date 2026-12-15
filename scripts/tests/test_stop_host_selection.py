@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 STOP = ROOT / "stop.sh"
@@ -124,7 +125,7 @@ class StopSafetyContractTest(unittest.TestCase):
     def run_stop(self, *args, fail_host=None):
         self.ssh_log.write_text("")
         self.docker_log.write_text("")
-        env = dict(os.environ)
+        env = minimal_env()
         env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
         env["MOCK_LOG"] = str(self.ssh_log)
         env["MOCK_DOCKER_LOG"] = str(self.docker_log)

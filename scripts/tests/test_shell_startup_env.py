@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 HERE = Path(__file__).resolve().parent
 
@@ -64,7 +65,7 @@ def _launch_under_startup_file(tmp_path: Path, *pytest_args: str) -> tuple[subpr
     (tmp_path / "test_child.py").write_text(CHILD)
     log = tmp_path / "depths.log"
     log.touch()
-    env = {**os.environ, "BASH_ENV": str(startup), "ENV": str(startup), "STUB_BIN": str(bin_dir),
+    env = {**minimal_env(), "BASH_ENV": str(startup), "ENV": str(startup), "STUB_BIN": str(bin_dir),
            "STUB_LOG": str(log), "PYTHONPATH": str(HERE), "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *pytest_args,

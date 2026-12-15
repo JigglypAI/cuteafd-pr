@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference"))
 from families.ling3 import sources
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 FIXTURE = ROOT / "scripts/tests/fixtures/ling3-inventory.json"
 
@@ -392,7 +393,7 @@ def test_full_tiny_model_is_bitwise_prefix_invariant():
         # row's bits depend on the tensor length. The scalar kernels are length-independent, like CUDA's.
         name = f"{Path(__file__).resolve()}::test_full_tiny_model_is_bitwise_prefix_invariant"
         result = subprocess.run([sys.executable, "-m", "pytest", "--container-torch", "-q", "-p", "no:cacheprovider",
-                                 name], env={**os.environ, "ATEN_CPU_CAPABILITY": "default"}, cwd=ROOT,
+                                 name], env={**minimal_env(), "ATEN_CPU_CAPABILITY": "default"}, cwd=ROOT,
                                 capture_output=True, text=True, timeout=600)
         assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
         return

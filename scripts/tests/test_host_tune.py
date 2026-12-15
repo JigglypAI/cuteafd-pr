@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "host/tune.sh"
@@ -60,7 +61,7 @@ def fixture(root, role):
 
 
 def run(root, *args, unprivileged=False):
-    env = dict(os.environ, TUNE_SYSFS_ROOT=str(root))
+    env = dict(minimal_env(), TUNE_SYSFS_ROOT=str(root))
     # A caller must not be able to forge bash's readonly EUID through env.
     env["EUID"] = "0"
     kwargs = {}
@@ -148,7 +149,7 @@ def test_fixture_report_never_runs_host_probes(tmp_path):
         stub = bin_dir / name
         stub.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
         stub.chmod(0o755)
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+    env = dict(minimal_env(), PATH=f"{bin_dir}:{os.environ['PATH']}",
                TUNE_SYSFS_ROOT=str(tmp_path))
     result = subprocess.run(["bash", str(SCRIPT), "report", "--role", "spark"],
                             env=env, text=True, capture_output=True, timeout=120)
@@ -207,7 +208,7 @@ def apply_sysctl_fixture(root):
                'ETC="$TUNE_SYSFS_ROOT/etc"\nread_value() {' + read_value
                + "\nsysctl_policy() {" + policy + "\nsysctl_policy\n")
     return subprocess.run(["bash", "-c", command], text=True, capture_output=True,
-                          env=dict(os.environ, TUNE_SYSFS_ROOT=str(root)), timeout=120)
+                          env=dict(minimal_env(), TUNE_SYSFS_ROOT=str(root)), timeout=120)
 
 
 @pytest.mark.parametrize("existing_backup", [False, True])

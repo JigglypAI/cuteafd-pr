@@ -14,6 +14,7 @@ import tempfile
 import time
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 REPO = Path(__file__).resolve().parents[2]
 LIB_SH = REPO / "scripts" / "build" / "release-export-memory.sh"
@@ -39,7 +40,7 @@ def run_sh(body: str, env_overrides: dict[str, str] | None = None) -> subprocess
     script = f"set -euo pipefail\nsource {LIB_SH}\n{body}"
     env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in minimal_env().items()
         if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS")
     }
     if env_overrides:
@@ -365,7 +366,7 @@ coordinator_export_status=0
 """
         env = {
             k: v
-            for k, v in os.environ.items()
+            for k, v in minimal_env().items()
             if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS")
         }
         env["PATH"] = f"{tmp}:" + os.environ["PATH"]
@@ -419,7 +420,7 @@ coordinator_export_status=0
 """
         env = {
             k: v
-            for k, v in os.environ.items()
+            for k, v in minimal_env().items()
             if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS")
         }
         env["PATH"] = f"{tmp}:" + os.environ["PATH"]
@@ -520,7 +521,7 @@ def test_build_sh_dry_run_validates_early_and_reports_plan(tmp_path: Path):
 
     base_env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in minimal_env().items()
         if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS")
     }
     base_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
@@ -660,7 +661,7 @@ build_root="{tmp_path}/build"
 cargo_feature_args=()
 {loop_block}
 """
-    env = {k: v for k, v in os.environ.items() if k != "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA"}
+    env = {k: v for k, v in minimal_env().items() if k != "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA"}
     env["PATH"] = f"{shims}:{os.environ['PATH']}"
     env["CARGO_BUILD_JOBS"] = "3"
     if serialize is not None:
@@ -696,7 +697,7 @@ def test_release_artifacts_rejects_invalid_serialize_flag_and_scopes_slot_dir():
         ["bash", "-c", check_line],
         capture_output=True,
         text=True,
-        env={**os.environ, "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA": "2"},
+        env={**minimal_env(), "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA": "2"},
     )
     assert res.returncode == 2
     assert "CUTEAFD_RELEASE_SERIALIZE_HOST_ISA must be 0 or 1" in res.stderr
@@ -762,7 +763,7 @@ with _export_jobs.export_slot():
         my_file.unlink(missing_ok=True)
 """
     env = {
-        **os.environ,
+        **minimal_env(),
         "CUTEAFD_EXPORT_JOBS": "2",
         "CUTEAFD_EXPORT_SLOT_DIR": str(local_slots),
         "CUTEAFD_EXPORT_HOST_SLOT_DIR": str(host_slots),
@@ -786,7 +787,7 @@ with _export_jobs.export_slot():
     with (host_only / "0.lock").open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         probe_env = {
-            **os.environ,
+            **minimal_env(),
             "CUTEAFD_EXPORT_JOBS": "2",
             "CUTEAFD_EXPORT_SLOT_DIR": str(tmp_path / "local-free"),
             "CUTEAFD_EXPORT_HOST_SLOT_DIR": str(host_only),

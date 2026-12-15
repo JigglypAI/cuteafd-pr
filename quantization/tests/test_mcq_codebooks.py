@@ -24,6 +24,8 @@ from mcq.adapters import glm5_flash
 import file_layout
 import mc_package
 import mcq_glm5_flash_tiny as tiny
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 CODEBOOKS = ("mcg", "mul1", "fitq")
 NAMES = {"mcg": "glm5-flash-tiny-MCG-K4-MC", "mul1": "glm5-flash-tiny-MUL1-K4-MC", "fitq": "glm5-flash-tiny-FITQp-K4-MC"}
@@ -390,7 +392,7 @@ def test_kill_mid_layer_then_restart_writes_all_three_packages_byte_identically(
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=list(CODEBOOKS))
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
                "--workers", "3"]
-    environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), MCQ_TOOL_COMMIT=TOOL_COMMIT)
+    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path), MCQ_TOOL_COMMIT=TOOL_COMMIT)
     unit = "layer-04"
     killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", "1"], capture_output=True,
                             env=environment)

@@ -24,6 +24,8 @@ from mcq.adapters import Module, glm5_flash
 import file_layout
 import mc_package
 import mcq_glm5_flash_tiny as tiny
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 VIEW_FILES = mc_package.mc_manifest.FILES
 SIDECAR = mc_package.mc_manifest.REPLY_REF_FILE
@@ -248,7 +250,7 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
                "--workers", str(workers)]
-    environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
     killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True,
                             env=environment)
     assert killed.returncode == 137, killed.stderr.decode()

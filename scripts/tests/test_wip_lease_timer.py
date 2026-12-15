@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 WIP = (ROOT / "wip.sh").read_text()
@@ -78,7 +79,7 @@ peerswarm_repo_root() {{ echo {ROOT}; }}
 wip_lease_exec --locks build --wait 5 -- "$repo_root/scripts/build/clock-resume" bash -c '[[ ! -e "$CUTEAFD_BUILD_PAUSE_FILE" ]] && echo granted'
 [[ ! -e "$CUTEAFD_BUILD_PAUSE_FILE" ]]
 '''
-    env = {**os.environ, "CUTEAFD_BUILD_PAUSE_FILE": str(pause), "CALLS": str(tmp_path / "calls")}
+    env = {**minimal_env(), "CUTEAFD_BUILD_PAUSE_FILE": str(pause), "CALLS": str(tmp_path / "calls")}
     result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "granted"

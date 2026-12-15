@@ -19,6 +19,8 @@ import subprocess
 import sys
 
 import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python/tools/aot"
@@ -57,7 +59,7 @@ def _build(tmp: Path, capacities: str, *extra: str) -> tuple[Path, Path]:
                "--cxx", shutil.which("c++"), "--cuda-include", str(CUDA / "include"),
                "--cuda-libdir", str(CUDA / "lib64"), "--cuda-driver", str(CUDA / "lib64/stubs/libcuda.so"),
                "--runtime", str(Path(runtime_dir) / "libcute_dsl_runtime.so")]
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**minimal_env(), "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
     assert result.returncode == 0, f"stdout:\n{result.stdout[-4000:]}\nstderr:\n{result.stderr[-8000:]}"
     return build, package

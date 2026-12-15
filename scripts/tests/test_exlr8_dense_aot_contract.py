@@ -11,6 +11,7 @@ import types
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 import wip_aot_scopes as aot  # noqa: E402
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 
 def cmake_flags(role, env):
@@ -22,7 +23,7 @@ def cmake_flags(role, env):
                'spark_tp_roles="${CUTEAFD_WIP_SPARK_TP_ROLES:-}"; compiler_cache_cmake_args=()\n'
                'cmake() { printf "%s\\n" "$@"; }\n'
                + roles[roles.index("esac") + len("esac"):] + "\n" + cmake)
-    clean = {key: value for key, value in os.environ.items() if not key.startswith("CUTEAFD_WIP_")}
+    clean = {key: value for key, value in minimal_env().items() if not key.startswith("CUTEAFD_WIP_")}
     result = subprocess.run(["bash", "-c", command, "test", role, "120" if role == "coordinator" else "121"],
                             env={**clean, **env, "coordinator_aot": "ON" if role == "coordinator" else "OFF",
                                  "xgrammar": "OFF"},

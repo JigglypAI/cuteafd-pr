@@ -12,6 +12,7 @@ import sys
 import time
 
 import pytest
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/bench/remote-arena-g0.py"
@@ -268,7 +269,7 @@ def test_port_collision_teardown_never_kills_unrelated_preexisting_responder(tmp
                 "--listen",
                 f"127.0.0.1:{port2}",
             ],
-            env={**os.environ, "CUTEAFD_G0_SESSION_ID": sess_c},
+            env={**minimal_env(), "CUTEAFD_G0_SESSION_ID": sess_c},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

@@ -20,6 +20,7 @@ import pytest
 
 from launcher_sandbox import FAKE_GPU_PCI, FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
 from test_run_family_dispatch import SPLIT_CONFIGS, _coordinator_gpus, _family_launch_result
+from hermetic_env import minimal_env  # #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = ROOT / "scripts/lib/coordinator-gpus.py"
@@ -193,7 +194,7 @@ def test_split_off_serves_the_named_primary_alone(tmp_path: Path, family: str) -
 def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     fake_nvidia_smi(tmp_path)
-    env = {**os.environ, "FAKE_GPUS": json.dumps(gpus if gpus is not None else fake_gpus(3))}
+    env = {**minimal_env(), "FAKE_GPUS": json.dumps(gpus if gpus is not None else fake_gpus(3))}
     return subprocess.run([sys.executable, str(SELECTOR), "--nvidia-smi", str(tmp_path / "nvidia-smi"), *args],
                           capture_output=True, text=True, env=env, timeout=120)
 
