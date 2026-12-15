@@ -45,8 +45,8 @@ def stub_fork(monkeypatch, errors=None):
             packed["fitq_srow"] = weight.float().abs().amax(dim=1).to(torch.float16)
         return packed, {"hessian_weighted_relative_error": (errors or {}).get(bits, 1e-5)}, {"rows": raw["count"]}
 
-    def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch):
-        calls.append(("many", len(items), max_batch))
+    def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **extra):
+        calls.append(("many", len(items), max_batch, *sorted(extra.items(), key=lambda item: item[0])))
         return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook)
                 for weight, raw in items]
 
@@ -59,7 +59,7 @@ def stub_fork(monkeypatch, errors=None):
     monkeypatch.setattr(fork, "fork_module", lambda name: modules[name])
     monkeypatch.setattr(fork, "codebook", lambda name: SimpleNamespace(
         name=name, supports=lambda bits: bits in (4, 6, 8), code=lambda bits: f"{name}_t{bits}",
-        marker=lambda bits: MARKERS[name]))
+        marker=lambda bits: MARKERS[name], marker_suffix=MARKERS[name] and MARKERS[name][0].removeprefix(".")))
     return calls
 
 
@@ -466,6 +466,116 @@ def test_fork_codec_encode_many_is_encode_in_order(monkeypatch):
         alone, alone_record = codec.encode(weight, raw, 4, "cpu")
         assert packed.keys() == alone.keys() and all(same_bits(packed[key], alone[key]) for key in packed)
         assert record == alone_record
+
+
+def test_fork_codec_passes_a_shared_input_scale_vector_only_to_fitq(monkeypatch):
+    """A FITQ-family codec stores input-channel scales: a layer's routed experts get one given vector; any other
+    codebook has none to take."""
+    calls = stub_fork(monkeypatch)
+    items = [(torch.randn(16, 32), raw_hessian(32, seed)) for seed in range(2)]
+    vector = torch.rand(32) + 0.5
+    fitq, mul1 = encode.ForkCodec("fitq"), encode.ForkCodec("mul1")
+    assert fitq.shares_input_scales and not mul1.shares_input_scales
+    fitq.encode_many(items, 4, "cpu", input_scales=vector)
+    many = [call for call in calls if call[0] == "many"][-1]
+    assert many[:3] == ("many", 2, encode.EXPERT_BATCH) and many[3][0] == "fitq_input_scales"
+    assert many[3][1] is vector
+    fitq.encode_many(items, 4, "cpu")
+    assert [call for call in calls if call[0] == "many"][-1] == ("many", 2, encode.EXPERT_BATCH)
+    with pytest.raises(ValueError, match="stores no input scales"):
+        mul1.encode_many(items, 4, "cpu", input_scales=vector)
+
+
+def test_expert_input_scales_share_gate_and_up_only():
+    """Streamed per expert and part, the gate / up vector equals the fork's input scales over every expert's gate
+    and up projections at once. Down is not a shared stage (Ask #264): each expert takes its own."""
+    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+    g = torch.Generator().manual_seed(5)
+    experts = [dict(gate=torch.randn(24, 64, generator=g), up=torch.randn(24, 64, generator=g) * 2,
+                    down=torch.randn(64, 24, generator=g)) for _ in range(3)]
+    assert encode.SHARED_SCALE_STAGES == (0,)
+    vectors = encode.expert_input_scales((0, weights[part]) for weights in experts for part in ("gate", "up"))
+    assert sorted(vectors) == [0]
+    first = fitq.input_scales([weights[part].T for weights in experts for part in ("gate", "up")])
+    torch.testing.assert_close(vectors[0], first, rtol=1e-6, atol=0)
+    assert vectors[0].shape == (64,) and vectors[0].dtype == torch.float32
+    with pytest.raises(ValueError, match="each expert's own input scales"):
+        encode.expert_input_scales([(1, experts[0]["down"])])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fork's batched EXL3 quantizer runs on a CUDA stream")
+def test_each_routed_down_projection_stores_its_own_input_scales():
+    """Ask #264: the down stage reaches the fork with no shared vector (as ``encode_many`` sends it), so each
+    expert's down ``suh`` holds the scales of its own weights, and each is encoded against its own Hessian: the
+    error the fork reports is the one measured with that expert's Hessian, not another expert's."""
+    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+    glm5_core = fork.fork_module("utils.glm5_core")
+    g = torch.Generator().manual_seed(11)
+    downs = [torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[torch.randperm(128, generator=g)]
+             for _ in range(2)]
+    raws = []
+    for seed in range(2):
+        acts = torch.randn(1024, 128, generator=torch.Generator().manual_seed(100 + seed)) * \
+            torch.logspace(-1, 0.5, 128)[torch.randperm(128, generator=torch.Generator().manual_seed(200 + seed))]
+        raws.append({"H": (acts.T @ acts).contiguous(), "count": 1024, "finalized": False})
+    results = glm5_core.quantize_projections([(w, {**r, "H": r["H"].clone()}) for w, r in zip(downs, raws)], bits=4,
+                                             seed=encode.SEED, sigma=encode.SIGMA, device="cuda:0", codebook="fitq",
+                                             fitq_keep=32)
+    suh = [packed["suh"].float().cpu() for packed, _, _ in results]
+    for weight, magnitudes in zip(downs, suh):
+        assert torch.equal(magnitudes.abs(), fitq._normalized_input_scales(fitq.input_scales([weight.T])))
+    assert not torch.equal(suh[0].abs(), suh[1].abs())
+    reconstruct = fork.fork_module("utils.kimi_k3_core_format").reconstruct_core_projection
+    for index, (packed, metrics, _) in enumerate(results):
+        assert metrics["fitq_input_scales"] == "matrix"
+        dW = reconstruct(packed, [128, 128], device="cpu", dtype=torch.float32, codebook="fitq").double() \
+            - downs[index].double()
+
+        def error(raw):
+            H = (raw["H"] / raw["count"]).double()
+            return float(((dW @ H) * dW).sum() / ((downs[index].double() @ H) * downs[index].double()).sum())
+        assert error(raws[index]) == pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
+        assert error(raws[1 - index]) != pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
+
+
+def test_read_plan_reads_expert_groups_first_for_input_scales():
+    from mcq import source
+
+    def unit(name, **kw):
+        return source.ReadUnit(name, (), "layer-00", **kw)
+    plan = [unit("core"), unit("ple-000", native=True), unit("experts-000", keep_original=True), unit("experts-016")]
+    adapter = SimpleNamespace(read_plan=lambda name: list(plan))
+    assert calibrate.read_plan(adapter, "layer-00") == plan
+    scaled = calibrate.read_plan(adapter, "layer-00", input_scales=True)
+    assert [read.id for read in scaled] == ["core", "ple-000", "experts-000/scales", "experts-016/scales",
+                                            "experts-000", "experts-016"]
+    assert [read.scales for read in scaled] == [False, False, True, True, False, False]
+    assert not scaled[2].keep_original and scaled[4].keep_original
+    assert calibrate.read_plan(SimpleNamespace(read_plan=lambda name: plan[:2]), "x", input_scales=True) == plan[:2]
+
+
+def test_stage_vectors_reach_only_codecs_that_share_input_scales():
+    class Recording(synthetic.Codec):
+        def __init__(self, name, offset, shares):
+            super().__init__(name, offset)
+            self.shares_input_scales, self.given = shares, []
+
+        def encode_many(self, items, bits, device, input_scales=None):
+            self.given.append(input_scales)
+            return super().encode_many(items, bits, device)
+
+    bank, math, tensors, spec, _ = routed_layer()
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    experts = list(range(synthetic.GROUP))
+    weights = {expert: math.weights(tensors, expert) for expert in experts}
+    buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
+    # Only gate / up has a shared vector; down reaches every codec without one (each expert's own scales).
+    vectors = {0: torch.ones(synthetic.HIDDEN)}
+    sharing, other = Recording("alpha", 0.25, True), Recording("beta", -0.2, False)
+    encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=(sharing, other), contract=contract,
+                     buffers=buffers, workspace=workspace, input_scales=vectors)
+    assert len(sharing.given) == 2 and sharing.given[0] is vectors[0] and sharing.given[1] is None
+    assert other.given == [None, None]
 
 
 def test_a_group_is_encoded_stage_by_stage_like_one_expert_at_a_time():

@@ -81,7 +81,8 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) graph_disable_low_mem: Option<String>,
     /// Spark prefill expert replies. Explicit selections apply even to small units.
-    /// Omission keeps BF16 combined replies and Muse's split NVFP4 partial replies.
+    /// Omission keeps BF16 combined replies, Muse's split NVFP4 partial replies, and for Ergo
+    /// i8, or i6 with mean when its EXL3 package has the reply_ref sidecar.
     #[arg(long, global = true, env = "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")]
     pub(crate) spark_prefill_reply_format: Option<cuteafd_core::SparkReplyFormat>,
     /// Spark decode and speculative verify replies (BF16 when omitted).
@@ -102,8 +103,11 @@ pub(crate) struct Cli {
     /// `bf16` (unquantized normed rows, about twice the request bytes; EXL3 only).
     #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_INPUT")]
     pub(crate) ergo_expert_input: Option<cuteafd_core::ErgoExpertInput>,
-    /// Reference transform on compressed Spark partial replies (off, mean, svd; default off).
-    /// Everything but off is refused until the referenced reply kernels are bound.
+    /// Reference transform on compressed Spark partial replies: off, or mean for Ergo EXL3
+    /// i6 and i8 prefill replies (svd is refused). Mean needs the package's reply_ref sidecar,
+    /// and ERGO_SPARK_EXL3=grouped takes it with i6 only. Omission keeps off, except that Ergo
+    /// EXL3 i6 prefill replies, explicit or by default, take mean; without a usable sidecar
+    /// they are i8. With off, an omitted prefill format is i8.
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
     pub(crate) spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]
@@ -590,7 +594,10 @@ pub(crate) struct PlanArgs {
     /// MiMo and GLM 5.3 Flash retained snapshots per bank for --layout (matches serving).
     #[arg(long)]
     pub(crate) prefix_cache_entries: Option<u64>,
-    /// MiMo and GLM 5.3 Flash device positional-mark budget for --layout, MiB.
+    /// Device positional-mark budget for --layout, MiB (with host retention, explicit
+    /// `local`/`spark` and `auto -> local` keep 2 staging marks; DeepSeek V4.1 `auto -> spark`
+    /// reserves the full host-off mark count, at least 2, so live Spark fallback to `off` retains
+    /// full GPU prefix snapshots).
     #[arg(long, default_value_t = 2048)]
     pub(crate) prefix_cache_mark_mib: u64,
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).

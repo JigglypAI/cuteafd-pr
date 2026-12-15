@@ -192,6 +192,14 @@ impl LocalTp4Client {
         Ok(())
     }
 
+    // A terminal worker preserves its sessions and pending waves through
+    // drain. Their presence no longer means it is safe to progress the QPs.
+    fn ensure_active(&self) -> Result<()> {
+        anyhow::ensure!(!self.terminal_failed && !self.terminal_quiesced,
+            "terminal-owned Spark transport cannot be reused after failure or quiescence");
+        Ok(())
+    }
+
     /// Connects every rank's persistent session with `request` — which sizes
     /// the registered rings, so it must be the widest wave this transport will
     /// ever dispatch — and returns once each worker's immutable installed
@@ -200,6 +208,7 @@ impl LocalTp4Client {
     /// [`Self::installed_grouping`] afterwards without a wave having to open a
     /// session first, and the waves that follow reuse these sessions.
     pub(crate) fn bootstrap(&mut self, shape: &crate::SparkSessionShape) -> Result<()> {
+        self.ensure_active()?;
         // Keep quiesced sessions alive until GPU streams have drained (see reset()/reset_drained()).
         for rank in 0..self.peers.len() {
             if self.sessions[rank].is_none() {
@@ -303,6 +312,7 @@ impl LocalTp4Client {
     /// The shared request buffer, once no request payload views it and every
     /// session's request sends have left, so it may be rewritten.
     pub(crate) fn egress_target(&mut self) -> Result<CuteafdHostBuffer> {
+        self.ensure_active()?;
         let buffer = self.egress.as_ref().context("this transport has no egress buffer")?;
         anyhow::ensure!(buffer.writable(self.egress_slot), "a request still views the egress buffer");
         let host = buffer.target(self.egress_slot)?;
@@ -338,18 +348,17 @@ impl LocalTp4Client {
     pub(crate) fn retained_reply_slots(&self) -> Vec<usize> {
         self.sessions.iter().map(|s| s.as_ref().map_or(0, |s| s.retained_reply_slots())).collect()
     }
-    /// Stops every active QP (`ibv_destroy_qp`) and signals peer EOF on the TCP
-    /// control sockets without dropping sessions or calling `cudaFreeHost`. Safe to
-    /// call from `spark_waves`'s worker thread while GPU streams are still blocked
-    /// on `cuStreamWaitValue32(Counter::Landed/Arrived)`: freeing pinned endpoint
-    /// buffers before those waits are released deadlocks against the CUDA driver's
-    /// implicit stream synchronization. Deferred sessions are freed once streams
-    /// drain (`reset_drained()` / `reset()` / `Drop`).
+    /// A worker returning from here can release Landed/Arrived immediately.
+    /// Stop NIC reads and writes first, even if only a prefix of ranks posted
+    /// and no wave ticket exists. A retained MR alone cannot prevent the GPU
+    /// from reusing the plane. Never unwind or signal waits on a failed stop.
     pub(crate) fn quiesce(&mut self) {
-        if self.terminal_owner.is_some() {
-            // submit's terminal path first quiesces every QP, then drains
-            // compute/uploads; resetting here would release queued owners.
-            self.terminal_failed = true;
+        if let Err(error) = self.quiesce_sessions() {
+            tracing::error!(%error, "cannot release Spark waits with potentially live QPs");
+            std::process::abort();
+        }
+        if self.terminal_owned() {
+            // Keep all queued owners until explicit terminal teardown and drain.
             return;
         }
         // Drop queued wave payloads while `sessions` are still alive so recycled
@@ -363,12 +372,6 @@ impl LocalTp4Client {
         let mut cap_exceeded = false;
         for rank in 0..self.sessions.len() {
             if let Some(session) = self.sessions[rank].take() {
-                if let Err(error) = session.endpoint.terminal_quiesce() {
-                    crate::health::record_failure(format!("expert QP quiesce failed: {error:#}"));
-                    // Keep MRs and pinned buffers live if QP destroy failed.
-                    std::mem::forget(session);
-                    continue;
-                }
                 match session._stream.try_clone() {
                     Ok(stream) => {
                         if let Err(error) = stream.shutdown(std::net::Shutdown::Write) {
@@ -413,6 +416,18 @@ impl LocalTp4Client {
         }
     }
 
+    /// Only the terminal owner also needs a sticky witness for temporary
+    /// endpoints. A resettable transport stops just the current sessions.
+    fn quiesce_sessions(&mut self) -> Result<()> {
+        if self.terminal_owned() { self.terminal_failed = true; }
+        let result = quiesce_all(&self.sessions, |session| session.endpoint.terminal_quiesce());
+        let Some(owner) = &self.terminal_owner else { return result };
+        if result.is_err() { owner.store(true, Ordering::Release); }
+        result?;
+        anyhow::ensure!(!self.terminal_retained(), "a temporary Spark endpoint requires owner retention");
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self) {
         if self.terminal_owner.is_some() {
             // submit's terminal path first quiesces every QP, then drains
@@ -443,8 +458,7 @@ impl LocalTp4Client {
     pub(crate) fn dispatch(&mut self, request: &ExpertProtocolV2Request, landing: Option<&[LandingSlice]>)
         -> Result<()> {
         crate::health::ensure_available()?;
-        anyhow::ensure!(!self.terminal_failed && !self.terminal_quiesced,
-            "terminal-owned Spark transport cannot be reused after failure or quiescence");
+        self.ensure_active()?;
         anyhow::ensure!(self.waves.len() < self.max_waves,
             "Spark transport already has {} of {} admitted waves pending", self.waves.len(), self.max_waves);
         if let Some(slices) = landing {
@@ -552,12 +566,7 @@ impl LocalTp4Client {
     /// A failure preserves the complete collection, including successful ranks.
     pub(crate) fn terminal_quiesce(&mut self) -> Result<()> {
         anyhow::ensure!(self.terminal_owner.is_some(),"transport has no terminal owner contract");
-        self.terminal_failed = true;
-        let result=quiesce_all(&self.sessions, |session|session.endpoint.terminal_quiesce());
-        if result.is_err() || self.terminal_retained() {
-            self.terminal_owner.as_ref().unwrap().store(true,Ordering::Release);
-            return Err(result.err().unwrap_or_else(||anyhow::anyhow!("a temporary Spark endpoint requires owner retention")));
-        }
+        self.quiesce_sessions()?;
         self.terminal_quiesced = true;
         Ok(())
     }
@@ -572,6 +581,7 @@ impl LocalTp4Client {
     }
     pub(crate) fn poll<F>(&mut self, sink: F) -> Result<bool>
     where F: FnMut(VerbsHostProtocolV2ResponseChunk) -> Result<()>, {
+        self.ensure_active()?;
         let result = self.poll_inner(sink);
         if let Err(error) = &result {
             crate::health::record_failure(format!("expert response failed: {error:#}"));
@@ -679,7 +689,7 @@ fn quiesce_all<T>(owners: &[Option<T>], mut quiesce: impl FnMut(&T)->Result<()>)
             if let Err(error)=quiesce(owner) { failures.push(format!("rank {rank}: {error:#}")); }
         }
     }
-    anyhow::ensure!(failures.is_empty(),"terminal QP quiescence failed; all owners retained: {}",failures.join("; "));
+    anyhow::ensure!(failures.is_empty(),"Spark QP quiescence failed; all owners retained: {}",failures.join("; "));
     Ok(())
 }
 
@@ -752,6 +762,122 @@ fn landing_phase_admits_open(landing: Option<DeviceLanding>, max_waves: usize, n
 mod terminal_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    // Construct a real session with the CPU fixture's mapped rings, bypassing
+    // only the peer handshake. Neither dispatch nor teardown has a test path.
+    fn session(library: &Arc<NativeLibrary>, addr: SocketAddr, owner: Option<Arc<AtomicBool>>)
+        -> Result<VerbsHostProtocolV2PersistentClientSession> {
+        let ring = VerbsHostRdmaRing::new(1 << 18, 256, 2)?;
+        let device = crate::fabric::RdmaSelection { device: "fixture".into(), port: 1, gid_index: 0 };
+        let mut endpoint = NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
+            library.clone(), "client", ring.slot_capacity_bytes, ring.slot_capacity_bytes,
+            ring.registered_span_bytes, ring.registered_span_bytes, 1, ring.depth, Some(&device), 1)?;
+        endpoint.terminal_owner = owner;
+        let retained = RegisteredResponseRing::new(&endpoint, ring)?;
+        let (response_frame_recycle_tx, response_frame_recycle_rx) = mpsc::channel();
+        let (pinned_response_frame_recycle_tx, pinned_response_frame_recycle_rx) = mpsc::channel();
+        Ok(VerbsHostProtocolV2PersistentClientSession {
+            _stream: TcpStream::connect(addr)?, expert_grouping: None, addr, execution_lane: 0,
+            endpoint: Arc::new(endpoint), retained_response_ring: Some(retained),
+            cq_harvester: None, cq_waiter: None, request_capacity_wire_bytes: ring.slot_capacity_bytes,
+            response_capacity_wire_bytes: ring.slot_capacity_bytes, request_ring: ring, response_ring: ring,
+            request_send_sequence: 0, request_sends: Default::default(), response_recv_sequence: 0,
+            request_frame: ExpertProtocolV2FrameBuffer::with_capacity(ring.slot_capacity_bytes),
+            response_frame_pool: Vec::new(), response_frame_recycle_tx, response_frame_recycle_rx,
+            pinned_response_frame_pool: Vec::new(), pinned_frame_audit_owner: "fixture".into(),
+            pinned_response_frame_recycle_tx, pinned_response_frame_recycle_rx, gpu_landing: false,
+            placed_landing: false, response_post_sequence: 0, egress: None, device_planes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn partial_post_stops_all_ranks_or_aborts_before_return() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        // Dispatch errors latch process health. The fixture persists its event
+        // log even on abort: S = SEND, Q = QP stop, X = registration release.
+        const CHILD: &str = "CUTEAFD_PARTIAL_POST_CHILD";
+        let Ok(case) = std::env::var(CHILD) else {
+            for mode in ["terminal", "resettable"] {
+                for fault in ["partial", "queued", "destroy", "cancel", "prior"] {
+                    let case = format!("{mode}-{fault}");
+                    let output = std::process::Command::new(std::env::current_exe()?)
+                        .args(["--exact", "verbs::local_client::terminal_tests::partial_post_stops_all_ranks_or_aborts_before_return",
+                            "--nocapture"])
+                        .env("CUTEAFD_RDMA_BOND_BALANCE", "off")
+                        .env(CHILD, &case).output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let fatal = fault == "destroy" || case == "terminal-prior";
+                    if fatal {
+                        assert_eq!(output.status.signal(), Some(6), "{case}: {stderr}");
+                        assert!(!stderr.contains("returned"), "{case}: {stderr}");
+                        let path = stderr.lines().find_map(|line| line.strip_prefix("events=")).unwrap();
+                        let events = std::fs::read_to_string(path)?;
+                        assert!(events.ends_with("SSQQQ"), "{case}: {events}");
+                    } else {
+                        assert!(output.status.success() && stderr.contains("returned"), "{case}: {stderr}");
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        eprintln!("events={}", fixture.directory().join("events").display());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let terminal = case.starts_with("terminal");
+        let cancel = case.ends_with("cancel") || case == "resettable-prior";
+        let queued = case.ends_with("queued") || cancel;
+        let mut client = LocalTp4Client::new_ranks(vec![addr; 3], TcpTransportConfig::default(), 0);
+        if terminal { client.enable_terminal_ownership()?; }
+        client.set_max_waves(2)?;
+        if case.ends_with("prior") {
+            // An idle, never-posted endpoint fails teardown before becoming
+            // a session. Only a terminal owner carries that failure forward.
+            fixture.configure_qp_faults(&library, 0, 1)?;
+            fixture.configure_endpoint_failures(&library, 0, 1)?;
+            drop(session(&library, addr, client.terminal_owner.clone())?);
+            fixture.configure_endpoint_failures(&library, 0, 0)?;
+            assert_eq!(client.terminal_retained(), terminal);
+        }
+        for rank in &mut client.sessions {
+            *rank = Some(session(&library, addr, client.terminal_owner.clone())?);
+        }
+        let request = crate::expert::test_request(1);
+        fixture.configure_qp_faults(&library, 0, 0)?;
+        if queued { client.dispatch(&request, None)?; }
+        let before = fixture.events()?;
+        if cancel {
+            client.quiesce();
+            assert!(crate::health::failure_reason().is_none());
+        } else {
+            fixture.configure_qp_faults(&library, 2, u32::from(case.ends_with("destroy")))?;
+            let error = client.dispatch(&request, None).unwrap_err();
+            assert!(format!("{error:#}").contains("endpoint_post_send_at"), "{error:#}");
+        }
+        eprintln!("returned");
+        let stopped = before + if cancel { "QQQ" } else { "SSQQQ" };
+        assert_eq!(fixture.events()?, stopped);
+        let pending = usize::from(terminal && queued);
+        assert_eq!(client.open_waves(), pending);
+        assert!(client.pending.iter().all(|queue| queue.len() == pending));
+        if terminal {
+            let shape = crate::SparkSessionShape::from_request(&request)?;
+            assert!(client.bootstrap(&shape).unwrap_err().to_string().contains("cannot be reused"));
+            assert!(client.egress_target().err().unwrap().to_string().contains("cannot be reused"));
+            assert!(client.poll(|_| Ok(())).unwrap_err().to_string().contains("cannot be reused"));
+            if queued { assert_eq!(client.waves.front().unwrap().polls, 0); }
+            assert!(client.terminal_release().is_err());
+            client.terminal_quiesce()?;
+            assert_eq!(fixture.events()?, stopped);
+            client.terminal_release()?;
+        } else {
+            assert_eq!(client.quiesced.len(), 3);
+            client.reset();
+        }
+        assert_eq!(fixture.events()?, stopped + "XXX");
+        Ok(())
+    }
+
     struct Owners { registered: Arc<AtomicUsize>, landing: Arc<AtomicUsize> }
     impl Drop for Owners { fn drop(&mut self) {
         self.registered.fetch_add(1,Ordering::SeqCst);
@@ -814,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn quiesce_preserves_terminal_ownership_and_avoids_reset_in_dispatch_error() -> Result<()> {
+    fn quiesce_preserves_terminal_ownership_without_sessions() -> Result<()> {
         let peers = vec!["127.0.0.1:19455".parse()?];
         let mut terminal = LocalTp4Client::new_ranks(peers.clone(), TcpTransportConfig::default(), 0);
         terminal.enable_terminal_ownership()?;
@@ -829,16 +955,6 @@ mod tests {
         assert!(non_terminal.waves.is_empty());
         assert!(non_terminal.quiesced.is_empty());
 
-        // Static contract: `dispatch` error path must call `quiesce()` (never `reset()` / `cudaFreeHost`)
-        // so an error while an earlier wave's GPU wait is in flight cannot deadlock `spark_waves`.
-        let source = include_str!("local_client.rs").split("#[cfg(test)]\nmod terminal_tests {").next().unwrap();
-        let dispatch = source.split("pub(crate) fn dispatch(").nth(1).unwrap().split("\n    fn post(").next().unwrap();
-        assert!(dispatch.contains("self.quiesce();"), "dispatch error must quiesce without cudaFreeHost:\n{dispatch}");
-        assert!(!dispatch.contains("self.reset()"), "dispatch error must not call self.reset():\n{dispatch}");
-        let quiesce = source.split("pub(crate) fn quiesce(&mut self)").nth(1).unwrap().split("pub(crate) fn reset(&mut self)").next().unwrap();
-        assert!(quiesce.contains("terminal_quiesce()"), "quiesce must stop QPs via ibv_destroy_qp");
-        assert!(quiesce.contains("self.quiesced.push(QuiescedSession::Native(session))"), "quiesce must defer session drop until after GPU drain");
-        assert!(!quiesce.contains("retire_session"), "quiesce must not drop sessions synchronously");
         Ok(())
     }
 
@@ -1444,6 +1560,109 @@ mod tests {
         }
         Ok(())
     }
+    /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR` and a CUDA
+    /// device). Requests whose payload stays in a device plane
+    /// ([`crate::DevicePayload`]) reach the worker byte-exact: every size,
+    /// with registered egress and with a GPU landing (either gives the
+    /// session its second send segment), from planes that do not
+    /// start on a host page, each rewritten for every wave it carries while
+    /// the other planes' requests are outstanding.
+    #[test]
+    #[ignore = "requires approved native RDMA loopback hardware gate"]
+    fn native_loopback_device_request_payloads_are_byte_exact() -> Result<()> {
+        let ip = std::env::var("CUTEAFD_LOOPBACK_ADDR").context("set CUTEAFD_LOOPBACK_ADDR to a local RoCE address")?;
+        let (hidden, capacity, waves) = (6144u32, 2048u32, 3usize);
+        let listener = std::net::TcpListener::bind(format!("{ip}:0"))?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let executor: Arc<dyn crate::synthetic::ProtocolV2ExpertExecutor> = Arc::new(Echo);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = runtime.block_on(super::super::serve_protocol_v2_verbs_host_with_executor(&addr.to_string(), executor));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let library = load_verbs_host_native_library()?;
+        let row_bytes = hidden as usize * 2;
+        let plane_bytes = capacity as usize * row_bytes;
+        // One allocation of `waves` planes, 256 bytes off a host page.
+        let lead = 256usize;
+        let mut backing = library.alloc_device_buffer(lead + waves * plane_bytes + 4096, TEST)?;
+        let plane = |slot: usize| CuteafdDeviceBuffer {
+            // SAFETY: the plane lies inside the backing allocation.
+            ptr: unsafe { backing.ptr.cast::<u8>().add(lead + slot * plane_bytes) }.cast(), bytes: plane_bytes, ..backing };
+        let result = (|| -> Result<()> {
+            for landing in [false, true] {
+                let mut client = LocalTp4Client::new_ranks(vec![addr], TcpTransportConfig {
+                    timing: false, timeout: Duration::from_secs(30), max_frame_bytes: 64 << 20 }, 0);
+                client.set_max_waves(waves)?;
+                let mut landed_in = None;
+                if !landing { client.enable_egress(plane_bytes)?; }
+                if landing {
+                    let buffer = library.alloc_device_buffer(plane_bytes * waves, TEST)?;
+                    client.set_landing(vec![Some(DeviceLanding::with_slots(buffer, waves)?)])?;
+                    landed_in = Some(buffer);
+                }
+                let result = (|| -> Result<()> {
+                    let sizes = [2048u32, 1, 21, 64, 1500, 2048, 7, 2048];
+                    let mut sent: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
+                    let check = |client: &mut LocalTp4Client, expected: Vec<u8>, slot: usize| -> Result<()> {
+                        let mut got = vec![0u8; expected.len()];
+                        let mut landed = false;
+                        while !client.poll(|chunk| {
+                            landed |= chunk.landed;
+                            if !chunk.landed {
+                                let bytes = chunk.partial_output_payload.as_ref();
+                                got[..bytes.len()].copy_from_slice(bytes);
+                            }
+                            Ok(())
+                        })? {}
+                        if let Some(buffer) = landed_in.filter(|_| landed) {
+                            // SAFETY: the slot lies inside the landing range, whose wave landed.
+                            let view = CuteafdDeviceBuffer { ptr: unsafe { buffer.ptr.cast::<u8>()
+                                .add(slot * plane_bytes) }.cast(), bytes: got.len(), ..buffer };
+                            library.copy_d2h_quiescent(&mut got, view)?;
+                        }
+                        anyhow::ensure!(landed == landing, "device request landed={landed}");
+                        anyhow::ensure!(got == expected, "device request echo differs (slot {slot}, {} bytes)", expected.len());
+                        Ok(())
+                    };
+                    for (index, &rows) in sizes.iter().cycle().take(sizes.len() * 3).enumerate() {
+                        let slot = index % waves;
+                        // A plane is rewritten only after its previous request's reply.
+                        while client.open_waves() == waves {
+                            let (expected, slot) = sent.pop_front().unwrap();
+                            check(&mut client, expected, slot)?;
+                        }
+                        let expected: Vec<u8> = (0..rows as usize * row_bytes)
+                            .map(|i| ((i * 11 + index * 17) % 251) as u8).collect();
+                        library.copy_h2d(CuteafdDeviceBuffer { bytes: expected.len(), ..plane(slot) }, &expected)?;
+                        // SAFETY: the backing outlives the client; the upload above completed;
+                        // the plane is next written after this request's reply.
+                        let payload = unsafe { crate::DevicePayload::new(plane(slot).ptr as u64, plane_bytes, expected.len()) };
+                        let request = bf16_request(index as u64 + 1, rows, hidden, vec![0u8; expected.len()].into())?
+                            .with_device_payload(payload)?;
+                        client.dispatch(&request, None)?;
+                        sent.push_back((expected, slot));
+                    }
+                    while let Some((expected, slot)) = sent.pop_front() {
+                        check(&mut client, expected, slot)?;
+                    }
+                    let planes = client.sessions[0].as_ref().context("session closed")?.device_planes.len();
+                    anyhow::ensure!(planes == waves, "{planes} registered planes for {waves} wave slots");
+                    eprintln!("loopback device requests landing={landing}: {} waves byte-exact from {planes} planes",
+                        sizes.len() * 3);
+                    Ok(())
+                })();
+                client.reset();
+                if let Some(mut buffer) = landed_in { library.free_device_buffer(&mut buffer)?; }
+                result?;
+            }
+            Ok(())
+        })();
+        library.free_device_buffer(&mut backing)?;
+        result
+    }
+
     /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR`, optional
     /// `CUTEAFD_LOOPBACK_GPU=1`). A full-capacity request (2048 BF16 rows of
     /// 6144, 25 MB, copied and from registered egress) and its 25 MB echo each

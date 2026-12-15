@@ -784,10 +784,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let catalog = experts.catalog().context("Ergo Spark experts need their catalog")?;
         let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
         config.ergo_replies = Some(cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::resolve(
-            cuteafd_loader_ergo::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some(),
-                config.world))?);
+            cuteafd_loader_ergo::families::ergo::replies::ReplyInputs::requested(native,
+                cuteafd_loader_ergo::families::ergo::reply_ref::sidecar(&view), config.world))?);
     } else {
-        cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+        cuteafd_core::spark_reply::requested_transform().unwrap_or_default().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     }
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")

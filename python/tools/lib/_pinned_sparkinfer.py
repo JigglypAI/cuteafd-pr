@@ -256,6 +256,35 @@ def require_routed_fitq_t2p5(source: Path = SOURCE, revision: str = REVISION) ->
         )
 
 
+def supports_routed_fitq_q(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree decodes the FITQ Q codes (q2k2 / q2k3 / q3k2 / q3k3, width keys
+    1000 + 10v + K) on the cooperative mixed Trellis kernel."""
+    codebooks = source / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+    return codebooks.is_file() and any(line.startswith("FITQ_Q_WIDTHS = ")
+                                       for line in codebooks.read_text(encoding="utf-8").splitlines())
+
+
+def require_routed_fitq_q(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_q(source):
+        raise ValueError(
+            "EXL3 routed-expert FITQ Q codes (tiers 1032/1033 or 1022/1023) require a newer SparkInfer pin "
+            f"(current revision {revision} has no FITQ_Q_WIDTHS)"
+        )
+
+
+def require_routed_fitq_q_a8(source: Path = SOURCE, revision: str = REVISION) -> None:
+    """A cooperative Q decoder and an unrelated SyAv A8 kernel do not imply Q A8 support."""
+    kernels = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    markers = (
+        (kernels / "mixed_trellis.py", "FitqMixedTrellisSM120SyAvWSA8Kernel"),
+        (kernels / "fitq_ws_a8_syav_sm120.py", "fitq_q_to_s8x4x2("),
+        (kernels / "fitq_sm120_a8_coop.py", "fitq_q_to_s8x4x2("),
+    )
+    if not (supports_routed_fitq_q(source) and supports_routed_fitq_ws_a8(source)
+            and all(path.is_file() and marker in path.read_text(encoding="utf-8") for path, marker in markers)):
+        raise ValueError(f"FITQ Q WS A8 requires a SparkInfer pin with SM120 Q kernels (current revision {revision})")
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

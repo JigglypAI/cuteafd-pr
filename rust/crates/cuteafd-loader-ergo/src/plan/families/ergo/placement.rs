@@ -174,17 +174,20 @@ pub(super) fn layout(
     }
 
     // The one per-phase reply resolution serve-ergo and every Spark worker repeat.
-    let partial_policy = match ErgoPartialPolicy::resolve(ReplyInputs {
+    let replies = ReplyInputs {
         formats: opts.spark_reply_formats,
         transform: opts.spark_reply_transform,
         experts: native,
-        sidecar: replies::has_sidecar(input.checkpoint()),
+        sidecar: replies::sidecar(input.checkpoint()),
         spark_exl3: replies::spark_backend(cuteafd_core::ergo_spark_exl3_mode(), native, effective_ranks),
-    }) {
+    };
+    let partial_policy = match ErgoPartialPolicy::resolve(replies) {
         Ok(phases) => phases,
         Err(refusal) => return refused(report, format!("Ergo Spark replies refused: {refusal}"),
             "Choose a supported SPARK_*_REPLY_FORMAT / SPARK_REPLY_TRANSFORM combination for these experts."),
     };
+    memory.notes.push(format!("Spark prefill replies: {} ({})", partial_policy.prefill,
+        ErgoPartialPolicy::prefill_reason(replies)));
     let slots = opts.resolved_state_slots("ergo");
     let prefix_entries = opts.prefix_entries("ergo");
     let mark_bytes = shared::total_mark_bytes(cfg, gpus, opts.ergo_kv.sliding);
@@ -435,7 +438,7 @@ pub(super) fn layout(
         },
         Operation::Serving,
         Some(ResidentWeights(opts.weight_budget_bytes)),
-        opts.spark_reply_formats,
+        partial_policy.formats(),
     );
     let admitted = match prepared.admit(request) {
         Ok(admitted) => admitted,

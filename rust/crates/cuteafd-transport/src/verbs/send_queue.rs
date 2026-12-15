@@ -56,9 +56,29 @@ impl VerbsHostProtocolV2PersistentClientSession {
         Ok(stats.send_completions > 0)
     }
 
+    /// The region `payload`'s plane is sent from, registered on first use.
+    /// The registration lasts as long as the session, so a link sends from a
+    /// fixed set of planes.
+    fn device_payload_region(&mut self, payload: crate::DevicePayload) -> Result<u32> {
+        anyhow::ensure!(self.endpoint.info.max_sge >= 2,
+            "this session sends one segment per request; a device payload needs a GPU landing or registered egress");
+        let plane = (payload.plane(), payload.plane_bytes());
+        if let Some(&(_, _, region)) = self.device_planes.iter().find(|known| (known.0, known.1) == plane) {
+            return Ok(region);
+        }
+        // SAFETY: `DevicePayload::new`'s caller keeps the plane allocated
+        // until this session is torn down.
+        let region = unsafe { self.endpoint.library.rdma_rc_endpoint_register_device_region(
+            self.endpoint.info.handle, plane.0 as *mut std::ffi::c_void, plane.1) }
+            .with_context(|| format!("registering the {}-byte request plane at {:#x} for in-place sends", plane.1, plane.0))?;
+        tracing::info!(plane = plane.0, plane_bytes = plane.1, region, "registered a device request plane");
+        self.device_planes.push((plane.0, plane.1, region));
+        Ok(region)
+    }
+
     /// Validates `request`, stages its frame in this session's send slot (the
-    /// payload stays in registered egress if it is there) and posts it as one
-    /// SEND. A placed-landing session first posts the request's own receive at
+    /// payload stays in registered egress or in its device plane if it is
+    /// there) and posts it as one SEND. A placed-landing session first posts the request's own receive at
     /// `landing` (its wave's slice of the registered range), so the reply has
     /// a receive before the worker can answer; other sessions take `None`.
     pub(super) fn post_request(&mut self, request: &ExpertProtocolV2Request, config: &TcpTransportConfig,
@@ -70,8 +90,8 @@ impl VerbsHostProtocolV2PersistentClientSession {
             ring.reclaim_before_request(&self.endpoint, self.response_ring)?;
         }
         let total_started = config.timing.then(Instant::now);
-        let prefix_bytes = self.request_frame.encode_request_prefix(request)?.len();
-        let bytes = prefix_bytes.checked_add(request.hidden_payload.len())
+        let prefix_bytes = self.request_frame.encode_gathered_request_prefix(request)?.len();
+        let bytes = prefix_bytes.checked_add(request.payload_len())
             .context("persistent verbs-host ProtocolV2 request byte count overflow")?;
         anyhow::ensure!(bytes <= config.max_frame_bytes && bytes <= self.request_capacity_wire_bytes,
             "persistent verbs-host ProtocolV2 request frame length {bytes} exceeds capacity {}",
@@ -93,10 +113,11 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let send_started = config.timing.then(Instant::now);
         let slot_offset = self.request_ring.slot_offset(self.request_send_sequence);
         let wr_id = VERBS_HOST_SEND_WR_ID + (self.request_send_sequence % self.request_ring.depth) as u64;
+        let device_region = request.device_payload().map(|payload| self.device_payload_region(payload)).transpose()?;
         let payload_region = self.egress.as_ref()
             .and_then(|(buffer, region)| Some((*region, buffer.offset_of(&request.hidden_payload)?)))
             .filter(|_| !request.hidden_payload.is_empty());
-        let staged = if payload_region.is_some() { prefix_bytes } else { bytes };
+        let staged = if payload_region.is_some() || device_region.is_some() { prefix_bytes } else { bytes };
         let view = self.endpoint.send_buffer_view()?;
         anyhow::ensure!(!view.host_ptr.is_null() && slot_offset <= view.bytes && staged <= view.bytes - slot_offset,
             "persistent verbs-host request slot exceeds its send buffer");
@@ -107,8 +128,16 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let slot = unsafe { std::slice::from_raw_parts_mut(view.host_ptr.cast::<u8>().add(slot_offset), staged) };
         let (head, payload) = slot.split_at_mut(prefix_bytes);
         head.copy_from_slice(self.request_frame.as_slice());
-        let egress_slot = match payload_region {
-            Some((region, at)) => {
+        let egress_slot = match (device_region, payload_region) {
+            (Some(region), _) => {
+                // The header from this session's slot, the payload straight
+                // from device memory: the NIC never reads it from the host.
+                self.endpoint.library.rdma_rc_endpoint_post_send_slot_region(self.endpoint.info.handle, slot_offset,
+                    prefix_bytes, region, 0, request.payload_len(), wr_id)?;
+                self.endpoint.traffic.sent(bytes);
+                None
+            }
+            (None, Some((region, at))) => {
                 // Zero-copy: the header from this session's slot, the payload
                 // straight from the shared registered request buffer.
                 self.endpoint.library.rdma_rc_endpoint_post_send_slot_region(self.endpoint.info.handle, slot_offset,
@@ -116,7 +145,7 @@ impl VerbsHostProtocolV2PersistentClientSession {
                 self.endpoint.traffic.sent(bytes);
                 self.egress.as_ref().map(|(buffer, _)| buffer.slot_of(at))
             }
-            None => {
+            (None, None) => {
                 if payload.len() >= PARALLEL_REQUEST_COPY_BYTES {
                     copy_threads(payload, &request.hidden_payload);
                 } else {

@@ -84,7 +84,14 @@ impl Sidecar {
             return Err(refuse(Refusal::SidecarDigest,
                 format!("reply_ref sidecar sha256 {digest} differs from the manifest's {}", entry.sha256)));
         }
-        file.seek(SeekFrom::Start(0))?;
+        Self::open_header(snapshot, entry)
+    }
+
+    /// [`Self::open`] without the payload sha256: the header, every covered tensor's name and
+    /// extent, and the file's length.
+    fn open_header(snapshot: &Path, entry: &ReplyRef) -> Result<Self> {
+        let path = snapshot.join(&entry.file);
+        let mut file = File::open(&path).with_context(|| format!("opening reply_ref sidecar {}", path.display()))?;
         let mut size = [0u8; 8];
         file.read_exact(&mut size)?;
         let header_bytes = u64::from_le_bytes(size);
@@ -209,6 +216,16 @@ pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) 
     Ok(hex(&hash.finalize()))
 }
 
+/// What `view`'s location offers `mean`, for the choice of the reply defaults before any weight
+/// loads: the manifest's entry, a sidecar file of the right header and length, and published
+/// expert shards. The payload sha256 is checked where a Spark opens the sidecar.
+pub fn sidecar(view: &CheckpointView) -> super::replies::SidecarState {
+    use super::replies::SidecarState as State;
+    let Some(entry) = view.reply_ref() else { return State::Absent };
+    let usable = Sidecar::open_header(view.snapshot(), entry).and_then(|_| weight_identity(view, &entry.layers, ""));
+    if usable.is_ok() { State::Ready } else { State::Unusable }
+}
+
 /// The unit-ownership fingerprint a rank's resident layer has (contract with the residency
 /// planner): an even H128 split is the contiguous slice `rank * width .. + width`; an uneven one
 /// is the compact `balanced_rule` unit map.
@@ -289,6 +306,43 @@ mod tests {
         assert_eq!(means.sparse(3), Vec::<usize>::new(), "exactly min_rows is enough");
         // A threshold above i32::MAX must not wrap negative and admit every expert.
         assert_eq!(means.sparse(u32::MAX), vec![0, 1]);
+        Ok(())
+    }
+
+    /// The defaults need a whole sidecar file next to published shards; a package copied out of
+    /// the cache has no published shards.
+    #[test]
+    fn a_truncated_sidecar_or_a_copied_package_is_unusable() -> Result<()> {
+        use crate::{families::ergo::replies::SidecarState, plan::testing};
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        use std::fs;
+        let root = tempfile::tempdir()?;
+        let cached = root.path().join("hub/models--a--b/snapshots/rev");
+        fs::create_dir_all(&cached)?;
+        testing::write_ergo_mc_snapshot(&cached);
+        let state = |dir: &Path| CheckpointView::select(dir, CoreView::Original).map(|view| sidecar(&view));
+        assert_eq!(state(&cached)?, SidecarState::Absent);
+        testing::publish_ergo_reply_ref(&cached, &[1, 2]);
+        assert_eq!(state(&cached)?, SidecarState::Ready);
+
+        let copy = root.path().join("my-models/rev");
+        fs::create_dir_all(&copy)?;
+        for entry in fs::read_dir(&cached)? {
+            let path = entry?.path();
+            if path.is_file() { fs::copy(&path, copy.join(path.file_name().unwrap()))?; }
+        }
+        assert_eq!(state(&copy)?, SidecarState::Unusable);
+
+        let file = cached.join(cuteafd_loader_placement::plan::checkpoint::mc::REPLY_REF_FILE);
+        let whole = fs::read(&file)?;
+        for bytes in [whole.len() - 1, 4, 0] {
+            fs::write(&file, &whole[..bytes])?;
+            assert_eq!(state(&cached)?, SidecarState::Unusable, "{bytes} of {} bytes", whole.len());
+        }
+        fs::remove_file(&file)?;
+        assert_eq!(state(&cached)?, SidecarState::Unusable, "no file");
+        fs::write(&file, &whole)?;
+        assert_eq!(state(&cached)?, SidecarState::Ready);
         Ok(())
     }
 

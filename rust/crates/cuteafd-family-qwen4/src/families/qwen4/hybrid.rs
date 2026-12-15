@@ -277,6 +277,10 @@ impl Opened {
                     devices.len(), args.fitq_prefill)?, exl3.codebook()),
             _ => crate::shared::experts::exl3::execution::Exl3Prefill::A16,
         };
+        let log_prefill = |package: &Path| {
+            tracing::info!(requested = %args.fitq_prefill, resolved = ?prefill,
+                package = %package.display(), "Qwen4 MoE RTX routed prefill");
+        };
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
             cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
         } else { whole_package(args, catalog) };
@@ -315,6 +319,7 @@ impl Opened {
         } else { None };
         let local = if layers.is_empty() { None } else if gpus == 1 {
             let package = whole_package(args, catalog)?;
+            if moe { log_prefill(&package); }
             let budget = backend_budget(candidate, 0)?;
             let backend: Box<dyn RtxExpertLayer + 'a> = if catalog.exl3().is_some() {
                 let weights = match pushed {
@@ -351,6 +356,7 @@ impl Opened {
                 let packages = if moe {
                     let package = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(catalog,
                         Some(&args.manifest), 2)?;
+                    log_prefill(&package);
                     [package.clone(), package]
                 } else { cuteafd_loader_qwen4::placement::families::qwen4::dual_packages(catalog, &args.native_lib)? };
                 let owners = match pushed {

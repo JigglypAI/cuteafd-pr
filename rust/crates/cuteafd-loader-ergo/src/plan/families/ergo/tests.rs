@@ -303,17 +303,21 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     cuteafd_core::set_ergo_spark_exl3_mode(if grouped { Grouped } else { Rank }).unwrap();
     use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
     use cuteafd_core::spark_reply::{ReplyTransformRefusal, SparkReplyTransform};
-    let (dir, manifest) = mc_snapshot();
-    let plan = |formats: SparkReplyFormats, transform| {
-        let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("models--test--ergo/snapshots/rev");
+    testing::write_ergo_mc_snapshot(&dir);
+    let manifest = testing::write_ergo_installed_inventory(&dir);
+    let plan_on = |gpus, formats: SparkReplyFormats, transform: Option<SparkReplyTransform>| {
+        let selected = CheckpointView::select(&dir, CoreView::Original).unwrap();
         let input = testing::BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES).unwrap();
-        let mut opts = with_cluster(1, 6, &manifest);
+        let mut opts = with_cluster(gpus, 6, &manifest);
         let layout = opts.layout.as_mut().unwrap();
         layout.context_tokens = 262_144;
         layout.spark_reply_formats = formats;
         layout.spark_reply_transform = transform;
         input.plan(&opts).unwrap()
     };
+    let plan = |formats, transform| plan_on(1, formats, Some(transform));
     let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
     let refused = |report: &PlanReport, refusal: ReplyTransformRefusal| {
         assert!(!report.placement_supported, "{refusal:?} admitted");
@@ -326,10 +330,57 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     let off = plan(i8, SparkReplyTransform::Off);
     assert!(off.fits && off.placement_supported, "{:?}", off.hints);
     assert!(reply_q(&off).iter().all(|&bytes| bytes == 0));
+    // Both keys omitted: plain i8 without the sidecar, i6 with mean and its charges with it.
+    let picked = |gpus, what: &str| {
+        let report = plan_on(gpus, SparkReplyFormats::default(), None);
+        assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+        let notes = &report.memory_layout.as_ref().unwrap().notes;
+        assert!(notes.iter().any(|note| note == &format!("Spark prefill replies: {what}")), "{notes:?}");
+        report
+    };
+    for gpus in [1, 2] {
+        let report = picked(gpus, "i8 (default: the package has no reply_ref sidecar)");
+        assert!(reply_q(&report).iter().all(|&bytes| bytes == 0));
+    }
+    let check_default = || for gpus in [1, 2] {
+        let report = picked(gpus, "i6 with mean (default: the package carries the reply_ref sidecar)");
+        let explicit = plan_on(gpus, SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), decode: None },
+            Some(SparkReplyTransform::Mean));
+        let layers = report.spark_expert_layers().len() as u64;
+        assert!(layers > 0);
+        assert_eq!(reply_q(&report), vec![layers * 256 * 8192 * 2; 6]);
+        // Every byte as with both keys spelled out; the notes carry the reason and a solver time.
+        let layout = |report: &PlanReport| {
+            let mut layout = report.memory_layout.clone().unwrap();
+            layout.notes.clear();
+            format!("{layout:?}")
+        };
+        assert_eq!(layout(&report), layout(&explicit));
+    };
+    // An incomplete sidecar file still plans with the transform omitted; only mean refuses.
+    let check_unusable = || {
+        let file = std::fs::OpenOptions::new().write(true).open(dir.join(cuteafd_loader_placement::plan::checkpoint::mc::REPLY_REF_FILE)).unwrap();
+        let length = file.metadata().unwrap().len();
+        file.set_len(length - 1).unwrap();
+        let why = "i8 (instead of i6 with mean: this is a copy outside the Hub cache, or its reply_ref sidecar file is \
+            missing or incomplete. The complete package in the Hub or SparkNest cache gives i6 with mean)";
+        for gpus in [1, 2] {
+            assert!(reply_q(&picked(gpus, why)).iter().all(|&bytes| bytes == 0));
+            // An explicit i6 without a transform admits the i8 that replaces it.
+            let i6 = plan_on(gpus, SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), decode: None }, None);
+            assert!(i6.fits && i6.placement_supported, "{:?}", i6.hints);
+            assert!(i6.memory_layout.as_ref().unwrap().notes.iter().any(|note| note.contains(why)));
+        }
+        refused(&plan(SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 }, SparkReplyTransform::Mean),
+            ReplyTransformRefusal::IdentityUnverified);
+        file.set_len(length).unwrap();
+    };
     if grouped {
         let i6_prefill = SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 };
         refused(&plan(i6_prefill, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
-        testing::add_ergo_reply_ref(dir.path());
+        testing::add_ergo_reply_ref(&dir);
+        check_default();
+        check_unusable();
         refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
         for i6 in [SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 },
             SparkReplyFormats { decode: Some(SparkReplyFormat::I6), ..i8 }] {
@@ -349,7 +400,9 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
         return;
     }
     refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
-    testing::add_ergo_reply_ref(dir.path());
+    testing::add_ergo_reply_ref(&dir);
+    check_default();
+    check_unusable();
     refused(&plan(SparkReplyFormats { prefill: Some(SparkReplyFormat::Bf16), ..i8 }, SparkReplyTransform::Mean),
         ReplyTransformRefusal::PhaseFormat);
     refused(&plan(i8, SparkReplyTransform::Svd), ReplyTransformRefusal::KernelsNotBound);

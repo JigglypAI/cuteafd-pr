@@ -38,15 +38,35 @@ vocabulary head program), 1,048,576-token maximum context:
   record) that is 49.5 MB per token on six Sparks, which is what bounds 8K
   prefill. `SPARK_PREFILL_REPLY_FORMAT` and `SPARK_DECODE_REPLY_FORMAT` select
   `bf16`, `fp8` (8,448 bytes, E4M3 with a power-of-two scale per 32), `nvfp4`
-  (4,624 bytes) or `i8` (8,576 bytes). Ergo's `nvfp4` is the row-scaled record
+  (4,624 bytes), `i8` (8,576 bytes) or `i6` (6,416 bytes). Ergo's `nvfp4` is the row-scaled record
   (`cuteafd_core::nvfp4_row`): NVFP4 blocks plus one power-of-two scale per
   record, because plain NVFP4 loses rows whose values fall under its E4M3
   scale floor. `i8` is the integer KV record applied to a reply: unsigned
   8-bit codes with one FP16 scale and one zero point per 64 values
-  (`cuteafd_core::i8_row`); no other family has it. EXL3 experts write all
-  four; MXFP4 experts write `bf16`, `fp8` and `i8`.
-- **Reply defaults:** prefill replies are `i8` on EXL3 and MXFP4 experts;
-  decode replies are `bf16`. An explicit format always wins.
+  (`cuteafd_core::i8_row`); no other family has it. `i6` is signed 6-bit codes
+  scaled per record (`cuteafd_core::i6_row`). EXL3 experts write all five;
+  MXFP4 experts write `bf16`, `fp8` and `i8`.
+- **Reply defaults:** EXL3 prefill replies are `i6` with
+  `SPARK_REPLY_TRANSFORM=mean` when the package carries its `reply_ref` sidecar,
+  as the published one does, and `i8` without it. A copy outside the Hub or
+  SparkNest cache, or one whose sidecar file is missing or incomplete, serves
+  `i8`, and the log says why. MXFP4 prefill replies are
+  `i8`; decode replies are `bf16`. An explicit format always wins, and plain
+  `i6` prefill needs `SPARK_REPLY_TRANSFORM=off`.
+- **EXL3 `i6` with `mean` (operator decision 2026-12-15):** each record is sent
+  against the mean direction of its expert's output on that rank, so six bits
+  cover only the difference. Full tier on `ergo-mc-k8-compact-min` (2026-12-14, 64
+  windows, 21,695 generated rows, one launch per arm, limit 0.005 for every figure):
+
+  | Grouped `i6` with `mean` against | ΔKL | KL upper95 | Top-1 loss | Top-1 upper95 |
+  | --- | --- | --- | --- | --- |
+  | grouped `i8` | +0.0013 | 0.0043 | +0.0010 | 0.0032 |
+  | `rank` `i8` | +0.0029 | 0.0059 (over) | +0.0022 | 0.00498 |
+
+  The second comparison misses the KL limit. The operator made it the default
+  knowing that; `SPARK_PREFILL_REPLY_FORMAT=i8` opts out. These are prefill
+  replies only, and its speed is not measured yet.
+- **EXL3 formats against BF16:**
   Measured on `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks,
   2026-12-10), Standard-v2 paired against BF16 replies and 8K prefill
   interleaved over three repeats:

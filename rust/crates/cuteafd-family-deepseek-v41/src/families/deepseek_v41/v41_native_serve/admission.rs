@@ -1264,10 +1264,6 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     );
     let startup_owners: Vec<Owner> = startup.iter().map(Owner::from_demand).collect();
     let base_prefix_slots = super::prefix::Arenas::slots_for(args) as u64;
-    let host_off_prefix_slots = args
-        .prefix
-        .mark_rule_with_host(args.concurrency as usize, false)
-        .slots(super::prefix::mark_bytes(args.dspark)) as u64;
     let dmabuf_pad_for_spark = || -> Result<u64> {
         // Any single GPU can own up to all 4 compressed sources depending on `CachePlacement`
         // (TP1 owns all 4; TP2 `encoder_decoder()` places `[0, 0, 0, 1]` = 3 on GPU0). Derive the
@@ -1281,16 +1277,16 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         let mut owners_vec = retained.clone();
         let mut startup_vec = startup_owners.clone();
         let mut draft_opt = draft.cloned();
-        if admission::uses_host_off_prefix_marks(&host.host_cache_decision) {
-            admission::upgrade_prefix_mark_owners(
-                &mut owners_vec,
-                &mut startup_vec,
-                draft_opt.as_mut(),
-                ranks,
-                base_prefix_slots,
-                host_off_prefix_slots,
-            )?;
-        }
+        let target_prefix_slots =
+            super::prefix::Arenas::slots_for_decision(args, &host.host_cache_decision) as u64;
+        admission::upgrade_prefix_mark_owners(
+            &mut owners_vec,
+            &mut startup_vec,
+            draft_opt.as_mut(),
+            ranks,
+            base_prefix_slots,
+            target_prefix_slots,
+        )?;
         if dmabuf_pad > 0 {
             for gpu in 0..ranks {
                 owners_vec.push(Owner::charged(
@@ -6945,7 +6941,7 @@ mod admission_tests {
                 .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
                 .collect();
             a.rtx_gpus = 2;
-            a.dspark = false;
+            a.dspark = true;
             a.prefill_batch_tokens = 2048;
             a.prefill_waves = 2;
             a.decode_lanes = Some(2);
@@ -7004,10 +7000,16 @@ mod admission_tests {
             read_landing_region: 1,
             write_source_region: 1,
         };
-        let layout = super::super::prefix::layout(64, false);
+        let layout = super::super::prefix::layout(64, true);
+        assert_eq!(
+            layout.mark_bytes, 2_922_816,
+            "standard V4.1 dSpark mark must include backbone + 3 drafter rings (~2.9 MB)"
+        );
         let base_target_marks = families::deepseek_v41::resident::prefix_arena_bytes(2, false, 2)?[0];
         let host_off_target_marks =
             families::deepseek_v41::resident::prefix_arena_bytes(42, false, 2)?[0];
+        let base_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(2)?;
+        let host_off_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(42)?;
         let base_mark_owner = [Demand::new(
             0,
             Category::Prefix,
@@ -7015,6 +7017,18 @@ mod admission_tests {
             base_target_marks,
             Basis::Formula,
         )];
+        let base_tp2_load_phase = 4u64 << 30;
+        let base_startup = [Demand::new(
+            0,
+            Category::Staging,
+            "dSpark TP2 load phase",
+            base_tp2_load_phase,
+            Basis::Exact,
+        )];
+        let base_draft = families::deepseek_v41::DraftInventory {
+            marks: base_draft_marks,
+            ..Default::default()
+        };
 
         spacious_policy.scoped(|| -> Result<()> {
             let quota_32g = 32u64 << 30;
@@ -7036,8 +7050,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (48u64 << 30, 26u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7052,6 +7066,38 @@ mod admission_tests {
                     item.group == "target snapshot arenas" && item.bytes == host_off_target_marks
                 }),
                 "auto -> Spark admission must upgrade GPU0 target snapshot arenas to 42 host-off slots"
+            );
+            assert!(
+                admitted_off_fb.placement.items[1].iter().any(|item| {
+                    item.group == "dSpark marks" && item.bytes == host_off_draft_marks
+                }),
+                "auto -> Spark admission with dSpark must upgrade GPU1 dSpark marks to 42 host-off slots"
+            );
+            let gpu0 = cuteafd_loader_placement::placement::planner::Location::coordinator(0);
+            let load_phase = cuteafd_loader_placement::placement::planner::Phase::Load;
+            let gpu0_load_base_auto: u64 = admitted_off_fb
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == gpu0 && a.lifetime.first == load_phase)
+                .map(|a| a.bytes)
+                .sum();
+            let tp2_load_delta_auto = admitted_off_fb
+                .solved
+                .facts
+                .sequential
+                .iter()
+                .flat_map(|s| &s.members)
+                .find(|m| m.location == gpu0 && m.group == "dSpark TP2 load phase")
+                .map(|m| m.bytes)
+                .expect("auto -> Spark admission must keep GPU0 dSpark TP2 load phase sequential peak");
+            assert_eq!(
+                tp2_load_delta_auto,
+                base_tp2_load_phase
+                    - base_target_marks
+                    - admitted_off_fb.dmabuf_kv_pad_bytes[0] as u64,
+                "auto -> Spark admission with dSpark must upgrade TP2 load-phase coexistence by delta_target so staging headroom is not shrunk"
             );
             let outcome_1 = HostTier::build_spark_outcome_with_probe_and_driver(
                 &ok_probes,
@@ -7139,8 +7185,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (48u64 << 30, 26u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7193,8 +7239,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (192u64 << 30, 184u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7208,6 +7254,42 @@ mod admission_tests {
                     item.group == "target snapshot arenas" && item.bytes == base_target_marks
                 }),
                 "explicit spark must not pay host-off mark arena overhead"
+            );
+            assert!(
+                admitted_explicit.placement.items[1].iter().any(|item| {
+                    item.group == "dSpark marks" && item.bytes == base_draft_marks
+                }),
+                "explicit spark with dSpark must keep 2-slot GPU1 dSpark staging marks"
+            );
+            let gpu0_load_base_explicit: u64 = admitted_explicit
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == gpu0 && a.lifetime.first == load_phase)
+                .map(|a| a.bytes)
+                .sum();
+            let tp2_load_delta_explicit = admitted_explicit
+                .solved
+                .facts
+                .sequential
+                .iter()
+                .flat_map(|s| &s.members)
+                .find(|m| m.location == gpu0 && m.group == "dSpark TP2 load phase")
+                .map(|m| m.bytes)
+                .expect("explicit spark admission must keep GPU0 dSpark TP2 load phase sequential peak");
+            assert_eq!(
+                tp2_load_delta_explicit,
+                base_tp2_load_phase
+                    - base_target_marks
+                    - admitted_explicit.dmabuf_kv_pad_bytes[0] as u64,
+                "explicit spark must keep base GPU0 dSpark TP2 load phase"
+            );
+            assert_eq!(
+                (gpu0_load_base_auto + tp2_load_delta_auto)
+                    - (gpu0_load_base_explicit + tp2_load_delta_explicit),
+                host_off_target_marks - base_target_marks,
+                "auto -> Spark GPU0 Load coexistence peak must exceed explicit spark by exact target mark delta"
             );
             for (label, probes) in [("pre-spark-setup", &bad_probes), ("spark-refuse", &ok_probes)] {
                 let outcome = HostTier::build_spark_outcome_with_probe_and_driver(
@@ -7282,6 +7364,225 @@ mod admission_tests {
 
         drop(s0);
         drop(s1_refuse);
+        Ok(())
+    }
+
+    /// Review #3053 Nits 1 & 2: Tiny `PREFIX_CACHE_MARK_MIB` budgets (`<= 5` MiB, e.g. `0`, `1`,
+    /// `4`, `5` MiB with standard `dspark = true` ~2.9 MB/mark) under `HOST_CACHE_PLACEMENT=auto`
+    /// promoting to `Spark` (and on live fallback to `Off`) MUST clamp to at least 2 staging slots
+    /// (never 0 or 1), keeping daemon admission, offline `cuteafd plan`, runtime
+    /// `Arenas::slots_for_decision`, and `scheduler::prefix_config_for` 100% identical across
+    /// every budget value.
+    #[test]
+    fn v41_auto_spark_tiny_prefix_mark_budget_clamps_to_two_staging_slots_with_dspark() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        use cuteafd_core::memory_layout::{Basis, Category};
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, ResolvedHostCachePlacement,
+        };
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader::plan::plan as run_plan;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
+        let memory_2rtx = [(80usize << 30, rtx_total), (80usize << 30, rtx_total)];
+        let host_overflow = (48u64 << 30, 26u64 << 30);
+        let quota_32g = 32u64 << 30;
+        let spacious_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(120u64 << 30),
+            ..Default::default()
+        };
+
+        assert_eq!(super::super::prefix::mark_bytes(true), 2_922_816);
+
+        spacious_policy.scoped(|| -> Result<()> {
+            for (mark_mib, expected_slots) in [
+                (0usize, 2usize),
+                (1, 2),
+                (4, 2),
+                (5, 2),
+                (6, 2),
+                (9, 3),
+                (2048, 42),
+            ] {
+                let mut a = args(dir.path());
+                a.peers = (1..=6)
+                    .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                    .collect();
+                a.rtx_gpus = 2;
+                a.dspark = true;
+                a.prefill_batch_tokens = 2048;
+                a.prefill_waves = 2;
+                a.decode_lanes = Some(2);
+                a.decode_rows = DecodeRowsSetting::explicit(64);
+                a.max_context_tokens = 262_144;
+                a.concurrency = 16;
+                a.rtx_expert_layers = LocalLayers::Count(0);
+                a.prefix.prefix_cache_entries = 20;
+                a.prefix.prefix_cache_mark_mib = mark_mib;
+                a.prefix.host_cache_bytes = HostBudget::Bytes(quota_32g);
+                a.prefix.host_cache_placement = HostCachePlacementArg::Auto;
+                a.engram_placement = EngramPlacementArg::Auto;
+
+                let base_slots = super::super::prefix::Arenas::slots_for(&a) as u64;
+                assert_eq!(base_slots, 2, "mark_mib={mark_mib}: host-enabled base slots must be 2");
+                let base_target_marks =
+                    families::deepseek_v41::resident::prefix_arena_bytes(base_slots, false, 2)?[0];
+                let base_draft_marks =
+                    families::deepseek_v41::resident::draft_prefix_arena_bytes(base_slots)?;
+                let expected_target_marks = families::deepseek_v41::resident::prefix_arena_bytes(
+                    expected_slots as u64,
+                    false,
+                    2,
+                )?[0];
+                let expected_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(
+                    expected_slots as u64,
+                )?;
+                let base_mark_owner = [Demand::new(
+                    0,
+                    Category::Prefix,
+                    "target snapshot arenas",
+                    base_target_marks,
+                    Basis::Formula,
+                )];
+                let base_draft = families::deepseek_v41::DraftInventory {
+                    marks: base_draft_marks,
+                    ..Default::default()
+                };
+
+                // 1. Daemon admission + runtime slot rule + PrefixConfig (before & after live Off fallback).
+                let mut admitted = resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &a,
+                    &memory_2rtx,
+                    no_experts(),
+                    0,
+                    &[0, 0],
+                    0,
+                    &base_mark_owner,
+                    &[],
+                    &[],
+                    Some(&base_draft),
+                    &[],
+                    host_overflow,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )?;
+                assert_eq!(
+                    admitted.host_cache_decision.resolved,
+                    ResolvedHostCachePlacement::Spark,
+                    "mark_mib={mark_mib}"
+                );
+                assert_eq!(
+                    admitted.prefix_mark_slots, expected_slots,
+                    "mark_mib={mark_mib}: admitted prefix_mark_slots must be >= 2 and match expected"
+                );
+                assert_eq!(
+                    super::super::prefix::Arenas::slots_for_decision(&a, &admitted.host_cache_decision),
+                    expected_slots,
+                    "mark_mib={mark_mib}: runtime Arenas::slots_for_decision must match admission"
+                );
+                assert!(
+                    admitted.placement.items[0].iter().any(|item| {
+                        item.group == "target snapshot arenas" && item.bytes == expected_target_marks
+                    }),
+                    "mark_mib={mark_mib}: daemon GPU0 target snapshot arenas must charge {expected_slots} slots"
+                );
+                assert!(
+                    admitted.placement.items[1].iter().any(|item| {
+                        item.group == "dSpark marks" && item.bytes == expected_draft_marks
+                    }),
+                    "mark_mib={mark_mib}: daemon GPU1 dSpark marks must charge {expected_slots} slots"
+                );
+                let cfg_spark = super::super::scheduler::prefix_config_for(
+                    &a,
+                    &admitted,
+                    admitted.prefix_mark_slots,
+                )?;
+                assert_eq!(cfg_spark.mark_slots, expected_slots);
+
+                admitted.apply_host_cache_auto_fallback("simulated Spark KV decline")?;
+                assert_eq!(
+                    admitted.host_cache_decision.resolved,
+                    ResolvedHostCachePlacement::Off
+                );
+                assert_eq!(
+                    super::super::prefix::Arenas::slots_for_decision(&a, &admitted.host_cache_decision),
+                    expected_slots,
+                    "mark_mib={mark_mib}: live Off fallback must keep identical mark_slots"
+                );
+                let cfg_off = super::super::scheduler::prefix_config_for(
+                    &a,
+                    &admitted,
+                    admitted.prefix_mark_slots,
+                )?;
+                assert_eq!(cfg_off.mark_slots, expected_slots);
+
+                // 2. Offline `cuteafd plan` parity with `native_mtp_layers = 3` (dSpark on).
+                let plan_opts = PlanOptions {
+                    vision: MediaMode::Off,
+                    audio: MediaMode::Off,
+                    placement: ExpertPlacement::from_spark_ranks(6),
+                    coordinator_gpu_budget_bytes: rtx_total as u64,
+                    inventory_host_memory: Some(host_overflow),
+                    layout: Some(LayoutOptions {
+                        host_memory: Some(host_overflow),
+                        rtx_bytes: vec![rtx_total as u64; 2],
+                        spark_rank_parts: vec![(120u64 << 30, 0); 6],
+                        spark_rank_bytes: vec![120u64 << 30; 6],
+                        host_cache_bytes: Some(quota_32g),
+                        host_cache_placement: HostCachePlacementMode::Auto,
+                        engram_placement: EngramPlacementMode::Auto,
+                        onboard: Some(OnboardSetting::Layers(0)),
+                        prefill_rows: 2048,
+                        prefill_waves: 2,
+                        prefill_lanes: 2,
+                        decode_lanes: 2,
+                        decode_rows: 64,
+                        context_tokens: 262_144,
+                        concurrency: 16,
+                        mimo_prefix_entries: 20,
+                        mimo_prefix_mark_bytes: (mark_mib as u64) << 20,
+                        expert_usage: true,
+                        native_mtp_layers: 3,
+                        physical_sms: Some(188),
+                        workspace_manifest: Some(manifest.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let report = run_plan(dir.path(), &plan_opts)?;
+                assert!(report.fits, "mark_mib={mark_mib}: {}", cuteafd_loader_plan::plan::render(&report));
+                assert_eq!(
+                    report.host_cache_placement.as_ref().map(|p| p.resolved),
+                    Some(ResolvedHostCachePlacement::Spark),
+                    "mark_mib={mark_mib}"
+                );
+                let mem = report.memory_layout.as_ref().context("PlanReport memory_layout")?;
+                assert!(
+                    mem.devices[0].items.iter().any(|item| {
+                        item.group == "target snapshot arenas" && item.bytes == expected_target_marks
+                    }),
+                    "mark_mib={mark_mib}: PlanReport GPU0 target snapshot arenas must charge {expected_slots} slots"
+                );
+                assert!(
+                    mem.devices[1].items.iter().any(|item| {
+                        item.group == "dSpark marks" && item.bytes == expected_draft_marks
+                    }),
+                    "mark_mib={mark_mib}: PlanReport GPU1 dSpark marks must charge {expected_slots} slots"
+                );
+            }
+            Ok(())
+        })?;
+
         Ok(())
     }
 }

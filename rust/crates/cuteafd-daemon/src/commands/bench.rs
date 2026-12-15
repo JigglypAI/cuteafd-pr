@@ -210,7 +210,7 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
         }
         let formats = cuteafd_core::spark_reply::requested();
         let (prefill, decode) = reply_settings(&mut context, formats);
-        transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform());
+        transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform().unwrap_or_default());
         if replies_resolve_at_capture(&context.command) { log_reply_formats(&prefill, &decode, formats); }
         cuteafd_bench::context::set(context);
     }

@@ -70,6 +70,10 @@ impl Exl3Codebook {
             (Self::Fitq, 4) => "fitq_t4",
             (Self::Fitq, 6) => "fitq_t6",
             (Self::Fitq, 8) => "fitq_plain8",
+            (Self::Fitq, FITQ_Q2K2) => "fitq_q2k2",
+            (Self::Fitq, FITQ_Q2K3) => "fitq_q2k3",
+            (Self::Fitq, FITQ_Q3K2) => "fitq_q3k2",
+            (Self::Fitq, FITQ_Q3K3) => "fitq_q3k3",
             _ => self.marker(),
         }
     }
@@ -144,11 +148,87 @@ pub const FITQ_T2P5: usize = 25;
 /// t2p5 (#631): t2p5 then t3, a uniform t2p5 checkpoint leaving t3 empty. One package
 /// (`exl3-<family>-k2p53-fitq`) decodes both; t2 beside t2p5 is refused.
 pub const FITQ_SYAV_T2P5_TIERS: [usize; 2] = [FITQ_T2P5, 3];
+/// The FITQ Q codes' width keys (#796): their code id 1000 + 10v + K for value function Qv at K
+/// bits per weight, which is also their `.fitq` marker. FITQp writes q3k2 / q3k3 at 2 / 3 bits,
+/// the Q2 codebook q2k2 / q2k3. Their tiles are 16 x K int16, the widths of t2 / t3, so the
+/// headers alone cannot name them: the storage map's code does ([`adopt_declared_codes`]).
+pub const FITQ_Q2K2: usize = 1022;
+pub const FITQ_Q2K3: usize = 1023;
+pub const FITQ_Q3K2: usize = 1032;
+pub const FITQ_Q3K3: usize = 1033;
+/// The routed-expert decoder tiers of a FITQ Q3 or Q2 checkpoint: one package decodes K2 and K3.
+pub const FITQ_Q3_TIERS: [usize; 2] = [FITQ_Q3K2, FITQ_Q3K3];
+pub const FITQ_Q2_TIERS: [usize; 2] = [FITQ_Q2K2, FITQ_Q2K3];
+
+/// Whether `bits` is a FITQ Q code's width key.
+pub const fn fitq_q(bits: usize) -> bool {
+    matches!(bits, FITQ_Q2K2 | FITQ_Q2K3 | FITQ_Q3K2 | FITQ_Q3K3)
+}
+
+/// The width key a FITQ storage code name selects (`fitq_q3k2` -> 1032), for the codes whose
+/// tile width is shared with another code; `None` otherwise.
+pub fn fitq_q_key(code: &str) -> Option<usize> {
+    match code {
+        "fitq_q2k2" => Some(FITQ_Q2K2),
+        "fitq_q2k3" => Some(FITQ_Q2K3),
+        "fitq_q3k2" => Some(FITQ_Q3K2),
+        "fitq_q3k3" => Some(FITQ_Q3K3),
+        _ => None,
+    }
+}
+
+/// The package file holding the parameters of its FITQ Q codes (the FITQ format's `codes.json`):
+/// `{"codes": [{"name", "code_id", "value", "K", "delta", "centre", "unit"}, ...]}`. A Q code's
+/// `unit` (its FP32 step) is data of the package that was encoded with it: no engine or kernel
+/// constant holds it (#802).
+pub const FITQ_CODES_JSON: &str = "codes.json";
+
+/// Bytes of the header in front of a FITQ Q tier's row-scale table (SparkInfer
+/// `fitq_q_bound_row_scales`): its last word holds the code's `fp32(unit) / 2`, which the routed
+/// kernels read 4 bytes before the table's first row. Other codes bind their table as is.
+pub const FITQ_Q_SROW_HEADER_BYTES: usize = 16;
+
+/// The row-scale header bytes of a `bits`-keyed tier: [`FITQ_Q_SROW_HEADER_BYTES`] for a Q code, else 0.
+pub const fn fitq_srow_header_bytes(bits: usize) -> usize {
+    if fitq_q(bits) { FITQ_Q_SROW_HEADER_BYTES } else { 0 }
+}
+
+/// The FP32 bits of each FITQ Q code's `fp32(unit) / 2` in a package's [`FITQ_CODES_JSON`], by
+/// width key: the word written into the header in front of the code's row-scale tables. Every Q
+/// entry must describe its code (code id, value function, K, delta and centre), appear once, and
+/// carry a unit whose halved FP32 value is positive and finite (as SparkInfer's
+/// `fitq_q_unit_factor` requires). Entries of other codes are ignored.
+pub fn fitq_q_unit_factors(file: &str, bytes: &[u8]) -> anyhow::Result<BTreeMap<usize, u32>> {
+    use anyhow::{bail, ensure, Context};
+    let document: Value = serde_json::from_slice(bytes).with_context(|| format!("decoding {file}"))?;
+    let codes = document.get("codes").and_then(Value::as_array)
+        .with_context(|| format!("{file} has no \"codes\" list"))?;
+    let mut factors = BTreeMap::new();
+    for entry in codes {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else { bail!("{file}: a code entry has no name") };
+        let Some(key) = fitq_q_key(name) else { continue };
+        // (value function v, delta): q = c + delta * f, centre = (15 v + delta) / 2.
+        let (v, delta) = match key { FITQ_Q2K2 => (2, 0), FITQ_Q2K3 => (2, 6), FITQ_Q3K2 => (3, 0), _ => (3, 8) };
+        let described = entry.get("code_id").and_then(Value::as_u64) == Some(key as u64)
+            && entry.get("value").and_then(Value::as_str) == Some(if v == 2 { "q2" } else { "q3" })
+            && entry.get("K").and_then(Value::as_u64) == Some((key % 10) as u64)
+            && entry.get("delta").and_then(Value::as_u64) == Some(delta)
+            && entry.get("centre").and_then(Value::as_f64) == Some((15 * v + delta) as f64 / 2.0);
+        ensure!(described, "{file}: the entry of {name} does not describe code {key}");
+        let unit = entry.get("unit").and_then(Value::as_f64)
+            .with_context(|| format!("{file}: {name} has no numeric unit"))?;
+        let half = unit as f32 * 0.5;
+        ensure!(half.is_finite() && half > 0.0,
+            "{file}: {name} unit {unit} has no positive finite FP32 factor unit / 2 (got {half:e})");
+        ensure!(factors.insert(key, half.to_bits()).is_none(), "{file} has more than one entry for {name}");
+    }
+    Ok(factors)
+}
 
 /// The int16 values per 16x16 trellis tile of a `bits`-keyed module (the trellis's last
 /// dimension, 16 x its bits per weight): 40 for FITQ t2p5, `16 * bits` otherwise.
 pub const fn trellis_width(bits: usize) -> usize {
-    if bits == FITQ_T2P5 { 40 } else { 16 * bits }
+    if bits == FITQ_T2P5 { 40 } else if fitq_q(bits) { 16 * (bits % 10) } else { 16 * bits }
 }
 
 /// The stored bytes of one 16x16 trellis tile of a `bits`-keyed module.
@@ -165,20 +245,29 @@ pub fn bits_per_weight(bits: usize) -> f64 {
     trellis_width(bits) as f64 / 16.0
 }
 
-/// A width key as a package and label tag: `2p5` for FITQ t2p5, the integer otherwise.
+/// A width key as a package and label tag: `2p5` for FITQ t2p5, `q3k2` for a FITQ Q code, the
+/// integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
-    if bits == FITQ_T2P5 { "2p5".into() } else { bits.to_string() }
+    if bits == FITQ_T2P5 { "2p5".into() } else if fitq_q(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
+    else { bits.to_string() }
 }
 
 /// Whether a JSON `bits_per_weight` (or base `bits`) declares the width key `bits`: the
 /// integer K for integer codes, the number 2.5 for FITQ t2p5 only.
 pub fn declares_bits(value: &Value, bits: usize) -> bool {
-    if bits == FITQ_T2P5 { value.as_f64() == Some(bits_per_weight(bits)) } else { value.as_u64() == Some(bits as u64) }
+    if bits == FITQ_T2P5 { value.as_f64() == Some(bits_per_weight(bits)) }
+    else if fitq_q(bits) { value.as_u64() == Some((bits % 10) as u64) }
+    else { value.as_u64() == Some(bits as u64) }
 }
 
-/// The decoder-tier tag of a package name: `23`, `46`, or `2p53` for FITQ t2p5 + t3.
+/// The decoder-tier tag of a package name: `23`, `46`, `2p53` for FITQ t2p5 + t3, and `23q3` /
+/// `23q2` for the FITQ Q3 / Q2 pairs.
 pub fn tier_tag(tiers: &[usize]) -> String {
-    tiers.iter().map(|&bits| bits_tag(bits)).collect()
+    match tiers {
+        [FITQ_Q3K2, FITQ_Q3K3] => "23q3".into(),
+        [FITQ_Q2K2, FITQ_Q2K3] => "23q2".into(),
+        _ => tiers.iter().map(|&bits| bits_tag(bits)).collect(),
+    }
 }
 
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
@@ -414,7 +503,7 @@ pub fn parse_routed_storage_metadata(path: &std::path::Path, bytes: &[u8],
 fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
     derived: Option<&Exl3StorageMap>, routed_only: bool) -> anyhow::Result<Value> {
     use anyhow::{ensure, Context};
-    use serde::de::{IgnoredAny, MapAccess, Visitor, Error};
+    use serde::de::{MapAccess, Visitor, Error};
     // Missing optional fields are allowed, but explicit null still needs validation.
     fn present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
     where D: serde::Deserializer<'de>, T: serde::Deserialize<'de> {
@@ -436,16 +525,23 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
         #[serde(default, deserialize_with = "present")] codebook: Option<Value>,
         #[serde(default)] stored_tensors: Option<std::collections::HashMap<String, StoredTensor>>,
     }
-    struct Storage(std::collections::HashMap<String, StorageEntry>);
-    impl<'de> serde::Deserialize<'de> for Storage {
+    /// An entry of the metadata-only pass (no headers to check): its code name, every other field skipped
+    /// without being built.
+    #[derive(serde::Deserialize)]
+    struct CodeEntry { #[serde(default, deserialize_with = "present")] codebook: Option<Value> }
+    trait Coded { fn codebook(&self) -> Option<&Value>; }
+    impl Coded for StorageEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
+    impl Coded for CodeEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
+    struct Storage<E>(std::collections::HashMap<String, E>);
+    impl<'de, E: serde::Deserialize<'de>> serde::Deserialize<'de> for Storage<E> {
         fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-            struct Entries;
-            impl<'de> Visitor<'de> for Entries {
-                type Value = Storage;
+            struct Entries<E>(std::marker::PhantomData<E>);
+            impl<'de, E: serde::Deserialize<'de>> Visitor<'de> for Entries<E> {
+                type Value = Storage<E>;
                 fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("EXL3 tensor_storage map") }
-                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Storage, M::Error> {
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Storage<E>, M::Error> {
                     let mut entries = std::collections::HashMap::new();
-                    while let Some((name, entry)) = map.next_entry::<String, StorageEntry>()? {
+                    while let Some((name, entry)) = map.next_entry::<String, E>()? {
                         if entries.insert(name.clone(), entry).is_some() {
                             return Err(M::Error::custom(format!("duplicate EXL3 module {name}")));
                         }
@@ -453,10 +549,21 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                     Ok(Storage(entries))
                 }
             }
-            de.deserialize_map(Entries)
+            de.deserialize_map(Entries(std::marker::PhantomData))
         }
     }
-    fn check_storage(file: &str, storage: Storage, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
+    /// The FITQ Q codes the map names (module -> code name): the headers cannot tell them from t2 / t3.
+    fn q_codes<E: Coded>(storage: &Storage<E>) -> serde_json::Map<String, Value> {
+        storage.0.iter().filter_map(|(name, entry)| entry.codebook().and_then(Value::as_str)
+            .filter(|code| fitq_q_key(code).is_some())
+            .map(|code| (name.clone(), serde_json::json!({"codebook": code})))).collect()
+    }
+    /// `tensor_storage` as the parsed metadata keeps it: `true`, or the FITQ Q codes it names
+    /// ([`adopt_declared_codes`]).
+    fn kept(codes: serde_json::Map<String, Value>) -> Value {
+        if codes.is_empty() { Value::Bool(true) } else { Value::Object(codes) }
+    }
+    fn check_storage(file: &str, storage: Storage<StorageEntry>, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
         ensure!(!storage.0.is_empty(), "tensor_storage missing or empty");
         let actual: std::collections::HashMap<&str, &Exl3Module> = derived.iter().map(|(name, module)| (name.as_str(), module)).collect();
         let mut seen = std::collections::HashSet::with_capacity(actual.len());
@@ -517,10 +624,14 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                     if storage { return Err(M::Error::custom("duplicate tensor_storage")); }
                     storage = true;
                     if let Some(derived) = self.derived {
-                        let storage = map.next_value::<Storage>()?;
+                        let storage = map.next_value::<Storage<StorageEntry>>()?;
+                        let codes = q_codes(&storage);
                         check_storage(self.file, storage, derived, self.routed_only).map_err(M::Error::custom)?;
-                        fields.insert(key, Value::Bool(true));
-                    } else { map.next_value::<IgnoredAny>()?; }
+                        fields.insert(key, kept(codes));
+                    } else {
+                        let codes = q_codes(&map.next_value::<Storage<CodeEntry>>()?);
+                        if !codes.is_empty() { fields.insert(key, kept(codes)); }
+                    }
                 } else {
                     let value = map.next_value()?;
                     if fields.insert(key.clone(), value).is_some() {
@@ -626,6 +737,10 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
             return Err(map_error(module, "declared multiplier disagrees with header codebook marker".into()));
         }
         check_entry_code(&parsed, entry.get("codebook")).map_err(|reason| map_error(module, reason))?;
+        let mut parsed = parsed;
+        if let Some(key) = entry.get("codebook").and_then(Value::as_str).and_then(fitq_q_key) {
+            parsed.bits = key;
+        }
         if !entry.get("bits_per_weight").is_some_and(|value| declares_bits(value, parsed.bits)) {
             return Err(map_error(module, format!("bits_per_weight {} but its trellis is K{}",
                 entry.get("bits_per_weight").unwrap_or(&Value::Null), bits_tag(parsed.bits))));
@@ -637,18 +752,40 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
 
 /// A storage entry's `codebook` names the module's code: GPTQModel writes it
 /// for FITQ only (`fitq_t2`, `fitq_t2p5`, `fitq_t3`, `fitq_t4`, `fitq_t6`, `fitq_plain8`,
-/// from the width), and a
+/// or a Q code `fitq_q2k2` ... `fitq_q3k3` at the t2 / t3 widths), and a
 /// FITQ entry must carry it.
 fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
     let code = module.codebook.native_name(module.bits);
     match (module.codebook, declared) {
         (Exl3Codebook::Fitq, Some(value)) if value.as_str() == Some(code) => Ok(()),
+        // A Q code shares t2 / t3's tile width: headers derive the width, the map names the code.
+        (Exl3Codebook::Fitq, Some(value)) if value.as_str().and_then(fitq_q_key)
+            .is_some_and(|key| !fitq_q(module.bits) && trellis_width(key) == trellis_width(module.bits)) => Ok(()),
         (Exl3Codebook::Fitq, Some(value)) => Err(format!("storage codebook {value} disagrees with the K{} FITQ headers ({code})", bits_tag(module.bits))),
         (Exl3Codebook::Fitq, None) => Err(format!("FITQ storage entry lacks its code (codebook {code})")),
         (_, Some(value)) => Err(format!("storage codebook {value} on a {} module (only FITQ entries name a code)",
             module.codebook.marker().to_ascii_uppercase())),
         (_, None) => Ok(()),
     }
+}
+
+/// Moves FITQ modules whose storage entry names a Q code onto that code's width key: the headers
+/// derive 32 / 48 int16 tiles as t2 / t3, which the Q codes share. `metadata` is the parsed
+/// quantization metadata (its `tensor_storage`); a module without an entry keeps its header key.
+/// A Q code decodes in the routed-expert kernels only.
+pub fn adopt_declared_codes(derived: &mut Exl3StorageMap, metadata: &Value) -> anyhow::Result<()> {
+    let Some(storage) = metadata.get("tensor_storage").and_then(Value::as_object) else { return Ok(()) };
+    for (name, module) in derived.iter_mut() {
+        let Some(key) = storage.get(name).and_then(|entry| entry.get("codebook")).and_then(Value::as_str)
+            .and_then(fitq_q_key) else { continue };
+        anyhow::ensure!(module.codebook == Exl3Codebook::Fitq && trellis_width(key) == trellis_width(module.bits),
+            "{name}: storage code {} on a K{} {} module", bits_tag(key), bits_tag(module.bits), module.codebook.marker());
+        anyhow::ensure!(super::exl3_contract::routed(name),
+            "{name}: EXL3 FITQ code {} outside routed experts (the Q codes decode in the routed-expert kernels)",
+            bits_tag(key));
+        module.bits = key;
+    }
+    Ok(())
 }
 
 fn describe_module(module: &Exl3Module) -> String {
@@ -677,7 +814,11 @@ pub fn verify_storage_map(
         let Some(actual) = derived.get(module) else {
             return Err(mismatch(module, "the map lists this module; the checkpoint has no such EXL3 tensors".into()));
         };
-        if entry != actual {
+        // A declared Q code on a header-derived t2 / t3 module of the same width is the same module.
+        let same = entry == actual || (fitq_q(entry.bits) && !fitq_q(actual.bits)
+            && trellis_width(entry.bits) == trellis_width(actual.bits)
+            && Exl3Module { bits: actual.bits, ..entry.clone() } == *actual);
+        if !same {
             return Err(mismatch(module, format!("map {}, headers {}", describe_module(entry), describe_module(actual))));
         }
     }
@@ -1069,6 +1210,92 @@ mod tests {
             assert_eq!(tensor, &format!("{stem}.fitq"), "{error}");
             assert!(error.to_string().contains("K2p5 outside routed experts"), "{error}");
         }
+    }
+
+    /// The FITQ Q codes (#796) share the t2 / t3 tile widths, so the headers derive them as t2 / t3;
+    /// the storage map names the code, the parsed metadata keeps it, and the routed module adopts
+    /// its width key (1032 ...). A Q name on another width, codebook or outside routed experts
+    /// fails closed, and the declared code is never guessed from the width.
+    #[test]
+    fn fitq_q_codes_come_from_the_storage_map_on_routed_t2_t3_modules() {
+        let stem = "model.layers.0.mlp.experts.7.down_proj";
+        for (key, code, k) in [(FITQ_Q3K2, "fitq_q3k2", 2), (FITQ_Q3K3, "fitq_q3k3", 3),
+            (FITQ_Q2K2, "fitq_q2k2", 2), (FITQ_Q2K3, "fitq_q2k3", 3)] {
+            assert_eq!((fitq_q_key(code), Exl3Codebook::Fitq.native_name(key)), (Some(key), code));
+            assert_eq!((trellis_width(key), trellis_width(k)), (16 * k, 16 * k));
+            assert!(declares_bits(&serde_json::json!(k), key) && !declares_bits(&serde_json::json!(key), key));
+            let mut map = derive_storage_map(&fitq_projection(stem, 256, 512, k)).unwrap();
+            assert_eq!(map[stem].bits, k, "the headers cannot tell {code} from t{k}");
+            let entry = serde_json::json!({"quant_format": "exl3", "bits_per_weight": k, "codebook": code,
+                "stored_tensors": {
+                    format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [32, 16, 16 * k]},
+                    format!("{stem}.suh"): {"torch_dtype": "float16", "shape": [512]},
+                    format!("{stem}.svh"): {"torch_dtype": "float16", "shape": [256]},
+                    format!("{stem}.fitq"): {"torch_dtype": "int32", "shape": []},
+                    format!("{stem}.fitq_srow"): {"torch_dtype": "float16", "shape": [256]}}});
+            let document = serde_json::to_vec(&serde_json::json!({"bits": k, "tensor_storage": {stem: entry.clone()}})).unwrap();
+            let path = std::path::Path::new("quantize_config.json");
+            for derived in [None, Some(&map)] {
+                let parsed = parse_storage_metadata(path, &document, derived).unwrap();
+                assert_eq!(parsed["tensor_storage"], serde_json::json!({stem: {"codebook": code}}));
+            }
+            let parsed = parse_storage_metadata(path, &document, Some(&map)).unwrap();
+            adopt_declared_codes(&mut map, &parsed).unwrap();
+            assert_eq!(map[stem].bits, key);
+            assert_eq!(parse_storage_map("quantize_config.json", &serde_json::json!({stem: entry})).unwrap()[stem].bits, key);
+        }
+        assert_eq!((bits_tag(FITQ_Q3K2), tier_tag(&FITQ_Q3_TIERS), tier_tag(&FITQ_Q2_TIERS)),
+            ("q3k2".to_owned(), "23q3".to_owned(), "23q2".to_owned()));
+        assert_eq!(Exl3Codebook::Fitq.package_name("qwen4moe", &FITQ_Q3_TIERS), "exl3-qwen4moe-k23q3-fitq");
+        // A Q name on the other width or on an MCG module fails closed.
+        let declared = |code: &str| serde_json::json!({"tensor_storage": {stem: {"codebook": code}}});
+        let mut t2 = derive_storage_map(&fitq_projection(stem, 256, 512, 2)).unwrap();
+        assert!(adopt_declared_codes(&mut t2, &declared("fitq_q3k3")).unwrap_err().to_string().contains("storage code q3k3 on a K2"));
+        let mut mcg = derive_storage_map(&projection(stem, 256, 512, 2, &[])).unwrap();
+        assert!(adopt_declared_codes(&mut mcg, &declared("fitq_q3k2")).is_err());
+        // Outside routed experts.
+        let dense = "model.layers.0.mlp.down_proj";
+        let mut core = BTreeMap::from([(dense.to_owned(), t2[stem].clone())]);
+        let error = adopt_declared_codes(&mut core, &serde_json::json!({"tensor_storage": {dense: {"codebook": "fitq_q3k2"}}}))
+            .unwrap_err();
+        assert!(error.to_string().contains("outside routed experts"), "{error}");
+        // SyAv and split names leave the derived width alone.
+        adopt_declared_codes(&mut t2, &declared("fitq_t2")).unwrap();
+        assert_eq!(t2[stem].bits, 2);
+    }
+
+    /// #802: `codes.json` gives each Q code's `fp32(unit) / 2`. The entry must describe its code, once,
+    /// and the halved FP32 unit must stay positive and finite; other codes' entries are ignored.
+    #[test]
+    fn fitq_q_unit_factors_read_codes_json_and_refuse_bad_entries() {
+        let entry = || serde_json::json!({"name": "fitq_q3k3", "code_id": 1033, "value": "q3", "K": 3, "delta": 8,
+            "centre": 26.5, "unit": 0.11967027932405472});
+        let read = |codes: Value| fitq_q_unit_factors("codes.json",
+            &serde_json::to_vec(&serde_json::json!({"codes": codes})).unwrap()).map_err(|e| format!("{e:#}"));
+        let pinned = serde_json::json!([{"name": "fitq_q2k2", "code_id": 1022, "value": "q2", "K": 2, "delta": 0, "centre": 15.0, "unit": 0.16897252202033997},
+            {"name": "fitq_q2k3", "code_id": 1023, "value": "q2", "K": 3, "delta": 6, "centre": 18.0, "unit": 0.15669238567352295},
+            {"name": "fitq_q3k2", "code_id": 1032, "value": "q3", "K": 2, "delta": 0, "centre": 22.5, "unit": 0.1328258514404297},
+            entry(), {"name": "fitq_t4", "unit": 1.0}]);
+        // Half of the quantizer's fp32 units 0x3E2D0722, 0x3E2073F8, 0x3E080380, 0x3DF515B1.
+        assert_eq!(read(pinned).unwrap(), BTreeMap::from([(FITQ_Q2K2, 0x3DAD_0722), (FITQ_Q2K3, 0x3DA0_73F8),
+            (FITQ_Q3K2, 0x3D88_0380), (FITQ_Q3K3, 0x3D75_15B1)]));
+        for (field, bad) in [("code_id", 1032.into()), ("value", "q2".into()), ("K", 2.into()), ("delta", 0.into()),
+            ("centre", 22.5.into())] {
+            let mut wrong = entry();
+            wrong[field] = bad;
+            assert!(read(serde_json::json!([wrong])).unwrap_err().contains("does not describe code 1033"), "{field}");
+        }
+        // 2^-149 halves to zero and 1e39 overflows FP32.
+        for bad in [0.0, -0.1, f64::from(f32::from_bits(1)), 1e39] {
+            let mut wrong = entry();
+            wrong["unit"] = bad.into();
+            assert!(read(serde_json::json!([wrong])).unwrap_err().contains("no positive finite FP32 factor"), "{bad}");
+        }
+        let mut missing = entry();
+        missing.as_object_mut().unwrap().remove("unit");
+        assert!(read(serde_json::json!([missing])).unwrap_err().contains("has no numeric unit"));
+        assert!(read(serde_json::json!([entry(), entry()])).unwrap_err().contains("more than one entry"));
+        assert!(fitq_q_unit_factors("codes.json", b"{}").unwrap_err().to_string().contains("no \"codes\" list"));
     }
 
     fn gptqmodel_entry(stem: &str, bits: usize, k: usize, n: usize, mcg: Value) -> Value {

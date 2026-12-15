@@ -563,6 +563,9 @@ mod tests {
                             assert_eq!(attention[layer], unit);
                             attention[layer] += 1;
                         }
+                        Step::Local { unit, .. } | Step::Send { unit, .. }
+                            if pending.iter().any(|&(_, sent): &(usize, usize)| units[sent].slot == units[unit].slot) =>
+                            panic!("unit {unit} rewrites `wire` while its lane's wave is sent from it"),
                         Step::Send { layer, unit } => {
                             assert_eq!(routes[layer], FfnRoute::Spark);
                             pending.push_back((layer, unit));

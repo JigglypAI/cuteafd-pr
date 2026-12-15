@@ -794,6 +794,47 @@ pub fn uses_host_off_prefix_marks(
         )
 }
 
+/// Resolves the V4.1 device prefix mark slot count for a `HOST_CACHE_PLACEMENT` decision.
+///
+/// - `entries == 0` always yields `0`.
+/// - When the host tier is disabled (`!host_enabled`), yields the plain host-off slot count
+///   (`mark_slots_with_host(..., false)`).
+/// - Explicit `local`/`spark` and `auto -> local` keep the host-tier staging count
+///   (`HOST_MARK_STAGING_SLOTS = 2`).
+/// - `auto -> spark` (and `auto -> off` after live Spark KV attach fallback) reserves the
+///   host-off slot count clamped to at least the host-enabled base staging count (`2`), so
+///   admission, planner, runtime arenas, and `PrefixCache` stay identical even at tiny
+///   `PREFIX_CACHE_MARK_MIB` budgets (`<= 5` MiB) and never starve the active Spark host tier
+///   of its 2 staging slots.
+pub fn prefix_mark_slots_for_decision(
+    lanes: u64,
+    entries: u64,
+    mark_bytes: u64,
+    budget_bytes: u64,
+    host_enabled: bool,
+    decision: &cuteafd_core::remote_arena::HostCachePlacementDecision,
+) -> u64 {
+    let base = cuteafd_core::prefix::mark_slots_with_host(
+        lanes,
+        entries,
+        mark_bytes,
+        budget_bytes,
+        host_enabled,
+    );
+    if host_enabled && uses_host_off_prefix_marks(decision) {
+        let host_off = cuteafd_core::prefix::mark_slots_with_host(
+            lanes,
+            entries,
+            mark_bytes,
+            budget_bytes,
+            false,
+        );
+        host_off.max(base)
+    } else {
+        base
+    }
+}
+
 /// Upgrades ready-resident target snapshot arena (`GPU0`), TP2 dSpark load-phase coexistence
 /// (`GPU0` `"dSpark TP2 load phase"`), and optional `DraftInventory.marks` (`GPU ranks - 1`) from
 /// `base_slots` to `target_slots` when `target_slots > base_slots`.
@@ -6353,5 +6394,74 @@ mod measured_adoption_tests {
         );
 
         Ok(())
+    }
+
+    /// Review #3053 Nits 1–2: `prefix_mark_slots_for_decision` clamps `auto -> spark` (and live
+    /// `auto -> off` fallback) to at least `HOST_MARK_STAGING_SLOTS` (2) even at tiny
+    /// `PREFIX_CACHE_MARK_MIB` budgets (`0`/`1`/`4`/`5` MiB with ~2.9 MiB dSpark marks), while
+    /// preserving `0` when `entries == 0`, unclamped host-off counts when `HOST_CACHE_BYTES=0`,
+    /// and `2` staging marks for explicit `local`/`spark` and `auto -> local`.
+    #[test]
+    fn prefix_mark_slots_for_decision_clamps_tiny_budgets_under_auto_spark() {
+        use cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS;
+        use cuteafd_core::remote_arena::{
+            HostCachePlacementDecision, HostCachePlacementMode, ResolvedHostCachePlacement,
+        };
+
+        let decision = |requested, resolved| HostCachePlacementDecision {
+            requested,
+            resolved,
+            reason: String::new(),
+        };
+        let auto_spark = decision(HostCachePlacementMode::Auto, ResolvedHostCachePlacement::Spark);
+        let auto_off = decision(HostCachePlacementMode::Auto, ResolvedHostCachePlacement::Off);
+        let auto_local = decision(HostCachePlacementMode::Auto, ResolvedHostCachePlacement::Local);
+        let explicit_spark =
+            decision(HostCachePlacementMode::Spark, ResolvedHostCachePlacement::Spark);
+        let explicit_local =
+            decision(HostCachePlacementMode::Local, ResolvedHostCachePlacement::Local);
+
+        let dspark_mark = super::super::resident::prefix_mark_bytes(true);
+        let no_dspark_mark = super::super::resident::prefix_mark_bytes(false);
+        assert_eq!(dspark_mark, 2_922_816);
+        assert_eq!(no_dspark_mark, 2_720_064);
+
+        for mark_bytes in [dspark_mark, no_dspark_mark] {
+            for (mib, expected_auto_spark, expected_host_off) in [
+                (0u64, 2u64, 0u64),
+                (1, 2, 0),
+                (4, 2, 1),
+                (5, 2, 1),
+                (6, 2, 2),
+                (9, 3, 3),
+                (2048, 42, 42),
+            ] {
+                let budget = mib << 20;
+                for d in [&auto_spark, &auto_off] {
+                    assert_eq!(
+                        prefix_mark_slots_for_decision(16, 20, mark_bytes, budget, true, d),
+                        expected_auto_spark,
+                        "mark_bytes={mark_bytes} mib={mib} decision={d:?}"
+                    );
+                    assert_eq!(
+                        prefix_mark_slots_for_decision(16, 0, mark_bytes, budget, true, d),
+                        0,
+                        "entries=0 must always yield 0 slots"
+                    );
+                }
+                for d in [&auto_local, &explicit_spark, &explicit_local] {
+                    assert_eq!(
+                        prefix_mark_slots_for_decision(16, 20, mark_bytes, budget, true, d),
+                        HOST_MARK_STAGING_SLOTS,
+                        "mark_bytes={mark_bytes} mib={mib} decision={d:?}"
+                    );
+                }
+                assert_eq!(
+                    prefix_mark_slots_for_decision(16, 20, mark_bytes, budget, false, &auto_local),
+                    expected_host_off,
+                    "host-off must stay unclamped for mark_bytes={mark_bytes} mib={mib}"
+                );
+            }
+        }
     }
 }

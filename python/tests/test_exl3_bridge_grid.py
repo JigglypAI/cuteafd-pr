@@ -1,14 +1,15 @@
 """Compile the generated bridge against CPU-only CUDA stubs; no GPU access."""
 import ctypes as ct
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 TOOL = Path(__file__).resolve().parents[1] / 'tools/aot/export_b12x_exl3_aot.py'
@@ -20,6 +21,53 @@ def exporter():
     with patch.dict(sys.modules, {'_pinned_sparkinfer': ModuleType('_pinned_sparkinfer')}):
         spec.loader.exec_module(module)
     return module
+
+
+class FitqQExportTests(unittest.TestCase):
+    def test_q_prefill_refuses_unsafe_rotations_targets_and_miscompiled_decoders(self):
+        # Exercise export() itself. Stop at the compiler boundary without a GPU or AOT build.
+        tool = exporter()
+        tool._pinned_sparkinfer = Mock()
+        props = SimpleNamespace(major=12, minor=0, multi_processor_count=1, shared_memory_per_block_optin=1)
+        compile_core = Mock()
+        modules = {
+            'torch': SimpleNamespace(cuda=SimpleNamespace(get_device_properties=lambda _: props), int32='int32'),
+            'b12x.moe._shared.kernels.w4a16.host': SimpleNamespace(route_pack_capacity=lambda *a, **kw: (0, a[0])),
+            'b12x.moe._shared.kernels.w4a16.mixed_trellis': SimpleNamespace(
+                EXL3_AOT_MAX_SMS={(12, 0): 1}, compile_mixed_trellis=compile_core, make_mixed_trellis_buffers=None),
+            'b12x.moe.fused_moe._impl': SimpleNamespace(
+                _projection_mixed_direct_topk_routes=lambda *a, **kw: False,
+                _projection_mixed_tile_config=lambda *a, **kw: None),
+        }
+        with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, modules), patch.dict(os.environ):
+            for bits in ((1022, 1023), (1032, 1033)):
+                args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8',
+                            intermediate=512, experts=256, hidden=2048, topk=8, output_dtype='fp32',
+                            capacity=256, route_block=64, routing='packed', swiglu_limit=None,
+                            warp_specialized=True, broadcast_suh=True)
+                compile_core.reset_mock()
+                for change, error in [
+                        (dict(shared_fc1_rotation=True), 'separate FC1 rows'),
+                        (dict(broadcast_suh=False), 'separate FC1 rows'),
+                        (dict(row_addresses=True), 'without row addresses'),
+                        (dict(activations='a16', broadcast_suh=False), 'cooperative A16'),
+                        (dict(capacity=128), 'coordinator prefill'),
+                        (dict(output_dtype='bf16'), 'coordinator prefill'),
+                        (dict(route_block=32), 'coordinator prefill')]:
+                    with self.subTest(bits=bits, change=change), self.assertRaisesRegex(ValueError, error):
+                        tool.export(**{**args, **change})
+                with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'requires SM120'):
+                    tool.export(**args)
+                compile_core.assert_not_called()
+                codes = ('fitq_q2k2', 'fitq_q2k3') if bits[0] == 1022 else ('fitq_q3k2', 'fitq_q3k3')
+                for compiled, broadcast, shared in [(codes[::-1], True, False), (codes, False, False),
+                                                     (codes, True, True)]:
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=broadcast,
+                                                                fitq_ws_a8_shared_rotation=shared)
+                    with self.assertRaisesRegex(ValueError, 'compiler did not bind'):
+                        tool.export(**{**args, 'intermediate': 128})
+                self.assertEqual(compile_core.call_count, 3)
+                self.assertFalse(args['output'].exists())
 
 
 @unittest.skipUnless(shutil.which('c++'), 'requires a host C++ compiler')

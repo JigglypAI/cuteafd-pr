@@ -1361,6 +1361,9 @@ impl<'a> StepPlan<'_, 'a> {
             }).transpose()?,
             sum: bytes.sum.map(|b| alloc(b)).transpose()?,
             streams: [alloc(bytes.streams)?, alloc(bytes.streams)?],
+            // Between larger planes, never at the arena's end: the Sparks' sessions register the
+            // host pages that hold this plane, and those must lie inside the allocation.
+            wire: alloc(bytes.wire)?,
             post: alloc(bytes.post)?,
             comb: alloc(bytes.comb)?,
             x: alloc(bytes.x)?,
@@ -1380,7 +1383,6 @@ impl<'a> StepPlan<'_, 'a> {
             router_logits: alloc(bytes.router_logits)?,
             route_ids: alloc(bytes.route_ids)?,
             route_weights: alloc(bytes.route_weights)?,
-            wire: alloc(bytes.wire)?,
             step_header: bytes.step_header.map(|b| alloc(b)).transpose()?,
             temps,
         })
@@ -5516,7 +5518,8 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Layer `index`'s wave on the link's exchange: routes and wire rows copy
-    /// into the wave slot's pinned staging on the stream, then the shared
+    /// into the wave slot's pinned staging on the stream (FP8 prefill rows stay
+    /// in the lane's `wire` plane and are sent from there), then the shared
     /// expert (`shared`) queues behind them and runs while the worker posts
     /// and the ranks compute. This thread never waits for the GPU. Complete
     /// with [`Self::spark_land`].
@@ -5544,21 +5547,35 @@ impl<'a> GlmfEngine<'a> {
         let ids = crate::shared::prefix::view(w.route_ids.buffer, route_offset, route_bytes)?;
         let weights = crate::shared::prefix::view(w.route_weights.buffer, route_offset, route_bytes)?;
         let wire = crate::shared::prefix::view(if bf16 { w.x.buffer } else { w.wire.buffer }, wire_offset, wire_bytes)?;
+        let payload = exchange.compact_payload(t);
+        let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
+            let mut request = spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)?;
+            if let Some(origins) = origins { origins.apply(&mut request)?; }
+            if audit {
+                let counts = audit_route_counts(&request.routes);
+                tracing::info!(layer = index, rows = t, distinct = counts.len(),
+                    max_routes = counts.values().max().copied().unwrap_or(0),
+                    histogram = %serde_json::to_string(&counts)?, "GLM Flash split audit routes");
+            }
+            Ok(request)
+        });
         // SAFETY: ids, weights and wire rows hold this layer's `first..first + t` rows in
-        // stream order; the copies read them before later stream work.
+        // stream order; the copies read them before later stream work. A prefill wave is sent
+        // from its lane's whole `wire` plane in place: only this lane's next `moe_front`
+        // rewrites it, on this stream behind the wave's `Landed` wait. After a failure or
+        // cancellation the terminal-owned link only marks itself failed and the waits are
+        // released, so that rewrite may meet a SEND that is still queued; the Sparks then get
+        // undefined rows and the failed submission discards every result. The lane is freed
+        // only after `shutdown_submission` destroyed the link's queue pairs; a teardown that
+        // cannot keeps the storage (`Retained`) or aborts the process.
         let ticket = unsafe {
-            exchange.send(t, exchange.compact_payload(t), layout, [ids, weights, wire],
-                self.stream, combined_reply, Box::new(move |routes, wire| {
-                    let mut request = spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)?;
-                    if let Some(origins) = origins { origins.apply(&mut request)?; }
-                    if audit {
-                        let counts = audit_route_counts(&request.routes);
-                        tracing::info!(layer = index, rows = t, distinct = counts.len(),
-                            max_routes = counts.values().max().copied().unwrap_or(0),
-                            histogram = %serde_json::to_string(&counts)?, "GLM Flash split audit routes");
-                    }
-                    Ok(request)
-                }))?
+            if decode || bf16 {
+                exchange.send(t, payload, layout, [ids, weights, wire], self.stream, combined_reply, build)?
+            } else {
+                ensure!(first == 0, "a GLM Flash prefill wave starts at its lane's first row");
+                exchange.send_in_place(t, payload, layout, [ids, weights, w.wire.buffer], self.stream,
+                    combined_reply, build)?
+            }
         };
         shared()?;
         Ok(ticket)
@@ -5981,6 +5998,47 @@ mod prefill_lane_tests {
             < glmf_lane_bytes(&cfg, 4096, false, &shape).device_bytes());
         // Scoring drains the same bounded temporaries used by ordinary prefill.
         assert_eq!(glmf_step_workspaces(&cfg, 2, 4096, 64, &shape, decode, prefill).device_bytes(), shared);
+    }
+
+    /// A link session registers the host pages that hold a lane's `wire` plane and refuses a
+    /// range past the allocation, whatever the lane's rows, count and table sizes.
+    #[test]
+    fn every_lanes_wire_plane_lies_inside_the_arenas_whole_host_pages() -> anyhow::Result<()> {
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
+        use cuteafd_loader_glm5_flash::serving_capacity::{glmf_table_pages, GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape};
+        use serde_json::json;
+        const PAGE: usize = 4096;
+        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(8))?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        let entries: Vec<_> = ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096",
+            "sparse_mla_prefill_m4096", "o_m4096", "ffn_i2048_m4096", "ffn_i12288_m4096", "index_producer_m4096",
+            "index_topk_prefill_m4096"].iter().map(|name| json!({"name": format!("glmf_{name}"), "capacity_rows": 4096,
+                "geometry": {}, "pointers": [], "scalars": [], "scratch_bytes_at_capacity": {}})).collect();
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"families": {}, "programs": entries}))?;
+        for context in [8192, 32768, 1 << 20] {
+            let (table_pages, table_pool_pages) = glmf_table_pages(context);
+            let plan = super::StepPlan { library: &library, programs: &programs, cfg: &cfg,
+                scratch: GlmfScratchOptions::default(), native: GlmfCoreScratch::default(), native_head: true,
+                target_head: Default::default(), decode_rows: super::DECODE_ROWS, shared_records: 0,
+                shape: GlmfStepShape { lead: true, split: false, tp2_experts: false, local_experts: false, spark: true,
+                    partial_bytes: 2, output_shard: false, table_pages, table_pool_pages } };
+            for rows in [1, 100, 256, 1376] {
+                for lanes in 1..=MAX_PREFILL_WAVES {
+                    for (lane, w) in plan.slots(0, rows, lanes)?.iter().enumerate() {
+                        let arena = w.wire._owner.buffer;
+                        let start = w.wire.buffer.ptr as usize - arena.ptr as usize;
+                        assert!(w.wire.buffer.bytes >= rows * (cfg.hidden + cfg.hidden / 32));
+                        // The arena itself starts on a page: it is far above the allocator's small sizes.
+                        assert!((start + w.wire.buffer.bytes).next_multiple_of(PAGE) <= arena.bytes,
+                            "lane {lane} of {lanes}, {rows} rows, context {context}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

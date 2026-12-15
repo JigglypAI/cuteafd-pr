@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn release_builds_cannot_enable_dev_fault_hooks() {
         let manifest = include_str!("../../Cargo.toml");
-        assert!(manifest.contains("dev-fault-hooks = [\"cuteafd-loader/dev-fault-hooks\"]"));
+        assert!(manifest.contains("dev-fault-hooks = [\"cuteafd-loader-placement/dev-fault-hooks\"]"));
         let default = manifest.split_once("[features]").unwrap().1.split_once("\n[").unwrap().0;
         assert!(!default.contains("default ="), "no default features may arm fault hooks");
         let release = include_str!("../../../../../scripts/build/build-release-artifacts.sh");

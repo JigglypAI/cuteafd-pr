@@ -504,6 +504,11 @@ pub fn prepared_spark_link(
     let (row_bytes, _) = intake(cfg, prefill, policy, decode_rows, spark_ranks)?;
     let rows = prefill.unit_rows;
     let waves = usize::try_from(prefill.waves)?;
+    // A link whose replies land in GPU memory sends FP8 prefill requests
+    // from the lane's `expert_wire` planes (already admitted device memory,
+    // registered once more per rank) and leaves the rows of these slots
+    // unused. The slots keep their full size: a link that probes to a pinned
+    // intake stages every request here.
     let staging = geometry.compact_wire_bytes_for(endpoint.capacity,
         endpoint.ingress.request_row_bytes(cfg.hidden))
         .context("Ergo registered egress geometry")?.0 as u64;
@@ -1061,8 +1066,8 @@ mod runtime_geometry_tests {
                 let transform=if matches!(prefill_format,SparkReplyFormat::I8|SparkReplyFormat::I6) {
                     SparkReplyTransform::Mean} else {SparkReplyTransform::Off};
                 let policy=ErgoPartialPolicy::resolve(ReplyInputs{formats:SparkReplyFormats{
-                    prefill:Some(prefill_format),decode:Some(decode_format)},transform,
-                    experts:crate::families::ergo::NativeSparkFormat::Exl3,sidecar:true,spark_exl3:cuteafd_core::ErgoSparkExl3Mode::Rank})?;
+                    prefill:Some(prefill_format),decode:Some(decode_format)},transform:Some(transform),
+                    experts:crate::families::ergo::NativeSparkFormat::Exl3,sidecar:crate::families::ergo::replies::SidecarState::Ready,spark_exl3:cuteafd_core::ErgoSparkExl3Mode::Rank})?;
                 let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
                 let prepared=prepared_spark_link(&cfg,prefill,policy,64,4,0)?;
                 let geometry=prepared.geometry();

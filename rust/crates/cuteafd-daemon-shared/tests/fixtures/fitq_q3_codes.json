@@ -1,0 +1,22 @@
+{
+ "codes": [
+  {
+   "name": "fitq_q3k2",
+   "code_id": 1032,
+   "value": "q3",
+   "K": 2,
+   "delta": 0,
+   "centre": 22.5,
+   "unit": 0.1328258514404297
+  },
+  {
+   "name": "fitq_q3k3",
+   "code_id": 1033,
+   "value": "q3",
+   "K": 3,
+   "delta": 8,
+   "centre": 26.5,
+   "unit": 0.11967027932405472
+  }
+ ]
+}

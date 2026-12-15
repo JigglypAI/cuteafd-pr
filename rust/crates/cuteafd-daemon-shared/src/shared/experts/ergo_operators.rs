@@ -216,9 +216,9 @@ mod tests {
     fn phases(prefill: SparkReplyFormat, decode: SparkReplyFormat, transform: SparkReplyTransform) -> ErgoPhases {
         ErgoPartialPolicy::resolve(ReplyInputs {
             formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
-            transform,
+            transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: true,
+            sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Ready,
             spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })
         .unwrap()

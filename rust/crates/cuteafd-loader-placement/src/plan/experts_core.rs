@@ -301,9 +301,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if key == crate::placement::shared_helpers::QWEN4_MOE_FP8_PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    // Qwen4 MoE MC MCG/MUL1 K2 and FITQ t2p5/t3 packages have Spark exports but no Spark layouts
-    // yet (#630, #631); the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take the even worlds below.
-    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq") {
+    // Qwen4 MoE MC MCG/MUL1 K2/K3, FITQ t2p5/t3 and FITQ Q packages have Spark exports but no Spark
+    // layouts yet (#630, #631, #796); the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take the even
+    // worlds below.
+    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq"
+        | "exl3-k23q3-fitq" | "exl3-k23q2-fitq") {
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");

@@ -574,9 +574,10 @@ mod tests {
         for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq"] {
             assert!(matches!(spark_recipe(wrong, 512, 2), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
-        // MCG/MUL1 K2 and FITQ t2p5 have no Spark layouts yet (#630, #631): refused by name at
-        // every world.
-        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k2p53-fitq"] {
+        // MCG/MUL1 K2/K3, FITQ t2p5 and the FITQ Q pairs have no Spark layouts yet (#630, #631,
+        // #796): refused by name at every world.
+        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k2p53-fitq",
+            "qwen4moe:exl3-k23q3-fitq", "qwen4moe:exl3-k23q2-fitq"] {
             assert!(spark_worlds(k23, 512).is_empty(), "{k23}");
             for world in [1, 2, 4] {
                 assert!(matches!(spark_recipe(k23, 512, world), Err(SparkRecipeRefusal::Qwen4MoeK23Spark { .. })),

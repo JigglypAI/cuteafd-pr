@@ -161,7 +161,8 @@ def prompts(counts=PROMPTS, seed=3):
 CALLS = collections.Counter()
 
 
-def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False):
+def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
+                        fitq_input_scales=None):
     CALLS[codebook, bits] += 1
     w = weight.float().cpu()
     outputs, inputs = w.shape
@@ -177,7 +178,8 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
         inputs // 16, stored // 16, bits * 16)
     svh = torch.zeros(stored, dtype=torch.float16)
     svh[:outputs] = scale
-    packed = dict(trellis=trellis, suh=torch.ones(inputs, dtype=torch.float16), svh=svh)
+    suh = torch.ones(inputs, dtype=torch.float16) if fitq_input_scales is None else fitq_input_scales.to(torch.float16)
+    packed = dict(trellis=trellis, suh=suh, svh=svh)
     if codebook == "fitq":
         packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
         packed["fitq_srow"] = torch.ones(stored, dtype=torch.float16)
@@ -216,6 +218,7 @@ class Codebook:
 
     def __init__(self, name):
         self.name = name
+        self.marker_suffix = None if name == "3inst" else name
         if name == "fitq" and not type(self).extra_suffixes:
             self.extra_suffixes = ("fitq_srow",)
 
@@ -252,8 +255,9 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
 
 def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0):
     # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
+    # A table may add the research expert_fc1_scales key (#797).
     codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
-                                f'{{codebook = "{entry["codebook"]}", expert_bits = {entry["expert_bits"]}}}'
+                                "{" + ", ".join(f"{key} = {json.dumps(value)}" for key, value in entry.items()) + "}"
                                 for entry in (codebooks or [codebook])) + "]"
     path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "") + f"""adapter = "glm5_flash"
 source = "{snapshot}"
