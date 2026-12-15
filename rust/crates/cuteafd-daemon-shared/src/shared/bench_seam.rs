@@ -79,7 +79,8 @@ pub fn log_reply_formats(
     );
 }
 
-/// The reply transform rides every record beside the reply formats (`off` by default).
+/// The reply transform rides every record beside the reply formats. The default is `off`, as
+/// `bf16` is below; `serve-ergo` replaces both with the served package's own defaults.
 pub fn transform_setting(
     context: &mut cuteafd_bench::context::ServerContext,
     transform: cuteafd_core::spark_reply::SparkReplyTransform,

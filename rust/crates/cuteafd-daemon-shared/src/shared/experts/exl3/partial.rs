@@ -854,9 +854,9 @@ mod tests {
                 prefill: Some(if format == PartialFormat::I6 { SparkReplyFormat::I6 } else { SparkReplyFormat::I8 }),
                 decode: Some(SparkReplyFormat::Bf16),
             },
-            transform,
+            transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: true,
+            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
             spark_exl3,
         });
         use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};

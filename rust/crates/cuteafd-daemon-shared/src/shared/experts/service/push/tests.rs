@@ -26,7 +26,7 @@ fn reply_direction_owners_are_admitted_on_both_load_paths() -> Result<()> {
     use cuteafd_loader::{families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat},
         placement::families::ergo::ReplyRefOwners};
     use cuteafd_core::spark_reply::{SparkReplyFormats, SparkReplyTransform};
-    let phases = |transform| ErgoPartialPolicy::resolve(ReplyInputs { transform, sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+    let phases = |transform| ErgoPartialPolicy::resolve(ReplyInputs { transform: Some(transform), sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         experts: NativeSparkFormat::Exl3, formats: SparkReplyFormats { prefill: None, decode: None } });
     assert_eq!(ReplyRefOwners::worker(phases(SparkReplyTransform::Off)?, 6)?, None);
     let owners = ReplyRefOwners::worker(phases(SparkReplyTransform::Mean)?, 6)?.context("mean owners")?;

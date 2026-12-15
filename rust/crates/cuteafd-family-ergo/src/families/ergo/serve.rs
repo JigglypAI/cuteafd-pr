@@ -435,20 +435,19 @@ pub(super) fn admit_spark(
 
 /// serve-ergo's one resolution of (format, transform) per phase (RFC #573 §1a), from the
 /// forwarded keys every Spark worker resolves too and this checkpoint's `reply_ref` entry.
-/// A refusal is fatal before any allocation.
+/// A refusal is fatal before any allocation. Also returns what this package serves with every
+/// reply key unset, for the reports.
 pub(super) fn reply_phases(
     checkpoint: &cuteafd_loader::plan::Checkpoint,
     native: cuteafd_loader::families::ergo::NativeSparkFormat,
     world: usize,
-) -> Result<ErgoPhases> {
-    let phases = ErgoPartialPolicy::resolve(ReplyInputs::requested(native, replies::has_sidecar(checkpoint), world))?;
-    if phases.reference() {
-        tracing::info!(target: "cuteafd::spark_reply", transform = %cuteafd_core::spark_reply::requested_transform(),
-            prefill = %cuteafd_core::SparkReplyFormat::from(phases.prefill.format),
-            decode = %cuteafd_core::SparkReplyFormat::from(phases.decode.format),
-            "SPARK_REPLY_TRANSFORM references prefill and Score replies only; decode and MtpVerify replies stay plain");
-    }
-    Ok(phases)
+) -> Result<(ErgoPhases, ErgoPhases)> {
+    let inputs = ReplyInputs::requested(native, replies::sidecar(checkpoint), world);
+    let phases = ErgoPartialPolicy::resolve(inputs)?;
+    tracing::info!(target: "cuteafd::spark_reply", prefill = %phases.prefill, decode = %phases.decode,
+        reason = ErgoPartialPolicy::prefill_reason(inputs),
+        "Ergo Spark replies: the reference applies to prefill and Score replies only");
+    Ok((phases, ErgoPartialPolicy::resolve(inputs.omitted())?))
 }
 
 fn open_spark<'a>(
@@ -706,7 +705,7 @@ pub(super) fn with_runtime<T>(
         anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
     let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = reply_phases(checkpoint, native, req.peers.len())?;
+    let (policy, omitted) = reply_phases(checkpoint, native, req.peers.len())?;
     ensure!(
         !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
@@ -772,7 +771,7 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    publish_replies(policy, reply_formats);
+    publish_replies(policy, omitted, reply_formats);
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -982,7 +981,7 @@ pub(super) fn with_runtime<T>(
         },
         Operation::Serving,
         None,
-        reply_formats,
+        policy.formats(),
     ))?;
     let onboarded = admitted.placement.onboard_layers;
     let active_sparks = admitted.spark.spark_ranks;
@@ -1265,13 +1264,24 @@ pub(super) fn with_runtime<T>(
     )
 }
 
-/// The omitted prefill format depends on the experts, which the bench capture cannot see:
-/// publish and log the served pair here.
-fn publish_replies(phases: ErgoPhases, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+/// The omitted prefill format and transform depend on the experts and the package, which the
+/// bench capture cannot see: publish the served replies and this package's defaults, and log
+/// the replies.
+fn publish_replies(phases: ErgoPhases, omitted: ErgoPhases, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+    for [name, value, default] in reply_records(phases, omitted) {
+        cuteafd_bench::context::set_resolved_with_default(&name, &value, &default);
+    }
     let [prefill, decode] = [phases.prefill, phases.decode]
         .map(|phase| cuteafd_core::SparkReplyFormat::from(phase.format).to_string());
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &prefill);
     crate::shared::bench_seam::log_reply_formats(&prefill, &decode, formats);
+}
+
+/// The reports' `[name, served value, default]` of the prefill format and the transform.
+fn reply_records(phases: ErgoPhases, omitted: ErgoPhases) -> [[String; 3]; 2] {
+    let format = |phases: ErgoPhases| cuteafd_core::SparkReplyFormat::from(phases.prefill.format).to_string();
+    let transform = |phases: ErgoPhases| if phases.reference() { "mean" } else { "off" }.to_owned();
+    [["spark-prefill-reply-format".into(), format(phases), format(omitted)],
+        ["spark-reply-transform".into(), transform(phases), transform(omitted)]]
 }
 
 /// Ergo's target logits always run its native head program (`core_ops.rs`
@@ -1440,7 +1450,7 @@ mod tests {
     #[test]
     fn startup_log_names_the_served_reply_formats() {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
-        use cuteafd_loader::families::ergo::NativeSparkFormat::{Exl3, Mxfp4};
+        use cuteafd_loader::families::ergo::{replies::SidecarState::{Absent, Ready, Unusable}, NativeSparkFormat::{Exl3, Mxfp4}};
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -1451,21 +1461,28 @@ mod tests {
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
         let explicit = SparkReplyFormats { prefill: Some(Bf16), decode: None };
-        for (formats, experts, prefill) in [
-            (SparkReplyFormats::default(), Exl3, "i8"),
-            (SparkReplyFormats::default(), Mxfp4, "i8"),
-            (explicit, Exl3, "bf16"),
+        for (formats, experts, sidecar, prefill, transform, defaults) in [
+            (SparkReplyFormats::default(), Exl3, Ready, "i6", "mean", ["i6", "mean"]),
+            (SparkReplyFormats::default(), Exl3, Absent, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Exl3, Unusable, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Mxfp4, Absent, "i8", "off", ["i8", "off"]),
+            (explicit, Exl3, Ready, "bf16", "off", ["i6", "mean"]),
         ] {
-            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats, experts,
-                transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, sidecar: false,
-                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
+            let inputs = ReplyInputs { formats, experts, transform: None, sidecar,
+                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank };
+            let phases = ErgoPartialPolicy::resolve(inputs).unwrap();
+            let omitted = ErgoPartialPolicy::resolve(inputs.omitted()).unwrap();
+            // The card marks a value that differs from what this package serves by default.
+            assert_eq!(reply_records(phases, omitted).map(|[_, value, default]| [value, default]),
+                [[prefill, defaults[0]], [transform, defaults[1]]]);
             let log = Log::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
             let (_, published) = tracing::subscriber::with_default(subscriber, || {
-                cuteafd_bench::context::capture_resolved(|| publish_replies(phases, formats))
+                cuteafd_bench::context::capture_resolved(|| publish_replies(phases, omitted, formats))
             });
-            assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned())]);
+            assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned()),
+                ("spark-reply-transform".to_owned(), transform.to_owned())]);
             let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
             let line = format!("resolved Spark reply phase formats prefill={prefill} decode=bf16 prefill_explicit={}",
                 formats.prefill.is_some());

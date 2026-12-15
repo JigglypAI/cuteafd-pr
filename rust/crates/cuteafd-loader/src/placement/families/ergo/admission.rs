@@ -1949,10 +1949,7 @@ impl ErgoRecipe<'_> {
         let mut contract = Contract {
             resident_weight_limit: request.resident_weight_limit,
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
-            spark_reply_formats: Some(SparkReplyFormats {
-                prefill: Some(self.partial_replies.prefill.format.into()),
-                decode: Some(self.partial_replies.decode.format.into()),
-            }),
+            spark_reply_formats: Some(self.partial_replies.formats()),
             page_rows: PAGE_ROWS,
             pool_page_multiple: 1,
             maximum_pages: self.maximum_pages,
@@ -2981,8 +2978,8 @@ mod tests {
         let i8 = SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::I8),
             decode: Some(cuteafd_core::SparkReplyFormat::I8) };
         let admit = |transform| {
-            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats: i8, transform,
-                experts: crate::families::ergo::NativeSparkFormat::Exl3, sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
+            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats: i8, transform: Some(transform),
+                experts: crate::families::ergo::NativeSparkFormat::Exl3, sidecar: crate::families::ergo::replies::SidecarState::Ready, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
             let mut budgets = (0..2u8).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
                 crate::placement::reserve::gpu("ergo"),
                 crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
