@@ -594,7 +594,10 @@ pub(crate) struct PlanArgs {
     /// MiMo and GLM 5.3 Flash retained snapshots per bank for --layout (matches serving).
     #[arg(long)]
     pub(crate) prefix_cache_entries: Option<u64>,
-    /// MiMo and GLM 5.3 Flash device positional-mark budget for --layout, MiB.
+    /// Device positional-mark budget for --layout, MiB (with host retention, explicit
+    /// `local`/`spark` and `auto -> local` keep 2 staging marks; DeepSeek V4.1 `auto -> spark`
+    /// reserves the full host-off mark count, at least 2, so live Spark fallback to `off` retains
+    /// full GPU prefix snapshots).
     #[arg(long, default_value_t = 2048)]
     pub(crate) prefix_cache_mark_mib: u64,
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).

@@ -11866,3 +11866,80 @@ def test_commit_scoped_source_checkout_pycache_and_branch_lock_build_json_guards
     assert str(wt_pyc) not in wt_list
     assert str(wt_pyc_file) not in wt_list
     assert str(wt_locked) in wt_list
+
+
+def test_nested_builds_paths_attribute_both_outer_and_inner_tasks(cluster):
+    """Review #3055 Nit (#834): nested `/builds/outer-task/.../builds/inner-task` paths must
+    attribute BOTH outer and inner non-protected, non-`wip-` tasks in job liveness and WIP-slot
+    attribution (never dropping outer attribution or failing when a trailing segment is `wip-`)."""
+    _upgrade_db_for_834(cluster['db'])
+    t_15h_ago = (FIXED_NOW - dt.timedelta(hours=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    nested_wd = str(cluster['tmp'] / 'builds/outer-task/tmp/builds/inner-task/src')
+    adjacent_wd = str(cluster['tmp'] / 'builds/outer-adj/builds/inner-adj')
+    outer_with_wip_wd = str(cluster['tmp'] / 'builds/outer-kept/tmp/builds/wip-ignored')
+    protected_with_inner_wd = str(cluster['tmp'] / 'builds/placement-inputs/tmp/builds/inner-kept')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (931, 'Nested job workdir', 'in_progress', 'agy'),
+            (932, 'Adjacent nested job workdir', 'in_progress', 'claude'),
+            (933, 'Outer task with trailing wip- segment', 'in_progress', 'codex'),
+            (934, 'Protected outer with inner task', 'in_progress', 'agy'),
+            (935, 'Nested WIP slot workdir', 'done', 'agy'),
+            (936, 'Adjacent nested WIP slot workdir', 'done', 'claude'),
+            (937, 'Outer WIP slot task with trailing wip-', 'done', 'codex'),
+        ],
+    )
+    conn.executemany(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (731, 'j-931', 'u-731.service', 'raptor', 'agy', 931, nested_wd, '[]', 'echo ok', 'succeeded', t_15h_ago),
+            (732, 'j-932', 'u-732.service', 'raptor', 'claude', 932, adjacent_wd, '[]', 'echo ok', 'succeeded', t_15h_ago),
+            (733, 'j-933', 'u-733.service', 'raptor', 'codex', 933, outer_with_wip_wd, '[]', 'echo ok', 'succeeded', t_15h_ago),
+            (734, 'j-934', 'u-734.service', 'raptor', 'agy', 934, protected_with_inner_wd, '[]', 'echo ok', 'succeeded', t_15h_ago),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    inv = mh.load_cluster_inventory(cluster['config'])
+    liv = mh.load_peerswarm_liveness(cluster['db'], inv)
+
+    # 1. Job workdir attribution (`_record_job_builds_attr`, is_path=True):
+    assert liv.job_task_attribution['outer-task'] == {'item_ids': {931}, 'owners': {'agy'}}
+    assert liv.job_task_attribution['inner-task'] == {'item_ids': {931}, 'owners': {'agy'}}
+    assert liv.job_task_attribution['outer-adj'] == {'item_ids': {932}, 'owners': {'claude'}}
+    assert liv.job_task_attribution['inner-adj'] == {'item_ids': {932}, 'owners': {'claude'}}
+    assert liv.job_task_attribution['outer-kept'] == {'item_ids': {933}, 'owners': {'codex'}}
+    assert 'wip-ignored' not in liv.job_task_attribution
+    assert 'placement-inputs' not in liv.job_task_attribution
+    assert liv.job_task_attribution['inner-kept'] == {'item_ids': {934}, 'owners': {'agy'}}
+    for p in (nested_wd, adjacent_wd, outer_with_wip_wd, protected_with_inner_wd):
+        assert any(k in liv.job_path_attribution for k in mh._normalized_abs_path_keys(p)), p
+
+    # 2. WIP slot metadata attribution (`_build_superseded_and_source_payload`):
+    slot_nested_wd = str(cluster['tmp'] / 'builds/slot-outer-task/work/builds/slot-inner-task')
+    slot_adj_wd = str(cluster['tmp'] / 'builds/slot-outer-adj/builds/slot-inner-adj')
+    slot_wip_tail_wd = str(cluster['tmp'] / 'builds/slot-outer-kept/work/builds/wip-tail')
+    wip_records = [
+        (cluster['tmp'] / 'm1.json', NOW_TS - 3600, {'wip_instance': 'inst1', 'slot': 's1', 'item_id': 935, 'owner': 'agy', 'workdir': slot_nested_wd}),
+        (cluster['tmp'] / 'm2.json', NOW_TS - 3600, {'wip_instance': 'inst2', 'slot': 's2', 'item_id': 936, 'owner': 'claude', 'workdir': slot_adj_wd}),
+        (cluster['tmp'] / 'm3.json', NOW_TS - 3600, {'wip_instance': 'inst3', 'slot': 's3', 'item_id': 937, 'owner': 'codex', 'workdir': slot_wip_tail_wd}),
+    ]
+    _, _, src_attr = mh._build_superseded_and_source_payload(wip_records, liv, [], now_ts=NOW_TS)
+    tattr = src_attr['task_attribution']
+    pattr = src_attr['path_attribution']
+    assert tattr['slot-outer-task'] == {'item_ids': [935], 'owners': ['agy']}
+    assert tattr['slot-inner-task'] == {'item_ids': [935], 'owners': ['agy']}
+    assert tattr['slot-outer-adj'] == {'item_ids': [936], 'owners': ['claude']}
+    assert tattr['slot-inner-adj'] == {'item_ids': [936], 'owners': ['claude']}
+    assert tattr['slot-outer-kept'] == {'item_ids': [937], 'owners': ['codex']}
+    assert 'wip-tail' not in tattr
+    for p, expected_iid in ((slot_nested_wd, 935), (slot_adj_wd, 936), (slot_wip_tail_wd, 937)):
+        matched_keys = [k for k in mh._normalized_abs_path_keys(p) if k in pattr]
+        assert matched_keys, p
+        assert pattr[matched_keys[0]]['item_ids'] == [expected_iid]

@@ -69,7 +69,7 @@ DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
 WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
 CLOSED_ITEM_STATUSES = frozenset({'done', 'closed', 'cancelled'})
-_BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:/|$)')
+_BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?=/|$)')
 _JOB_SCRIPT_EXTENSIONS = host_agent._JOB_SCRIPT_EXTENSIONS
 _JOB_SCRIPT_MAX_BYTES = host_agent._JOB_SCRIPT_MAX_BYTES
 _JOB_SCRIPT_MAX_FILES = host_agent._JOB_SCRIPT_MAX_FILES
@@ -986,27 +986,21 @@ def load_peerswarm_liveness(
         def _record_job_builds_attr(path_or_cmd: str, item_id_val: int, peer_val: str, *, is_path: bool) -> None:
             if not path_or_cmd:
                 return
-            if is_path:
-                matches = _BUILDS_TASK_PATH_RE.findall(path_or_cmd)
-                task_name = matches[-1] if matches else ''
-                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
-                    tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
-                    tb['item_ids'].add(item_id_val)
+            matched_any = False
+            for task_name in _BUILDS_TASK_PATH_RE.findall(path_or_cmd):
+                if task_name in host_agent.PROTECTED_BUILD_STORES or task_name.startswith('wip-'):
+                    continue
+                matched_any = True
+                tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
+                tb['item_ids'].add(item_id_val)
+                if peer_val:
+                    tb['owners'].add(peer_val.strip().lower())
+            if is_path and matched_any:
+                for pkey in _normalized_abs_path_keys(path_or_cmd):
+                    pb = liveness.job_path_attribution.setdefault(pkey, {'item_ids': set(), 'owners': set()})
+                    pb['item_ids'].add(item_id_val)
                     if peer_val:
-                        tb['owners'].add(peer_val.strip().lower())
-                    for pkey in _normalized_abs_path_keys(path_or_cmd):
-                        pb = liveness.job_path_attribution.setdefault(pkey, {'item_ids': set(), 'owners': set()})
-                        pb['item_ids'].add(item_id_val)
-                        if peer_val:
-                            pb['owners'].add(peer_val.strip().lower())
-            else:
-                for task_name in _BUILDS_TASK_PATH_RE.findall(path_or_cmd):
-                    if task_name in host_agent.PROTECTED_BUILD_STORES or task_name.startswith('wip-'):
-                        continue
-                    tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
-                    tb['item_ids'].add(item_id_val)
-                    if peer_val:
-                        tb['owners'].add(peer_val.strip().lower())
+                        pb['owners'].add(peer_val.strip().lower())
 
         for row in rows:
             rec_j = dict(zip(job_select, row))
@@ -2097,10 +2091,13 @@ def _build_superseded_and_source_payload(
             if tname := str(data.get('task') or '').strip():
                 _add_attr(task_attr, tname, item_id, owners)
             for pkey in (pk for ws in wd_sets for pk in ws):
-                matches = _BUILDS_TASK_PATH_RE.findall(pkey)
-                task_name = matches[-1] if matches else ''
-                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
+                matched_any = False
+                for task_name in _BUILDS_TASK_PATH_RE.findall(pkey):
+                    if task_name in host_agent.PROTECTED_BUILD_STORES or task_name.startswith('wip-'):
+                        continue
+                    matched_any = True
                     _add_attr(task_attr, task_name, item_id, owners)
+                if matched_any:
                     _add_attr(path_attr, pkey, item_id, owners)
         parsed_sb = _parse_superseded_by(data.get('superseded_by'), inst)
         if parsed_sb is None:

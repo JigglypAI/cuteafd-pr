@@ -39,15 +39,32 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         u32::try_from(shape.prefill_rows)?).context("invalid V4.1 prefill rows")?);
     let dspark = shape.native_layers > 0;
     // The serving `MarkRule`: concurrency lanes, retained entries, `--prefix-cache-mark-mib`.
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
-        options.prefix_entries("deepseek_v41"), crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark),
-        options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
-    let host_off_marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
-        options.prefix_entries("deepseek_v41"), crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark),
-        options.mimo_prefix_mark_bytes, false));
+    let host_cache_enabled = options.host_cache_bytes != Some(0);
+    let prefix_entries = options.prefix_entries("deepseek_v41");
+    let prefix_mark_bytes =
+        crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark);
+    let marks = options.prefix_slots.unwrap_or_else(|| {
+        cuteafd_core::prefix::mark_slots_with_host(
+            shape.concurrency,
+            prefix_entries,
+            prefix_mark_bytes,
+            options.mimo_prefix_mark_bytes,
+            host_cache_enabled,
+        )
+    });
+    let host_off_marks = options.prefix_slots.unwrap_or_else(|| {
+        cuteafd_core::prefix::mark_slots_with_host(
+            shape.concurrency,
+            prefix_entries,
+            prefix_mark_bytes,
+            options.mimo_prefix_mark_bytes,
+            false,
+        )
+        .max(marks)
+    });
     ensure!(marks <= 258 && host_off_marks <= 258, "V4.1 prefix slots exceed 2 * 128 retained turns + 2");
     // Immutable COW tails retain the configured conversations, independently of staging marks.
-    let turns = if options.host_cache_bytes != Some(0) && marks > 0 { options.prefix_entries("deepseek_v41") }
+    let turns = if host_cache_enabled && marks > 0 { prefix_entries }
         else { marks.saturating_sub(2) / 2 };
     ensure!(!options.tp2_dspark_experts || (ranks == 2 && dspark),
         "--tp2-dspark-experts requires two RTX GPUs and dSpark");
@@ -272,16 +289,24 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         let mut owners_vec = physical.clone();
         let mut startup_vec = startup.clone();
         let mut draft_opt = draft.clone();
-        if admission::uses_host_off_prefix_marks(&host_facts.host_cache_decision) {
-            admission::upgrade_prefix_mark_owners(
-                &mut owners_vec,
-                &mut startup_vec,
-                draft_opt.as_mut(),
-                ranks,
-                marks,
-                host_off_marks,
-            )?;
-        }
+        let target_marks = options.prefix_slots.unwrap_or_else(|| {
+            admission::prefix_mark_slots_for_decision(
+                shape.concurrency,
+                prefix_entries,
+                prefix_mark_bytes,
+                options.mimo_prefix_mark_bytes,
+                host_cache_enabled,
+                &host_facts.host_cache_decision,
+            )
+        });
+        admission::upgrade_prefix_mark_owners(
+            &mut owners_vec,
+            &mut startup_vec,
+            draft_opt.as_mut(),
+            ranks,
+            marks,
+            target_marks,
+        )?;
         owners_vec.extend(host_facts.owners.clone());
         let mut allowances_vec = reserves.clone();
         allowances_vec.extend(host_facts.estimates.clone());
