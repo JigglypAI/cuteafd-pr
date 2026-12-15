@@ -113,13 +113,22 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   set(CUTEAFD_EXL3_PROFILE_ARGS)
   # Entries are COUNT, FAMILY=COUNT or FAMILY:FORMAT=COUNT; a
   # family none of them names keeps its packaged default layouts.
+  # A FITQ package with FAMILY:fitq=COUNT entries takes those alone: the family's others may
+  # name worlds that only its compact-storage packages can split.
+  set(requested_format exl3)
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+     AND ";${CUTEAFD_GENERIC_SPARK_COUNTS}" MATCHES ";${CUTEAFD_EXL3_GEOMETRY}:fitq=")
+    set(requested_format fitq)
+  endif()
   set(requested_counts)
   foreach(count IN LISTS CUTEAFD_GENERIC_SPARK_COUNTS)
     if(count MATCHES "^([a-z0-9]+):([a-z0-9]+)=(.*)$")
-      if(NOT CMAKE_MATCH_1 STREQUAL CUTEAFD_EXL3_GEOMETRY OR NOT CMAKE_MATCH_2 STREQUAL "exl3")
+      if(NOT CMAKE_MATCH_1 STREQUAL CUTEAFD_EXL3_GEOMETRY OR NOT CMAKE_MATCH_2 STREQUAL requested_format)
         continue()
       endif()
       set(count "${CMAKE_MATCH_3}")
+    elseif(requested_format STREQUAL "fitq")
+      continue()
     elseif(count MATCHES "^([a-z0-9]+)=(.*)$")
       if(NOT CMAKE_MATCH_1 STREQUAL CUTEAFD_EXL3_GEOMETRY)
         continue()

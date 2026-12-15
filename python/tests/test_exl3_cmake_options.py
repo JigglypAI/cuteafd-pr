@@ -354,6 +354,35 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, counts)
                 self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
+    def test_fitq_counts_leave_the_other_packages_of_a_release_alone(self):
+        # A release names every world of a family. Its compact-storage packages take them all, and
+        # its FITQ package only its own entries.
+        families = 'glmf:exl3-k34;glmf:exl3-k46-fitq'
+        shared = 'glmf=3;glmf=6;glmf:exl3=2;glmf:exl3=7;qwen4moe:fitq=1'
+
+        def commands(families, counts):
+            with tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES={families}',
+                                                  f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
+                rules = (build / 'build.ninja').read_text() if not result.returncode else ''
+                return result, [line.replace(temporary, '') for line in rules.splitlines()
+                                if 'package_exl3_aot.py build' in line]
+
+        _, (alone,) = commands('glmf:exl3-k34', shared)
+        result, both = commands(families, shared + ';glmf:fitq=2;glmf:fitq=4')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fitq, = [line for line in both if '--codebook fitq' in line]
+        self.assertEqual([line for line in both if line != fitq], [alone])
+        self.assertIn('--require-layout ' + ','.join(
+            f'tp{world}-rank{rank}' for world in (2, 4) for rank in range(world)), fitq)
+        for counts in (shared, shared + ';glmf:fitq=3'):
+            with self.subTest(counts=counts):
+                result, _ = commands(families, counts)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
+
     def test_qwen4moe_coordinator_configures_mcg_mul1_and_fitq_packages(self):
         # Qwen4-35B-A3B MC (1 RTX whole layer, 2 RTX TP2): four H128 blocks split evenly.
         # K4 (#610), K2/K3 (#619: MCG/MUL1 K2, FITQ SyAv t2/t3) and FITQ t2p5/t3 (#631: tag

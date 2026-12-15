@@ -240,6 +240,11 @@ def derive(repo, matrix, scope='all', environ=None):
             format = 'exl3' if kind.startswith('exl3-k') else kind
             formats = (format, 'nvfp4a4') if format == 'nvfp4' and family != 'step5' else (format,)
             worlds = [6] if family == 'ergo' and format == 'exl3' else packages.package_worlds(family, format)
+            if kind.endswith('-fitq'):
+                # FITQ experts have no compact storage: its packages take only the worlds that split
+                # the H128 blocks evenly, named apart from the family's other EXL3 packages.
+                blocks = packages.package_entry(family, format)['intermediate'] // 128
+                formats, worlds = ('fitq',), [world for world in worlds if blocks % world == 0]
             counts.update(f'{family}:{alias}={world}' for alias in formats
                           for world in worlds)
         result[PREFIX + 'EXPERT_FAMILIES'] = ';'.join(sorted(experts))

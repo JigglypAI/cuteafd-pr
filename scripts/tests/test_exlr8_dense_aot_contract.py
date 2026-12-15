@@ -1077,7 +1077,8 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):
     """Without a local config.json (only model.safetensors.index.json present), known Qwen4 MoE
-    MC releases use their recorded routed width (so FITQ-K3-MC scopes k23-fitq, never k46-fitq),
+    MC releases use their recorded routed width and FITQ code (so FITQp-K3-MC scopes k23q3-fitq
+    and FITQ-K3-MC k23-fitq, never k46-fitq),
     while unknown MC checkpoints fail closed."""
     import json
     import pytest
@@ -1085,25 +1086,25 @@ def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_pat
     monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def load_cfg_index_only(name):
+    def load_cfg_index_only(name, **changes):
         raw = (ROOT / 'examples/configs' / name).read_text().splitlines()
-        values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line)
+        values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line) | changes
         snap = tmp_path / ('hub/models--' + values['MODEL_ID'].replace('/', '--') + '/snapshots/' + values['MODEL_REVISION'])
         snap.mkdir(parents=True, exist_ok=True)
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
             {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in ('trellis', 'fitq', 'fitq_srow')}}))
         return values
 
-    fam3, k3 = aot.config_scopes(load_cfg_index_only('qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config'))
-    assert fam3 == 'qwen4_moe'
-    assert k3['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
-    assert k3['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
-    assert k3['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'qwen4moe=1'
-
-    fam4, k4 = aot.config_scopes(load_cfg_index_only('qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config'))
-    assert fam4 == 'qwen4_moe'
-    assert k4['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
-    assert k4['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
+    k3, k4 = (f'qwen4-35b-a3b-{name}-1rtx-1spark.config' for name in ('fitq-k3-mc', 'exl3-k4-mc-fitq'))
+    for config, release, package in ((k3, 'FITQ-K3', 'k23-fitq'), (k3, 'FITQp-K3', 'k23q3-fitq'),
+                                     (k3, 'FITQp-K2', 'k23q3-fitq'), (k4, 'FITQ-K4', 'k46-fitq'),
+                                     (k4, 'FITQp-K4', 'k46-fitq')):
+        values = load_cfg_index_only(config, MODEL_ID=f'wrldsuksgo2mars/Qwen4-35B-A3B-{release}-MC')
+        family, scopes = aot.config_scopes(values)
+        assert family == 'qwen4_moe'
+        assert scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == f'qwen4moe:exl3-{package}', release
+        assert scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] == f'qwen4moe:exl3-{package}', release
+        assert scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'qwen4moe=1'
 
     with pytest.raises(ValueError, match='config.json is missing'):
         aot.qwen4_moe_exl3_bits({'MODEL_ID': 'example/Qwen4-35B-A3B-FITQ-Unknown-MC'})
