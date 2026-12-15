@@ -522,7 +522,7 @@ impl Recipe for QwenSingle<'_> {
             // A pre-weight sample cannot already include the future SparkLink.
             let requests = cuteafd_loader_placement::serving_capacity::prefill_return_requests_with_format(
                 a.prefill_shape.map_or(1, |shape| shape.waves),
-                a.prefill_shape.map_or(a.prefill_rows.max(64), |shape| shape.unit_rows),
+                a.prefill_shape.map_or(a.prefill_rows, |shape| shape.unit_rows).max(a.decode_rows as u64),
                 inputs.spark_ranks as u64, cfg.hidden as u64, inputs.spark_reply_format)
                 .map_err(|error| Refusal::InvalidFact(format!("Qwen Spark intake: {error:#}")))?;
             let bytes = requests.iter().copied().sum();
@@ -1441,7 +1441,7 @@ impl Recipe for QwenDual<'_> {
             }
             if inputs.spark_ranks > 0 && gpu == 0 {
                 let requests = cuteafd_loader_placement::serving_capacity::prefill_return_requests_with_format(
-                    prefill_of(a).waves, prefill_of(a).rows, inputs.spark_ranks as u64,
+                    prefill_of(a).waves, prefill_of(a).rows.max(a.decode_rows as u64), inputs.spark_ranks as u64,
                     cfg.hidden as u64, SparkReplyFormat::Bf16)
                     .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
                 let bytes = requests.iter().copied().sum();

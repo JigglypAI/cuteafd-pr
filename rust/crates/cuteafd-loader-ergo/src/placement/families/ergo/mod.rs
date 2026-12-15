@@ -588,32 +588,35 @@ pub fn spark_reserve_bytes_for_rows(
     waves: u64,
     unit_rows: u64,
     decode_rows: u32,
-) -> Result<u64> {
-    let mode = cuteafd_core::resolve_ergo_spark_exl3_mode(exl3, world)?;
-    let grouped = exl3 && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
-    cuteafd_core::ergo_expert_input().validate(exl3).map_err(anyhow::Error::msg)?;
+) -> Result<SparkWorkerReserve> {
     let executions = spark_executions_for_rows(exl3, waves, unit_rows, decode_rows)?;
-    let owners = if grouped {
-        executions
-            .workspace_bytes(|extent| {
-                grouped_exl3_census_owner_bytes(world, extent)?.with_context(|| {
-                    format!(
-                        "Ergo grouped EXL3 Spark TP{world} census missing capacity {} (compiled {})",
-                        extent.capacity, extent.compiled
-                    )
-                })
-            })?
-            .and_then(|bytes| bytes.total())
-            .context("Ergo grouped EXL3 Spark owner reserve overflow")?
-    } else {
-        executions
-            .workspace_bytes(|extent| owner_bytes(exl3, world, extent))?
-            .and_then(|bytes| bytes.total())
-            .context("Ergo Spark owner reserve overflow")?
-    };
-    cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
-        .and_then(|bytes| bytes.checked_add(owners))
-        .context("Ergo Spark reserve overflow")
+    let workspace = executions
+        .workspace_bytes(selected_owner_bytes(exl3, world)?)?
+        .context("Ergo Spark owner reserve overflow")?;
+    let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
+        .context("Ergo Spark reserve overflow")?;
+    Ok(SparkWorkerReserve { workspace, runtime })
+}
+
+/// Admission and the rank ledger must use the same grouped or rank census.
+pub fn selected_owner_bytes(
+    exl3: bool,
+    world: usize,
+) -> Result<impl Fn(cuteafd_core::OwnerExtent) -> Result<cuteafd_core::OwnerBytes>> {
+    let mode = cuteafd_core::resolve_ergo_spark_exl3_mode(exl3, world)?;
+    cuteafd_core::ergo_expert_input().validate(exl3).map_err(anyhow::Error::msg)?;
+    Ok(move |extent| {
+        if exl3 && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped {
+            grouped_exl3_census_owner_bytes(world, extent)?.with_context(|| {
+                format!(
+                    "Ergo grouped EXL3 Spark TP{world} census missing capacity {} (compiled {})",
+                    extent.capacity, extent.compiled
+                )
+            })
+        } else {
+            owner_bytes(exl3, world, extent)
+        }
+    })
 }
 
 /// The reply reference's owners (RFC #573 §6, contract C6). They exist only when a
@@ -1289,7 +1292,7 @@ mod runtime_geometry_tests {
         // Default spark_reserve_bytes_for_rows uses grouped census bytes on EXL3 TP6
         // and rank/mxfp4 bytes on EXL3 non-TP6 and MXFP4.
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).unwrap();
-        let tp6_exl3 = spark_reserve_bytes_for_rows(true, 6, 3, 2752, 64)?;
+        let tp6_exl3 = spark_reserve_bytes_for_rows(true, 6, 3, 2752, 64)?.total()?;
         let execs_tp6 = spark_executions_for_rows(true, 3, 2752, 64)?;
         let grouped_total = execs_tp6
             .workspace_bytes(|extent| Ok::<_, anyhow::Error>(grouped_exl3_census_owner_bytes(6, extent)?.unwrap()))?
@@ -1297,14 +1300,14 @@ mod runtime_geometry_tests {
             .total()
             .unwrap();
         assert_eq!(tp6_exl3, runtime + grouped_total);
-        let tp4_exl3 = spark_reserve_bytes_for_rows(true, 4, 3, 2752, 64)?;
+        let tp4_exl3 = spark_reserve_bytes_for_rows(true, 4, 3, 2752, 64)?.total()?;
         let rank_tp4_total = execs_tp6
             .workspace_bytes(|extent| owner_bytes(true, 4, extent))?
             .unwrap()
             .total()
             .unwrap();
         assert_eq!(tp4_exl3, runtime + rank_tp4_total);
-        let tp6_mxfp4 = spark_reserve_bytes_for_rows(false, 6, 3, 2752, 64)?;
+        let tp6_mxfp4 = spark_reserve_bytes_for_rows(false, 6, 3, 2752, 64)?.total()?;
         assert!(tp6_mxfp4 > runtime);
         Ok(())
     }

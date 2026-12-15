@@ -1129,6 +1129,11 @@ mod draft_cli_tests {
         let wide = parse(&["--decode-rows", "128"]);
         assert_eq!(wide.resolved_decode_rows(), engine::WIDE_DECODE_ROWS);
         check_options(&wide).unwrap();
+        for (decode, capacity) in [("64", 64), ("96", 128), ("128", 128)] {
+            let args = parse(&["--prefill-rows", "64", "--decode-rows", decode]);
+            check_options(&args).unwrap();
+            assert_eq!(args.expert_rows(), capacity);
+        }
         check_options(&parse(&["--decode-rows", "96"])).unwrap();
         check_options(&parse(&["--decode-rows", "128", "--index-cache", "compact", "--kda-state", "bf16"])).unwrap();
         for rows in ["0", "wide", "-1"] {
@@ -2363,7 +2368,7 @@ impl EngineArgs {
 
     /// Compiled coordinator decode program bucket covering `resolved_decode_rows()` (64 or 128).
     pub fn program_decode_rows(&self) -> usize {
-        if self.resolved_decode_rows() > engine::DECODE_ROWS { engine::WIDE_DECODE_ROWS } else { engine::DECODE_ROWS }
+        cuteafd_loader_glm5_flash::serving_capacity::glmf_program_decode_rows(self.resolved_decode_rows() as u64) as usize
     }
 
     /// The rows every routed-expert resource holds (the dense NVFP4 package, local FP8 or EXL3

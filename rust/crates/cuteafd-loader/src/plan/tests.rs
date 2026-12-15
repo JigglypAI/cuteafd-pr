@@ -6187,6 +6187,45 @@ fn v4_pro_exl3_tp6_and_explicit_refusal_keep_default_fallback_reason() {
 }
 
 #[test]
+fn qwen_flashnext_shared_link_covers_decode_without_widening_prefill() -> anyhow::Result<()> {
+    use cuteafd_core::{memory_layout::DeviceKind, ExpertGeometry, SparkEndpoint, SparkIngress};
+    let dir = qwen_snapshot(4);
+    let geometry = ExpertGeometry::QWEN4;
+    for (decode, waves) in [(64u32, 1u64), (96, 2), (128, 1), (128, 3)] {
+        let report = plan(dir.path(), &PlanOptions { decode_rows: Some(decode), layout: Some(layout::LayoutOptions {
+            onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
+            rtx_bytes: vec![32 << 30], pool_tokens: Some(262_144), context_tokens: 262_144,
+            concurrency: 32, prefill_rows: 64, prefill_waves: waves, prefill_lanes: waves,
+            host_cache_bytes: Some(0), host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+            ..Default::default()
+        }), ..sparks(1) })?;
+        assert!(report.executable(), "{}", render(&report));
+        assert_eq!((report.prefill_unit_rows, report.prefill_span_rows), (Some(64), Some(64 * waves)));
+        let layout = report.memory_layout.unwrap();
+        let device = |kind| layout.devices.iter().find(|d| d.kind == kind).unwrap();
+        let worker = device(DeviceKind::Spark);
+        let item = |name: &str| worker.items.iter().find(|i| i.group == name).unwrap().bytes;
+        let host = report.host_ledger.unwrap();
+        let pinned = |name: &str| host.items.iter().find(|i| i.group == name).unwrap().bytes;
+        let capacity = if decode == 64 { 64 } else { 128 };
+        assert_eq!(report.decode_rows, decode);
+        let link = SparkEndpoint { capacity, ring_depth: None,
+            ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
+        let rings = link.ring_bytes(geometry, layout::configured_spark_rings()?).unwrap() as u64;
+        assert_eq!(item("rdma rings"), rings);
+        assert_eq!(pinned("transport/rdma-rings"), rings);
+        assert_eq!(item("endpoint response prefixes"), link.response_prefix_bytes().unwrap() as u64);
+        assert_eq!(item("expert row indices"), u64::from(capacity) * 4);
+        let rows = u64::from(capacity);
+        let hidden = u64::from(geometry.hidden);
+        assert_eq!(pinned("spark-intake"), waves * rows * hidden * 2);
+        assert_eq!(device(DeviceKind::Rtx).items.iter().find(|i| i.group == "Spark intake planes").unwrap().bytes,
+            cuteafd_loader_placement::serving_capacity::prefill_return_bytes(waves, rows, 1, hidden));
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen_small_card_one_spark_buffers_three_waves_with_one_compute_slot() {
     use cuteafd_core::memory_layout::DeviceKind;
     let dir = qwen_snapshot(4);

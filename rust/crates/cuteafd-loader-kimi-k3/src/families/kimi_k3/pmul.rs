@@ -350,29 +350,14 @@ pub fn spark_budget(
             overhead.push(0);
             continue;
         }
-        let bytes = executions
+        let workspace = executions
             .workspace_bytes(|extent| super::spark::pmul_owner_bytes(extent, unit_limit))?
-            .and_then(|bytes| bytes.total())
             .context("PMUL1x Spark execution owners overflow")?;
         let io = working.rank_endpoints_io(rank, ExpertGeometry::KIMI_K3, endpoints, rings)?;
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
             .context("Spark runtime reserve overflow")?;
-        overhead.push(
-            [
-                bytes,
-                io.host_exchange,
-                io.row_indices,
-                io.mapped_rings,
-                io.endpoint_staging,
-                runtime,
-            ]
-            .into_iter()
-            .try_fold(0u64, |total, n| {
-                total
-                    .checked_add(n)
-                    .context("PMUL1x Spark owner sum overflow")
-            })?,
-        );
+        overhead.push(io.serve_owners(workspace)?.checked_add(runtime)
+            .context("PMUL1x Spark owner sum overflow")?);
     }
     Ok(SparkBudgetInventory {
         load_owners,

@@ -818,7 +818,32 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
     if family == "kimi_k3" {
         return kimi_charge(device, working.spark_ranks, executions);
     }
-    charge_owners(device, executions, owner_bytes(input, working, family, device.index as usize)?)
+    let rank = device.index as usize;
+    // Only width-keyed package censuses verified against the worker's
+    // allocations qualify. Legacy backends can report scratch with no I/O.
+    let verified = match family {
+        "glm5" => Some((cuteafd_core::ExpertGeometry::GLM5, ExpertFormat::Fp8Block128)),
+        "glm5_flash" => Some((cuteafd_core::ExpertGeometry::GLM5_FLASH, ExpertFormat::Fp8Block128)),
+        "qwen4" => Some((cuteafd_core::ExpertGeometry::QWEN4, ExpertFormat::Nvfp4)),
+        _ => None,
+    };
+    if let Some((shape, format)) = verified {
+        use crate::plan::spark_executions::SparkBackend;
+        if SparkBackend::for_catalog(input.expert_catalog()?)? == SparkBackend::Fp8 {
+            let (geometry, groups) = native_groups(input, family, working, rank)?
+                .context("selected native Spark rank has no expert groups")?;
+            charge_owners(device, executions, |extent| fp8_owner_bytes(family, geometry, &groups, extent))?;
+            // One group on the widest execution must cover the whole link,
+            // even if decode is wider than prefill. Preserve larger ingress
+            // and the independent legacy wave residual.
+            if geometry.same_shape(&shape) && groups.iter().all(|&(kind, _)| kind == format) {
+                let covered = group_io_bytes(family, format, geometry, executions.capacity());
+                device.items.retain(|item| item.group != "expert intake" || item.bytes > covered);
+            }
+            return Ok(());
+        }
+    }
+    charge_owners(device, executions, owner_bytes(input, working, family, rank)?)
 }
 
 /// Installed wave programs are part of the same owner, not an extra arena charge.

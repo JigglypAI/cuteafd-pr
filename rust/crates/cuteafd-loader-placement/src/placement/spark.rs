@@ -1,6 +1,6 @@
 //! Component selection and per-selected-rank expert transport accounting.
 use super::{Demand, PlacementError};
-use cuteafd_core::ExpertGeometry;
+use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, ExpertGeometry};
 
 /// Selected receive mode is a physical fact; this recipe never runs the probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -802,6 +802,28 @@ pub struct SparkLoadOwners {
     pub source: &'static str,
 }
 
+/// A family census includes intake inside the execution slots. Runtime
+/// headroom is separate so it cannot mask an undersized device workspace.
+#[derive(Debug, Clone, Copy)]
+pub struct SparkWorkerReserve {
+    pub workspace: SparkWorkspaceBytes,
+    pub runtime: u64,
+}
+
+impl SparkWorkerReserve {
+    pub fn total(self) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        self.workspace.total().and_then(|n| n.checked_add(self.runtime))
+            .context("Spark worker reserve overflow")
+    }
+
+    fn with_transport(self, io: SparkIoBytes) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        io.serve_owners(self.workspace)?.checked_add(self.runtime)
+            .context("Spark worker overhead overflow")
+    }
+}
+
 /// Offline Spark ceiling: exact header arenas and endpoint allocations plus an
 /// explicitly estimated worker reserve. Feeds the existing pool-first solver's
 /// mandatory prefix; it does not choose RTX owners or allocate worker storage.
@@ -817,10 +839,11 @@ pub struct SparkBudgetInventory {
 }
 
 impl SparkBudgetInventory {
+    /// EXL3 slot storage includes the wire and routes and the output arena.
+    /// Charge only the separate transport buffers beside the family reserve.
     pub fn exl3(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
         endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
-        budget: u64, estimated_reserve: u64) -> anyhow::Result<Self> {
-        use anyhow::Context;
+        budget: u64, reserve: SparkWorkerReserve) -> anyhow::Result<Self> {
         let mut resident = vec![Vec::with_capacity(working.spark_layers.len()); working.spark_ranks];
         for &layer in &working.spark_layers {
             for (costs, bytes) in resident.iter_mut().zip(catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?) {
@@ -830,19 +853,18 @@ impl SparkBudgetInventory {
         let mut overhead = Vec::new();
         for rank in 0..working.spark_ranks {
             let io = working.rank_endpoints_io(rank, catalog.routed_experts().geometry()?, endpoints, rings)?;
-            let bytes = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings,
-                io.endpoint_staging, estimated_reserve].into_iter().try_fold(0u64, |sum, bytes|
-                    sum.checked_add(bytes).context("Spark estimated overhead overflow"))?;
-            overhead.push(bytes);
+            overhead.push(reserve.with_transport(io)?);
         }
         Ok(Self { load_owners: Vec::new(), layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
     }
 
     /// Exact per-rank Spark ceiling for fp8-family / MXFP4 catalogs (e.g. Ergo native MXFP4),
     /// matching [`SparkAssignment::resident_from_catalog`] with zero disk reads.
+    /// The MXFP4 execution slots already include input, IDs and the identity
+    /// map. Partial results land directly in the registered reply ring.
     pub fn mxfp4(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
         endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
-        budget: u64, estimated_reserve: u64) -> anyhow::Result<Self> {
+        budget: u64, reserve: SparkWorkerReserve) -> anyhow::Result<Self> {
         use anyhow::Context;
         let fp8 = catalog.fp8().context("MXFP4 Spark inventory requires routed expert headers")?;
         let mut resident = vec![Vec::with_capacity(working.spark_layers.len()); working.spark_ranks];
@@ -860,10 +882,7 @@ impl SparkBudgetInventory {
         let mut overhead = Vec::new();
         for rank in 0..working.spark_ranks {
             let io = working.rank_endpoints_io(rank, catalog.routed_experts().geometry()?, endpoints, rings)?;
-            let bytes = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings,
-                io.endpoint_staging, estimated_reserve].into_iter().try_fold(0u64, |sum, bytes|
-                    sum.checked_add(bytes).context("Spark estimated overhead overflow"))?;
-            overhead.push(bytes);
+            overhead.push(reserve.with_transport(io)?);
         }
         Ok(Self { load_owners: Vec::new(), layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
     }
@@ -955,6 +974,25 @@ pub struct SparkIoBytes {
     pub mapped_rings: u64,
     /// Retained response prefixes are private to each persistent connection.
     pub endpoint_staging: u64,
+}
+
+impl SparkIoBytes {
+    /// Intake lives on the device. Neither pinned staging nor process headroom
+    /// can substitute for the slot's input, route and reply planes.
+    pub fn validate_workspace(self, workspace: SparkWorkspaceBytes) -> anyhow::Result<()> {
+        anyhow::ensure!(workspace.device_bytes >= self.intake,
+            "Spark device workspace {} omits intake {}", workspace.device_bytes, self.intake);
+        Ok(())
+    }
+
+    /// Match worker admission. Execution slots already own intake.
+    pub fn serve_owners(self, workspace: SparkWorkspaceBytes) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        self.validate_workspace(workspace)?;
+        [workspace.device_bytes, workspace.pinned_bytes, self.host_exchange, self.row_indices,
+            self.mapped_rings, self.endpoint_staging].into_iter().try_fold(0u64, |sum, bytes|
+                sum.checked_add(bytes).context("Spark serve owner sum overflow"))
+    }
 }
 
 #[cfg(test)]
@@ -1311,6 +1349,23 @@ mod tests {
         let mut larger = report;
         larger.runtime.workspace_bytes = 1 << 30;
         assignment.validate(&larger).unwrap();
+    }
+
+    #[test]
+    fn spark_serve_owners_require_device_intake_once() -> anyhow::Result<()> {
+        let io = SparkIoBytes { intake: 1024, host_exchange: 512, row_indices: 4,
+            mapped_rings: 8192, endpoint_staging: 132 };
+        let workspace = SparkWorkspaceBytes { device_bytes: io.intake, pinned_bytes: 256 };
+        assert_eq!(io.serve_owners(workspace)?, 1024 + 256 + 512 + 4 + 8192 + 132);
+        let short = SparkWorkspaceBytes { device_bytes: io.intake - 1, ..workspace };
+        assert!(io.serve_owners(short).unwrap_err().to_string().contains("omits intake"));
+        let reserve = SparkWorkerReserve { workspace, runtime: 4096 };
+        assert_eq!(reserve.with_transport(io)?, io.serve_owners(workspace)? + 4096);
+        assert!(SparkWorkerReserve { workspace: short, ..reserve }.with_transport(io).is_err());
+        assert!(SparkWorkerReserve { runtime: u64::MAX, ..reserve }.with_transport(io).is_err());
+        let overflow = SparkWorkspaceBytes { device_bytes: u64::MAX - 256, ..workspace };
+        assert!(io.serve_owners(overflow).unwrap_err().to_string().contains("overflow"));
+        Ok(())
     }
 
     #[test]

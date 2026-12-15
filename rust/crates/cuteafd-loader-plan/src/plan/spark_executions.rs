@@ -155,6 +155,11 @@ pub fn admit_family(family: &str, exports: &[u32], decode_rows: Option<u32>,
     admit_family_lanes(family, exports, decode_rows, unit_rows, waves, lanes)
 }
 
+/// Linked GLM Flash program covering a validated decode request.
+pub fn glmf_program_decode_rows(rows: u64) -> u64 {
+    if rows > 64 { 128 } else { 64 }
+}
+
 /// [`admit_family`] at a resolved decode-lane count (a family that runs one
 /// or two lanes admits one Spark decode execution per resolved lane).
 pub fn admit_family_lanes(family: &str, exports: &[u32], decode_rows: Option<u32>,

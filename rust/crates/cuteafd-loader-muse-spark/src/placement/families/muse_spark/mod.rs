@@ -448,15 +448,15 @@ pub fn spark_executions(waves: u64, unit_rows: u64) -> Result<cuteafd_core::Spar
 }
 
 /// The pre-placement Spark reserve at `decode_rows` verify rows: the runtime residual plus the typed owners.
-pub fn spark_reserve_bytes_for_rows(world: usize, waves: u64, unit_rows: u64, decode_rows: u32) -> Result<u64> {
-    let owners = spark_executions_for_rows(waves, unit_rows, decode_rows)?.workspace_bytes(|extent| owner_bytes(world, extent))?
-        .and_then(|bytes| bytes.total()).context("Muse Spark owner reserve overflow")?;
-    cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
-        .and_then(|bytes| bytes.checked_add(owners)).context("Muse Spark reserve overflow")
+pub fn spark_reserve_bytes_for_rows(world: usize, waves: u64, unit_rows: u64, decode_rows: u32) -> Result<SparkWorkerReserve> {
+    let workspace = spark_executions_for_rows(waves, unit_rows, decode_rows)?.workspace_bytes(|extent| owner_bytes(world, extent))?
+        .context("Muse Spark owner reserve overflow")?;
+    let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Muse Spark reserve overflow")?;
+    Ok(SparkWorkerReserve { workspace, runtime })
 }
 
 /// The pre-placement Spark reserve: the runtime residual plus the typed owners.
-pub fn spark_reserve_bytes(world: usize, waves: u64, unit_rows: u64) -> Result<u64> {
+pub fn spark_reserve_bytes(world: usize, waves: u64, unit_rows: u64) -> Result<SparkWorkerReserve> {
     spark_reserve_bytes_for_rows(world, waves, unit_rows, cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS)
 }
 

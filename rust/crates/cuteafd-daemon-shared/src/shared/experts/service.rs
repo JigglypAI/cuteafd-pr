@@ -1563,9 +1563,9 @@ mod tests {
                 0, 44_826_624, 268_435_456, workspace)?;
             let rings = worker_ring_geometry(&config)?;
             let io = working.rank_io(rank, geometry, 1024, false, rings)?;
-            let coordinator = resident as u64 + io.mapped_rings + io.intake
+            let coordinator = resident as u64 + io.mapped_rings
                 + io.host_exchange + io.row_indices + io.endpoint_staging
-                + kimi_k3::spark::reserve_bytes(6, 3, 1024)?
+                + kimi_k3::spark::reserve_bytes(6, 3, 1024)?.total()?
                 + cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident as u64);
             assert_eq!(budget.headroom as u64,
                 cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident as u64) + 4096);
@@ -1573,7 +1573,7 @@ mod tests {
             assert_eq!(budget.serve_peak, resident + workspace + budget.exchange + budget.row_indices
                 + budget.rings + budget.endpoint_staging + budget.headroom);
             assert_eq!(coordinator - budget.serve_peak as u64,
-                cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES + io.intake);
+                cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES);
             assert!(budget.load_peak > config.device_budget);
             assert!(budget.serve_peak > config.device_budget);
             assert!(budget.load_peak as u64 <= coordinator);

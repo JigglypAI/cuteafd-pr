@@ -120,7 +120,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let expert_placement = ExpertPlacement::from_spark_ranks(expert_world);
         let lanes = prefill.waves;
         let decode_rows_req = u64::from(options.decode_rows);
-        let decode_rows = if decode_rows_req > 64 { 128 } else { 64 };
+        let decode_rows = crate::serving_capacity::glmf_program_decode_rows(decode_rows_req);
         anyhow::ensure!(exlr8.is_none() || decode_rows_req <= 64,
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let draft_config = if options.glmf_drafter_disabled || options.drafter_bytes > 0 { None } else {
@@ -595,19 +595,15 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: effective, worker_budget_bytes: effective,
                 kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact),
                     Item::new(Category::Runtime, "context+modules", "", 512 * MIB, Basis::Calibrated)] };
-            let io = model.spec().moe.as_ref()
-                .ok_or(placement::PlacementError::Inventory("Spark experts need routed geometry"))
-                .and_then(|moe| {
-                    let geometry = cuteafd_core::ExpertGeometry { hidden: model.spec().hidden as u32,
-                        experts: moe.experts as u32, topk: moe.top_k as u32,
-                        intermediate: moe.intermediate as u32, layers: model.spec().layers.len() as u32,
-                        activation: cuteafd_core::ExpertActivation::SiluClamp10 };
-                    u32::try_from(options.spark_capacity_rows)
-                        .map_err(|_| placement::PlacementError::Overflow("Spark capacity"))
-                        .and_then(|capacity| charge_spark_io(&mut device, &working, geometry, capacity,
-                            checkpoint.spark_input_is_bf16(), spark_ring_geometry(spark_endpoints("glm5_flash", working.prefill_lanes)),
-                            gib(56) * options.spark_capacity_rows / 4096))
-                });
+            let io = (|| -> anyhow::Result<()> {
+                let moe = model.spec().moe.as_ref().context("Spark experts need routed geometry")?;
+                let geometry = cuteafd_core::ExpertGeometry { hidden: model.spec().hidden as u32,
+                    experts: moe.experts as u32, topk: moe.top_k as u32,
+                    intermediate: moe.intermediate as u32, layers: model.spec().layers.len() as u32,
+                    activation: cuteafd_core::ExpertActivation::SiluClamp10 };
+                charge_worker_io(&mut device, &working, geometry, options, checkpoint.spark_input_is_bf16(),
+                    configured_spark_rings()?)
+            })();
             if let Err(error) = io {
                 report.placement_supported = false;
                 notes.push(format!("Spark rank {rank} I/O admission: {error}"));
@@ -637,11 +633,122 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     MemoryLayout { devices, pool_tokens: pool, waste, notes }
 }
 
+fn charge_worker_io(device: &mut DeviceLayout, working: &placement::SparkWorkingSet,
+    geometry: cuteafd_core::ExpertGeometry, options: &LayoutOptions, bf16: bool,
+    rings: cuteafd_core::SparkRings) -> anyhow::Result<()> {
+    use crate::serving_capacity::{glmf_expert_rows, glmf_program_decode_rows};
+    use cuteafd_core::{SparkEndpoint, SparkIngress};
+    let unit = u32::try_from(options.spark_capacity_rows).context("GLM Flash Spark prefill capacity")?;
+    let decode = glmf_program_decode_rows(u64::from(options.decode_rows));
+    let endpoint = SparkEndpoint {
+        capacity: u32::try_from(glmf_expert_rows(u64::from(unit), decode)).context("GLM Flash Spark capacity")?,
+        ingress: if bf16 { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 },
+        ring_depth: None, partial_reply_bytes: None,
+    };
+    // Only the legacy wave residual uses the prefill unit. The single link and
+    // its shared planes must hold the wider of prefill and the decode program.
+    charge_spark_links(device, working, geometry, unit, &[endpoint],
+        rings, gib(56) * u64::from(unit) / 4096)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_core::coordinator_programs::{AttentionReductionPlan, select_core_view_plans, select_card_plans};
     use crate::{serving_capacity::GlmfCoreScratch, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape, serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_manifest_scratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages};
+
+    #[test]
+    fn glmf_fp8_verified_slot_holds_intake_once() -> anyhow::Result<()> {
+        use crate::plan::testing;
+        use cuteafd_core::ExpertGeometry;
+        let root = tempfile::tempdir()?;
+        let cfg = testing::glm5_flash_config(4);
+        testing::write_snapshot(root.path(), &cfg, &testing::glm5_flash_tensors(&cfg), None);
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(root.path(), crate::FAMILIES)?;
+        let geometry = ExpertGeometry::GLM5_FLASH;
+        let rings = configured_spark_rings()?;
+        // fp8-glmf/tp2 SM121 package 1eb846837942, ABI 7. The worker
+        // selects the first covering capacity and retains one scratch per owner.
+        let scratch = |n: u64| [(1, 120_832), (16, 1_841_152), (80, 9_185_280),
+            (128, 14_692_352), (256, 29_380_608), (1024, 159_454_208), (4096, 470_028_288)]
+            .into_iter().find(|&(rows, _)| rows >= n).unwrap().1;
+        let row = 4096 + 4096 / 32 + 8 * 8 + 4096 * 2;
+        for (unit, decode_rows) in [(64, 64), (64, 128), (256, 128), (1024, 64), (4096, 128)] {
+            let options = LayoutOptions { spark_capacity_rows: unit, decode_rows, prefill_waves: 1,
+                prefill_unit_rows: Some(unit), ..Default::default() };
+            let executions = planned_spark_executions("glm5_flash", SparkBackend::Fp8,
+                Some(decode_rows), &options)?;
+            let decode = u64::from(decode_rows);
+            let working = placement::SparkWorkingSet { spark_layers: vec![3], spark_ranks: 2,
+                prefill_lanes: 1, ..Default::default() };
+            for rank in 0..2 {
+                for bf16 in [false, true] {
+                    let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank,
+                        capacity_bytes: 0, worker_budget_bytes: 0, items: vec![], kv_tokens: 0 };
+                    charge_worker_io(&mut device, &working, geometry, &options, bf16, rings)?;
+                    let before = device.used_bytes();
+                    let bytes = |device: &DeviceLayout, name| device.items.iter()
+                        .filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
+                    let intake = bytes(&device, "expert intake");
+                    let residual = bytes(&device, "expert waves");
+                    assert_eq!(intake, unit.max(decode) * if bf16 { 4096 * 4 + 64 } else { row });
+                    let worker = scratch(decode) + decode * row + (scratch(unit) + unit * row).saturating_sub(residual)
+                        + (unit + decode) * 8 * 8;
+                    device.capacity_bytes = before + worker - if bf16 { 0 } else { intake };
+                    for _ in 0..2 {
+                        spark_slots::charge_executions(&mut device, &input, &working, "glm5_flash", &executions)?;
+                        assert_eq!(bytes(&device, "expert intake"), if bf16 { intake } else { 0 });
+                        assert_eq!(device.free_bytes(), 0, "rank {rank} m{unit} decode {decode} bf16 {bf16}");
+                    }
+                    device.capacity_bytes -= 1;
+                    assert_eq!(device.free_bytes(), -1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_worker_io_covers_the_decode_program() -> anyhow::Result<()> {
+        use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+        let geometry = ExpertGeometry::GLM5_FLASH;
+        let working = placement::SparkWorkingSet { spark_layers: vec![3], spark_ranks: 2,
+            prefill_lanes: 1, ..Default::default() };
+        let configured = configured_spark_rings()?;
+        let overflow = LayoutOptions { spark_capacity_rows: u64::from(u32::MAX) + 1, ..Default::default() };
+        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 1,
+            capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+        let error = charge_worker_io(&mut device, &working, geometry, &overflow, false, configured).unwrap_err();
+        assert!(error.to_string().contains("GLM Flash Spark prefill capacity"));
+        assert!(device.items.is_empty());
+        for rings in [configured,
+            cuteafd_core::SparkRings { depth: 2, slot_bytes: 1_048_577, ..configured },
+            cuteafd_core::SparkRings { depth: 8, slot_bytes: 524_288, ..configured },
+        ] {
+            for (unit, decode_rows, capacity) in [(64, 64, 64), (64, 96, 128), (64, 128, 128), (256, 128, 256)] {
+                let options = LayoutOptions { spark_capacity_rows: unit, decode_rows, ..Default::default() };
+                for ingress in [SparkIngress::Bf16, SparkIngress::Fp8K32] {
+                    let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 1,
+                        capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+                    charge_worker_io(&mut device, &working, geometry, &options, ingress == SparkIngress::Bf16, rings)?;
+                    let endpoint = SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None };
+                    let (send, recv) = endpoint.wire_bytes(geometry).unwrap();
+                    let span = |bytes: usize| bytes.max(rings.slot_bytes).min(rings.max_frame_bytes)
+                        .div_ceil(4096) * 4096 * rings.depth;
+                    let expected = working.rank_endpoints_io(1, geometry, &[endpoint], rings)?;
+                    for (name, bytes) in [("rdma rings", (span(send) + span(recv)) as u64),
+                        ("endpoint response prefixes", 128 + 4 * u64::from(capacity)),
+                        ("expert row indices", 4 * u64::from(capacity)), ("expert intake", expected.intake),
+                        ("host expert exchange", expected.host_exchange)] {
+                        let owners: Vec<_> = device.items.iter().filter(|i| i.group == name).map(|i| i.bytes).collect();
+                        assert_eq!(owners, [bytes], "{name} {unit}/{decode_rows} {ingress:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_tp2_step_and_context_admission_match_selected_runtime_recipes() {
