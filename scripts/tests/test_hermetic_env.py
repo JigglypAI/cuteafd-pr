@@ -9,6 +9,7 @@ can see a leak, so a passing guard is not vacuous.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -93,3 +94,17 @@ def test_minimal_env_keeps_test_settings(monkeypatch: pytest.MonkeyPatch) -> Non
     env = minimal_env({"EXTRA": "2"}, EXTRA="3")
     assert env["HERMETIC_ENV_846_SET_BY_TEST"] == "1" and env["EXTRA"] == "3"
     assert env["PATH"] == os.environ["PATH"] and env["HOME"] == os.environ["HOME"]
+
+
+def test_minimal_env_keeps_the_jobs_limits() -> None:
+    """A child must not see GPUs, go online or use more threads because its environment is minimal."""
+    limits = {"CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "void", "HF_HUB_OFFLINE": "1",
+              "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    # A fresh process: the limits are inherited at start-up, not set by a test.
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import hermetic_env; "
+            "print(json.dumps(hermetic_env.minimal_env()))")
+    result = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts/lib")],
+                            env=minimal_env(limits, **{SECRET_NAME: "fake"}), capture_output=True, text=True, check=True)
+    child = json.loads(result.stdout)
+    assert {name: child.get(name) for name in limits} == limits
+    assert SECRET_NAME not in child

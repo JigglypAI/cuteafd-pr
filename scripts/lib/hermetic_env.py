@@ -6,7 +6,7 @@ frame's argument values when the call fails. minimal_env() gives a child only:
 
 - the names cpu-gate's script tests already get (gate_privacy.base, CHILD_DEFAULTS,
   NO_LOGINS, TMPDIR and GIT_CEILING_DIRECTORIES), plus locale, terminal and Python
-  start-up basics, and
+  start-up basics, and the job's device, offline and thread-count limits, and
 - whatever this pytest process set or changed after it started: conftest and
   monkeypatch settings, the stubs and fake hosts tests point helpers at.
 
@@ -27,6 +27,10 @@ INHERITED = frozenset((
     'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'HF_HUB_DISABLE_IMPLICIT_TOKEN', 'HF_TOKEN_PATH',
     'PYTHONDONTWRITEBYTECODE', 'PYTHONNOUSERSITE', 'PYTHONPATH', 'VIRTUAL_ENV',
     'PYTEST_XDIST_WORKER', 'PYTEST_XDIST_WORKER_COUNT',
+    # Limits the job set: hidden GPUs stay hidden, offline stays offline, and a child computes
+    # with the same thread count (a different one can change floating-point bits).
+    'CUDA_VISIBLE_DEVICES', 'NVIDIA_VISIBLE_DEVICES', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE',
+    'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
 ))
 
 
