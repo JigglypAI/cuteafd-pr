@@ -12,6 +12,14 @@ pub fn layer_slice(cfg: &Ling3Config, layer: usize, world: usize, rank: usize) -
     LingLayerSlice::from_meta(&cfg.routed_meta(), layer, world, rank)
 }
 
+/// The NextN layer whole on the coordinator: its experts are FP8 whatever the backbone's format.
+pub fn nextn_slice(cfg: &Ling3Config) -> Result<LingLayerSlice> {
+    ensure!(matches!(cfg.activation(cfg.mtp_layer(), false, true), Some(FfnActivation::SiluFp32Once)),
+        "unsupported Ling NextN routed activation");
+    Ok(LingLayerSlice { layer: cfg.mtp_layer(), world: 1, rank: 0, first: 0, width: cfg.moe_intermediate,
+        class: LingRoutedClass::Once0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -92,6 +92,8 @@ pub enum ExecutionError {
     #[error("Ling MLA_KV_CACHE {0} (BMS) needs the BMS page writers (latent staging, open-write, seal) wired \
         into the MLA step, which the BMS stage of the engine adds")]
     BmsWriters(MlaKvLayout),
+    #[error(transparent)]
+    Mtp(#[from] mtp::MtpError),
     #[error("Ling speculative verify needs KDA replay records, which only an admitted drafter allocates \
         (native MTP, L10a)")]
     NoReplay,
@@ -100,6 +102,7 @@ pub enum ExecutionError {
 /// Refuse, before any owner is built, a launch this execution does not run yet.
 pub fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
     if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
+    if resolved.mtp > 0 { mtp::check_launch(resolved.ranks(), resolved.record)?; }
     Ok(())
 }
 
@@ -234,7 +237,7 @@ impl Tables {
             ("cu_seqlens", i32s(&self.cu_seqlens))]
     }
 
-    fn rows(&self) -> usize { self.kda_slots.len() }
+    pub(super) fn rows(&self) -> usize { self.kda_slots.len() }
     fn batch(&self) -> usize { self.seqlens.len() }
 }
 
@@ -483,14 +486,15 @@ impl<'a> LingExecution<'a> {
     }
 
     /// Mount the native NextN drafter over its arena and pages, on rank 0's lane stream with
-    /// the target's decode programs. Refused on a pair, for BMS records, and without the KDA
-    /// replay owners a speculative verify needs.
+    /// the target's decode programs. Refused on a pair, for BMS records, without the KDA replay
+    /// owners a speculative verify needs, and without its routed experts on this GPU.
     pub fn mount_mtp(&mut self, programs: &'a Programs<'a>, weights: RankWeights<'a>, pages: Rc<MtpPages<'a>>)
         -> Result<()> {
         let core = &self.core;
         mtp::check_launch(core.ranks.len(), core.resolved.record)?;
         ensure!(self.mtp.is_none(), "Ling NextN drafter mounted twice");
         ensure!(core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
+        ensure!(self.experts.onboarded(core.cfg.mtp_layer()), super::experts::ExpertsError::Unowned(core.cfg.mtp_layer()));
         let rank = &core.ranks[0];
         ensure!(Rc::ptr_eq(pages.stream(), &rank.stream), "Ling NextN pages order on another stream than rank 0's lane");
         ensure!(pages.pages() == rank.mla.layout().pages(), "Ling NextN pool differs from the target's pages");
@@ -498,7 +502,7 @@ impl<'a> LingExecution<'a> {
         let names = programs::programs(&core.resolved, cfg)?;
         let capture = usize::try_from(core.resolved.prefill.unit_rows * core.resolved.prefill.waves)?;
         let inv_freq = le_bytes(&core.resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
-        self.mtp = Some(LingMtp::new(programs, cfg, &names.decode, &programs::mtp_programs(cfg)?, weights, pages,
+        self.mtp = Some(LingMtp::new(programs, cfg, &names.decode, &programs::mtp_programs(cfg, core.resolved.decode_rows)?, weights, pages,
             core.resolved.decode_rows, capture, core.resolved.context, core.resolved.rope.mscale()?, &inv_freq)?);
         Ok(())
     }
@@ -980,16 +984,15 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let rows = self.verified.take().context("Ling accept without a speculative verify")?;
-        let kept: Vec<&Kept> = kept.iter().filter(|k| k.kept.is_some()).collect();
-        ensure!(kept.iter().all(|k| k.first_row + k.rows <= rows), "Ling accept outside its verify rows");
-        if kept.is_empty() { return Ok(()); }
-        let data = le_bytes(&commit_tables(&kept)?, i32::to_le_bytes);
+        let tables = commit_tables(kept, rows)?;
+        if tables.is_empty() { return Ok(()); }
+        let (sequences, data) = (tables.len() / 3, le_bytes(&tables, i32::to_le_bytes));
         let lib = self.core.library;
         for rank in &self.core.ranks {
             let commit = rank.commit.as_ref().ok_or(ExecutionError::NoReplay)?;
             let dst = crate::shared::prefix::view(rank.decode_ws.plane("kda.tables")?, 0, data.len())?;
             let [state, conv, replay] = rank.kda.commit_operands()?;
-            let batch = CommitBatch { sequences: kept.len(), layers: self.core.cfg.kda_layers().len(),
+            let batch = CommitBatch { sequences, layers: self.core.cfg.kda_layers().len(),
                 slots: rank.kda.layout().slots(), state, conv_state: conv, replay, tables: dst };
             let s = rank.stream.raw;
             rank.stream.device.run(|| {
@@ -1029,7 +1032,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
-    fn drafter(&self) -> usize { if self.mtp.is_some() { mtp::DRAFTS } else { 0 } }
+    fn drafter(&self) -> usize { if self.mtp.is_some() { self.core.resolved.mtp } else { 0 } }
 
     fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
         let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;
@@ -1078,17 +1081,15 @@ fn target<'r, 'a>(core: &'r Core<'a>, graphs: Option<&'r JoinedGraphs<'a>>) -> R
         verify: rank.decode_ws.plane("x")?, graphs })
 }
 
-/// The commit's `[3, sequences]` I32 tables: slots, first rows, accepted rows.
-fn commit_tables(kept: &[&Kept]) -> Result<Vec<i32>> {
-    let mut tables = Vec::with_capacity(3 * kept.len());
-    for column in [|k: &Kept| k.slot, |k: &Kept| k.first_row, |k: &Kept| k.kept.unwrap_or(0)] {
-        for k in kept { tables.push(i32::try_from(column(k))?); }
-    }
-    Ok(tables)
+/// The commit's `[3, sequences]` I32 tables over the sequences a `rows`-row verify keeps: slots,
+/// first rows, accepted rows. A sequence without a keep leaves its recurrent state alone.
+pub(super) fn commit_tables(kept: &[Kept], rows: usize) -> Result<Vec<i32>> {
+    let kept: Vec<(&Kept, usize)> = kept.iter().filter_map(|k| Some((k, k.kept?))).collect();
+    ensure!(kept.iter().all(|(k, _)| k.first_row + k.rows <= rows), "Ling accept outside its verify rows");
+    kept.iter().map(|(k, _)| k.slot).chain(kept.iter().map(|(k, _)| k.first_row))
+        .chain(kept.iter().map(|&(_, accepted)| accepted)).map(|value| Ok(i32::try_from(value)?)).collect()
 }
 
-/// Drop is the terminal teardown: a failed, interrupted or earlier failed teardown aborts
-/// before any owner a blocked stream may still use is released.
 impl Drop for LingExecution<'_> {
     fn drop(&mut self) {
         decode_graph::fatal_drain(self.shutdown(), "Ling execution owner drop");
@@ -1313,9 +1314,11 @@ mod tests {
 
     #[test]
     fn commit_tables_are_slot_first_row_and_kept_columns() -> Result<()> {
-        let kept = [Kept { slot: 2, first_row: 0, rows: 4, kept: Some(3) }, Kept { slot: 7, first_row: 4, rows: 2,
-            kept: Some(1) }];
-        assert_eq!(commit_tables(&kept.iter().collect::<Vec<_>>())?, [2, 7, 0, 4, 3, 1]);
+        let kept = [Kept { slot: 2, first_row: 0, rows: 4, kept: Some(3) }, Kept { slot: 5, first_row: 4, rows: 1,
+            kept: None }, Kept { slot: 7, first_row: 5, rows: 2, kept: Some(1) }];
+        assert_eq!(commit_tables(&kept, 7)?, [2, 7, 0, 5, 3, 1], "a sequence without a keep commits nothing");
+        assert!(commit_tables(&kept, 6).is_err());
+        assert!(commit_tables(&kept[1..2], 7)?.is_empty());
         Ok(())
     }
 

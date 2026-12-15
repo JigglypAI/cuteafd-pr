@@ -182,6 +182,18 @@ pub fn rtx_expert_bytes(cfg: &Ling3Config, rows: u64, width: u64) -> u64 {
     align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
 }
 
+/// The FP8 class package's decode workspace at its 64-row brick: the program scratch (route
+/// metadata, pair tables, the BF16 rows, gate|up and the SwiGLU product) and one BF16 output.
+/// The coordinator checks both against its installed package before allocating.
+pub fn rtx_fp8_workspace(cfg: &Ling3Config) -> (u64, u64) {
+    let (rows, hidden, width) = (cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64, cfg.hidden as u64,
+        cfg.moe_intermediate as u64);
+    let pairs = rows * cfg.topk as u64;
+    let scratch = [(4 + 3 * cfg.experts as u64 + 1) * 4, pairs * 4, pairs * 4, pairs * hidden * 2, pairs * 2 * width * 2,
+        pairs * width * 2].iter().map(|bytes| bytes.next_multiple_of(1024)).sum();
+    (scratch, rows * hidden * 2)
+}
+
 /// SM121 K45 class-bank owner census. The coordinator has no worker DSOs.
 /// The worker independently sizes its authenticated manifests in Exl3Worker::plan_banks
 /// and SparkAdmission checks the retained device and pinned bytes separately.
@@ -230,10 +242,23 @@ pub fn spark_execution_bytes(cfg: &Ling3Config, unit_rows: u64, waves: u64, deco
 /// prefill call's final-normed hidden rows (`prefill_rows`, every wave), which the canonical
 /// catch-up reads in `DECODE_ROWS` blocks.
 pub fn mtp_bytes(cfg: &Ling3Config, decode_rows: u64, prefill_rows: u64, context: u64) -> Result<u64> {
-    let step = RankStep { cfg, kda: KdaLayout::new(cfg, 1, super::cache::KdaState::F32)?, ranks: 1, mla: true,
-        context, drafter: true };
     let capture = align(prefill_rows * cfg.hidden as u64 * 2);
-    step.decode_bytes(decode_rows)?.checked_add(capture).context("Ling MTP step owners overflow")
+    mtp_step(cfg, context)?.decode_bytes(decode_rows)?.checked_add(capture).context("Ling MTP step owners overflow")
+}
+
+fn mtp_step(cfg: &Ling3Config, context: u64) -> Result<RankStep<'_>> {
+    Ok(RankStep { cfg, kda: KdaLayout::new(cfg, 1, super::cache::KdaState::F32)?, ranks: 1, mla: true, context,
+        drafter: true })
+}
+
+/// The step planes the host writes for the NextN layer.
+pub const MTP_UPLOADS: [&str; 6] = ["tokens", "mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"];
+
+/// The pinned staging of each [`MTP_UPLOADS`] plane (`ling3.mtp.uploads.{plane}`), whole extents.
+pub fn mtp_uploads(cfg: &Ling3Config, decode_rows: u64, context: u64) -> Result<Vec<(&'static str, u64)>> {
+    let planes = mtp_step(cfg, context)?.planes(Phase::Decode, decode_rows)?;
+    MTP_UPLOADS.into_iter().map(|name| Ok((name, planes.iter().find(|p| p.name == name)
+        .with_context(|| format!("Ling MTP upload plane {name} missing"))?.bytes))).collect()
 }
 
 #[cfg(test)]
@@ -283,6 +308,12 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The scratch the exported `fp8-ling3/rtx/tp1-w1280-once0-v1` bridge reports at m64.
+    #[test]
+    fn fp8_workspace_matches_the_class_package() {
+        assert_eq!(rtx_fp8_workspace(&cfg()), (8_137_728, 64 * 4096 * 2));
     }
 
     #[test]

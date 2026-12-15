@@ -51,7 +51,9 @@ fn tiny_tensors(mtp: bool, exl3: bool) -> Vec<testing::Tensor> {
             out.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), 576, h, None));
             out.extend(fp8(&format!("{a}.kv_b_proj"), heads * 256, 512, None));
             out.extend(fp8(&format!("{a}.dense"), h, heads * 128, None));
-            out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h]));
+            // The release keeps the target's head gates BF16 and the NextN layer's FP8.
+            if layer < 8 { out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h])); }
+            else { out.extend(fp8(&format!("{a}.g_proj"), heads, h, None)); }
             out.push(t(format!("{a}.q_a_layernorm.weight"), "BF16", &[128]));
             out.push(t(format!("{a}.kv_a_layernorm.weight"), "BF16", &[512]));
         }
@@ -530,7 +532,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
     // Layouts serve binds no owners for stay sizing-only.
     use cuteafd_loader_plan::{plan::MediaMode::Auto, plan::MediaMode::Off};
-    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (2, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
         options.vision = vision;
         let layout = options.layout.as_mut().unwrap();
@@ -730,6 +732,29 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
         let plan = solve(gpus, 2, &off, 110 * GIB).unwrap();
         assert!(plan.facts.allocations.iter().all(|a| !a.id.starts_with("ling3.mtp.")));
     }
+}
+
+/// The drafter pins one buffer per plane the host writes, each mapped once on the GPU, and pins
+/// nothing without the drafter.
+#[test]
+fn the_drafter_charges_each_pinned_upload_and_its_mapping() {
+    let mut s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+    let charged = |s: &recipe::Settings| solve(1, 2, s, 110 * GIB).unwrap().facts.allocations.into_iter()
+        .filter(|a| a.id.starts_with("ling3.mtp.uploads.")).collect::<Vec<_>>();
+    let plan = solve(1, 2, &s, 110 * GIB).unwrap();
+    let uploads = charged(&s);
+    let pages = s.context.maximum / 64;
+    assert_eq!(uploads.iter().map(|a| (a.id.trim_start_matches("ling3.mtp.uploads."), a.bytes)).collect::<std::collections::BTreeMap<_, _>>(),
+        [("tokens", 64 * 4), ("mla.slots", 64 * 8), ("positions", 64 * 24), ("page_table", 64 * pages * 4),
+            ("seqlens", 64 * 4), ("cu_seqlens", 65 * 4)].into());
+    for upload in &uploads {
+        assert_eq!((upload.location, upload.lifetime.first), (p::Location::PINNED, p::Phase::DraftLoad), "{}", upload.id);
+        let mapped = plan.facts.driver_page_tables.iter().filter(|m| m.backing == upload.id)
+            .map(|m| (m.location, m.mapped_bytes)).collect::<Vec<_>>();
+        assert_eq!(mapped, [(p::Location::coordinator(0), upload.bytes)], "{}", upload.id);
+    }
+    s.mtp = false;
+    assert!(charged(&s).is_empty());
 }
 
 fn placement_head(gpus: usize) -> u8 { crate::families::ling3::weights::head_rank(gpus) as u8 }

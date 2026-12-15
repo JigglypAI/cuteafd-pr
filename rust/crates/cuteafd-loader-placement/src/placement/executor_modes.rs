@@ -176,7 +176,7 @@ pub const LFM3: ExecutorModes = ExecutorModes {
 pub const LING3: ExecutorModes = ExecutorModes {
     family: "ling3",
     modes: &[WHOLE0, LayerMode::HeadSplit, WHOLE0_SPLIT, WHOLE1_SPLIT],
-    draft_experts: &[],
+    draft_experts: &[ExpertHome::RtxWhole { gpu: 0 }, ExpertHome::RtxWhole { gpu: 1 }],
     hops: true,
     attention: AttentionPlacement::Layers,
 };

@@ -13,7 +13,8 @@
 //! | `ling3.r{g}.bms.*` | each GPU owning MLA layers | opt-in BMS records (`DECODE_ROWS` <= 64) |
 //! | `ling3.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
 //! | `ling3.head.logits`, `ling3.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
-//! | `ling3.mtp.*` | head GPU (+ Sparks) | NextN arena, its own MLA pages, scratch, its routed experts |
+//! | `ling3.mtp.*` | head GPU | NextN arena, its own MLA pages, scratch, its FP8 routed experts |
+//! | `ling3.mtp.uploads.{plane}` | pinned host | NextN step uploads |
 //! | `ling3.r{g}.experts.{n}` | onboarding GPUs | header-exact routed layers `[..n]` (whole, or TP2 halves) |
 //! | `ling3.spark{r}.experts.{n}` | Spark ranks | header-exact LayerShard slices of layers `[n..]` |
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
@@ -47,8 +48,8 @@ pub struct Inventory {
     pub targets: Vec<WeightArenaLayout>,
     /// Routed layers in onboarding order (`layers[..n]` onboard).
     pub routed: Vec<RoutedLayer>,
-    /// The NextN drafter's arena (head GPU) and its routed experts.
-    pub mtp: Option<(WeightArenaLayout, RoutedLayer)>,
+    /// The NextN drafter's arena and its FP8 routed experts' arena, both on the head GPU.
+    pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
     /// Vision tower + projector arena.
     pub vision: Option<WeightArenaLayout>,
 }
@@ -232,8 +233,8 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         Variable::Lanes(vec![1]),
     ];
     let spark = |rank: usize| Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-    // Native NextN drafter: its own arena, MLA pages and scratch on the head GPU;
-    // its 512 routed experts as Spark slices, or whole on the head GPU without Sparks.
+    // Native NextN drafter: its own arena, MLA pages, scratch and 512 routed experts, whole on
+    // the head GPU. They stay FP8 beside a K4 backbone, whose Spark banks do not decode them.
     if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp) {
         variables.push(Variable::DraftHome(vec![head as u8]));
         let location = Location::coordinator(head as u8);
@@ -246,6 +247,11 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves,
             s.context.maximum).map_err(refusal)?,
             draft, Category::Drafter, "MTP step workspace and prefill hidden capture", maximum));
+        // Each destination plane has its own pinned buffer and driver mapping.
+        for (plane, bytes) in workspace::mtp_uploads(cfg, s.decode_rows, s.context.maximum).map_err(refusal)? {
+            components.extend(fixed(format!("ling3.mtp.uploads.{plane}"), Location::PINNED, bytes, draft,
+                Category::Staging, "MTP ordered uploads", maximum));
+        }
         // BMS draft pages: the NextN layer stages and seals its own open pages, so it
         // carries a private BMS owner set (one MLA layer) beside the target layers'.
         if s.record.is_bms() {
@@ -256,18 +262,12 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                     "MTP BMS staging and seal owners", maximum));
             }
         }
-        if inv.sparks == 0 {
-            components.extend(p::weight_arena_extent_components("ling3.mtp.experts", experts.whole.bytes(), location,
-                draft, maximum, MemoryKind::DrafterWeights)?);
-        } else {
-            for (rank, slice) in experts.spark.iter().enumerate() {
-                let bytes = WeightArenaLayout::spark_backing_bytes(slice.bytes()).map_err(refusal)?;
-                components.extend(fixed(format!("ling3.spark{rank}.mtp.experts"), spark(rank), bytes, draft,
-                    Category::Experts, "MTP routed expert slices", maximum));
-                components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-                    kind: ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena,
-                        location: spark(rank), lifetime: draft, backing: format!("ling3.spark{rank}.mtp.experts") } });
-            }
+        components.extend(p::weight_arena_extent_components("ling3.mtp.experts", experts.bytes() as u64, location,
+            draft, maximum, MemoryKind::DrafterWeights)?);
+        let (scratch, output) = workspace::rtx_fp8_workspace(cfg);
+        for (name, bytes) in [("scratch", scratch), ("output", output)] {
+            components.extend(fixed(format!("ling3.mtp.experts.{name}"), location, bytes, draft, Category::Drafter,
+                "MTP routed expert workspace", maximum));
         }
     }
     if let Some(arena) = inv.vision.as_ref().filter(|_| s.vision) {
@@ -497,7 +497,12 @@ pub fn execution(cfg: &Ling3Config, inv: &Inventory, s: &Settings, solved: &p::R
         hops: placement::plan_hops(&modes, &spec).map_err(|error| invalid(format!("ling3 hops: {error}")))?,
         tp2: (pair && count > 0).then(|| placement::Tp2Range { first: local[0], layers: count,
             peak_bytes: [packed.bytes(); 2] }),
-        draft_experts: None,
+        draft_experts: inv.mtp.as_ref().filter(|_| s.mtp).map(|(_, experts)| {
+            let gpu = head_rank(gpus) as u8;
+            placement::DraftExpertPlacement { mode: LayerMode::Whole { gpu, ffn: if pair { FfnMode::Split } else { FfnMode::Owner } },
+                experts: ExpertHome::RtxWhole { gpu }, layers: vec![cfg.mtp_layer()], arena_bytes: experts.bytes() as u64,
+                unit_map_fingerprints: vec![experts.id().to_owned()] }
+        }),
         items: (0..gpus).map(|gpu| solved.items(Location::coordinator(gpu as u8))).collect::<Result<_, _>>()?,
     };
     EXECUTOR.check(&placement).map_err(|error| invalid(format!("ling3 executor: {error}")))?;
