@@ -164,7 +164,7 @@ pub enum ReplyTransformRefusal {
     GroupedReplies,
     /// An unknown sidecar schema.
     UnknownSchema,
-    /// The sidecar file is missing here, or an expert shard has no published sha256.
+    /// The package here is a copy outside the Hub cache, or its sidecar file is missing or incomplete.
     IdentityUnverified,
     /// The sidecar payload, metadata or shape differs from the manifest's `reply_ref`.
     SidecarDigest,
@@ -185,7 +185,7 @@ impl fmt::Display for ReplyTransformRefusal {
             Self::I6ExpertsUnsupported => "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i6 needs EXL3 experts: the MXFP4 tiled epilogue has no row maximum",
             Self::GroupedReplies => "ERGO_SPARK_EXL3=grouped with mean requires SPARK_PREFILL_REPLY_FORMAT=i6",
             Self::UnknownSchema => "SPARK_REPLY_TRANSFORM refused: unknown reply_ref sidecar schema",
-            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs the reply_ref sidecar file and the published sha256 of every expert shard: use the Hub cache snapshot, or a complete copy of the package with its layout-repack.json; SPARK_REPLY_TRANSFORM=off serves without it",
+            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs the package in the Hub or SparkNest cache with its complete reply_ref sidecar file: this one is a copy elsewhere, or the file is missing or incomplete; SPARK_REPLY_TRANSFORM=off serves without it",
             Self::SidecarDigest => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar payload, metadata or shape differs from the manifest's reply_ref",
             Self::KernelsNotBound => "SPARK_REPLY_TRANSFORM=mean or svd is refused: the reply-transform kernels are not bound in this build; leave it off",
         })

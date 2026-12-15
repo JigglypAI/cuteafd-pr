@@ -198,8 +198,7 @@ Field rules:
   weights are read.
 - The loader parses it and exposes it as `CheckpointView::reply_ref()`. Ergo reads
   the file for `SPARK_REPLY_TRANSFORM=mean`, the default of its EXL3 prefill
-  replies when the entry exists. It identifies the expert shards by their Hub blob
-  names, or in a plain copy by the `sha256` and `bytes` in `layout-repack.json`.
+  replies when the entry exists.
 - Any schema change becomes `cuteafd-reply-ref-v2`, with no v1 reader kept.
 
 Calibration corpus provenance is not duplicated in `cuteafd-mc.json` (which stays

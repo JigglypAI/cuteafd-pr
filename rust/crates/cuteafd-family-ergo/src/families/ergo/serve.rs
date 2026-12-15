@@ -1450,7 +1450,7 @@ mod tests {
     #[test]
     fn startup_log_names_the_served_reply_formats() {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
-        use cuteafd_loader::families::ergo::{replies::SidecarState::{Absent, Ready, Unverified}, NativeSparkFormat::{Exl3, Mxfp4}};
+        use cuteafd_loader::families::ergo::{replies::SidecarState::{Absent, Ready, Unusable}, NativeSparkFormat::{Exl3, Mxfp4}};
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -1464,7 +1464,7 @@ mod tests {
         for (formats, experts, sidecar, prefill, transform, defaults) in [
             (SparkReplyFormats::default(), Exl3, Ready, "i6", "mean", ["i6", "mean"]),
             (SparkReplyFormats::default(), Exl3, Absent, "i8", "off", ["i8", "off"]),
-            (SparkReplyFormats::default(), Exl3, Unverified, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Exl3, Unusable, "i8", "off", ["i8", "off"]),
             (SparkReplyFormats::default(), Mxfp4, Absent, "i8", "off", ["i8", "off"]),
             (explicit, Exl3, Ready, "bf16", "off", ["i6", "mean"]),
         ] {

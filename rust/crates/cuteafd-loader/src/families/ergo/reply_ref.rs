@@ -18,12 +18,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The identity mode of weights named by their published sha256 (RFC #573 R3 section 6).
+/// The identity mode of a verified, immutable snapshot (RFC #573 R3 section 6).
 pub const IDENTITY_CONTENT_ADDRESSED: &str = "content-addressed";
-
-/// The package's own inventory of its shards (`quantization/repack_layout.py`).
-const LAYOUT_FILE: &str = "layout-repack.json";
-const LAYOUT_SCHEMA: &str = "cuteafd-quant-layout-repack-v1";
 
 /// One tensor's validated position in the sidecar file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +84,14 @@ impl Sidecar {
             return Err(refuse(Refusal::SidecarDigest,
                 format!("reply_ref sidecar sha256 {digest} differs from the manifest's {}", entry.sha256)));
         }
-        file.seek(SeekFrom::Start(0))?;
+        Self::open_header(snapshot, entry)
+    }
+
+    /// [`Self::open`] without the payload sha256: the header, every covered tensor's name and
+    /// extent, and the file's length.
+    fn open_header(snapshot: &Path, entry: &ReplyRef) -> Result<Self> {
+        let path = snapshot.join(&entry.file);
+        let mut file = File::open(&path).with_context(|| format!("opening reply_ref sidecar {}", path.display()))?;
         let mut size = [0u8; 8];
         file.read_exact(&mut size)?;
         let header_bytes = u64::from_le_bytes(size);
@@ -179,62 +182,12 @@ impl LayerMeans {
     }
 }
 
-/// The sha256 the package declares for each shard whose file here has the declared size.
-fn declared_digests(snapshot: &Path) -> Result<BTreeMap<String, String>> {
-    #[derive(serde::Deserialize)]
-    struct Shard { bytes: u64, sha256: String }
-    #[derive(serde::Deserialize)]
-    struct Layout { schema: String, files: BTreeMap<String, Shard> }
-    let path = snapshot.join(LAYOUT_FILE);
-    let layout: Layout = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
-        .with_context(|| format!("decoding {}", path.display()))?;
-    ensure!(layout.schema == LAYOUT_SCHEMA, "{LAYOUT_FILE} has schema {:?}", layout.schema);
-    Ok(layout.files.into_iter()
-        .filter(|(name, shard)| std::fs::metadata(snapshot.join(name)).is_ok_and(|m| m.is_file() && m.len() == shard.bytes))
-        .map(|(name, shard)| (name, shard.sha256)).collect())
-}
-
-/// Each shard's published sha256: the name of its blob in the snapshot's own immutable store
-/// ([`crate::published_blob`], the HF and SparkNest cache layout), or in a plain copy the
-/// digest the package declares for a file of that size. Both name the same payload, so a
-/// copy and a cache snapshot agree; neither is rehashed here.
-fn published_digests(snapshot: &Path, shards: &std::collections::BTreeSet<String>) -> Result<Vec<String>> {
-    let mut declared = None;
-    shards.iter().map(|shard| {
-        let store = match crate::published_blob::published_payload_sha256(snapshot, shard) {
-            Ok(oid) => return Ok(oid),
-            Err(error) => error,
-        };
-        if declared.is_none() { declared = Some(declared_digests(snapshot)); }
-        match declared.as_ref().expect("just read") {
-            Ok(digests) => digests.get(shard).cloned().ok_or_else(|| refuse(Refusal::IdentityUnverified,
-                format!("{shard}: {store:#}; {LAYOUT_FILE} declares no such file of this size"))),
-            Err(error) => Err(refuse(Refusal::IdentityUnverified, format!("{shard}: {store:#}; {error:#}"))),
-        }
-    }).collect()
-}
-
-/// What `view`'s location offers `mean`: the manifest's entry, the sidecar file and the
-/// identity of every covered layer's down weights. A snapshot without any of those shards is
-/// metadata for a plan, and is judged by its entry alone. The payload is verified when a
-/// Spark opens it.
-pub fn sidecar(view: &CheckpointView) -> super::replies::SidecarState {
-    use super::replies::SidecarState as State;
-    let Some(entry) = view.reply_ref() else { return State::Absent };
-    let snapshot = view.snapshot();
-    let Ok(shards) = down_shards(view, &entry.layers) else { return State::Unverified };
-    if !shards.iter().any(|shard| snapshot.join(shard).exists()) {
-        return State::Ready;
-    }
-    if snapshot.join(&entry.file).is_file() && published_digests(snapshot, &shards).is_ok() {
-        State::Ready
-    } else {
-        State::Unverified
-    }
-}
-
-/// The expert shards holding `layers`' routed down projections.
-fn down_shards(view: &CheckpointView, layers: &[usize]) -> Result<std::collections::BTreeSet<String>> {
+/// The content-addressed identity of the expert shards holding `layers`' routed down
+/// projections: each shard must be a published blob of this snapshot's own immutable store,
+/// named by its LFS sha256 oid ([`crate::published_blob`], the HF and SparkNest cache layout). The digest binds the view
+/// fingerprint, the snapshot revision directory name, the EXL3 codebook and every
+/// `(shard, oid)` in name order. A local or mutable snapshot raises `IdentityUnverified`.
+pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) -> Result<String> {
     let weights = view.weight_map().ok_or_else(|| refuse(Refusal::IdentityUnverified, "the view has no weight index"))?;
     let mut shards = std::collections::BTreeSet::new();
     for &layer in layers {
@@ -245,15 +198,6 @@ fn down_shards(view: &CheckpointView, layers: &[usize]) -> Result<std::collectio
         ensure!(!down.is_empty(), "layer {layer} has no routed down projection in the view index");
         shards.extend(down.into_iter().cloned());
     }
-    Ok(shards)
-}
-
-/// The content-addressed identity of the expert shards holding `layers`' routed down
-/// projections. The digest binds the view fingerprint, the snapshot revision directory name,
-/// the EXL3 codebook and every `(shard, published sha256)` in name order. A shard without a
-/// published digest raises `IdentityUnverified`.
-pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) -> Result<String> {
-    let shards = down_shards(view, layers)?;
     let snapshot = view.snapshot();
     let revision = snapshot.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let mut hash = Sha256::new();
@@ -261,13 +205,25 @@ pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) 
         hash.update(part.as_bytes());
         hash.update([0]);
     }
-    for (shard, oid) in shards.iter().zip(published_digests(snapshot, &shards)?) {
+    for shard in &shards {
+        let oid = crate::published_blob::published_payload_sha256(snapshot, shard)
+            .map_err(|e| refuse(Refusal::IdentityUnverified, format!("{shard}: {e:#}")))?;
         for part in [shard.as_str(), oid.as_str()] {
             hash.update(part.as_bytes());
             hash.update([0]);
         }
     }
     Ok(hex(&hash.finalize()))
+}
+
+/// What `view`'s location offers `mean`, for the choice of the reply defaults before any weight
+/// loads: the manifest's entry, a sidecar file of the right header and length, and published
+/// expert shards. The payload sha256 is checked where a Spark opens the sidecar.
+pub fn sidecar(view: &CheckpointView) -> super::replies::SidecarState {
+    use super::replies::SidecarState as State;
+    let Some(entry) = view.reply_ref() else { return State::Absent };
+    let usable = Sidecar::open_header(view.snapshot(), entry).and_then(|_| weight_identity(view, &entry.layers, ""));
+    if usable.is_ok() { State::Ready } else { State::Unusable }
 }
 
 /// The unit-ownership fingerprint a rank's resident layer has (contract with the residency
@@ -353,23 +309,20 @@ mod tests {
         Ok(())
     }
 
-    /// A complete copy in any folder has the cache snapshot's identity, so hosts may mix them.
-    /// What cannot be identified is `Unverified`, which the omitted keys answer with `i8`.
+    /// The defaults need a whole sidecar file next to published shards; a package copied out of
+    /// the cache has no published shards.
     #[test]
-    fn a_complete_copy_has_the_cache_snapshots_identity_and_others_are_unverified() -> Result<()> {
+    fn a_truncated_sidecar_or_a_copied_package_is_unusable() -> Result<()> {
         use crate::{families::ergo::replies::SidecarState, plan::{checkpoint::CoreView, testing}};
         use std::fs;
         let root = tempfile::tempdir()?;
         let cached = root.path().join("hub/models--a--b/snapshots/rev");
         fs::create_dir_all(&cached)?;
         testing::write_ergo_mc_snapshot(&cached);
-        let select = |dir: &Path| CheckpointView::select(dir, CoreView::Original);
-        assert_eq!(sidecar(&select(&cached)?), SidecarState::Absent);
-        let layers = [1, 2];
-        testing::publish_ergo_reply_ref(&cached, &layers);
-        let view = select(&cached)?;
-        assert_eq!(sidecar(&view), SidecarState::Ready);
-        let identity = weight_identity(&view, &layers, "mul1")?;
+        let state = |dir: &Path| CheckpointView::select(dir, CoreView::Original).map(|view| sidecar(&view));
+        assert_eq!(state(&cached)?, SidecarState::Absent);
+        testing::publish_ergo_reply_ref(&cached, &[1, 2]);
+        assert_eq!(state(&cached)?, SidecarState::Ready);
 
         let copy = root.path().join("my-models/rev");
         fs::create_dir_all(&copy)?;
@@ -377,38 +330,18 @@ mod tests {
             let path = entry?.path();
             if path.is_file() { fs::copy(&path, copy.join(path.file_name().unwrap()))?; }
         }
-        testing::declare_ergo_layout(&copy);
-        let view = select(&copy)?;
-        assert_eq!(sidecar(&view), SidecarState::Ready);
-        assert_eq!(weight_identity(&view, &layers, "mul1")?, identity);
+        assert_eq!(state(&copy)?, SidecarState::Unusable);
 
-        let unverified = |what: &str| -> Result<()> {
-            let view = select(&copy)?;
-            assert_eq!(sidecar(&view), SidecarState::Unverified, "{what}");
-            let error = weight_identity(&view, &layers, "mul1").unwrap_err();
-            assert_eq!(error.downcast_ref::<Refusal>(), Some(&Refusal::IdentityUnverified), "{what}");
-            Ok(())
-        };
-        let layout = copy.join(LAYOUT_FILE);
-        let declared = fs::read(&layout)?;
-        let text = String::from_utf8(declared.clone())?;
-        fs::write(&layout, text.replace(LAYOUT_SCHEMA, "other"))?;
-        unverified("another layout schema")?;
-        fs::remove_file(&layout)?;
-        unverified("no declared digests")?;
-        fs::write(&layout, &declared)?;
-        let shard = copy.join("experts-00002.safetensors");
-        let payload = fs::read(&shard)?;
-        fs::write(&shard, [&payload[..], b"x"].concat())?;
-        unverified("a shard of another size")?;
-        fs::write(&shard, &payload)?;
-
-        let file = copy.join(&select(&copy)?.reply_ref().unwrap().file);
-        let held = fs::read(&file)?;
+        let file = cached.join(crate::plan::checkpoint::mc::REPLY_REF_FILE);
+        let whole = fs::read(&file)?;
+        for bytes in [whole.len() - 1, 4, 0] {
+            fs::write(&file, &whole[..bytes])?;
+            assert_eq!(state(&cached)?, SidecarState::Unusable, "{bytes} of {} bytes", whole.len());
+        }
         fs::remove_file(&file)?;
-        assert_eq!(sidecar(&select(&copy)?), SidecarState::Unverified, "no sidecar file");
-        fs::write(&file, held)?;
-        assert_eq!(sidecar(&select(&copy)?), SidecarState::Ready);
+        assert_eq!(state(&cached)?, SidecarState::Unusable, "no file");
+        fs::write(&file, &whole)?;
+        assert_eq!(state(&cached)?, SidecarState::Ready);
         Ok(())
     }
 

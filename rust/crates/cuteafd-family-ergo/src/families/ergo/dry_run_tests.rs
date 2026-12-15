@@ -660,7 +660,7 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
         else { cuteafd_core::ErgoSparkExl3Mode::Rank }).map_err(anyhow::Error::msg)?;
     let shm = Path::new("/dev/shm");
     let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
-    let snapshot = snapshots.path().join("snapshot");
+    let snapshot = snapshots.path().join("models--test--ergo/snapshots/rev");
     row.package.write_snapshot(&snapshot)?;
     if row.sidecar {
         cuteafd_loader::plan::testing::add_ergo_reply_ref(&snapshot);

@@ -168,8 +168,8 @@ impl ErgoPhases {
 pub enum SidecarState {
     /// The manifest has no `reply_ref` entry.
     Absent,
-    /// The entry exists, but its file is missing or the weights have no published identity.
-    Unverified,
+    /// The entry exists, but its file is missing or incomplete, or the shards are not published blobs.
+    Unusable,
     Ready,
 }
 
@@ -249,7 +249,7 @@ impl ErgoPartialPolicy {
     pub fn prefill_reason(inputs: ReplyInputs) -> &'static str {
         use super::NativeSparkFormat::{Exl3, Mxfp4};
         use cuteafd_core::SparkReplyFormat::I6;
-        use SidecarState::{Absent, Ready, Unverified};
+        use SidecarState::{Absent, Ready, Unusable};
         match (inputs.formats.prefill, inputs.transform, inputs.experts) {
             (None, None, Mxfp4) => "default for MXFP4 experts",
             (None | Some(I6), None, Exl3) => match (inputs.sidecar, inputs.formats.prefill) {
@@ -258,9 +258,9 @@ impl ErgoPartialPolicy {
                 (Absent, None) => "default: the package has no reply_ref sidecar",
                 (Absent, Some(_)) =>
                     "instead of i6 with mean: the package has no reply_ref sidecar. SPARK_REPLY_TRANSFORM=off serves plain i6",
-                (Unverified, _) =>
-                    "instead of i6 with mean: this copy of the package lacks the reply_ref sidecar file or the published \
-                     sha256 of its expert shards. Use the Hub cache snapshot, or a complete copy with layout-repack.json",
+                (Unusable, _) =>
+                    "instead of i6 with mean: this is a copy outside the Hub cache, or its reply_ref sidecar file is \
+                     missing or incomplete. The complete package in the Hub or SparkNest cache gives i6 with mean",
             },
             (Some(_), None, _) => "SPARK_PREFILL_REPLY_FORMAT",
             (None, Some(_), _) => "SPARK_REPLY_TRANSFORM",
@@ -297,7 +297,7 @@ impl ErgoPartialPolicy {
         }
         match inputs.sidecar {
             SidecarState::Absent => return Err(Refusal::NoSidecar),
-            SidecarState::Unverified => return Err(Refusal::IdentityUnverified),
+            SidecarState::Unusable => return Err(Refusal::IdentityUnverified),
             SidecarState::Ready => {}
         }
         if !matches!(prefill, PartialFormat::I8 | PartialFormat::I6) {
@@ -376,7 +376,7 @@ mod tests {
                     assert_eq!(phases.map(|p| p.prefill.to_string()), served.map(str::to_owned), "{inputs:?}");
                     if !sidecar {
                         // A sidecar that cannot be used here serves the same, and only an explicit mean fails.
-                        assert_eq!(ErgoPartialPolicy::resolve(at(SidecarState::Unverified)), phases.map_err(|e| match e {
+                        assert_eq!(ErgoPartialPolicy::resolve(at(SidecarState::Unusable)), phases.map_err(|e| match e {
                             R::NoSidecar => R::IdentityUnverified,
                             other => other,
                         }), "{inputs:?}");
@@ -389,14 +389,14 @@ mod tests {
         }
         let reason = |experts, sidecar, prefill| ErgoPartialPolicy::prefill_reason(ReplyInputs {
             formats: SparkReplyFormats { prefill, decode: None }, transform: None, experts, sidecar, spark_exl3: Grouped });
-        use SidecarState::{Absent, Ready, Unverified};
+        use SidecarState::{Absent, Ready, Unusable};
         assert_eq!(reason(Exl3, Ready, None), "default: the package carries the reply_ref sidecar");
         assert_eq!(reason(Exl3, Absent, None), "default: the package has no reply_ref sidecar");
         assert_eq!(reason(Mxfp4, Absent, None), "default for MXFP4 experts");
-        for sidecar in [Ready, Absent, Unverified] {
+        for sidecar in [Ready, Absent, Unusable] {
             assert_eq!(reason(Exl3, sidecar, Some(I8)), "SPARK_PREFILL_REPLY_FORMAT");
         }
-        for (sidecar, prefill, fix) in [(Unverified, None, "Hub cache snapshot"), (Unverified, Some(I6), "Hub cache snapshot"),
+        for (sidecar, prefill, fix) in [(Unusable, None, "SparkNest cache"), (Unusable, Some(I6), "SparkNest cache"),
             (Absent, Some(I6), "SPARK_REPLY_TRANSFORM=off")] {
             let why = reason(Exl3, sidecar, prefill);
             assert!(why.starts_with("instead of i6 with mean: ") && why.contains(fix), "{why}");

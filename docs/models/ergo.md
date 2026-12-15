@@ -48,9 +48,9 @@ vocabulary head program), 1,048,576-token maximum context:
   MXFP4 experts write `bf16`, `fp8` and `i8`.
 - **Reply defaults:** EXL3 prefill replies are `i6` with
   `SPARK_REPLY_TRANSFORM=mean` when the package carries its `reply_ref` sidecar,
-  as the published one does, and `i8` without it. A copy outside the Hub cache
-  works too if it is complete, with `layout-repack.json` and the sidecar file;
-  otherwise it serves `i8` and the log says why. MXFP4 prefill replies are
+  as the published one does, and `i8` without it. A copy outside the Hub or
+  SparkNest cache, or one whose sidecar file is missing or incomplete, serves
+  `i8`, and the log says why. MXFP4 prefill replies are
   `i8`; decode replies are `bf16`. An explicit format always wins, and plain
   `i6` prefill needs `SPARK_REPLY_TRANSFORM=off`.
 - **EXL3 `i6` with `mean` (operator decision 2026-12-15):** each record is sent
