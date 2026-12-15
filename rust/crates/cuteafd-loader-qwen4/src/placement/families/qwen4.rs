@@ -83,6 +83,24 @@ fn prefill_of(admission: &QwenAdmissionInputs<'_>) -> PlanPrefill {
     }
 }
 
+fn check_prefill_waves(prefill: PlanPrefill, spark_ranks: usize, has_experts: bool, onboard: Onboard, layers: usize) -> Result<(), Refusal> {
+    if prefill.waves <= 1 { return Ok(()); }
+    let max_unit_rows = crate::families::qwen4::prefill_limits(true).max_unit_rows;
+    if spark_ranks == 0 && has_experts {
+        return Err(Refusal::InvalidFact(format!(
+            "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x {max_unit_rows} rows without Spark experts (spark_expert_world == 0); add Spark expert ranks or set PREFILL_WAVES=1",
+            prefill.waves, prefill.rows
+        )));
+    }
+    if spark_ranks > 0 && layers > 0 && onboard == Onboard::Layers(layers) {
+        return Err(Refusal::InvalidFact(format!(
+            "unsupported prefill shape: {} waves x {} rows; all {layers} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x {max_unit_rows} rows; lower RTX_EXPERT_LAYERS below {layers} or set PREFILL_WAVES=1",
+            prefill.waves, prefill.rows
+        )));
+    }
+    Ok(())
+}
+
 fn reply_formats(format: SparkReplyFormat, spark_ranks: usize) -> SparkReplyFormats {
     if spark_ranks == 0 { SparkReplyFormats::default() }
     else { SparkReplyFormats { prefill: Some(format), decode: Some(format) } }
@@ -226,6 +244,7 @@ impl<'a> QwenSingle<'a> {
     }
 
     fn new_inner(inputs: &'a QwenInputs<'a>, allow_rotated_i4mr: bool) -> Result<Self, Refusal> {
+        check_prefill_waves(prefill_of(&inputs.admission), inputs.spark_ranks, inputs.experts.is_some(), inputs.onboard, inputs.admission.layers)?;
         let rotated_i4mr = allow_rotated_i4mr
             && inputs.admission.kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
         if !rotated_i4mr {
@@ -560,7 +579,7 @@ impl Recipe for QwenSingle<'_> {
         if let Some(experts) = &inputs.experts {
             let variable = variables.len();
             experts.extend(&mut variables, &mut components, self.maximum_pages)?;
-            requires.extend(experts.requirements(inputs.spark_ranks, variable));
+            requires.extend(experts.requirements(inputs.spark_ranks, prefill_of(a).waves, variable));
         }
         inputs.encoders.extend(&mut variables, &mut components, 1, inputs.blas_head, false, self.maximum_pages)?;
         for allocation in (SelectorOwners {
@@ -1051,6 +1070,7 @@ impl<'a> QwenDual<'a> {
             }
         }
         let a = &inputs.admission;
+        check_prefill_waves(prefill_of(a), inputs.spark_ranks, inputs.experts.is_some(), inputs.onboard, a.layers)?;
         let page = QWEN_UNIT_ROWS as u64;
         if a.layers <= 1 || a.layers > a.cfg.layers
             || inputs.layer_experts.len() != a.layers
@@ -1490,7 +1510,7 @@ impl Recipe for QwenDual<'_> {
         if let Some(experts) = &inputs.experts {
             let variable = variables.len();
             experts.extend(&mut variables, &mut components, self.maximum_pages)?;
-            requires.extend(experts.requirements(inputs.spark_ranks, variable));
+            requires.extend(experts.requirements(inputs.spark_ranks, prefill_of(a).waves, variable));
         } else {
             variables.push(Variable::Onboard { layers: (0..a.layers).collect(),
                 destination: vec![0, 1], counts: vec![a.layers] });

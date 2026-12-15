@@ -16,6 +16,14 @@ pub struct GlmFlash;
 /// GLM 5.3 Flash: serve-glmf / glmf-golden on the glmf coordinator programs.
 pub static GLM5_FLASH: GlmFlash = GlmFlash;
 
+/// Shared GLM 5.3 Flash prefill capacity limits consumed identically by planner and engine.
+pub fn flash_prefill_limits(expert_world: usize) -> cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits {
+    cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits {
+        max_waves: if expert_world == 0 { 1 } else { cuteafd_loader_placement::serving_capacity::prefill_waves::MAX_WAVES },
+        ..cuteafd_loader_plan::plan::Family::prefill_limits(&GLM5_FLASH)
+    }
+}
+
 fn str_list(config: &Value, key: &str) -> Vec<String> {
     config
         .get(key)

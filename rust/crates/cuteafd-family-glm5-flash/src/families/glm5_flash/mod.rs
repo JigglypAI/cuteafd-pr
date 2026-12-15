@@ -65,15 +65,13 @@ fn bms_flash_gap(args: &EngineArgs) -> Option<&'static str> {
 }
 
 pub fn resolve_prefill(args: &mut EngineArgs, complete: bool) -> Result<()> {
-    use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillLimits, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::MAX_WAVES};
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
     resolve_bms(args);
     let ranks = args.peers.as_deref().map_or(0, |peers| peers.split(',').count());
     cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?;
-    let shape = prefill_shape(if complete { ranks } else { 0 }, PrefillLimits {
-        max_waves: if !complete || ranks == 0 { 1 } else { MAX_WAVES },
-        ..cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH)
-    }, PrefillOverrides {
+    let expert_world = if complete { ranks } else { 0 };
+    let shape = prefill_shape(expert_world, cuteafd_loader_glm5_flash::plan::families::glm5_flash::flash_prefill_limits(expert_world), PrefillOverrides {
         unit_rows: (args.prefill_rows > 0).then_some(args.prefill_rows as u64),
         waves: (args.prefill_waves > 0).then_some(args.prefill_waves as u64),
         span_rows: (args.prefill_span_rows > 0).then_some(args.prefill_span_rows as u64),
@@ -1687,6 +1685,498 @@ pub struct GoldenArgs {
 }
 
 #[cfg(test)]
+mod prefill_plan_tests {
+    use super::{
+        admit_glmf_with_local_fallback, build_glmf_admission_inputs, engine, fp8, resolve_prefill,
+        EngineArgs,
+    };
+    use anyhow::Result;
+    use clap::Parser;
+    use cuteafd_loader_glm5_flash::{
+        families::glm5_flash::{resident, GlmNextConfig},
+        placement::families::glm5_flash as glmf,
+        plan::testing::glm5_flash_vision_tensors,
+        serving_capacity::{
+            glmf_manifest_scratch, glmf_step_scratch, glmf_table_pages, GlmfScratchOptions,
+            GlmfStepShape,
+        },
+    };
+    use cuteafd_loader_placement::{
+        placement::{self, Baseline, OnboardSetting},
+        plan::{checkpoint::Checkpoint, testing},
+        serving_capacity::prefill_waves::PrefillError,
+    };
+    use cuteafd_loader_plan::plan::{
+        deployment::{DeploymentOptions, DeploymentSpec},
+        encoder::EncoderKind,
+        layout::LayoutOptions,
+        testing::{plan_with_families, SimulatedHost},
+        ExpertPlacement, MediaMode, PlanOptions,
+    };
+    use serde_json::json;
+
+    fn plan_glmf(snapshot: &std::path::Path, options: &PlanOptions) -> cuteafd_loader_plan::plan::PlanReport {
+        plan_with_families(snapshot, options, cuteafd_loader_glm5_flash::FAMILIES).unwrap()
+    }
+
+    #[derive(Parser)]
+    struct Parse {
+        #[command(flatten)]
+        engine: EngineArgs,
+    }
+
+    fn build_k4_glmf_fixture(m4096_scratch_bytes: u64) -> (tempfile::TempDir, std::path::PathBuf, serde_json::Value) {
+        let mut cfg = testing::glm5_flash_config(45);
+        cfg["text_config"]["layer_types"] = json!((0..45).map(|l|
+            if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
+        cfg["text_config"]["mlp_layer_types"] = json!((0..45).map(|l| if l < 3 { "dense" } else { "sparse" }).collect::<Vec<_>>());
+        cfg["quantization_config"] = json!({"quant_method":"exl3","format":"exl3","checkpoint_format":"exl3","bits":4.0});
+        cfg["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
+            "num_heads":16,"out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,
+            "spatial_merge_size":2,"projection_intermediate_size":10240,"in_channels":3,
+            "attention_bias":true,"hidden_act":"silu","rms_norm_eps":1e-5,"swiglu_limit":10.0});
+        let mut tensors: Vec<_> = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&cfg).into_iter()
+            .filter(|(name, ..)| !name.contains(".mlp.experts.")).collect();
+        for layer in 3..45 {
+            for expert in 0..288 {
+                let stem = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
+                tensors.extend(testing::exl3(&format!("{stem}.gate_proj"), 2048, 4096, 4));
+                tensors.extend(testing::exl3(&format!("{stem}.up_proj"), 2048, 4096, 4));
+                tensors.extend(testing::exl3(&format!("{stem}.down_proj"), 4096, 2048, 4));
+            }
+        }
+        tensors.extend(glm5_flash_vision_tensors());
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_snapshot(dir.path(), &cfg, &tensors, None);
+        let manifest = testing::write_glm5_flash_workspaces(dir.path());
+        let mut manifest_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let programs = manifest_json["programs"].as_array_mut().unwrap();
+        for name in [
+            "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
+            "glmf_lse_combine2", "glmf_paged_staging_gather_kv",
+            "glmf_paged_staging_gather_index", "glmf_index_expand_owned",
+            "glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096",
+            "glmf_sparse_mla_partial_h0_s1_m64", "glmf_sparse_mla_partial_h32_s1_m64",
+        ] {
+            programs.push(json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 4096}}));
+        }
+        std::fs::write(&manifest, manifest_json.to_string()).unwrap();
+        for tp in [1usize, 2] {
+            for capacity in placement::inventory::exl3_capacities(4096) {
+                let pkg = dir.path().join(format!("share/exl3/exl3-glmf-k34/rtx-tp{tp}/m{capacity}"));
+                std::fs::create_dir_all(&pkg).unwrap();
+                let scratch_bytes = if capacity == 4096 { m4096_scratch_bytes } else { capacity * 64 };
+                std::fs::write(pkg.join("v41_exl3.json"), json!({
+                    "hidden": 4096, "intermediate": 2048 / tp, "experts": 288, "capacity": capacity,
+                    "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
+                    "buffers": {
+                        "scratch": {"bytes": scratch_bytes, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
+                        "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}
+                    }
+                }).to_string()).unwrap();
+            }
+        }
+        (dir, manifest, manifest_json)
+    }
+
+    fn run_engine_prefill(deployment: &DeploymentSpec<'_>, onboard_arg: Option<&str>) -> Result<EngineArgs> {
+        let mut argv = vec![
+            "test".to_string(),
+            "--snapshot".into(), "/checkpoint".into(),
+            "--native-lib".into(), "/native".into(),
+            "--split-device".into(), "1".into(),
+            "--prefill-rows".into(), deployment.prefill_unit_rows.to_string(),
+            "--prefill-waves".into(), deployment.prefill_waves.to_string(),
+            "--prefill-span-rows".into(), deployment.prefill_span_rows.to_string(),
+        ];
+        if !deployment.peers.is_empty() {
+            argv.push("--peers".into());
+            argv.push(deployment.peers.join(","));
+        }
+        if let Some(onboard) = onboard_arg {
+            argv.push("--rtx-expert-layers".into());
+            argv.push(onboard.into());
+        }
+        let mut args = Parse::try_parse_from(argv).unwrap().engine;
+        resolve_prefill(&mut args, true)?;
+        Ok(args)
+    }
+
+    fn run_engine_shared_admission_with_spark_candidates(
+        snapshot: &std::path::Path,
+        manifest: &std::path::Path,
+        manifest_json: &serde_json::Value,
+        engine_args: &EngineArgs,
+        spark_caps: Vec<u64>,
+        spark_candidates: Vec<Vec<u64>>,
+    ) -> Result<glmf::admission::AdmittedGlmf, placement::planner::Refusal> {
+        let checkpoint = Checkpoint::open(snapshot).unwrap();
+        let cfg = GlmNextConfig::from_hf(&checkpoint.config).unwrap();
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(snapshot, cuteafd_loader_glm5_flash::FAMILIES).unwrap();
+        let spark_ranks = engine_args.peers.as_deref().map_or(0, |p| p.split(',').filter(|s| !s.is_empty()).count());
+        let lanes = engine_args.prefill_waves;
+        let rows = engine_args.prefill_rows as u64;
+        let lookup = glmf_manifest_scratch(manifest_json);
+        let scratch = GlmfScratchOptions { split: true, index_compact: true, ..Default::default() };
+        let decode = glmf_step_scratch(&lookup, &cfg, scratch, 64, true).unwrap();
+        let prefill = glmf_step_scratch(&lookup, &cfg, scratch, rows, false).unwrap();
+        let (table_pages, table_pool_pages) = glmf_table_pages(131_072);
+        let shape = GlmfStepShape {
+            lead: true, split: true, local_experts: false, tp2_experts: true,
+            spark: spark_ranks > 0, partial_bytes: 2, output_shard: false,
+            table_pages, table_pool_pages,
+        };
+        let attention = glmf::manifest_context_rows(manifest_json, 64).unwrap();
+        let resident = resident::resident_weights_placed(
+            &checkpoint, &cfg, cfg.layers, 2, Default::default(), attention.mode, 0,
+        ).unwrap();
+        let tp2_ws = glmf::expert_workspace(&catalog, Some(manifest), rows.max(64), 2).unwrap();
+        let mut args = engine_args.clone();
+        args.max_context = 131_072;
+        args.slots = 16;
+        args.index_cache = engine::IndexCache::Compact;
+        args.kda_fp8 = fp8::KdaFp8::Off;
+        let inputs = build_glmf_admission_inputs(
+            &args, &cfg, cfg.layers, false, spark_ranks == 0,
+            placement::planner::Context::resolve(131_072, None), attention,
+            engine::IndexCache::Compact, 16,
+            vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
+                context_bytes: placement::ArchContext::coordinator(placement::inventory::PRO_TOTAL_BYTES, None).context_bytes,
+                loaded_bytes: 0,
+            }); 2],
+            vec![0; 2], Default::default(), placement::planner::serving::BlasHead::TensorLt,
+            resident,
+            glmf::step_workspace_demands(&cfg, lanes, rows, 64, shape, decode, prefill),
+            glmf::step_workspace_demands(&cfg, lanes, rows, 64, GlmfStepShape { spark: false, ..shape }, decode, prefill),
+            glmf::expert_costs(&catalog, true).unwrap(),
+            0, [tp2_ws; 2], 0, Default::default(), vec![0; 2], None, None,
+        ).map_err(|e| placement::planner::Refusal::InvalidFact(e.to_string()))?;
+        let mut process = glmf::admission::ProcessOwners::new(
+            SimulatedHost::raptor().host_ram, 8 << 30,
+        ).with_spark_capacities(spark_caps);
+        process.spark_candidates = spark_candidates;
+        process.target(&checkpoint, &inputs, None).unwrap();
+        process.serving(&inputs, 0, 0, 0, 0).unwrap();
+        process.spark_link(&inputs, checkpoint.spark_input_is_bf16()).unwrap();
+        glmf::admission::prepare(&inputs, 188, true, process)?.admit()
+    }
+
+    fn run_engine_shared_admission(
+        snapshot: &std::path::Path,
+        manifest: &std::path::Path,
+        manifest_json: &serde_json::Value,
+        engine_args: &EngineArgs,
+    ) -> Result<glmf::admission::AdmittedGlmf, placement::planner::Refusal> {
+        run_engine_shared_admission_with_spark_candidates(
+            snapshot, manifest, manifest_json, engine_args,
+            cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
+            Vec::new(),
+        )
+    }
+
+    /// Item #840 Plan == Engine contract: pass the exact deployment shape planned by
+    /// `cuteafd_loader::plan::plan` into GLM Flash's `resolve_prefill` and shared admission:
+    /// 1. 2 RTX + 2 Sparks + VISION=auto + RTX_EXPERT_LAYERS unset -> `1 x 4096` accepted by engine.
+    /// 2. Explicit `RTX_EXPERT_LAYERS=42` with Vision Sparks (N1): local step workspace,
+    ///    `local_tp2_exl3` on 2 RTX, and exact RTX items/KV parity with 0-Spark local plan.
+    /// 3. `Auto + PREFILL_WAVES=3` (I1/I2): feasible cell runs with remote Spark experts (`41` on RTX),
+    ///    and engine shared admission solves the exact same `41` onboarded layers.
+    /// 4. Explicit `RTX_EXPERT_LAYERS=42 + PREFILL_WAVES=3`: refused with cause & remedy in both.
+    /// 5. Controls `RTX_EXPERT_LAYERS=0` and `RTX_EXPERT_LAYERS=21`: `3 x 2752` accepted by engine.
+    #[test]
+    fn planned_840_local_and_control_layouts_match_engine_resolve_prefill() {
+        let (dir, manifest, manifest_json) = build_k4_glmf_fixture(4096 * 64);
+        let base = PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Auto,
+            audio: MediaMode::Auto,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![placement::inventory::PRO_TOTAL_BYTES; 2],
+                head_split: true,
+                host_memory: Some(SimulatedHost::raptor().host_ram),
+                workspace_manifest: Some(manifest.clone()),
+                drafter_bytes: 256 << 20,
+                pool_tokens: None,
+                onboard: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peers = vec!["127.0.0.1:19441".to_string(), "127.0.0.1:19442".to_string()];
+        let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers: peers.clone(), ..Default::default() };
+
+        // 1. Exact #840: all 42 layers onboard, 1 Vision-only Spark, 0 expert peers -> 1 x 4096.
+        let report = plan_glmf(dir.path(), &base);
+        assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
+        assert_eq!(report.onboard_layers, Some(42));
+        assert_eq!(report.spark_expert_world(), 0);
+        assert_eq!(report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+        let deployment = DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+        assert_eq!((deployment.spark_expert_world, deployment.spark_ranks), (0, 1));
+        assert!(deployment.peers.is_empty());
+        assert_eq!((deployment.prefill_unit_rows, deployment.prefill_waves, deployment.prefill_span_rows), (4096, 1, 4096));
+        let engine_args = run_engine_prefill(&deployment, None).expect("engine must accept planned #840 shape");
+        assert_eq!((engine_args.prefill_rows, engine_args.prefill_waves, engine_args.prefill_span_rows), (4096, 1, 4096));
+
+        // 2. N1: explicit RTX_EXPERT_LAYERS=42 with Vision Sparks uses local `expert_world == 0`,
+        //    `local_tp2_exl3` on 2 RTX, local step workspaces, and exact RTX items/KV parity with 0-Spark local.
+        let mut explicit_all_opts = base.clone();
+        explicit_all_opts.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
+        let explicit_all = plan_glmf(dir.path(), &explicit_all_opts);
+        assert!(explicit_all.executable(), "{}", cuteafd_loader_plan::plan::render(&explicit_all));
+        assert_eq!((explicit_all.onboard_layers, explicit_all.spark_expert_world()), (Some(42), 0));
+        assert_eq!(explicit_all.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+        assert_eq!(
+            (explicit_all.prefill_unit_rows, explicit_all.prefill_waves, explicit_all.prefill_span_rows, explicit_all.prefill_transports),
+            (Some(4096), Some(1), Some(4096), Some(0))
+        );
+        let local_only = plan_glmf(dir.path(), &PlanOptions {
+            placement: ExpertPlacement::Local,
+            vision: MediaMode::Off,
+            ..base.clone()
+        });
+        assert!(local_only.executable(), "{}", cuteafd_loader_plan::plan::render(&local_only));
+        assert_eq!(explicit_all.solver_placement.as_ref().unwrap().pool_tokens,
+            local_only.solver_placement.as_ref().unwrap().pool_tokens);
+        assert_eq!(explicit_all.solver_placement.as_ref().unwrap().items,
+            local_only.solver_placement.as_ref().unwrap().items);
+
+        // 3. I1/I2: Auto + PREFILL_WAVES=3 with Sparks is feasible: planner AND engine shared
+        //    admission both exclude all-onboarded (`42`) and solve `onboard_layers == 41`.
+        let mut auto_3w = base.clone();
+        auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+        auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+        let auto_3w_report = plan_glmf(dir.path(), &auto_3w);
+        assert!(auto_3w_report.executable(), "auto+3w: {}", cuteafd_loader_plan::plan::render(&auto_3w_report));
+        assert_eq!((auto_3w_report.onboard_layers, auto_3w_report.spark_expert_world()), (Some(41), 2));
+        let auto_3w_deploy = DeploymentSpec::from_report(&auto_3w_report, &deploy_opts).unwrap();
+        assert_eq!((auto_3w_deploy.spark_expert_world, auto_3w_deploy.peers.len()), (2, 2));
+        assert_eq!((auto_3w_deploy.prefill_unit_rows, auto_3w_deploy.prefill_waves, auto_3w_deploy.prefill_span_rows),
+            (2752, 3, 8256));
+        let engine_auto_3w = run_engine_prefill(&auto_3w_deploy, None).expect("engine must accept Auto+3w deployment");
+        let engine_admitted = run_engine_shared_admission(dir.path(), &manifest, &manifest_json, &engine_auto_3w)
+            .expect("engine shared admission must accept Auto+3w");
+        assert_eq!(engine_admitted.placement.onboard_layers, 41);
+        assert_eq!(engine_admitted.working.spark_ranks, 2);
+        assert_eq!(engine_admitted.working.spark_layers.len(), 1);
+
+        // 4. Explicit infeasible override: RTX_EXPERT_LAYERS=42 + PREFILL_WAVES=3 refuses with
+        //    cause & remedy in both planner and engine.
+        let mut bad_all = base.clone();
+        bad_all.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
+        bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused = plan_glmf(dir.path(), &bad_all);
+        assert!(!refused.placement_supported && !refused.executable(), "{:?}", refused.hints);
+        assert!(
+            refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves x 4096 rows")
+                && h.what.contains("all 42 routed layers are onboarded")
+                && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+            "{:?}", refused.hints
+        );
+        let mut engine_bad = Parse::try_parse_from([
+            "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--split-device", "1", "--prefill-rows", "2752", "--prefill-waves", "3",
+        ]).unwrap().engine;
+        let err = resolve_prefill(&mut engine_bad, true).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PrefillError>(),
+            Some(&PrefillError::ExecutorCapacity { unit_rows: 2752, waves: 3, max_unit_rows: 4096, max_waves: 1 })
+        );
+        // Even if `--peers` are passed directly with `--rtx-expert-layers 42 --prefill-waves 3`,
+        // engine shared admission refuses with the same cause and remedy.
+        let engine_all_peers = run_engine_prefill(&auto_3w_deploy, Some("42")).unwrap();
+        let err = run_engine_shared_admission(dir.path(), &manifest, &manifest_json, &engine_all_peers)
+            .err().unwrap().to_string();
+        assert!(err.contains("unsupported prefill shape: 3 waves")
+            && err.contains("all 42 routed layers are onboarded")
+            && err.contains("RTX_EXPERT_LAYERS"), "{err}");
+
+        // 5. Controls: RTX_EXPERT_LAYERS=0 and RTX_EXPERT_LAYERS=21 -> 2 expert peers, 3 x 2752 accepted.
+        for layers in [0usize, 21] {
+            let mut control = base.clone();
+            control.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(layers));
+            let control_report = plan_glmf(dir.path(), &control);
+            assert!(control_report.executable(), "layers={layers}: {}", cuteafd_loader_plan::plan::render(&control_report));
+            assert_eq!((control_report.onboard_layers, control_report.spark_expert_world()), (Some(layers), 2));
+            let control_deploy = DeploymentSpec::from_report(&control_report, &deploy_opts).unwrap();
+            assert_eq!((control_deploy.spark_expert_world, control_deploy.peers.len()), (2, 2));
+            assert_eq!((control_deploy.prefill_unit_rows, control_deploy.prefill_waves, control_deploy.prefill_span_rows),
+                (2752, 3, 8256));
+            let engine_control = run_engine_prefill(&control_deploy, Some(&layers.to_string()))
+                .expect("engine must accept planned control shape");
+            assert_eq!((engine_control.prefill_rows, engine_control.prefill_waves, engine_control.prefill_span_rows),
+                (2752, 3, 8256));
+        }
+    }
+
+    /// I1 fallback parity: when `1 x 4096` local all-onboarded does not fit coordinator VRAM
+    /// (here simulated by a large `m4096` expert scratch while `m2752` fits comfortably),
+    /// planner falls back to Spark `3 x 2752` (`onboard_layers == 41`) and engine shared
+    /// admission with the planned deployment solves the exact same `41` layers (never `42`).
+    #[test]
+    fn local_1x4096_oom_falls_back_to_spark_multiwave_with_engine_parity() {
+        // 30 GiB m4096 scratch makes 42-layer local 1 x 4096 exceed 96 GiB per GPU, while
+        // m2752 scratch (176 KiB) fits 41 layers + KV pool under 3 x 2752.
+        let (dir, manifest, manifest_json) = build_k4_glmf_fixture(30u64 << 30);
+        let opts = PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Auto,
+            audio: MediaMode::Auto,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![placement::inventory::PRO_TOTAL_BYTES; 2],
+                head_split: true,
+                host_memory: Some(SimulatedHost::raptor().host_ram),
+                workspace_manifest: Some(manifest.clone()),
+                drafter_bytes: 0,
+                glmf_drafter_disabled: true,
+                pool_tokens: None,
+                onboard: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peers = vec!["127.0.0.1:19441".to_string(), "127.0.0.1:19442".to_string()];
+        let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers, ..Default::default() };
+
+        let report = plan_glmf(dir.path(), &opts);
+        assert!(report.executable(), "fallback: {}", cuteafd_loader_plan::plan::render(&report));
+        assert_eq!(report.onboard_layers, Some(41));
+        assert_eq!(report.spark_expert_world(), 2);
+        assert_eq!(
+            (report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows, report.prefill_transports),
+            (Some(2752), Some(3), Some(8256), Some(1))
+        );
+        let deployment = DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+        assert_eq!((deployment.spark_expert_world, deployment.peers.len()), (2, 2));
+        assert_eq!((deployment.prefill_unit_rows, deployment.prefill_waves, deployment.prefill_span_rows),
+            (2752, 3, 8256));
+
+        // Engine receives the planned DeploymentSpec with Auto onboarding (`--rtx-expert-layers` unset):
+        // shared admission sees `prefill_lanes == 3` and solves the exact same `41` onboarded layers.
+        let engine_args = run_engine_prefill(&deployment, None).expect("engine accepts fallback 3 x 2752");
+        let admitted = run_engine_shared_admission(dir.path(), &manifest, &manifest_json, &engine_args)
+            .expect("engine shared admission matches planner fallback");
+        assert_eq!(admitted.placement.onboard_layers, 41);
+        assert_eq!(admitted.working.spark_ranks, 2);
+        assert_eq!(admitted.working.spark_layers, vec![44]);
+
+        // Direct engine launch with `--peers` and unset `--prefill-waves` also chooses 3 x 2752 (41 layers)
+        // when local 1 x 4096 cannot fit VRAM.
+        let raw_cli = Parse::try_parse_from([
+            "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--split-device", "1", "--peers", "127.0.0.1:19441,127.0.0.1:19442",
+        ]).unwrap().engine;
+        let mut resolved_cli = raw_cli.clone();
+        resolve_prefill(&mut resolved_cli, true).unwrap();
+        let spark_caps = cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes();
+        let (chosen_args, chosen) = admit_glmf_with_local_fallback(
+            &raw_cli, resolved_cli, true, true, &spark_caps[..2],
+            |cand| run_engine_shared_admission(dir.path(), &manifest, &manifest_json, cand),
+            |out| &out.solved,
+        ).unwrap();
+        assert_eq!((chosen_args.prefill_waves, chosen_args.prefill_rows), (3, 2752));
+        assert_eq!((chosen.placement.onboard_layers, chosen.working.spark_ranks), (41, 2));
+    }
+
+    /// Review #3070 [IMPORTANT] parity: when `Auto` + Sparks + unset `PREFILL_WAVES` fails the
+    /// remote Spark pass (e.g. tight valid `SPARK_MEMORY_CAP`), BOTH planner and direct-CLI engine
+    /// attempt the local `1 x 4096` pass and adopt all-local; when BOTH fail, planner preserves
+    /// both refusal reasons; when `SPARK_RESERVE > spark_bytes` (invalid Spark policy), planner
+    /// fails closed without silently dropping Sparks.
+    #[test]
+    fn tight_spark_cap_fails_spark_pass_and_both_planner_and_engine_fall_back_local() {
+        let (dir, manifest, manifest_json) = build_k4_glmf_fixture(4096 * 64);
+        let base = PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Auto,
+            audio: MediaMode::Auto,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![placement::inventory::PRO_TOTAL_BYTES; 2],
+                spark_bytes: 128 << 30,
+                head_split: true,
+                host_memory: Some(SimulatedHost::raptor().host_ram),
+                workspace_manifest: Some(manifest.clone()),
+                drafter_bytes: 0,
+                glmf_drafter_disabled: true,
+                pool_tokens: None,
+                onboard: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peers = vec!["127.0.0.1:19441".to_string(), "127.0.0.1:19442".to_string()];
+        let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers, ..Default::default() };
+
+        // 1. Tight valid SPARK_MEMORY_CAP (512 MiB < Spark expert/I/O footprint):
+        //    Spark pass fails, local 1 x 4096 fits -> both planner and direct-CLI engine succeed all-local.
+        let tight = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(512 << 20),
+            ..Default::default()
+        };
+        tight.scoped(|| {
+            let report = plan_glmf(dir.path(), &base);
+            assert!(report.executable(), "tight SPARK_MEMORY_CAP must fall back local: {}",
+                cuteafd_loader_plan::plan::render(&report));
+            assert_eq!((report.onboard_layers, report.spark_expert_world()), (Some(42), 0));
+            assert_eq!((report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows),
+                (Some(4096), Some(1), Some(4096)));
+            let deployment = DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+            assert_eq!((deployment.spark_expert_world, deployment.prefill_waves, deployment.prefill_unit_rows),
+                (0, 1, 4096));
+            assert!(deployment.peers.is_empty());
+
+            // Direct CLI launch with `--peers` present and `--prefill-waves` unset:
+            // spark_candidates require 2 GiB on each Spark when any layer stays remote (> 512 MiB cap),
+            // so the remote pass fails Capacity on spark0 and engine fallback admits all-local 1 x 4096.
+            let raw_cli = Parse::try_parse_from([
+                "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+                "--split-device", "1", "--peers", "127.0.0.1:19441,127.0.0.1:19442",
+            ]).unwrap().engine;
+            let mut resolved_cli = raw_cli.clone();
+            resolve_prefill(&mut resolved_cli, true).unwrap();
+            assert_eq!((resolved_cli.prefill_waves, resolved_cli.prefill_rows), (3, 2752));
+            let spark_caps = vec![128 << 30; 2];
+            let spark_candidates = (0..=42).map(|count| {
+                let bytes = if count == 42 { 0 } else { 2u64 << 30 };
+                vec![bytes; 2]
+            }).collect::<Vec<_>>();
+            // Direct single-pass remote admission fails on spark0 under 512 MiB cap.
+            let remote_err = run_engine_shared_admission_with_spark_candidates(
+                dir.path(), &manifest, &manifest_json, &resolved_cli,
+                spark_caps.clone(), spark_candidates.clone(),
+            ).err().unwrap().to_string();
+            assert!(remote_err.contains("spark0"), "expected spark0 capacity failure, got {remote_err}");
+            // Real 2-pass engine fallback recovers cleanly to all-local 1 x 4096!
+            let (chosen_args, chosen) = admit_glmf_with_local_fallback(
+                &raw_cli, resolved_cli, true, true, &spark_caps,
+                |cand| {
+                    let cands = if cand.peers.is_some() { spark_candidates.clone() } else { Vec::new() };
+                    run_engine_shared_admission_with_spark_candidates(
+                        dir.path(), &manifest, &manifest_json, cand, spark_caps.clone(), cands,
+                    )
+                },
+                |out| &out.solved,
+            ).expect("direct engine launch must fall back local on tight SPARK_MEMORY_CAP");
+            assert_eq!((chosen_args.prefill_waves, chosen_args.prefill_rows, chosen_args.peers.is_none()),
+                (1, 4096, true));
+            assert_eq!((chosen.placement.onboard_layers, chosen.working.spark_ranks), (42, 0));
+
+            // 2. When BOTH remote and local fail (1 GiB RTX GPUs + 512 MiB Spark cap), planner preserves both reasons.
+            let mut impossible = base.clone();
+            impossible.layout.as_mut().unwrap().rtx_bytes = vec![1 << 30; 2];
+            let refused = plan_glmf(dir.path(), &impossible);
+            assert!(!refused.placement_supported && !refused.executable());
+            assert!(
+                refused.hints.iter().any(|h| h.what.contains("local 1-wave fallback also failed:")),
+                "expected combined remote + local refusal hints, got {:?}", refused.hints
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod replay_cli_tests {
     use super::GoldenArgs;
     use clap::Parser;
@@ -1910,6 +2400,134 @@ pub fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader_placement::placement::OnboardSetting, String> {
     text.parse()
+}
+
+/// Build the shared `GlmfInputs` contract directly from resolved runtime `EngineArgs` and
+/// measured/planned device inventories. Shared by `admit_candidate` and CPU parity tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_glmf_admission_inputs<'a>(
+    args: &EngineArgs,
+    cfg: &'a GlmNextConfig,
+    layers: usize,
+    native: bool,
+    local_tp2_exl3: bool,
+    context: cuteafd_loader_placement::placement::planner::Context,
+    attention: engine::GlmfAttention,
+    index: engine::IndexCache,
+    marks: usize,
+    gpus: Vec<(u64, cuteafd_loader_placement::placement::Baseline)>,
+    pending_code: Vec<u64>,
+    representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation,
+    blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead,
+    resident: Vec<cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfResidentRank>,
+    workspace: Vec<cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfBufferDemand>,
+    local_workspace: Vec<cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfBufferDemand>,
+    experts: Vec<cuteafd_loader_placement::placement::ExpertCost>,
+    expert_workspace: u64,
+    tp2_workspace: [u64; 2],
+    drafter_bytes: u64,
+    drafter_weights: cuteafd_loader_placement::placement::ResidentWeights,
+    drafter_scratch: Vec<u64>,
+    drafter_requests: Option<(Vec<Vec<u64>>, Vec<Vec<u64>>)>,
+    drafter_bridge: Option<cuteafd_loader_placement::placement::MovableDemands>,
+) -> Result<cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfInputs<'a>> {
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash as admission;
+    let spark_ranks = args.peers.as_deref().map_or(0, |p| p.split(',').filter(|s| !s.is_empty()).count());
+    let lanes = usize::try_from(admission::admitted_prefill_waves(attention.mode, args.prefill_waves as u64)?)?;
+    let decode_program_rows = args.program_decode_rows();
+    let (sequences, speculation) = args.serving_graph_policy.unwrap_or((16, args.draft.is_some()));
+    let routed = cfg.dense.iter().filter(|dense| !**dense).count();
+    let onboard = runtime_onboard(args, native, routed, experts.len());
+    Ok(admission::GlmfInputs {
+        decode_graphs: args.decode_graphs,
+        target_pool_tokens: None,
+        resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
+        spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false),
+        context,
+        attention,
+        cfg,
+        layers,
+        local_tp2_exl3,
+        gpus,
+        pending_code,
+        headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"),
+        spark_ranks,
+        prefill_lanes: lanes as u64,
+        prefill_rows: args.prefill_rows as u64,
+        decode_rows: decode_program_rows as u64,
+        partial_bytes: if args.kda_fp32_partials { 4 } else { 2 },
+        max_context: args.max_context as u64,
+        sequences: sequences.min(decode_program_rows) as u64,
+        speculation,
+        state_slots: args.slots as u64,
+        mark_slots: marks as u64,
+        pool_marks: args.prefix_marks == prefix::PrefixMarks::Pool,
+        index: index.into(),
+        kda_state_bytes: args.kda_state.bytes() as u64,
+        shared_replay: args.replay_records == engine::ReplayRecords::Shared,
+        blas_head,
+        representation,
+        resident,
+        workspace,
+        local_workspace,
+        experts,
+        expert_workspace,
+        tp2_workspace,
+        drafter_bytes,
+        drafter_weights,
+        drafter_scratch,
+        drafter_requests,
+        drafter_bridge,
+        requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
+        onboard,
+    })
+}
+
+/// Mirror the planner's 2-pass remote/local decision rule at engine startup when `Auto` onboarding
+/// is combined with Spark `--peers` and unset `--prefill-waves`: if the multi-wave Spark pass fails
+/// (under valid Spark memory policy) or local `1 x <=4096` matches/beats its search-phase KV pool,
+/// adopt the local 1-wave pass instead of failing with all-local excluded.
+pub(crate) fn admit_glmf_with_local_fallback<T, E, F>(
+    raw_args: &EngineArgs,
+    resolved_remote: EngineArgs,
+    complete: bool,
+    auto_onboard: bool,
+    spark_caps: &[u64],
+    mut run_pass: F,
+    solved_of: impl Fn(&T) -> &cuteafd_loader_placement::placement::planner::ResolvedPlan,
+) -> Result<(EngineArgs, T)>
+where
+    E: std::fmt::Display,
+    F: FnMut(&EngineArgs) -> std::result::Result<T, E>,
+{
+    if raw_args.prefill_waves > 0 || resolved_remote.peers.is_none() || !auto_onboard {
+        let out = run_pass(&resolved_remote).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok((resolved_remote, out));
+    }
+    let remote = run_pass(&resolved_remote);
+    if remote.is_err() && cuteafd_loader_plan::plan::layout::has_invalid_spark_policy_caps(spark_caps) {
+        return Err(anyhow::anyhow!("{}", remote.err().unwrap()));
+    }
+    let mut local_args = raw_args.clone();
+    local_args.peers = None;
+    resolve_prefill(&mut local_args, complete)?;
+    local_args.max_context = resolved_remote.max_context;
+    let local = run_pass(&local_args);
+    match (remote, local) {
+        (Err(_), Ok(local_out)) => Ok((local_args, local_out)),
+        (Err(remote_err), Err(local_err)) => {
+            anyhow::bail!("{remote_err}; local 1-wave fallback also failed: {local_err}")
+        }
+        (Ok(remote_out), Ok(local_out))
+            if cuteafd_loader_plan::plan::layout::prefer_local_solved(
+                solved_of(&local_out),
+                solved_of(&remote_out),
+            ) =>
+        {
+            Ok((local_args, local_out))
+        }
+        (Ok(remote_out), _) => Ok((resolved_remote, remote_out)),
+    }
 }
 
 fn runtime_onboard(args: &EngineArgs, native: bool, routed: usize, experts: usize)
@@ -2353,25 +2971,17 @@ impl Opened {
                 else { None };
             Ok((bytes.memory.resident, bytes.resident_weights, scratch, requests, bridge))
         }).transpose()?.unwrap_or_else(|| (0, placement::ResidentWeights::default(), vec![0; devices.len()], None, None));
-        let (sequences, speculation) = args.serving_graph_policy.unwrap_or((16, args.draft.is_some()));
-        let routed = self.cfg.dense.iter().filter(|dense| !**dense).count();
-        let onboard = runtime_onboard(args, self.native, routed, experts.len());
-        let inputs = admission::GlmfInputs { decode_graphs: args.decode_graphs, target_pool_tokens: None,
-            resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), context, attention, cfg: &self.cfg, layers, local_tp2_exl3: local_tp2_exl3 && core_charge.is_none(),
-            gpus: inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
+        let blas_head = args.resolved_target_head().blas_head(!self.native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head"))
+            && representation.head == head::GlmfHeadFormat::Bf16);
+        let inputs = build_glmf_admission_inputs(
+            args, &self.cfg, layers, self.native, local_tp2_exl3 && core_charge.is_none(),
+            context, attention, index, marks,
+            inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),
-            pending_code, headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks,
-            prefill_lanes: lanes as u64, prefill_rows: args.prefill_rows as u64, decode_rows: decode_program_rows as u64,
-            partial_bytes: if args.kda_fp32_partials { 4 } else { 2 }, max_context: args.max_context as u64,
-            sequences: sequences.min(decode_program_rows) as u64, speculation, state_slots: args.slots as u64,
-            mark_slots: marks as u64, pool_marks: args.prefix_marks == prefix::PrefixMarks::Pool, index: index.into(),
-            kda_state_bytes: args.kda_state.bytes() as u64, shared_replay: args.replay_records == engine::ReplayRecords::Shared,
-            blas_head: args.resolved_target_head().blas_head(!self.native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head"))
-                && representation.head == head::GlmfHeadFormat::Bf16),
-            representation, resident, workspace, local_workspace, experts, expert_workspace, tp2_workspace,
-            drafter_bytes, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge, requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64), onboard,
-
- };
+            pending_code, representation, blas_head, resident, workspace, local_workspace,
+            experts, expert_workspace, tp2_workspace,
+            drafter_bytes, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge,
+        )?;
         let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
         let headroom = cuteafd_loader_placement::placement::reserve::host(host.0, args.serving_prefix.as_ref().map_or(cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, |prefix| prefix.host_cache_headroom_bytes));
         let mut process = admission::admission::ProcessOwners::new(host, headroom);
@@ -2383,6 +2993,7 @@ impl Opened {
         }
         process.target(&headers, &inputs, native_admission.map(|native| (&native.facts, &native.metadata)))?;
         let geometry = admission::admission::host_geometry(&inputs)?;
+        let (sequences, _) = args.serving_graph_policy.unwrap_or((16, args.draft.is_some()));
         let host_config = args.serving_prefix.as_ref().map(|prefix| {
             use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
             prefix.resolve_host_config(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(args.mla_kv_cache.is_bms(), true), page_rows: 256, pages: 0,
@@ -2479,10 +3090,12 @@ impl Opened {
         probe("peer-enabled")?;
         native::publish_resolved(&resolved);
         cuteafd_bench::context::set_resolved("split-device", &resolved.split_device.map_or_else(|| "none".into(), |device| device.to_string()));
+        let raw_args = resolved.clone();
         let args = &resolved;
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
+        let complete = args.layers.is_none_or(|n| n == self.cfg.layers);
         let mut context_args = args.clone();
-        resolve_prefill(&mut context_args, args.layers.is_none_or(|n| n == self.cfg.layers))?;
+        resolve_prefill(&mut context_args, complete)?;
         context_args.max_context = crate::shared::context::checkpoint_context_config(
             &self.checkpoint.config, &args.manifest, "glm5_flash", args.max_context)?;
         let args = &context_args;
@@ -2686,20 +3299,54 @@ impl Opened {
             "TP2 DFlash requires two coordinator GPUs and a GQA DFlash2 checkpoint");
         // GPU1-whole has an unresolved cold-replay mismatch; keep it out of admission.
         let remote_draft = false;
-        let native_admission = self.native.then(|| {
+        let initial_native = self.native.then(|| {
             native::Admission::new(args, &self.cfg, layers, 1 + usize::from(split_device.is_some()),
                 attention, index_cache, launch.raw())
         }).transpose()?;
-        if native_admission.is_some() {
+        if initial_native.is_some() {
             use cuteafd_loader_plan::plan::family::Family;
             cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH.exlr8_execution()
                 .check(1 + usize::from(split_device.is_some()), false)?;
         }
         let inventory = self.admission_inventory(args, &programs, layers, split_device, attention,
-            native_admission.as_ref(), &launch)?;
-        let admitted = self.admit_candidate(args, &programs, layers, index_cache, mark_slots,
-            split_device, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context),
-            remote_draft, attention, native_admission.as_ref(), &inventory, &launch)?;
+            initial_native.as_ref(), &launch)?;
+        let routed = self.cfg.dense[..layers].iter().filter(|&&d| !d).count();
+        let auto_onboard = runtime_onboard(&raw_args, self.native, routed, routed)
+            == cuteafd_loader_placement::placement::Onboard::Auto;
+        let peer_list: Vec<String> = if args.serving_spark_peers.is_empty() {
+            args.peers.as_deref().unwrap_or("").split(',')
+                .filter(|peer| !peer.is_empty()).map(str::to_owned).collect()
+        } else { args.serving_spark_peers.clone() };
+        let spark_caps = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_physical_bytes(
+            &peer_list, peer_list.len())?;
+        let admit_context = cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context);
+        let mut initial_native = Some(initial_native);
+        let (admitted_args, (native_admission, admitted)) = admit_glmf_with_local_fallback(
+            &raw_args,
+            context_args.clone(),
+            complete,
+            auto_onboard,
+            &spark_caps,
+            |cand| -> Result<_> {
+                let native_adm = if cand.peers == context_args.peers
+                    && cand.prefill_rows == context_args.prefill_rows
+                    && cand.prefill_waves == context_args.prefill_waves
+                {
+                    initial_native.take().unwrap_or(None)
+                } else {
+                    self.native.then(|| {
+                        native::Admission::new(cand, &self.cfg, layers, 1 + usize::from(split_device.is_some()),
+                            attention, index_cache, launch.raw())
+                    }).transpose()?
+                };
+                let out = self.admit_candidate(cand, &programs, layers, index_cache, mark_slots,
+                    split_device, admit_context, remote_draft, attention, native_adm.as_ref(),
+                    &inventory, &launch)?;
+                Ok((native_adm, out))
+            },
+            |(_, out)| &out.6,
+        )?;
+        let args = &admitted_args;
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (placement, admitted_graphs, working, admitted_host, admitted_native_load,
             admitted_mount_load, admitted_plan) = admitted;

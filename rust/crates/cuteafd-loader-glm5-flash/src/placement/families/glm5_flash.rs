@@ -976,6 +976,7 @@ pub mod tests {
         for heavy in [0, 1] {
             let mut planned = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             planned.spark_ranks = 0;
+            planned.prefill_lanes = 1;
             planned.requested_pool = Some(262_144);
             planned.resident[heavy].weights += 6 << 30;
             assert!(planned.drafter_bridge.is_none());
@@ -1246,6 +1247,7 @@ pub mod tests {
         }
         input.onboard = Onboard::Layers(input.experts.len());
         input.spark_ranks = 0;
+        input.prefill_lanes = 1;
         let mut process = admission::ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
         process.encoders = vec![encoder(EncoderKind::Spark { rank: 0 })];
         process.physical_sparks = 1;
@@ -1385,15 +1387,16 @@ pub mod tests {
     #[test]
     fn selected_spark_working_set_matches_planned_and_sampled_baselines() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();
-        for (onboard, expected) in [(Onboard::Auto, 3), (Onboard::Layers(1), 1)] {
+        for (onboard, lanes, expected) in [(Onboard::Auto, 1, 3), (Onboard::Auto, 2, 2), (Onboard::Layers(1), 2, 1)] {
             let mut planned = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+            planned.prefill_lanes = lanes;
             planned.onboard = onboard;
             let (p, pg, working) = admitted_case(&planned, false, 188, true, None).unwrap();
             assert_eq!(p.onboard_layers, expected);
             let spark = expected < planned.experts.len();
             assert_eq!(working.spark_ranks, if spark { 4 } else { 0 });
-            assert_eq!(working.prefill_lanes, 2);
-            assert_eq!(working.spark_layers, if spark { vec![2, 3] } else { vec![] });
+            assert_eq!(working.prefill_lanes, lanes);
+            assert_eq!(working.spark_layers, match expected { 1 => vec![2, 3], 2 => vec![3], _ => vec![] });
             let mut measured = planned.clone();
             for rank in 0..2 {
                 let Baseline::Planned { context_bytes, loaded_bytes } = planned.gpus[rank].1 else { unreachable!() };
@@ -1407,7 +1410,7 @@ pub mod tests {
             assert_eq!((p.pool_tokens, &p.layers, p.tp2), (r.pool_tokens, &r.layers, r.tp2));
             let group = |placed: &Placement, rank: usize, name: &str| placed.items[rank].iter()
                 .filter(|d| d.group == name).map(|d| d.bytes).sum::<u64>();
-            assert_eq!(group(&p, 0, "Spark intake"), if spark { 4 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(2 * 4096 * cfg.hidden as u64 * 2).unwrap() } else { 0 });
+            assert_eq!(group(&p, 0, "Spark intake"), if spark { 4 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(lanes * 4096 * cfg.hidden as u64 * 2).unwrap() } else { 0 });
             for rank in 0..2 {
                 assert_eq!(group(&p, rank, "steps"), if spark { planned.workspace[rank].demand.bytes } else { planned.local_workspace[rank].demand.bytes });
                 let total = |placed: &Placement| placed.items[rank].iter().map(|d| d.bytes).sum::<u64>();
@@ -1440,13 +1443,18 @@ pub mod tests {
     fn empty_spark_candidate_can_fit_only_because_its_own_costs_are_charged() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.prefill_lanes = 1;
         input.requested_pool = Some(2 << 20);
         input.workspace = workspace_fixture(2, 100 << 30);
         let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
         assert_eq!(placed.onboard_layers, input.experts.len());
         assert!(working.spark_layers.is_empty());
-        assert_eq!((working.spark_ranks, working.prefill_lanes), (0, 2));
+        assert_eq!((working.spark_ranks, working.prefill_lanes), (0, 1));
         assert!(placed.items[0].iter().all(|d| d.group != "Spark intake"));
+        // Multi-wave prefill excludes the all-local candidate and refuses rather than silently dropping Sparks.
+        let mut multiwave = input.clone();
+        multiwave.prefill_lanes = 2;
+        assert!(admitted_case(&multiwave, false, 188, true, None).is_err());
         input.onboard = Onboard::Layers(1);
         assert!(admitted_case(&input, false, 188, true, None).is_err());
     }
@@ -1531,27 +1539,29 @@ pub mod tests {
             let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;
             input.requested_pool = Some(2 << 20);
-            for lanes in [1, 2] {
-                input.prefill_lanes = lanes;
-                let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
-                assert_eq!((working.spark_ranks, working.prefill_lanes), (0, lanes));
-                assert_eq!(working.rtx_layers, vec![1, 2, 3]);
-                assert!(working.spark_layers.is_empty());
-                working.validate(&placed).unwrap();
-                input.onboard = Onboard::Layers(working.rtx_layers.len());
-                let selected = contract(&input).unwrap();
-                assert_eq!(selected.working.prefill_lanes, lanes);
-                for rank in 0..ranks {
-                    let charged = |name: &str| selected.placement.items[rank].iter().filter(|d| d.group == name)
-                        .map(|d| d.bytes).sum::<u64>();
-                    assert_eq!(charged("Spark intake"), 0);
-                    assert_eq!(charged("steps"), input.local_workspace[rank].demand.bytes);
-                    if ranks == 2 {
-                        assert_eq!(charged("peer exchange"), glmf_graphs::peer_exchange_bytes(lanes, 4096, 4096, 2,
-                            input.representation.kda_fp8 && input.representation.output_shard));
-                    }
+            input.prefill_lanes = 1;
+            let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
+            assert_eq!((working.spark_ranks, working.prefill_lanes), (0, 1));
+            assert_eq!(working.rtx_layers, vec![1, 2, 3]);
+            assert!(working.spark_layers.is_empty());
+            working.validate(&placed).unwrap();
+            input.onboard = Onboard::Layers(working.rtx_layers.len());
+            let selected = contract(&input).unwrap();
+            assert_eq!(selected.working.prefill_lanes, 1);
+            for rank in 0..ranks {
+                let charged = |name: &str| selected.placement.items[rank].iter().filter(|d| d.group == name)
+                    .map(|d| d.bytes).sum::<u64>();
+                assert_eq!(charged("Spark intake"), 0);
+                assert_eq!(charged("steps"), input.local_workspace[rank].demand.bytes);
+                if ranks == 2 {
+                    assert_eq!(charged("peer exchange"), glmf_graphs::peer_exchange_bytes(1, 4096, 4096, 2,
+                        input.representation.kda_fp8 && input.representation.output_shard));
                 }
             }
+            // Zero Spark experts refuse multi-wave prefill in shared admission (matching `resolve_prefill`).
+            input.prefill_lanes = 2;
+            let err = admitted_case(&input, false, 188, true, None).unwrap_err().to_string();
+            assert!(err.contains("unsupported prefill shape: 2 waves") && err.contains("PREFILL_WAVES=1"), "{err}");
         }
     }
 
@@ -1561,6 +1571,7 @@ pub mod tests {
         for ranks in [1, 2] {
             let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
             for onboard in [0, 1, 3] {
+                input.prefill_lanes = if onboard == input.experts.len() { 1 } else { 2 };
                 let working = GlmfWorkingSet::candidate(&input, onboard).unwrap();
                 input.onboard = Onboard::Layers(working.rtx_layers.len());
                 let selected = contract(&input).unwrap();
@@ -1585,9 +1596,10 @@ pub mod tests {
             }
         }
         for n in [0, 1, 3] {
+            input.prefill_lanes = if n == input.experts.len() { 1 } else { 2 };
             let working: cuteafd_loader_placement::placement::SparkWorkingSet = GlmfWorkingSet::candidate(&input, n).unwrap();
             input.onboard = Onboard::Layers(working.rtx_layers.len());
-                let selected = contract(&input).unwrap();
+            let selected = contract(&input).unwrap();
             assert_eq!(working.selected_ranks().count(), if n == input.experts.len() { 0 } else { input.spark_ranks });
             let rows = cache::glmf_expert_rows(input.prefill_rows, input.decode_rows) as u32;
             let pinned = working.coordinator_staging(cuteafd_core::ExpertGeometry::GLM5_FLASH, rows, false).unwrap();
@@ -1610,6 +1622,7 @@ pub mod tests {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
         for (onboard, expected) in [(Onboard::Layers(0), 0), (Onboard::Layers(2), 2), (Onboard::Layers(3), 3)] {
+            input.prefill_lanes = if expected == input.experts.len() { 1 } else { 2 };
             input.onboard = onboard;
             let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
             assert_eq!(placed.onboard_layers, expected);
@@ -1638,6 +1651,7 @@ pub mod tests {
             let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
             input.requested_pool = Some(2 << 20);
             for n in 0..=2 {
+                input.prefill_lanes = if n == 2 { 1 } else { 2 };
                 input.onboard = Onboard::Layers(n);
                 let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
                 assert_eq!(placed.onboard_layers, n);
@@ -1654,6 +1668,7 @@ pub mod tests {
                 missing.spark_layers.push(2);
                 assert!(missing.validate(&placed).is_err());
             }
+            input.prefill_lanes = 1;
             input.onboard = Onboard::Auto;
             let (placed, _, working) = admitted_case(&input, false, 188, true, None).unwrap();
             assert_eq!(placed.onboard_layers, 2);
@@ -1827,6 +1842,7 @@ pub mod tests {
         for expected_home in [0u8, 1] {
             let mut planned = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             planned.spark_ranks = 0;
+            planned.prefill_lanes = 1;
             planned.requested_pool = Some(262_144);
             // Make one target rank heavier without forcing the Movable's home.
             planned.resident[1 - expected_home as usize].weights += 6 << 30;
@@ -2068,6 +2084,7 @@ pub mod tests {
         for sparks in [0, 4] {
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = sparks;
+            input.prefill_lanes = if sparks == 0 { 1 } else { 2 };
             input.onboard = Onboard::Layers(if sparks == 0 { input.experts.len() } else { 0 });
             input.pool_marks = false;
             input.drafter_bytes = 0;
@@ -2133,6 +2150,7 @@ pub mod tests {
         for expected in [1, 0] {
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;
+            input.prefill_lanes = 1;
             input.index = cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact;
             input.requested_pool = Some(2 << 20);
             input.attention.mode = AttentionPlacement::Layers;
@@ -2178,6 +2196,7 @@ pub mod tests {
             for expected in [0, 1] {
                 let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
                 input.spark_ranks = 0;
+                input.prefill_lanes = 1;
                 input.requested_pool = requested;
                 // Include a cold tower/foreign reservation in the sampled baseline,
                 // not a device-index preference. Reverse it to reverse the home.
@@ -2217,6 +2236,7 @@ pub mod tests {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
         input.spark_ranks = 0;
+        input.prefill_lanes = 1;
         input.attention = GlmfAttention { mode: AttentionPlacement::Layers, first_owner: 1, ..Default::default() };
         input.index = cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact;
         input.requested_pool = Some(262_144);
@@ -2268,6 +2288,7 @@ pub mod tests {
         for first_owner in [0, 1] {
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;
+            input.prefill_lanes = 1;
             input.attention = GlmfAttention { mode: AttentionPlacement::Layers, first_owner,
                 ..Default::default() };
             input.index = cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact;

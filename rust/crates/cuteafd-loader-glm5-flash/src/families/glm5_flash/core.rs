@@ -1360,4 +1360,278 @@ mod tests {
         assert!(format!("{:#}", CoreInventory::from_checkpoint(&cfg, &both).unwrap_err()).contains("multiple EXL3 codebook markers"));
         Ok(())
     }
+
+    /// Item #840: GLM 5.3 Flash FITQ K4 + K8-compact core on 2 RTX + 2 Sparks with
+    /// `VISION=auto`, `AUDIO=auto`, `POOL_TOKENS=auto`, and `RTX_EXPERT_LAYERS` unset.
+    /// All 42 routed layers fit on the 2 RTX GPUs (`spark_expert_world == 0`) while
+    /// 1 Spark serves Vision (`spark_ranks == 1`). Planner must re-admit the full local
+    /// geometry (`PREFILL_WAVES=1, PREFILL_ROWS=4096`), refuse explicit multi-wave pins
+    /// by name, and preserve `PREFILL_WAVES=3` on `RTX_EXPERT_LAYERS=0` / `21` controls.
+    #[test]
+    fn glm5_flash_fitq_k8_two_rtx_two_sparks_840_re_admits_local_prefill_shape() -> Result<()> {
+        use crate::plan::testing;
+        use cuteafd_loader_placement::placement::{ExpertHome, OnboardSetting};
+        use cuteafd_loader_plan::plan::{
+            deployment::{DeploymentOptions, DeploymentSpec},
+            encoder::EncoderKind,
+            layout::LayoutOptions,
+            ExpertPlacement, MediaMode, PlanOptions,
+        };
+        use serde_json::json;
+
+        let (cfg, mut checkpoint) = complete_fixture();
+        checkpoint.config["quantization_config"]["codebook"] = json!("fitq");
+        checkpoint.config["quantization_config"]["core_bits"] = json!(8.0);
+        checkpoint.config["quantization_config"]["head_bits"] = json!(8.0);
+        checkpoint.config["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
+            "num_heads":16,"out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
+            "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,"hidden_act":"silu",
+            "rms_norm_eps":1e-5,"swiglu_limit":10.0});
+
+        // Restamp the dense core + head to FITQ K8 (`shape[2] = 128`) and routed experts
+        // to FITQ K4 (`shape[2] = 64`), adding `fitq_srow` beside every `svh`.
+        let mut row_scales = Vec::new();
+        for tensor in &mut checkpoint.tensors {
+            let is_routed_or_mtp = tensor.meta.name.contains(".mlp.experts.")
+                || tensor.meta.name.starts_with(&format!("{PREFIX}45."));
+            if tensor.meta.name.ends_with(".trellis") && !is_routed_or_mtp {
+                tensor.meta.shape[2] = 16 * 8;
+                tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
+            } else if tensor.meta.name.ends_with(".mcg") {
+                tensor.meta.name = tensor.meta.name.replacen(".mcg", ".fitq", 1);
+            } else if tensor.meta.name.ends_with(".svh") {
+                let mut scale = tensor.clone();
+                scale.meta.name = scale.meta.name.replacen(".svh", ".fitq_srow", 1);
+                row_scales.push(scale);
+            }
+        }
+        checkpoint.tensors.extend(row_scales);
+        checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        checkpoint.weight_map = checkpoint.tensors.iter()
+            .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
+
+        let root = tempfile::tempdir()?;
+        let mut shards: BTreeMap<String, Vec<testing::Tensor>> = BTreeMap::new();
+        for tensor in &checkpoint.tensors {
+            let layer = tensor.meta.name.strip_prefix(PREFIX).and_then(|s| s.split_once('.')).map(|(l, _)| l).unwrap_or("shared");
+            let dtype = match tensor.meta.dtype { DType::Bf16 => "BF16", DType::F32 => "F32", DType::F16 => "F16", DType::I16 => "I16", DType::I32 => "I32", _ => unreachable!() };
+            shards.entry(format!("layer-{layer}.safetensors")).or_default().push((tensor.meta.name.clone(), dtype, tensor.meta.shape.clone()));
+        }
+        let mut weight_map = serde_json::Map::new();
+        for (name, tensors) in shards {
+            testing::write_safetensors(&root.path().join(&name), &tensors);
+            for (tensor, ..) in tensors { weight_map.insert(tensor, json!(name)); }
+        }
+        std::fs::write(root.path().join("config.json"), checkpoint.config.to_string())?;
+        std::fs::write(root.path().join("model.safetensors.index.json"), json!({"weight_map": weight_map}).to_string())?;
+
+        let share = root.path().join("share");
+        std::fs::create_dir_all(&share)?;
+        let core_inv = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        let mut manifest = with_a8(codebook_manifest(&cfg, &core_inv, 8, &["fitq_plain8"], None)?);
+        let programs = manifest["programs"].as_array_mut().unwrap();
+        for name in [
+            "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
+            "glmf_lse_combine2", "glmf_paged_staging_gather_kv",
+            "glmf_paged_staging_gather_index", "glmf_index_expand_owned",
+            "glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096",
+            "glmf_sparse_mla_partial_h0_s1_m64", "glmf_sparse_mla_partial_h32_s1_m64",
+        ] {
+            if !programs.iter().any(|p| p["name"].as_str() == Some(name)) {
+                programs.push(json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 4096}}));
+            }
+        }
+        let manifest_path = share.join("PROGRAMS.json");
+        std::fs::write(&manifest_path, manifest.to_string())?;
+
+        // FITQ K4/K6 TP1+TP2 routed package with capacity-dependent scratch so `2752` vs `4096` differs visibly.
+        for tp in [1usize, 2] {
+            for capacity in cuteafd_loader_placement::placement::inventory::exl3_capacities(4096) {
+                let dir = share.join(format!("exl3/exl3-glmf-k46-fitq/rtx-tp{tp}/m{capacity}"));
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("v41_exl3.json"), json!({
+                    "codebook": "fitq", "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
+                    "capacity": capacity, "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
+                    "buffers": {
+                        "scratch": {"bytes": capacity * 64, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
+                        "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}
+                    }
+                }).to_string())?;
+            }
+        }
+        let draft = root.path().join("draft");
+        std::fs::create_dir_all(&draft)?;
+        std::fs::write(draft.join("config.json"), json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
+            "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":154880,
+            "rms_norm_eps":1e-6,"sliding_window":2048,"rope_theta":10000.0,
+            "dflash_config":{"target_layer_ids":[0,8,16,24,32],"conv_group_size":16,"selector_rank":256,"block_size":8,
+                "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}).to_string())?;
+
+        let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
+        let base_layout = LayoutOptions {
+            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+            head_split: true,
+            host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+            workspace_manifest: Some(manifest_path),
+            glmf_drafter_snapshot: Some(draft),
+            pool_tokens: None,
+            onboard: None,
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
+            ..Default::default()
+        };
+        let auto_opts = PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Auto,
+            audio: MediaMode::Auto,
+            layout: Some(base_layout.clone()),
+            ..Default::default()
+        };
+        let peers = vec!["spark0:19441".to_string(), "spark1:19441".to_string()];
+        let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers: peers.clone(), ..Default::default() };
+
+        // 1. Exact #840: 2 RTX + 2 Sparks, VISION=auto, RTX_EXPERT_LAYERS unset -> all 42 layers
+        //    onboard onto RTX, Vision stays on Spark 0, prefill resolves to 1 x 4096.
+        let report = input.plan(&auto_opts)?;
+        assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
+        assert_eq!(report.onboard_layers, Some(42));
+        assert_eq!(report.spark_expert_world(), 0);
+        assert!(report.solver_placement.as_ref().unwrap().layers.iter()
+            .all(|layer| layer.experts != ExpertHome::Spark));
+        assert_eq!(report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+        assert_eq!(
+            (report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows, report.prefill_transports),
+            (Some(4096), Some(1), Some(4096), Some(0)),
+            "exact #840 must re-admit 1 x 4096 local prefill: {}", cuteafd_loader_plan::plan::render(&report)
+        );
+        let deployment = DeploymentSpec::from_report(&report, &deploy_opts)?;
+        assert_eq!((deployment.spark_expert_world, deployment.spark_ranks), (0, 1));
+        assert!(deployment.peers.is_empty());
+        assert_eq!((deployment.prefill_unit_rows, deployment.prefill_waves, deployment.prefill_span_rows), (4096, 1, 4096));
+        assert_eq!(deployment.spark_roles.len(), 1);
+        assert!(!deployment.spark_roles[0].experts && deployment.spark_roles[0].encoder.is_some());
+
+        // Exact memory admission parity: auto all-onboarded matches explicit RTX_EXPERT_LAYERS=42
+        // byte-for-byte, and RTX device items + KV pool match a direct 0-Spark local plan.
+        let mut explicit_all_opts = auto_opts.clone();
+        explicit_all_opts.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
+        let explicit_all = input.plan(&explicit_all_opts)?;
+        assert!(explicit_all.executable(), "{}", cuteafd_loader_plan::plan::render(&explicit_all));
+        assert_eq!((explicit_all.prefill_unit_rows, explicit_all.prefill_waves, explicit_all.prefill_span_rows),
+            (Some(4096), Some(1), Some(4096)));
+        assert_eq!(report.solver_placement.as_ref().unwrap().pool_tokens,
+            explicit_all.solver_placement.as_ref().unwrap().pool_tokens);
+        assert_eq!(report.solver_placement.as_ref().unwrap().items,
+            explicit_all.solver_placement.as_ref().unwrap().items);
+        assert_eq!(serde_json::to_value(&report.phase_ledger)?,
+            serde_json::to_value(&explicit_all.phase_ledger)?);
+
+        let local_no_vision = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            vision: MediaMode::Off,
+            ..auto_opts.clone()
+        })?;
+        assert!(local_no_vision.executable(), "{}", cuteafd_loader_plan::plan::render(&local_no_vision));
+        assert_eq!(report.solver_placement.as_ref().unwrap().pool_tokens,
+            local_no_vision.solver_placement.as_ref().unwrap().pool_tokens);
+        assert_eq!(report.solver_placement.as_ref().unwrap().items,
+            local_no_vision.solver_placement.as_ref().unwrap().items);
+
+        // VISION=off on 2 RTX + 2 Sparks with RTX_EXPERT_LAYERS unset also resolves 1 x 4096 and 0 Sparks.
+        let vision_off = input.plan(&PlanOptions { vision: MediaMode::Off, ..auto_opts.clone() })?;
+        assert!(vision_off.executable(), "{}", cuteafd_loader_plan::plan::render(&vision_off));
+        assert_eq!((vision_off.onboard_layers, vision_off.spark_expert_world(), vision_off.prefill_waves, vision_off.prefill_unit_rows),
+            (Some(42), 0, Some(1), Some(4096)));
+        let vision_off_deploy = DeploymentSpec::from_report(&vision_off, &deploy_opts)?;
+        assert_eq!((vision_off_deploy.spark_expert_world, vision_off_deploy.spark_ranks, vision_off_deploy.prefill_waves), (0, 0, 1));
+
+        // 2. Auto + explicit PREFILL_WAVES=3 with Sparks is a feasible cell: shared admission
+        //    retains remote Spark experts (`onboard_layers == 41`, `spark_expert_world == 2`).
+        let mut auto_3w = auto_opts.clone();
+        auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+        auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+        let auto_3w_report = input.plan(&auto_3w)?;
+        assert!(auto_3w_report.executable(), "auto+3w: {}", cuteafd_loader_plan::plan::render(&auto_3w_report));
+        assert_eq!(auto_3w_report.onboard_layers, Some(41));
+        assert_eq!(auto_3w_report.spark_expert_world(), 2);
+        assert_eq!(
+            (auto_3w_report.prefill_unit_rows, auto_3w_report.prefill_waves, auto_3w_report.prefill_span_rows, auto_3w_report.prefill_transports),
+            (Some(2752), Some(3), Some(8256), Some(1))
+        );
+
+        // 3. Tight VRAM where all 42 layers do not fit locally falls back to Spark multi-wave.
+        let mut tight = auto_opts.clone();
+        tight.layout.as_mut().unwrap().rtx_bytes = vec![64 << 30; 2];
+        let fallback = input.plan(&tight)?;
+        assert!(fallback.executable(), "fallback: {}", cuteafd_loader_plan::plan::render(&fallback));
+        assert!(fallback.onboard_layers.unwrap() < 42, "expected partial onboarding: {:?}", fallback.onboard_layers);
+        assert_eq!(fallback.spark_expert_world(), 2);
+        assert_eq!(
+            (fallback.prefill_unit_rows, fallback.prefill_waves, fallback.prefill_span_rows),
+            (Some(2752), Some(3), Some(8256))
+        );
+
+        // 4. Explicit infeasible overrides when spark_expert_world == 0: refused by name with cause & remedy.
+        let mut bad_all = auto_opts.clone();
+        bad_all.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
+        bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused_all = input.plan(&bad_all)?;
+        assert!(!refused_all.placement_supported && !refused_all.executable(), "{}", cuteafd_loader_plan::plan::render(&refused_all));
+        assert!(
+            refused_all.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves x 4096 rows")
+                && h.what.contains("all 42 routed layers are onboarded")
+                && h.what.contains("spark_expert_world == 0")
+                && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+            "explicit-all-onboard: expected cause+remedy refusal, got {:?}", refused_all.hints
+        );
+
+        let mut bad_local = auto_opts.clone();
+        bad_local.placement = ExpertPlacement::Local;
+        bad_local.vision = MediaMode::Off;
+        bad_local.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad_local.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused_local = input.plan(&bad_local)?;
+        assert!(!refused_local.placement_supported && !refused_local.executable(), "{}", cuteafd_loader_plan::plan::render(&refused_local));
+        assert!(
+            refused_local.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves x 4096 rows")),
+            "zero-sparks: expected named prefill capacity refusal, got {:?}", refused_local.hints
+        );
+
+        let mut bad_rows = auto_opts.clone();
+        bad_rows.layout.as_mut().unwrap().prefill_rows = 5120;
+        let refused_rows = input.plan(&bad_rows)?;
+        assert!(!refused_rows.placement_supported && !refused_rows.executable());
+        assert!(refused_rows.hints.iter().any(|h| h.what.contains("unsupported prefill shape")), "{:?}", refused_rows.hints);
+
+        // When admission fails on insufficient VRAM, the real memory shortfall surfaces directly
+        // without being masked by any fallback error (N3).
+        let mut impossible = auto_opts.clone();
+        impossible.layout.as_mut().unwrap().rtx_bytes = vec![1 << 30; 2];
+        let refused_both = input.plan(&impossible)?;
+        assert!(!refused_both.placement_supported && !refused_both.executable());
+        assert!(refused_both.hints.iter().any(|h| h.what.contains("GLM Flash pool-first placement:")),
+            "expected real memory refusal hint: {:?}", refused_both.hints);
+
+        // 5. Controls: RTX_EXPERT_LAYERS=0 and RTX_EXPERT_LAYERS=21 retain spark_expert_world == 2 and 3 waves.
+        for layers in [0usize, 21] {
+            let mut control_opts = auto_opts.clone();
+            control_opts.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(layers));
+            let control = input.plan(&control_opts)?;
+            assert!(control.executable(), "layers={layers}: {}", cuteafd_loader_plan::plan::render(&control));
+            assert_eq!(control.onboard_layers, Some(layers), "layers={layers}");
+            assert_eq!(control.spark_expert_world(), 2, "layers={layers}");
+            assert_eq!(
+                (control.prefill_unit_rows, control.prefill_waves, control.prefill_span_rows, control.prefill_transports),
+                (Some(2752), Some(3), Some(8256), Some(1)),
+                "layers={layers}: {}", cuteafd_loader_plan::plan::render(&control)
+            );
+            let control_deploy = DeploymentSpec::from_report(&control, &deploy_opts)?;
+            assert_eq!((control_deploy.spark_expert_world, control_deploy.spark_ranks, control_deploy.peers.len()), (2, 2, 2));
+            assert_eq!((control_deploy.prefill_unit_rows, control_deploy.prefill_waves, control_deploy.prefill_span_rows),
+                (2752, 3, 8256));
+        }
+        Ok(())
+    }
 }

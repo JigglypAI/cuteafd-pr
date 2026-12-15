@@ -23,8 +23,6 @@ pub struct ProcessOwners {
     pub host_headroom: u64,
     pub allocations: Vec<p::Allocation>,
     pub links: Vec<PreparedSparkLink>,
-    /// Physical media ranks remain available when their expert package is absent.
-    pub remote_experts: bool,
     /// EXLR8 weights plus all execution owners per onboarding count and rank.
     pub spark_candidates: Vec<Vec<u64>>,
     pub spark_rank_caps: Vec<u64>,
@@ -187,7 +185,7 @@ impl NativeLoad {
 
 impl ProcessOwners {
     pub fn new(host: (u64, u64), host_headroom: u64) -> Self {
-        Self { host, host_headroom, allocations: vec![], links: vec![], remote_experts: true, spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, native_load: None, mount_load: None,
+        Self { host, host_headroom, allocations: vec![], links: vec![], spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, native_load: None, mount_load: None,
             encoders: vec![], media_cache_bytes: 0, alternate_resident: None,
             target_arenas: vec![], alternate_target_arenas: vec![], shared_arenas: vec![], draft_arenas: vec![], push_required: false, retained_expert_metadata: vec![],
             draft_push: None, draft_tp2: vec![] }
@@ -605,7 +603,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
  {
         return Err(invalid("GLM Flash executor geometry"));
     }
-    if i.shared_replay && (gpus != 1 || i.spark_ranks == 0 || !process.remote_experts) {
+    if i.shared_replay && (gpus != 1 || i.spark_ranks == 0) {
         return Err(invalid("--replay-records shared needs one coordinator GPU with Spark experts"));
     }
     let head = packed_head_owners(i, sms)?;
@@ -627,6 +625,24 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     let maximum = pool.maximum_tokens().div_ceil(256);
     let attention = modes(i);
     let routed: Vec<_> = (0..i.layers).filter(|&layer| !i.cfg.dense[layer]).collect();
+    if i.shared_replay && !routed.is_empty() && i.onboard == Onboard::Layers(routed.len()) {
+        return Err(invalid("--replay-records shared needs one coordinator GPU with Spark experts"));
+    }
+    if i.prefill_lanes > 1 {
+        let max_unit_rows = crate::plan::families::glm5_flash::flash_prefill_limits(0).max_unit_rows;
+        if i.spark_ranks == 0 {
+            return Err(invalid(format!(
+                "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x {max_unit_rows} rows without Spark experts (spark_expert_world == 0); add Spark expert ranks or set PREFILL_WAVES=1",
+                i.prefill_lanes, i.prefill_rows
+            )));
+        }
+        if !routed.is_empty() && i.onboard == Onboard::Layers(routed.len()) {
+            return Err(invalid(format!(
+                "unsupported prefill shape: {} waves x {} rows; all {} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x {max_unit_rows} rows; lower RTX_EXPERT_LAYERS below {} or set PREFILL_WAVES=1",
+                i.prefill_lanes, i.prefill_rows, routed.len(), routed.len()
+            )));
+        }
+    }
     let rtx_experts = rtx_experts && (gpus == 1 || i.experts.iter().all(|cost| cost.tp2));
     for &scratch in &i.drafter_scratch {
         i.drafter_bytes.checked_add(scratch).ok_or(p::Refusal::Overflow("Flash draft inventory"))?;
@@ -634,7 +650,10 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     let counts = if i.spark_ranks == 0 { vec![routed.len()] }
         else if let Some(n) = i.onboard.layers(routed.len()) { vec![n] }
         else if rtx_experts { (0..=routed.len()).collect() } else { vec![0] };
-    let counts = counts.into_iter().filter(|&count| process.remote_experts || count == routed.len()).collect::<Vec<_>>();
+    // Multi-wave prefill requires real Spark expert ownership in both planner and engine.
+    let counts = counts.into_iter()
+        .filter(|&count| !(i.prefill_lanes > 1 && i.spark_ranks > 0 && !routed.is_empty()) || count < routed.len())
+        .collect::<Vec<_>>();
     if i.shared_replay && counts.iter().all(|&count| count == routed.len()) {
         return Err(invalid("--replay-records shared needs one coordinator GPU with Spark experts"));
     }
@@ -767,13 +786,23 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         physical_bytes: host.0, logical_bytes: host.0, headroom: process.host_headroom,
         baseline: p::Baseline::Sampled { free: host.1, phase: p::Phase::Load,
             source: "MemAvailable plus process anonymous RSS".into() } });
+    let spark_policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     for rank in 0..physical_sparks {
+        let physical = process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
+            .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?;
+        let logical = match spark_policy.spark_cap {
+            Some(cap) if cap == 0 || cap > physical => {
+                return Err(invalid(format!(
+                    "SPARK_MEMORY_CAP ({cap}) exceeds spark{rank} physical capacity ({physical})"
+                )));
+            }
+            Some(cap) => cap,
+            None => physical,
+        };
         budgets.push(p::Budget { id: format!("spark{rank}"), locations: vec![p::Location {
             device: p::Device::Spark(rank as u8), domain: p::Domain::Managed }],
-            physical_bytes: process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
-                .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?,
-            logical_bytes: process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
-                .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?, headroom: 0,
+            physical_bytes: physical,
+            logical_bytes: logical, headroom: 0,
             baseline: p::Baseline::Forecast { occupied: 0,
                 source: "Spark worker physical capacity; worker owners supplied by caller".into(), assumed: true } });
     }
@@ -1039,7 +1068,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         let working = GlmfWorkingSet::candidate(i, count).map_err(invalid)?;
         let workspace = if working.spark_ranks == 0 { &i.local_workspace } else { &i.workspace };
         for (index, row) in working.demands(workspace).enumerate() {
-            add_demand(&mut contract, &row.demand, &row.requests, format!("glmf.steps.{option}.{index}"), activation.clone())?;
+            add_demand(&mut contract, &row.demand, &row.requests, format!("glmf.steps.{count}.{index}"), activation.clone())?;
         }
         let mut peak = vec![0; gpus];
         for gpu in 0..gpus {
@@ -1056,7 +1085,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                     .ok_or(p::Refusal::Overflow("GLM Flash expert load peak"))?);
             }
             add_demand(&mut contract, &Demand::new(gpu as u8, Category::Experts, "RTX expert arena", peak[gpu], Basis::Exact)
-                .with_resident_weights(ResidentWeights(weights)), &[], format!("glmf.experts.{option}.{gpu}"), activation.clone())?;
+                .with_resident_weights(ResidentWeights(weights)), &[], format!("glmf.experts.{count}.{gpu}"), activation.clone())?;
         }
         arena.push(peak);
     }
@@ -1638,10 +1667,12 @@ mod tests {
         let process = measured_process((512 << 30, 512 << 30), 8 << 30);
         assert!(prepare(&input, 188, true, process).is_ok());
 
-        // Media-only Spark ranks without remote experts refuse shared replay.
+        // Media-only Spark ranks (`spark_ranks == 0`, `physical_sparks > 0`) refuse shared replay.
+        let mut media_input = input.clone();
+        media_input.spark_ranks = 0;
         let mut media_only = measured_process((512 << 30, 512 << 30), 8 << 30);
-        media_only.remote_experts = false;
-        let err = prepare(&input, 188, true, media_only).err().unwrap().to_string();
+        media_only.physical_sparks = 1;
+        let err = prepare(&media_input, 188, true, media_only).err().unwrap().to_string();
         assert!(err.contains("--replay-records shared needs one coordinator GPU with Spark experts"), "{err}");
 
         // Onboarding all routed layers to RTX leaves admitted expert world 0 and refuses shared replay.
@@ -1649,5 +1680,42 @@ mod tests {
         let process = measured_process((512 << 30, 512 << 30), 8 << 30);
         let err = prepare(&input, 188, true, process).err().unwrap().to_string();
         assert!(err.contains("--replay-records shared needs one coordinator GPU with Spark experts"), "{err}");
+    }
+
+    #[test]
+    fn multiwave_shared_admission_retains_remote_experts_on_auto_and_refuses_all_onboard() {
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();
+        let routed = cfg.dense[..cfg.layers].iter().filter(|&&d| !d).count();
+        assert_eq!(routed, 3);
+        let mut input = crate::placement::families::glm5_flash::tests::inputs(&cfg, 2, 96 << 30);
+        input.spark_ranks = 2;
+        input.prefill_lanes = 3;
+        input.prefill_rows = 2752;
+        input.onboard = Onboard::Auto;
+
+        // Shared admission used by both planner and engine excludes all-onboarded (`count == 3`)
+        // when `prefill_lanes > 1`, so Auto retains remote Spark experts (`onboard == 2`).
+        let process = measured_process((512 << 30, 512 << 30), 8 << 30);
+        let admitted = prepare(&input, 188, true, process).unwrap().admit().unwrap();
+        assert_eq!(admitted.placement.onboard_layers, routed - 1);
+        assert_eq!(admitted.working.spark_ranks, 2);
+        assert_eq!(admitted.working.spark_layers.len(), 1);
+
+        // Explicit all-onboarded with multi-wave prefill refuses with cause and remedy.
+        let mut all_onboard = input.clone();
+        all_onboard.onboard = Onboard::Layers(routed);
+        let err = prepare(&all_onboard, 188, true, measured_process((512 << 30, 512 << 30), 8 << 30))
+            .err().unwrap().to_string();
+        assert!(err.contains("unsupported prefill shape: 3 waves") && err.contains("spark_expert_world == 0")
+            && err.contains("RTX_EXPERT_LAYERS"), "{err}");
+
+        // Zero expert Sparks with multi-wave prefill refuses with cause and remedy (add Sparks or PREFILL_WAVES=1).
+        let mut no_sparks = input;
+        no_sparks.spark_ranks = 0;
+        let err = prepare(&no_sparks, 188, true, measured_process((512 << 30, 512 << 30), 8 << 30))
+            .err().unwrap().to_string();
+        assert!(err.contains("unsupported prefill shape: 3 waves")
+            && err.contains("add Spark expert ranks or set PREFILL_WAVES=1")
+            && !err.contains("lower RTX_EXPERT_LAYERS"), "{err}");
     }
 }

@@ -167,7 +167,44 @@ pub(super) fn rank_programs(
 
 pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanReport,
     opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, requested: ExpertPlacement) -> MemoryLayout {
-    let ranks = requested.spark_ranks();
+    let onboard_setting = opts.resolve_onboard(cfg.layers);
+    let all_onboarded = cfg.layers > 0
+        && onboard_setting == Some(cuteafd_loader_placement::placement::Onboard::Layers(cfg.layers));
+    let auto_onboard = matches!(onboard_setting, None | Some(cuteafd_loader_placement::placement::Onboard::Auto));
+    let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
+
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(cfg, input, report, opts, remote_world, all_onboarded);
+    }
+
+    let original_report = report.clone();
+    let original_options = opts.clone();
+    let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false);
+    let remote_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(report, &remote_memory);
+    if !remote_fits && cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world) {
+        return remote_memory;
+    }
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false);
+    let local_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(&local_report, &local_memory);
+    // Qwen4 MoE has no vision-only Spark workers, so require encoder parity when both passes fit.
+    if (!remote_fits && local_fits)
+        || (remote_fits && local_fits && cuteafd_loader_plan::plan::layout::prefer_local_over_remote(&local_report, report, true))
+    {
+        *report = local_report;
+        *opts = local_options;
+        return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        cuteafd_loader_plan::plan::layout::append_fallback_refusal_hints(report, &local_report);
+    }
+    remote_memory
+}
+
+fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanReport,
+    opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, ranks: usize, all_onboarded: bool) -> MemoryLayout {
     let gpus = opts.rtx_bytes.len();
     report.bytes_by_owner.clear();
     if let Err(error) = crate::placement::families::qwen4::moe_plan::require_qualified_embedding(
@@ -182,7 +219,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
     let limits = super::prefill_limits(ranks == 0);
     let prefill = match cuteafd_loader_plan::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
-        Err(error) => return cuteafd_loader_plan::plan::layout::unsupported_prefill(report, error),
+        Err(error) => return cuteafd_loader_plan::plan::layout::unsupported_prefill_for_onboard(report, error, all_onboarded, cfg.layers),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
     if !super::CAPACITIES.contains(&(prefill.unit_rows as u32))

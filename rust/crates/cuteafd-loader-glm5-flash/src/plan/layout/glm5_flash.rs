@@ -27,21 +27,65 @@ pub fn native_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::p
 fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
     exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
+    let physical_sparks = report.placement.spark_ranks();
+    let routed = model.spec().moe_layers();
+    let onboard_setting = options.resolve_onboard(routed);
+    let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
+    let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
+    let remote_experts = report.spark_ranks > 0 && !all_onboarded
+        && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
+            model.spec().moe.as_ref().is_some_and(|moe|
+                cuteafd_loader_placement::plan::experts_core::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())));
+    let remote_world = if remote_experts { report.spark_ranks } else { 0 };
+    let explicit_waves = requested_prefill_waves(options);
+
+    // Explicit multi-wave prefill (`PREFILL_WAVES > 1`), explicit partial/full onboarding,
+    // or zero remote-expert Sparks resolve in one pass via shared admission.
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(report, model, input, options, exlr8,
+            remote_world, physical_sparks, all_onboarded, routed);
+    }
+
+    // `Onboard::Auto` with Sparks available and unset (or 1) prefill waves: evaluate both
+    // the remote multi-wave geometry (`0..routed` via shared admission) and the full local
+    // geometry (`expert_world = 0`, `1 x <=4096`, preserving physical Sparks for Vision).
+    // Prefer all-local whenever it fits without losing KV pool capacity.
+    let original_report = report.clone();
+    let original_options = options.clone();
+    let remote_memory = layout_for_experts(report, model, input, options, exlr8,
+        remote_world, physical_sparks, false, routed);
+    let remote_fits = layout_pass_fits(report, &remote_memory);
+    if !remote_fits && has_invalid_spark_policy(&original_options, physical_sparks) {
+        return remote_memory;
+    }
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, exlr8,
+        0, physical_sparks, false, routed);
+    let local_fits = layout_pass_fits(&local_report, &local_memory);
+    if (!remote_fits && local_fits)
+        || (remote_fits && local_fits && prefer_local_over_remote(&local_report, report, false))
+    {
+        *report = local_report;
+        *options = local_options;
+        return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        append_fallback_refusal_hints(report, &local_report);
+    }
+    remote_memory
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
+    input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
+    exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>,
+    expert_world: usize, physical_sparks: usize, all_onboarded: bool, routed: usize) -> MemoryLayout {
     report.tp2_dflash = Some(options.tp2_dflash);
-    let remote_experts = report.spark_ranks > 0 && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
-        model.spec().moe.as_ref().is_some_and(|moe|
-            cuteafd_loader_placement::plan::experts_core::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())))
-        && options.resolve_onboard(model.spec().moe_layers()) != Some(Onboard::Layers(model.spec().moe_layers()));
-    let expert_world = if remote_experts { report.spark_ranks } else { 0 };
     let prefill = match resolve_prefill(input, report, options, expert_world,
-        cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits {
-            max_waves: if expert_world == 0 { 1 }
-                else if report.requested_attention == Some(placement::AttentionPlacement::Layers) {
-                placement::LAYER_PIPELINE_MAX_LANES } else { 4 },
-            ..cuteafd_loader_plan::plan::Family::prefill_limits(&crate::plan::families::glm5_flash::GLM5_FLASH)
-        }) {
+        crate::plan::families::glm5_flash::flash_prefill_limits(expert_world)) {
         Ok(shape) => shape,
-        Err(error) => return unsupported_prefill(report, error),
+        Err(error) => return unsupported_prefill_for_onboard(report, error, all_onboarded, routed),
     };
     let shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
     let (manifest, rows, sequences, context) = (shape.manifest.as_deref(), shape.prefill_rows,
@@ -72,7 +116,8 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         anyhow::ensure!(!options.tp2_dflash || (ranks == 2 && !options.glmf_drafter_disabled
             && options.drafter_bytes == 0),
             "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
-        let spark_ranks = match report.placement { ExpertPlacement::Local => 0, ExpertPlacement::Sparks { ranks } => ranks };
+        let spark_ranks = expert_world;
+        let expert_placement = ExpertPlacement::from_spark_ranks(expert_world);
         let lanes = prefill.waves;
         let decode_rows_req = u64::from(options.decode_rows);
         let decode_rows = if decode_rows_req > 64 { 128 } else { 64 };
@@ -209,7 +254,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 ranks == 2, representation, options.glmf_prefill_expanded && !native_kda,
                 available.is_some() && (ranks == 2 || (exlr8.is_none() && catalog.fp8().is_some())),
                 options.glmf_kda_fp32_partials && !native_kda, state, Some(native_mask)));
-        let mut workspace = step_workspace(&report.placement, lanes, shared);
+        let mut workspace = step_workspace(&expert_placement, lanes, shared);
         let mut local_workspace = step_workspace(&ExpertPlacement::Local, lanes, local_shared);
         if (workspace.is_none() || local_workspace.is_none()) && manifest.is_some() {
             anyhow::bail!("GLM Flash program manifest lacks the requested step scratch geometry");
@@ -358,7 +403,6 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
              };
         let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
         let mut process = glmf::admission::ProcessOwners::new(host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR));
-        process.remote_experts = remote_experts;
         if ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && exlr8.is_none() && core.projections.is_empty() {
             let mut alternate = resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks,
                 representation, attention.mode, (attention.first_owner ^ 1) as usize).map_err(anyhow::Error::msg)?;
@@ -394,8 +438,13 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let hardware = EncoderHardware { v41: false,
             gpus: options.rtx_bytes[..ranks].iter().map(|&total| EncoderGpuBudget {
                 free_bytes: total.saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("glm5_flash")), kv_target_bytes: 0 }).collect(),
-            sparks: (0..spark_ranks).map(|rank| EncoderSparkBudget { rank, host: format!("spark{rank}"),
-                idle: false, expert_bytes: 0, free_bytes: options.spark_capacity(rank) }).collect() };
+            sparks: (0..physical_sparks).map(|rank| {
+                let physical = options.spark_capacity(rank);
+                let free_bytes = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
+                    .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
+                EncoderSparkBudget { rank, host: format!("spark{rank}"),
+                    idle: false, expert_bytes: 0, free_bytes }
+            }).collect() };
         process.encoders = encoder::candidates(&EncoderRequest { mode: report.vision, weights, scratch,
             copies: options.vision_replicas }, &hardware);
         process.physical_sparks = process.encoders.iter().flat_map(|encoder| encoder.spark_ranks())
@@ -540,7 +589,10 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let routed = model.spec().moe_layers().max(1);
         let remaining = total.saturating_sub(total / routed as u64 * working.rtx_layers.len() as u64);
         for rank in 0..working.spark_ranks {
-            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: options.spark_capacity(rank), worker_budget_bytes: options.spark_capacity(rank),
+            let physical = options.spark_capacity(rank);
+            let effective = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
+                .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: effective, worker_budget_bytes: effective,
                 kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact),
                     Item::new(Category::Runtime, "context+modules", "", 512 * MIB, Basis::Calibrated)] };
             let io = model.spec().moe.as_ref()

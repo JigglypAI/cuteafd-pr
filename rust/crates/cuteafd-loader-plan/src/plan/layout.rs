@@ -948,6 +948,115 @@ pub fn unsupported_prefill(report: &mut PlanReport, error: anyhow::Error) -> Mem
     MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![error.to_string()] }
 }
 
+pub fn requested_prefill_waves(options: &LayoutOptions) -> Option<u64> {
+    if options.prefill_lanes > 0 { Some(options.prefill_lanes) }
+    else if options.prefill_waves > 1 { Some(options.prefill_waves) }
+    else { None }
+}
+
+pub fn unsupported_prefill_for_onboard(report: &mut PlanReport, error: anyhow::Error,
+    all_onboarded: bool, routed: usize) -> MemoryLayout {
+    if all_onboarded && routed > 0
+        && error.downcast_ref::<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillError>()
+            .is_some_and(|err| matches!(err, cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillError::ExecutorCapacity { max_waves: 1, waves, .. } if *waves > 1))
+    {
+        let what = format!("prefill unsupported: {error:#}; all {routed} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0)");
+        let how = format!("Lower RTX_EXPERT_LAYERS below {routed} to keep Spark experts for multi-wave prefill, or set PREFILL_WAVES=1.");
+        report.refuse_placement(what.clone(), how);
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
+    unsupported_prefill(report, error)
+}
+
+/// Return true when an explicit `MemoryPolicy` Spark cap/reserve violates any
+/// physical Spark capacity (which must fail closed rather than falling back to local).
+pub fn has_invalid_spark_policy_caps(spark_capacities: &[u64]) -> bool {
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    spark_capacities.iter().copied().any(|physical| {
+        let logical = match policy.spark_cap {
+            Some(cap) if cap == 0 || cap > physical => return true,
+            Some(cap) => cap,
+            None => physical,
+        };
+        policy.spark_reserve.is_some_and(|reserve| reserve > logical)
+    })
+}
+
+pub fn has_invalid_spark_policy(options: &LayoutOptions, physical_sparks: usize) -> bool {
+    let caps = options.spark_capacities(physical_sparks);
+    has_invalid_spark_policy_caps(&caps)
+}
+
+pub fn layout_pass_fits(report: &PlanReport, memory: &MemoryLayout) -> bool {
+    report.placement_supported
+        && report.solver_placement.is_some()
+        && memory.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes)
+}
+
+pub fn append_fallback_refusal_hints(report: &mut PlanReport, local_report: &PlanReport) {
+    for hint in &local_report.hints {
+        if report.hints.iter().any(|existing| existing.what == hint.what) {
+            continue;
+        }
+        report.hints.push(crate::plan::Hint {
+            what: format!("local 1-wave fallback also failed: {}", hint.what),
+            how: hint.how.clone(),
+        });
+    }
+}
+
+/// Return true when an admitted all-local 1-wave plan (`spark_expert_world == 0`)
+/// should be preferred over an admitted remote multi-wave Spark plan.
+///
+/// Compares search-phase KV pool capacity (capped at the active pool target/pin,
+/// matching `solve_prepared` before automatic post-layout pool growth). On KV-pool
+/// ties, this preserves the existing solver's preference for 1-wave local (eliminating
+/// Spark traffic; 1-wave local vs 3-wave Spark speed is not yet benchmarked head-to-head).
+pub fn prefer_local_solved(
+    local: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
+    remote: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
+) -> bool {
+    let search_pool = |solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan| {
+        let cap = solved
+            .pool_policy
+            .map(|policy| policy.requested().unwrap_or_else(|| policy.target()))
+            .unwrap_or(u64::MAX);
+        solved.pool_tokens.min(cap)
+    };
+    search_pool(local) >= search_pool(remote)
+}
+
+/// Prefer the all-local (`expert_world == 0`) solve over the Spark-backed remote
+/// solve whenever local matches or exceeds remote's search-phase KV pool (capped
+/// at the policy's target/requested pool, matching `solve_prepared`'s layout
+/// selection before automatic post-layout pool growth) and, for families without
+/// media-only Sparks, does not drop an admitted encoder.
+///
+/// On KV-pool ties, this preserves the existing solver's preference for 1-wave local
+/// (eliminating Spark traffic; 1-wave local vs 3-wave Spark speed is not yet benchmarked
+/// head-to-head).
+pub fn prefer_local_over_remote(local: &PlanReport, remote: &PlanReport,
+    require_encoder_parity: bool) -> bool {
+    let local_ok = local.placement_supported && local.solver_placement.is_some();
+    let remote_ok = remote.placement_supported && remote.solver_placement.is_some();
+    if !local_ok { return false; }
+    if !remote_ok { return true; }
+    let search_pool = |report: &PlanReport| -> u64 {
+        let pool = report.solver_placement.as_ref().map_or(0, |p| p.pool_tokens);
+        match report.phase_ledger.as_ref().and_then(|ledger| ledger.pool_policy) {
+            Some(policy) => pool.min(policy.requested().unwrap_or_else(|| policy.target())),
+            None => pool,
+        }
+    };
+    if search_pool(local) < search_pool(remote) { return false; }
+    if require_encoder_parity {
+        let has_encoder = |r: &PlanReport| r.encoder.as_ref()
+            .is_some_and(|e| e.kind != super::encoder::EncoderKind::Off);
+        if has_encoder(remote) && !has_encoder(local) { return false; }
+    }
+    true
+}
+
 /// Legacy planning inventories may omit the program list, but repeated names
 /// cannot attach to the native table. Check before selecting record/precision,
 /// where a duplicate unselected export could otherwise disappear.
@@ -975,8 +1084,7 @@ pub fn resolve_prefill(input: &super::PlanInput, report: &mut PlanReport, option
             limits.max_unit_rows = limits.max_unit_rows.min(rows);
         }
     }
-    let waves = if options.prefill_lanes > 0 { Some(options.prefill_lanes) }
-        else if options.prefill_waves > 1 { Some(options.prefill_waves) } else { None };
+    let waves = requested_prefill_waves(options);
     let unit_rows = (options.prefill_rows > 0).then_some(options.prefill_rows)
         .or(options.prefill_unit_rows);
     let shape = prefill_shape(spark_ranks, limits, PrefillOverrides {

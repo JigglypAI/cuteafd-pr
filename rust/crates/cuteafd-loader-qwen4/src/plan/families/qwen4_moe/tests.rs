@@ -441,7 +441,8 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             }
 
             // Default auto onboarding on 96 GiB RTX PRO 6000 fits all 40 layers on RTX,
-            // so solved `solver_placement` retires unused Spark expert ranks.
+            // so solved `solver_placement` retires unused Spark expert ranks and re-admits
+            // the local single-wave prefill shape (Plan == Engine).
             let mut auto_opts = make_options(rtx_gpus, true, Some(spark_manifest_path.clone()), MediaMode::Off);
             auto_opts.placement = cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 };
             auto_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
@@ -450,11 +451,182 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             assert!(auto_report.fits && auto_report.placement_supported && auto_report.wip_launchable(), "{label} auto");
             assert_eq!(auto_report.onboard_layers, Some(40), "{label} auto onboards all 40 layers");
             assert!(auto_report.spark_expert_layers().is_empty(), "{label} auto retires Spark layers");
+            assert_eq!(
+                (auto_report.prefill_unit_rows, auto_report.prefill_waves, auto_report.prefill_span_rows, auto_report.prefill_transports),
+                (Some(2048), Some(1), Some(2048), Some(0)),
+                "{label} auto must re-admit 1-wave local prefill"
+            );
             let auto_deploy_opts = cuteafd_loader_plan::plan::deployment::DeploymentOptions { rtx_gpus,
                 peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
             let auto_deploy = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&auto_report, &auto_deploy_opts).unwrap();
             assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (0, 0), "{label} auto");
+            assert_eq!((auto_deploy.prefill_unit_rows, auto_deploy.prefill_waves, auto_deploy.prefill_span_rows), (2048, 1, 2048), "{label} auto");
             assert!(auto_deploy.spark_roles.is_empty(), "{label} auto");
+
+            // Auto + explicit PREFILL_WAVES=3 with Sparks is a feasible cell: shared admission
+            // retains remote Spark experts (`onboard_layers == 39`, `spark_expert_world == 4`).
+            let mut auto_3w = auto_opts.clone();
+            auto_3w.layout.as_mut().unwrap().prefill_rows = 0;
+            auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+            auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+            let auto_3w_report = input.plan(&auto_3w).unwrap();
+            assert!(auto_3w_report.fits && auto_3w_report.placement_supported && auto_3w_report.wip_launchable(),
+                "{label} auto+3w: {:?}", auto_3w_report.hints);
+            assert_eq!(auto_3w_report.onboard_layers, Some(39), "{label} auto+3w must keep >=1 layer on Sparks");
+            assert_eq!(auto_3w_report.spark_expert_world(), 4, "{label} auto+3w");
+            assert_eq!(
+                (auto_3w_report.prefill_unit_rows, auto_3w_report.prefill_waves, auto_3w_report.prefill_span_rows),
+                (Some(2752), Some(3), Some(8256)),
+                "{label} auto+3w"
+            );
+
+            // Verify engine-side shared `QwenMoe::new` agrees with planner on Auto + 3 waves
+            // (resolves 39 onboarded layers, never 40) and refuses explicit all-onboard + 3 waves.
+            let moe_model = crate::placement::families::qwen4::moe_plan::Model::open_view(
+                &input.checkpoint().snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
+            let (moe_expert, moe_core) = crate::placement::families::qwen4::moe_plan::ProgramKit::beside(&spark_manifest_path)
+                .unwrap().open(true).unwrap();
+            let auto_engine_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                embedding_home: cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0),
+                rtx: rtx_gpus, sparks: 4, onboard: None, mtp: false, mtp_on_sparks: false,
+                graphs: true, live_core: false, prefill_rows: 2752, prefill_waves: 3,
+                decode_rows: 64, separate_prefill_slot: true, context_pin: None,
+                sequences: 8, retained_marks: 0, pool_pin: None, resident_weight_limit: None,
+                host_cache_bytes: Some(0),
+                mount_mode: crate::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+                kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+            };
+            let moe_budgets = || {
+                use cuteafd_loader_placement::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase};
+                let mut b = vec![Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
+                    physical_bytes: 512 << 30, logical_bytes: 512 << 30,
+                    baseline: Baseline::Sampled { free: 480 << 30, phase: Phase::Load, source: "test".into() },
+                    headroom: 8 << 30 }];
+                for gpu in 0..rtx_gpus {
+                    let phys = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+                    b.push(Budget { id: format!("rtx{gpu}"), locations: vec![Location::coordinator(gpu as u8)],
+                        physical_bytes: phys, logical_bytes: phys,
+                        baseline: Baseline::Sampled { free: phys - (300 << 20), phase: Phase::Load, source: "test".into() },
+                        headroom: cuteafd_loader_placement::placement::reserve::gpu("qwen4_moe") });
+                }
+                for rank in 0..4u8 {
+                    let phys = 128u64 << 30;
+                    b.push(Budget { id: format!("spark{rank}"),
+                        locations: vec![Location { device: Device::Spark(rank), domain: Domain::Managed }],
+                        physical_bytes: phys, logical_bytes: phys,
+                        baseline: Baseline::Sampled { free: phys - (2 << 30), phase: Phase::Load, source: "test".into() },
+                        headroom: cuteafd_loader_placement::placement::reserve::spark() });
+                }
+                b
+            };
+            let moe_recipe = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                &moe_model, &auto_engine_shape, moe_budgets(), &moe_expert, &moe_core,
+                vec![0; rtx_gpus], cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+            ).unwrap();
+            let moe_solved = moe_recipe.admit().unwrap();
+            let moe_exec = moe_recipe.execution(&moe_solved).unwrap();
+            assert_eq!(moe_exec.onboard_layers.len(), 39, "{label} engine QwenMoe Auto+3w must match planner");
+
+            let bad_engine_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                onboard: Some(40), ..auto_engine_shape.clone()
+            };
+            let engine_err = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                &moe_model, &bad_engine_shape, moe_budgets(), &moe_expert, &moe_core,
+                vec![0; rtx_gpus], cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+            ).err().unwrap().to_string();
+            assert!(engine_err.contains("unsupported prefill shape: 3 waves")
+                && engine_err.contains("all 40 routed layers are onboarded")
+                && engine_err.contains("RTX_EXPERT_LAYERS"), "{label} engine all+3w: {engine_err}");
+
+            // Explicit PREFILL_WAVES=3 when spark_expert_world == 0 (explicit All or 0 Sparks) refuses by name with cause & remedy.
+            let mut bad_all = auto_opts.clone();
+            bad_all.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::All);
+            bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+            bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+            let refused_all = input.plan(&bad_all).unwrap();
+            assert!(!refused_all.placement_supported && !refused_all.wip_launchable(), "{label} all+3w: {:?}", refused_all.hints);
+            assert!(
+                refused_all.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                    && h.what.contains("executor supports at most 1 waves")
+                    && h.what.contains("all 40 routed layers are onboarded")
+                    && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+                "{label} all+3w: {:?}", refused_all.hints
+            );
+
+            let mut bad_local = auto_opts.clone();
+            bad_local.placement = cuteafd_loader_plan::plan::ExpertPlacement::Local;
+            bad_local.layout.as_mut().unwrap().prefill_lanes = 3;
+            bad_local.layout.as_mut().unwrap().prefill_waves = 3;
+            let refused_local = input.plan(&bad_local).unwrap();
+            assert!(!refused_local.placement_supported && !refused_local.wip_launchable(), "{label} local+3w: {:?}", refused_local.hints);
+            assert!(
+                refused_local.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                    && h.what.contains("executor supports at most 1 waves")),
+                "{label} local+3w: {:?}", refused_local.hints
+            );
+
+            // Control: RTX_EXPERT_LAYERS=0 with unset PREFILL_WAVES still resolves 3 waves with 4 Spark ranks.
+            let mut remote_auto_waves = auto_opts.clone();
+            remote_auto_waves.layout.as_mut().unwrap().prefill_rows = 0;
+            remote_auto_waves.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
+            let remote_auto = input.plan(&remote_auto_waves).unwrap();
+            assert!(remote_auto.fits && remote_auto.placement_supported && remote_auto.wip_launchable(), "{label} remote 3w: {:?}", remote_auto.hints);
+            assert_eq!(remote_auto.spark_expert_world(), 4, "{label} remote 3w");
+            assert_eq!((remote_auto.prefill_unit_rows, remote_auto.prefill_waves, remote_auto.prefill_span_rows),
+                (Some(2752), Some(3), Some(8256)), "{label} remote 3w");
+
+            // Review #3070 [IMPORTANT]: When the Spark pass fails under Auto + Sparks + unset PREFILL_WAVES
+            // (kit lacking SM121 Spark role OR tight valid SPARK_MEMORY_CAP), planner falls back to local 1 x 4096.
+            let mut no_spark_role = make_options(rtx_gpus, rtx_gpus == 2, Some(manifest_path.clone()), MediaMode::Off);
+            no_spark_role.placement = cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 };
+            no_spark_role.layout.as_mut().unwrap().prefill_rows = 0;
+            let no_spark_role_report = input.plan(&no_spark_role).unwrap();
+            assert!(no_spark_role_report.fits && no_spark_role_report.placement_supported && no_spark_role_report.wip_launchable(),
+                "{label} kit without SM121 Spark role must fall back local: {:?}", no_spark_role_report.hints);
+            assert_eq!((no_spark_role_report.onboard_layers, no_spark_role_report.spark_expert_world()), (Some(40), 0));
+            assert_eq!((no_spark_role_report.prefill_unit_rows, no_spark_role_report.prefill_waves, no_spark_role_report.prefill_span_rows),
+                (Some(4096), Some(1), Some(4096)));
+
+            let tight_spark = cuteafd_core::memory_policy::MemoryPolicy {
+                spark_cap: Some(512 << 20),
+                ..Default::default()
+            };
+            tight_spark.scoped(|| {
+                let mut tight_opts = auto_opts.clone();
+                tight_opts.layout.as_mut().unwrap().prefill_rows = 0;
+                tight_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+                let tight_report = input.plan(&tight_opts).unwrap();
+                assert!(tight_report.fits && tight_report.placement_supported && tight_report.wip_launchable(),
+                    "{label} tight SPARK_MEMORY_CAP must fall back local: {:?}", tight_report.hints);
+                assert_eq!((tight_report.onboard_layers, tight_report.spark_expert_world()), (Some(40), 0));
+                assert_eq!((tight_report.prefill_unit_rows, tight_report.prefill_waves, tight_report.prefill_span_rows),
+                    (Some(4096), Some(1), Some(4096)));
+
+                // Confirm engine-side QwenMoe remote pass fails spark0 under 512 MiB cap while
+                // the local (sparks = 0, 1 x 4096) QwenMoe pass succeeds with all 40 layers onboarded.
+                let mut tight_remote_budgets = moe_budgets();
+                for b in &mut tight_remote_budgets[1 + rtx_gpus..] {
+                    b.logical_bytes = 512 << 20;
+                    b.baseline = cuteafd_loader_placement::placement::planner::Baseline::Sampled {
+                        free: 448 << 20, phase: cuteafd_loader_placement::placement::planner::Phase::Load, source: "tight".into(),
+                    };
+                }
+                let remote_fail = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                    &moe_model, &auto_engine_shape, tight_remote_budgets, &moe_expert, &moe_core,
+                    vec![0; rtx_gpus], cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+                ).unwrap().admit().unwrap_err().to_string();
+                assert!(remote_fail.contains("spark0"), "{label} tight remote QwenMoe: {remote_fail}");
+                let local_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                    sparks: 0, prefill_rows: 4096, prefill_waves: 1, ..auto_engine_shape.clone()
+                };
+                let local_recipe = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                    &moe_model, &local_shape, moe_budgets()[..=rtx_gpus].to_vec(), &moe_expert, &moe_core,
+                    vec![0; rtx_gpus], cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+                ).unwrap();
+                let local_solved = local_recipe.admit().unwrap();
+                let local_exec = local_recipe.execution(&local_solved).unwrap();
+                assert_eq!(local_exec.onboard_layers.len(), 40, "{label} tight local QwenMoe fallback");
+            });
         }
     });
 
@@ -509,6 +681,8 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         let auto_report = input.plan(&auto_all).unwrap();
         assert!(auto_report.native_serving_admitted, "{:?}", auto_report.hints);
         assert_eq!(auto_report.onboard_layers, Some(40));
+        assert_eq!(auto_report.prefill_waves, Some(1));
+        assert_eq!(auto_report.prefill_unit_rows, Some(2048));
         assert_eq!(auto_report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
     });
 
