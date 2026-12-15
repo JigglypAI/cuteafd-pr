@@ -6,7 +6,7 @@ use super::{ErgoAttention, ErgoConfig};
 use cuteafd_loader_placement::{serving_capacity::CacheGeometryError, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
 use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
 
-/// Full and sliding KV record layouts. Ergo defaults both to `fp8` (`2112/1056` B/tok).
+/// Full and sliding KV record layouts. Ergo defaults both to `i8` (`2144/1072` B/tok).
 pub use cuteafd_loader_placement::{family_options::ErgoKvFormats, family_options::ERGO_DEFAULT_KV as DEFAULT_KV};
 
 pub const PAGE_ROWS: u64 = 64;
@@ -346,6 +346,31 @@ mod tests {
             assert!(ErgoCacheLayout::with_formats(&cfg, 1, bad, GqaRowServingLayout::Fp8).is_err());
             assert!(ErgoCacheLayout::with_formats(&cfg, 2, GqaRowServingLayout::Fp8, bad).is_err());
         }
+        assert_eq!(DEFAULT_KV, GqaRowServingLayout::I8);
+        assert_eq!(
+            ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, None).unwrap(),
+            ErgoKvFormats {
+                full: GqaRowServingLayout::I8,
+                sliding: GqaRowServingLayout::I8,
+            }
+        );
+        assert_eq!(
+            ErgoKvFormats::resolve(
+                ErgoKvFormats::DEFAULT,
+                Some(cuteafd_core::GqaKvFormat::uniform(cuteafd_core::KvPrecision::Fp8)),
+                Some(cuteafd_core::KvPrecision::Bf16),
+            )
+            .unwrap(),
+            ErgoKvFormats {
+                full: GqaRowServingLayout::Fp8,
+                sliding: GqaRowServingLayout::Bf16,
+            }
+        );
+        let default_cache = ErgoCacheLayout::new(&cfg, 1).unwrap();
+        assert_eq!(
+            (default_cache.full_format, default_cache.sliding_format, default_cache.record_bytes, default_cache.sliding_record_bytes),
+            (GqaRowServingLayout::I8, GqaRowServingLayout::I8, 2144, 2144)
+        );
         for bad in [
             cuteafd_core::GqaKvFormat::uniform(cuteafd_core::KvPrecision::I4),
             cuteafd_core::GqaKvFormat {

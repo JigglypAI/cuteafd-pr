@@ -637,9 +637,10 @@ const QUANT_SELECTION_SERVER_FIELDS: &[&str] = &["model", "snapshot"];
 const KERNEL_SETTING: &str = "CUTEAFD_ERGO_SPARK_EXL3";
 const KERNEL_BACKENDS: &[&str] = &["grouped", "rank"];
 
-/// Deployment-only settings any pair may change: the listen address and the console
-/// unlock-link command, which embeds that port. Neither reaches a scored row.
-const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
+/// Deployment-only settings any pair may change: the listen address, the console
+/// unlock-link command (which embeds that port), and the memory observer context file path.
+/// None of these reaches a scored row.
+const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE"];
 
 /// The Spark workers' endpoints, `host:port` separated by commas. The ports are deployment; the
 /// hosts, their number and their order are the layout.
@@ -673,7 +674,7 @@ const LAYOUT_SETTINGS: &[&str] = &["split-device", "rtx-gpus", "peers", "spark-c
     "local-experts", "rtx-expert-layers", "attention-placement", "index-cache",
     "embedding-placement", "replay-records", "prefill-rows", "prefill-span-rows", "prefill-waves",
     "route-source",
-    "listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
+    "listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE"];
 
 fn layout_settings(server: &serde_json::Value) -> Result<serde_json::Value> {
     let mut value = server.clone();
@@ -1747,12 +1748,14 @@ mod tests {
             {"name": "draft-kv-cache", "value": "fp8", "source": "default"},
             {"name": "attention-precision", "value": "bf16", "source": "default"},
             {"name": "draft", "value": "dflash2", "source": "cli"},
-            {"name": "CUTEAFD_CORE_VIEW", "value": "original", "source": "env"}]});
+            {"name": "CUTEAFD_CORE_VIEW", "value": "original", "source": "env"},
+            {"name": "CUTEAFD_OBSERVER_CONTEXT_FILE", "value": "/tmp/arm-a/observer-context.json", "source": "env"}]});
         let set = |run: &mut Run, index: usize, value: serde_json::Value| run.settings["settings"][index]["value"] = value;
-        // Another port (and the console link that embeds it) pairs with no other change.
+        // Another port (console link + observer context path) pairs with no other change.
         let mut a = b.clone();
         set(&mut a, 0, serde_json::json!("0.0.0.0:8974"));
         set(&mut a, 1, link(8974));
+        set(&mut a, 10, serde_json::json!("/tmp/arm-b/observer-context.json"));
         assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
         // So does the pool a core-view change derives, on each scoring shape and in a full decision.
         set(&mut a, 2, serde_json::json!("5598976"));

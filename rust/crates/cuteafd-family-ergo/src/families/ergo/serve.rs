@@ -94,9 +94,9 @@ pub struct ServeArgs {
     pub prefill_span_rows: Option<usize>,
     #[arg(long, value_enum, default_value = "unrestricted")]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
-    #[arg(long, default_value = "fp8")]
+    #[arg(long, default_value = "i8")]
     pub gqa_kv_cache: cuteafd_core::GqaKvFormat,
-    #[arg(long, default_value = "fp8")]
+    #[arg(long, default_value = "i8")]
     pub swa_kv_cache: cuteafd_core::KvPrecision,
     /// dSpark drafter snapshot (Amazon-FMR/Ergo-dspark); absent serves without speculation.
     #[arg(long)]

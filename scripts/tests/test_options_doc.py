@@ -466,6 +466,11 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default == "family default"
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
                 assert kv_caches("muse_spark")[key][:3] == ["i8", "bf16", "fp8"]
+            elif key in ("GQA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Ergo"]:
+                # Ergo defaults to i8/i8 (#521); FP8 remains selectable on full and sliding layers.
+                assert default == "family default"
+                assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
+                assert kv_caches("ergo")[key] == ["i8", "bf16", "fp8"]
             elif key == "GQA_KV_CACHE" and lever["families"] == ["Qwen dense"]:
                 # Dense Qwen defaults to i8; Wave 1 unlocks opt-in rotated i4mr on 1× RTX Qwen3.8-27B and Qwen3.5-9B only.
                 assert default == "family default"
@@ -735,7 +740,7 @@ def test_ernie_qualification_selects_only_its_six_mla_layers():
 
 def test_ergo_kv_caches_and_attention_placement_are_documented():
     caches = kv_caches("ergo")
-    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"],
+    assert caches == {"GQA_KV_CACHE": ["i8", "bf16", "fp8"], "SWA_KV_CACHE": ["i8", "bf16", "fp8"],
                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert ATTENTION["auto"]["Ergo"] == "✓"
     assert ATTENTION["heads"]["Ergo"] == "✓"

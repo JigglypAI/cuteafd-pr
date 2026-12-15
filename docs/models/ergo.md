@@ -5,7 +5,8 @@ Amazon Ergo (`ergo`) runs from two checkpoints:
 - the vendor MXFP4 release `Amazon-FMR/Ergo` (pinned revision
   `746d7568105afa62f08e88f7632cef007897e1be`), served as published: MXFP4
   routed experts with 8-bit activations (W4A8, `ERGO_EXPERT_ACTIVATIONS=a8`;
-  `a4` opts in to W4A4) and FP8 KV;
+  `a4` opts in to W4A4) and `i8` KV by default (`fp8` and `bf16` remain
+  selectable);
 - `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (pinned revision
   `d3406adb334406347a1360670d5501c3f89fb84d`), EXL3 K4 MUL1 routed experts
   (W4A16) with four multi-core dense views (`original`, `k8-compact`,
@@ -105,6 +106,37 @@ vocabulary head program), 1,048,576-token maximum context:
   codec's on the same BF16 reply), so the loss is the format's, not a kernel
   defect. Spec-lossless sets pass 10/10 at C1 and C8 with `i8` prefill
   replies.
+- **KV cache default (`i8`, #521):** `GQA_KV_CACHE` and `SWA_KV_CACHE` default
+  to `i8` (`2,144` B/token per layer on 1 RTX, `1,072` B/rank on 2 RTX), with
+  `fp8` (`2,112`/`1,056` B/token) and `bf16` selectable independently and
+  4-bit KV (`i4`/`i8:i4`/BMS) refused. Measured in one matched paired run on
+  `Ergo-EXL3-K4-MC` (`CORE_VIEW=k6-compact`, 1 RTX PRO 6000 + 6 Sparks,
+  `ERGO_SPARK_EXL3=grouped`, default `i6` with `mean` prefill and `bf16`
+  decode replies, `SPECULATOR=dspark`, pinned `POOL_TOKENS=1,376,256`,
+  2026-12-15, post-#838 decode scorer, zero missing/non-finite rows):
+
+  | Section (generated rows) | `fp8` KL / top-1 / conf top-1 | `i8` KL / top-1 / conf top-1 | Paired `i8 − fp8` ΔKL (upper95) | Paired `i8` top-1 loss (McNemar p) |
+  | --- | --- | --- | ---: | ---: |
+  | decode (11,000 rows, `bf16` replies) | 0.0630 / 93.97% / 95.86% | 0.0579 / 93.87% / 95.81% | −0.0050 (−0.0028) | +0.0010 (p = 0.67) |
+  | prefill (10,695 rows, `i6+mean` replies) | 0.0603 / 94.12% / 95.82% (fail) | **0.0445 / 94.96% / 96.52% (pass)** | −0.0158 (−0.0109) | −0.0084 (p = 5.8e-5) |
+
+  `i8` beats `fp8` on both paths beyond the 0.005 margin (`fp8` against `i8`
+  fails paired non-inferiority on decode ΔKL +0.0050 / upper95 +0.0073 and
+  prefill ΔKL +0.0158 / upper95 +0.0212, top-1 loss +0.0084) and brings
+  Standard-v2 prefill inside every absolute bar (KL ≤ 0.05, top-1 ≥ 93%,
+  confident top-1 ≥ 96%, top-3 99.84%). Both arms pass `other_bytes = 0` at
+  `Ready` (`59,202` vs `59,889 MiB` RTX KV at `1,376,256` tokens). Under
+  `POOL_TOKENS=auto` (planner total capacity on 1 RTX + 6 Sparks), `i8` reduces
+  the pool by 1.18% with `dspark` (`1,461,056` → `1,443,776` on `k6-compact`;
+  `1,343,744` → `1,328,128`, −1.16% on `k8-compact`) and 1.52% without a
+  drafter (`2,066,304` → `2,034,944`). In the same run's speed smoke
+  (`CUTEAFD_BENCH_NONCE_SEED=52112151`, identical prompt hashes, zero captures,
+  zero thermal slowdown), cold 8K prefill (`8192`, clean windows in both arms:
+  CPU PSI 3.6%/2.5%, `sw_power_cap` 3.0/2.0 s) is 2,304.3 → 2,267.4 tok/s
+  (−1.6%, `8K w/tail` 2,176.8 → 2,131.5, −2.1%); decode C1/C8/C16 measured
+  42.2/110.2/149.1 (`fp8`, C8/C16 contaminated at 31–33% CPU PSI) vs
+  45.3/120.6/163.5 tok/s (`i8`, clean 0.1–3.3% PSI; output text differs across
+  KV formats, so decode tok/s is not strictly like-for-like).
 - No media towers (`VISION=off`, `AUDIO=off`).
 
 ## Speculation

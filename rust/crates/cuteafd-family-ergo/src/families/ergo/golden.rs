@@ -39,11 +39,11 @@ use std::{
 pub struct GoldenArgs {
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
-    /// `GQA_KV_CACHE`: full-layer GQA cache format (matches serving default `fp8`).
-    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
+    /// `GQA_KV_CACHE`: full-layer GQA cache format (matches serving default `i8`).
+    #[arg(long = "gqa-kv-cache", default_value = "i8")]
     pub gqa_kv_cache: GqaKvFormat,
-    /// `SWA_KV_CACHE`: sliding-window 512 cache format (matches serving default `fp8`).
-    #[arg(long = "swa-kv-cache", default_value = "fp8")]
+    /// `SWA_KV_CACHE`: sliding-window 512 cache format (matches serving default `i8`).
+    #[arg(long = "swa-kv-cache", default_value = "i8")]
     pub swa_kv_cache: KvPrecision,
     /// Checkpoint snapshot directory (official MXFP4 or EXL3-K4-MC).
     #[arg(long)]

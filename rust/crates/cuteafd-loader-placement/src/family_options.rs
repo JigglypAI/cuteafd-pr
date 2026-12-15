@@ -757,7 +757,7 @@ impl Default for MuseKvFormats {
 
 // ---- Ergo ----
 
-pub const ERGO_DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::Fp8;
+pub const ERGO_DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::I8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErgoKvFormats {
