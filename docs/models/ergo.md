@@ -83,7 +83,11 @@ vocabulary head program), 1,048,576-token maximum context:
 
   Decode stays `bf16` until an `i8` decode A/B at C1 and C8 shows it is not
   slower. Before #838 the decode section was scored through prefill replies,
-  so the decode rows here and below do not measure the decode format.
+  so the decode rows here and below do not measure the decode format. On the
+  decode path, Standard-v2 with every key at its default (`i6` with `mean`
+  prefill, `bf16` decode; 2026-12-15, one launch) scores the decode section at
+  generated KL 0.062, top-1 93.4% (11,000 rows) and the prefill section at
+  0.056, 94.3%.
 - **MXFP4 `i8` prefill default (TJ's decision #214, fails the gate):** on
   `ergo-mxfp4-min` (2026-12-11, same method) `i8` prefill replies raise 8K
   prefill from 545 to 816 tok/s (1.50x, median of three interleaved pairs)

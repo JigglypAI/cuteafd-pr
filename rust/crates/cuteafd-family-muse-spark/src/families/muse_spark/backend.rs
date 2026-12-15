@@ -619,10 +619,9 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
         ensure!(!speculative || self.draft.is_some(), "Muse speculative verify without a drafter");
         self.verify_rows(sequences, speculative, verify_kind(speculative))
     }
-    /// Probe scoring rows are prefill-shaped teacher-forced rows.
+    /// Teacher-forced decode steps, eager, as a plain live step (#838).
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], _pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
-        // Scored decode steps take the wire of a plain live step (#838).
         self.verify_eager(sequences, false, verify_kind(false))
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
@@ -871,7 +870,8 @@ mod tests {
         Ok(())
     }
 
-    /// #838: scored decode steps were sent as prefill waves, in the prefill reply format.
+    /// #838: scored decode steps were sent as prefill waves. Their replies were BF16 either way,
+    /// since scored segments stay under the BF16 cutoff; the wave kind is what changed.
     #[test]
     fn decode_scoring_takes_the_plain_decode_wave_and_prefill_scoring_the_prefill_wave() {
         assert_eq!(verify_kind(false), cuteafd_transport::ExpertV2SourceKind::Decode);
