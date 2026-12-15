@@ -1,9 +1,13 @@
 import importlib.util
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('cdi_gpus', ROOT / 'scripts/lib/cdi_gpus.py')
@@ -42,7 +46,7 @@ def test_python_missing_name_or_spec_fails(spec, tmp_path):
 
 def run_sh(spec, request):
     script = f'source "{SH}"; cuteafd_cdi_gpu_args "{request}" && printf "%s\\n" "${{CUTEAFD_CDI_ARGS[@]}}"'
-    return subprocess.run(['bash', '-c', script], text=True, capture_output=True, env={**os.environ, 'CUTEAFD_CDI_SPECS': str(spec)})
+    return subprocess.run(['bash', '-c', script], text=True, capture_output=True, env={**minimal_env(), 'CUTEAFD_CDI_SPECS': str(spec)})
 
 
 def test_shell_args_and_failure(spec):

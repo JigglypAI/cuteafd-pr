@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / 'scripts/build/host-isa.sh'
@@ -185,7 +189,7 @@ def test_wip_cargo_features_are_allowlisted_keyed_and_reach_cargo():
                                ('jemalloc,dev-test', 0), ('prod', 3),
                                ('dev-test default', 3), ('dev_x', 3)]:
         result = subprocess.run(['bash', '-c', check],
-                                env={**os.environ, 'CUTEAFD_WIP_CARGO_FEATURES': features})
+                                env={**minimal_env(), 'CUTEAFD_WIP_CARGO_FEATURES': features})
         assert result.returncode == expected, features
 
 

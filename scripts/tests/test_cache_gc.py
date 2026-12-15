@@ -19,6 +19,9 @@ if _SCRIPTS_LIB not in sys.path:
     sys.path.insert(0, _SCRIPTS_LIB)
 import cache_gc_host_agent as gc  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 NOW = time.time()
 OLD = NOW - 30 * 86400
 
@@ -648,7 +651,7 @@ def test_remove_handles_read_only_directories(tmp_path):
 
 
 def run_script(cache, *args, path=None):
-    env = {**os.environ, 'PATH': path if path is not None else os.environ['PATH']}
+    env = {**minimal_env(), 'PATH': path if path is not None else os.environ['PATH']}
     return subprocess.run([sys.executable, str(SCRIPT), '--root', str(cache), '--no-docker-prune', '--no-placement-prune', *args],
                           capture_output=True, text=True, env=env, timeout=120)
 
@@ -908,7 +911,7 @@ print('TZ_OK')
 """
     result = subprocess.run(
         [sys.executable, '-c', probe],
-        capture_output=True, text=True, env={**os.environ, 'TZ': 'Asia/Shanghai'}, timeout=60,
+        capture_output=True, text=True, env={**minimal_env(), 'TZ': 'Asia/Shanghai'}, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     assert 'TZ_OK' in result.stdout
@@ -971,7 +974,7 @@ def test_no_manifest_docker_failure_skips_placement_cleanup_and_bad_manifest_sto
     (bin_dir / 'gh').chmod(0o755)
     (bin_dir / 'docker').write_text('#!/bin/sh\nexit 1\n')
     (bin_dir / 'docker').chmod(0o755)
-    env_fail_docker = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+    env_fail_docker = {**minimal_env(), 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
 
     # NIT 5: with NO manifest and Docker failing at startup, placement cleanup is skipped.
     res_docker = subprocess.run(
@@ -1116,7 +1119,7 @@ print('BOTH_SCRIPTS_TZ_OK')
 """
     result = subprocess.run(
         [sys.executable, '-c', probe],
-        capture_output=True, text=True, env={**os.environ, 'TZ': 'Asia/Shanghai'}, timeout=60,
+        capture_output=True, text=True, env={**minimal_env(), 'TZ': 'Asia/Shanghai'}, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     assert 'BOTH_SCRIPTS_TZ_OK' in result.stdout
@@ -1254,7 +1257,7 @@ def test_permission_error_and_eio_across_all_pin_commands_and_mid_run_reread(cac
         try:
             chk = subprocess.run(
                 [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
-                capture_output=True, text=True, env={**os.environ, 'PATH': env_path}, timeout=120,
+                capture_output=True, text=True, env={**minimal_env(), 'PATH': env_path}, timeout=120,
             )
             res = run_script(cache, path=env_path)
         finally:
@@ -2194,7 +2197,7 @@ def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_
     root = tmp_path / 'caches'
     repo = tmp_path / 'repo'
     repo.mkdir()
-    git_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    git_env = {**minimal_env(), 'GIT_TERMINAL_PROMPT': '0'}
     for cmd in (
         ['git', '-C', str(repo), 'init', '-b', 'main'],
         ['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'],

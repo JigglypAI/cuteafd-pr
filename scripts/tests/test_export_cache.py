@@ -11,6 +11,9 @@ import sys
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -74,7 +77,7 @@ def run(tree, *extra, env=None, mode="plain"):
     source, build = tree
     environment = {
         key: value
-        for key, value in os.environ.items()
+        for key, value in minimal_env().items()
         if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_"))
     }
     environment.update(

@@ -13,9 +13,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "configs"
@@ -484,7 +488,7 @@ def test_v3_5090_precheck_requires_real_hardware(tmp_path: Path, gpu_name: str, 
             continue
         hook = entry["precheck"]
         assert hook["required"]
-        result = subprocess.run(hook["argv"], env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        result = subprocess.run(hook["argv"], env={**minimal_env(), "PATH": f"{tmp_path}:{os.environ['PATH']}"},
                                 timeout=max(hook["timeout_s"], 120), check=False)
         assert result.returncode == expected, entry["name"]
 
@@ -1105,7 +1109,7 @@ def test_release_smoke_entry_passes_config_validation(entry: dict, tmp_path: Pat
     _pin_snapshots(hf, values)
     result = subprocess.run(
         ["bash", "-euc", 'source scripts/lib/release-common.sh; release_load_config "$1"',
-         "test", str(path)], cwd=ROOT, env={**os.environ, "HF_HOME": str(hf)},
+         "test", str(path)], cwd=ROOT, env={**minimal_env(), "HF_HOME": str(hf)},
         capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
 
@@ -1188,7 +1192,7 @@ def test_v41_starting_config_passes_the_native_config_validation(path: Path, tmp
     result = subprocess.run(
         ["bash", "-euc", 'source scripts/lib/release-common.sh; [[ "$(release_config_family "$1")" == deepseek_v41 ]]; '
          'release_load_config "$1"; printf "%s\\n" "$SPARK_COUNT" "$RTX_GPUS" "$POOL_TOKENS" "$SPECULATOR"',
-         "test", str(staged)], cwd=ROOT, env={**os.environ, "HF_HOME": str(hf)}, capture_output=True, text=True)
+         "test", str(staged)], cwd=ROOT, env={**minimal_env(), "HF_HOME": str(hf)}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     count, gpus, pool, dspark = result.stdout.split()
     assert (count, gpus, pool, dspark) == (keys(path)["SPARK_COUNT"], keys(path)["RTX_GPUS"], "auto", "dspark")
@@ -1199,7 +1203,7 @@ ERGO_CHECKPOINT = {"model_type": "ergo", "num_hidden_layers": 4, "num_dense_bloc
 
 
 def _config_family(config: Path, hf: Path, *overrides: str) -> subprocess.CompletedProcess[str]:
-    env = {key: value for key, value in os.environ.items() if key != "CUTEAFD_NAMESPACE_ROOT"}
+    env = {key: value for key, value in minimal_env().items() if key != "CUTEAFD_NAMESPACE_ROOT"}
     # An absent namespace: the family comes from HF_HOME alone, whatever this host mounts.
     env.update(HF_HOME=str(hf), CUTEAFD_NAMESPACE_ROOT=str(hf / "no-namespace"))
     return subprocess.run(
@@ -1327,7 +1331,7 @@ def test_config_family_never_guesses_deepseek_v41(tmp_path: Path) -> None:
     unpinned.write_text(f"MODEL_ID={ERGO_MC}\n")
     result = subprocess.run(
         ["bash", "-euc", 'source scripts/lib/release-common.sh; release_config_family "$1"', "test", str(unpinned)],
-        cwd=ROOT, env={**os.environ, "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(hf / "no-namespace"),
+        cwd=ROOT, env={**minimal_env(), "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(hf / "no-namespace"),
                        "HF_HUB_OFFLINE": "1"}, capture_output=True, text=True, timeout=60)
     assert result.returncode == 2 and result.stdout == "", result.stderr
     assert f"cannot determine the family of {ERGO_MC}: MODEL_REVISION is empty" in result.stderr
@@ -1835,7 +1839,7 @@ def test_checkpoint_onboarding_accepts_auto_all_and_counts(tmp_path, config, cou
     assert f"checkpoint has {count} routed layers" in over.stderr
     bounded = subprocess.run(["bash", "-c", 'source "$1"; release_onboard "$2" test/model pinned',
                               "test", str(ROOT / "scripts/lib/release-common.sh"), value],
-                             env={**os.environ, "HF_HOME": str(tmp_path / "hf")},
+                             env={**minimal_env(), "HF_HOME": str(tmp_path / "hf")},
                              capture_output=True, text=True)
     # With no cached checkpoint, validate grammar without inventing a family limit.
     assert bounded.returncode == 0, bounded.stderr

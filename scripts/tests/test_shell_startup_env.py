@@ -17,6 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 HERE = Path(__file__).resolve().parent
 
 # Stands in for the image's /etc/bash.bashrc -> /etc/shinit_v2: it asks for the CUDA version.
@@ -64,7 +67,7 @@ def _launch_under_startup_file(tmp_path: Path, *pytest_args: str) -> tuple[subpr
     (tmp_path / "test_child.py").write_text(CHILD)
     log = tmp_path / "depths.log"
     log.touch()
-    env = {**os.environ, "BASH_ENV": str(startup), "ENV": str(startup), "STUB_BIN": str(bin_dir),
+    env = {**minimal_env(), "BASH_ENV": str(startup), "ENV": str(startup), "STUB_BIN": str(bin_dir),
            "STUB_LOG": str(log), "PYTHONPATH": str(HERE), "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *pytest_args,

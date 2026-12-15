@@ -10,6 +10,9 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("placement_admission", ROOT / "scripts/build/export-placement-inputs.py")
 publisher = importlib.util.module_from_spec(SPEC)
@@ -78,7 +81,7 @@ def test_cancel_drains_mock_subprocess_descendant(tmp_path):
     with publisher.WorkerRuns() as runs, (tmp_path/"log").open("w") as log:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(runs.run,[sys.executable,"-c",child,str(pidfile)],
-                                 env=dict(os.environ),log=log,timeout=30)
+                                 env=minimal_env(),log=log,timeout=30)
             deadline = time.monotonic()+5
             while time.monotonic()<deadline and not pidfile.exists():
                 time.sleep(.02)

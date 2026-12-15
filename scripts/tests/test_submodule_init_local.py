@@ -8,8 +8,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when run without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 SCRIPT = Path(__file__).resolve().parents[1] / "dev/submodule-init-local"
 IDENTITY = {
@@ -38,14 +42,14 @@ FILE_ALLOWED = ("-c", "protocol.file.allow=always")
 def git(cwd, *args, env=None, check=True):
     result = subprocess.run(
         ["git", *args], cwd=cwd, text=True, capture_output=True,
-        env={**os.environ, **IDENTITY, **HERMETIC, **(env or {})})
+        env={**minimal_env(), **IDENTITY, **HERMETIC, **(env or {})})
     if check and result.returncode:
         raise AssertionError(f"git {' '.join(args)}: {result.stderr}")
     return result
 
 
 def run_script(mirrors, worktree, env=None):
-    env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(mirrors), **(env or {})}
+    env = {**minimal_env(), **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(mirrors), **(env or {})}
     return subprocess.run(
         [str(SCRIPT), str(worktree)], text=True, capture_output=True, env=env)
 
@@ -257,7 +261,7 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", "-c", function + 'resolve_url "$1" "$2"', "resolve",
                          str(repo), url], cwd=root, text=True, capture_output=True,
-                        env={**os.environ, **HERMETIC})
+                        env={**minimal_env(), **HERMETIC})
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), expected)
 
@@ -279,7 +283,7 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                 elsewhere = fixture.root / "elsewhere"
                 elsewhere.mkdir()
 
-                env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(store)}
+                env = {**minimal_env(), **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(store)}
                 result = subprocess.run([str(SCRIPT), str(fixture.super_repo)], cwd=elsewhere,
                                         text=True, capture_output=True, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -377,7 +381,7 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                     ["bash", "-c", "set -euo pipefail\n" + functions +
                      '\nsubmodule_from_local "$1" modules/sub "$2"', "checkout",
                      str(fixture.super_repo), str(fixture.root / "no-modules")],
-                    text=True, capture_output=True, env={**os.environ, **HERMETIC, **env})
+                    text=True, capture_output=True, env={**minimal_env(), **HERMETIC, **env})
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("submodule update", log.read_text())
@@ -431,7 +435,7 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                          'for i in ${entry_names[@]+"${!entry_names[@]}"}; do\n'
                          '  printf "%s\\0%s\\0" "${entry_names[i]}" "${entry_values[i]}"\n'
                          'done', "entries", str(repo), key],
-                        text=True, capture_output=True, env={**os.environ, **HERMETIC})
+                        text=True, capture_output=True, env={**minimal_env(), **HERMETIC})
                     self.assertEqual(result.returncode, 0, result.stderr)
                     fields = result.stdout.split("\0")[:-1]
                     self.assertEqual(list(zip(fields[::2], fields[1::2])), entries)
@@ -477,7 +481,7 @@ exec {real} "$@"
         git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
         self.assertFalse((sub / ".git").exists())
 
-        env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(fixture.mirrors)}
+        env = {**minimal_env(), **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(fixture.mirrors)}
         result = subprocess.run([str(script)], cwd=fixture.root, text=True,
                                 capture_output=True, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)

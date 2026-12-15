@@ -48,6 +48,9 @@ from launcher_sandbox import (
     stub_cuda_capacity,
 )
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "scripts/lib/release-common.sh"
 CACHE_GC = ROOT / "scripts/dev/cache-gc"
@@ -150,7 +153,7 @@ def _stage_via_common(
     tmpdir: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {
-        **os.environ,
+        **minimal_env(),
         "CUTEAFD_CACHE_ROOT": str(cache_root),
         "WIP_ROOT": str(wip_root),
     }
@@ -456,7 +459,7 @@ def _run_launcher(
     slot: str = "slot-569",
 ) -> subprocess.CompletedProcess[str]:
     env = {
-        **os.environ,
+        **minimal_env(),
         "HOME": str(sb["home"]),
         "HF_HOME": str(sb["hf"]),
         "CUTEAFD_NAMESPACE_ROOT": str(sb["hf"].parent / "absent-namespace"),
@@ -1028,7 +1031,7 @@ def test_publish_fails_closed_when_renameat2_unavailable_or_unsupported(
     (site_dir / "sitecustomize.py").write_text(shim_body)
 
     env = {
-        **os.environ,
+        **minimal_env(),
         "PYTHONPATH": f"{site_dir}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
     }
     res = subprocess.run(
@@ -1347,7 +1350,7 @@ def test_cache_gc_handles_content_addressed_wip_run_layouts(tmp_path):
     _make_stub_docker(bin_ok, ps_stdout="abcdef012345\n", mounts=[str(mounted_dir / "share")])
     res = subprocess.run(
         ["python3", str(CACHE_GC), "--root", str(cache), "--days", "1", "--no-docker-prune"],
-        env={**os.environ, "PATH": f"{bin_ok}:{os.environ['PATH']}"},
+        env={**minimal_env(), "PATH": f"{bin_ok}:{os.environ['PATH']}"},
         capture_output=True,
         text=True,
         timeout=30,
@@ -1408,7 +1411,7 @@ def test_wip_cards_stop_memory_worker_accepts_content_addressed_and_rejects_fore
         (fake_bin / "docker").chmod(0o755)
         return subprocess.run(
             ["python3", "-I", "-c", program, name, layout_base, instance],
-            env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+            env={**minimal_env(), "PATH": f"{fake_bin}:{os.environ['PATH']}"},
             capture_output=True,
             text=True,
             timeout=15,

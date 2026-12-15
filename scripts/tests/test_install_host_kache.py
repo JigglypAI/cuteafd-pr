@@ -5,7 +5,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/build/install-host-kache.sh"
@@ -37,7 +41,7 @@ def fake_release(tmp_path):
 
 
 def run(script, tmp_path, *args):
-    env = {**os.environ, "CUTEAFD_CACHE_ROOT": str(tmp_path / "caches")}
+    env = {**minimal_env(), "CUTEAFD_CACHE_ROOT": str(tmp_path / "caches")}
     return subprocess.run(["bash", str(script), *args], env=env, text=True, capture_output=True)
 
 

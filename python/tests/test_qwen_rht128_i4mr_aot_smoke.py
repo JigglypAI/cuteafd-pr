@@ -12,6 +12,8 @@ import subprocess
 import sys
 
 import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -32,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 def _run_isolated(script: str, *args: str) -> dict:
     env = {
-        **os.environ,
+        **minimal_env(),
         "CUDA_VISIBLE_DEVICES": "",
         "PYTHONDONTWRITEBYTECODE": "1",
     }

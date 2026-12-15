@@ -22,6 +22,8 @@ from mcq import (calibrate, cli, encode, fork, grouped, journal as journaling, l
 from mcq.adapters import _template, ling3, load
 import mcq_glm5_flash_tiny as glm_tiny
 import mcq_ling3_tiny as tiny
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 P = "model.layers."
 
@@ -743,7 +745,7 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
                "--workers", str(workers)]
-    environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
     killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True,
                             env=environment)
     assert killed.returncode == 137, killed.stderr.decode()

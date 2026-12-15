@@ -15,6 +15,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 RUST_ROOT = ROOT / "rust"
 
@@ -100,7 +103,7 @@ def test_wip_artifacts_write_compiler_provenance_unconditionally(tmp_path: Path)
     old_ino = sibling_prov.stat().st_ino
 
     clean_env = {
-        k: v for k, v in os.environ.items()
+        k: v for k, v in minimal_env().items()
         if not k.startswith("CUTEAFD_KACHE")
     }
     proc = subprocess.run(

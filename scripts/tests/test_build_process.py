@@ -10,6 +10,9 @@ import time
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 SUPERVISOR = ROOT / "scripts/build/build-process.py"
 SPEC = importlib.util.spec_from_file_location("placement_timeout_diag", ROOT / "scripts/build/export-placement-inputs.py")
@@ -130,7 +133,7 @@ def test_worker_runs_surfaces_exit_limit_and_log_without_mislabeling_timeout(
     log_path = tmp_path / f"{case}.log"
     with publisher.WorkerRuns() as runs, log_path.open("w") as log:
         with pytest.raises(subprocess.CalledProcessError) as exc_info:
-            runs.run([sys.executable, "-c", code], env=dict(os.environ), log=log, timeout=timeout_s)
+            runs.run([sys.executable, "-c", code], env=minimal_env(), log=log, timeout=timeout_s)
     err = exc_info.value
     parent_stderr = capsys.readouterr().err
     worker_log = log_path.read_text()
@@ -159,7 +162,7 @@ def test_worker_runs_cancellation_never_mislabeled_as_timeout(tmp_path, capsys):
     with publisher.WorkerRuns() as runs, log_path.open("w") as log:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(runs.run, [sys.executable, "-c", child, str(pidfile)],
-                                 env=dict(os.environ), log=log, timeout=30)
+                                 env=minimal_env(), log=log, timeout=30)
             escaped_pid = _wait_pidfile(pidfile)
             runs.cancel()
             with pytest.raises((CancelledError, subprocess.CalledProcessError)):

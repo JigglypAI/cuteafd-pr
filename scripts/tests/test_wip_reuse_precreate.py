@@ -1,7 +1,11 @@
 """wip.sh reuse of a stopped coordinator container pre-creates its bind sources."""
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,7 +52,7 @@ def run(tmp_path, binds, home, fallback, caches, wip_root):
         f"{func}\nensure_local_container\n"
     )
     env = {
-        **os.environ,
+        **minimal_env(),
         "PATH": f"{stub}:{os.environ['PATH']}",
         "STUB_DIR": str(stub), "STUB_HOME": str(home), "STUB_FALLBACK": str(fallback),
         "STUB_MOUNT": str(wip_root), "STUB_BINDS": " ".join(str(b) for b in binds),

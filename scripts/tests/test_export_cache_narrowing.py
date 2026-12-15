@@ -13,6 +13,9 @@ import sys
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -31,7 +34,7 @@ def _run_cached(source: Path, build: Path, store: Path, stats: Path, script: str
                 env: dict[str, str] | None = None, write_bytecode: bool = False):
     environment = {
         key: value
-        for key, value in os.environ.items()
+        for key, value in minimal_env().items()
         if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_", "CUTLASS_", "NVCC_", "PTXAS_"))
     }
     # Inherited import roots outside the fixture make its exports uncacheable.
@@ -581,12 +584,10 @@ source "$source_dir/scripts/build/wip-native-store.sh"
 {fn_block}
 wip_native_key
 """
-    env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith(("CUTEAFD_", "B12X_", "CUTE_DSL_", "CUTLASS_", "NVCC_", "PTXAS_", "TRITON_"))
-    }
-    env["CUTEAFD_WIP_DEV_IMAGE_ID"] = "sha256:" + "a" * 64
-    env.update(env_overrides)
+    # Only what the harness reads (#846): bash, sha256sum and python3 on PATH, a HOME, a fixed
+    # locale and the fake dev image ID; every key input beyond that comes from env_overrides.
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "LANG": "C.UTF-8",
+           "CUTEAFD_WIP_DEV_IMAGE_ID": "sha256:" + "a" * 64, **env_overrides}
     res = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, check=True)
     return res.stdout.strip()
 
@@ -753,7 +754,7 @@ publish {json.dumps(key_full_1)}
 expert_families="glmf:fp8"
 restore {json.dumps(key_small_1)} "$tmp_req_small"
 """
-    req_env = dict(os.environ, tmp_req_small=str(tmp_path / "req.small"), tmp_req_full=str(tmp_path / "req.full"))
+    req_env = dict(minimal_env(), tmp_req_small=str(tmp_path / "req.small"), tmp_req_full=str(tmp_path / "req.full"))
     subprocess.run(["bash", "-c", restore_script], env=req_env, check=True)
     assert not (out / "fp8/fp8-mimo").exists()
     assert _tree_hashes(out) == _tree_hashes(tmp_path / "slot-out.small.expected")

@@ -2,8 +2,12 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -120,7 +124,7 @@ docker() (
     printf '<%s>\\n' "${cargo_feature_args[@]}"
 )
 ''' + setup + launch
-    env = {k: v for k, v in os.environ.items()
+    env = {k: v for k, v in minimal_env().items()
            if k not in ('CUTEAFD_RELEASE_COORDINATOR_FEATURES', 'CUTEAFD_WIP_CARGO_FEATURES')}
     if features is not None:
         env[variable] = features
@@ -136,6 +140,6 @@ def test_wip_allocator_features_keep_the_validation_allowlist(features, expected
     start = text.index('wip_cargo_features="')
     block = text[start:text.index('\nwip_build_key=', start)]
     result = subprocess.run(['bash', '-c', 'release_die() { echo "$*"; exit 2; }\n' + block],
-                            env={**os.environ, 'CUTEAFD_WIP_CARGO_FEATURES': features},
+                            env={**minimal_env(), 'CUTEAFD_WIP_CARGO_FEATURES': features},
                             text=True, capture_output=True, timeout=120)
     assert result.returncode == expected, result.stdout + result.stderr

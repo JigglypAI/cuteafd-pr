@@ -39,6 +39,9 @@ import wip_slot_lifecycle as lc  # noqa: E402
 import cache_gc_host_agent as ha  # noqa: E402
 import cache_gc_multihost as mh  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 _CARDS_SPEC = importlib.util.spec_from_file_location('wip_cards', ROOT / 'scripts/bench/wip-cards.py')
 cards = importlib.util.module_from_spec(_CARDS_SPEC)
 _CARDS_SPEC.loader.exec_module(cards)
@@ -768,7 +771,7 @@ def test_wip_sh_dry_run_matches_live_and_enforces_plain_and_clone_immutability(t
         p.chmod(0o755)
 
     base_env = {
-        **os.environ,
+        **minimal_env(),
         'PATH': f'{stub_bin}:{os.environ["PATH"]}',
         'CUTEAFD_CACHE_ROOT': str(cache_root),
         'WIP_INSTANCE': 'claude804',
@@ -1194,7 +1197,7 @@ def test_release_record_wip_slot_and_enrich_slot_registration(tmp_path):
     common = ROOT / 'scripts/lib/release-common.sh'
 
     env = {
-        **os.environ,
+        **minimal_env(),
         'CUTEAFD_CACHE_ROOT': str(cache_root),
         'WIP_INSTANCE': 'cg819-166a2f86',
         'PEERSWARM_PEER': 'claude',
@@ -1327,7 +1330,7 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     )
     proc = subprocess.run(
         ['bash', '-c', harness],
-        env={**os.environ, 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
+        env={**minimal_env(), 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
         capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 1
@@ -1378,7 +1381,7 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     )
     proc_gen = subprocess.run(
         ['bash', '-c', harness_gen_mismatch],
-        env={**os.environ, 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
+        env={**minimal_env(), 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
         capture_output=True, text=True, timeout=30,
     )
     assert proc_gen.returncode == 1
@@ -1425,7 +1428,7 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     )
     proc_ssh = subprocess.run(
         ['bash', '-c', harness_ssh_fail],
-        env={**os.environ, 'PATH': f'{fail_bin}:{os.environ["PATH"]}'},
+        env={**minimal_env(), 'PATH': f'{fail_bin}:{os.environ["PATH"]}'},
         capture_output=True, text=True, timeout=30,
     )
     assert proc_ssh.returncode == 1
@@ -1796,7 +1799,7 @@ def test_wip_sh_hand_run_without_peer_or_item_legacy_same_item_and_recreate(tmp_
         p.chmod(0o755)
 
     clean_env = {
-        k: v for k, v in os.environ.items()
+        k: v for k, v in minimal_env().items()
         if k not in ('PEERSWARM_PEER', 'PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM', 'CUTEAFD_WIP_TASK', 'WIP_INSTANCE', 'WIP_ROOT')
     }
     clean_env.update({

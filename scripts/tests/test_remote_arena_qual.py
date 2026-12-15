@@ -25,6 +25,9 @@ import urllib.error
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/bench/remote-arena-qual.py"
 
@@ -5519,7 +5522,7 @@ def test_ocr1761_f1_post_probe_barrier_blocks_workers_until_occupier_prestage_an
     (abort_dir / "ack").write_text("abort\n", encoding="utf-8")
     abort_res = subprocess.run(
         [str(fake_launcher)],
-        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(abort_dir)},
+        env={**minimal_env(), mod.G5B_POST_PROBE_BARRIER_ENV: str(abort_dir)},
         capture_output=True,
         text=True,
         timeout=10,
@@ -5534,7 +5537,7 @@ def test_ocr1761_f1_post_probe_barrier_blocks_workers_until_occupier_prestage_an
     os.chmod(wide_dir, 0o755)
     wide_res = subprocess.run(
         [str(fake_launcher)],
-        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(wide_dir)},
+        env={**minimal_env(), mod.G5B_POST_PROBE_BARRIER_ENV: str(wide_dir)},
         capture_output=True,
         text=True,
         timeout=10,
@@ -5547,7 +5550,7 @@ def test_ocr1761_f1_post_probe_barrier_blocks_workers_until_occupier_prestage_an
     link_dir.symlink_to(abort_dir)
     link_res = subprocess.run(
         [str(fake_launcher)],
-        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(link_dir)},
+        env={**minimal_env(), mod.G5B_POST_PROBE_BARRIER_ENV: str(link_dir)},
         capture_output=True,
         text=True,
         timeout=10,
@@ -5927,7 +5930,7 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
         )
         proc = subprocess.run(
             [sys.executable, str(runner)],
-            env={**os.environ, "CUTEAFD_MEMOCC_DIR": str(sim_dir)},
+            env={**minimal_env(), "CUTEAFD_MEMOCC_DIR": str(sim_dir)},
             capture_output=True,
             text=True,
             timeout=15,

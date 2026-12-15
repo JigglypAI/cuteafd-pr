@@ -16,6 +16,9 @@ from types import SimpleNamespace
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 ROOT = Path(__file__).resolve().parents[2]
 LOADER = importlib.machinery.SourceFileLoader('cpu_gate', str(ROOT / 'scripts/dev/cpu-gate'))
 SPEC = importlib.util.spec_from_loader('cpu_gate', LOADER)
@@ -369,13 +372,13 @@ def test_build_slot_refuses_unknown_resource(tmp_path):
     result = subprocess.run(
         [gate.HWLOCK.peerswarm_bin(), '--root', str(ROOT), 'resource', 'exec', '--locks', 'nonexistent', '--', 'true'],
         capture_output=True, text=True,
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(tmp_path / 'ps-state')},
+        env={**minimal_env(), 'PEERSWARM_STATE_DIR': str(tmp_path / 'ps-state')},
     )
     assert result.returncode != 0 and 'unknown resource' in result.stderr
     result = subprocess.run(
         gate.HWLOCK.exec_argv(['build'], ['true'], wait=5, owner='test-build-slot'),
         capture_output=True, text=True,
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(tmp_path / 'ps-state')},
+        env={**minimal_env(), 'PEERSWARM_STATE_DIR': str(tmp_path / 'ps-state')},
     )
     assert result.returncode == 0 and (tmp_path / 'ps-state/work/peerswarm.db').is_file()
 
@@ -425,7 +428,7 @@ def test_benches_flag_runs_only_the_bench_suite(tmp_path, monkeypatch):
 
 def _git(cwd, *args):
     subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True,
-                   env={**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
+                   env={**minimal_env(), 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
                         'GIT_COMMITTER_EMAIL': 't@t', 'GIT_ALLOW_PROTOCOL': 'file'})
 
 
@@ -1011,7 +1014,7 @@ def test_interrupt_stops_running_suites(tmp_path):
     import threading
     result = {}
     worker = threading.Thread(target=lambda: result.update(code=gate.run_logged(
-        ['sh', '-c', 'sleep 600 & wait'], log_path, dict(os.environ), tmp_path, 120)))
+        ['sh', '-c', 'sleep 600 & wait'], log_path, minimal_env(), tmp_path, 120)))
     gate.STOPPING.clear()
     worker.start()
     try:
@@ -1023,7 +1026,7 @@ def test_interrupt_stops_running_suites(tmp_path):
             gate.interrupt(15, None)
         worker.join(120)
         assert not worker.is_alive() and result['code'][0] != 0
-        assert gate.run_logged(['true'], tmp_path / 'log2', dict(os.environ), tmp_path, 10)[0] == 130
+        assert gate.run_logged(['true'], tmp_path / 'log2', minimal_env(), tmp_path, 10)[0] == 130
     finally:
         gate.STOPPING.clear()
 
@@ -2650,7 +2653,7 @@ def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path)
     """End-to-end entry()/restart_clean()/main() stops fast with exit 77 and creates no build dir."""
     builds_dir = tmp_path / 'builds'
     env = {
-        **os.environ,
+        **minimal_env(),
         'HOME': str(tmp_path),
         'CUTEAFD_BUILD_ROOT': str(builds_dir),
         'PEERSWARM_LOCKS_HELD': 'cpu-gate',

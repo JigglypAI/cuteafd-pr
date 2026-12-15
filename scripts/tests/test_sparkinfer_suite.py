@@ -7,9 +7,13 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,7 +66,7 @@ def env(tmp_path):
     docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
     # Ordinary suite fixtures must not enroll into the parent durable gate or
     # measure its live memory; managed identity/cap tests use fixed fixtures.
-    environ = {k: v for k, v in os.environ.items()
+    environ = {k: v for k, v in minimal_env().items()
                if not k.startswith(("CUTEAFD_", "B12X_", "FIR_", "STUB_", "PEERSWARM_JOB_"))}
     environ.pop("PEERSWARM_RESOURCE_TICKET", None)
     environ["PATH"] = f"{bin_dir}:{environ['PATH']}"

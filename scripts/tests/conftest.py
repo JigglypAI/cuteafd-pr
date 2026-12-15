@@ -9,6 +9,11 @@ from pathlib import Path
 
 import pytest
 
+# First, before any fixture changes the environment: hermetic_env records which
+# values came from the job that started pytest (#846).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from hermetic_env import minimal_env  # noqa: E402
+
 # The real hardware lock directory: flock files next to it (gpu1.lock, build.lock*)
 # and its fair-queue tickets (hwq/) exclude the cluster's jobs. No test may touch
 # them (#1048: a script-test run held the real gpu1.lock while a hardware job
@@ -298,7 +303,7 @@ def _assert_private_cache_root(home: Path) -> None:
     expected = home.resolve() / HOME_CACHES
     helper = SCRIPTS / "lib/peerswarm.sh"
     # Session fixtures run before no_shell_startup_files: this shell gets no startup file.
-    env = {name: value for name, value in os.environ.items() if name not in SHELL_STARTUP_VARIABLES}
+    env = {name: value for name, value in minimal_env().items() if name not in SHELL_STARTUP_VARIABLES}
     shell = subprocess.run(["bash", "--noprofile", "--norc", "-c", f'source "{helper}"; cuteafd_cache_root'],
                            env=env, capture_output=True, text=True, check=True).stdout.strip()
     resolved = {"cuteafd_paths.cache_root": cuteafd_paths.cache_root(),

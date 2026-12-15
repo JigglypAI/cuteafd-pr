@@ -9,6 +9,9 @@ import sys
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
 
 SCRIPT = Path(__file__).parents[1] / "build/verify-sparkinfer-source.py"
 BOOTSTRAP = Path(__file__).parents[2] / "python" / "tools" / "lib" / "_pinned_sparkinfer.py"
@@ -274,7 +277,7 @@ def test_cli_can_require_import_from_verified_source(tmp_path: Path) -> None:
     source = make_source(tmp_path / "verified")
     lock = tmp_path / "sparkinfer.lock.json"
     write_lock(source, lock)
-    env = os.environ.copy()
+    env = minimal_env()
     env["PYTHONPATH"] = os.fspath(source)
 
     result = subprocess.run(
@@ -343,7 +346,7 @@ def test_cli_rejects_import_outside_verified_source(tmp_path: Path) -> None:
     other_source = make_source(tmp_path / "other")
     lock = tmp_path / "sparkinfer.lock.json"
     write_lock(source, lock)
-    env = os.environ.copy()
+    env = minimal_env()
     env["PYTHONPATH"] = os.fspath(other_source)
 
     result = subprocess.run(
@@ -375,7 +378,7 @@ def test_standalone_bootstrap_honors_explicit_verified_source(
     module.write_text("def pin_aot_host_target():\n    raise ModuleNotFoundError(name='cutlass')\n", encoding="utf-8")
     lock = tmp_path / "sparkinfer.lock.json"
     write_lock(source, lock)
-    env = os.environ.copy()
+    env = minimal_env()
     env["CUTEAFD_SPARKINFER_SOURCE_DIR"] = os.fspath(source)
     env["CUTEAFD_SPARKINFER_LOCK_FILE"] = os.fspath(lock)
     env["PYTHONPATH"] = os.fspath(BOOTSTRAP.parent)

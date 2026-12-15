@@ -13,6 +13,8 @@ import subprocess
 import sys
 
 import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 OVERLAY, INNER = "MCQ_QWEN4_MOE_OVERLAY", "MCQ_QWEN4_MOE_INNER"
 
@@ -29,7 +31,7 @@ if os.environ.get(INNER) != "1":
             [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "no:randomly",
              "-o", "addopts=", "--basetemp", str(tmp_path / "inner"), __file__],
             # The checkpoint tokenizer is remote code: Transformers copies it into a writable module cache.
-            env=dict(os.environ, PYTHONPATH=os.pathsep.join(path), HF_MODULES_CACHE=str(tmp_path / "modules"),
+            env=dict(minimal_env(), PYTHONPATH=os.pathsep.join(path), HF_MODULES_CACHE=str(tmp_path / "modules"),
                      **{INNER: "1"}),
             stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert result.returncode == 0, result.stdout[-12000:] + result.stderr[-4000:]

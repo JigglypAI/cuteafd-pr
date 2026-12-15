@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -160,7 +162,7 @@ def run_width_override_scenario() -> dict:
         build.mkdir()
         log = tmp / "exports.log"
         log.touch()
-        env = dict(os.environ, CUTEAFD_WIDTH_EXPORT_LOG=str(log))
+        env = dict(minimal_env(), CUTEAFD_WIDTH_EXPORT_LOG=str(log))
 
         def configure(extra: list[str]) -> dict:
             proc = _run(
