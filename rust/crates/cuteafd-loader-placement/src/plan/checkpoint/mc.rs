@@ -705,9 +705,28 @@ mod tests {
             c.as_object_mut().unwrap().remove("quantization_config");
             c["text_config"].as_object_mut().unwrap().remove("quantization_config");
         })?;
+        let wrong_text_model_type = pmul_mc(true, |c, _| {
+            c["text_config"]["model_type"] = "qwen3_5".into();
+        })?;
+        let missing_text_model_type = pmul_mc(true, |c, _| {
+            c["text_config"].as_object_mut().unwrap().remove("model_type");
+        })?;
         for dir in [&missing_feature, &wrong, &stale, &missing_declaration] {
             assert!(super::super::CheckpointFormat::detect(dir.path()).is_err());
             for mode in ALL_VIEWS { assert!(CheckpointView::select(dir.path(), mode).is_err(), "{mode}"); }
+        }
+        for (label, dir) in [
+            ("wrong text_config.model_type", &wrong_text_model_type),
+            ("missing text_config.model_type", &missing_text_model_type),
+        ] {
+            assert!(super::super::CheckpointFormat::detect(dir.path()).is_err(), "{label}");
+            for mode in ALL_VIEWS {
+                let err = CheckpointView::select(dir.path(), mode).unwrap_err();
+                assert!(
+                    err.to_string().contains("text_config.model_type=kimi_linear"),
+                    "{label} {mode}: {err:#}"
+                );
+            }
         }
         Ok(())
     }

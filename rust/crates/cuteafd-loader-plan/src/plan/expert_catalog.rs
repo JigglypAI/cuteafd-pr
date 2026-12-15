@@ -102,7 +102,19 @@ pub fn bundled_dspark_ownership_with_family(
         return Ok(DraftOwnership::None);
     }
     let checkpoint = catalog.inventory()?;
-    let model = family.open(&checkpoint)?;
+    bundled_dspark_ownership_with_inventory(catalog, &checkpoint, family, requested)
+}
+
+pub fn bundled_dspark_ownership_with_inventory(
+    catalog: &OfficialV41Catalog,
+    checkpoint: &Checkpoint,
+    family: &dyn Family,
+    requested: bool,
+) -> Result<DraftOwnership> {
+    if !requested {
+        return Ok(DraftOwnership::None);
+    }
+    let model = family.open(checkpoint)?;
     let bundled = matches!(
         model.spec().speculator,
         Some(SpeculatorSpec::BundledDspark { .. } | SpeculatorSpec::Dspark { .. })
@@ -129,7 +141,22 @@ pub fn select_catalog_draft_with_family(
         return Ok(());
     }
     let checkpoint = catalog.inventory()?;
-    let model = family.open(&checkpoint)?;
+    select_catalog_draft_with_inventory(catalog, &checkpoint, family, ownership)
+}
+
+pub fn select_catalog_draft_with_inventory(
+    catalog: &mut OfficialV41Catalog,
+    checkpoint: &Checkpoint,
+    family: &dyn Family,
+    ownership: DraftOwnership,
+) -> Result<()> {
+    if catalog.ensure_exlr8_draft_allowed(ownership.uses_checkpoint())? {
+        return Ok(());
+    }
+    if ownership.uses_checkpoint() {
+        return Ok(());
+    }
+    let model = family.open(checkpoint)?;
     catalog.retain_non_draft(|name| {
         family
             .classify(model.spec(), name)

@@ -80,6 +80,11 @@ pub(super) fn select(
 pub(super) fn require_kimi_k31_release_geometry(root: &Value, non_k31_msg: &str) -> Result<()> {
     use anyhow::Context;
     let v = root.get("text_config").filter(|v| v.is_object()).unwrap_or(root);
+    ensure!(
+        v["model_type"] == "kimi_linear",
+        "Kimi K3 requires text_config.model_type=kimi_linear, found {}",
+        v["model_type"]
+    );
     let int = |obj: &Value, key: &str| -> Result<usize> {
         let n = obj[key].as_u64().with_context(|| format!("Kimi K3 config lacks {key}"))?;
         ensure!(n > 0 && n <= 1 << 24, "invalid Kimi K3 {key}: {n}");

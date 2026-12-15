@@ -20,7 +20,12 @@ pub fn bundled_dspark_ownership(catalog: &OfficialV41Catalog, requested: bool) -
     }
     let checkpoint = catalog.inventory()?;
     let family = family_registry::detect(&checkpoint).context("catalog family")?;
-    cuteafd_loader_plan::plan::expert_catalog::bundled_dspark_ownership_with_family(catalog, family, requested)
+    cuteafd_loader_plan::plan::expert_catalog::bundled_dspark_ownership_with_inventory(
+        catalog,
+        &checkpoint,
+        family,
+        requested,
+    )
 }
 
 pub fn select_catalog_draft(catalog: &mut OfficialV41Catalog, ownership: DraftOwnership) -> Result<()> {
@@ -32,7 +37,12 @@ pub fn select_catalog_draft(catalog: &mut OfficialV41Catalog, ownership: DraftOw
     }
     let checkpoint = catalog.inventory()?;
     let family = family_registry::detect(&checkpoint).context("catalog family")?;
-    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(catalog, family, ownership)
+    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_inventory(
+        catalog,
+        &checkpoint,
+        family,
+        ownership,
+    )
 }
 
 #[cfg(test)]

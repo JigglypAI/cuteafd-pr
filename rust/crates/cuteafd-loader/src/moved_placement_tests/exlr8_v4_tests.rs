@@ -204,6 +204,35 @@ mod tests {
         assert_eq!(view.hybrid_codec(), Some(Exlr8Codec::Pmul1xF16K1p5));
         assert_eq!(view.exlr8_v4_manifest().map(|m| m.name.as_str()), Some("k1p5"));
 
+        // Wrong or missing text_config.model_type must fail closed on native EXLR8 v4.
+        let base_cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("config.json"))?)?;
+        for (label, mutated) in [
+            ("wrong text_config.model_type", {
+                let mut c = base_cfg.clone();
+                c["text_config"]["model_type"] = serde_json::json!("qwen3_5");
+                c
+            }),
+            ("missing text_config.model_type", {
+                let mut c = base_cfg.clone();
+                c["text_config"].as_object_mut().unwrap().remove("model_type");
+                c
+            }),
+        ] {
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&mutated)?)?;
+            let err = CheckpointView::select_with_manifest(dir.path(), CoreView::Original, Some("k1p5"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("text_config.model_type=kimi_linear"),
+                "select_with_manifest {label}: {err:#}"
+            );
+            let err = CheckpointView::select_config_with_manifest(dir.path(), CoreView::Original, Some("k1p5"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("text_config.model_type=kimi_linear"),
+                "select_config_with_manifest {label}: {err:#}"
+            );
+        }
+
         // Non-EXLR8 checkpoint refuses --exlr8-manifest.
         let plain = tempfile::tempdir()?;
         std::fs::write(
