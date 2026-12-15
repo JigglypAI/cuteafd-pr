@@ -168,7 +168,7 @@ def stage(dest, family, case, instance, slot, *, mode='stage'):
     cmd = [sys.executable, str(ROOT / "scripts/bench/wip-cards.py"), "--kit", str(dest),
            "--matrix", "--cards", entry["name"], "--arm", f"rings={instance}:{slot}",
            "--arm-repo", f"rings={ROOT}", "--state", str(dest / "state"), "--no-notify",
-           "--wait", "600", "--panels", "none", "--levels", "1", "--sweep-tokens", "16",
+           "--wait", "14400", "--panels", "none", "--levels", "1", "--sweep-tokens", "16",
            "--dirty-window-retries", "0"]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if mode == "build":
