@@ -94,15 +94,16 @@ fn prefill_of(admission: &QwenAdmissionInputs<'_>) -> PlanPrefill {
 
 fn check_prefill_waves(prefill: PlanPrefill, spark_ranks: usize, has_experts: bool, onboard: Onboard, layers: usize) -> Result<(), Refusal> {
     if prefill.waves <= 1 { return Ok(()); }
+    let max_unit_rows = crate::families::qwen4::prefill_limits(true).max_unit_rows;
     if spark_ranks == 0 && has_experts {
         return Err(Refusal::InvalidFact(format!(
-            "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x 4096 rows without Spark experts (spark_expert_world == 0); lower RTX_EXPERT_LAYERS below {layers} or set PREFILL_WAVES=1",
+            "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x {max_unit_rows} rows without Spark experts (spark_expert_world == 0); add Spark expert ranks or set PREFILL_WAVES=1",
             prefill.waves, prefill.rows
         )));
     }
     if spark_ranks > 0 && layers > 0 && onboard == Onboard::Layers(layers) {
         return Err(Refusal::InvalidFact(format!(
-            "unsupported prefill shape: {} waves x {} rows; all {layers} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x 4096 rows; lower RTX_EXPERT_LAYERS below {layers} or set PREFILL_WAVES=1",
+            "unsupported prefill shape: {} waves x {} rows; all {layers} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x {max_unit_rows} rows; lower RTX_EXPERT_LAYERS below {layers} or set PREFILL_WAVES=1",
             prefill.waves, prefill.rows
         )));
     }

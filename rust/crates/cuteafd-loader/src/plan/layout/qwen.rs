@@ -49,16 +49,23 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
     let original_report = report.clone();
     let original_options = options.clone();
     let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed);
-    if !(report.placement_supported && report.solver_placement.is_some()) {
+    let remote_fits = layout_pass_fits(report, &remote_memory);
+    if !remote_fits && has_invalid_spark_policy(&original_options, remote_world) {
         return remote_memory;
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
     let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, 0, false, routed);
-    if prefer_local_over_remote(&local_report, report, false) {
+    let local_fits = layout_pass_fits(&local_report, &local_memory);
+    if (!remote_fits && local_fits)
+        || (remote_fits && local_fits && prefer_local_over_remote(&local_report, report, false))
+    {
         *report = local_report;
         *options = local_options;
         return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        append_fallback_refusal_hints(report, &local_report);
     }
     remote_memory
 }

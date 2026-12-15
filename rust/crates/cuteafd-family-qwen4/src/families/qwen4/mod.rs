@@ -634,6 +634,106 @@ fn validate_moe_startup_args_for(
     Ok(MoeStartupPlan { shape, encoder, decode_rows, prefill, mtp, devices })
 }
 
+/// Mirror the planner's 2-pass remote/local decision rule at engine startup when `Auto` onboarding
+/// is combined with Spark `--peers` and unset `--prefill-waves`: if the remote Spark pass fails
+/// (under valid Spark memory policy) or local `1 x <=4096` matches/beats its search-phase KV pool,
+/// adopt the local 1-wave pass instead of failing with all-local excluded.
+pub(crate) fn admit_qwen_with_local_fallback<T, E>(
+    remote_args: EngineArgs,
+    local_args: Option<EngineArgs>,
+    spark_caps: &[u64],
+    mut run_pass: impl FnMut(&EngineArgs) -> std::result::Result<T, E>,
+    solved_of: impl Fn(&T) -> &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<(EngineArgs, T)>
+where
+    E: std::fmt::Display,
+{
+    let Some(local_args) = local_args else {
+        let out = run_pass(&remote_args).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok((remote_args, out));
+    };
+    let remote = run_pass(&remote_args);
+    if remote.is_err() && cuteafd_loader::plan::layout::has_invalid_spark_policy_caps(spark_caps) {
+        return Err(anyhow::anyhow!("{}", remote.err().unwrap()));
+    }
+    let local = run_pass(&local_args);
+    match (remote, local) {
+        (Err(_), Ok(local_out)) => Ok((local_args, local_out)),
+        (Err(remote_err), Err(local_err)) => {
+            anyhow::bail!("{remote_err}; local 1-wave fallback also failed: {local_err}")
+        }
+        (Ok(remote_out), Ok(local_out))
+            if cuteafd_loader::plan::layout::prefer_local_solved(
+                solved_of(&local_out),
+                solved_of(&remote_out),
+            ) =>
+        {
+            Ok((local_args, local_out))
+        }
+        (Ok(remote_out), _) => Ok((remote_args, remote_out)),
+    }
+}
+
+/// Core fallback helper for opening Qwen4 MoE's `ProgramKit` with local 1-wave fallback when
+/// `Auto` onboarding + `--peers` + unset `--prefill-waves` runs on a kit lacking the SM121 Spark role.
+fn resolve_moe_kit_with_local_fallback<T>(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
+    mode: MoeStartupMode,
+    has_fp8_moe: bool,
+    allow_local_fallback: bool,
+    mut open_kit: impl FnMut(bool) -> Result<T>,
+) -> Result<(EngineArgs, MoeStartupPlan, T)> {
+    let plan = validate_moe_startup_args_for(args, cfg, mount_mode, mode)?;
+    match open_kit(plan.shape.sparks > 0 && has_fp8_moe) {
+        Ok(opened) => Ok((args.clone(), plan, opened)),
+        Err(remote_err)
+            if allow_local_fallback
+                && plan.shape.sparks > 0
+                && has_fp8_moe
+                && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()) =>
+        {
+            let mut local_args = args.clone();
+            local_args.peers = None;
+            local_args.local_experts = true;
+            let local_plan = validate_moe_startup_args_for(&local_args, cfg, mount_mode, mode)?;
+            match open_kit(false) {
+                Ok(opened) => Ok((local_args, local_plan, opened)),
+                Err(local_err) => anyhow::bail!(
+                    "{remote_err:#}; local 1-wave fallback also failed: {local_err:#}"
+                ),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Open Qwen4 MoE's sealed `ProgramKit` with the same local 1-wave fallback as the planner when
+/// `Auto` onboarding + `--peers` + unset `--prefill-waves` runs on a kit lacking the SM121 Spark role.
+#[allow(clippy::too_many_arguments)]
+fn open_moe_kit_with_local_fallback(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
+    mode: MoeStartupMode,
+    kit: &cuteafd_loader::placement::families::qwen4::moe_plan::ProgramKit,
+    has_fp8_moe: bool,
+    native_lib: Option<&std::path::Path>,
+    allow_local_fallback: bool,
+) -> Result<(
+    EngineArgs,
+    MoeStartupPlan,
+    cuteafd_loader::placement::families::qwen4::moe_plan::ExpertPrograms,
+    cuteafd_loader::placement::families::qwen4::moe_plan::CorePrograms,
+)> {
+    let (chosen_args, chosen_plan, (expert, core)) = resolve_moe_kit_with_local_fallback(
+        args, cfg, mount_mode, mode, has_fp8_moe, allow_local_fallback,
+        |require_spark| kit.open_with_native_lib(require_spark, native_lib),
+    )?;
+    Ok((chosen_args, chosen_plan, expert, core))
+}
+
 /// The checkpoint and native library, opened on the calling thread.
 pub struct Opened {
     pub checkpoint: Checkpoint,
@@ -1473,6 +1573,7 @@ impl Opened {
         cuteafd_loader::placement::families::QWEN4.check_attention(selected,
             1 + usize::from(args.split_device.is_some()), args.split_device.is_some())?;
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
+        let raw_args = args.clone();
         let mut context_args = args.clone();
         let resolved = args.resolved_prefill()?;
         let prefill_shape = args.prefill_shape()?;
@@ -1483,6 +1584,23 @@ impl Opened {
         }
         context_args.max_context = crate::shared::context::checkpoint_context(
             &args.snapshot, &args.manifest, "qwen4", args.max_context)?;
+        let auto_onboard = raw_args.onboard.map(|s| s.resolve(self.cfg.layers))
+            .unwrap_or(cuteafd_loader::placement::Onboard::Auto) == cuteafd_loader::placement::Onboard::Auto;
+        let local_fallback_args = (raw_args.prefill_waves == 0 && raw_args.peers.is_some()
+            && !raw_args.shared_only && !raw_args.local_experts && auto_onboard)
+            .then(|| -> Result<EngineArgs> {
+                let mut local = raw_args.clone();
+                local.peers = None;
+                local.local_experts = true;
+                let shape = local.resolved_prefill()?;
+                let unit_shape = local.prefill_shape()?;
+                local.prefill_rows = usize::try_from(shape.span_rows)?;
+                local.prefill_waves = u8::try_from(shape.waves)?;
+                local.prefill_units = unit_shape.map(|u| u.unit_rows as usize);
+                local.max_context = context_args.max_context;
+                Ok(local)
+            })
+            .transpose()?;
         let args = &context_args;
         let context = cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context);
         if args.pool_tokens > 0 && (args.pool_tokens as u64) < context.required() {
@@ -1491,7 +1609,7 @@ impl Opened {
             }.into());
         }
         if let Some(peer) = args.split_device {
-            return self.with_dual_engine(args, peer, cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
+            return self.with_dual_engine(args, local_fallback_args, peer, cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
         }
         let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
         if args.kv_format.bms_layout().is_some() {
@@ -1540,10 +1658,13 @@ impl Opened {
                 }
             }
         }
-        let (pool_tokens, admitted_host, admitted_experts) = admission::preallocate(&self.library, args, &self.checkpoint,
+        let (admitted_args, pool_tokens, admitted_host, admitted_experts) = admission::preallocate(
+            &self.library, args, local_fallback_args, &self.checkpoint,
             &self.cfg, self.experts.as_ref(), layers, with_mtp, manifest_json.as_ref(),
             cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context),
             &inventory)?;
+        let args = &admitted_args;
+        let prefill_shape = args.prefill_shape()?;
         let media = media()?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: device })?);
@@ -1725,7 +1846,16 @@ impl Opened {
             PushPolicy::Required => MountMode::PushGroup,
             PushPolicy::Mount => MountMode::DirectMount,
         };
-        let mut plan = validate_moe_startup_args_for(args, &self.cfg, mount_mode, mode)?;
+        let raw_args = args.clone();
+        let auto_onboard = matches!(
+            raw_args.onboard.map(|s| s.resolve(self.cfg.layers)),
+            None | Some(cuteafd_loader::placement::Onboard::Auto)
+        );
+        let allow_local_fallback = raw_args.prefill_waves == 0
+            && raw_args.peers.is_some()
+            && !raw_args.local_experts
+            && auto_onboard
+            && graph_census_trial_cap.is_none();
         ensure!(self.moe.is_some() != self.experts.is_some(),
             "Qwen4 MoE needs exactly one routed source: official FP8 sets or an MC EXL3 catalog");
 
@@ -1737,8 +1867,17 @@ impl Opened {
             )
         })?;
         // MC EXL3 Spark ranks run the exl3-qwen4moe package, not the kit's FP8 Spark role (#614).
-        let (expert_programs, core_programs) =
-            kit.open_with_native_lib(plan.shape.sparks > 0 && self.moe.is_some(), Some(&args.native_lib))?;
+        let (startup_args, mut plan, expert_programs, core_programs) = open_moe_kit_with_local_fallback(
+            args,
+            &self.cfg,
+            mount_mode,
+            mode,
+            &kit,
+            self.moe.is_some(),
+            Some(&args.native_lib),
+            allow_local_fallback,
+        )?;
+        let args = &startup_args;
         let model = moe_plan::Model::open_view(&args.snapshot, args.core_view)?;
         let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),
@@ -1880,7 +2019,7 @@ impl Opened {
         // the later WorkerSelection. Any planned Spark vision rank(s) (including
         // nonzero ranks / replicas) reconcile through the exact shared `QwenEncoders`
         // owners and publish per-rank witnesses for two-interval reconciliation.
-        let (spark_sessions, spark_witnesses) = if plan.shape.sparks > 0 {
+        let (mut spark_sessions, mut spark_witnesses) = if plan.shape.sparks > 0 {
             use crate::shared::placement::preweight::{MediaOwner, PostMedia, SparkPreweight};
             let preweight = SparkPreweight::probe(&peer_list, std::time::Duration::from_secs(30))?;
             let media_owners: Vec<(usize, encoder::SparkPlannedVision, Box<dyn Fn(PostMedia) -> Result<u64>>)> =
@@ -1986,57 +2125,108 @@ impl Opened {
         } else {
             Default::default()
         };
-        let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
-            .with_encoders(encoders);
-        // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
-        // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
-        let recipe = match &self.experts {
-            Some(catalog) => {
-                let experts = moe_plan::Exl3Experts::read(
-                    catalog,
-                    Some(&args.manifest),
-                    self.cfg.layers,
-                    devices.len(),
-                    plan.shape.prefill_rows.max(plan.shape.decode_rows),
-                    args.fitq_prefill,
-                )?
-                .with_mtp(catalog, Some(&args.manifest), plan.shape.mtp)?
-                .with_sparks(
-                    catalog,
-                    Some(&args.manifest),
-                    plan.shape.sparks,
-                    plan.shape.prefill_rows,
-                    plan.shape.prefill_waves,
-                    plan.shape.decode_rows,
-                    plan.shape.mount_mode,
-                    args.fitq_prefill,
-                )?;
-                recipe.with_exl3_experts(experts)?
-            }
-            None => recipe,
+        let spark_caps: Vec<u64> = budgets[1 + devices.len()..].iter().map(|b| b.physical_bytes).collect();
+        let local_moe_fallback = (allow_local_fallback
+            && plan.shape.sparks > 0
+            && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()))
+            .then(|| -> Result<(EngineArgs, MoeStartupPlan)> {
+                let mut local = raw_args.clone();
+                local.peers = None;
+                local.local_experts = true;
+                let mut local_plan = validate_moe_startup_args_for(&local, &self.cfg, mount_mode, mode)?;
+                local_plan.shape.live_core = plan.shape.live_core;
+                local.prefill_rows = usize::try_from(local_plan.prefill.span_rows)?;
+                local.prefill_waves = u8::try_from(local_plan.prefill.waves)?;
+                local.prefill_units = raw_args.prefill_units.map(|_| local_plan.prefill.unit_rows as usize);
+                local.max_context = context_args.max_context;
+                Ok((local, local_plan))
+            })
+            .transpose()?;
+        let local_plan_fallback = local_moe_fallback.as_ref().map(|(_, p)| p.clone());
+        let local_args_fallback = local_moe_fallback.map(|(a, _)| a);
+        let build_and_admit = |cand_args: &EngineArgs| -> Result<(
+            MoeStartupPlan,
+            cuteafd_loader::placement::planner::ResolvedPlan,
+            moe_plan::MoeExecution,
+        )> {
+            let is_local = cand_args.peers.is_none() && plan.shape.sparks > 0;
+            let cand_plan = if is_local {
+                local_plan_fallback.clone().expect("local MoE plan")
+            } else {
+                plan.clone()
+            };
+            let cand_budgets = if is_local {
+                budgets[..=devices.len()].to_vec()
+            } else {
+                budgets.clone()
+            };
+            let recipe = QwenMoe::new(&model, &cand_plan.shape, cand_budgets, &expert_programs, &core_programs, pending_code.clone(), head)?
+                .with_encoders(encoders.clone());
+            // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
+            // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
+            let recipe = match &self.experts {
+                Some(catalog) => {
+                    let experts = moe_plan::Exl3Experts::read(
+                        catalog,
+                        Some(&cand_args.manifest),
+                        self.cfg.layers,
+                        devices.len(),
+                        cand_plan.shape.prefill_rows.max(cand_plan.shape.decode_rows),
+                        cand_args.fitq_prefill,
+                    )?
+                    .with_mtp(catalog, Some(&cand_args.manifest), cand_plan.shape.mtp)?
+                    .with_sparks(
+                        catalog,
+                        Some(&cand_args.manifest),
+                        cand_plan.shape.sparks,
+                        cand_plan.shape.prefill_rows,
+                        cand_plan.shape.prefill_waves,
+                        cand_plan.shape.decode_rows,
+                        cand_plan.shape.mount_mode,
+                        cand_args.fitq_prefill,
+                    )?;
+                    recipe.with_exl3_experts(experts)?
+                }
+                None => recipe,
+            };
+            let recipe = match &compact {
+                Some(compact) => recipe.with_compact_core(compact.clone())?,
+                None => recipe,
+            };
+            let recipe = match &draft_config {
+                Some(config) => {
+                    let sequences = usize::try_from(cand_plan.shape.sequences)?;
+                    recipe.with_drafter(MoeDrafter::new_with_prefix(&self.cfg, config, sequences, sequences,
+                        u64::try_from(self.library.sm_count()?)?, cand_args.draft_kv_cache, cand_args.warm_prefix)?)?
+                }
+                None => recipe,
+            };
+            let recipe = if let Some(cap) = graph_census_trial_cap {
+                ensure!(
+                    cand_args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                    "Qwen4 MoE golden graph-census trial mode requires original core view"
+                );
+                recipe.with_golden_graph_census_trial_cap(cap)?
+            } else {
+                recipe
+            };
+            let solved = recipe.admit()?;
+            let exec = recipe.execution(&solved)?;
+            Ok((cand_plan, solved, exec))
         };
-        let recipe = match compact {
-            Some(compact) => recipe.with_compact_core(compact)?,
-            None => recipe,
-        };
-        let recipe = match &draft_config {
-            Some(config) => {
-                let sequences = usize::try_from(plan.shape.sequences)?;
-                recipe.with_drafter(MoeDrafter::new_with_prefix(&self.cfg, config, sequences, sequences,
-                    u64::try_from(self.library.sm_count()?)?, args.draft_kv_cache, args.warm_prefix)?)?
-            }
-            None => recipe,
-        };
-        let recipe = if let Some(cap) = graph_census_trial_cap {
-            ensure!(
-                args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
-                "Qwen4 MoE golden graph-census trial mode requires original core view"
-            );
-            recipe.with_golden_graph_census_trial_cap(cap)?
-        } else {
-            recipe
-        };
-        let solved = recipe.admit()?;
+        let (admitted_args, (admitted_plan, solved, exec)) = admit_qwen_with_local_fallback(
+            context_args.clone(),
+            local_args_fallback,
+            &spark_caps,
+            build_and_admit,
+            |(_, solved, _)| solved,
+        )?;
+        let args = &admitted_args;
+        if admitted_plan.shape.sparks == 0 && plan.shape.sparks > 0 {
+            spark_sessions = None;
+            spark_witnesses.clear();
+        }
+        plan = admitted_plan;
         if let Some(warm) = args.warm_prefix {
             let owners: Vec<_> = solved.facts.allocations.iter().filter(|a|
                 a.id == "qwen4moe.rtx0.target.prefix-marks" && a.view.is_none()).collect();
@@ -2045,7 +2235,6 @@ impl Opened {
                     && owners[0].location == Location::coordinator(0) },
                 "warm DFlash2 admitted prefix owner differs from launch witness");
         }
-        let exec = recipe.execution(&solved)?;
         #[cfg(test)]
         if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
             host_embedding_qualification::verify_admitted(&plan, &solved, &exec)?;

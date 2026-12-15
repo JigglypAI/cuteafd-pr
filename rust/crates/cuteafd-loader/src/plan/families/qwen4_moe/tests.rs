@@ -575,6 +575,59 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             assert_eq!(remote_auto.spark_expert_world(), 4, "{label} remote 3w");
             assert_eq!((remote_auto.prefill_unit_rows, remote_auto.prefill_waves, remote_auto.prefill_span_rows),
                 (Some(2752), Some(3), Some(8256)), "{label} remote 3w");
+
+            // Review #3070 [IMPORTANT]: When the Spark pass fails under Auto + Sparks + unset PREFILL_WAVES
+            // (kit lacking SM121 Spark role OR tight valid SPARK_MEMORY_CAP), planner falls back to local 1 x 4096.
+            let mut no_spark_role = make_options(rtx_gpus, rtx_gpus == 2, Some(manifest_path.clone()), MediaMode::Off);
+            no_spark_role.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+            no_spark_role.layout.as_mut().unwrap().prefill_rows = 0;
+            let no_spark_role_report = input.plan(&no_spark_role).unwrap();
+            assert!(no_spark_role_report.fits && no_spark_role_report.placement_supported && no_spark_role_report.wip_launchable(),
+                "{label} kit without SM121 Spark role must fall back local: {:?}", no_spark_role_report.hints);
+            assert_eq!((no_spark_role_report.onboard_layers, no_spark_role_report.spark_expert_world()), (Some(40), 0));
+            assert_eq!((no_spark_role_report.prefill_unit_rows, no_spark_role_report.prefill_waves, no_spark_role_report.prefill_span_rows),
+                (Some(4096), Some(1), Some(4096)));
+
+            let tight_spark = cuteafd_core::memory_policy::MemoryPolicy {
+                spark_cap: Some(512 << 20),
+                ..Default::default()
+            };
+            tight_spark.scoped(|| {
+                let mut tight_opts = auto_opts.clone();
+                tight_opts.layout.as_mut().unwrap().prefill_rows = 0;
+                tight_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+                let tight_report = input.plan(&tight_opts).unwrap();
+                assert!(tight_report.fits && tight_report.placement_supported && tight_report.wip_launchable(),
+                    "{label} tight SPARK_MEMORY_CAP must fall back local: {:?}", tight_report.hints);
+                assert_eq!((tight_report.onboard_layers, tight_report.spark_expert_world()), (Some(40), 0));
+                assert_eq!((tight_report.prefill_unit_rows, tight_report.prefill_waves, tight_report.prefill_span_rows),
+                    (Some(4096), Some(1), Some(4096)));
+
+                // Confirm engine-side QwenMoe remote pass fails spark0 under 512 MiB cap while
+                // the local (sparks = 0, 1 x 4096) QwenMoe pass succeeds with all 40 layers onboarded.
+                let mut tight_remote_budgets = moe_budgets();
+                for b in &mut tight_remote_budgets[1 + rtx_gpus..] {
+                    b.logical_bytes = 512 << 20;
+                    b.baseline = crate::placement::planner::Baseline::Sampled {
+                        free: 448 << 20, phase: crate::placement::planner::Phase::Load, source: "tight".into(),
+                    };
+                }
+                let remote_fail = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                    &moe_model, &auto_engine_shape, tight_remote_budgets, &moe_expert, &moe_core,
+                    vec![0; rtx_gpus], crate::placement::planner::serving::BlasHead::TensorLt,
+                ).unwrap().admit().unwrap_err().to_string();
+                assert!(remote_fail.contains("spark0"), "{label} tight remote QwenMoe: {remote_fail}");
+                let local_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                    sparks: 0, prefill_rows: 4096, prefill_waves: 1, ..auto_engine_shape.clone()
+                };
+                let local_recipe = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                    &moe_model, &local_shape, moe_budgets()[..=rtx_gpus].to_vec(), &moe_expert, &moe_core,
+                    vec![0; rtx_gpus], crate::placement::planner::serving::BlasHead::TensorLt,
+                ).unwrap();
+                let local_solved = local_recipe.admit().unwrap();
+                let local_exec = local_recipe.execution(&local_solved).unwrap();
+                assert_eq!(local_exec.onboard_layers.len(), 40, "{label} tight local QwenMoe fallback");
+            });
         }
     });
 

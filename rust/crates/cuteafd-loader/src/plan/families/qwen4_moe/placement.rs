@@ -182,17 +182,24 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let original_report = report.clone();
     let original_options = opts.clone();
     let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false);
-    if !(report.placement_supported && report.solver_placement.is_some()) {
+    let remote_fits = crate::plan::layout::layout_pass_fits(report, &remote_memory);
+    if !remote_fits && crate::plan::layout::has_invalid_spark_policy(&original_options, remote_world) {
         return remote_memory;
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
     let local_memory = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false);
-    // Qwen4 MoE has no vision-only Spark workers, so require encoder parity when preferring local.
-    if crate::plan::layout::prefer_local_over_remote(&local_report, report, true) {
+    let local_fits = crate::plan::layout::layout_pass_fits(&local_report, &local_memory);
+    // Qwen4 MoE has no vision-only Spark workers, so require encoder parity when both passes fit.
+    if (!remote_fits && local_fits)
+        || (remote_fits && local_fits && crate::plan::layout::prefer_local_over_remote(&local_report, report, true))
+    {
         *report = local_report;
         *opts = local_options;
         return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        crate::plan::layout::append_fallback_refusal_hints(report, &local_report);
     }
     remote_memory
 }

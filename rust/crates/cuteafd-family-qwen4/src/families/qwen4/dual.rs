@@ -5,7 +5,8 @@ use crate::shared::memory::device::{Device, Stream};
 use cuteafd_loader::placement::{families::qwen4, GpuBudget, LayerMode, Onboard};
 
 impl Opened {
-    pub(super) fn with_dual_engine<T>(&self, args: &EngineArgs, peer: i32, context: cuteafd_loader::placement::planner::Context,
+    pub(super) fn with_dual_engine<T>(&self, args: &EngineArgs, local_fallback_args: Option<EngineArgs>,
+        peer: i32, context: cuteafd_loader::placement::planner::Context,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         ensure!(!args.shared_only && args.expert_window.is_none(), "Qwen dual needs resident admitted experts");
@@ -54,28 +55,18 @@ impl Opened {
         let manifests = qwen4::dual_program_manifests(&manifest,
             [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan, args.kv_format, live)?;
         let catalog = self.experts.as_ref().context("Qwen TP2 needs the selected expert catalog")?;
-        let rows = args.prefill_wave_rows().max(decode_rows);
-        let sparks = args.peers.as_ref().map_or(0, |peers| peers.split(',').count());
-        let mut experts = qwen4::QwenExperts::read(catalog, &args.native_lib, layers, 2, rows as u64)?;
-        experts.remap_devices(&[args.device, peer])?;
         let costs = qwen4::dual_expert_costs(catalog, layers)?;
         let weights = admission::dual_weights(args, &self.checkpoint, &self.cfg, layers, mtp)?;
-        let mut fixed = weights.fixed;
+        let mut base_fixed = weights.fixed;
         let local_rtx_encoder = args.serving_encoder.as_ref()
             .filter(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }));
         if local_rtx_encoder.is_none() {
-            fixed.extend(admission::loaded_media_weights(&[args.device, peer], args.planner_media_weights)?);
+            base_fixed.extend(admission::loaded_media_weights(&[args.device, peer], args.planner_media_weights)?);
         }
-        let draft = if mtp { qwen4::dual_draft_demands(catalog, &args.native_lib, rows as u64)? }
-            else { Vec::new() };
-        let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
-        fixed.extend(draft);
         let ple_info = self.checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
             .map(|t| (weights.resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
-        let inputs = admission::inputs(args, &self.cfg, layers, mtp, Some(&manifests[0]), ple_info, 0)?;
         let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows(&self.cfg, layers, mtp, args.kv_format, decode_rows)?;
         let mark_bytes = geometry.ranks[0].retained_mark_bytes;
-        ensure!(mark_bytes > 0 && inputs.mark_bytes % mark_bytes == 0, "Qwen prefix reservation must name complete marks");
         let code = if catalog.exl3().is_some() { "exl3" } else { "fp8" };
         let mut pending = [0; 2];
         for rank in 0..2 {
@@ -91,32 +82,70 @@ impl Opened {
         let host_embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host {
             u64::try_from(cuteafd_loader::families::qwen4::weight_layout::embedding_table_bytes(&self.checkpoint)?)?
         } else { 0 };
-        let host = admission::host_owners(args, &self.cfg, layers, mtp, 2, sparks, self.spark_bf16(),
-            ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
-        let encoders = if let Some(encoder) = local_rtx_encoder {
-            cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
-                candidates: vec![encoder.clone()],
-                media_cache: args.planner_media_cache_bytes,
-                spark_budgets: Vec::new(),
-            }
-        } else {
-            Default::default()
-        };
-        let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs { decode_graphs: args.decode_graphs, target_pool: None,
-        experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
-        resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
-            owner_manifests: manifests.each_ref().map(Some),
-            mark_slots: inputs.mark_bytes / mark_bytes, admission: inputs,
-            gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: baselines[rank].0,
-                baseline: baselines[rank].1, reserve_bytes: cuteafd_loader::placement::reserve::gpu("qwen4") }),
-            arenas: &weights.arenas, layer_experts: &costs,
-            layer_extra: &weights.layer_extra, fixed, tp2_workspace: [0; 2], pending_code_bytes: pending,
-            max_context: args.max_context as u64, requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
-            spark_ranks: sparks,
-            onboard: args.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
-                .unwrap_or(Onboard::Auto),
-            host: host.clone(), encoders,
-        })?;
+        let peer_list: Vec<String> = args.peers.as_deref().unwrap_or("").split(',')
+            .filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        let spark_caps = cuteafd_loader::serving_capacity::spark_memory::runtime_physical_bytes(
+            &peer_list, peer_list.len())?;
+
+        struct DualCandidate {
+            rows: usize,
+            sparks: usize,
+            experts: qwen4::QwenExperts,
+            host: qwen4::QwenHost,
+            placement: cuteafd_loader::placement::Placement,
+            solved: cuteafd_loader::placement::planner::ResolvedPlan,
+            draft_budget: usize,
+        }
+
+        let (admitted_args, chosen) = super::admit_qwen_with_local_fallback(
+            args.clone(),
+            local_fallback_args,
+            &spark_caps,
+            |cand| -> Result<DualCandidate> {
+                let rows = cand.prefill_wave_rows().max(decode_rows);
+                let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+                let mut experts = qwen4::QwenExperts::read(catalog, &cand.native_lib, layers, 2, rows as u64)?;
+                experts.remap_devices(&[cand.device, peer])?;
+                let mut fixed = base_fixed.clone();
+                let draft = if mtp { qwen4::dual_draft_demands(catalog, &cand.native_lib, rows as u64)? }
+                    else { Vec::new() };
+                let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
+                fixed.extend(draft);
+                let inputs = admission::inputs(cand, &self.cfg, layers, mtp, Some(&manifests[0]), ple_info, 0)?;
+                ensure!(mark_bytes > 0 && inputs.mark_bytes % mark_bytes == 0, "Qwen prefix reservation must name complete marks");
+                let host = admission::host_owners(cand, &self.cfg, layers, mtp, 2, sparks, self.spark_bf16(),
+                    ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
+                let encoders = if let Some(encoder) = local_rtx_encoder {
+                    cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
+                        candidates: vec![encoder.clone()],
+                        media_cache: cand.planner_media_cache_bytes,
+                        spark_budgets: Vec::new(),
+                    }
+                } else {
+                    Default::default()
+                };
+                let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs {
+                    decode_graphs: cand.decode_graphs, target_pool: None,
+                    experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!cand.mtp_fp8_head),
+                    resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
+                    owner_manifests: manifests.each_ref().map(Some),
+                    mark_slots: inputs.mark_bytes / mark_bytes, admission: inputs,
+                    gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: baselines[rank].0,
+                        baseline: baselines[rank].1, reserve_bytes: cuteafd_loader::placement::reserve::gpu("qwen4") }),
+                    arenas: &weights.arenas, layer_experts: &costs,
+                    layer_extra: &weights.layer_extra, fixed, tp2_workspace: [0; 2], pending_code_bytes: pending,
+                    max_context: cand.max_context as u64, requested_pool: (cand.pool_tokens > 0).then_some(cand.pool_tokens as u64),
+                    spark_ranks: sparks,
+                    onboard: cand.onboard.map(|setting| setting.resolve(catalog.routed_experts().routed_layers()))
+                        .unwrap_or(Onboard::Auto),
+                    host: host.clone(), encoders,
+                })?;
+                Ok(DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget })
+            },
+            |cand| &cand.solved,
+        )?;
+        let args = &admitted_args;
+        let DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget } = chosen;
         tracing::info!(ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen dual admitted phase ledger");
         cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4");

@@ -1119,11 +1119,73 @@ pub(crate) fn unsupported_prefill_for_onboard(report: &mut PlanReport, error: an
     unsupported_prefill(report, error)
 }
 
+/// Return true when an explicit `MemoryPolicy` Spark cap/reserve violates any
+/// physical Spark capacity (which must fail closed rather than falling back to local).
+pub fn has_invalid_spark_policy_caps(spark_capacities: &[u64]) -> bool {
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    spark_capacities.iter().copied().any(|physical| {
+        let logical = match policy.spark_cap {
+            Some(cap) if cap == 0 || cap > physical => return true,
+            Some(cap) => cap,
+            None => physical,
+        };
+        policy.spark_reserve.is_some_and(|reserve| reserve > logical)
+    })
+}
+
+pub(crate) fn has_invalid_spark_policy(options: &LayoutOptions, physical_sparks: usize) -> bool {
+    let caps = options.spark_capacities(physical_sparks);
+    has_invalid_spark_policy_caps(&caps)
+}
+
+pub(crate) fn layout_pass_fits(report: &PlanReport, memory: &MemoryLayout) -> bool {
+    report.placement_supported
+        && report.solver_placement.is_some()
+        && memory.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes)
+}
+
+pub(crate) fn append_fallback_refusal_hints(report: &mut PlanReport, local_report: &PlanReport) {
+    for hint in &local_report.hints {
+        if report.hints.iter().any(|existing| existing.what == hint.what) {
+            continue;
+        }
+        report.hints.push(crate::plan::Hint {
+            what: format!("local 1-wave fallback also failed: {}", hint.what),
+            how: hint.how.clone(),
+        });
+    }
+}
+
+/// Return true when an admitted all-local 1-wave plan (`spark_expert_world == 0`)
+/// should be preferred over an admitted remote multi-wave Spark plan.
+///
+/// Compares search-phase KV pool capacity (capped at the active pool target/pin,
+/// matching `solve_prepared` before automatic post-layout pool growth). On KV-pool
+/// ties, this preserves the existing solver's preference for 1-wave local (eliminating
+/// Spark traffic; 1-wave local vs 3-wave Spark speed is not yet benchmarked head-to-head).
+pub fn prefer_local_solved(
+    local: &crate::placement::planner::ResolvedPlan,
+    remote: &crate::placement::planner::ResolvedPlan,
+) -> bool {
+    let search_pool = |solved: &crate::placement::planner::ResolvedPlan| {
+        let cap = solved
+            .pool_policy
+            .map(|policy| policy.requested().unwrap_or_else(|| policy.target()))
+            .unwrap_or(u64::MAX);
+        solved.pool_tokens.min(cap)
+    };
+    search_pool(local) >= search_pool(remote)
+}
+
 /// Prefer the all-local (`expert_world == 0`) solve over the Spark-backed remote
 /// solve whenever local matches or exceeds remote's search-phase KV pool (capped
 /// at the policy's target/requested pool, matching `solve_prepared`'s layout
 /// selection before automatic post-layout pool growth) and, for families without
 /// media-only Sparks, does not drop an admitted encoder.
+///
+/// On KV-pool ties, this preserves the existing solver's preference for 1-wave local
+/// (eliminating Spark traffic; 1-wave local vs 3-wave Spark speed is not yet benchmarked
+/// head-to-head).
 pub(crate) fn prefer_local_over_remote(local: &PlanReport, remote: &PlanReport,
     require_encoder_parity: bool) -> bool {
     let local_ok = local.placement_supported && local.solver_placement.is_some();

@@ -630,15 +630,16 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         return Err(invalid("--replay-records shared needs one coordinator GPU with Spark experts"));
     }
     if i.prefill_lanes > 1 {
+        let max_unit_rows = crate::plan::families::glm::flash_prefill_limits(0).max_unit_rows;
         if i.spark_ranks == 0 {
             return Err(invalid(format!(
-                "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x 4096 rows without Spark experts (spark_expert_world == 0); lower RTX_EXPERT_LAYERS below {} or set PREFILL_WAVES=1",
-                i.prefill_lanes, i.prefill_rows, routed.len()
+                "unsupported prefill shape: {} waves x {} rows; executor supports at most 1 waves x {max_unit_rows} rows without Spark experts (spark_expert_world == 0); add Spark expert ranks or set PREFILL_WAVES=1",
+                i.prefill_lanes, i.prefill_rows
             )));
         }
         if !routed.is_empty() && i.onboard == Onboard::Layers(routed.len()) {
             return Err(invalid(format!(
-                "unsupported prefill shape: {} waves x {} rows; all {} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x 4096 rows; lower RTX_EXPERT_LAYERS below {} or set PREFILL_WAVES=1",
+                "unsupported prefill shape: {} waves x {} rows; all {} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x {max_unit_rows} rows; lower RTX_EXPERT_LAYERS below {} or set PREFILL_WAVES=1",
                 i.prefill_lanes, i.prefill_rows, routed.len(), routed.len()
             )));
         }
@@ -786,13 +787,23 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         physical_bytes: host.0, logical_bytes: host.0, headroom: process.host_headroom,
         baseline: p::Baseline::Sampled { free: host.1, phase: p::Phase::Load,
             source: "MemAvailable plus process anonymous RSS".into() } });
+    let spark_policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     for rank in 0..physical_sparks {
+        let physical = process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
+            .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?;
+        let logical = match spark_policy.spark_cap {
+            Some(cap) if cap == 0 || cap > physical => {
+                return Err(invalid(format!(
+                    "SPARK_MEMORY_CAP ({cap}) exceeds spark{rank} physical capacity ({physical})"
+                )));
+            }
+            Some(cap) => cap,
+            None => physical,
+        };
         budgets.push(p::Budget { id: format!("spark{rank}"), locations: vec![p::Location {
             device: p::Device::Spark(rank as u8), domain: p::Domain::Managed }],
-            physical_bytes: process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
-                .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?,
-            logical_bytes: process.spark_rank_caps.get(rank).copied().filter(|bytes| *bytes > 0)
-                .ok_or_else(|| invalid(&format!("missing measured capacity for physical Spark rank {rank}")))?, headroom: 0,
+            physical_bytes: physical,
+            logical_bytes: logical, headroom: 0,
             baseline: p::Baseline::Forecast { occupied: 0,
                 source: "Spark worker physical capacity; worker owners supplied by caller".into(), assumed: true } });
     }
@@ -1698,11 +1709,13 @@ mod tests {
         assert!(err.contains("unsupported prefill shape: 3 waves") && err.contains("spark_expert_world == 0")
             && err.contains("RTX_EXPERT_LAYERS"), "{err}");
 
-        // Zero expert Sparks with multi-wave prefill also refuses with cause and remedy.
+        // Zero expert Sparks with multi-wave prefill refuses with cause and remedy (add Sparks or PREFILL_WAVES=1).
         let mut no_sparks = input;
         no_sparks.spark_ranks = 0;
         let err = prepare(&no_sparks, 188, true, measured_process((512 << 30, 512 << 30), 8 << 30))
             .err().unwrap().to_string();
-        assert!(err.contains("unsupported prefill shape: 3 waves") && err.contains("PREFILL_WAVES=1"), "{err}");
+        assert!(err.contains("unsupported prefill shape: 3 waves")
+            && err.contains("add Spark expert ranks or set PREFILL_WAVES=1")
+            && !err.contains("lower RTX_EXPERT_LAYERS"), "{err}");
     }
 }

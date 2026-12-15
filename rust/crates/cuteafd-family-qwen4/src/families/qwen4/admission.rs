@@ -150,22 +150,19 @@ impl ExpertAdmission {
 
 /// Solve from the pre-weight inventory. Header/package queries below must not
 /// allocate target, table, expert or KV storage.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
+    local_fallback_args: Option<EngineArgs>,
     checkpoint: &cuteafd_loader::plan::Checkpoint, cfg: &Qwen4Config,
     catalog: Option<&cuteafd_loader::OfficialV41Catalog>, layers: usize, mtp: bool,
     manifest: Option<&serde_json::Value>, context: cuteafd_loader::placement::planner::Context,
-    inventory: &crate::shared::inventory::RuntimeInventory) -> Result<(usize, qwen4::QwenHost, ExpertAdmission)> {
+    inventory: &crate::shared::inventory::RuntimeInventory) -> Result<(EngineArgs, usize, qwen4::QwenHost, ExpertAdmission)> {
     use anyhow::{ensure, Context};
     use cuteafd_core::memory_layout::{Basis, Category};
     use cuteafd_loader::families::qwen4::{resident::Qwen4Representation, weight_layout};
     use cuteafd_loader::placement::Demand;
-    let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
-    let rows = args.prefill_wave_rows().max(decode_rows);
     ensure!(args.shared_only || args.expert_window.is_none(),
         "Qwen placement requires resident experts; diagnostic expert paging is not admitted");
-    let sparks = args.peers.as_ref().map_or(0, |peers| peers.split(',').count());
-    let mut experts = if args.shared_only || catalog.is_none() { None }
-        else { Some(qwen4::QwenExperts::read(catalog.unwrap(), &args.native_lib, layers, 1, rows as u64)?) };
     let selected = Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head };
     let embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu {
         weight_layout::embedding_table_bytes(checkpoint)? } else { 0 };
@@ -175,76 +172,117 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         checkpoint, cfg, layers, mtp, selected)?;
     let ple = checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
         .map(|t| (resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
-    let mut future = Vec::new();
-
-    if args.fp8_decode {
-        future.push(Demand::new(0, Category::Staging, "FP8 projection load staging",
-            cuteafd_loader::shared::dense_read::STEP_BYTES as u64, Basis::Exact));
-    }
-    let draft = if mtp && !args.shared_only {
-        qwen4::dual_draft_demands(catalog.context("Qwen MTP expert catalog")?, &args.native_lib, rows as u64)?
-    } else { Vec::new() };
-    let draft_budget = usize::try_from(draft.iter().map(|demand| demand.bytes).sum::<u64>())?;
-    let mut draft_arenas = Vec::new();
-    if mtp && catalog.is_some_and(|catalog| catalog.exl3().is_some()) && experts.is_some() {
-        let (arena, shared) = experts.as_mut().unwrap().serial_draft(catalog.unwrap(), args.device)?;
-        draft_arenas.push(arena);
-        future.extend(shared);
-    } else { future.extend(draft); }
-    if let Some(experts) = &mut experts { experts.remap_devices(&[args.device])?; }
     let host_embedding = if embedding == 0 { weight_layout::embedding_table_bytes(checkpoint)? as u64 } else { 0 };
-    let host = host_owners(args, cfg, layers, mtp, 1, sparks,
-        checkpoint.spark_input_is_bf16(), ple.map(|p| p.0), host_embedding)?;
-    let admission = inputs(args, cfg, layers, mtp, manifest, ple, 0)?;
     let sample = inventory.gpus.first().context("Qwen pre-weight sample")?;
     let code = if catalog.is_some_and(|catalog| catalog.exl3().is_some()) { "exl3" }
         else if catalog.is_some() { "fp8" } else { "none" };
     let pending = crate::shared::inventory::pending_code(library, args.device, 0, false, "qwen4", code,
         &manifest.map(|m| cuteafd_loader::placement::ProgramSet::from_manifest(m, &["qwen4"]))
             .unwrap_or_else(|| cuteafd_loader::placement::ProgramSet::from_names(&["qwen4"], [])))?;
-    let mut inputs = placement_inputs(args, admission, sparks, (sample.free_bytes, sample.total_bytes), pending, context, host);
-    inputs.experts = experts;
-    inputs.onboard = args.onboard.map(|setting| setting.resolve(layers)).unwrap_or_default();
-    inputs.arenas = arenas;
-    inputs.expert_arenas = draft_arenas;
-    inputs.preallocation = true;
-    inputs.future = future;
-    // Two-phase local RTX vision: when `serving_encoder` names a coordinator GPU,
-    // price its exact weights, scratch, BLAS handle, and host media cache once
-    // through `QwenEncoders` before `ReadyVision::load` allocates CUDA memory.
-    if let Some(encoder) = args.serving_encoder.as_ref()
-        .filter(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }))
-    {
-        inputs.encoders = cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
-            candidates: vec![encoder.clone()],
-            media_cache: args.planner_media_cache_bytes,
-            spark_budgets: Vec::new(),
-        };
-        inputs.loaded_weights = ResidentWeights::default();
-    } else {
-        inputs.loaded_weights = args.planner_media_weights.filter(|(gpu, _)| *gpu == args.device)
-            .map_or(ResidentWeights::default(), |(_, bytes)| bytes);
+    let peer_list: Vec<String> = args.peers.as_deref().unwrap_or("").split(',')
+        .filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    let spark_caps = cuteafd_loader::serving_capacity::spark_memory::runtime_physical_bytes(
+        &peer_list, peer_list.len())?;
+
+    struct Candidate {
+        sparks: usize,
+        placement: cuteafd_loader::placement::Placement,
+        solved: cuteafd_loader::placement::planner::ResolvedPlan,
+        host: qwen4::QwenHost,
+        expert_arenas: Vec<cuteafd_loader::serving_capacity::WeightArenaLayout>,
+        selected: Option<qwen4::ExpertCandidate>,
+        draft_budget: usize,
     }
-    let (placement, solved) = qwen4::admitted(&inputs)?;
+
+    let (chosen_args, chosen) = super::admit_qwen_with_local_fallback(
+        args.clone(),
+        local_fallback_args,
+        &spark_caps,
+        |cand| -> Result<Candidate> {
+            let decode_rows = cand.resolved_decode_rows(cand.slots.max(1) as u64)?;
+            let rows = cand.prefill_wave_rows().max(decode_rows);
+            let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+            let mut experts = if cand.shared_only || catalog.is_none() { None }
+                else { Some(qwen4::QwenExperts::read(catalog.unwrap(), &cand.native_lib, layers, 1, rows as u64)?) };
+            let mut future = Vec::new();
+            if cand.fp8_decode {
+                future.push(Demand::new(0, Category::Staging, "FP8 projection load staging",
+                    cuteafd_loader::shared::dense_read::STEP_BYTES as u64, Basis::Exact));
+            }
+            let draft = if mtp && !cand.shared_only {
+                qwen4::dual_draft_demands(catalog.context("Qwen MTP expert catalog")?, &cand.native_lib, rows as u64)?
+            } else { Vec::new() };
+            let draft_budget = usize::try_from(draft.iter().map(|demand| demand.bytes).sum::<u64>())?;
+            let mut draft_arenas = Vec::new();
+            if mtp && catalog.is_some_and(|catalog| catalog.exl3().is_some()) && experts.is_some() {
+                let (arena, shared) = experts.as_mut().unwrap().serial_draft(catalog.unwrap(), cand.device)?;
+                draft_arenas.push(arena);
+                future.extend(shared);
+            } else { future.extend(draft); }
+            if let Some(experts) = &mut experts { experts.remap_devices(&[cand.device])?; }
+            let host = host_owners(cand, cfg, layers, mtp, 1, sparks,
+                checkpoint.spark_input_is_bf16(), ple.map(|p| p.0), host_embedding)?;
+            let admission = inputs(cand, cfg, layers, mtp, manifest, ple, 0)?;
+            let mut placed_inputs = placement_inputs(cand, admission, sparks, (sample.free_bytes, sample.total_bytes), pending, context, host);
+            placed_inputs.experts = experts;
+            placed_inputs.onboard = cand.onboard.map(|setting| setting.resolve(layers)).unwrap_or_default();
+            placed_inputs.arenas = arenas.clone();
+            placed_inputs.expert_arenas = draft_arenas;
+            placed_inputs.preallocation = true;
+            placed_inputs.future = future;
+            // Two-phase local RTX vision: when `serving_encoder` names a coordinator GPU,
+            // price its exact weights, scratch, BLAS handle, and host media cache once
+            // through `QwenEncoders` before `ReadyVision::load` allocates CUDA memory.
+            if let Some(encoder) = cand.serving_encoder.as_ref()
+                .filter(|enc| matches!(enc.kind, cuteafd_loader::plan::encoder::EncoderKind::Rtx { .. }))
+            {
+                placed_inputs.encoders = cuteafd_loader::placement::families::qwen4::encoder::QwenEncoders {
+                    candidates: vec![encoder.clone()],
+                    media_cache: cand.planner_media_cache_bytes,
+                    spark_budgets: Vec::new(),
+                };
+                placed_inputs.loaded_weights = ResidentWeights::default();
+            } else {
+                placed_inputs.loaded_weights = cand.planner_media_weights.filter(|(gpu, _)| *gpu == cand.device)
+                    .map_or(ResidentWeights::default(), |(_, bytes)| bytes);
+            }
+            let (placement, solved) = qwen4::admitted(&placed_inputs)?;
+            let selected = placed_inputs.experts.as_ref()
+                .map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned())
+                .transpose()?;
+            Ok(Candidate {
+                sparks,
+                placement,
+                solved,
+                host: placed_inputs.host,
+                expert_arenas: placed_inputs.expert_arenas,
+                selected,
+                draft_budget,
+            })
+        },
+        |cand| &cand.solved,
+    )?;
+
+    let (placement, solved, sparks) = (chosen.placement, chosen.solved, chosen.sparks);
     cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4");
     if mtp {
         use cuteafd_loader::serving_capacity::qwen_cache_geometry;
-        let full = qwen_cache_geometry(cfg, layers, true, args.kv_format)?.ranks[0];
-        let target = qwen_cache_geometry(cfg, layers, false, args.kv_format)?.ranks[0];
+        let full = qwen_cache_geometry(cfg, layers, true, chosen_args.kv_format)?.ranks[0];
+        let target = qwen_cache_geometry(cfg, layers, false, chosen_args.kv_format)?.ranks[0];
         let pending = (full.active_state_per_sequence_bytes - target.active_state_per_sequence_bytes)
-            .checked_mul(args.slots as u64).context("Qwen MTP pending charge overflow")?;
-        let mut report = mtp_report(&[args.device], &solved, &inputs.expert_arenas)?;
+            .checked_mul(chosen_args.slots as u64).context("Qwen MTP pending charge overflow")?;
+        let mut report = mtp_report(&[chosen_args.device], &solved, &chosen.expert_arenas)?;
         report.arena_bytes[0] = report.arena_bytes[0].checked_add(pending).context("Qwen MTP report overflow")?;
         crate::shared::draft::report::publish(report);
     }
-    publish_reconciliation(args, &inventory.gpus, &solved, sparks)?;
+    publish_reconciliation(&chosen_args, &inventory.gpus, &solved, sparks)?;
     cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
     tracing::info!(pool_tokens = placement.pool_tokens,
         ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
         "Qwen shared solver admission before allocation");
-    let selected = inputs.experts.as_ref().map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned()).transpose()?;
-    Ok((usize::try_from(placement.pool_tokens)?, inputs.host,
-        ExpertAdmission { placement, candidate: selected, moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget }))
+    let pool = usize::try_from(placement.pool_tokens)?;
+    Ok((chosen_args, pool, chosen.host,
+        ExpertAdmission { placement, candidate: chosen.selected, moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget: chosen.draft_budget }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.
@@ -2102,7 +2140,8 @@ mod dual_push_tests {
             && err_all.contains("RTX_EXPERT_LAYERS"), "{err_all}");
         let err_zero = make_single(Onboard::Auto, 0).unwrap_err().to_string();
         assert!(err_zero.contains("unsupported prefill shape: 3 waves")
-            && err_zero.contains("PREFILL_WAVES=1"), "{err_zero}");
+            && err_zero.contains("add Spark expert ranks or set PREFILL_WAVES=1")
+            && !err_zero.contains("lower RTX_EXPERT_LAYERS"), "{err_zero}");
 
         // Dual-GPU shared admission (`dual_admitted`, matching `dual.rs`) enforces the exact same rule.
         let dual_arenas = cuteafd_loader::families::qwen4::weight_layout::dual_arenas(
@@ -2144,6 +2183,143 @@ mod dual_push_tests {
         let dual_err = make_dual(Onboard::Layers(cfg.layers), 2).unwrap_err().to_string();
         assert!(dual_err.contains("unsupported prefill shape: 3 waves")
             && dual_err.contains("all 4 routed layers are onboarded"), "{dual_err}");
+
+        // Review #3070 [IMPORTANT]: When remote Spark admission fails under Auto + peers + unset
+        // waves (with valid Spark memory policy), `admit_qwen_with_local_fallback` recovers cleanly
+        // to local 1 x 4096 (all layers onboarded); invalid SPARK_RESERVE fails closed; both failing
+        // preserves both reasons.
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Parse {
+            #[command(flatten)]
+            engine: super::EngineArgs,
+        }
+        let remote_args = Parse::try_parse_from([
+            "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--peers", "127.0.0.1:19441,127.0.0.1:19442",
+        ]).unwrap().engine;
+        let mut local_args = remote_args.clone();
+        local_args.peers = None;
+        local_args.local_experts = true;
+        let local_shape = PrefillShape { unit_rows: 4096, waves: 1 }.validate()?;
+        let make_single_local = || -> anyhow::Result<_> {
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1)?;
+            let inputs = q4::QwenInputs {
+                decode_graphs: true, target_pool: None, experts: Some(experts), onboard: Onboard::Auto,
+                arenas: arenas.clone(), expert_arenas: vec![], preallocation: true, future: vec![],
+                blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
+                loaded_weights: ResidentWeights::default(), resident_weight_limit: None,
+                spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16,
+                context: cuteafd_loader::placement::planner::Context::pinned(32_768),
+                admission: QwenAdmissionInputs {
+                    prefill_shape: Some(local_shape), cfg: &cfg, layers: cfg.layers, mtp: false,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8, manifest: None,
+                    prefill_rows: local_shape.slot_rows(), slots: 8, mark_bytes: 0, ple: None,
+                    future_expert_bytes: 0, headroom: cuteafd_loader::placement::reserve::gpu("qwen4"),
+                    decode_rows: 64,
+                },
+                capacity_bytes: cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES,
+                baseline: Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+                pending_code_bytes: 0, max_context: 32_768, requested_pool: Some(32_768),
+                spark_ranks: 0, host: q4::QwenHost::ample(&cfg, 1, 4096)?, encoders: Default::default(),
+            };
+            q4::admitted(&inputs)
+        };
+        let spark_caps = [128u64 << 30; 2];
+        let tight = cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(512 << 20), ..Default::default() };
+        tight.scoped(|| -> Result<()> {
+            let (chosen_args, (placed, _)) = super::super::admit_qwen_with_local_fallback(
+                remote_args.clone(), Some(local_args.clone()), &spark_caps,
+                |cand| {
+                    if cand.peers.is_some() {
+                        anyhow::bail!("spark0 capacity exceeded under tight SPARK_MEMORY_CAP")
+                    }
+                    make_single_local()
+                },
+                |(_, solved)| solved,
+            )?;
+            assert!(chosen_args.peers.is_none() && chosen_args.local_experts);
+            assert_eq!(placed.onboard_layers, cfg.layers);
+            let combined = super::super::admit_qwen_with_local_fallback::<(cuteafd_loader::placement::Placement, cuteafd_loader::placement::planner::ResolvedPlan), anyhow::Error>(
+                remote_args.clone(), Some(local_args.clone()), &spark_caps,
+                |cand| {
+                    if cand.peers.is_some() { anyhow::bail!("spark0 capacity exceeded") }
+                    else { anyhow::bail!("rtx0 capacity exceeded") }
+                },
+                |(_, solved)| solved,
+            ).unwrap_err().to_string();
+            assert!(combined.contains("spark0 capacity exceeded")
+                && combined.contains("local 1-wave fallback also failed: rtx0 capacity exceeded"), "{combined}");
+            Ok(())
+        })?;
+        // Invalid SPARK_RESERVE (200 GiB > 128 GiB) fails closed without falling back to local.
+        let invalid = cuteafd_core::memory_policy::MemoryPolicy { spark_reserve: Some(200 << 30), ..Default::default() };
+        invalid.scoped(|| {
+            let err = super::super::admit_qwen_with_local_fallback(
+                remote_args.clone(), Some(local_args.clone()), &spark_caps,
+                |cand| {
+                    if cand.peers.is_some() { anyhow::bail!("spark0 reserve exceeds capacity") }
+                    else { make_single_local() }
+                },
+                |(_, solved)| solved,
+            ).unwrap_err().to_string();
+            assert!(err.contains("spark0 reserve exceeds capacity")
+                && !err.contains("local 1-wave fallback"), "{err}");
+        });
+        Ok(())
+    }
+
+    /// Review #3070 [IMPORTANT] engine parity for Qwen4 MoE: a kit lacking the SM121 Spark role
+    /// fails `open_kit(true)`, and `resolve_moe_kit_with_local_fallback` recovers cleanly to
+    /// local 1 x 4096 when Auto + `--peers` + unset `--prefill-waves` (while explicit 3w refuses).
+    #[test]
+    fn qwen4_moe_engine_missing_spark_role_falls_back_local() -> Result<()> {
+        use clap::Parser;
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        #[derive(Parser)]
+        struct Parse {
+            #[command(flatten)]
+            engine: super::EngineArgs,
+        }
+        let hf: serde_json::Value = serde_json::from_str(
+            include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+        )?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let make_args = |extra: &[&str]| -> super::EngineArgs {
+            let mut argv = vec![
+                "test", "--snapshot", "/unused", "--native-lib", "/unused",
+                "--peers", "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444",
+            ];
+            argv.extend_from_slice(extra);
+            Parse::try_parse_from(argv).unwrap().engine
+        };
+
+        // Auto + peers + unset waves: missing SM121 Spark role falls back to local 1 x 4096.
+        let raw_auto = make_args(&[]);
+        let mut saw_calls = Vec::new();
+        let (chosen_args, chosen_plan, ()) = super::super::resolve_moe_kit_with_local_fallback(
+            &raw_auto, &cfg, MountMode::DirectMount, super::super::MoeStartupMode::Public,
+            true, true,
+            |require_spark| {
+                saw_calls.push(require_spark);
+                if require_spark { anyhow::bail!("missing SM121 Spark role table") } else { Ok(()) }
+            },
+        )?;
+        assert_eq!(saw_calls, vec![true, false]);
+        assert!(chosen_args.peers.is_none() && chosen_args.local_experts);
+        assert_eq!((chosen_plan.shape.sparks, chosen_plan.shape.prefill_waves, chosen_plan.shape.prefill_rows),
+            (0, 1, 4096));
+
+        // Explicit --prefill-waves 3 disables local fallback and refuses cleanly.
+        let raw_3w = make_args(&["--prefill-waves", "3"]);
+        let err = super::super::resolve_moe_kit_with_local_fallback(
+            &raw_3w, &cfg, MountMode::DirectMount, super::super::MoeStartupMode::Public,
+            true, false,
+            |require_spark| {
+                if require_spark { anyhow::bail!("missing SM121 Spark role table") } else { Ok(()) }
+            },
+        ).unwrap_err().to_string();
+        assert!(err.contains("missing SM121 Spark role table"), "{err}");
         Ok(())
     }
 

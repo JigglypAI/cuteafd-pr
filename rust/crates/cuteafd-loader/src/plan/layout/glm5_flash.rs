@@ -50,17 +50,24 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
     let original_options = options.clone();
     let remote_memory = layout_for_experts(report, model, input, options, exlr8,
         remote_world, physical_sparks, false, routed);
-    if !(report.placement_supported && report.solver_placement.is_some()) {
+    let remote_fits = layout_pass_fits(report, &remote_memory);
+    if !remote_fits && has_invalid_spark_policy(&original_options, physical_sparks) {
         return remote_memory;
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
     let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, exlr8,
         0, physical_sparks, false, routed);
-    if prefer_local_over_remote(&local_report, report, false) {
+    let local_fits = layout_pass_fits(&local_report, &local_memory);
+    if (!remote_fits && local_fits)
+        || (remote_fits && local_fits && prefer_local_over_remote(&local_report, report, false))
+    {
         *report = local_report;
         *options = local_options;
         return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        append_fallback_refusal_hints(report, &local_report);
     }
     remote_memory
 }
@@ -428,8 +435,13 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let hardware = EncoderHardware { v41: false,
             gpus: options.rtx_bytes[..ranks].iter().map(|&total| EncoderGpuBudget {
                 free_bytes: total.saturating_sub(crate::placement::reserve::gpu("glm5_flash")), kv_target_bytes: 0 }).collect(),
-            sparks: (0..physical_sparks).map(|rank| EncoderSparkBudget { rank, host: format!("spark{rank}"),
-                idle: false, expert_bytes: 0, free_bytes: options.spark_capacity(rank) }).collect() };
+            sparks: (0..physical_sparks).map(|rank| {
+                let physical = options.spark_capacity(rank);
+                let free_bytes = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
+                    .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
+                EncoderSparkBudget { rank, host: format!("spark{rank}"),
+                    idle: false, expert_bytes: 0, free_bytes }
+            }).collect() };
         process.encoders = encoder::candidates(&EncoderRequest { mode: report.vision, weights, scratch,
             copies: options.vision_replicas }, &hardware);
         process.physical_sparks = process.encoders.iter().flat_map(|encoder| encoder.spark_ranks())
@@ -574,7 +586,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let routed = model.spec().moe_layers().max(1);
         let remaining = total.saturating_sub(total / routed as u64 * working.rtx_layers.len() as u64);
         for rank in 0..working.spark_ranks {
-            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: options.spark_capacity(rank), worker_budget_bytes: options.spark_capacity(rank),
+            let physical = options.spark_capacity(rank);
+            let effective = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
+                .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: effective, worker_budget_bytes: effective,
                 kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact),
                     Item::new(Category::Runtime, "context+modules", "", 512 * MIB, Basis::Calibrated)] };
             let io = model.spec().moe.as_ref()
