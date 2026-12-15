@@ -211,9 +211,23 @@ release_load_config "$config"
 # details. Disabling tracing prevents Bash from exposing the captured stderr.
 wip_config_scopes() (
   { set +x; } 2>/dev/null
-  local error reason status=0
+  local error reason status=0 scope_spark_count="$SPARK_COUNT"
+  local -a scope_sets=()
+  # When the caller (e.g. wip-cards.py) already derived every Spark-dependent
+  # scope from its cards, the staging config's SPARK_COUNT is the target host
+  # union, not a serving TP world; derive family/checkpoint scopes at count 0
+  # so a valid multi-card host union never fails single-config TP validation
+  # or adds unintended Spark-world variables (such as LING3_SPARK_WORLD).
+  if [[ -v CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES \
+     && -v CUTEAFD_WIP_EXPERT_FAMILIES \
+     && -v CUTEAFD_WIP_GENERIC_SPARK_COUNTS \
+     && -v CUTEAFD_WIP_SPARK_TP_ROLES ]]; then
+    scope_spark_count=0
+    scope_sets+=(--set "ERGO_SPARK_EXL3=")
+  fi
   { error="$(python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
-    --set "SPARK_COUNT=$SPARK_COUNT" --set "RTX_GPUS=$RTX_GPUS" 2>&1 >&3)"; } 3>&1 || status=$?
+    --set "SPARK_COUNT=$scope_spark_count" --set "RTX_GPUS=$RTX_GPUS" \
+    ${scope_sets[@]+"${scope_sets[@]}"} 2>&1 >&3)"; } 3>&1 || status=$?
   ((status != 0)) || return 0
   case "${error##*$'\n'}" in
     "WIP AOT: CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run"|\
@@ -231,10 +245,85 @@ wip_config_scopes() (
       reason="FAMILY in the build config does not match checkpoint metadata" ;;
     "WIP AOT: cannot derive WIP AOT family for "*": checkpoint config.json is missing; download its metadata or set FAMILY in the build config")
       reason="checkpoint config.json is missing; download its metadata or set FAMILY in the build config" ;;
+    "WIP AOT: cannot derive WIP AOT expert format for "*)
+      reason="cannot derive expert format; download checkpoint config.json with supported quantization metadata" ;;
+    "WIP AOT: unsupported checkpoint quantization_config:"*)
+      reason="unsupported checkpoint quantization_config in checkpoint metadata" ;;
     "WIP AOT: cannot derive WIP AOT EXL3 codebook for "*)
       reason="cannot derive the EXL3 codebook; check checkpoint metadata and index" ;;
+    "WIP AOT: EXPERT_CODEBOOK override is not supported for "*)
+      reason="EXPERT_CODEBOOK override is not supported; EXL3 codebook is derived from checkpoint tensor inventory" ;;
+    "WIP AOT: unsupported routed EXL3 codebook marker in "*)
+      reason="unsupported routed EXL3 codebook marker in checkpoint metadata" ;;
+    "WIP AOT: mixed routed EXL3 codebooks "*)
+      reason="mixed routed EXL3 codebooks in checkpoint metadata" ;;
+    "WIP AOT: incomplete routed EXL3 codebook markers in "*)
+      reason="incomplete routed EXL3 codebook markers in checkpoint metadata" ;;
+    "WIP AOT: routed EXL3 FITQ experts run on GLM 5.3 Flash and Qwen4 MoE only"*)
+      reason="routed EXL3 FITQ experts run on GLM 5.3 Flash and Qwen4 MoE only" ;;
+    "WIP AOT: Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not "*)
+      reason="Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=$scope_spark_count)" ;;
+    "WIP AOT: Qwen4 MoE MC "*" experts have no Spark layout yet"*)
+      reason="Qwen4 MoE MC routed experts have no Spark layout yet for this package (use SPARK_COUNT=0)" ;;
+    "WIP AOT: cannot derive Qwen4 MoE EXL3 width for "*": checkpoint config.json is missing; download its metadata")
+      reason="cannot derive Qwen4 MoE EXL3 width: checkpoint config.json is missing; download its metadata" ;;
+    "WIP AOT: Qwen4 MoE MC EXL3 experts are K2, K3 or K4, not bits="*)
+      reason="Qwen4 MoE MC EXL3 experts must be K2, K3 or K4" ;;
+    "WIP AOT: cannot tell the FITQ K2/K3 code of "*": quantize_config.json is missing; download the checkpoint's metadata")
+      reason="cannot tell the FITQ K2/K3 code: quantize_config.json is missing; download the checkpoint's metadata" ;;
+    "WIP AOT: Qwen4 MoE MC routed experts must all store one FITQ Q pair"*)
+      reason="Qwen4 MoE MC routed experts must all store one FITQ Q pair (fitq_q3k2/fitq_q3k3 or fitq_q2k2/fitq_q2k3)" ;;
+    "WIP AOT: dense Qwen has no Spark layout or dense-FFN offboarding")
+      reason="dense Qwen has no Spark layout or dense-FFN offboarding" ;;
+    "WIP AOT: dense Qwen WIP AOT scopes require checkpoint config.json")
+      reason="dense Qwen WIP AOT scopes require checkpoint config.json" ;;
+    "WIP AOT: dense Qwen WIP AOT scopes require qwen3_5 checkpoint geometry")
+      reason="dense Qwen WIP AOT scopes require qwen3_5 checkpoint geometry" ;;
+    "WIP AOT: unsupported dense Qwen WIP AOT checkpoint geometry "*)
+      reason="unsupported dense Qwen WIP AOT checkpoint geometry" ;;
+    "WIP AOT: LFM3 is RTX-only and has no Spark layout")
+      reason="LFM3 is RTX-only and has no Spark layout" ;;
+    "WIP AOT: invalid Spark TP "*)
+      reason="invalid Spark TP count (got SPARK_COUNT=$scope_spark_count)" ;;
+    "WIP AOT: one WIP slot packages Ling class banks for one Spark count"*)
+      reason="one WIP slot packages Ling class banks for one Spark count; build a slot per count" ;;
+    "WIP AOT: ERGO_SPARK_EXL3 must be rank or grouped"*)
+      reason="ERGO_SPARK_EXL3 must be rank or grouped" ;;
+    "WIP AOT: ERGO_SPARK_EXL3=grouped requires an EXL3 Ergo checkpoint")
+      reason="ERGO_SPARK_EXL3=grouped requires an EXL3 Ergo checkpoint" ;;
+    "WIP AOT: ERGO_SPARK_EXL3=grouped qualifies TP6 only"*)
+      reason="ERGO_SPARK_EXL3=grouped qualifies TP6 only (got SPARK_COUNT=$scope_spark_count)" ;;
+    "WIP AOT: hy4_flash routed EXL3 checkpoints ship MUL1 only")
+      reason="hy4_flash routed EXL3 checkpoints ship MUL1 only" ;;
+    "WIP AOT: hy4 routed EXL3 checkpoints ship MUL1 only")
+      reason="hy4 routed EXL3 checkpoints ship MUL1 only" ;;
+    "WIP AOT: ernie55_flash target AOT requires published EXL3 K4 expert metadata")
+      reason="ernie55_flash target AOT requires published EXL3 K4 expert metadata" ;;
+    "WIP AOT: ernie55_flash target routed EXL3 checkpoints ship MUL1 only")
+      reason="ernie55_flash target routed EXL3 checkpoints ship MUL1 only" ;;
+    "WIP AOT: MiMo V2 ("*") routed EXL3 AOT scopes are not supported")
+      reason="MiMo V2 routed EXL3 AOT scopes are not supported" ;;
+    "WIP AOT: EXLR8_MANIFEST must be a published name, not a path"|\
+    "WIP AOT: native EXLR8 v4 Kimi requires CORE_VIEW=original"|\
+    "WIP AOT: native EXLR8 v4 Kimi cannot also carry cuteafd-mc.json"|\
+    "WIP AOT: native EXLR8 v4 Kimi requires EXLR8_MANIFEST=<name>"|\
+    "WIP AOT: EXLR8_MANIFEST requires a native EXLR8 v4 Kimi checkpoint"|\
+    "WIP AOT: Kimi PMUL requires its MC feature and typed EXLR8-v4 config without a v2 manifest"|\
+    "WIP AOT: unsupported required feature in Kimi PMUL MC"|\
+    "WIP AOT: unknown Kimi PMUL core view"|\
+    "WIP AOT: Kimi PMUL MC config digest mismatch"|\
+    "WIP AOT: missing Kimi PMUL routed codec"|\
+    "WIP AOT: invalid Kimi PMUL routed codec declaration")
+      reason="${error##*$'\n'}"
+      reason="${reason#WIP AOT: }" ;;
+    "WIP AOT: missing EXLR8 v4 manifest: "*)
+      reason="missing EXLR8 v4 manifest in checkpoint" ;;
+    "WIP AOT: invalid EXLR8 v4 Kimi manifest: "*)
+      reason="invalid EXLR8 v4 Kimi manifest in checkpoint" ;;
     "WIP AOT: cannot seal coordinator slot for "*)
       reason="cannot seal coordinator slot; check the program manifest and required AOT exports" ;;
+    "WIP AOT: cannot seal Spark expert slot for "*)
+      reason="cannot seal Spark expert slot; check the program manifest and required AOT exports" ;;
     "WIP AOT: [Errno "*)
       reason="could not read config or checkpoint metadata; check paths and permissions" ;;
     *)
@@ -258,6 +347,8 @@ while IFS='=' read -r key value; do
   export "$key"
   wip_scope_summary+=("$key=${!key}")
 done <<<"$wip_scopes"
+[[ "${CUTEAFD_WIP_REQUIRES_PMUL:-}" != 1 || -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]] ||
+  release_die "Kimi EXLR8-v4 K1.5 needs CUTEAFD_PMUL_AOT_ROOT for the native role exports"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" ;; esac
 # Re-read after scope resolution, which derives it for families whose cards need

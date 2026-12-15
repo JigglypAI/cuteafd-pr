@@ -5994,17 +5994,15 @@ def auto_name_capable(revision, source=None):
 
 def staging_hosts(union, seed, separate):
     """The Spark hosts a staging config lists. With a separate seed (WIP_SEED_HOST)
-    they are only the serving union, filled to six when its size is not a rank count
-    config validation admits (2/3/4/6), preferring a pool-Spark seed as filler; a seed
-    outside the pool (kakapo) is never named. A legacy wip.sh builds on SPARK_0_HOST,
-    so there the seed leads."""
+    they are only the serving union (release-common.sh admits every SPARK_COUNT in
+    0..8 since 20ea95c919); a seed outside the pool (kakapo) is never named. A
+    legacy wip.sh builds on SPARK_0_HOST, so there the seed leads and unsupported
+    rank counts are filled to six for pre-20ea95c919 config validation (2/3/4/6)."""
     if separate:
-        hosts = [h for h in HOSTS if h in union]
-        spare = [*([seed] if seed in HOSTS and seed not in hosts else []), *(h for h in HOSTS if h not in hosts and h != seed)]
-    else:
-        hosts = [seed, *[h for h in HOSTS if h in union and h != seed]]
-        spare = [h for h in HOSTS if h not in hosts]
-    # Config validation admits 2/3/4/6 ranks, not arbitrary staging unions.
+        return [h for h in HOSTS if h in union]
+    hosts = [seed, *[h for h in HOSTS if h in union and h != seed]]
+    spare = [h for h in HOSTS if h not in hosts]
+    # Legacy config validation admitted 2/3/4/6 ranks, not arbitrary staging unions.
     return hosts if len(hosts) in (2, 3, 4, 6) else hosts + spare[:6 - len(hosts)]
 
 
@@ -6835,17 +6833,20 @@ def build_arms(
             shown = f"auto: {seed} or least loaded of {','.join(seed_candidates)}" if requested == 'auto' and arm['seed_separate'] else seed
             print(f"# build seed {name}: {shown} ({via}); Spark targets ({len(hosts)}): {','.join(hosts)}")
         build_config = state / ('build-' + name + '.config')
-        # A staging config: the first card's model and its --set/--arm-set
-        # overrides, the union of Spark hosts, and no serving topology. Export
-        # scopes (TP counts, families, audio) come from every card through
-        # build_scopes, never from how many hosts receive the slot.
-        values = dict(cards[0]['resolved_values']) if 'resolved_values' in cards[0] else {**config(cards[0]['config']), **cards[0].get('set', {})}
+        # A staging config: a matching Spark card's model and --set/--arm-set
+        # overrides when staging Sparks (else the first card's), the union of
+        # Spark hosts, and no serving topology. Export scopes (TP counts,
+        # families, audio) come from every card through build_scopes, never
+        # from how many hosts receive the slot.
+        first_values = dict(cards[0]['resolved_values']) if 'resolved_values' in cards[0] else {**config(cards[0]['config']), **cards[0].get('set', {})}
+        staging_card = next((c for c in spark_cards if len(c.get('sparks', [])) == len(hosts)), spark_cards[0]) if build_role == 'both' else cards[0]
+        values = dict(staging_card['resolved_values']) if 'resolved_values' in staging_card else {**config(staging_card['config']), **staging_card.get('set', {})}
         for key in list(values):
             if key in BUILD_DROP or re.fullmatch(r'SPARK_[0-7]_(HOST|LANE_A|LANE_B)', key):
                 del values[key]
-        # The staging container binds to the card's primary coordinator GPU
+        # The staging container binds to the first card's primary coordinator GPU
         # (default 1), so a build can stay off a GPU another session holds.
-        gpu = values.get('COORDINATOR_GPUS', '1').split(',')[0]
+        gpu = first_values.get('COORDINATOR_GPUS', '1').split(',')[0]
         if gpu not in ('0', '1'):
             raise ValueError(f'staging COORDINATOR_GPUS must start with GPU 0 or 1, got {gpu}')
         values.update(SPARK_COUNT=str(len(hosts)), COORDINATOR_GPUS=gpu, RTX_GPUS='1')
