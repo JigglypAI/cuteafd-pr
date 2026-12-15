@@ -860,6 +860,9 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
+    # FITQ t2p5 and the coordinator's Q pairs run the cooperative kernel only (#631, #796).
+    cooperative_only = (hasattr(package, "fitq_cooperative_only")
+                        and package.fitq_cooperative_only(codebook, bits, role))
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -881,7 +884,8 @@ def _export_exl3(extra, output, compute=None):
             options["hidden"] = package.GEOMETRIES[geometry][0]
             if package.activation(geometry) != "silu":
                 options["activation"] = package.activation(geometry)
-            block = package.route_block(geometry, rows, *_policy_role_args(package.route_block, role))
+            block = (package.fitq_t2p5_route_block(geometry, rows, role) if cooperative_only else
+                     package.route_block(geometry, rows, *_policy_role_args(package.route_block, role)))
             # A baseline package that predates the measured-tier gate only has
             # the width/capacity predicate; keep its exports loadable.
             compact_ws = compact and len(bits) == 2 and (
@@ -893,7 +897,7 @@ def _export_exl3(extra, output, compute=None):
             ws_tiers = getattr(package, "WS_TIER_PAIRS", None)
             eligible = ((geometry, bits) in ws_tiers if ws_tiers is not None
                         else geometry != "kimik3" or bits == (2, 3))
-            ws = compact_ws or (len(bits) == 2 and tile is None
+            ws = compact_ws or (len(bits) == 2 and tile is None and not cooperative_only
                                 and (role != "coordinator" or eligible)
                                 and package.warp_specialized(geometry, role, width, rows))
             if ws:
@@ -937,6 +941,12 @@ def _export_exl3(extra, output, compute=None):
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
+            if "--fitq-q-a8" in extra and role == "coordinator" and rows > 128:
+                # The Q pair's INT8 prefill siblings (#830), exactly as package_exl3_aot.py exports them.
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                       dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
+                       swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
+                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True)
             # FITQ WS A8 prefill siblings (#491), exactly as package_exl3_aot.py exports them;
             # a baseline package that predates them has no selector.
             a8 = getattr(package, "fitq_ws_a8_export", None)

@@ -58,7 +58,7 @@ def test_dense_union_and_package_owners():
     assert not dense.shared_codebooks(families[:-1]).get(("glm_q_b_tp2", 8))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     k23 = "exl3/exl3-qwen4moe-k23"
-    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45", "k45-mul1", "k46-fitq")}
+    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45", "k45-mul1", "k46-fitq", "k23q3-fitq")}
     if k23 in assigned:
         packages.update({k23, k23 + "-fitq", k23 + "-mul1"})
     assert len(assigned) == 27 + len(packages)

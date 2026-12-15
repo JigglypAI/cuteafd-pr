@@ -2506,6 +2506,46 @@ def test_v4_placement_inputs_export_native_expert_segments():
     assert len(exl3) == 1 and exl3[0][1] == "package_exl3_aot.py"
 
 
+@pytest.mark.parametrize("job", ["exl3/exl3-qwen4moe-k23q3-fitq", "exl3/exl3-qwen4moe-k46-fitq"])
+def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, job):
+    # The placement worker compiles what package_exl3_aot.py ships: the Q pair's cooperative A16
+    # programs with their INT8 prefill siblings (#830, #875), and the K4/K6 pair.
+    extra, = [extra for name, _, extra in json.loads(
+        (ROOT / "scripts/build/placement-jobs.json").read_text())["all"] if name == job]
+    package = compare_sm.load_file("test_fitq_q_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+    monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
+    recorded = []
+    monkeypatch.setattr(compare_sm, "recorded_construction",
+                        lambda fn, target, width, experts, rows, bits, mode, topk, dtype, **options: recorded.append(
+                            (width, experts, rows, topk, dtype, tuple(bits), options)))
+    compare_sm._export_exl3(extra, tmp_path, (12, 0))
+
+    class Captured(Exception):
+        pass
+
+    shipped = []
+
+    def capture(payloads, jobs):
+        shipped.extend(payloads)
+        raise Captured
+
+    monkeypatch.setattr(package, "compile_variants", capture)
+    value = lambda flag: extra[extra.index(flag) + 1]
+    bits = [int(bit) for bit in value("--bits").split(",")]
+    with pytest.raises(Captured):
+        package.build(SimpleNamespace(
+            geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
+            capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            output=tmp_path / "package", build_dir=tmp_path / "build"))
+    key = lambda entry: json.dumps(entry, sort_keys=True)
+    expected = {key([width, experts, rows, topk, dtype, bits, options])
+                for _, _, _, width, experts, rows, topk, dtype, options in shipped}
+    exported = {key([*head, list(tiers), {k: v for k, v in options.items() if k != "compile_only"}])
+                for *head, tiers, options in recorded}
+    assert exported == expected
+
+
 def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     """_export_exl3 accepts --codebook fitq matching package_exl3_aot (no wire_input, no decode variants)."""
     supported, _ = compare_sm.sparkinfer_supports_routed_fitq(ROOT)

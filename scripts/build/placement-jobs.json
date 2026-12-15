@@ -374,6 +374,23 @@
    ]
   ],
   [
+   "exl3/exl3-qwen4moe-k23q3-fitq",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "qwen4moe",
+    "--bits",
+    "1032,1033",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "fitq",
+    "--fitq-q-a8"
+   ]
+  ],
+  [
    "exl3/exl3-qwen4moe-k45",
    "package_exl3_aot.py",
    [

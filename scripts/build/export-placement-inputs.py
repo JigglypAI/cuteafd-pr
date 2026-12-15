@@ -172,6 +172,9 @@ def export_jobs(ernie55f_target=False):
     # GLM 5.3 Flash MC-FITQ routed experts (t4/t6 tiers): no live card yet. Needs a
     # SparkInfer pin with routed FITQ (require_routed_fitq), i.e. pin bump #2 or later.
     experts.add("glmf:exl3-k46-fitq")
+    # Both Qwen4 MoE FITQ K2/K3 packages, the SyAv pair and the Q3 pair (FITQp, #830), whichever
+    # of them the example configs name.
+    experts.update(("qwen4moe:exl3-k23-fitq", "qwen4moe:exl3-k23q3-fitq"))
     geometries = [*compare.GEOMETRIES, "kimik3", "kimik31", "muse", "muse2", "ml4", "hy4f", "hy4f2",
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
@@ -190,10 +193,13 @@ def export_jobs(ernie55f_target=False):
             # exl3-k<bits>[-mul1|-fitq]: the routed-expert codebook package suffix.
             codebook = next((c for c in ("mul1", "fitq") if kind.endswith(f"-{c}")), None)
             bits = kind.removesuffix(f"-{codebook}").removeprefix("exl3-k")
+            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake).
+            q3 = kind == "exl3-k23q3-fitq"
+            tiers = ["1032", "1033"] if q3 else list(bits)
             suffix = f"-{codebook}" if codebook else ""
-            codebook_args = ["--codebook", codebook] if codebook else []
+            codebook_args = ["--codebook", codebook, *(["--fitq-q-a8"] if q3 else [])] if codebook else []
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
-                "--geometry", family, "--bits", ",".join(bits), "--capacities",
+                "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,
                 "--role", "coordinator", *codebook_args]))
         elif kind in ("fp8", "bf16"):
