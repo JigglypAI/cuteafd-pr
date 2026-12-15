@@ -59,6 +59,10 @@ pub(super) const DENSE_SLOT: usize = Slots::OUTPUT;
 /// to spare) so that neither the attention before it nor the attention after
 /// it pushes first into a plane the peer has just read.
 pub(super) const ROUTED_SLOTS: [usize; 2] = [Slots::VHA, Slots::LATENT];
+/// Off-home prefill shared-expert meet on Spark layers (`#842`): uses OUTPUT
+/// (`rows * 4096 * 4`) so the home rank's trailing read on OUTPUT never blocks
+/// the next wave's HCA VHA meet on rank 1.
+pub(super) const REMOTE_ROUTE_OFF_HOME_SLOT: usize = Slots::OUTPUT;
 
 /// One section's exchange operations, in each rank's stream order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +75,14 @@ const HCA_OPS: &[Op] = &[
     Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
     Push(ATTENTION_SLOTS[1]), Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]),
 ];
+const HCA_OFF_HOME_LEAD_OPS: &[Op] = &[
+    Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
+    Push(ATTENTION_SLOTS[1]), Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]),
+];
+const HCA_OFF_HOME_PEER_OPS: &[Op] = &[
+    Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
+    Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]), Push(ATTENTION_SLOTS[1]),
+];
 const MLA_OWNER_OPS: &[Op] = &[Push(ATTENTION_SLOTS[1])];
 const MLA_PEER_OPS: &[Op] = &[Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1])];
 const DENSE_OPS: &[Op] = &[Push(DENSE_SLOT), Wait(DENSE_SLOT), Read(DENSE_SLOT)];
@@ -80,6 +92,12 @@ const ROUTED_OPS: &[Op] = &[
 ];
 
 const REMOTE_ROUTE_OPS: &[Op] = &[Push(ROUTED_SLOTS[0]), Wait(ROUTED_SLOTS[0]), Read(ROUTED_SLOTS[0])];
+const REMOTE_ROUTE_OFF_HOME_LEAD_OPS: &[Op] = &[
+    Push(REMOTE_ROUTE_OFF_HOME_SLOT), Wait(REMOTE_ROUTE_OFF_HOME_SLOT), Read(REMOTE_ROUTE_OFF_HOME_SLOT),
+];
+const REMOTE_ROUTE_OFF_HOME_PEER_OPS: &[Op] = &[
+    Wait(REMOTE_ROUTE_OFF_HOME_SLOT), Read(REMOTE_ROUTE_OFF_HOME_SLOT), Push(REMOTE_ROUTE_OFF_HOME_SLOT),
+];
 const REMOTE_LEAD_OPS: &[Op] = &[Push(ROUTED_SLOTS[1])];
 const REMOTE_PEER_OPS: &[Op] = &[Wait(ROUTED_SLOTS[1]), Read(ROUTED_SLOTS[1])];
 
@@ -88,6 +106,9 @@ impl Shape {
     pub const BEGIN: Self = Self { ranks: [BEGIN_OPS; 2] };
     /// `ordinary_attention` on an HCA layer: two F32 meets.
     pub const HCA: Self = Self { ranks: [HCA_OPS; 2] };
+    /// `ordinary_attention` on an HCA Spark layer in prefill (`#842`): two-way F32 VHA meet,
+    /// then off-home `o_proj` addition on rank 1 returning one BF16 delta to rank 0.
+    pub const HCA_OFF_HOME: Self = Self { ranks: [HCA_OFF_HOME_LEAD_OPS, HCA_OFF_HOME_PEER_OPS] };
     /// `ordinary_local_ffn` on the pair.
     pub const DENSE: Self = Self { ranks: [DENSE_OPS; 2] };
     /// `ordinary_resident_pair_ffn`: shared meet, then latent meet.
@@ -95,6 +116,11 @@ impl Shape {
 
     /// Remote routed FFN shared meet and separate full latent broadcast.
     pub const REMOTE_ROUTE: Self = Self { ranks: [REMOTE_ROUTE_OPS; 2] };
+    /// Off-home prefill shared-expert meet on Spark layers (`#842`): rank 0 pushes its FP32
+    /// half on OUTPUT, rank 1 adds and egresses to BF16, and returns the BF16 sum to rank 0.
+    pub const REMOTE_ROUTE_OFF_HOME: Self = Self {
+        ranks: [REMOTE_ROUTE_OFF_HOME_LEAD_OPS, REMOTE_ROUTE_OFF_HOME_PEER_OPS],
+    };
     pub const REMOTE_LAND: Self = Self { ranks: [REMOTE_LEAD_OPS, REMOTE_PEER_OPS] };
 
     /// `ordinary_attention` on an MLA layer: only the owner publishes its
@@ -327,7 +353,11 @@ mod tests {
     #[test]
     fn every_pair_section_shape_is_matched() -> Result<()> {
         let cfg = cfg()?;
-        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::REMOTE_ROUTE, Shape::REMOTE_LAND, Shape::mla(0)?, Shape::mla(1)?] {
+        for shape in [
+            Shape::BEGIN, Shape::HCA, Shape::HCA_OFF_HOME, Shape::DENSE, Shape::ROUTED,
+            Shape::REMOTE_ROUTE, Shape::REMOTE_ROUTE_OFF_HOME, Shape::REMOTE_LAND,
+            Shape::mla(0)?, Shape::mla(1)?,
+        ] {
             shape.validate()?;
         }
         assert!(Shape::mla(2).is_err());
@@ -424,6 +454,66 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn off_home_spark_prefill_receive_planes_are_ordered_and_avoid_hca_fences() -> Result<()> {
+        let cfg = cfg()?;
+        for resident in [0, 7, 19, 42] {
+            let routes = (0..cfg.layers).map(|layer| if layer <= resident {
+                FfnRoute::Local
+            } else { FfnRoute::Spark }).collect::<Vec<_>>();
+            for (span, rows, waves) in [(128, 128, 1), (8192, 2752, 3), (8192, 1408, 3), (8192, 128, 4)] {
+                let units = sequence_units(span, rows, waves, cfg.layers)?;
+                let steps = prefill_schedule(&routes, &units, waves)?;
+                let sections = steps.iter().filter_map(|step| match *step {
+                    Step::Begin { .. } => Some(Ok(Some(Shape::BEGIN))),
+                    Step::Attention { layer, .. } => Some(match cfg.mla_owner(layer, 2) {
+                        Some(owner) => Shape::mla(owner).map(Some),
+                        None if routes[layer] == FfnRoute::Spark => Ok(Some(Shape::HCA_OFF_HOME)),
+                        None => Ok(Some(Shape::HCA)),
+                    }),
+                    Step::Local { layer, .. } => Some(Ok(Some(ffn(&cfg, layer)))),
+                    Step::Send { .. } => Some(Ok(Some(Shape::REMOTE_ROUTE_OFF_HOME))),
+                    Step::Land { .. } => Some(Ok(Some(Shape::REMOTE_LAND))),
+                    _ => None,
+                }).collect::<Result<Vec<_>>>()?;
+                let mut ledger = Ledger::new();
+                let (events, off_home_fences) = with_ledger(&mut ledger, sections)?;
+                assert!(hazards(&events).is_empty(), "off-home resident {resident}, rows {rows}, waves {waves}");
+                // Also test transition from off-home prefill straight into decode (two-way REMOTE_ROUTE/HCA).
+                let mut decode = vec![Some(Shape::BEGIN)];
+                for layer in 0..cfg.layers {
+                    decode.push(Some(attention(&cfg, layer)?));
+                    if routes[layer] == FfnRoute::Spark {
+                        decode.push(Some(Shape::REMOTE_ROUTE));
+                        decode.push(Some(Shape::REMOTE_LAND));
+                    } else {
+                        decode.push(Some(ffn(&cfg, layer)));
+                    }
+                }
+                let (decode_events, _) = with_ledger(&mut ledger, decode)?;
+                let mut combined = events;
+                combined.extend(decode_events);
+                assert!(hazards(&combined).is_empty(), "prefill->decode resident {resident}, rows {rows}, waves {waves}");
+                if resident == 0 && span == 8192 {
+                    // Using OUTPUT for off-home shared meet avoids the per-layer VHA fence into HCA.
+                    let two_way = steps.iter().filter_map(|step| match *step {
+                        Step::Begin { .. } => Some(Ok(Some(Shape::BEGIN))),
+                        Step::Attention { layer, .. } => Some(attention(&cfg, layer).map(Some)),
+                        Step::Local { layer, .. } => Some(Ok(Some(ffn(&cfg, layer)))),
+                        Step::Send { .. } => Some(Ok(Some(Shape::REMOTE_ROUTE))),
+                        Step::Land { .. } => Some(Ok(Some(Shape::REMOTE_LAND))),
+                        _ => None,
+                    }).collect::<Result<Vec<_>>>()?;
+                    let mut baseline = Ledger::new();
+                    let (_, two_way_fences) = with_ledger(&mut baseline, two_way)?;
+                    assert!(off_home_fences < two_way_fences,
+                        "expected fewer fences off-home ({off_home_fences}) than two-way ({two_way_fences})");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The body of `function` in `source`: a method ends at its indented
     /// closing brace, a free function at the first column.
     fn body<'s>(source: &'s str, function: &str) -> &'s str {
@@ -455,13 +545,15 @@ mod tests {
         in_order(body(executor, "fn begin_resident_tokens("), &["self.exchange.push(rank, slot,",
             "self.exchange.wait(rank, slot)?", "self.exchange.recv(rank, slot)?", "join_embedding_halves("]);
         in_order(body(executor, "unsafe fn attention_resident_mode("), &["self.enter(match cfg.mla_owner(layer, 2) {",
-            "Some(owner) => receive::Shape::mla(owner)?", "None => receive::Shape::HCA",
-            "let ranks = [", "receive::ATTENTION_SLOTS"]);
+            "Some(owner) => receive::Shape::mla(owner)?", "None if off_home.is_some() => receive::Shape::HCA_OFF_HOME",
+            "None => receive::Shape::HCA", "let ranks = [", "receive::ATTENTION_SLOTS"]);
         in_order(body(executor, "unsafe fn ffn_resident("), &[
             "self.enter(if layer < cfg.first_dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?",
             "let ranks = [", "receive::DENSE_SLOT", "receive::ROUTED_SLOTS"]);
         in_order(body(executor, "unsafe fn send_remote("), &[
-            "self.enter(receive::Shape::REMOTE_ROUTE)?", "let ranks = [", "ordinary_pair_shared_ffn", "receive::ROUTED_SLOTS[0]"]);
+            "receive::Shape::REMOTE_ROUTE_OFF_HOME", "receive::Shape::REMOTE_ROUTE",
+            "let ranks = [", "receive::REMOTE_ROUTE_OFF_HOME_SLOT", "receive::ROUTED_SLOTS[0]",
+            "ordinary_pair_shared_ffn"]);
         in_order(body(executor, "unsafe fn land_remote("), &[
             "self.enter(receive::Shape::REMOTE_LAND)?", "let ranks = [", "self.exchange.push(0", "self.exchange.wait(1", "self.exchange.recv(1"]);
         // The modeled sections name planes only through the ledger's constants.

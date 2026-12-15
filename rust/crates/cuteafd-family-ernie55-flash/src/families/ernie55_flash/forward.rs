@@ -1035,7 +1035,7 @@ pub unsafe fn ordinary_attention(
     ranks: &[OrdinaryRank<'_, '_, '_>],
     exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
 ) -> Result<()> {
-    unsafe { attention_with_commits(cfg, layer, batch, ranks, exchange, None) }
+    unsafe { attention_with_commits(cfg, layer, batch, ranks, exchange, None, None) }
 }
 
 /// # Safety
@@ -1046,6 +1046,7 @@ pub(super) unsafe fn attention_with_commits(
     batch: &HcaBatch, ranks: &[OrdinaryRank<'_, '_, '_>],
     exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
     mut deferred: Option<&mut [&mut super::deferred::DeferredHca<'_>]>,
+    off_home: Option<usize>,
 ) -> Result<()> {
     ensure!(deferred.as_ref().is_none_or(|d| d.len() == ranks.len()), "ERNIE deferred rank count");
     let rows = batch.positions.len();
@@ -1122,11 +1123,16 @@ pub(super) unsafe fn attention_with_commits(
                 meet.sum(peer, vha_slot, rows * 16 * 512,
                     [a.b("vha_partial")?, b.b("vha_partial")?], [a.b("vha_sum")?, b.b("vha_sum")?])?;
                 for r in ranks { r.hca_finish(layer, rows, r.b("vha_sum")?, r.b("partial")?)?; }
-                meet.sum(peer, output_slot, rows * 4096,
-                    [a.b("partial")?, b.b("partial")?], [a.b("sum")?, b.b("sum")?])?;
-                for r in ranks {
-                    r.forward.weights.egress(&format!("model.layers.{layer}.self_attn.o_proj"), rows,
-                        r.b("sum")?, r.b("delta")?, r.section.stream())?;
+                let o_stem = format!("model.layers.{layer}.self_attn.o_proj");
+                if let Some(home) = off_home {
+                    meet.sum_egress_off_home(peer, output_slot, rows, home, &o_stem, ranks, "partial", "sum", "delta")?;
+                } else {
+                    meet.sum(peer, output_slot, rows * 4096,
+                        [a.b("partial")?, b.b("partial")?], [a.b("sum")?, b.b("sum")?])?;
+                    for r in ranks {
+                        r.forward.weights.egress(&o_stem, rows,
+                            r.b("sum")?, r.b("delta")?, r.section.stream())?;
+                    }
                 }
             }
         }
@@ -1241,17 +1247,68 @@ pub unsafe fn ordinary_resident_pair_ffn(
 /// The complete shared output remains in each in-flight slot until land.
 pub(super) unsafe fn ordinary_pair_shared_ffn(layer: usize, rows: usize,
     ranks: &[OrdinaryRank<'_, '_, '_>; 2], peer: &PeerExchange<'_>,
-    meet: &F32Meet<'_>, slot: usize) -> Result<()> {
+    meet: &F32Meet<'_>, slot: usize, off_home: Option<usize>) -> Result<()> {
+    let stem = format!("model.layers.{layer}.block_sparse_moe.shared_experts.w2");
+    if let Some(home) = off_home {
+        unsafe {
+            meet.sum_egress_off_home(peer, slot, rows, home, &stem, ranks, "partial", "sum", "shared_output")?;
+        }
+        return Ok(());
+    }
     let [a, b] = ranks;
     unsafe {
         meet.sum(peer, slot, rows * 4096, [a.b("partial")?, b.b("partial")?],
             [a.b("sum")?, b.b("sum")?])?;
         for r in ranks {
-            r.forward.weights.egress(&format!("model.layers.{layer}.block_sparse_moe.shared_experts.w2"),
-                rows, r.b("sum")?, r.b("shared_output")?, r.section.stream())?;
+            r.forward.weights.egress(&stem, rows, r.b("sum")?, r.b("shared_output")?, r.section.stream())?;
         }
     }
     Ok(())
+}
+
+/// One step of a TP2 FP32-half exchange whose reduced result narrows to BF16 (#842).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExchangeStep {
+    /// Copy this rank's FP32 half (`rows * 4096 * 4`) into the peer's receive slot.
+    PushHalf,
+    /// Hold this rank's stream until the peer's push into this slot lands.
+    Wait,
+    /// Add both FP32 halves in rank order `(rank0, rank1)` and egress/narrow once to BF16.
+    Sum,
+    /// Copy the BF16 sum (`rows * 4096 * 2`) into the Spark home's receive slot.
+    PushSum,
+    /// Copy the received BF16 sum out of the Spark home's receive slot into its destination plane.
+    TakeSum,
+}
+
+impl ExchangeStep {
+    pub(super) fn row_bytes(self) -> usize {
+        match self {
+            Self::PushHalf => 4096 * 4,
+            Self::PushSum => 4096 * 2,
+            Self::Wait | Self::Sum | Self::TakeSum => 0,
+        }
+    }
+}
+
+/// Spark home whose FP32 halves add on the peer rank (#842): prefill waves of Spark layers only.
+/// Decode, local/dense/resident RTX layers, and 1-RTX keep the two-way exchange (`None`).
+pub(super) fn sum_off_home(kind: cuteafd_transport::ExpertV2SourceKind, spark_layer: bool) -> Option<usize> {
+    (kind == cuteafd_transport::ExpertV2SourceKind::Prefill && spark_layer).then_some(0)
+}
+
+/// Both ranks' steps in queue order. `None`: two-way FP32 exchange.
+/// `Some(home)`: `home` pushes FP32, `1 - home` adds in rank order `(0, 1)` + egresses to BF16
+/// and pushes the BF16 sum (half the bytes) back to `home`.
+pub(super) fn exchange_steps(off_home: Option<usize>) -> [(usize, ExchangeStep); 6] {
+    use ExchangeStep::{PushHalf, PushSum, Sum, TakeSum, Wait};
+    match off_home {
+        None => [(0, PushHalf), (1, PushHalf), (0, Wait), (0, Sum), (1, Wait), (1, Sum)],
+        Some(home) => {
+            let other = 1 - home;
+            [(home, PushHalf), (other, Wait), (other, Sum), (other, PushSum), (home, Wait), (home, TakeSum)]
+        }
+    }
 }
 
 /// Full-precision TP2 meet for HCA VHA z, K-split linear cores, or routed
@@ -1342,6 +1399,83 @@ impl<'a> F32Meet<'a> {
         exchange.on(rank, || unsafe {
             self.adds[rank].launch(a, b, out, count, exchange.stream(rank))
         })
+    }
+
+    /// Off-home 4096-wide F32 reduction + BF16 egress (`#842`): `home` pushes its FP32 half
+    /// into `slot`, `1 - home` adds in rank order `(0, 1)` and egresses to BF16 once, then
+    /// returns the BF16 sum (half the bytes) into `home`'s `slot`, which `home` copies into its
+    /// destination buffer inside this section.
+    ///
+    /// # Safety
+    /// Both rank partials are ready on their exchange streams and stay live through `Sum`.
+    /// `slot` is exclusive to this section per `receive::Ledger`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn sum_egress_off_home(
+        &self,
+        exchange: &PeerExchange<'_>,
+        slot: usize,
+        rows: usize,
+        home: usize,
+        stem: &str,
+        ranks: &[OrdinaryRank<'_, '_, '_>],
+        partial_name: &str,
+        sum_name: &str,
+        out_name: &str,
+    ) -> Result<()> {
+        ensure!(ranks.len() == 2 && home < 2, "ERNIE off-home meet rank geometry");
+        let other = 1 - home;
+        let count = rows.checked_mul(4096).ok_or_else(|| anyhow::anyhow!("ERNIE off-home meet extent"))?;
+        let f32_bytes = Self::bytes(exchange, home, count, &[ranks[home].b(partial_name)?])?;
+        Self::bytes(exchange, other, count, &[ranks[other].b(partial_name)?, ranks[other].b(sum_name)?])?;
+        let bf16_bytes = count.checked_mul(2).ok_or_else(|| anyhow::anyhow!("ERNIE off-home BF16 extent"))?;
+        for rank in 0..2 {
+            let out = ranks[rank].b(out_name)?;
+            ensure!(out.device_id == exchange.device(rank) && out.bytes >= bf16_bytes && !out.ptr.is_null(),
+                "ERNIE off-home BF16 destination view");
+        }
+        for (rank, step) in exchange_steps(Some(home)) {
+            match step {
+                ExchangeStep::PushHalf => {
+                    exchange.push(rank, slot, ranks[rank].b(partial_name)?.ptr, f32_bytes)?;
+                }
+                ExchangeStep::Wait => exchange.wait(rank, slot)?,
+                ExchangeStep::Sum => {
+                    let local = ranks[rank].b(partial_name)?;
+                    let sum = ranks[rank].b(sum_name)?;
+                    let out = ranks[rank].b(out_name)?;
+                    let peer = Buffer {
+                        ptr: exchange.recv(rank, slot)?,
+                        bytes: f32_bytes,
+                        device_id: exchange.device(rank),
+                        flags: 0,
+                    };
+                    let (a, b) = if rank == 0 { (local, peer) } else { (peer, local) };
+                    exchange.on(rank, || unsafe {
+                        self.adds[rank].launch(a, b, sum, count, exchange.stream(rank))
+                    })?;
+                    unsafe {
+                        ranks[rank].forward.weights.egress(stem, rows, sum, out, ranks[rank].section.stream())?;
+                    }
+                }
+                ExchangeStep::PushSum => {
+                    exchange.push(rank, slot, ranks[rank].b(out_name)?.ptr, bf16_bytes)?;
+                }
+                ExchangeStep::TakeSum => {
+                    let remote = Buffer {
+                        ptr: exchange.recv(rank, slot)?,
+                        bytes: bf16_bytes,
+                        device_id: exchange.device(rank),
+                        flags: 0,
+                    };
+                    let dst = ranks[rank].b(out_name)?;
+                    let stream = ranks[rank].section.stream();
+                    stream.device.run(|| unsafe {
+                        stream.device.library.copy_d2d_async(dst, remote, bf16_bytes, stream.raw)
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1546,5 +1680,144 @@ mod tests {
             assert_eq!(p["scratch_bytes_at_capacity"], serde_json::json!({}));
         }
         Ok(())
+    }
+
+    #[test]
+    fn ernie_prefill_spark_layers_send_no_f32_half_into_spark_home() {
+        use super::{exchange_steps, sum_off_home, ExchangeStep};
+        use cuteafd_transport::ExpertV2SourceKind;
+
+        let into = |card: usize, kind, spark_layer| -> Vec<usize> {
+            exchange_steps(sum_off_home(kind, spark_layer))
+                .iter()
+                .filter(|(from, _)| *from != card)
+                .map(|(_, step)| step.row_bytes())
+                .filter(|&bytes| bytes > 0)
+                .collect()
+        };
+        assert_eq!(into(0, ExpertV2SourceKind::Prefill, true), [4096 * 2]);
+        assert_eq!(into(1, ExpertV2SourceKind::Prefill, true), [4096 * 4]);
+        for (kind, spark_layer) in [
+            (ExpertV2SourceKind::Prefill, false),
+            (ExpertV2SourceKind::Decode, true),
+            (ExpertV2SourceKind::Decode, false),
+        ] {
+            for card in [0, 1] {
+                assert_eq!(into(card, kind, spark_layer), [4096 * 4]);
+            }
+            assert_eq!(exchange_steps(sum_off_home(kind, spark_layer)), exchange_steps(None));
+        }
+
+        // Exhaustive stream-interleaving check: consecutive off-home exchanges on one slot
+        // produce bit-identical narrowed sums on both cards across full, odd, and short waves.
+        fn narrow(value: f32) -> u32 {
+            let bits = value.to_bits();
+            (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+        }
+        fn half(k: usize, rank: usize, at: usize) -> f32 {
+            let x = (k * 7919 + rank * 104_729 + at * 31 + 1) as f32;
+            (x * 0.618_034).fract() * 3.0 - 1.5 + x * 1e-5
+        }
+        const H: usize = 4;
+        const MAX_ROWS: usize = 3;
+        const STALE: u32 = 0x7fc0_dead;
+        #[derive(Clone, Copy)]
+        enum Op {
+            Produce(usize),
+            Copy { from_sum: bool, range: (usize, usize), last: bool },
+            Wait,
+            Sum(usize),
+            Take { k: usize, rows: usize },
+            Use { k: usize, rows: usize },
+        }
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct Card {
+            half: Vec<u32>,
+            sum: Vec<u32>,
+            recv: Vec<u32>,
+            published: usize,
+            taken: usize,
+            at: usize,
+        }
+        let check = |exchanges: &[(usize, usize)]| -> Result<usize, String> {
+            let mut streams: [Vec<Op>; 2] = Default::default();
+            for (k, &(home, rows)) in exchanges.iter().enumerate() {
+                for stream in &mut streams { stream.push(Op::Produce(k)); }
+                for (rank, step) in exchange_steps(Some(home)) {
+                    let words = rows * H;
+                    match step {
+                        ExchangeStep::PushHalf | ExchangeStep::PushSum => {
+                            let from_sum = step == ExchangeStep::PushSum;
+                            for (range, last) in [((0, words / 2), false), ((words / 2, words), true)] {
+                                streams[rank].push(Op::Copy { from_sum, range, last });
+                            }
+                        }
+                        ExchangeStep::Wait => streams[rank].push(Op::Wait),
+                        ExchangeStep::Sum => {
+                            streams[rank].push(Op::Sum(rows));
+                            streams[rank].push(Op::Use { k, rows });
+                        }
+                        ExchangeStep::TakeSum => {
+                            streams[rank].push(Op::Take { k, rows });
+                            streams[rank].push(Op::Use { k, rows });
+                        }
+                    }
+                }
+            }
+            let stale = || vec![STALE; MAX_ROWS * H];
+            let card = Card { half: stale(), sum: stale(), recv: stale(), published: 0, taken: 0, at: 0 };
+            let mut open = vec![[card.clone(), card]];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(cards) = open.pop() {
+                if !seen.insert(cards.clone()) { continue; }
+                let mut moved = false;
+                for rank in 0..2 {
+                    let Some(&op) = streams[rank].get(cards[rank].at) else { continue };
+                    let mut next = cards.clone();
+                    let [a, b] = &mut next;
+                    let (me, peer) = if rank == 0 { (a, b) } else { (b, a) };
+                    me.at += 1;
+                    match op {
+                        Op::Produce(k) => {
+                            for (at, w) in me.half.iter_mut().enumerate() { *w = half(k, rank, at).to_bits(); }
+                            me.sum = stale();
+                        }
+                        Op::Copy { from_sum, range: (from, to), last } => {
+                            let src = if from_sum { &me.sum } else { &me.half };
+                            peer.recv[from..to].copy_from_slice(&src[from..to]);
+                            peer.published += usize::from(last);
+                        }
+                        Op::Wait => {
+                            if me.published <= me.taken { continue; }
+                            me.taken += 1;
+                        }
+                        Op::Sum(rows) => {
+                            for at in 0..rows * H {
+                                let (own, remote) = (f32::from_bits(me.half[at]), f32::from_bits(me.recv[at]));
+                                let (a, b) = if rank == 0 { (own, remote) } else { (remote, own) };
+                                me.sum[at] = narrow(a + b);
+                            }
+                        }
+                        Op::Take { rows, .. } => me.sum[..rows * H].copy_from_slice(&me.recv[..rows * H]),
+                        Op::Use { k, rows } => {
+                            for at in 0..rows * H {
+                                let want = narrow(half(k, 0, at) + half(k, 1, at));
+                                if me.sum[at] != want {
+                                    return Err(format!("exchange {k} card {rank} at {at}: {:#x} != {want:#x}", me.sum[at]));
+                                }
+                            }
+                        }
+                    }
+                    moved = true;
+                    open.push(next);
+                }
+                if !moved && (0..2).any(|r| cards[r].at < streams[r].len()) {
+                    return Err(format!("deadlock at {:?}", [cards[0].at, cards[1].at]));
+                }
+            }
+            Ok(seen.len())
+        };
+        assert!(check(&[(0, 3), (0, 3), (0, 2), (0, 1)]).unwrap() > 4);
+        assert!(check(&[(0, 1), (0, 3), (0, 1), (0, 2)]).unwrap() > 4);
     }
 }
