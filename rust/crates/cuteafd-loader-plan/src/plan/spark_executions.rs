@@ -165,5 +165,14 @@ pub fn glmf_program_decode_rows(rows: u64) -> u64 {
 pub fn admit_family_lanes(family: &str, exports: &[u32], decode_rows: Option<u32>,
     unit_rows: u64, waves: u64, lanes: u8) -> anyhow::Result<SparkExecutions> {
     let p = policy(family)?;
+    // GLM Flash's shared endpoint is sized by the coordinator program.
+    // A raw verify limit (e.g. 96) is not the width of the decode owner.
+    let decode_rows = match (family, decode_rows) {
+        ("glm5_flash", Some(rows)) => {
+            anyhow::ensure!((1..=128).contains(&rows), "GLM Flash Spark decode rows {rows} outside 1..=128");
+            Some(glmf_program_decode_rows(u64::from(rows)) as u32)
+        }
+        _ => decode_rows,
+    };
     Ok(admit_support(p.spark_decode, p.decode_lanes, exports, decode_rows, PrefillUnits::ladder(unit_rows, waves), lanes)?)
 }

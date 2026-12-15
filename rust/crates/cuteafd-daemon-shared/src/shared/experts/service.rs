@@ -725,6 +725,7 @@ fn log_spark_memory_if_enabled(
 
 #[cfg(test)]
 mod tests {
+    mod installed_rings;
     use super::*;
 
     /// The planner's Spark I/O (`plan --layout`) against the worker's own

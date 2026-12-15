@@ -674,12 +674,12 @@ mod tests {
             (128, 14_692_352), (256, 29_380_608), (1024, 159_454_208), (4096, 470_028_288)]
             .into_iter().find(|&(rows, _)| rows >= n).unwrap().1;
         let row = 4096 + 4096 / 32 + 8 * 8 + 4096 * 2;
-        for (unit, decode_rows) in [(64, 64), (64, 128), (256, 128), (1024, 64), (4096, 128)] {
+        for (unit, decode_rows) in [(64, 64), (64, 65), (64, 96), (64, 128), (256, 128), (1024, 64), (4096, 128)] {
             let options = LayoutOptions { spark_capacity_rows: unit, decode_rows, prefill_waves: 1,
                 prefill_unit_rows: Some(unit), ..Default::default() };
             let executions = planned_spark_executions("glm5_flash", SparkBackend::Fp8,
                 Some(decode_rows), &options)?;
-            let decode = u64::from(decode_rows);
+            let decode = if decode_rows > 64 { 128 } else { 64 };
             let working = placement::SparkWorkingSet { spark_layers: vec![3], spark_ranks: 2,
                 prefill_lanes: 1, ..Default::default() };
             for rank in 0..2 {
