@@ -366,6 +366,9 @@ impl ExpertGeometry {
             _ => {
                 let text = config.get("text_config").unwrap_or(config);
                 let layers = number(text, "num_hidden_layers")?;
+                let layer_types = text.get("layer_types").and_then(Value::as_array)
+                    .context("glm5_next config lacks layer_types")?;
+                ensure!(layer_types.len() == layers, "glm5_next layer_types length mismatch");
                 let mlp_types = text.get("mlp_layer_types").and_then(Value::as_array)
                     .context("glm5_next config lacks mlp_layer_types")?;
                 ensure!(mlp_types.len() == layers, "glm5_next mlp_layer_types length mismatch");

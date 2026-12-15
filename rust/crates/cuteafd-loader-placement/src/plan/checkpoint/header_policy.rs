@@ -279,7 +279,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || model_type(config) == Some("hy_v4_flash")
         || has_arch(config, "HYV4VLForConditionalGeneration")
         || model_type(config) == Some("hy_v4_vl")
-        || model_type(config) == Some("bailing_moe_v2_5")
+        || model_type(config) == Some("bailing_moe_v3_vl")
     {
         return Some(&["lm_head"]);
     }
@@ -399,7 +399,7 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     if model_type(config) == Some("ernie5_5_moe") || has_arch(config, "Ernie5_5_MoeForCausalLM") {
         return Some("ernie55_flash");
     }
-    if model_type(config) == Some("bailing_moe_v2_5") {
+    if model_type(config) == Some("bailing_moe_v3_vl") {
         return Some("ling3");
     }
     if has_arch(config, "DFlash2DraftModel") { return Some("dflash2"); }

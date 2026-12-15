@@ -68,5 +68,5 @@ impl std::ops::Deref for BudgetedPlanInput {
 }
 
 pub fn plan(snapshot: &Path, options: &PlanOptions) -> Result<PlanReport, PlanError> {
-    within_cpu_limit(PLAN_CPU_LIMIT, "plan", || super::plan(snapshot, options))
+    BudgetedPlanInput::open(snapshot)?.plan(options)
 }

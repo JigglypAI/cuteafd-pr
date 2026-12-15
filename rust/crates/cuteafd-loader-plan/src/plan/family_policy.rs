@@ -232,7 +232,7 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 23] = &[
         decode_rows: DecodeRowSupport::fixed(
             128,
             7,
-            "Hy4-flash split-K decode exports cover at most 128 rows per step (missing hy4f*_m256)",
+            "Hy4-flash split-K decode exports cover at most 128 rows (missing hy4f*_m256)",
         ),
         spark_decode: Some(SparkDecode { rows: 64 }),
     },

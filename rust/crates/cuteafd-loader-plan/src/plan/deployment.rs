@@ -174,7 +174,7 @@ impl<'a> DeploymentSpec<'a> {
                     // Ling workers open their class banks from the sealed role kit
                     // (ling3/spark/kit.json); only the EXL3 K4 banks have a Spark backend.
                     if family == "ling3" {
-                        ensure!(package == "ling3:exl3-k45-mul1",
+                        ensure!(package == "ling3:exl3-k4",
                             "Ling Spark workers serve the EXL3 K4 class banks only, not {package}");
                         continue;
                     }

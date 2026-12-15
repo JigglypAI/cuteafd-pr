@@ -920,7 +920,7 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
             validate_tensor(&tensor, spec)?;
             let target = if nvfp4.is_some() && tensor.name.starts_with("layers.")
                 && tensor.name.contains(".ffn.experts.") {
-                v41_tensor_placement(&tensor.name)
+                nvfp4_placement(&tensor.name)
             } else { v41_tensor_placement(&tensor.name) };
             if let V41TensorPlacement::BackboneExpertTp4 { axis, .. } = target {
                 ensure!(

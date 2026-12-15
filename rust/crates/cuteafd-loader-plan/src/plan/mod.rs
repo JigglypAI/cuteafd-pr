@@ -927,7 +927,7 @@ impl ManifestCache {
                 if let Some(cached) = entry.as_ref() {
                     return Ok(Arc::clone(cached));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
                 let built = self.read_with_global(path, true)
                     .and_then(|value| cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(&value))
@@ -938,7 +938,7 @@ impl ManifestCache {
                 }
                 return built;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
             self.read_with_global(path, false)
                 .and_then(|value| cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(&value))
@@ -965,7 +965,7 @@ impl ManifestCache {
                 if let Some(cached) = entry.as_ref() {
                     return Ok(Arc::clone(cached));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
                 let built = (|| -> anyhow::Result<_> {
                     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -977,7 +977,7 @@ impl ManifestCache {
                 }
                 return built;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
             (|| -> anyhow::Result<_> {
                 let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;

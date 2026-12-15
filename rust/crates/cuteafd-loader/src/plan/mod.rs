@@ -197,15 +197,20 @@ mod policy_lockstep_tests {
             ("glm5_next", "Glm5NextForConditionalGeneration"),
             ("muse_spark", "MuseSparkForConditionalGeneration"),
             ("ergo", "ErgoForCausalLM"),
+            ("mistral_large4", "MistralLarge4ForConditionalGeneration"),
             ("step5", "Step5ForConditionalGeneration"),
             ("kimi_k3", "KimiK3ForConditionalGeneration"),
+            ("deepseek_v4", "DeepseekV4ForCausalLM"),
             ("deepseek_v41", "DeepseekV41ForCausalLM"),
             ("mimo_v2_flash", "MiMoV2FlashForCausalLM"),
-            ("qwen4_moe", "Qwen4MoeForCausalLM"),
-            ("hy_v4_vl", "HyV4VlForConditionalGeneration"),
-            ("hy_v4_flash", "HyV4FlashForConditionalGeneration"),
-            ("minimax_m3_vl", "MiniMaxM3VlForConditionalGeneration"),
+            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
+            ("qwen4_moe", "Qwen4MoeForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("hy_v4_vl", "HYV4VLForConditionalGeneration"),
+            ("hy_v4_flash", "HYV4FlashForConditionalGeneration"),
+            ("minimax_m3", "MiniMaxM3SparseForConditionalGeneration"),
             ("inkling2", "Inkling2ForConditionalGeneration"),
+            ("inkling2_loop", "Inkling2LoopForConditionalGeneration"),
             ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
             ("bailing_moe_v3_vl", "BailingMoeV3VlForConditionalGeneration"),
             ("lfm3", "Lfm3ForCausalLM"),
@@ -221,14 +226,25 @@ mod policy_lockstep_tests {
                 missing_shards: Vec::new(),
                 shard_bytes: 0,
             };
-            if let Some(family) = family_registry::detect(&cp) {
-                assert_eq!(
-                    header_policy::eager_native_core_headers(&cfg),
-                    family.eager_native_core_headers(),
-                    "header_policy drift for {model_type} ({})",
-                    family.id(),
-                );
-            }
+            let family = family_registry::detect(&cp)
+                .unwrap_or_else(|| panic!("registry did not detect ({model_type}, {architecture})"));
+            assert_eq!(
+                header_policy::detect_family_id(&cfg),
+                Some(family.id()),
+                "header_policy::detect_family_id drift for {model_type} ({})",
+                family.id(),
+            );
+            assert!(
+                header_policy::lm_head_stems(&cfg).is_some(),
+                "header_policy::lm_head_stems missing for {model_type} ({})",
+                family.id(),
+            );
+            assert_eq!(
+                header_policy::eager_native_core_headers(&cfg),
+                family.eager_native_core_headers(),
+                "header_policy drift for {model_type} ({})",
+                family.id(),
+            );
         }
     }
 

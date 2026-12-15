@@ -247,7 +247,7 @@ fn glm_and_ml4_planner_native_core_widths_equal_loader_contracts() {
 fn planner_timings_charge_metadata_once_and_preserve_reports() {
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
     let input = crate::plan::open(dir.path()).unwrap();
-    let options = PlanOptions::default();
+    let options = PlanOptions { inventory_host_memory: Some(SimulatedHost::raptor().host_ram), ..Default::default() };
     let (first, cold) = input.plan_with_timings(&options);
     let (second, warm) = input.plan_with_timings(&options);
     assert_eq!(serde_json::to_value(first.unwrap()).unwrap(), serde_json::to_value(second.unwrap()).unwrap());
@@ -542,7 +542,7 @@ fn native_spark_resident_reuses_headers_without_reusing_placement_totals() {
 fn spark_count_resolution_reuses_the_preflight_checkpoint() {
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
     let input = crate::plan::open(dir.path()).unwrap();
-    let options = PlanOptions::default();
+    let options = PlanOptions { inventory_host_memory: Some(SimulatedHost::raptor().host_ram), ..Default::default() };
     let normalize = |report| {
         let mut value = serde_json::to_value(report).unwrap();
         if let Some(host) = value.get_mut("host_ledger").and_then(Value::as_object_mut) {
@@ -2355,6 +2355,7 @@ fn v41_unused_native_draft_bytes_are_absent_and_selected_dspark_stays() {
 
 fn sparks(ranks: usize) -> PlanOptions {
     PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
+        inventory_host_memory: Some(SimulatedHost::raptor().host_ram),
         // Fixtures compare repeated plans, independent of concurrent host allocations.
         mapped_scale_host_budget_bytes: Some(64 << 30), ..PlanOptions::default() }
 }
