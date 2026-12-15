@@ -3921,6 +3921,8 @@ impl Opened {
             engine.fitq_prefill = args.fitq_prefill;
             engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention,
                 launch.manifest())?)?;
+            engine.log_input_rotations(&self.experts.as_ref().and_then(|catalog| catalog.exl3())
+                .map_or_else(Vec::new, |manifest| manifest.target_input_rotations()))?;
         }
         probe("core-bind")?;
         engine.validate_attention_homes(&execution)?;

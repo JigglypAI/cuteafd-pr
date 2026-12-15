@@ -1,6 +1,6 @@
 //! Native projections share the neutral K6 owners; only Flash stage wiring lives here.
 use super::*;
-use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook, retain_partial},
+use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook, input_classes, retain_partial},
     memory::{device::{Allocation, Device}, Tag}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, Bf16F32Add, F32Bf16Narrow};
 use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
@@ -47,6 +47,8 @@ impl Scratch<'_> {
 }
 pub(super) struct Rank<'a> {
     projections: BTreeMap<Key, Projection<'a>>,
+    /// [`input_classes`] of the rank's matrices.
+    ingress: BTreeMap<usize, usize>,
     bf16: cuteafd_ffi::draft_projection::DraftProjections<'a>,
     scratch: [Option<Rc<Scratch<'a>>>; 2],
     add: Bf16F32Add<'a>,
@@ -132,7 +134,10 @@ impl<'a> Rank<'a> {
             .filter(|w| !w.layout.fp8).map(|w| (w.layout.shape[1], w.layout.shape[0])).collect::<Vec<_>>();
         let bf16 = cuteafd_ffi::draft_projection::DraftProjections::load(engine.programs, &shapes,
             engine.prefill_rows.max(engine.decode_rows))?;
-        Ok(Self { scratch: [allocate(0)?, allocate(1)?], projections, bf16,
+        let ingress = if projections.is_empty() { BTreeMap::new() } else {
+            input_classes(engine.library, layers.iter().flat_map(|l| l.core.values())
+                .map(|w| (w, projections[&key(w)].program.policy().native_input.as_str())))? };
+        Ok(Self { scratch: [allocate(0)?, allocate(1)?], projections, ingress, bf16,
             add: engine.library.bf16_f32_add()?, bf16_add: engine.library.bf16_add()?, narrow: engine.library.f32_bf16_narrow()? })
     }
     fn slot(&self, engine: &GlmfEngine<'a>, rank: usize, rows: usize, decode: bool, lane: usize) -> Result<Option<Slot<'a>>> {
@@ -216,7 +221,62 @@ pub(super) fn classify_trellis_live_requirements(
     requirements
 }
 
+/// The trellis matrices of one layer that read the same rows, in launch order ([`GlmfEngine::core_linears`]).
+fn same_input(layer: &GlmfLayer<'_>) -> [Vec<String>; 2] {
+    let attention: &[&str] = match layer.attention {
+        GlmNextAttention::Kda => &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+        GlmNextAttention::Mla => &["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"],
+    };
+    [attention.iter().map(|name| (*name).to_owned()).collect(), ["gate", "up"].map(|name| ffn_key(layer, name)).to_vec()]
+}
+/// How many launches of a group skip their input step: those whose class is the launch's before them.
+fn reused_rotations(classes: &[Option<usize>]) -> usize {
+    classes.windows(2).filter(|pair| pair[0].is_some() && pair[0] == pair[1]).count()
+}
+
+/// The trellis input rotations of one launch, for its start-up line. A matrix split over two GPUs counts on each.
+#[derive(Debug, PartialEq, Eq)]
+struct InputRotations {
+    /// Every width in use, core and routed experts together.
+    widths: std::collections::BTreeSet<usize>,
+    core_matrices: usize,
+    /// Core matrices, LM head included, whose input rotates in blocks wider than 128.
+    wide_core_matrices: usize,
+    /// Routed layers whose rows are mixed before their launch, on whichever GPU or Spark holds them.
+    premix_layers: usize,
+    /// Core matrices that reuse the rotated rows of the one before them in a one-row decode step.
+    reused: usize,
+}
+
 impl<'a> GlmfEngine<'a> {
+    /// `routed`: the widths of the checkpoint's EXL3 target layers.
+    fn input_rotations(&self, routed: &[usize]) -> Result<InputRotations> {
+        let (mut core, mut reused) = (Vec::new(), 0);
+        let ranks = std::iter::once(&self.weights.layers).chain(self.peer.as_ref().map(|peer| &peer.layers));
+        for (rank, layers) in ranks.enumerate() {
+            for layer in layers.iter().filter(|l| !l.core.is_empty()) {
+                core.extend(layer.core.values().map(|w| w.rotation));
+                for group in same_input(layer) {
+                    reused += reused_rotations(&group.iter().map(|name| self.rotated_class(rank, layer, name, 1, "m64"))
+                        .collect::<Result<Vec<_>>>()?);
+                }
+            }
+        }
+        if let GlmfHead::K6(head) = &self.weights.head { core.push(head.rotation); }
+        let wide = |widths: &[usize]| widths.iter().filter(|&&w| w > 128).count();
+        Ok(InputRotations { widths: core.iter().chain(routed).copied().collect(), core_matrices: core.len(),
+            wide_core_matrices: wide(&core), premix_layers: wide(routed), reused })
+    }
+    /// One line per launch with trellis weights: rotation widths, wide core matrices, routed layers with a pre-mix
+    /// and whether core matrices share a rotation.
+    pub fn log_input_rotations(&self, routed: &[usize]) -> Result<()> {
+        let r = self.input_rotations(routed)?;
+        if r.widths.is_empty() { return Ok(()); }
+        tracing::info!(widths = ?r.widths, core_matrices = r.core_matrices, wide_core_matrices = r.wide_core_matrices,
+            premix_layers = r.premix_layers, shared_rotation = if r.reused > 0 { "on" } else { "off" },
+            reused_per_decode_step = r.reused, "GLM Flash trellis input rotations");
+        Ok(())
+    }
     pub fn bind_core(&mut self, admission: Option<CoreCharges>) -> Result<()> {
         ensure!(self.core.is_empty() && self.core_admission.is_none(), "Flash K6 bound twice");
         let loaded = self.weights.layers.iter().chain(self.peer.iter().flat_map(|p| p.layers.iter()))
@@ -296,8 +356,33 @@ impl<'a> GlmfEngine<'a> {
         ensure!(prefix + bytes <= exchange.slot_bytes(), "Flash K6 receive suffix not admitted");
         Ok(Self::core_buffer(exchange.recv(rank, slot)?.wrapping_byte_add(prefix), bytes, exchange.device(rank)))
     }
+    /// The class of input step whose rotated rows matrix `name` leaves in the slot's scratch at `rows`. `None` where no
+    /// rotated rows outlive the launch: native weights, inputs split over the GPUs, fused, INT8 and live launches.
+    fn rotated_class(&self, rank: usize, layer: &GlmfLayer<'_>, name: &str, rows: usize, cap: &str) -> Result<Option<usize>> {
+        let Some(weights) = layer.core.get(name) else { return Ok(None) };
+        let core = self.core_rank(rank)?;
+        let projection = core.projections.get(&key(weights)).context("Flash K6 unbound geometry")?;
+        let chain = self.active_step_header(rank).is_none() && (is_decode(cap) || !projection.has_a8())
+            && projection.local_is_chain(rows);
+        Ok(core.ingress.get(&(weights.suh.buffer.ptr as usize)).copied().filter(|_| chain))
+    }
+    /// [`Self::core_linear`] of every `(name, output)` on one `input`, back to back. Where neighbours have the same input
+    /// step, it runs once and the later matrices read its rotated rows.
+    #[allow(clippy::too_many_arguments)]
+    fn core_linears(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, matrices: &[(&str, Buffer)],
+        input: Buffer, rows: usize, plane: usize, cap: &str) -> Result<()> {
+        let mut held = None;
+        for &(name, output) in matrices {
+            let class = self.rotated_class(rank, layer, name, rows, cap)?;
+            self.core_linear(rank, w, layer, name, input, output, rows, plane, cap, class.is_some() && class == held)?;
+            held = class;
+        }
+        Ok(())
+    }
+    /// `rotated`: the launch before this one left the rotated rows of this same input step in the slot's scratch.
+    #[allow(clippy::too_many_arguments)]
     fn core_linear(&self, rank: usize, w: &Workspace<'_>, layer: &GlmfLayer<'_>, name: &str,
-        input: Buffer, output: Buffer, rows: usize, plane: usize, cap: &str) -> Result<()> {
+        input: Buffer, output: Buffer, rows: usize, plane: usize, cap: &str, rotated: bool) -> Result<()> {
         if let Some(weights) = layer.attention_native.get(name) {
             let [n,k] = weights.layout.shape;
             ensure!(input.bytes >= rows*k*2 && output.bytes >= rows*n*2, "Flash native projection operand extent");
@@ -382,6 +467,7 @@ impl<'a> GlmfEngine<'a> {
             } else if step_header.is_none() {
                 let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
                 if a8 { projection.local_a8(rows, input, weights, scratch, output, self.stream_of(rank)) }
+                else if rotated { projection.local_rotated(rows, input, weights, scratch, output, self.stream_of(rank)) }
                 else { projection.local(rows, input, weights, scratch, output, self.stream_of(rank)) }
             } else {
                 projection.local_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, output, step_header, self.stream_of(rank))
@@ -468,9 +554,8 @@ impl<'a> GlmfEngine<'a> {
         let slot = w.core.as_ref().context("Flash K6 FFN slot")?;
         let s = &slot.scratch;
         let (gate, up, hidden, scratch) = (s.stage("gate")?, s.stage("up")?, s.stage("hidden")?, s.stage("scratch")?);
-        self.core_linear(rank, w, layer, &ffn_key(layer, "gate"), w.x.buffer, gate, rows, 1, cap)?;
-        self.core_linear(rank, w, layer, &ffn_key(layer, "up"), w.x.buffer, up, rows, 1, cap)?;
         let gate_key = ffn_key(layer, "gate");
+        self.core_linears(rank, w, layer, &[(&gate_key, gate), (&ffn_key(layer, "up"), up)], w.x.buffer, rows, 1, cap)?;
         let inter = layer.core.get(&gate_key).map(|w| w.shape[0])
             .or_else(|| layer.attention_native.get(&gate_key).map(|w| w.layout.shape[0]))
             .context("Flash FFN gate extent")?;
@@ -478,7 +563,7 @@ impl<'a> GlmfEngine<'a> {
             ("hidden", hidden.ptr), ("scratch", scratch.ptr)], &[count])?;
         let output = Self::core_buffer(output, rows * self.cfg.hidden * 2, w.x.buffer.device_id);
         let key = ffn_key(layer, "down");
-        self.core_linear(rank, w, layer, &key, hidden, output, rows, 1, cap)
+        self.core_linear(rank, w, layer, &key, hidden, output, rows, 1, cap, false)
     }
     pub(super) fn core_publish_ffn(&self, rank: usize, w: &Workspace<'_>, index: usize, rows: usize) -> Result<()> {
         let slot = w.core.as_ref().context("Flash K6 FFN slot")?;
@@ -513,9 +598,8 @@ impl<'a> GlmfEngine<'a> {
         let slot = w.core.as_ref().context("Flash K6 FFN slot")?;
         let s = &slot.scratch;
         let (gate, up, hidden, scratch) = (s.stage("gate")?, s.stage("up")?, s.stage("hidden")?, s.stage("scratch")?);
-        self.core_linear(rank, w, layer, &ffn_key(layer, "gate"), w.x.buffer, gate, rows, 1, cap)?;
-        self.core_linear(rank, w, layer, &ffn_key(layer, "up"), w.x.buffer, up, rows, 1, cap)?;
         let gate_key = ffn_key(layer, "gate");
+        self.core_linears(rank, w, layer, &[(&gate_key, gate), (&ffn_key(layer, "up"), up)], w.x.buffer, rows, 1, cap)?;
         let inter = layer.core.get(&gate_key).map(|w| w.shape[0])
             .or_else(|| layer.attention_native.get(&gate_key).map(|w| w.layout.shape[0]))
             .context("Flash FFN gate extent")?;
@@ -523,7 +607,7 @@ impl<'a> GlmfEngine<'a> {
             ("hidden", hidden.ptr), ("scratch", scratch.ptr)], &[count])?;
         let output = Self::core_buffer(output, rows * self.cfg.hidden * 2, w.x.buffer.device_id);
         let key = ffn_key(layer, "down");
-        self.core_linear(rank, w, layer, &key, hidden, output, rows, 1, cap)?;
+        self.core_linear(rank, w, layer, &key, hidden, output, rows, 1, cap, false)?;
         if split_trellis_ffn(layer) {
             // The suffix is disjoint from the following BF16 routed/dense publication.
             let index = self.weights.layers.iter().position(|l| std::ptr::eq(l, layer))
@@ -547,9 +631,7 @@ impl<'a> GlmfEngine<'a> {
         let s = &w.core.as_ref().context("Flash K6 KDA slot")?.scratch;
         let (q,k,v,out,scratch) = (s.stage("q")?,s.stage("k")?,s.stage("v")?,s.stage("values")?,s.stage("scratch")?);
         let input = Self::core_buffer(row_at(&w.x, first, self.cfg.hidden * 2), rows*self.cfg.hidden*2, w.x.buffer.device_id);
-        for (name, output) in [("q",q),("k",k),("v",v)] {
-            self.core_linear(rank,w,layer,&format!("self_attn.{name}_proj"),input,output,rows,0,cap)?;
-        }
+        self.core_linears(rank,w,layer,&[("self_attn.q_proj",q),("self_attn.k_proj",k),("self_attn.v_proj",v)],input,rows,0,cap)?;
         self.core_stage(rank,layer.attention_share.split(),&format!("kda_core_{cap}"),&[
             ("x",input.ptr),("q",q.ptr),("k",k.ptr),("v",v.ptr),("gate",q.ptr),("w_fab",layer.ptr("w_aux")?),
             ("w_f",layer.ptr("w_fg")?),("conv_w",layer.ptr("conv_w")?),("a_log",layer.ptr("a_log")?),
@@ -558,7 +640,7 @@ impl<'a> GlmfEngine<'a> {
             ("replay",replay),("scratch",scratch.ptr)],&[count,Scalar::I32(i32::from(spec))])?;
         let destination = Self::core_buffer(w.delta.buffer.ptr.wrapping_byte_add(first*self.cfg.hidden*2),
             rows*self.cfg.hidden*2,w.x.buffer.device_id);
-        self.core_linear(rank,w,layer,"self_attn.o_proj",out,destination,rows,0,cap)
+        self.core_linear(rank,w,layer,"self_attn.o_proj",out,destination,rows,0,cap,false)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn core_mla_producer(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, count: Scalar,
@@ -566,8 +648,7 @@ impl<'a> GlmfEngine<'a> {
         let rows = rows(count)?;
         let s = &w.core.as_ref().context("Flash K6 MLA slot")?.scratch;
         let (q,k,scratch) = (s.stage("q")?,s.stage("k")?,s.stage("scratch")?);
-        self.core_linear(rank,w,layer,"self_attn.q_a_proj",w.x.buffer,q,rows,0,cap)?;
-        self.core_linear(rank,w,layer,"self_attn.kv_a_proj_with_mqa",w.x.buffer,k,rows,0,cap)?;
+        self.core_linears(rank,w,layer,&[("self_attn.q_a_proj",q),("self_attn.kv_a_proj_with_mqa",k)],w.x.buffer,rows,0,cap)?;
         // Every rank writes the same MLA latent record, independent of its query heads; over BMS
         // pages the fused writer also stages each row's latent.
         let mut norm = vec![("q_a",q.ptr),("kv_a",k.ptr),
@@ -576,7 +657,7 @@ impl<'a> GlmfEngine<'a> {
         let mut scalars = vec![count];
         self.bms_writer(index, decode, &mut norm, &mut scalars)?;
         self.core_stage(rank,false,&format!("rank_norm_{cap}"),&norm,&scalars)?;
-        self.core_linear(rank,w,layer,"self_attn.q_b_proj",w.q_resid.buffer,q,rows,0,cap)?;
+        self.core_linear(rank,w,layer,"self_attn.q_b_proj",w.q_resid.buffer,q,rows,0,cap,false)?;
         self.core_stage(rank,layer.attention_share.split(),&format!("absorb_{cap}"),&[("a",q.ptr),
             ("w",layer.ptr("w_uk")?),("out",w.query.buffer.ptr)],&[count])
     }
@@ -585,7 +666,7 @@ impl<'a> GlmfEngine<'a> {
         let values = w.core.as_ref().context("Flash K6 MLA slot")?.scratch.stage("values")?;
         self.core_stage(rank,layer.attention_share.split(),&format!("values_{cap}"),&[("a",w.latent.buffer.ptr),
             ("w",layer.ptr("w_uv")?),("out",values.ptr)],&[count])?;
-        self.core_linear(rank,w,layer,"self_attn.o_proj",values,w.delta.buffer,rows,0,cap)
+        self.core_linear(rank,w,layer,"self_attn.o_proj",values,w.delta.buffer,rows,0,cap,false)
     }
 }
 
@@ -624,6 +705,241 @@ mod tests {
         assert_ne!(lossy, reference, "fixture must detect premature BF16 egress");
         assert_eq!(retained_bytes(4096,4096)?, 4096*4096*2);
         assert!(retained_bytes(usize::MAX,4096).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn neighbours_with_one_input_step_share_its_rotation() {
+        for (classes, expected) in [(vec![Some(0); 3], 2), (vec![Some(0), Some(1), Some(0)], 0), (vec![Some(1), Some(1), Some(0)], 1),
+            (vec![Some(0), None, Some(0)], 0), (vec![None, None], 0), (vec![], 0)] {
+            assert_eq!(reused_rotations(&classes), expected, "{classes:?}");
+        }
+        // The start-up line counts the groups the engine launches together.
+        let source = include_str!("core.rs").split("mod tests {").next().unwrap();
+        for launch in [r#"&[("self_attn.q_proj",q),("self_attn.k_proj",k),("self_attn.v_proj",v)]"#,
+            r#"&[("self_attn.q_a_proj",q),("self_attn.kv_a_proj_with_mqa",k)]"#] {
+            assert_eq!(source.matches(launch).count(), 1, "{launch}");
+        }
+        assert_eq!(source.matches(r#"&[(&gate_key, gate), (&ffn_key(layer, "up"), up)]"#).count(), 2);
+        // No rotated rows are claimed after a launch that leaves none.
+        let class = source.split("fn rotated_class(").nth(1).unwrap().split("fn core_linears(").next().unwrap();
+        for condition in ["active_step_header(rank).is_none()", "is_decode(cap) || !projection.has_a8()", "local_is_chain(rows)"] {
+            assert!(class.contains(condition), "{condition}");
+        }
+    }
+
+    /// [`GlmfEngine::core_linears`] on a whole engine over the stub library, K6 and fused K8 with a 4096-wide input.
+    /// Equal stored signs rotate once in K6; one differing sign, a fused or a live launch keeps every matrix's own
+    /// input step. The start-up line counts both GPUs' matrices and exactly the rotations a step leaves out.
+    #[test]
+    fn core_linears_rotate_once_for_equal_signs_and_the_start_up_line_counts_both_gpus() -> Result<()> {
+        use crate::shared::{memory::{device::Stream, TEST}, placement::layers::AttentionShare, token_io::{EmbedPlacement, EmbedSource}};
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig,
+            serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
+        use cuteafd_loader_io::formats::{dense_trellis::{LoadedDenseTrellis, NativeTrellisShard, TrellisSide},
+            exl3_storage::{Exl3Codebook, FITQ_Q4K6}};
+        use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, placement::*};
+        use serde_json::json;
+        const K: usize = 4096;
+        const N: usize = 256;
+        const ROWS: usize = 64;
+        /// A matrix whose signs are all plus, or differ in the last one alone.
+        fn matrix<'a>(device: Device<'a>, stem: &str, bits: usize, flipped: bool) -> Result<CoreWeights<'a>> {
+            let layout = crate::shared::dense_trellis::CoreWeightLayout::new(&CoreProjection { rotation: 4096, stem: stem.into(), bits,
+                codebook: Exl3Codebook::Fitq, shape: [N, K], stored_outputs: N, split: CoreSplit::Output, source_bytes: 0 },
+                TrellisSide::Output, 0, 1)?;
+            let plus = |n: usize| 0x3c00u16.to_le_bytes().repeat(n);
+            let mut suh = plus(K);
+            if flipped { suh[2 * K - 1] |= 0x80; }
+            let payload = vec![0; layout.bytes - 2 * (K + N)];
+            layout.upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::Fitq,
+                shard: NativeTrellisShard { shape: [N, K], side: TrellisSide::Output, payload, suh, svh: plus(N) } })
+        }
+        fn layer<'a>(device: Device<'a>, attention: GlmNextAttention, bits: usize, matrices: &[(&str, bool)]) -> Result<GlmfLayer<'a>> {
+            let mut layer = GlmfLayer::for_live_admission_test(attention, true, false, AttentionShare::Whole, Default::default(), Default::default());
+            for &(name, flipped) in matrices { layer.core.insert(name.into(), matrix(device, name, bits, flipped)?); }
+            Ok(layer)
+        }
+        fn install<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, device: Device<'a>, layers: &[GlmfLayer<'_>]) -> Result<Option<Rank<'a>>> {
+            let mut projections = BTreeMap::new();
+            for w in layers.iter().flat_map(|l| l.core.values()) {
+                let k = key(w);
+                projections.insert(k, Projection::load_rotated(programs, k.0, k.1, k.2, k.4, k.3, k.5, ROWS, TrellisDType::Bf16)?);
+            }
+            let ingress = device.run(|| input_classes(library, layers.iter().flat_map(|l| l.core.values())
+                .map(|w| (w, projections[&key(w)].program.policy().native_input.as_str()))))?;
+            Ok(Some(Rank { projections, ingress, bf16: cuteafd_ffi::draft_projection::DraftProjections::load(programs, &[], ROWS)?,
+                scratch: [None, None], add: library.bf16_f32_add()?, bf16_add: library.bf16_add()?, narrow: library.f32_bf16_narrow()? }))
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for device in 0..2 { fixture.configure_memory(&library, device, 1 << 40)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+
+        // One policy per code: `I` the 4096-wide input, `C` / `O` the 128 policy's core and output, `F` / `L` the fused
+        // K8 program and its live twin.
+        let (mut entries, mut tags, mut policies) = (Vec::new(), Vec::new(), Vec::new());
+        let entry = |name: &str, pointers: &[&str], scalars: usize, scratch: serde_json::Value, cap: usize, geometry: serde_json::Value|
+            json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": cap, "geometry": geometry,
+                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars], "scratch_bytes_at_capacity": scratch});
+        entries.push(entry("input_r4096", &["input", "suh", "rotated", "input_block_scales"], 2, json!({}), 4096,
+            json!({"features": K, "input_dtype": "bf16", "max_rows": 4096, "rotation": 4096})));
+        entries.push(entry("output", &["input", "svh", "output"], 2, json!({}), 4096,
+            json!({"features": N, "output_dtype": "bf16", "max_rows": 4096})));
+        tags.extend(['I', 'O']);
+        for (book, bits) in [("fitq_q4k6", 6), ("fitq_plain8", 8)] {
+            let core = format!("core_{book}");
+            entries.push(entry(&core, &["rotated_inputs", "payload", "input_block_scales", "partial", "output"], 3,
+                json!({"partial": 4096 * K.div_ceil(1024) * N * 4}), 4096,
+                json!({"abi_version": 1, "input_features": K, "output_features": N, "bits": bits, "codebook": book, "sharded_side": 1,
+                    "rotation_count": 1, "max_rows": 4096, "split_k_blocks": 8, "splits": K.div_ceil(1024), "ctas_per_sm": 4})));
+            tags.push('C');
+            let mut policy = json!({"shape": format!("fixture_{book}_r4096"), "input_features": K, "output_features": N, "sharded_side": 1,
+                "bits": bits, "codebook": book, "rotation": 4096, "native_input": "input_r4096", "native_program": core,
+                "output_program": "output"});
+            if bits == 8 {
+                policy["fused_program"] = json!("fused_r4096");
+                for (name, live) in [("fused_r4096", false), ("fused_r4096_live", true)] {
+                    let mut geometry = json!({"abi_version": 1, "fused_transform": true, "input_features": K, "output_features": N,
+                        "bits": 8, "codebook": book, "sharded_side": 1, "max_rows": ROWS, "split_k_blocks": 8, "splits": K.div_ceil(1024),
+                        "input_dtype": "bf16", "output_dtype": "bf16", "ctas_per_sm": 4, "exact_row_cap": ROWS,
+                        "decode_route_thresholds": [], "rotation": 4096});
+                    let mut pointers = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+                    if live { geometry["live_rows"] = json!(true); pointers.push("live_rows_ptr"); }
+                    entries.push(entry(name, &pointers, 2,
+                        json!({"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(ROWS, K, N)?}), ROWS, geometry));
+                    tags.push(if live { 'L' } else { 'F' });
+                }
+            }
+            policies.push(policy);
+        }
+        // The step programs a workspace's sizes come from.
+        for name in ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096", "sparse_mla_prefill_m4096", "o_m4096",
+            "ffn_i2048_m4096", "ffn_i12288_m4096", "index_producer_m4096", "index_topk_prefill_m4096"] {
+            entries.push(json!({"name": format!("glmf_{name}"), "capacity_rows": 4096, "geometry": {}, "pointers": [], "scalars": [],
+                "scratch_bytes_at_capacity": {}}));
+        }
+        fixture.register_programs(&library, &entries)?;
+        fixture.accept_program_launches(&library)?;
+        let manifest = json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}}, "programs": entries});
+        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+
+        let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(1);
+        hf["text_config"]["layer_types"] = json!(["linear_attention"]);
+        let cfg = GlmNextConfig::from_hf(&hf)?;
+        let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }];
+        let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: 1, entry_gpu: 0, head_gpu: 0,
+            terminal: TerminalHome::Replicated };
+        let execution = LayerExecutionPlan::new(&Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0,
+            max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
+            movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?, tp2: None, draft_experts: None,
+            items: vec![], hops: plan_hops(&modes, &spec)? }, spec)?;
+        let table = tempfile::NamedTempFile::new()?;
+        table.as_file().set_len((cfg.hidden * 2) as u64)?;
+
+        let (qkv, mla) = (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"]);
+        let ffn = ["mlp.gate_proj", "mlp.up_proj"];
+        // Which of q / k / v hold the flipped sign, and the launches and matrices without an input step that follow.
+        for (bits, flipped, expected, reused) in [
+            (FITQ_Q4K6, [false, false, false], "ICOCOCO", 2), (FITQ_Q4K6, [false, false, true], "ICOCOICO", 1),
+            (FITQ_Q4K6, [false, true, false], "ICOICOICO", 0), (8, [false, false, false], "FFF", 0), (8, [false, true, false], "FFF", 0),
+        ] {
+            let label = format!("K{bits} {flipped:?}");
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let named = |names: &[&'static str], flips: &[bool]| names.iter().copied().zip(flips.iter().copied()).collect::<Vec<_>>();
+            let mut matrices = named(&qkv, &flipped);
+            matrices.extend(named(&ffn, &[false, false]));
+            let layers = vec![layer(devices[0], GlmNextAttention::Kda, bits, &matrices)?];
+            let mut peer_matrices = named(&mla, &[true, true]);
+            peer_matrices.extend(named(&ffn, &[false, true]));
+            let peer_layers = vec![layer(devices[1], GlmNextAttention::Mla, bits, &peer_matrices)?];
+            let head = GlmfHead::K6(matrix(devices[0], "lm_head", bits, false)?);
+            let weights = GlmfWeights { layers, norm: DeviceAllocation::from_allocation(Allocation::new(devices[0], 256, TEST)?), head };
+            let (embedding, ()) = TokenEmbedding::load(&library, EmbedSource { path: table.path().to_owned(), offset: 0, vocab: 1,
+                hidden: cfg.hidden, snapshot: None, tensor_name: "embed".into() }, EmbedPlacement::Gpu, || Ok(()))?;
+            let mut engine = GlmfEngine::new(&library, &programs, cfg.clone(), weights, Rc::new(Stream::new(devices[0])?), 1024, ROWS, 1,
+                ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS, None, None, false, &execution,
+                StepExperts { local_fp8: false, spark: false, tp2: false })?;
+            let installed = install(&library, &programs, devices[0], &engine.weights.layers)?;
+            engine.core.push(installed);
+            assert_eq!(engine.input_rotations(&[4096, 128])?, InputRotations { widths: [128, 4096].into(), core_matrices: 6,
+                wide_core_matrices: 6, premix_layers: 1, reused: reused + usize::from(bits != 8) }, "{label}: one GPU");
+
+            let plan = StepPlan { library: &library, programs: &programs, cfg: &cfg, scratch: GlmfScratchOptions::default(),
+                native: GlmfCoreScratch::default(), native_head: true, target_head: Default::default(), decode_rows: DECODE_ROWS, shared_records: 0,
+                shape: GlmfStepShape { lead: true, split: false, tp2_experts: false, local_experts: false, spark: false, partial_bytes: 2,
+                    output_shard: false, table_pages: 1, table_pool_pages: 1 } };
+            let mut w = plan.slots(0, ROWS, 1)?.pop().unwrap();
+            let retained = || Allocation::new(devices[0], 256, TEST);
+            let projection = engine.core_rank(0)?.projections.values().next().unwrap();
+            w.core = Some(Slot { scratch: Rc::new(Scratch { projection: Some(ProjectionLayout::new(&projection.program, ROWS)?.allocate(devices[0], TEST)?),
+                rows: ROWS, stages: BTreeMap::new() }), retained: [retained()?, retained()?, retained()?], lane: 0 });
+            let input = Allocation::new(devices[0], ROWS * K * 2, TEST)?;
+            let outputs = [0, 1, 2].map(|_| Allocation::new(devices[0], ROWS * N * 2, TEST).unwrap());
+            let layer0 = &engine.weights.layers[0];
+            let matrices = [0, 1, 2].map(|i| (qkv[i], outputs[i].buffer));
+            let launches = || -> Result<Vec<(char, Vec<usize>)>> {
+                Ok(fixture.program_launches(&library)?.into_iter().map(|l| (tags[l.index as usize], l.ptrs)).collect())
+            };
+            for rows in [1, 3, ROWS] {
+                fixture.record_program_launches(&library)?;
+                engine.core_linears(0, &w, layer0, &matrices, input.buffer, rows, 0, "m64")?;
+                let got = launches()?;
+                assert_eq!(got.iter().map(|l| l.0).collect::<String>(), expected, "{label} {rows} rows");
+                // Alone, every matrix rotates for itself; shared, the same launches remain but for the repeated inputs.
+                fixture.record_program_launches(&library)?;
+                for (name, output) in matrices { engine.core_linear(0, &w, layer0, name, input.buffer, output, rows, 0, "m64", false)?; }
+                let alone = launches()?;
+                assert_eq!(alone.iter().map(|l| l.0).collect::<String>(), if bits == 8 { "FFF" } else { "ICOICOICO" }, "{label}");
+                let others = |launches: &[(char, Vec<usize>)]| launches.iter().filter(|l| l.0 != 'I').cloned().collect::<Vec<_>>();
+                assert_eq!(others(&got), others(&alone), "{label} {rows} rows");
+                assert!(got.iter().filter(|l| l.0 == 'I').all(|l| alone.contains(l)), "{label} {rows} rows");
+            }
+            if bits == 8 {
+                // The live twin covers the decode bucket and rotates every matrix's own input.
+                let projection = engine.core_rank(0)?.projections.values().next().unwrap();
+                assert!(classify_trellis_live_requirements(&projection.program, ROWS).is_empty(), "{label}");
+                let header = Allocation::new(devices[0], 16, TEST)?;
+                let _live = engine.enter_live_rows(0, cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?);
+                fixture.record_program_launches(&library)?;
+                engine.core_linears(0, &w, layer0, &matrices, input.buffer, 8, 0, "m64")?;
+                assert_eq!(launches()?.iter().map(|l| l.0).collect::<String>(), "LLL", "{label}");
+            }
+
+            // The second GPU owns the MLA layer: its matrices and its shared q_a / kv_a rotation count too.
+            let stream_owner = Rc::new(Stream::new(devices[1])?);
+            let caches = devices[1].run(|| Caches::new(&library, &cfg, &[], UNIT_PAGES, 1, 1, cfg.kda_heads, IndexCache::Keys, KdaState::F32,
+                DECODE_ROWS, None, false))?;
+            engine.core.push(install(&library, &programs, devices[1], &peer_layers)?);
+            engine.peer = Some(GlmfPeer { device: 1, stream: stream_owner.raw, stream_owner, layers: peer_layers, caches,
+                decode_workspace: RefCell::new(None), prefill_slots: RefCell::new(Vec::new()),
+                graphs: RefCell::new(GraphBank::with_family("glm5_flash")), l2: None });
+            let shared = if bits == 8 { 0 } else { reused + 2 };
+            assert_eq!(engine.input_rotations(&[4096; 42])?, InputRotations { widths: [4096].into(), core_matrices: 10,
+                wide_core_matrices: 10, premix_layers: 42, reused: shared }, "{label}: two GPUs");
+        }
+
+        // Weights run only on programs of their own width: a package without them is refused by name, and so is one
+        // whose program, or whose live twin, rotates in another width than its policy states.
+        let load = |manifest: serde_json::Value, rotation| -> Result<String> {
+            let programs = library.programs()?.with_manifest_value(manifest)?;
+            let loaded = Projection::load_rotated(&programs, K, N, 1, 8, "fitq_plain8", rotation, ROWS, TrellisDType::Bf16);
+            Ok(loaded.err().map_or_else(String::new, |error| format!("{error:#}")))
+        };
+        assert_eq!(load(manifest.clone(), 4096)?, "");
+        assert!(load(manifest.clone(), 2048)?.contains("2048-wide input rotation"));
+        for (program, expected) in [("input_r4096", "program input rotation differs from its row policy"),
+            ("fused_r4096", "program input rotation differs from its row policy"), ("fused_r4096_live", "_live input rotation differs from base")] {
+            let mut changed = manifest.clone();
+            let entry = changed["programs"].as_array_mut().unwrap().iter_mut()
+                .find(|p| p["name"] == format!("dense_trellis_k6_{program}")).unwrap();
+            entry["geometry"]["rotation"] = json!(2048);
+            let error = load(changed, 4096)?;
+            assert!(error.contains(expected), "{program}: {error}");
+        }
         Ok(())
     }
 
@@ -1795,13 +2111,13 @@ mod tests {
                         projection: Some(ProjectionLayout { rows: layout.rows, extents: layout.extents }.allocate(device, TEST)?) }),
                         retained: [retained()?, retained()?, retained()?], lane: 0 });
                     engine.core.clear();
-                    engine.core.push(Some(Rank { projections: BTreeMap::from([(k, projection)]), scratch: [None, None],
+                    engine.core.push(Some(Rank { projections: BTreeMap::from([(k, projection)]), ingress: BTreeMap::new(), scratch: [None, None],
                         bf16: cuteafd_ffi::draft_projection::DraftProjections::load(&programs, &[], ROWS)?,
                         add: library.bf16_f32_add()?, bf16_add: library.bf16_add()?, narrow: library.f32_bf16_narrow()? }));
                     let known = operands.iter().copied().chain([("input", input.buffer), ("output", output.buffer)]).collect::<Vec<_>>();
                     let launches = |rows: usize, cap: &str| -> Result<Vec<(char, Vec<&str>)>> {
                         fixture.record_program_launches(&library)?;
-                        engine.core_linear(0, &w, &engine.weights.layers[0], NAME, input.buffer, output.buffer, rows, 0, cap)?;
+                        engine.core_linear(0, &w, &engine.weights.layers[0], NAME, input.buffer, output.buffer, rows, 0, cap, false)?;
                         Ok(fixture.program_launches(&library)?.into_iter().map(|l| (tags[l.index as usize], l.ptrs.iter().map(|&p|
                             known.iter().find(|(_, b)| b.ptr as usize == p).map_or("scratch", |(name, _)| *name)).collect())).collect())
                     };

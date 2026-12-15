@@ -861,6 +861,22 @@ impl<'a> Projection<'a> {
 }
 
 
+/// The input step of each resident matrix as a class: equal stored signs, rotation width and input program (the `&str`),
+/// keyed by the sign vector's device address. Matrices of one class rotate the same rows to the same bytes. The signs are
+/// compared as stored, never assumed equal. Call on the weights' device, after their upload.
+pub fn input_classes<'w, 'a: 'w>(library: &cuteafd_ffi::NativeLibrary,
+    matrices: impl IntoIterator<Item = (&'w CoreWeights<'a>, &'w str)>) -> Result<BTreeMap<usize, usize>> {
+    library.cuda_device_synchronize()?;
+    let (mut classes, mut of) = (BTreeMap::new(), BTreeMap::new());
+    for (weights, program) in matrices {
+        let mut signs = vec![0u8; weights.suh.buffer.bytes];
+        library.copy_d2h_quiescent(&mut signs, weights.suh.buffer)?;
+        let next = classes.len();
+        of.insert(weights.suh.buffer.ptr as usize, *classes.entry((signs, weights.rotation, program)).or_insert(next));
+    }
+    Ok(of)
+}
+
 /// Target and drafter use independent scratch even though they share the head weights.
 pub struct CoreHead<'a> {
     projection: Projection<'a>, scratch: ProjectionScratch<'a>, device: Device<'a>,
@@ -959,6 +975,35 @@ mod upload_tests {
             assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).count(),1);
             assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_some()).count(),3);
         }
+        Ok(())
+    }
+
+    /// Matrices share a class only with equal stored signs, rotation width and input program.
+    #[test]
+    fn input_classes_compare_the_stored_signs() -> Result<()> {
+        use cuteafd_loader_io::formats::{dense_trellis::NativeTrellisShard, exl3_storage::Exl3Codebook};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 1 };
+        // Signs of 256 inputs: all plus, and one that differs in its last sign alone.
+        let plus = 0x3c00u16.to_le_bytes().repeat(256);
+        let mut last = plus.clone(); last[511] |= 0x80;
+        let upload = |rotation, signs: &[u8]| {
+            let payload_bytes = 256 * 128 * 6 / 8 + Exl3Codebook::Fitq.row_scale_bytes(128);
+            CoreWeightLayout { rotation, stem: "model.gate".into(), side: TrellisSide::Output, rank: 0, ranks: 1, shape: [128, 256],
+                bytes: payload_bytes + 2 * (256 + 128), bits: 6, codebook: Exl3Codebook::Fitq }
+                .upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::Fitq, shard: NativeTrellisShard { shape: [128, 256],
+                    side: TrellisSide::Output, payload: vec![0; payload_bytes], suh: signs.to_vec(), svh: 0x3c00u16.to_le_bytes().repeat(128) } })
+        };
+        let weights = [upload(256, &plus)?, upload(256, &plus)?, upload(256, &last)?, upload(128, &plus)?, upload(256, &plus)?];
+        let programs = ["wide", "wide", "wide", "wide", "other"];
+        let classes = device.run(|| input_classes(&library, weights.iter().zip(programs)))?;
+        let of = |i: usize| classes[&(weights[i].suh.buffer.ptr as usize)];
+        assert_eq!(classes.len(), 5);
+        assert_eq!(of(0), of(1));
+        assert_eq!(std::collections::BTreeSet::from([of(0), of(2), of(3), of(4)]).len(), 4, "{classes:?}");
         Ok(())
     }
 

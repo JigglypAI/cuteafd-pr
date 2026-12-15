@@ -79,6 +79,27 @@ routers, embeddings, the vision tower and routed experts unchanged.
 The v6 original max comparison used FP8-QK MLA attention. The v7 study
 compares every view with the same attention settings as the K8 base.
 
+FITQ packages may rotate a matrix's input in blocks wider than 128 (#871). Such a package states
+`"fitq_format": 2` and stores every matrix's widths ([format](../mc-checkpoints.md)). GLM Flash runs the
+4096-wide hidden state as one block for the attention projections that read it, the dense, shared and
+routed gate / up and the LM head, and the 1536-wide `q_b_proj` input in blocks of 512. Inputs that two RTX
+split (`o_proj`, `down_proj`) and all outputs rotate in 128. A width without an installed program is refused
+by name.
+
+- Core: only the input step differs. The wide programs (`trellis_input_k4096_r4096_bf16`,
+  `trellis_input_k1536_r512_bf16`, and the fused K8, live and INT8 prefill programs named `..._r4096_...` or
+  `..._r512_...`) stand beside the 128-wide ones and share their core and output programs.
+- Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
+  `expert_reply_exl3_input_mix_h4096_r4096`, then runs the unchanged expert kernels. The expert packages are
+  the same for both formats.
+- Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
+  dense or shared gate and up) rotate them once in the K6 chain, in either format. Fused K8 and INT8 prefill
+  programs rotate inside the launch and do not share.
+
+Nothing here has an option. Each launch logs one line, `GLM Flash trellis input rotations`, with the widths
+in use, the core matrices of all GPUs (a split matrix counts on each), the routed layers with a mix, and
+whether a rotation is shared.
+
 ## Engineering summary
 
 - Attention: hybrid — Kimi Delta Attention (token-sequential linear
