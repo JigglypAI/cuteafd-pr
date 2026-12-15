@@ -778,7 +778,7 @@ release_source_dir=""
 
 if grep -q kimi_pmul1x_k1p5_ "$artifact_dir/PROGRAMS.json"; then
   touch "$release_leg_log_dir/pmul-coordinator"
-else
+elif [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" != ON ]]; then
   build_coordinator_image
 fi
 )
@@ -1050,6 +1050,10 @@ if release_ssh "$seed_host" "grep -q kimi_pmul1x_k1p5_ '$remote_dir/.cuteafd-rel
   release_sync "$seed_host:$remote_dir/.cuteafd-release-image/PROGRAMS.json" "$release_leg_log_dir/worker-union.tmp"
   mv "$release_leg_log_dir/worker-union.tmp" "$release_leg_log_dir/PROGRAMS.spark.json"
 fi
+if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+  release_sync "$seed_host:$remote_dir/.cuteafd-release-image/qwen4moe/roles/spark/role-receipt.json" \
+    "$release_leg_log_dir/qwen4moe-spark-role-receipt.json"
+fi
 build_spark_release_leg image
 verify_remote_source_manifest
 )
@@ -1110,6 +1114,21 @@ if [[ -f "$release_leg_log_dir/pmul-coordinator" || -f "$release_leg_log_dir/PRO
     --primary "$artifact_dir/PROGRAMS.json" --spark-candidate "$release_leg_log_dir/PROGRAMS.spark.json"
   cmp -s "$artifact_dir/PROGRAMS.spark.json" "$release_leg_log_dir/PROGRAMS.spark.json" ||
     release_die "packaged PMUL companion differs from this release's worker export"
+fi
+# Qwen4 MoE FP8 experts on a Spark need the Spark's role receipt in the coordinator's kit.
+if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+  python3 "$repo_root/scripts/build/package-qwen4moe-program-kit.py" attach-spark \
+    --kit "$artifact_dir/qwen4moe" \
+    --spark-receipt "$release_leg_log_dir/qwen4moe-spark-role-receipt.json"
+  python3 "$repo_root/scripts/build/package-qwen4moe-program-kit.py" verify \
+    --role coordinator \
+    --manifest "$artifact_dir/PROGRAMS.json" \
+    --native-lib "$artifact_dir/libcuteafd_native.so" \
+    --sparkinfer-lock "$repo_root/third_party/sparkinfer.lock.json" \
+    --kit "$artifact_dir/qwen4moe" \
+    --require-spark
+fi
+if [[ -f "$release_leg_log_dir/pmul-coordinator" || "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
   build_coordinator_image
 fi
 

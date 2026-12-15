@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -182,3 +183,132 @@ def test_release_build_always_leaves_the_directory_the_image_copies(tmp_path, sw
     copies = [line.split()[1:] for line in (ROOT / "docker/Dockerfile.release").read_text().splitlines()
               if line.startswith("COPY .cuteafd-release-image/qwen4moe")]
     assert copies == [[".cuteafd-release-image/qwen4moe/", "/opt/cuteafd/share/qwen4moe/"]]
+
+
+BUILD = (ROOT / "build.sh").read_text()
+LEG_TAIL = BUILD[BUILD.index('if grep -q kimi_pmul1x_k1p5_ "$artifact_dir/PROGRAMS.json"'):]
+LEG_TAIL = LEG_TAIL[:LEG_TAIL.index("\nfi\n") + 4]
+SPARK_TAIL = BUILD.split("# Make this generation's completed worker union", 1)[1]
+SPARK_TAIL = "#" + SPARK_TAIL[:SPARK_TAIL.index("verify_remote_source_manifest\n")]
+AFTER_LEGS = BUILD.split("\nrelease_build_legs\n", 1)[1].split('echo "== exporting release binaries =="', 1)[0]
+
+
+def _bash(script, root, switch, **env):
+    environ = {"PATH": "/usr/bin:/bin", "root": str(root), "artifact_dir": str(root / "artifacts"),
+               "release_leg_log_dir": str(root / "legs"), "repo_root": str(root / "repo"), "seed_host": "seed",
+               "remote_dir": "/remote", **env}
+    if switch is not None:
+        environ["CUTEAFD_RELEASE_QWEN4_MOE_AOT"] = switch
+    return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=environ, text=True, capture_output=True)
+
+
+@pytest.mark.parametrize("pmul", [False, True])
+@pytest.mark.parametrize("switch", [None, "OFF", "ON"])
+def test_release_assembles_the_coordinator_image_once_after_what_it_waits_for(tmp_path, switch, pmul):
+    for name in ("artifacts", "legs"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "artifacts/PROGRAMS.json").write_text("kimi_pmul1x_k1p5_" if pmul else "{}")
+    (tmp_path / "artifacts/PROGRAMS.spark.json").touch()
+    (tmp_path / "artifacts/qwen4moe").mkdir()
+    stubs = f"""
+log() {{ echo "$*" >>"$root/trace"; }}
+release_die() {{ echo "$*" >&2; exit 8; }}
+build_coordinator_image() {{ log image; }}
+build_spark_release_leg() {{ log "spark $1"; }}
+release_ssh() {{ {"true" if pmul else "false"}; }}
+release_sync() {{ log "fetch ${{1#seed:/remote/.cuteafd-release-image/}}"; touch "${{@: -1}}"; }}
+python3() {{ log "$(basename "$1") $2"; }}
+"""
+    done = _bash(stubs + LEG_TAIL + "log legs\n" + SPARK_TAIL + AFTER_LEGS, tmp_path, switch)
+    assert done.returncode == 0, done.stderr
+    on = switch == "ON"
+    assert (tmp_path / "trace").read_text().splitlines() == [
+        *([] if on or pmul else ["image"]), "legs",
+        *(["fetch PROGRAMS.json"] if pmul else []),
+        *(["fetch qwen4moe/roles/spark/role-receipt.json"] if on else []), "spark image",
+        *(["package-pmul-programs.py --role"] if pmul else []),
+        *([f"package-qwen4moe-program-kit.py {action}" for action in ("attach-spark", "verify")] if on else []),
+        *(["image"] if on or pmul else [])]
+
+
+def _elf(kind, machine):
+    return b"\x7fELF\x02\x01".ljust(16, b"\0") + struct.pack("<HH", kind, machine) + bytes(44)
+
+
+def _built_kit(packager, root, role, lock):
+    """A role's PROGRAMS.json, native library and the kit the release build packages from them."""
+    spec, objects = packager.ROLES[role], root / "objects"
+    objects.mkdir(parents=True)
+    programs = []
+    for rows, units, owned in packager.WIDENED_GEOMETRIES:
+        label, scratch = f"qwen4moe_fp8_r{rows}_u{units}_n{owned}", 4096
+        (objects / f"{label}.o").write_bytes(_elf(1, spec["elf_machine"]) + label.encode())
+        (objects / f"{label}.h").write_text(label)
+        sha = lambda suffix: hashlib.sha256((objects / f"{label}{suffix}").read_bytes()).hexdigest()
+        pointers = packager.expected_routed_pointers(owned)
+        rank = {"recipe": packager.PACKAGE, "hidden": 2048, "intermediate": 512, "experts": 256, "top_k": 8,
+                "tile_m": 16, "unit_order": "ascending_expert_then_logical_unit",
+                "activation": "dynamic_e4m3_f32_k128", "weight_scale": "f32_128x128", "wire": "bf16",
+                "max_rows": rows, "units_per_expert": units, "owned_units": owned,
+                "scratch_regions": {"main": [0, scratch]}}
+        (objects / f"{label}.rank-receipt.json").write_bytes(packager.canonical_json_bytes({
+            "schema": "qwen4moe.union-rank-program.v1", "label": label, "arch": spec["sm"], "geometry": rank,
+            "scratch_bytes": {"scratch": scratch}, "object_sha256": sha(".o"), "header_sha256": sha(".h"),
+            "abi": {"pointers": [[p[k] for k in ("name", "dtype", "shape", "role")] for p in pointers],
+                    "scalars": [["rows", "int32"]], "stream": "stream"},
+            "rank_bindings": [{"world": 1}]}))
+        receipt = sha(".rank-receipt.json")
+        programs.append({
+            "name": packager.expected_table_name(receipt), "family": "qwen4moe", "op": "routed_w8a8",
+            "params": {"max_rows": rows, "units_per_expert": units, "owned_units": owned}, "capacity_rows": rows,
+            "scratch_bytes_at_capacity": {"scratch": scratch}, "pointers": pointers,
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "geometry": {"arch": spec["sm"], "receipt_sha256": receipt, "object_sha256": sha(".o"),
+                         "rank_geometry": rank},
+            "object_file": f"{label}.o", "rank_receipt_file": f"{label}.rank-receipt.json",
+            "object_sha256": sha(".o")})
+    for name in sorted(packager.EXPECTED_CORE_SET) if role == "coordinator" else ():
+        programs.append({
+            "name": name, "family": "qwen4moe", "op": name.removeprefix("qwen4moe_"), "params": {"max_rows": 4096},
+            "capacity_rows": 4096, "scratch_bytes_at_capacity": {},
+            "pointers": [{"name": "x", "dtype": "bfloat16", "shape": "[rows]", "role": "in"}],
+            "scalars": [{"name": "rows", "type": "int32"}], "geometry": {"max_rows": 4096}})
+    (root / "PROGRAMS.json").write_text(json.dumps({"schema": 1, "programs": programs}))
+    (root / "libcuteafd_native.so").write_bytes(_elf(3, spec["elf_machine"]))
+    packager.package_kit(role=role, manifest_path=root / "PROGRAMS.json", objects_dir=objects,
+                         native_lib_path=root / "libcuteafd_native.so", output_dir=root / "qwen4moe",
+                         sparkinfer_lock_path=lock)
+    return root
+
+
+@pytest.mark.parametrize("receipt", ["this build's", "none", "another pin's"])
+def test_release_image_needs_this_builds_spark_receipt(release, packager, tmp_path, receipt):
+    lock, other = tmp_path / "repo/third_party/sparkinfer.lock.json", tmp_path / "other.lock.json"
+    lock.parent.mkdir(parents=True)
+    for path, digit in ((lock, "1"), (other, "2")):
+        path.write_text(json.dumps({"revision": digit * 40, "source_tree_sha256": digit * 64}))
+    (tmp_path / "repo/scripts").symlink_to(ROOT / "scripts")
+    _built_kit(packager, tmp_path / "artifacts", "coordinator", lock)
+    spark = _built_kit(packager, tmp_path / "spark", "spark", other if receipt == "another pin's" else lock)
+    (tmp_path / "legs").mkdir()
+    if receipt != "none":
+        (tmp_path / "legs/qwen4moe-spark-role-receipt.json").write_bytes(
+            (spark / "qwen4moe/roles/spark/role-receipt.json").read_bytes())
+    image = """
+release_die() { echo "$*" >&2; exit 8; }
+build_coordinator_image() {
+  mkdir -p "$root/image/share" "$root/image/lib"
+  cp -r "$artifact_dir/qwen4moe" "$artifact_dir/PROGRAMS.json" "$root/image/share"
+  cp "$artifact_dir/libcuteafd_native.so" "$root/image/lib"
+}
+"""
+    done = _bash(image + AFTER_LEGS, tmp_path, "ON", PYTHONDONTWRITEBYTECODE="1")
+    if receipt != "this build's":
+        assert done.returncode and not (tmp_path / "image").exists()
+        assert ("missing Spark role receipt" if receipt == "none" else "sparkinfer_revision mismatch") in done.stderr, done.stderr
+        return
+    assert done.returncode == 0, done.stderr
+    kit = json.loads((tmp_path / "image/share/qwen4moe/kit.json").read_text())
+    assert kit["roles"]["spark"]["library_sha256"] == hashlib.sha256(
+        (spark / "libcuteafd_native.so").read_bytes()).hexdigest()
+    release.check_qwen4_moe_kit(tmp_path / "image", "coordinator", release.scopes_module(ROOT).qwen4_moe_kit_contract())
