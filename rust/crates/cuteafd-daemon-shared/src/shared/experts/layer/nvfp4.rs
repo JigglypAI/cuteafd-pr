@@ -12,7 +12,7 @@ use super::{ExpertLayer, ExpertLoadBudget, ResidentPlane, EXPERT_READ_LANES};
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use crate::shared::memory::Tag;
 
 /// Staging slot order produced by `V41Nvfp4Staging`.
@@ -72,7 +72,7 @@ fn align_up(value: usize, alignment: usize) -> usize {
 
 /// The allocator and planner share the same calibrated packed-plane source.
 pub fn plane_sizes(intermediate: usize) -> [usize; 4] {
-    cuteafd_loader::placement::families::deepseek_v41::resident_planes(
+    cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_planes(
         HIDDEN as u64, intermediate as u64, true).expect("validated NVFP4 geometry").map(|n| n as usize)
 }
 
@@ -134,7 +134,7 @@ impl<'a> Nvfp4Side<'a> {
         let staging = catalog.nvfp4_expert_staging(layer.expert(0))?;
         let sizes = plane_sizes(Self::kernel_intermediate(library, catalog, layer)?);
         let resident_bytes = usize::try_from(
-            cuteafd_loader::placement::families::deepseek_v41::resident_bytes(
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_bytes(
                 HIDDEN as u64, Self::kernel_intermediate(library, catalog, layer)? as u64,
                 experts as u64, true)?)?;
         ensure!(sizes.iter().sum::<usize>() * experts + experts * 16 == resident_bytes,
@@ -150,7 +150,7 @@ impl<'a> Nvfp4Side<'a> {
                 .minimum_read_scratch_bytes()
                 .checked_mul(64 * EXPERT_READ_LANES)
                 .context("NVFP4 read scratch overflow")?
-                .max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES),
+                .max(cuteafd_loader_io::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES),
         })
     }
 

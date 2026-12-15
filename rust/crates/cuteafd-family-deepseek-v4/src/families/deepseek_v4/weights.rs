@@ -6,9 +6,8 @@ use crate::shared::memory::{DeviceAllocation, device::Device, weight_arena::Devi
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::deepseek_v4::{DeepseekV4Config,
-    resident::{layer_sources, resident_operands, scale_extents, share, Prep, Share, WeightSplit}};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_deepseek::{families::deepseek_v4::DeepseekV4Config, families::deepseek_v4::resident::layer_sources, families::deepseek_v4::resident::resident_operands, families::deepseek_v4::resident::scale_extents, families::deepseek_v4::resident::share, families::deepseek_v4::resident::Prep, families::deepseek_v4::resident::Share, families::deepseek_v4::resident::WeightSplit};
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES};
@@ -62,10 +61,10 @@ pub struct ModelWeights<'a> {
 
 impl ModelWeights<'_> {
     pub fn allocation_receipts(&self, shares: &[Vec<LayerWeights<'_>>],
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::Lifetime;
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         use crate::shared::memory::receipts::Inventory;
         let mut inventory = Inventory::new(devices, "v4/weights", Lifetime::RESIDENT,
             Category::Weights, "retained V4 target and drafter weights");
@@ -218,7 +217,7 @@ impl<'a> WeightLoader<'a, '_> {
     }
 
     pub fn layer(&self, cfg: &DeepseekV4Config, layer: usize) -> Result<Vec<LayerWeights<'a>>> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let mode = if self.peers.is_empty() { LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner } }
             else { LayerMode::HeadSplit };
         self.layer_mode(cfg, layer, mode)
@@ -226,7 +225,7 @@ impl<'a> WeightLoader<'a, '_> {
 
     /// Explicit frozen owner mode selected before uploading this layer.
     fn layer_mode(&self, cfg: &DeepseekV4Config, layer: usize,
-        mode: cuteafd_loader::placement::LayerMode) -> Result<Vec<LayerWeights<'a>>> {
+        mode: cuteafd_loader_placement::placement::LayerMode) -> Result<Vec<LayerWeights<'a>>> {
         let ratio = *cfg.compress_ratios.get(layer).context("V4 weight layer past config")?;
         let layout = WeightSplit::for_mode(mode, ratio, self.ranks())?;
         if self.peers.is_empty() {
@@ -331,7 +330,7 @@ impl<'a> WeightLoader<'a, '_> {
     /// second value), the drafter and the head.
     #[allow(clippy::type_complexity)]
     pub fn model(&self, cfg: &DeepseekV4Config, dspark: bool) -> Result<(ModelWeights<'a>, Vec<Vec<LayerWeights<'a>>>)> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let modes = vec![if self.ranks() == 1 { LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner } }
             else { LayerMode::HeadSplit }; cfg.n_layers];
         self.model_modes(cfg, dspark, &modes)
@@ -341,7 +340,7 @@ impl<'a> WeightLoader<'a, '_> {
     /// any weight upload and verify final per-operand sizes on every rank.
     #[allow(clippy::type_complexity)]
     pub fn model_modes(&self, cfg: &DeepseekV4Config, dspark: bool,
-        modes: &[cuteafd_loader::placement::LayerMode]) -> Result<(ModelWeights<'a>, Vec<Vec<LayerWeights<'a>>>)> {
+        modes: &[cuteafd_loader_placement::placement::LayerMode]) -> Result<(ModelWeights<'a>, Vec<Vec<LayerWeights<'a>>>)> {
         let inventory = resident_operands(cfg, modes, self.ranks(), dspark,
             self.catalog.tensors().iter().map(|t| &t.metadata))?;
         let mut shares: Vec<Vec<LayerWeights<'a>>> = (0..self.ranks()).map(|_| Vec::new()).collect();
@@ -421,7 +420,7 @@ mod tests {
     #[test]
     fn v4_layer_vector_push_plans_match_mount_slices_tp1_tp2_tp4() -> Result<()> {
         use crate::shared::experts::rtx::dense::append;
-        use cuteafd_loader::push_load::builder::Builder;
+        use cuteafd_loader_placement::push_load::builder::Builder;
         let root = tempfile::tempdir()?;
         let path = root.path().join("layer.safetensors");
         let bytes: Vec<_> = (0..256).map(|i| i as u8).collect();
@@ -490,7 +489,7 @@ mod tests {
 
     #[test]
     fn v4_modes_load_attention_only_on_its_owner() -> Result<()> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         for owner in 0..2 {
             let layout = WeightSplit::for_mode(LayerMode::Whole { gpu: owner, ffn: FfnMode::Split }, 4, 2)?;
             for operand in ["attn.fn", "attn.norm", "w_qkv", "w_qkv_scale", "w_q", "attn_sink",

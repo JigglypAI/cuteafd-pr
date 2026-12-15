@@ -7,10 +7,22 @@ repository.workspace = true
 
 [features]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
-dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks"]
+dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks"]
 test-support = [
   "cuteafd-bench/test-support",
   "cuteafd-loader/test-support",
+  "cuteafd-loader-deepseek/test-support",
+  "cuteafd-loader-ergo/test-support",
+  "cuteafd-loader-ernie55-flash/test-support",
+  "cuteafd-loader-glm5/test-support",
+  "cuteafd-loader-glm5-flash/test-support",
+  "cuteafd-loader-inkling2/test-support",
+  "cuteafd-loader-io/test-support",
+  "cuteafd-loader-kimi-k3/test-support",
+  "cuteafd-loader-ling3/test-support",
+  "cuteafd-loader-placement/test-support",
+  "cuteafd-loader-plan/test-support",
+  "cuteafd-loader-qwen4/test-support",
   "cuteafd-ffi/test-support",
   "cuteafd-transport/test-support",
   "dep:async-stream",
@@ -33,6 +45,19 @@ cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-loader = { path = "../cuteafd-loader" }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek" }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo" }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash" }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5" }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash" }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3" }
+cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3" }
+cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4" }
 cuteafd-transport = { path = "../cuteafd-transport" }
 io-uring.workspace = true
 libc.workspace = true
@@ -54,6 +79,20 @@ async-stream.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
 cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek", features = ["test-support"] }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo", features = ["test-support"] }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash", features = ["test-support"] }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5", features = ["test-support"] }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash", features = ["test-support"] }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
+cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3", features = ["test-support"] }
+cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-support"] }
+cuteafd-loader-step5 = { path = "../cuteafd-loader-step5", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
 tempfile.workspace = true

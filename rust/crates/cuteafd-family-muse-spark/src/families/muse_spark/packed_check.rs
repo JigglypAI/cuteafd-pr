@@ -95,7 +95,7 @@ fn qualify(mut args: GoldenArgs) -> Result<()> {
                 |s, callback| packed_unit(backend, s, cache.pool(), callback))?;
         }
         let wide = backend.geometry().decode_rows;
-        if wide > cuteafd_loader::families::muse_spark::lane::HEAD_ROWS {
+        if wide > cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS {
             drop(cache);
             drop(family);
             let windows: Vec<&[u32]> = selected.iter().map(|w| w.tokens.as_slice()).collect();
@@ -107,7 +107,7 @@ fn qualify(mut args: GoldenArgs) -> Result<()> {
 
 /// Partition `total` verify rows across sequences of at most `SWA_RING_STEP` rows each.
 fn wide_verify_partition(total: usize) -> Vec<usize> {
-    let per_seq_cap = 32usize.min(cuteafd_loader::families::muse_spark::cache::SWA_RING_STEP as usize);
+    let per_seq_cap = 32usize.min(cuteafd_loader_muse_spark::families::muse_spark::cache::SWA_RING_STEP as usize);
     let seqs = total.div_ceil(per_seq_cap).max(2);
     let base = total / seqs;
     let extra = total % seqs;
@@ -274,7 +274,7 @@ fn snapshot_and_restore(backend: &MuseBackend<'_, '_>, family: &super::prefix::M
     family.restore(Some(MarkSlot(0)), &mut restored, placement.len).map_err(boxed)?;
     family.capture(MarkSlot(1), &restored, placement.len).map_err(boxed)?;
     family.drain().map_err(boxed)?;
-    let cache = cuteafd_loader::families::muse_spark::cache::MuseCacheLayout::with_formats(backend.cfg, backend.ranks.len(),
+    let cache = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseCacheLayout::with_formats(backend.cfg, backend.ranks.len(),
         backend.ranks[0].kv.full_format, backend.ranks[0].kv.sliding_format)?;
     let (record, page_bytes) = (usize::try_from(cache.record_bytes)?, usize::try_from(cache.page_bytes)?);
     let sliding_record = usize::try_from(cache.sliding_record_bytes)?;

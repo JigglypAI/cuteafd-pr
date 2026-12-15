@@ -594,7 +594,7 @@ pub struct Configuration {
     #[serde(default)]
     pub layout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mapped_placement: Option<cuteafd_loader::formats::mapped_preload::MappedPlacement>,
+    pub mapped_placement: Option<cuteafd_loader_io::formats::mapped_preload::MappedPlacement>,
     /// Every resolved option with its default.
     #[serde(default)]
     pub settings: Vec<Setting>,
@@ -1318,7 +1318,7 @@ mod tests {
 
     #[test]
     fn configuration_preserves_resolved_mapped_placement() {
-        use cuteafd_loader::formats::mapped_preload::MappedPlacement;
+        use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
         let mut configuration = Configuration::default();
         let old = serde_json::to_value(&configuration).unwrap();
         assert!(old.get("mapped_placement").is_none());

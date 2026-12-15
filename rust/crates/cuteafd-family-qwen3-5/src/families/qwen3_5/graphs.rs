@@ -2,7 +2,7 @@
 //! scatters remain ordered eager work outside each complete layer segment.
 use super::*;
 use crate::shared::decode_graph::{GraphBank, GraphOwner, device::{self, Basis, Cycle, Preference, Site}};
-use cuteafd_loader::serving_capacity::qwen35_graphs::{self, Geometry};
+use cuteafd_loader_qwen3_5::{serving_capacity::qwen35_graphs, serving_capacity::qwen35_graphs::Geometry};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
 pub struct GraphBypass {
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn dense_cpu_decode_exact_graph_keys_keep_shipping_guard() {
-        use cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeShape;
         for budget in [64, 65, 96, 128] {
             let shape = DecodeShape::for_rows(budget).unwrap();
             let mut keys = std::collections::HashSet::new();

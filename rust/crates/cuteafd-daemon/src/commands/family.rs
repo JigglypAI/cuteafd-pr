@@ -1,5 +1,5 @@
 //! One `serve` and one `golden` for every family. The family comes from the
-//! checkpoint (`cuteafd_loader::plan::family::detect` on `--snapshot`) or from
+//! checkpoint (`cuteafd_loader::plan::family_registry::detect` on `--snapshot`) or from
 //! `--family`; the remaining arguments go to that family's command, which keeps
 //! its own options (`cuteafd serve --family glm5 --help`). The per-family
 //! commands (`serve-glm`, `glm-golden`, ...) stay as hidden aliases.
@@ -326,18 +326,18 @@ fn parse_detection_with_env(
 
 /// The family id of the checkpoint at `snapshot`.
 pub(crate) fn detect(snapshot: &Path, exlr8_manifest: Option<&str>) -> Result<&'static str> {
-    detect_view(&cuteafd_loader::plan::checkpoint::CheckpointView::select_with_manifest(
+    detect_view(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_manifest(
         snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
         exlr8_manifest,
     )?)
 }
 
-fn detect_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> Result<&'static str> {
+fn detect_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<&'static str> {
     let snapshot = view.snapshot();
-    let checkpoint = cuteafd_loader::plan::Checkpoint::inventory_view(view)
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::inventory_view(view)
         .with_context(|| format!("reading {}", snapshot.display()))?;
-    let family = cuteafd_loader::plan::family::detect(&checkpoint)
+    let family = cuteafd_loader::plan::family_registry::detect(&checkpoint)
         .with_context(|| format!("{}: no supported family (run `cuteafd plan` on it)", snapshot.display()))?;
     Ok(family.id())
 }
@@ -346,7 +346,7 @@ fn detect_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> Resul
 /// or None after printing help.
 pub(crate) struct ResolvedFamily {
     pub argv: Vec<String>,
-    pub view: Option<cuteafd_loader::plan::checkpoint::CheckpointView>,
+    pub view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
 }
 
 pub(crate) fn resolve(kind: Kind, args: FamilyArgs) -> Result<Option<ResolvedFamily>> {

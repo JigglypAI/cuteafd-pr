@@ -1274,7 +1274,7 @@ impl<'a> ExchangeStorage<'a> {
     }
 
     pub fn allocation_aliases(&self, census: &mut crate::shared::memory::receipts::Census,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>, name: &str) -> Result<()> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>, name: &str) -> Result<()> {
         for (field, owner) in [("control", Some(&self.control)), ("pull", self.pull_block.as_ref())] {
             if let Some(owner) = owner {
                 census.mapped_pinned(owner.library, devices, format!("{name}.{field}.mapped"), owner.buffer)?;
@@ -1394,7 +1394,7 @@ impl<'a> Waves<'a> {
     }
 
     pub fn allocation_aliases(&self, census: &mut crate::shared::memory::receipts::Census,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>, name: &str) -> Result<()> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>, name: &str) -> Result<()> {
         // Report whole egress backing, not a separately charged alias per slot.
         let mut observed = std::collections::BTreeSet::new();
         for (slot, arena) in self.arenas.iter().enumerate() {

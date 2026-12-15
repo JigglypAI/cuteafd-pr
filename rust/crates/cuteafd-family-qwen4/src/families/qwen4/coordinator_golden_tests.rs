@@ -111,7 +111,7 @@ pub fn mount<'l>(library: &'l NativeLibrary, checkpoint: &Checkpoint, cfg: &Qwen
 #[ignore = "requires CUTEAFD_PUSH_QWEN4, CUTEAFD_NATIVE_LIB and two RTX GPUs"]
 fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let checkpoint = Checkpoint::coordinator(&snapshot, true, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_qwen4::FAMILIES, &snapshot, true, true)?;
     let cfg = Qwen4Config::read(&snapshot)?;
     let library = library()?;
     library.cuda_set_device(0)?;
@@ -132,13 +132,13 @@ fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
 fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     use crate::shared::experts::rtx::dense::{DenseLoad, STEP_BYTES};
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let checkpoint = Checkpoint::coordinator(&snapshot, true, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_qwen4::FAMILIES, &snapshot, true, true)?;
     let cfg = Qwen4Config::read(&snapshot)?;
     let library = library()?;
     library.cuda_set_device(0)?;
     for gpu in [0, 1] { Device { library: &library, id: gpu }.run(|| library.cuda_enable_peer(1 - gpu))?; }
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
-    let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot, cuteafd_loader_qwen4::FAMILIES)?;
     let layers = golden_layers(&cfg)?;
     let sockets = tempfile::tempdir()?;
     let mut actual = Digests::new();

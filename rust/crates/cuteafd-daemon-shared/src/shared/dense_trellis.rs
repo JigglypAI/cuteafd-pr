@@ -2,9 +2,8 @@
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
-use cuteafd_loader::{LoadedTensor, placement::Demand, formats::{
-    dense_trellis::{LoadedDenseTrellis, TrellisSide}, exl3_storage::{exl3_module, Exl3Codebook},
-    trellis_core::ProjectionScratchLayout}};
+use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::exl3_module, formats::exl3_storage::Exl3Codebook};
+use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
     dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy,
         TrellisDType, GroupedWorkspace, GROUPS}};
@@ -16,18 +15,18 @@ use cuteafd_core::memory_layout::ArenaTag;
 /// The caller selects ownership from the shared layer placement before packing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreWeightLayout {
-    pub stem: String, pub side: cuteafd_loader::formats::dense_trellis::TrellisSide,
+    pub stem: String, pub side: cuteafd_loader_io::formats::dense_trellis::TrellisSide,
     pub rank: usize, pub ranks: usize, pub shape: [usize;2], pub bytes: usize, pub bits: usize,
-    pub codebook: cuteafd_loader::formats::exl3_storage::Exl3Codebook,
+    pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
 }
 impl CoreWeightLayout {
-    pub fn from_shared(layout: cuteafd_loader::formats::trellis_core::CoreWeightLayout) -> Self {
+    pub fn from_shared(layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout) -> Self {
         Self { stem: layout.stem, side: layout.side, rank: layout.rank, ranks: layout.ranks,
             shape: layout.shape, bytes: layout.bytes, bits: layout.bits, codebook: layout.codebook }
     }
-    pub fn new(projection: &cuteafd_loader::formats::trellis_core::CoreProjection,
+    pub fn new(projection: &cuteafd_loader_placement::formats::trellis_core::CoreProjection,
         side: TrellisSide, rank: usize, ranks: usize) -> Result<Self> {
-        Ok(Self::from_shared(cuteafd_loader::formats::trellis_core::CoreWeightLayout::new(
+        Ok(Self::from_shared(cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(
             projection, side, rank, ranks)?))
     }
     pub fn check(&self, loaded: &LoadedDenseTrellis) -> Result<()> {
@@ -45,7 +44,7 @@ impl CoreWeightLayout {
             let tensor = read(&format!("{}.{}", self.stem, suffix))?;
             tensors.insert(suffix, tensor);
         }
-        let metadata = tensors.iter().map(|(&suffix, tensor)| (suffix, cuteafd_loader::SafetensorsTensorMetadata {
+        let metadata = tensors.iter().map(|(&suffix, tensor)| (suffix, cuteafd_loader_io::SafetensorsTensorMetadata {
             name: tensor.info.name.clone(), dtype: tensor.info.dtype.clone(), shape: tensor.info.shape.clone(),
             byte_offset: tensor.info.byte_offset, byte_length: tensor.info.byte_length,
         })).collect::<BTreeMap<_, _>>();
@@ -66,15 +65,15 @@ impl CoreWeightLayout {
         members
     }
 
-    pub fn shared_layout(&self) -> cuteafd_loader::formats::trellis_core::CoreWeightLayout {
-        cuteafd_loader::formats::trellis_core::CoreWeightLayout {
+    pub fn shared_layout(&self) -> cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout {
+        cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout {
             stem: self.stem.clone(), side: self.side, rank: self.rank, ranks: self.ranks,
             shape: self.shape, bytes: self.bytes, bits: self.bits, codebook: self.codebook,
         }
     }
 
     /// Nonadopted families retain standalone requests until their arena migration.
-    pub fn load_recorded<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+    pub fn load_recorded<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
         dense: &crate::shared::experts::rtx::dense::DenseLoad<'a>, stream: *mut c_void) -> Result<CoreWeights<'a>> {
         self.load_recorded_with(device, checkpoint, dense, stream,
             |name, bytes| crate::shared::memory::weight_arena::weight_allocation(device, None, name, bytes, ArenaTag::weights("shared/k6-core")))
@@ -86,25 +85,25 @@ impl CoreWeightLayout {
             return Ok(self.rank * local);
         }
         ensure!(self.ranks == 2, "uneven output shard needs two ranks");
-        let span = cuteafd_loader::shared::vocabulary::shard(total, 128, self.rank)?;
+        let span = cuteafd_loader_io::shared::vocabulary::shard(total, 128, self.rank)?;
         ensure!(span.len() == local, "uneven output shard differs from admitted width");
         Ok(span.start)
     }
 
     /// The shared mount/push recipe; only final named storage is injected.
-    pub fn load_recorded_with<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+    pub fn load_recorded_with<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
         dense: &crate::shared::experts::rtx::dense::DenseLoad<'a>, stream: *mut c_void,
         allocate: impl FnMut(&str, usize) -> Result<Allocation<'a>>) -> Result<CoreWeights<'a>> {
         self.load_recorded_bands(device, checkpoint, dense, stream, None, allocate)
     }
 
     /// Output bands must be complete Hadamard blocks and remain in logical output order.
-    pub fn load_recorded_bands<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+    pub fn load_recorded_bands<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
         dense: &crate::shared::experts::rtx::dense::DenseLoad<'a>, stream: *mut c_void,
         output_rows: Option<&[std::ops::Range<usize>]>,
         mut allocate: impl FnMut(&str, usize) -> Result<Allocation<'a>>) -> Result<CoreWeights<'a>> {
         use crate::shared::experts::rtx::dense::{Job, Operand, Rect, Step};
-        let metadata = |name: &str| -> Result<&cuteafd_loader::SafetensorsTensorMetadata> {
+        let metadata = |name: &str| -> Result<&cuteafd_loader_io::SafetensorsTensorMetadata> {
             let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name))
                 .map_err(|_| anyhow::anyhow!("checkpoint lacks {name}"))?;
             Ok(&checkpoint.tensors[at].meta)
@@ -168,7 +167,7 @@ impl CoreWeightLayout {
             // The FITQ row scales follow the tiles in the payload owner, in the shard's output order.
             let name = format!("{stem}.fitq_srow");
             let row_scale = crate::shared::checkpoint_read::read_tensor(checkpoint, &name)?;
-            cuteafd_loader::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in bands {
@@ -189,7 +188,7 @@ impl CoreWeightLayout {
     }
 
     /// Header-only source windows shared by recorded loading and admission tests.
-    pub fn payload_rects(&self, checkpoint: &cuteafd_loader::plan::Checkpoint, outputs: usize)
+    pub fn payload_rects(&self, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, outputs: usize)
         -> Result<Vec<(usize, crate::shared::experts::rtx::dense::Rect)>> {
         let [local_n, local_k] = self.shape;
         let (n0, k0) = match self.side {
@@ -199,7 +198,7 @@ impl CoreWeightLayout {
         self.payload_rects_band(checkpoint, outputs, k0, n0..n0 + local_n)
     }
 
-    fn payload_rects_band(&self, checkpoint: &cuteafd_loader::plan::Checkpoint, outputs: usize,
+    fn payload_rects_band(&self, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, outputs: usize,
         k0: usize, band: std::ops::Range<usize>) -> Result<Vec<(usize, crate::shared::experts::rtx::dense::Rect)>> {
         use crate::shared::experts::rtx::dense::{Rect, TRANSFORM_BYTES};
         let local_k = self.shape[1];
@@ -220,16 +219,16 @@ impl CoreWeightLayout {
     pub fn demand(&self, device: u8) -> Demand {
         Demand::new(device,Category::Weights,format!("native K6 {}",self.stem),self.bytes as u64,Basis::Exact)
     }
-    pub fn pack(&self,module:&cuteafd_loader::formats::exl3_storage::Exl3Module,
-        read:impl FnMut(&str)->Result<LoadedTensor>) -> Result<cuteafd_loader::formats::dense_trellis::LoadedDenseTrellis> {
-        let loaded=cuteafd_loader::formats::dense_trellis::load_native_shard(&self.stem,module,self.side,self.rank,self.ranks,read)?;
+    pub fn pack(&self,module:&cuteafd_loader_io::formats::exl3_storage::Exl3Module,
+        read:impl FnMut(&str)->Result<LoadedTensor>) -> Result<cuteafd_loader_io::formats::dense_trellis::LoadedDenseTrellis> {
+        let loaded=cuteafd_loader_io::formats::dense_trellis::load_native_shard(&self.stem,module,self.side,self.rank,self.ranks,read)?;
         ensure!(loaded.codebook==self.codebook && loaded.shard.shape==self.shape
             && loaded.shard.payload.len()+loaded.shard.suh.len()+loaded.shard.svh.len()==self.bytes,
             "native K6 packed shard differs from admitted geometry/bytes");
         self.check(&loaded)?;
         Ok(loaded)
     }
-    pub fn upload<'a>(&self,device:Device<'a>,loaded:cuteafd_loader::formats::dense_trellis::LoadedDenseTrellis)
+    pub fn upload<'a>(&self,device:Device<'a>,loaded:cuteafd_loader_io::formats::dense_trellis::LoadedDenseTrellis)
         -> Result<CoreWeights<'a>> {
         self.upload_with(device, loaded, |_, bytes| Allocation::new(device, bytes, Tag::weights("shared/k6-core")))
     }
@@ -253,8 +252,8 @@ impl CoreWeightLayout {
 }
 pub struct CoreWeights<'a> {
     pub payload:Allocation<'a>, pub suh:Allocation<'a>, pub svh:Allocation<'a>,
-    pub shape:[usize;2], pub side:cuteafd_loader::formats::dense_trellis::TrellisSide, pub bits:usize,
-    pub codebook:cuteafd_loader::formats::exl3_storage::Exl3Codebook,
+    pub shape:[usize;2], pub side:cuteafd_loader_io::formats::dense_trellis::TrellisSide, pub bits:usize,
+    pub codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
 }
 
 
@@ -430,7 +429,7 @@ mod retained_tests {
     fn projection_census_uses_actual_backing_without_native_work() -> Result<()> {
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let allocation = Allocation::new(Device { library: &library, id: 1 }, 1024, crate::shared::memory::TEST)?;
@@ -465,7 +464,7 @@ mod retained_tests {
     #[test]
     fn packed_projection_retains_one_backing_and_initializes_pointer_views() -> Result<()> {
         use crate::shared::memory::receipts::Inventory;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 0 };
@@ -665,8 +664,8 @@ impl<'a> Projection<'a> {
         stream:*mut c_void)->Result<Buffer> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         let book=weights.codebook.native_name(weights.bits);
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side && book==policy.codebook
             && weights.bits==policy.bits,
@@ -679,8 +678,8 @@ impl<'a> Projection<'a> {
         accumulator:Buffer,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
             && codebook(weights)==policy.codebook && weights.bits==policy.bits
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
@@ -692,8 +691,8 @@ impl<'a> Projection<'a> {
     fn check_a8(&self,rows:usize,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
             && codebook(weights)==policy.codebook && weights.bits==policy.bits,
             "trellis projection and resident weight geometry/width/codebook differ");
@@ -718,8 +717,8 @@ impl<'a> Projection<'a> {
         output:Buffer,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
             && codebook(weights)==policy.codebook && weights.bits==policy.bits,
@@ -743,8 +742,8 @@ impl<'a> Projection<'a> {
         accumulator:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
             && codebook(weights)==policy.codebook && weights.bits==policy.bits
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
@@ -761,8 +760,8 @@ impl<'a> Projection<'a> {
         output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
             && codebook(weights)==policy.codebook && weights.bits==policy.bits,
@@ -827,8 +826,8 @@ impl<'a> CoreHead<'a> {
 
     pub fn new(programs: &'a Programs<'a>, weights: &CoreWeights<'a>, rows: usize,
         device: Device<'a>, stream: *mut c_void,
-        admitted: &cuteafd_loader::formats::trellis_core::ProjectionScratchLayout, tag: Tag) -> Result<Self> {
-        ensure!(weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Output,
+        admitted: &cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout, tag: Tag) -> Result<Self> {
+        ensure!(weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
             "GLM K6 head must be whole on rank 0");
         let projection = device.run(|| Projection::load_geometry_bits_base_only(programs, weights.shape[1], weights.shape[0],
             1, weights.bits, codebook(weights), rows, TrellisDType::F32))?;
@@ -875,8 +874,8 @@ mod upload_tests {
     #[test]
     fn k4_and_k6_uploads_preserve_each_named_plane() -> Result<()> {
         use crate::shared::memory::{weight_arena::DeviceWeightArena, receipts::Inventory};
-        use cuteafd_loader::{formats::{dense_trellis::NativeTrellisShard, exl3_storage::Exl3Codebook},
-            serving_capacity::WeightArenaLayout, placement::planner::{CoordinatorDevices, Lifetime, Phase}};
+        use cuteafd_loader_io::{formats::dense_trellis::NativeTrellisShard, formats::exl3_storage::Exl3Codebook};
+        use cuteafd_loader_placement::{serving_capacity::WeightArenaLayout, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library,1,1<<30)?;
@@ -918,7 +917,7 @@ mod upload_tests {
     #[test]
     fn fused_k8_routes_decode_rows_to_single_launch_and_prefill_to_three() -> Result<()> {
         use cuteafd_ffi::{dense_trellis::fused_scratch_bytes, native_library_lifetime_fixture::Fixture};
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -1034,7 +1033,7 @@ mod upload_tests {
             native_library_lifetime_fixture::Fixture,
             DecodeStepHeaderDeviceRef,
         };
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         let fixture = Fixture::build_for_tests()?;

@@ -6,9 +6,9 @@ use crate::shared::{memory::device::{Allocation, Device, Stream}, qwen::{GdnBank
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Programs, Scalar, VocabularyHead}, CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{families::{qwen::HybridAttention, qwen3_5::Qwen35Config}, plan::checkpoint::Checkpoint,
-    placement::{families::qwen3_5::{self, DenseFacts, NativeBuffers, NativeWeights, ServingFacts},
-        planner::{Operation, Pin, PrefillShape, Request}}};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, placement::planner::Operation, placement::planner::Pin, placement::planner::PrefillShape, placement::planner::Request};
+use cuteafd_loader_io::{qwen::HybridAttention};
+use cuteafd_loader_qwen3_5::{families::qwen3_5::Qwen35Config, placement::families::qwen3_5, placement::families::qwen3_5::DenseFacts, placement::families::qwen3_5::NativeBuffers, placement::families::qwen3_5::NativeWeights, placement::families::qwen3_5::ServingFacts};
 
 const _: () = assert!(qwen3_5::HEAD_WORKSPACE
     == cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE);
@@ -154,7 +154,7 @@ impl<'a> DenseEngine<'a> {
 
     /// Build and verify the packed-row program classification for `coordinator_packed_cap`.
     /// Note: this checks packed-row role coverage via `crate::shared::prefill_packing::validate_program_inventory`,
-    /// which is distinct from `cuteafd_loader::placement::families::qwen3_5::validate_program_inventory`.
+    /// which is distinct from `cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_program_inventory`.
     fn packed_inventory_for(
         prefix: &'static str,
         fp8: bool,
@@ -164,11 +164,11 @@ impl<'a> DenseEngine<'a> {
         use crate::shared::prefill_packing::{self, ProgramRows::*};
         // Attention (including its dense projections) runs inside the member loop;
         // FFN projections, norm and add run on the aggregate row span.
-        let inventory = cuteafd_loader::placement::families::qwen3_5::native_program_inventory_for_kv(
+        let inventory = cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_inventory_for_kv(
             fp8, kv_format)
             .into_iter().map(|(op, rows)| {
                 let role = if matches!(op, "norm" | "add" | "ffn") { PackedRows } else { SequenceLocal };
-                (cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix,
+                (cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_name(prefix,
                     op, rows, kv_format, fp8), role)
             }).collect::<Vec<_>>();
         let refs = inventory.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
@@ -204,7 +204,7 @@ impl<'a> DenseEngine<'a> {
         serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         let ranks = 1 + usize::from(peer_programs.is_some());
-        let allow_public_i4mr = cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+        let allow_public_i4mr = cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(
             &cfg, kv_format, ranks,
         );
         Self::with_owners_inner(
@@ -297,17 +297,17 @@ impl<'a> DenseEngine<'a> {
         // The live sample fixes the physical witness; the typed admission then
         // consumes it without re-solving for a smaller context or pool.
         let (free, total) = library.cuda_memory_info()?;
-        let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+        let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
         let mut budgets = qwen3_5::sampled_budgets(free as u64, total as u64, None, host)?;
         if let Some((peer, _)) = peer_programs {
             let (free, total) = peer.run(|| library.cuda_memory_info())?;
             let mut budget = qwen3_5::sampled_budgets(free as u64, total as u64, None, host)?.remove(0);
             budget.id = "rtx1".into();
-            budget.locations = vec![cuteafd_loader::placement::planner::Location::coordinator(1)];
+            budget.locations = vec![cuteafd_loader_placement::placement::planner::Location::coordinator(1)];
             budgets.insert(1, budget);
         }
         let request = Request {
-            context: cuteafd_loader::placement::planner::Context::resolve(cfg.max_context as u64,
+            context: cuteafd_loader_placement::placement::planner::Context::resolve(cfg.max_context as u64,
                 serving.map_or(Some(cfg.max_context as u64), |serving| serving.context)),
             pool: requested_pool.filter(|&n| n > 0).map(Pin::Exact).unwrap_or(Pin::Auto),
             onboard: Pin::Auto,
@@ -325,7 +325,7 @@ impl<'a> DenseEngine<'a> {
                 draft_page_bytes: usize::try_from(geometry.draft_page_bytes)? },
             cfg.max_context, serving.concurrency)).transpose()?.flatten();
         let solve_started = std::time::Instant::now();
-        let graph_variant = cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);
+        let graph_variant = cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);
         let draft_kind = drafter.as_ref().map(|draft| if draft.gemm_head {
             crate::shared::draft::report::Kind::Dspark
         } else { crate::shared::draft::report::Kind::Mtp });
@@ -334,7 +334,7 @@ impl<'a> DenseEngine<'a> {
             record_bytes: kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, drafter,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
             serving: serving.map(ServingConfig::selector_facts),
-            host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners {
+            host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
                 quota_bytes: host_config.as_ref().map_or(0, |config| config.bytes),
                 chunk_bytes: host_config.as_ref().map_or(0, |config| config.chunk_bytes) }, verify_check };
         let (admitted_plan, owners, arenas) = if peer_programs.is_some() {
@@ -359,13 +359,13 @@ impl<'a> DenseEngine<'a> {
         let prefix_bytes = buffers.prefix;
         let graph_variant = if peer_programs.is_some() { format!("{graph_variant}-layers-rtx2-rank0") } else { graph_variant };
         tracing::info!(solve_us = solve_started.elapsed().as_micros() as u64,
-            ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&admitted_plan))?,
+            ledger = %serde_json::to_string(&cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&admitted_plan))?,
             "dense Qwen admitted phase ledger");
         if let (Some(kind), true) = (draft_kind, serving.is_some()) {
             let physical = std::iter::once(device.id).chain(peer_programs.map(|(peer, _)| peer.id)).collect::<Vec<_>>();
             crate::shared::draft::report::publish(draft_report(kind, &physical, &admitted_plan)?);
         }
-        cuteafd_loader::placement::reserve::log_plan(&admitted_plan, "qwen3_5");
+        cuteafd_loader_placement::placement::reserve::log_plan(&admitted_plan, "qwen3_5");
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "qwen3_5",
@@ -487,10 +487,10 @@ impl<'a> DenseEngine<'a> {
     }
 
     /// Retained target weight owners: one arena backing plus a view per tensor.
-    pub fn weight_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    pub fn weight_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "qwen3_5.target",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Weights, "dense weights");
         self.weights.inventory(&mut inventory)?;
         let mut receipts = inventory.receipts;
@@ -1050,7 +1050,7 @@ pub(super) fn bms_split_unit_head(
 }
 
 fn draft_report(kind: crate::shared::draft::report::Kind, devices: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Placement};
     report::admitted(kind, Placement::Whole, 0, devices, plan)
 }
@@ -1106,8 +1106,8 @@ fn dense_buffers_for_owners(cfg: &Qwen35Config, owners: &[usize], rank: usize, s
 }
 
 #[cfg(feature = "bms-rht128-candidate")]
-fn dense_admit(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
-    facts: DenseFacts<'_>, allow_rotated_i4mr: bool) -> Result<cuteafd_loader::placement::planner::ResolvedPlan> {
+fn dense_admit(request: Request, budgets: Vec<cuteafd_loader_placement::placement::planner::Budget>,
+    facts: DenseFacts<'_>, allow_rotated_i4mr: bool) -> Result<cuteafd_loader_placement::placement::planner::ResolvedPlan> {
     Ok(if allow_rotated_i4mr {
         qwen3_5::admit_bms_candidate(request, budgets, facts)?
     } else {
@@ -1116,13 +1116,13 @@ fn dense_admit(request: Request, budgets: Vec<cuteafd_loader::placement::planner
 }
 
 #[cfg(not(feature = "bms-rht128-candidate"))]
-fn dense_admit(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
-    facts: DenseFacts<'_>, _allow_rotated_i4mr: bool) -> Result<cuteafd_loader::placement::planner::ResolvedPlan> {
+fn dense_admit(request: Request, budgets: Vec<cuteafd_loader_placement::placement::planner::Budget>,
+    facts: DenseFacts<'_>, _allow_rotated_i4mr: bool) -> Result<cuteafd_loader_placement::placement::planner::ResolvedPlan> {
     Ok(qwen3_5::admit(request, budgets, facts)?)
 }
 
 #[cfg(feature = "bms-rht128-candidate")]
-fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader_placement::placement::planner::Budget>,
     facts: DenseFacts<'_>, allow_rotated_i4mr: bool) -> Result<qwen3_5::dual::DualAdmission> {
     Ok(if allow_rotated_i4mr {
         qwen3_5::dual::admit_dual_bms_candidate(request, budgets, facts)?
@@ -1132,7 +1132,7 @@ fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader::placement::pl
 }
 
 #[cfg(not(feature = "bms-rht128-candidate"))]
-fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader::placement::planner::Budget>,
+fn dense_admit_dual(request: Request, budgets: Vec<cuteafd_loader_placement::placement::planner::Budget>,
     facts: DenseFacts<'_>, _allow_rotated_i4mr: bool) -> Result<qwen3_5::dual::DualAdmission> {
     Ok(qwen3_5::dual::admit_dual(request, budgets, facts)?)
 }
@@ -1179,7 +1179,7 @@ fn dense_bms_split_prefill_never_short_circuits_on_zero_logit_rows() {
 fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_enforces_geometry_and_prefix() -> Result<()> {
     use crate::shared::prefill_packing::ProgramRows;
     use cuteafd_core::GqaRowServingLayout;
-    use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate};
+    use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate};
 
     let q35 = Qwen35Config {
         hidden: 4096, intermediate: 12288, vocab: 248320,

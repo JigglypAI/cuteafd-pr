@@ -34,8 +34,8 @@ impl Rank<'_> {
             // sequence, rows overwritten in its local ring need not be computed.
             let first=if single_sequence {
                 match self.config.context[index] {
-                    cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::BlockAnchoredWindow(window)=>total_rows.saturating_sub(window),
-                    cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full=>0,
+                    cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::BlockAnchoredWindow(window)=>total_rows.saturating_sub(window),
+                    cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full=>0,
                 }
             } else { 0 };
             let rows=total_rows-first;

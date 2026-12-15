@@ -259,7 +259,7 @@ mod tests {
             .collect()
         }
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
         let placement = CachePlacement::new(std::array::from_fn(|layer| usize::from(layer >= 14)))?;

@@ -6,7 +6,8 @@ use crate::shared::{distributed_head::Handoff, memory::{device::{Device, Stream}
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::{dspark::{MEMBERS, WIDTH}, draft_head::{DraftHead, HeadShard}}};
-use cuteafd_loader::{families::ernie55_flash::fit::DRAFT_EXPERT_ROWS, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar, VOCABULARY_HEAD_WORKSPACE};
 
 pub(super) struct Proposal<'a> {
@@ -29,7 +30,7 @@ impl<'a> Proposal<'a> {
     pub fn load(device: Device<'a>, programs: &Programs<'a>, rank: usize, ranks: usize, layout: &WeightArenaLayout,
         diagnostics: &super::attribution::StartupAttribution) -> Result<Self> {
         let shard = HeadShard::new(rank, ranks)?;
-        ensure!(*layout == cuteafd_loader::families::ernie55_flash::fit::proposal_arena(rank, ranks)?,
+        ensure!(*layout == cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::proposal_arena(rank, ranks)?,
             "ERNIE proposal workspace differs from admission");
         device.run(|| {
             let native = device.library.ernie_draft_head(shard)?;

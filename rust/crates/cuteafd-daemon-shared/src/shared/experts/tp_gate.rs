@@ -1,7 +1,7 @@
 //! Real-Spark source-native gate through the serving handshake and rank reducer.
 use anyhow::{ensure, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
-use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
 use cuteafd_transport::{expert::SparkWorld, worker_selection::ModelAdmission,
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind, TcpTransportConfig,
@@ -11,7 +11,7 @@ use crate::shared::{memory::{DeviceAllocation, LoadStream}, placement::{spark_ri
 use super::tp_reference::{error, expert, outputs, reference, route_weight, wire_input};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 fn checkpoint_ingress(snapshot: &std::path::Path) -> Result<(SparkIngress, ExpertV2Dtype)> {
-    let checkpoint = cuteafd_loader::plan::Checkpoint::inventory(snapshot)?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::inventory(snapshot)?;
     Ok(if checkpoint.spark_input_is_bf16() {
         (SparkIngress::Bf16, ExpertV2Dtype::Bf16)
     } else { (SparkIngress::Fp8K32, ExpertV2Dtype::Fp8E4m3Ue8m0K32) })
@@ -45,13 +45,13 @@ fn request(geometry: ExpertGeometry, layer: usize, rows: usize, dtype: ExpertV2D
 
 /// A gate drives one worker at `rows`: one decode and one prefill owner at
 /// that extent over the checkpoint backend's export ladder.
-pub(super) fn gate_executions(catalog: &cuteafd_loader::OfficialV41Catalog, rows: u32)
+pub(super) fn gate_executions(catalog: &cuteafd_loader_placement::OfficialV41Catalog, rows: u32)
     -> Result<cuteafd_core::SparkExecutions> {
-    let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     Ok(cuteafd_core::SparkExecutions::admit(&[rows], rows, rows, 1, &backend.exports())?)
 }
 
-fn validate_source(catalog: &cuteafd_loader::OfficialV41Catalog, family: &str, format: &str)
+fn validate_source(catalog: &cuteafd_loader_placement::OfficialV41Catalog, family: &str, format: &str)
     -> Result<ExpertGeometry> {
     let geometry = catalog.routed_experts().geometry()?;
     ensure!(geometry.family() == Some(family), "rank-sum family {family:?} disagrees with checkpoint {geometry:?}");
@@ -72,7 +72,7 @@ fn validate_source(catalog: &cuteafd_loader::OfficialV41Catalog, family: &str, f
     Ok(geometry)
 }
 
-fn checkpoint_world(catalog: &cuteafd_loader::OfficialV41Catalog, ranks: usize) -> Result<SparkWorld> {
+fn checkpoint_world(catalog: &cuteafd_loader_placement::OfficialV41Catalog, ranks: usize) -> Result<SparkWorld> {
     let world = crate::shared::spark_topology::world(ranks)?;
     crate::shared::spark_topology::require_wire(world, catalog)?;
     Ok(world)
@@ -177,8 +177,8 @@ fn native_tp_rank_sum() -> Result<()> {
     let peers = std::env::var("CUTEAFD_GOLDEN_PEERS")?.split(',')
         .map(str::parse).collect::<std::result::Result<Vec<_>, _>>()?;
     ensure!(peers.len() == world, "rank-sum world disagrees with launched peers");
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     let geometry = validate_source(&catalog, &family, &format)?;
     let (ingress, dtype) = checkpoint_ingress(&snapshot)?;
@@ -197,7 +197,7 @@ fn native_tp_rank_sum() -> Result<()> {
     crate::shared::inventory::preload_native_modules(&library)?;
     let config = TcpTransportConfig::default();
     SparkAdmission::plan_view(&view, geometry, Some(&catalog),
-        &cuteafd_loader::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: layers.clone(),
+        &cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: layers.clone(),
             spark_ranks: world, prefill_lanes: 1 }, world,
         ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: 16, ingress, partial_reply_bytes: None }],
             spark_rings(config.max_frame_bytes)?, gate_executions(&catalog, 16)?)?, None)?.select(&peers)?;

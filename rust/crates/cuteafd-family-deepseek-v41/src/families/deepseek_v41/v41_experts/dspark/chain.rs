@@ -214,7 +214,7 @@ pub(super) trait StartupDraft {
 /// No request is admitted at startup, so no sampling state is staged: every
 /// scheduled entry records with capture semantics, then the live width returns.
 pub(super) fn capture_startup_entries(owner: &mut impl StartupDraft,
-    entries: &[cuteafd_loader::serving_capacity::v41_graphs::V41DraftPrewarmEntry]) -> Result<()> {
+    entries: &[cuteafd_loader_deepseek::serving_capacity::v41_graphs::V41DraftPrewarmEntry]) -> Result<()> {
     let original = owner.startup_width();
     let recorded = (|| -> Result<()> {
         for entry in entries {
@@ -270,7 +270,7 @@ impl DsparkChain<'_, '_> {
         ensure!(geometry.iter().all(|g| g.ring.device_id == self.tokens.buffer.device_id),
             "draft startup ring device differs");
         let counts = self.tokens.buffer.bytes / 4;
-        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, counts, self.maximum);
+        let entries = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm_drafts(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, counts, self.maximum);
         capture_startup_entries(&mut StartupChain { chain: self, geometry }, &entries)
     }
     pub fn has_graph(&self, count: usize) -> bool { self.graphs.contains(&(count, self.width)) }
@@ -518,7 +518,7 @@ impl DsparkChain<'_, '_> {
         record: TerminalRecord) -> Result<()> {
         let key = (count, self.width);
         if self.graphs.contains(&key) { return Ok(()); }
-        let pinned = cuteafd_loader::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, count, self.width);
+        let pinned = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, count, self.width);
         let Some(mut ticket) = self.graphs.cache_ticket(&key, pinned, None) else { return Ok(()); };
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
@@ -743,7 +743,7 @@ mod failure_tests {
     fn single_device_startup_prewarm_installs_draft_graphs_without_staged_sampling() -> Result<()> {
         // Min layout (one RTX rank, 16 lane requests): the startup schedule is
         // fixed by the checked-in inventory, the same with buckets on or off.
-        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(1, 0, 16, 7);
+        let entries = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm_drafts(1, 0, 16, 7);
         assert!(!entries.is_empty(), "min layout prewarms draft graphs at startup");
         let mut owner = StubStartup::new(-164_413)?;
         capture_startup_entries(&mut owner, &entries)?;

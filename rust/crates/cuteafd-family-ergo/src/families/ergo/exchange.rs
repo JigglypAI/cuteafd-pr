@@ -13,7 +13,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::{
+use cuteafd_loader_ergo::{
     families::ergo::replies::ErgoPhases,
     placement::families::ergo::{
         MAX_COMBINE_RANKS, combine_ordered_upload_bytes, combine_tables_bytes,
@@ -425,7 +425,7 @@ mod tests {
         SparkReplyFormat,
         spark_reply::{SparkReplyFormats, SparkReplyTransform},
     };
-    use cuteafd_loader::families::ergo::{
+    use cuteafd_loader_ergo::families::ergo::{
         NativeSparkFormat,
         replies::{ErgoPartialPolicy, PartialFormat, ReplyInputs},
     };
@@ -435,7 +435,7 @@ mod tests {
             formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
             transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
+            sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Ready,
             spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })
         .unwrap()
@@ -523,10 +523,10 @@ mod tests {
     /// over the phases, so a full referenced prefill unit never trips `validate_payload`.
     #[test]
     fn referenced_i8_prefill_fits_its_return_slot_and_ring() -> Result<()> {
-        use cuteafd_loader::{
+        use cuteafd_loader_ergo::{
             families::ergo::ErgoConfig, placement::families::ergo as fit,
-            serving_capacity::prefill_waves::PrefillPlan,
         };
+        use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
         let (unit, decode_rows, waves) = (2752usize, 64usize, 3usize);
         let policy = phases(SparkReplyFormat::I8, SparkReplyFormat::I8, SparkReplyTransform::Mean);
         let plain = phases(SparkReplyFormat::I8, SparkReplyFormat::I8, SparkReplyTransform::Off);

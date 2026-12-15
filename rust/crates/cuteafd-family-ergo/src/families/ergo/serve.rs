@@ -28,7 +28,7 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{ExpertGeometry, memory_layout::ArenaTag};
 use cuteafd_ffi::{NativeLibrary, programs::Programs};
-use cuteafd_loader::{
+use cuteafd_loader_ergo::{
     families::ergo::{
         ErgoConfig,
         cache::{ErgoCacheLayout, ErgoKvFormats},
@@ -37,18 +37,18 @@ use cuteafd_loader::{
         replies::{self, ErgoPartialPolicy, ErgoPhases, ReplyInputs},
         weight_layout::{self, GlobalLayout},
     },
+    placement::families::ergo as fit,
+};
+use cuteafd_loader_placement::{
     placement::{
         self, OnboardSetting, PoolFacts, PoolMemory,
-        families::ergo as fit,
-        planner::{
-            EmbeddingHome, Operation, PrefillShape,
-        },
-    },
-    plan::{
-        PlanInput,
-        decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting},
+        planner::{EmbeddingHome, Operation, PrefillShape},
     },
     serving_capacity::prefill_waves::{PrefillOverrides, PrefillPlan, prefill_shape},
+};
+use cuteafd_loader_plan::plan::{
+    PlanInput,
+    decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting},
 };
 use cuteafd_transport::{
     ExpertV2Dtype, SparkSessionShape, TcpTransportConfig, expert::SparkWorld,
@@ -225,7 +225,7 @@ impl ServeArgs {
             let decode_rows = self
                 .decode_rows
                 .as_option()
-                .unwrap_or(cuteafd_loader::plan::decode_rows::DEFAULT_DECODE_ROWS) as usize;
+                .unwrap_or(cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS) as usize;
             for rank in 0..devices.len() {
                 let policy = fit::graph_policy_for_rows(devices.len(), rank, true, decode_rows)?;
                 ensure!(
@@ -265,8 +265,8 @@ impl ServeArgs {
     fn prefill(&self) -> Result<PrefillPlan> {
         Ok(prefill_shape(
             self.peers.len(),
-            cuteafd_loader::plan::Family::prefill_limits(
-                &cuteafd_loader::plan::families::ergo::ERGO,
+            cuteafd_loader_plan::plan::Family::prefill_limits(
+                &cuteafd_loader_ergo::plan::families::ergo::ERGO,
             ),
             PrefillOverrides {
                 unit_rows: self.prefill_rows.map(|n| n as u64),
@@ -350,7 +350,7 @@ fn add_reply_ref_owners(
     policy: ErgoPhases,
     spark_layers: usize,
 ) -> Result<()> {
-    let Some(reply_ref) = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, owners.len())? else {
+    let Some(reply_ref) = cuteafd_loader_ergo::placement::families::ergo::ReplyRefOwners::worker(policy, owners.len())? else {
         return Ok(());
     };
     let layers = u64::try_from(spark_layers)?;
@@ -438,8 +438,8 @@ pub(super) fn admit_spark(
 /// A refusal is fatal before any allocation. Also returns what this package serves with every
 /// reply key unset, for the reports.
 pub(super) fn reply_phases(
-    checkpoint: &cuteafd_loader::plan::Checkpoint,
-    native: cuteafd_loader::families::ergo::NativeSparkFormat,
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
+    native: cuteafd_loader_ergo::families::ergo::NativeSparkFormat,
     world: usize,
 ) -> Result<(ErgoPhases, ErgoPhases)> {
     let inputs = ReplyInputs::requested(native, replies::sidecar(checkpoint), world);
@@ -675,16 +675,16 @@ pub(super) fn with_runtime<T>(
         Shape,
         usize,
         PrefillPlan,
-        &[cuteafd_loader::placement::graph_reserve::Resolved],
+        &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     ) -> Result<()>,
     body: impl for<'r, 'l> FnOnce(
         &ErgoConfig,
         &scheduler::Adapter<'r, 'l, Mounted<'r, 'l>>,
         &Arc<NativeLibrary>,
         MountedMeta,
-        &[cuteafd_loader::placement::graph_reserve::Resolved],
+        &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
         &[Device<'l>],
-        &cuteafd_loader::placement::planner::ResolvedPlan,
+        &cuteafd_loader_placement::placement::planner::ResolvedPlan,
     ) -> Result<T>,
 ) -> Result<T> {
     refuse_target_head(crate::shared::target_head::TargetHead::configured())?;
@@ -698,7 +698,7 @@ pub(super) fn with_runtime<T>(
         "Ergo exact expert catalog"
     );
     let is_exl3 = catalog.exl3().is_some();
-    let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(is_exl3);
+    let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::from_exl3(is_exl3);
     if !req.peers.is_empty() && !native.supports(req.peers.len())
         && matches!(req.rtx_expert_layers.resolve(cfg.routed_layers()),
             placement::Onboard::Layers(n) if n < cfg.routed_layers()) {
@@ -721,7 +721,7 @@ pub(super) fn with_runtime<T>(
         "Ergo prefill shape outside admitted native lane"
     );
     let decode = decode_rows::resolve(
-        &cuteafd_loader::plan::families::ergo::ERGO,
+        &cuteafd_loader_ergo::plan::families::ergo::ERGO,
         DecodeRowsRequest {
             requested: req.decode_rows.as_option(),
             concurrency: req.max_sequences as u64,
@@ -731,7 +731,7 @@ pub(super) fn with_runtime<T>(
         },
     )?;
     ensure!(
-        decode <= cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
+        decode <= cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
         "Ergo decode row allocation outside native capacity"
     );
     // `--max-context-tokens auto` parses to 0: resolve it with the planner's rule.
@@ -811,7 +811,7 @@ pub(super) fn with_runtime<T>(
             if gpus == 2 {
                 library.peer_exchange_initialize()?;
                 library.peer_abort_initialize()?;
-                if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+                if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                     library.peer_diagnostic_initialize()?;
                 }
             }
@@ -871,7 +871,7 @@ pub(super) fn with_runtime<T>(
     let spark_bytes = if req.peers.is_empty() {
         vec![]
     } else {
-        cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
+        cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
             &req.peers
                 .iter()
                 .map(ToString::to_string)
@@ -918,7 +918,7 @@ pub(super) fn with_runtime<T>(
         })
         .collect();
     let pool = placement::prepare_pool(facts)?;
-    let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
+    let (host_total, host_available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
     let host = fit::HostInput {
         total: host_total,
         available: host_available,
@@ -1167,7 +1167,7 @@ pub(super) fn with_runtime<T>(
         (Some(args), Some(owners)) => {
             let home = devices[gpus - 1];
             let embedding = &ranks[0];
-            let config = cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(args.snapshot)?;
+            let config = cuteafd_loader_plan::formats::block_dspark::BlockDsparkConfig::read(args.snapshot)?;
             let table = embedding.weights.embedding.as_ref().context("Ergo embedding owner absent")?.buffer();
             let row_bytes = cfg.hidden * 4;
             let mut row = vec![0u8; row_bytes];
@@ -1215,7 +1215,7 @@ pub(super) fn with_runtime<T>(
     if req.graph_reserve_census {
         executor.start_reserve_census(|| serde_json::json!({
             "checkpoint": checkpoint.view.as_ref().map(|view| view.fingerprint()),
-            "programs": cuteafd_loader::serving_capacity::ergo_graphs::manifest_fingerprint(req.manifest),
+            "programs": cuteafd_loader_ergo::serving_capacity::ergo_graphs::manifest_fingerprint(req.manifest),
             "physical_sms": graph_physical_sms,
             "driver": inventory.gpus.iter().map(|gpu| &gpu.driver).collect::<Vec<_>>(),
             "gpus": gpus, "sparks": active_sparks, "onboard": onboarded,
@@ -1303,7 +1303,7 @@ fn publish_resolved_settings(
     pool_tokens: u64,
     onboarded: usize,
     prefix: &PrefixArgs,
-    policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     graphs: bool,
     kv: ErgoKvFormats,
     draft: Option<(cuteafd_core::GqaPlaneKvLayout, bool)>,
@@ -1338,7 +1338,7 @@ fn publish_resolved_settings(
 /// GPU 1 on 2 RTX), including the paged draft K/V planes planned under `Category::Kv`.
 fn drafter_report(
     devices: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
 ) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let lead = fit::draft::home(devices.len())?;
@@ -1377,7 +1377,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| {
             cuteafd_bench::context::set_family("ergo");
-            let input = PlanInput::open_view(&view)?;
+            let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_ergo::FAMILIES)?;
             start(
                 &worker_args,
                 &input,
@@ -1450,7 +1450,7 @@ mod tests {
     #[test]
     fn startup_log_names_the_served_reply_formats() {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
-        use cuteafd_loader::families::ergo::{replies::SidecarState::{Absent, Ready, Unusable}, NativeSparkFormat::{Exl3, Mxfp4}};
+        use cuteafd_loader_ergo::families::ergo::{replies::SidecarState::{Absent, Ready, Unusable}, NativeSparkFormat::{Exl3, Mxfp4}};
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -1989,9 +1989,7 @@ mod tests {
     fn ergo_dspark_report_includes_draft_kv_on_the_head_rank_and_serves_after_ready() -> Result<()> {
         use crate::shared::draft::report::{Kind, Placement, Rank, tests::{owner, plan}};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{
-            self as p, Allocation, Lifetime, Location, Phase,
-        };
+        use cuteafd_loader_placement::{placement::planner as p, placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase};
         let draft_kv = |id: &str, rank: u8, bytes: u64| {
             Allocation::buffer(
                 id,
@@ -2081,7 +2079,7 @@ mod tests {
 #[path = "dry_run_tests.rs"]
 mod dry_run_tests;
 
-/// Uploads the host-built F32 RoPE planes (`cuteafd_loader::families::ergo::rope`)
+/// Uploads the host-built F32 RoPE planes (`cuteafd_loader_ergo::families::ergo::rope`)
 /// as the rank's resident cos and sin owners, admitted as `ergo.rope.{gpu}`.
 fn upload_rope<'a>(device: Device<'a>, cos: &[u8], sin: &[u8]) -> Result<Table<'a>> {
     let _scope = cuteafd_ffi::memory_ledger::scope("rotary_tables");

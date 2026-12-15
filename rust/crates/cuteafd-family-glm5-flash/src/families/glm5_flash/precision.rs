@@ -1,8 +1,8 @@
 //! Header-only admission: selected native BF16 attention stays BF16; FP8 block
 //! consumers accept native E4M3/scales or BF16 quantized only when selected.
 use cuteafd_core::DType;
-use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectionInputError {
@@ -83,7 +83,7 @@ fn scalar(checkpoint: &Checkpoint, name: String) -> Result<(), ProjectionInputEr
 pub fn check_projection_inputs(primary: &Checkpoint,
     cfg: &GlmNextConfig, layers: usize) -> Result<(), ProjectionInputError> {
     let h = cfg.hidden;
-    let core = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, primary)
+    let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, primary)
         .map_err(|e| ProjectionInputError::Native(format!("{e:#}")))?;
     for layer in 0..layers.min(cfg.layers) {
         let prefix = format!("model.language_model.layers.{layer}");
@@ -133,12 +133,13 @@ pub fn check_projection_inputs(primary: &Checkpoint,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{plan::checkpoint::CheckpointTensor, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
 
     #[test]
     fn native_core_projection_headers_skip_only_the_validated_native_operands() {
         let (mut checkpoint, cfg) = fixture();
-        let expected = cuteafd_loader::families::glm5_flash::core::expected(&cfg);
+        let expected = cuteafd_loader_glm5_flash::families::glm5_flash::core::expected(&cfg);
         let mut native = Vec::new();
         checkpoint.tensors.retain(|tensor| {
             if let Some(shape) = expected.get(&tensor.meta.name) {

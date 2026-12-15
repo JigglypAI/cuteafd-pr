@@ -3,7 +3,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, Bf16Add, V41Fp8Plan, V41SharedSwiGlu};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -326,7 +326,7 @@ mod tests {
         let capacity: u32 = std::env::var("CUTEAFD_TP2_TEST_CAPACITY").unwrap_or_else(|_| "16".into()).parse()?;
         ensure!((1..=4096).contains(&capacity), "invalid fixture capacity");
         let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
         let weights = [
@@ -375,7 +375,7 @@ mod tests {
     #[ignore = "requires shared TP2 CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT, two GPUs"]
     fn real_shared_tp2_rank_loading_and_execution() -> Result<()> {
         let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let mut ranks = Vec::new();
         for id in 0..2 {
@@ -431,7 +431,7 @@ mod shared_storage_tests {
     fn run(guarded: bool)->Result<()> {
         let lib=unsafe {cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};
         lib.cuda_set_device(0)?;
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let weights=[Rc::new(vec![Weights::load(devices[0],&catalog,0,Weights::load_peak_device_bytes())?]),
             Rc::new(vec![Weights::load(devices[1],&catalog,0,Weights::load_peak_device_bytes())?])];

@@ -6,18 +6,7 @@ use super::{
 use crate::shared::experts::pmul1x::weights::initialize_tables;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::expert_geometry::{Pmul1xSlice, RoutedSparkSlice};
-use cuteafd_loader::{
-    OfficialV41Catalog,
-    placement::SparkAssignment,
-    plan::exlr8::{
-        pmul1x::Pmul1xCatalog,
-        residency::pmul1x::{PmulRankData, PmulRankTables},
-    },
-    push_load::{
-        self, PushClient, PushGroup,
-        builder::{Builder, CheckedPlan, Destination, PmulSources},
-    },
-};
+use cuteafd_loader_placement::{OfficialV41Catalog, placement::SparkAssignment, plan::exlr8::pmul1x::Pmul1xCatalog, plan::exlr8::residency::pmul1x::PmulRankData, plan::exlr8::residency::pmul1x::PmulRankTables, push_load, push_load::PushClient, push_load::PushGroup, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::builder::PmulSources};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -286,7 +275,7 @@ pub(super) fn create_group(
         let future = local
             .pmul_future_host_bytes
             .context("PMUL local push host admission is missing")?;
-        let (_, available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
+        let (_, available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
         ensure!(
             future <= available,
             "PMUL local push ranks require {future} additional host bytes with {available} available"

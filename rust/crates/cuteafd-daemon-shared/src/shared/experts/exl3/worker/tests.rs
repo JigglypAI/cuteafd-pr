@@ -33,9 +33,9 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
     Ok(())
 }
 
-fn sparse_layout(layer: cuteafd_loader::V41Exl3Layer) -> cuteafd_loader::V41Exl3Residency {
-    cuteafd_loader::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+fn sparse_layout(layer: cuteafd_loader_placement::V41Exl3Layer) -> cuteafd_loader_placement::V41Exl3Residency {
+    cuteafd_loader_placement::V41Exl3Residency {
+        layer, world: 4, rank: 3, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
         ling_slice: None, intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
@@ -43,7 +43,7 @@ fn sparse_layout(layer: cuteafd_loader::V41Exl3Layer) -> cuteafd_loader::V41Exl3
 
 #[test]
 fn exl3_worker_sparse_owner_ids_preserve_absolute_request_mapping() -> Result<()> {
-    use cuteafd_loader::V41Exl3Layer::Backbone;
+    use cuteafd_loader_placement::V41Exl3Layer::Backbone;
     let layouts = [sparse_layout(Backbone(13)), sparse_layout(Backbone(15))];
     let ids = Exl3Worker::resident_layers(&layouts)?;
     assert_eq!(ids, [13, 15]);
@@ -57,7 +57,7 @@ fn exl3_worker_sparse_owner_ids_preserve_absolute_request_mapping() -> Result<()
 
 #[test]
 fn exl3_worker_sparse_owners_reject_invalid_ids_and_geometry() {
-    use cuteafd_loader::V41Exl3Layer::{Backbone, Dspark};
+    use cuteafd_loader_placement::{V41Exl3Layer::Backbone, V41Exl3Layer::Dspark};
     assert!(Exl3Worker::resident_layers(std::iter::empty()).is_err());
     for layers in [[Backbone(13), Backbone(13)], [Backbone(15), Backbone(13)],
         [Backbone(13), Dspark(0)]] {
@@ -203,7 +203,8 @@ fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Resu
 #[test]
 fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<()> {
     use super::super::execution::{Exl3Exports, Exl3Prefill};
-    use cuteafd_loader::{plan::fitq_prefill::Policy, Exl3Codebook};
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     let package = tempfile::tempdir()?;
     let root = package.path().join("tp2-rank0");
     let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq) };
@@ -915,7 +916,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         ergo::{Exl3RotPartial, PartialFormat, HIDDEN as ERGO_HIDDEN, TOPK as ERGO_TOPK},
         native_library_lifetime_fixture::Fixture,
     };
-    use cuteafd_loader::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
+    use cuteafd_loader_ergo::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
     let make_entry = |format: PartialFormat| {
         let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -1026,7 +1027,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         },
         transform: Some(cuteafd_core::spark_reply::SparkReplyTransform::Off),
         experts: NativeSparkFormat::Exl3,
-        sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Absent,
+        sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Absent,
         spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
     })?;
     let decode_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, false);
@@ -1116,12 +1117,12 @@ fn segments_program_follows_the_workers_ingress() -> Result<()> {
     Ok(())
 }
 
-fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader::V41Exl3Residency {
-    let slice = cuteafd_loader::families::ling3::routed::LingLayerSlice::new(
+fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader_placement::V41Exl3Residency {
+    let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(
         &crate::shared::experts::ling_banks::tests::official(), layer, world, rank).unwrap();
-    cuteafd_loader::V41Exl3Residency {
-        layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world, rank,
-        codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+    cuteafd_loader_placement::V41Exl3Residency {
+        layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank,
+        codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
         ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
         tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
@@ -1151,7 +1152,7 @@ fn ling_banks_keep_each_rotated_window_and_refuse_unchecked_slices() -> Result<(
         assert!(Exl3Worker::resident_layers_for(&layouts, true).is_err(), "{change}");
     }
     // Ordinary layouts are not Ling class banks.
-    let legacy = [sparse_layout(cuteafd_loader::V41Exl3Layer::Backbone(13))];
+    let legacy = [sparse_layout(cuteafd_loader_placement::V41Exl3Layer::Backbone(13))];
     assert!(Exl3Worker::resident_layers_for(&legacy, true).is_err());
     Ok(())
 }
@@ -1226,11 +1227,13 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
 #[test]
 #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT and CUTEAFD_LING3_BANK_TP{2,4} linked roots"]
 fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
-    use cuteafd_loader::{V41Exl3Layer, families::ling3::{Ling3Config, workspace}, plan::PlanInput};
-    let input = PlanInput::open(Path::new(&std::env::var("CUTEAFD_LING3_K4_SNAPSHOT")?))?;
+    use cuteafd_loader_ling3::{families::ling3::Ling3Config, families::ling3::workspace};
+    use cuteafd_loader_placement::V41Exl3Layer;
+    use cuteafd_loader_plan::plan::PlanInput;
+    let input = cuteafd_loader::plan::open(Path::new(&std::env::var("CUTEAFD_LING3_K4_SNAPSHOT")?))?;
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
     let catalog = input.expert_catalog()?;
-    let executions = cuteafd_loader::plan::families::ling3::spark_executions(64, 64, 3)?;
+    let executions = cuteafd_loader_ling3::plan::families::ling3::spark_executions(64, 64, 3)?;
     for world in [2, 4] {
         let root = std::env::var(format!("CUTEAFD_LING3_BANK_TP{world}"))?;
         let ranks = crate::shared::spark_topology::ling_spark_banks(catalog, world, &cfg.routed_layers())?

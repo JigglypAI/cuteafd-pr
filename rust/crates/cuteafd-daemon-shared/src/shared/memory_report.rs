@@ -39,7 +39,7 @@ pub fn allocating_layout_inputs(devices: &[cuteafd_core::memory_layout::DeviceLa
     let domains: Vec<_> = devices.iter().map(|device| {
         let kind = match device.kind { Layout::Rtx => DeviceKind::Gpu, Layout::Spark => DeviceKind::Spark };
         let id = device.name();
-        let breakdown = cuteafd_loader::placement::reserve::breakdown_allocating_layout(
+        let breakdown = cuteafd_loader_placement::placement::reserve::breakdown_allocating_layout(
             device, policy.reserve_override(kind).is_some());
         // These are allocation ceilings, not raw physical occupancy. The RTX
         // physical sample comes separately from preweight provenance; Spark
@@ -445,7 +445,7 @@ mod budget_tests {
         let _publications = reconcile::test_remote_arena_lock();
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
-        let ernie = cuteafd_loader::families::ernie55_flash::kv::UNIT_TOKENS;
+        let ernie = cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::UNIT_TOKENS;
         let bms = json!({"pages": 10_955, "tokens_per_page": ernie, "capacity_tokens": 10_955 * ernie,
             "status": "admitted allocating fit geometry; live occupancy not captured"});
         let plain = json!({"pages": 4_096, "tokens_per_page": 64, "capacity_tokens": 4_096 * 64,

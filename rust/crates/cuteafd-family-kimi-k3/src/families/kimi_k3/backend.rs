@@ -74,10 +74,10 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
         let snapshot=self.engine.target_view().snapshot();
         if job.media.is_empty() || job.probe.as_ref().is_some_and(|p|!p.spec.media.is_empty()) {
-            return crate::shared::probe::still::prepare(job,tokens,self.geometry.vocab_size as u32,7168,self.geometry.max_context,snapshot,cuteafd_loader::media::ImageFamily::Kimi);
+            return crate::shared::probe::still::prepare(job,tokens,self.geometry.vocab_size as u32,7168,self.geometry.max_context,snapshot,cuteafd_loader_io::media::ImageFamily::Kimi);
         }
         ensure!(self.media_enabled,"vision is disabled");
-        let tokenizer=cuteafd_loader::cached_tokenizer(snapshot)?;
+        let tokenizer=cuteafd_loader_io::cached_tokenizer(snapshot)?;
         let ids=tokenizer.added_token_ids(&["<|media_pad|>","<|media_end|>"]);
         ensure!(ids.len()==2,"Kimi image markers absent");
         let mut job=job;let mut groups=std::mem::take(&mut job.image_groups);
@@ -85,9 +85,9 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
         for group in &mut groups {
             let [w,h]=group.source;
             let prefix=tokenizer.encode_ids(&format!("<|media_begin|>image {w}x{h}<|media_content|>"))?;
-            group.fragments=vec![cuteafd_loader::media::ImageFragment::Tokens(prefix),
-                cuteafd_loader::media::ImageFragment::Features {image:0,placeholder:ids[0]},
-                cuteafd_loader::media::ImageFragment::Tokens(vec![ids[1]])];
+            group.fragments=vec![cuteafd_loader_io::media::ImageFragment::Tokens(prefix),
+                cuteafd_loader_io::media::ImageFragment::Features {image:0,placeholder:ids[0]},
+                cuteafd_loader_io::media::ImageFragment::Tokens(vec![ids[1]])];
         }
         crate::shared::vision::still::Binding::prepare(job,tokens,self.geometry.vocab_size as u32,7168,
             self.geometry.max_context,ids[0],groups)
@@ -95,7 +95,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn probe_features(&self, prompt: &scheduler::Prompt, media: &mut RequestMedia,
         cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()> {
         if prompt.job.probe.as_ref().is_some_and(|p|p.spec.feature_scoring()) {
-            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader::media::ImageFamily::Kimi)?;
+            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader_io::media::ImageFamily::Kimi)?;
         }
         Ok(())
     }
@@ -104,7 +104,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
             ensure!(media.prompt_len()==tokens.len(),"Kimi image prompt extent");return Ok(());
         }
         let spans = crate::shared::probe::still::spans(job, tokens, self.geometry.vocab_size as u32,
-            self.geometry.max_context, self.engine.target_view().snapshot(), cuteafd_loader::media::ImageFamily::Kimi)?;
+            self.geometry.max_context, self.engine.target_view().snapshot(), cuteafd_loader_io::media::ImageFamily::Kimi)?;
         ensure!(spans == media.spans(), "Kimi probe media coordinates differ");
         Ok(())
     }
@@ -671,22 +671,22 @@ mod tests {
             .unwrap_or_else(|| args.attention.select_with_manifest(
                 &args.snapshot, args.exlr8_manifest.as_deref()))?;
         args.attention.validate_view(&view)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
         super::super::startup::preflight(&checkpoint, &args.manifest, &args.native_lib)?;
         // SAFETY: explicit installed native library; every borrower drops before it.
         let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&args.native_lib)? });
         let programs = library.programs()?.with_manifest(&args.manifest)?;
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
         let prefill = args.prefill()?;
         let peer = args.split_device.context("two-GPU packing gate requires --split-device")?;
         let loaded = super::super::startup::load(&library, &programs, &checkpoint, &cfg, &cfg,
             super::super::startup::Options { media: None, role: super::super::startup::Role::Serve, expert_usage: false, expert_usage_reader: Default::default(), cache_format: args.kv_cache, devices: [args.device, peer],
-                attention: cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
+                attention: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
                 native_lib: &args.native_lib, manifest: &args.manifest, peers: args.peers.clone(), rtx_expert_layers: args.rtx_expert_layers,
                 rows: usize::try_from(prefill.span_rows)?,
                 waves: usize::try_from(prefill.waves)?, prefill_rows: Some(usize::try_from(prefill.unit_rows)?),
-                context: cuteafd_loader::placement::planner::Context::resolve(args.max_context.unwrap_or(cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT) as u64, args.max_context.map(|n| n as u64)), slots: usize::from(args.max_sequences), marks: 1,
-                max_context: args.max_context.unwrap_or(cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT),
+                context: cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context.unwrap_or(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT) as u64, args.max_context.map(|n| n as u64)), slots: usize::from(args.max_sequences), marks: 1,
+                max_context: args.max_context.unwrap_or(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT),
                 pool_tokens: args.pool_tokens, graphs: true, decode_graphs: args.decode_graphs, decode_graph_buckets: args.decode_graph_buckets, ffn_mode: cuteafd_ffi::KimiFfnMode::default(),
                 hosted_layers: None, draft: Some(super::super::draft::Options {
                     snapshot: args.draft.clone().context("native packing gate requires --draft")?,

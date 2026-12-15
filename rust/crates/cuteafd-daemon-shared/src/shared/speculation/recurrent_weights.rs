@@ -5,8 +5,7 @@ use crate::shared::{dense_trellis::{CoreWeightLayout, CoreWeights},
     memory::{device::{Allocation, Device}, receipts::Inventory, weight_arena::DeviceWeightArena}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::formats::block_dspark::recurrent::{rank_recipe, RecurrentWeights,
-    loading::{RecurrentSource, RecurrentWeightLayout}};
+use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::rank_recipe, families::inkling2::recurrent_draft::RecurrentWeights, families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::loading::RecurrentWeightLayout};
 use std::{collections::BTreeMap, ffi::c_void};
 
 pub enum ProjectionWeight<'a> {
@@ -52,7 +51,7 @@ impl<'a> Weights<'a> {
                     }
                     if let Some(fp8) = layout.fp8.get(&name) {
                         use crate::shared::native_attention::{attention_records, AttentionRecord};
-                        use cuteafd_loader::formats::native_attention::Fp8Role;
+                        use cuteafd_loader_placement::formats::native_attention::Fp8Role;
                         let [n, k] = fp8.shape;
                         let stem = &fp8.stem;
                         let values = arena.view(&format!("{stem}.values"), n*k)?;
@@ -65,7 +64,7 @@ impl<'a> Weights<'a> {
                         }
                         return Ok(ProjectionWeight::Fp8 { values, scales });
                     }
-                    let (rows, cols) = cuteafd_loader::formats::block_dspark::block_dspark_part_ranges(
+                    let (rows, cols) = cuteafd_loader_plan::formats::block_dspark::block_dspark_part_ranges(
                         rows, columns, axis, layout.rank, layout.ranks)?;
                     let rect = Rect::tensor(&source.checkpoint, &name, Some(rows), Some(cols.start*2..cols.end*2))?;
                     let bytes = rect.bytes();
@@ -136,8 +135,8 @@ impl<'a> Weights<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{plan::{testing::{t,write_safetensors},checkpoint::{CheckpointView,CoreView}},
-        formats::block_dspark::recurrent::{source_shapes,RecurrentBlockConfig}};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
+    use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::source_shapes, families::inkling2::recurrent_draft::RecurrentBlockConfig};
     #[test]
     fn recurrent_rank_weights_record_into_one_backing_without_mount_reads()->Result<()> {
         let folder=tempfile::tempdir()?;

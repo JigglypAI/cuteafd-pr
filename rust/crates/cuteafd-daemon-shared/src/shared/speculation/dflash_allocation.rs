@@ -2,7 +2,7 @@
 use super::*;
 use crate::shared::memory::receipts::Inventory;
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Phase, Receipt};
+use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase, placement::planner::Receipt};
 
 impl DflashDrafter<'_> {
     pub fn allocation_receipts(&self, devices: CoordinatorDevices<'_>, prefix: &str) -> Result<Vec<Receipt>> {

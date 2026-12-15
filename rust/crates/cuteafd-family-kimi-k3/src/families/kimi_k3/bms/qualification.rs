@@ -5,7 +5,7 @@ use super::*;
 use crate::shared::memory::{BmsOwner, Tag, device::{Allocation, Device, Event, Stream}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::{BoundProgram, Programs, Scalar}};
 use cuteafd_core::PhysicalKvLayout;
-use cuteafd_loader::families::kimi_k3::records::KimiBmsCandidateRole;
+use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
 use std::collections::BTreeMap;
 
 const WRITER: &[&str] = &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache",

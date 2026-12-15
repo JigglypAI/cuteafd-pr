@@ -22,8 +22,8 @@ pub mod verify;
 pub mod draft;
 pub mod verify_target;
 
-fn vocab_span(cfg: &cuteafd_loader::families::inkling2::Inkling2Config, rank: usize) -> anyhow::Result<std::ops::Range<usize>> {
-    let rows = cuteafd_loader::shared::vocabulary::shard(cfg.vocab_size, 128, rank)?;
+fn vocab_span(cfg: &cuteafd_loader_inkling2::families::inkling2::Inkling2Config, rank: usize) -> anyhow::Result<std::ops::Range<usize>> {
+    let rows = cuteafd_loader_io::shared::vocabulary::shard(cfg.vocab_size, 128, rank)?;
     anyhow::ensure!(rows.start < cfg.unpadded_vocab_size, "Inkling rank owns no valid tokens");
     Ok(rows.start..rows.end.min(cfg.unpadded_vocab_size))
 }
@@ -45,5 +45,5 @@ pub fn parse_swa_kv(family: &str, value: &str) -> std::result::Result<cuteafd_co
     cuteafd_core::require_p3d_kv_serving(family, &cuteafd_core::KvFormatSet {
         swa: Some(swa), ..Default::default()
     }, None).map_err(|e| e.to_string())?;
-    cuteafd_loader::families::inkling2::execution::swa_layout(swa).map_err(|e| e.to_string())
+    cuteafd_loader_inkling2::families::inkling2::execution::swa_layout(swa).map_err(|e| e.to_string())
 }

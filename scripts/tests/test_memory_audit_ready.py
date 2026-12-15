@@ -235,7 +235,7 @@ def test_v4_admits_tables_and_frozen_prefix_quota_before_first_reservation():
     # the frozen prefix quota, logits, link storage) before the first upload.
     admit = startup.index("admission::admit(&facts)")
     assert startup.count("admission::admit(") == 1
-    assert startup.index("host_memory: cuteafd_loader::formats::mapped_preload::host_memory()?") < admit
+    assert startup.index("host_memory: cuteafd_loader_io::formats::mapped_preload::host_memory()?") < admit
     assert admit < startup.index("push::load_alone(")
     assert admit < startup.index("engine::Engine::new(")
     assert admit < startup.index("engine.attach_peer(")

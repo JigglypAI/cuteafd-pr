@@ -1,10 +1,6 @@
 //! Isolated integration test: the CLI live samples and carveout policy are process-wide.
 use cuteafd_core::memory_policy::MemoryPolicy;
-use cuteafd_loader::serving_capacity::spark_memory::{
-    census_parts, install_samples, live_bytes_for, live_parts_for, runtime_bytes,
-    runtime_parts, runtime_physical_bytes, sample_bytes_for, sample_parts, sample_parts_for,
-    serving_parts_for, set_carveout_enabled,
-};
+use cuteafd_loader_placement::{serving_capacity::spark_memory::census_parts, serving_capacity::spark_memory::install_samples, serving_capacity::spark_memory::live_bytes_for, serving_capacity::spark_memory::live_parts_for, serving_capacity::spark_memory::runtime_bytes, serving_capacity::spark_memory::runtime_parts, serving_capacity::spark_memory::runtime_physical_bytes, serving_capacity::spark_memory::sample_bytes_for, serving_capacity::spark_memory::sample_parts, serving_capacity::spark_memory::sample_parts_for, serving_capacity::spark_memory::serving_parts_for, serving_capacity::spark_memory::set_carveout_enabled};
 
 #[test]
 fn live_capacity_obeys_the_resolved_carveout_policy() -> anyhow::Result<()> {

@@ -5,8 +5,7 @@ mod tests;
 use super::{weight_arena::ArenaLayout, push_consumer::PushDestination};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::SparkSlice;
-use cuteafd_loader::{OfficialV41Catalog, V41ExpertSelection,
-    push_load::{builder::{Builder, CheckedPlan, Destination}, native::NativePlanes, PushClient, PushGroup}};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::native::NativePlanes, push_load::PushClient, push_load::PushGroup};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::{ops::Range, path::Path};
@@ -286,7 +285,7 @@ impl RankPlan {
 }
 
 fn checked_plan(root: &Path, catalog: &OfficialV41Catalog,
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer],
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer],
     coordinator: Option<&super::push_exl3::CoordinatorRanks>) -> Result<CheckedPlan> {
     let sparks = assignments.len();
     ensure!(sparks > 0 && offers.len() == sparks + coordinator.map_or(0, |c| c.ranks),
@@ -305,13 +304,13 @@ fn checked_plan(root: &Path, catalog: &OfficialV41Catalog,
 }
 
 pub fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog,
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer],
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer],
     coordinator: Option<&super::push_exl3::CoordinatorRanks>) -> Result<PushGroup> {
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let checked = checked_plan(&root, catalog, assignments, offers, coordinator)?;
-    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "native push source is not a SparkNest shard");
-    let ranks = offers.iter().map(|o| Ok(cuteafd_loader::push_load::proto::RankSpec {
+    let ranks = offers.iter().map(|o| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(o.rank)?, host: o.host.clone(), arena_bytes: o.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let group = PushClient::default().create(ranks, &checked.plan)?;

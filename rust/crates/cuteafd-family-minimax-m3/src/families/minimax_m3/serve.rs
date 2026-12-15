@@ -3,7 +3,8 @@ use super::startup;
 use crate::shared::{prefix::PrefixArgs, inventory::{RuntimeInventory, InventoryPhase}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_usage::Reader;
-use cuteafd_loader::{families::minimax_m3::MiniMaxM3Config, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
+use cuteafd_loader_placement::{placement::planner::PrefillShape, plan::Checkpoint};
 use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -34,14 +35,14 @@ pub struct ServeArgs {
     #[arg(long)] pub pool_tokens: Option<u64>,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
-    #[arg(long, default_value = "auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value = "auto")] pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     /// Qualified split FFN wire. One-RTX execution does not transfer partials.
     #[arg(long, default_value = "fp32", value_parser = ["bf16", "fp32"])] pub split_wire: String,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
     /// Per-lane decode/verify row budget (`DECODE_ROWS`: auto=64, up to 128).
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, default_value = "0.0.0.0:8000")] pub listen: String,
     #[arg(long)] pub model_id: Option<String>,
     /// Bundled native DSpark; --dspark=false disables it.
@@ -67,8 +68,8 @@ pub struct ServeArgs {
     #[command(flatten)] pub api: crate::shared::api::ApiArgs,
 }
 
-fn attention_placement(peer: Option<i32>, requested: &str) -> Result<cuteafd_loader::placement::AttentionPlacement> {
-    use cuteafd_loader::placement::AttentionPlacement;
+fn attention_placement(peer: Option<i32>, requested: &str) -> Result<cuteafd_loader_placement::placement::AttentionPlacement> {
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     match (peer, requested) {
         (_, "auto" | "heads") => Ok(AttentionPlacement::Heads),
         (Some(_), "layers") => Ok(AttentionPlacement::Layers),
@@ -83,9 +84,9 @@ impl ServeArgs {
         super::require_serving_kv(self.kv_layout)?;
         super::validate_bms_decode_rows(self.kv_layout, self.decode_rows.as_option())?;
         cuteafd_core::concurrency::validate("minimax_m3", u64::from(self.max_sequences))?;
-        let decode_rows = cuteafd_loader::plan::resolve_decode_rows(
+        let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
             "minimax_m3",
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: u64::from(self.max_sequences),
                 decode_lanes: 1,
@@ -97,10 +98,10 @@ impl ServeArgs {
         Ok(decode_rows)
     }
 
-    fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        let plan = prefill_shape(self.peers.len(), cuteafd_loader::plan::Family::prefill_limits(
-            &cuteafd_loader::plan::families::minimax::MINIMAX_M3), PrefillOverrides {
+    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        let plan = prefill_shape(self.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(
+            &cuteafd_loader_minimax_m3::plan::families::minimax::MINIMAX_M3), PrefillOverrides {
                 unit_rows: self.prefill_rows.map(|rows| rows as u64), waves: self.prefill_waves.map(u64::from),
                 span_rows: None, reserve_rows: None })?;
         cuteafd_bench::context::ResolvedSettings::prefill(plan).publish();
@@ -158,7 +159,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .unwrap_or_else(|| worker_args.attention.select(&worker_args.snapshot))?;
             worker_args.attention.validate_view(&view)?;
             crate::cli::publish_core_view(&view);
-            let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
+            let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_minimax_m3::FAMILIES, &view, false, false)?;
             let cfg = MiniMaxM3Config::from_hf(&checkpoint.config)?;
             cuteafd_bench::context::set_family("minimax_m3");
             cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::MINIMAX_M3)
@@ -277,7 +278,7 @@ mod tests {
 
     #[test]
     fn auto_attention_matches_native_planner_on_one_and_two_rtx() -> Result<()> {
-        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
         for peer in [None, Some(1)] {
             assert_eq!(attention_placement(peer, "auto")?, AttentionPlacement::Heads);
             assert_eq!(attention_placement(peer, "heads")?, AttentionPlacement::Heads);
@@ -355,7 +356,7 @@ mod tests {
 
 }
 
-fn drafter_report(devices: &[i32], plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
+fn drafter_report(devices: &[i32], plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let lead = plan.decisions.draft_home.context("MiniMax admitted draft head absent")?;
     report::admitted(Kind::Dspark, Placement::Whole, lead, devices, plan)

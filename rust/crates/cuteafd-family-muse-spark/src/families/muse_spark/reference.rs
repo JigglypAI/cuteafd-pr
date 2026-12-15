@@ -5,7 +5,7 @@
 //! weights: the contract an EXL3 kernel must meet after decode.
 use super::block::{Gate, Norm, Ops, Routes};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::muse_spark::{reference as contract, MuseAttention, MuseSparkConfig};
+use cuteafd_loader_muse_spark::{families::muse_spark::reference as contract, families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
 
 pub type Rows = Vec<Vec<f32>>;
 

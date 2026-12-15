@@ -17,7 +17,7 @@ use crate::shared::draft::clock::LayerClock;
 use crate::shared::memory::device::{Device, DeviceOwner};
 mod placement;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 
 struct LayerWeights<'a> {
     hc: BackboneHcWeights<'a>,
@@ -719,7 +719,7 @@ pub struct LaneStorage<'a> {
 impl<'a> LaneStorage<'a> {
     fn allocation_groups(rows: u32, query: usize, output: usize, shared: usize,
         sparse: usize, router: usize, placed: bool) -> [usize; 6] {
-        [2 * cuteafd_loader::serving_capacity::v41_workspace::hc(rows as usize)
+        [2 * cuteafd_loader_deepseek::serving_capacity::v41_workspace::hc(rows as usize)
             .expect("validated mHC reserve rows").bytes(),
             query, output, if placed { 0 } else { shared }, sparse, router]
     }
@@ -1571,7 +1571,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::read_official_v41_catalog;
+    use cuteafd_loader_placement::read_official_v41_catalog;
 
     #[test]
     fn startup_prefill_rearms_only_successfully_selected_idle_lanes() -> Result<()> {

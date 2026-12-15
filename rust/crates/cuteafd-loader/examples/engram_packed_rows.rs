@@ -1,6 +1,6 @@
 //! Gather a bounded real-checkpoint PLE fixture through the serving loader.
 use anyhow::{Context, Result};
-use cuteafd_loader::{read_official_v41_catalog, EngramBatchStaging};
+use cuteafd_loader_placement::{read_official_v41_catalog, EngramBatchStaging};
 use std::path::Path;
 
 fn main() -> Result<()> {

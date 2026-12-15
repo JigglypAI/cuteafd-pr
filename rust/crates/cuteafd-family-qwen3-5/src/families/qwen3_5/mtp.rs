@@ -579,9 +579,9 @@ impl Mtp<'_> {
 
 impl MtpCache<'_> {
     /// Native MTP arena receipts; its pages and planes are workspace, not weights.
-    pub fn weight_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
-        use cuteafd_loader::placement::planner::{Lifetime, Phase};
+    pub fn weight_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "qwen3_5.mtp",
             Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
             cuteafd_core::memory_layout::Category::Drafter, "native MTP weights");
@@ -930,8 +930,8 @@ mod tests {
         assert_eq!((bf16.bytes() - fp8.bytes()) * 4096, 528_482_304);
         let cfg = Qwen35Config { hidden: 5120, intermediate: 17408, vocab: 248320,
             attention: vec![HybridAttention::Full], heads: 24, kv_heads: 4, head_dim: 256,
-            gdn: cuteafd_loader::families::qwen::GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128,
-                value_dim: 128, conv_kernel: 4, output_gate: cuteafd_loader::families::qwen::GdnOutputGate::Silu },
+            gdn: cuteafd_loader_io::qwen::GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128,
+                value_dim: 128, conv_kernel: 4, output_gate: cuteafd_loader_io::qwen::GdnOutputGate::Silu },
             rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 1, tied_embeddings: false };
         assert_ne!(mtp_layout_identity(&cfg, GqaRowKvLayout::Bf16, bf16, 262144),
             mtp_layout_identity(&cfg, GqaRowKvLayout::Fp8, fp8, 262144));

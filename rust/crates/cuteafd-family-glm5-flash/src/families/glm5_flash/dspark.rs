@@ -29,7 +29,7 @@
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, ReplayDrafter, TargetHead};
 use crate::shared::fp8_linear;
 use crate::shared::token_io::TokenEmbedding;
-use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
+use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_ffi::NativeLibrary;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
@@ -92,7 +92,7 @@ pub(super) fn dflash_arenas<'a>(library: &'a NativeLibrary, snapshot: &Path,
     use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
     crate::shared::speculation::dflash::DflashDrafter::arena_requests(snapshot, representation, devices, 0)?
         .into_iter().map(|(id, requests)| {
-            let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("glm5_flash/draft/{id}"), requests)?;
+            let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("glm5_flash/draft/{id}"), requests)?;
             Ok((id, DeviceWeightArena::new(Device { library, id }, layout, ArenaTag::drafter_weights("glmf/draft"))?))
         }).collect()
 }
@@ -114,21 +114,21 @@ pub enum Drafter<'a> {
 
 impl<'a> Drafter<'a> {
     pub(super) fn allocation_receipts(&self,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         let mut receipts = match self {
             Self::Dflash2(draft) => draft.allocation_receipts(devices, "glm5_flash.draft")?,
             Self::RemoteDflash(draft) => draft.draft.allocation_receipts(devices, "glm5_flash.draft")?,
             Self::Dspark(draft) => {
                 let mut inventory = crate::shared::memory::receipts::Inventory::new(devices,
-                    "glm5_flash.draft", cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+                    "glm5_flash.draft", cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
                     cuteafd_core::memory_layout::Category::Weights, "draft weights");
                 draft.allocation_receipts(&mut inventory, "weights")?;
                 inventory.receipts
             }
         };
         for receipt in &mut receipts {
-            use cuteafd_loader::placement::planner::{Lifetime, Phase};
+            use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
             if receipt.allocation.id.starts_with("glm5_flash/draft/")
                 || receipt.allocation.view.as_ref().is_some_and(|view| view.backing.starts_with("glm5_flash/draft/")) {
                 receipt.allocation.lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
@@ -187,7 +187,7 @@ impl<'a> Drafter<'a> {
             let tensors = read.join_dspark()?.context("dSpark drafter read")?;
             let arenas = DsparkDrafter::arena_requests(snapshot, representation, library.cuda_get_device()?)?
                 .into_iter().map(|(id, requests)| {
-                    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+                    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
                         format!("glm5_flash/draft/{id}"), requests)?;
                     Ok((id, crate::shared::memory::weight_arena::DeviceWeightArena::new(
                         crate::shared::memory::device::Device { library, id }, layout, ArenaTag::drafter_weights("glmf/draft"))?))
@@ -370,16 +370,16 @@ mod tests {
 
     #[test]
     fn installed_draft_admission_arenas_equal_runtime_requests() -> Result<()> {
-        use cuteafd_loader::{placement::families::glm5_flash::{admission::ProcessOwners, drafter_inventory, drafter_tp2_inventory},
-            placement::planner::allocation_granularity_forecast, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_glm5_flash::{placement::families::glm5_flash::admission::ProcessOwners, placement::families::glm5_flash::drafter_inventory, placement::families::glm5_flash::drafter_tp2_inventory};
+        use cuteafd_loader_placement::{placement::planner::allocation_granularity_forecast, serving_capacity::WeightArenaLayout};
         let Some(snapshot) = std::env::var_os("CUTEAFD_FLASH_DRAFT_SNAPSHOT") else { return Ok(()); };
         let snapshot = Path::new(&snapshot);
         let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         let block = is_dspark(snapshot)?;
-        let capacity = cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config, Some(8), 8)?;
+        let capacity = cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config, Some(8), 8)?;
         for representation in [GlmDraftRepresentation::Fp8Only, GlmDraftRepresentation::Bf16Only] {
             for ranks in 1..=if block { 1 } else { 2 } {
-                let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader::serving_capacity::spark_memory::serving_bytes());
+                let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
                 process.draft(snapshot, representation, ranks, ranks == 2)?;
                 let devices = [3, 1];
                 let mut runtime = if block { DsparkDrafter::arena_requests(snapshot, representation, devices[0])? }

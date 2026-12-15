@@ -1,6 +1,6 @@
 //! Checkpoint-native packing of one Muse Spark layer for one coordinator rank,
 //! checked against the shared layout the planner charged
-//! (`cuteafd_loader::families::muse_spark::weight_layout`), then filled by the
+//! (`cuteafd_loader_muse_spark::families::muse_spark::weight_layout`), then filled by the
 //! shared bounded mount/push records. The host packer remains the test oracle.
 //! Head-split attention takes this rank's query/key/value/gate rows and its
 //! o_proj columns; everything else is whole. The residual gates are packed as
@@ -13,10 +13,10 @@ use anyhow::{ensure, Context, Result};
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step};
 use cuteafd_core::DType;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::muse_spark::{core::PREFIX, weight_layout::LayerLayout, MuseSparkConfig};
+use cuteafd_loader_muse_spark::{families::muse_spark::core::PREFIX, families::muse_spark::weight_layout::LayerLayout, families::muse_spark::MuseSparkConfig};
 #[cfg(test)]
-use cuteafd_loader::{families::muse_spark::reference::residual_gate_coefficients,
-    formats::dense_trellis::LoadedDenseTrellis, LoadedTensor};
+use cuteafd_loader_io::{formats::dense_trellis::LoadedDenseTrellis, LoadedTensor};
+use cuteafd_loader_muse_spark::families::muse_spark::reference::residual_gate_coefficients;
 use std::collections::BTreeMap;
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -121,7 +121,7 @@ impl PackedLayer {
     }
 }
 
-fn checked_rect(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &str, dtype: DType,
+fn checked_rect(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, name: &str, dtype: DType,
     rows: Option<std::ops::Range<usize>>, cols: Option<std::ops::Range<usize>>) -> Result<Rect> {
     let rect = Rect::tensor(checkpoint, name, rows, cols)?;
     let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name))
@@ -131,7 +131,7 @@ fn checked_rect(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &str, dtype
 }
 
 /// Exact plain operand ownership, independent of device allocation or payload I/O.
-fn layer_rects(checkpoint: &cuteafd_loader::plan::Checkpoint, cfg: &MuseSparkConfig,
+fn layer_rects(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, cfg: &MuseSparkConfig,
     layer: usize, rank: usize, ranks: usize, layout: &LayerLayout) -> Result<BTreeMap<&'static str, Rect>> {
     ensure!(matches!(ranks, 1 | 2) && rank < ranks, "Muse dense rank geometry");
     let root = format!("{PREFIX}{layer}");
@@ -190,7 +190,7 @@ pub struct LayerWeights<'a> {
 
 pub type NativeWeights<'a> = DeviceOwner<'a, NativeAttentionWeights<'a>>;
 
-fn allocate_native<'a>(device: Device<'a>, arena: &DeviceWeightArena<'a>, layout: &cuteafd_loader::formats::native_attention::NativeLayout)
+fn allocate_native<'a>(device: Device<'a>, arena: &DeviceWeightArena<'a>, layout: &cuteafd_loader_placement::formats::native_attention::NativeLayout)
     -> Result<NativeWeights<'a>> {
     device.own(|| {
         let _scope = cuteafd_ffi::memory_ledger::scope("weights/muse native attention");
@@ -219,7 +219,7 @@ impl<'a> LayerWeights<'a> {
         Ok(())
     }
 
-    fn load(device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint, cfg: &MuseSparkConfig,
+    fn load(device: Device<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, cfg: &MuseSparkConfig,
         layer: usize, rank: usize, ranks: usize, layout: &LayerLayout, dense: &DenseLoad<'a>,
         native_load: &DenseLoad<'a>, arena: &DeviceWeightArena<'a>) -> Result<Self> {
         let recipe = layer_rects(checkpoint, cfg, layer, rank, ranks, layout)?;
@@ -251,7 +251,7 @@ impl<'a> LayerWeights<'a> {
         let native = layout.native.iter().map(|(&name, layout)| {
             let weights = allocate_native(device, arena, layout)?;
             let selected = checkpoint.projection(&layout.stem)?;
-            for record in attention_records(&checkpoint.snapshot, &selected, checkpoint.projection_view(&layout.stem), layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true),
+            for record in attention_records(&checkpoint.snapshot, &selected, checkpoint.projection_view(&layout.stem), layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true),
                 crate::shared::fp8_linear::Fp8Scales::Amax, weights.values.buffer,
                 weights.scales.as_ref().map(|scales| scales.buffer))? {
                 match record {
@@ -304,15 +304,15 @@ impl<'a> GlobalWeights<'a> {
         Ok(())
     }
 
-    pub fn load(device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
-        layout: &cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout, rank: usize, ranks: usize,
+    pub fn load(device: Device<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
+        layout: &cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout, rank: usize, ranks: usize,
         arena: &DeviceWeightArena<'a>)
         -> Result<Self> {
         let root = PREFIX.trim_end_matches("layers.");
         let name = format!("{root}norm.weight");
         let dense = DenseLoad::mount(device.library);
         let native_load = DenseLoad::mount(device.library);
-        native_load.admit_mount(cuteafd_loader::families::muse_spark::weight_layout::native_mount_load(
+        native_load.admit_mount(cuteafd_loader_muse_spark::families::muse_spark::weight_layout::native_mount_load(
             (rank + 1 == ranks).then_some(layout.head_native.as_ref()).flatten())?)?;
         let rect = checked_rect(checkpoint, &name, DType::Bf16, None, None)?;
         ensure!(rect.bytes() == layout.final_norm, "Muse final norm differs from admitted bytes");
@@ -332,7 +332,7 @@ impl<'a> GlobalWeights<'a> {
             let weights = allocate_native(device, arena, layout)?;
             let selected = checkpoint.projection(&layout.stem)?;
             for record in attention_records(&checkpoint.snapshot, &selected, checkpoint.projection_view(&layout.stem),
-                layout, cuteafd_loader::families::muse_spark::core::fp8_role(
+                layout, cuteafd_loader_muse_spark::families::muse_spark::core::fp8_role(
                     &MuseSparkConfig::from_hf(&checkpoint.config)?, "lm_head.weight"),
                 crate::shared::fp8_linear::Fp8Scales::Amax, weights.values.buffer,
                 weights.scales.as_ref().map(|scales| scales.buffer))? {
@@ -348,13 +348,13 @@ impl<'a> GlobalWeights<'a> {
 /// Every layer of one coordinator rank: read through the shared checkpoint
 /// reader, packed to the admitted layout and uploaded. `charged[layer]` is the
 /// rank's layer bytes admission accepted (`LayerLayout::bytes`).
-pub fn load_rank<'a>(device: Device<'a>, cfg: &MuseSparkConfig, checkpoint: &cuteafd_loader::plan::Checkpoint,
+pub fn load_rank<'a>(device: Device<'a>, cfg: &MuseSparkConfig, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     layouts: &[Vec<LayerLayout>], rank: usize, arena: &DeviceWeightArena<'a>) -> Result<Vec<LayerWeights<'a>>> {
     let ranks = layouts.first().map_or(0, Vec::len);
     ensure!(layouts.len() == cfg.layers && rank < ranks, "Muse rank {rank} of {ranks} over {} layers", layouts.len());
     let dense = DenseLoad::mount(device.library);
     let native_load = DenseLoad::mount(device.library);
-    native_load.admit_mount(cuteafd_loader::families::muse_spark::weight_layout::native_mount_load(
+    native_load.admit_mount(cuteafd_loader_muse_spark::families::muse_spark::weight_layout::native_mount_load(
         layouts.iter().flat_map(|per_rank| per_rank[rank].native.values()))?)?;
     layouts.iter().enumerate().map(|(layer, per_rank)| {
         let layout = &per_rank[rank];
@@ -370,13 +370,13 @@ mod tests {
     #[test]
     fn padded_native_head_width_matches_both_drafter_scratch_inventories() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::{formats::{native_attention::NativeLayout, trellis_core::CoreSplit},
-            families::muse_spark::MuseSparkConfig};
+        use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
+        use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { library:&library,id:0 };
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         let native = device.own(|| Ok(NativeAttentionWeights {
             layout:NativeLayout { stem:"lm_head".into(),shape:[202112,8192],fp8:true,
                 rank:0,ranks:1,split:CoreSplit::Whole },
@@ -385,19 +385,19 @@ mod tests {
         let weights = GlobalWeights { final_norm:Allocation::new(device,256,crate::shared::memory::TEST)?,
             head:None,head_bf16:None,head_native:Some(native) };
         assert_eq!(weights.stored_head_outputs(cfg.vocab_size),202112);
-        let mut core = cuteafd_loader::families::muse_spark::core::CoreInventory::default();
-        core.native.insert("lm_head".into(), cuteafd_loader::formats::native_attention::NativeProjection {
+        let mut core = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::default();
+        core.native.insert("lm_head".into(), cuteafd_loader_placement::formats::native_attention::NativeProjection {
             shape: [202112, cfg.hidden], fp8: true, split: CoreSplit::Whole });
-        let global = cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout::new(&cfg, &core)?;
+        let global = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout::new(&cfg, &core)?;
         assert_eq!(global.stored_head_outputs(cfg.vocab_size), weights.stored_head_outputs(cfg.vocab_size));
         assert_eq!(core.head_outputs(&cfg), weights.stored_head_outputs(cfg.vocab_size));
-        let admitted = cuteafd_loader::families::muse_spark::lane::head_planes(
+        let admitted = cuteafd_loader_muse_spark::families::muse_spark::lane::head_planes(
             global.stored_head_outputs(cfg.vocab_size), cfg.vocab_size)?;
         for name in ["radixark.json","nvidia.json"] {
             let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark")
                 .join("src/families/muse_spark/fixtures/drafters").join(name);
             let config:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
-            let admitted=cuteafd_loader::placement::families::muse_spark::drafter_inventory(&cfg,&config,16,16,
+            let admitted=cuteafd_loader_muse_spark::placement::families::muse_spark::drafter_inventory(&cfg,&config,16,16,
                 202112,188,cuteafd_core::GqaPlaneKvLayout::Fp8)?;
             let rows=admitted.sequences*admitted.block;
             assert_eq!(admitted.head_scratch,(rows*(weights.stored_head_outputs(cfg.vocab_size)+cfg.vocab_size)*4) as u64);
@@ -412,7 +412,7 @@ mod tests {
             assert_eq!(staged.bytes, rows * 202112 * 4);
             assert_eq!(trimmed.bytes, rows * cfg.vocab_size * 4);
             assert_eq!(logits.bytes, trimmed.bytes);
-            if rows == cuteafd_loader::families::muse_spark::lane::HEAD_ROWS {
+            if rows == cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS {
                 assert_eq!((staged.bytes, trimmed.bytes), admitted,
                     "admitted head planes must equal runtime owner bytes");
             }
@@ -431,18 +431,18 @@ mod tests {
 
     #[test]
     fn plain_push_recipes_match_host_packing_on_one_and_two_ranks() -> Result<()> {
-        use cuteafd_loader::plan::{Checkpoint, checkpoint::CheckpointTensor};
-        use cuteafd_loader::push_load::builder::Builder;
+        use cuteafd_loader_placement::{plan::Checkpoint, plan::checkpoint::CheckpointTensor};
+        use cuteafd_loader_placement::push_load::builder::Builder;
         let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("official.json"))?)?;
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
-        let headers = cuteafd_loader::read_safetensors_metadata(&root.join("model.safetensors"))?;
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("model.safetensors"))?;
         let mut checkpoint = Checkpoint { view: None, snapshot: root, config: record["config"].clone(), quantize_config: None,
             weight_map: headers.iter().map(|m| (m.name.clone(), "model.safetensors".into())).collect(),
             tensors: headers.into_iter().map(|meta| CheckpointTensor { shard: "model.safetensors".into(), meta }).collect(),
             missing_shards: vec![], shard_bytes: 0 };
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-        let inventory = cuteafd_loader::families::muse_spark::core::CoreInventory::default();
+        let inventory = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::default();
         for ranks in [1, 2] {
             for layer in 0..cfg.layers {
                 let layouts = LayerLayout::ranks(&cfg, layer, ranks, &inventory)?;
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn arena_layer_contents_match_unchanged_host_oracle() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::{Checkpoint, checkpoint::CheckpointTensor};
+        use cuteafd_loader_placement::{plan::Checkpoint, plan::checkpoint::CheckpointTensor};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -494,14 +494,14 @@ mod tests {
         let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("official.json"))?)?;
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
-        let headers = cuteafd_loader::read_safetensors_metadata(&root.join("model.safetensors"))?;
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("model.safetensors"))?;
         let mut checkpoint = Checkpoint { view: None, snapshot: root, config: record["config"].clone(), quantize_config: None,
             weight_map: headers.iter().map(|m| (m.name.clone(), "model.safetensors".into())).collect(),
             tensors: headers.into_iter().map(|meta| CheckpointTensor { shard: "model.safetensors".into(), meta }).collect(),
             missing_shards: vec![], shard_bytes: 0 };
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-        let inventory = cuteafd_loader::families::muse_spark::core::CoreInventory::default();
-        let global = cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout::new(&cfg, &inventory)?;
+        let inventory = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::default();
+        let global = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout::new(&cfg, &inventory)?;
         for ranks in [1, 2] {
             let layouts = (0..cfg.layers).map(|layer| LayerLayout::ranks(&cfg, layer, ranks, &inventory))
                 .collect::<Result<Vec<_>>>()?;
@@ -509,7 +509,7 @@ mod tests {
                 let device = Device { library: &library, id: rank as i32 };
                 let local = layouts.iter().map(|per_rank| &per_rank[rank]).collect::<Vec<_>>();
                 let arena = DeviceWeightArena::new(device,
-                    cuteafd_loader::families::muse_spark::weight_layout::coordinator_arena(rank, ranks, &global, &local)?, crate::shared::memory::TEST_ARENA)?;
+                    cuteafd_loader_muse_spark::families::muse_spark::weight_layout::coordinator_arena(rank, ranks, &global, &local)?, crate::shared::memory::TEST_ARENA)?;
                 let (embedding, weights) = if rank == 0 {
                     let tensor = checkpoint.tensors.iter().find(|tensor|
                         tensor.meta.name == "model.language_model.embed_tokens.weight").context("fixture embedding")?;
@@ -534,9 +534,9 @@ mod tests {
                 let backing_bytes = arena.layout().bytes();
                 drop(arena);
                 let device_ids = (0..ranks as i32).collect::<Vec<_>>();
-                let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&device_ids)?;
+                let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&device_ids)?;
                 let mut receipts = crate::shared::memory::receipts::Inventory::new(devices, "muse",
-                    cuteafd_loader::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights,
+                    cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights,
                     "Muse target weights");
                 for (layer, weights) in weights.iter().enumerate() {
                     let expected = PackedLayer::pack(&cfg, layer, rank, ranks, &layouts[layer][rank], &BTreeMap::new(),
@@ -557,7 +557,7 @@ mod tests {
                     assert_eq!(embedding.verify_resident()?, global.embedding);
                     census.owners(embedding.allocation_receipts(devices, "muse.embedding")?);
                 }
-                census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+                census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
                 assert_eq!(census.receipts.iter().filter(|receipt| receipt.allocation.view.is_none()).count(), 1);
             }
         }
@@ -567,8 +567,9 @@ mod tests {
 
     #[test]
     fn arena_k6_and_native_contents_match_original_loads() -> Result<()> {
-        use cuteafd_loader::{formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook,
-            trellis_core::{CoreProjection, CoreSplit}}, plan::{testing, checkpoint::CoreView}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+        use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, plan::checkpoint::CoreView};
         use std::io::{Seek, SeekFrom, Write};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -578,7 +579,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let q = format!("{PREFIX}0.self_attn.q_proj");
         let o = format!("{PREFIX}0.self_attn.o_proj");
-        let head = cuteafd_loader::families::muse_spark::core::HEAD;
+        let head = cuteafd_loader_muse_spark::families::muse_spark::core::HEAD;
         let bf16 = format!("{PREFIX}0.self_attn.k_proj");
         let fp8 = format!("{PREFIX}0.self_attn.v_proj");
         let mut tensors = Vec::new();
@@ -586,7 +587,7 @@ mod tests {
         tensors.push(testing::t(format!("{bf16}.weight"), "BF16", &[256, 256]));
         tensors.extend(testing::fp8(&fp8, 256, 256, None));
         testing::write_snapshot(dir.path(), &serde_json::json!({}), &tensors, None);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(dir.path())?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(dir.path())?;
         let mut file = std::fs::OpenOptions::new().write(true)
             .open(dir.path().join("model-00001-of-00001.safetensors"))?;
         for tensor in &checkpoint.tensors {
@@ -609,24 +610,24 @@ mod tests {
                         let projection = CoreProjection { stem: stem.into(), bits: 6, codebook: Exl3Codebook::Mcg,
                             shape: [if stem == head { 193 } else { 256 }, 256], stored_outputs: 256,
                             split, source_bytes: 0 };
-                        cuteafd_loader::formats::trellis_core::CoreWeightLayout::new(&projection, side, local_rank, local_ranks)
+                        cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(&projection, side, local_rank, local_ranks)
                     };
                     let cores = BTreeMap::from([
                         ("attn.q", projection(&q, CoreSplit::Output, TrellisSide::Output, rank, ranks)?),
                         ("attn.o", projection(&o, CoreSplit::Input, TrellisSide::Input, rank, ranks)?),
                     ]);
                     let native = BTreeMap::from([
-                        ("attn.k", cuteafd_loader::families::muse_spark::core::NativeLayout { stem: bf16.clone(),
+                        ("attn.k", cuteafd_loader_muse_spark::families::muse_spark::core::NativeLayout { stem: bf16.clone(),
                             shape: [256 / ranks, 256], fp8: compact, rank, ranks, split: CoreSplit::Output }),
-                        ("attn.v", cuteafd_loader::families::muse_spark::core::NativeLayout { stem: fp8.clone(),
+                        ("attn.v", cuteafd_loader_muse_spark::families::muse_spark::core::NativeLayout { stem: fp8.clone(),
                             shape: [256, 256 / ranks], fp8: true, rank, ranks, split: CoreSplit::Input }),
                     ]);
                     let layer = LayerLayout { operands: BTreeMap::new(), core: cores, native };
-                    let global = cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout {
+                    let global = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout {
                         embedding: 512, final_norm: 512, head: Some(projection(head, CoreSplit::Whole,
                             TrellisSide::Output, 0, 1)?), head_native: None, head_bf16: 0 };
                     let arena = DeviceWeightArena::new(device,
-                        cuteafd_loader::families::muse_spark::weight_layout::coordinator_arena(rank, ranks, &global, &[&layer])?, crate::shared::memory::TEST_ARENA)?;
+                        cuteafd_loader_muse_spark::families::muse_spark::weight_layout::coordinator_arena(rank, ranks, &global, &[&layer])?, crate::shared::memory::TEST_ARENA)?;
                     let dense = DenseLoad::mount(&library);
                     for shared in layer.core.values().chain((rank + 1 == ranks).then_some(global.head.as_ref().unwrap())) {
                         let layout = CoreWeightLayout::from_shared(shared.clone());
@@ -649,7 +650,7 @@ mod tests {
                         let mode = if compact && layout.stem == bf16 { CoreView::Fp8Compact } else { CoreView::Original };
                         for owner in [&actual, &expected] {
                             device.run(|| {
-                                for record in attention_records(dir.path(), &selected, mode, layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true),
+                                for record in attention_records(dir.path(), &selected, mode, layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true),
                                     crate::shared::fp8_linear::Fp8Scales::Amax, owner.values.buffer,
                                     owner.scales.as_ref().map(|s| s.buffer))? {
                                     match record {
@@ -684,7 +685,7 @@ mod tests {
     #[test]
     fn shared_native_tp2_owners_destroy_values_and_scales_on_their_device() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::formats::{native_attention::NativeLayout, trellis_core::CoreSplit};
+        use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.strict_device_free(&library, true)?;
@@ -696,7 +697,7 @@ mod tests {
                 let mut tensors = vec![(format!("{}.values", layout.stem), 128 * 128 * if fp8 { 1 } else { 2 })];
                 if fp8 { tensors.push((format!("{}.scales", layout.stem), 4)); }
                 let arena = DeviceWeightArena::new(device,
-                    cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("muse-test/{rank}"), tensors)?, crate::shared::memory::TEST_ARENA)?;
+                    cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("muse-test/{rank}"), tensors)?, crate::shared::memory::TEST_ARENA)?;
                 allocate_native(device, &arena, &layout)
             }).collect::<Result<Vec<_>>>()?;
             for owner in owners {
@@ -714,8 +715,9 @@ mod tests {
 
     #[test]
     fn native_attention_records_match_mode_residency_and_admitted_load() -> Result<()> {
-        use cuteafd_loader::{families::muse_spark::core::{CoreSplit, NativeLayout},
-            plan::{checkpoint::{CoreView, CheckpointView}, testing, Checkpoint}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_muse_spark::{families::muse_spark::core::CoreSplit, families::muse_spark::core::NativeLayout};
+        use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView, plan::Checkpoint};
         use crate::shared::native_attention::{attention_records, AttentionRecord};
         let dir = tempfile::tempdir()?;
         let stem = format!("{PREFIX}0.self_attn.o_proj");
@@ -738,8 +740,8 @@ mod tests {
                         bytes: 8192 * k * if fp8 { 1 } else { 2 }, device_id: rank as i32, flags: 0 };
                     let scales = fp8.then_some(CuteafdDeviceBuffer { ptr: 0x8000_0000usize as *mut _,
                         bytes: 64 * (k / 128) * 4, ..values });
-                    let receipt = cuteafd_loader::families::muse_spark::weight_layout::native_mount_load([&layout])?;
-                    let records = attention_records(dir.path(), &selected, mode, &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true),
+                    let receipt = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::native_mount_load([&layout])?;
+                    let records = attention_records(dir.path(), &selected, mode, &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true),
                         crate::shared::fp8_linear::Fp8Scales::Amax, values, scales)?;
                     // Conversion windows are whole 128-row scale blocks, bounded above
                     // by STEP_BYTES; smaller shared transform windows are also valid.
@@ -757,7 +759,7 @@ mod tests {
                                 assert!(fp8);
                                 let rows = step.rects.iter().map(|rect| rect.rows.len()).sum::<usize>();
                                 assert_eq!(rows % 128, 0);
-                                assert!(rows * k * 2 <= cuteafd_loader::shared::dense_read::STEP_BYTES);
+                                assert!(rows * k * 2 <= cuteafd_loader_placement::shared::dense_read::STEP_BYTES);
                                 converted_rows += rows;
                                 receipt.validate(step.mount_load()?)?;
                                 assert!(step.rects.iter().all(|rect| rect.name == format!("{stem}.weight")));
@@ -783,7 +785,7 @@ mod tests {
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
         let path = fixtures.join("model.safetensors");
         let bytes = std::fs::read(&path)?;
-        let headers = cuteafd_loader::read_safetensors_metadata(&path)?;
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&path)?;
         let read = |name: &str| -> Result<LoadedTensor> {
             let meta = headers.iter().find(|m| m.name == name).with_context(|| format!("fixture lacks {name}"))?;
             Ok(LoadedTensor { info: cuteafd_core::TensorInfo { name: name.into(), file: "model.safetensors".into(),
@@ -793,7 +795,7 @@ mod tests {
                 bytes: bytes[meta.byte_offset as usize..(meta.byte_offset + meta.byte_length) as usize].to_vec(),
                 elapsed_micros: 0, sha256: String::new() })
         };
-        let no_core = cuteafd_loader::families::muse_spark::core::CoreInventory::default();
+        let no_core = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::default();
         let whole_layout = LayerLayout::ranks(&cfg, 0, 1, &no_core)?.remove(0);
         let whole = PackedLayer::pack(&cfg, 0, 0, 1, &whole_layout, &BTreeMap::new(), read)?;
         let pair_layout = LayerLayout::ranks(&cfg, 0, 2, &no_core)?;

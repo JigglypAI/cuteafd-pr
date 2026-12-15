@@ -5,15 +5,16 @@ use crate::shared::{memory::device::Stream,speculation::{recurrent::Drafter,recu
     recurrent_weights::Weights,recurrent_cache::{ContextBank,ContextState},recurrent_snapshots::Marks}};
 use anyhow::{ensure,Context,Result};
 use cuteafd_ffi::{programs::Programs,CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::{families::inkling2::draft::DraftLayout,placement::planner::ResolvedPlan};
+use cuteafd_loader_inkling2::families::inkling2::draft::DraftLayout;
+use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use std::{cell::RefCell,rc::Rc};
 
-fn snapshot_buffers(config:&cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig,
+fn snapshot_buffers(config:&cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig,
     buffers:&std::collections::BTreeMap<String,crate::shared::memory::device::Allocation<'_>>,
     marks:Option<Buffer>)->Result<Vec<Buffer>>{
     let mut output=marks.into_iter().collect::<Vec<_>>();
     for (layer,policy) in config.context.iter().enumerate(){
-        if matches!(policy,cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full){
+        if matches!(policy,cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full){
             for plane in ["k","v"]{output.push(buffers.get(&format!("cache.layer.{layer}.{plane}"))
                 .context("Inkling snapshot full KV owner missing")?.buffer);}
         }
@@ -52,7 +53,7 @@ impl<'a> Binding<'a>{
             "Inkling target and draft rank counts differ");
         let check=|id:&str,bytes:usize,rank:usize|->Result<()>{
             let owner=admitted.facts.allocations.iter().find(|owner|owner.id==id).with_context(||format!("unadmitted drafter owner {id}"))?;
-            ensure!(owner.bytes==bytes as u64 && owner.location==cuteafd_loader::placement::planner::Location::coordinator(rank as u8),
+            ensure!(owner.bytes==bytes as u64 && owner.location==cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8),
                 "drafter runtime owner differs from admission {id}");Ok(())
         };
         let mut ranks=Vec::new();
@@ -151,7 +152,7 @@ fn fold_split<'a>(programs:&'a Programs<'a>, rank:&Rank<'a>, head:&Head<'a>, ker
     lead:ProjectionWeight<'_, 'a>, peer:super::head::PeerHead<'_, 'a>)->Result<()> {
     let peer_weight=peer.target.projection("model.llm.unembed.weight")?;
     let (h,n)=(rank.config.transformer.hidden,rank.config.padded_vocab);
-    let left=cuteafd_loader::shared::vocabulary::shard(n,128,0)?.len();
+    let left=cuteafd_loader_io::shared::vocabulary::shard(n,128,0)?.len();
     let stream=head.stream();
     let lib=stream.device.library;
     let handoff=head.handoff().context("Inkling draft split handoff missing")?;
@@ -194,7 +195,7 @@ fn select_split<'a>(rank:&Rank<'a>, head:&Head<'a>, kernels:&Kernels<'a>, weight
     peer:super::head::PeerHead<'_, 'a>, sequences:usize, anchors:Buffer)->Result<Buffer> {
     use cuteafd_ffi::draft_projection::DraftProjections;
     let (h,n)=(rank.config.transformer.hidden,rank.config.padded_vocab);
-    let left=cuteafd_loader::shared::vocabulary::shard(n,128,0)?.len();
+    let left=cuteafd_loader_io::shared::vocabulary::shard(n,128,0)?.len();
     let right=n-left;
     let handoff=head.handoff().context("Inkling draft split handoff missing")?;
     let peer_stream=head.peer_stream().context("Inkling draft peer stream missing")?;
@@ -241,7 +242,7 @@ mod tests{
     use crate::shared::{memory::{device::{Allocation,Device},Tag},prefix::{CudaCopyEngine,cuda_copy::{range,SnapshotOwner}},
         speculation::block_dspark::WindowSnapshots};
     use cuteafd_hostcache::{copy::{CopyEngine,Stream as CopyStream},pool::{PinnedMemory,HostRange}};
-    struct SnapshotFixture<'a>{config:cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig,
+    struct SnapshotFixture<'a>{config:cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig,
         buffers:std::collections::BTreeMap<String,Allocation<'a>>,marks:WindowSnapshots<'a>}
     impl SnapshotOwner for SnapshotFixture<'_>{fn snapshot_buffers(&self)->Result<Vec<Buffer>>{
         snapshot_buffers(&self.config,&self.buffers,Some(self.marks.backing().buffer))
@@ -255,11 +256,11 @@ mod tests{
         let fixture=cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library=fixture.load()?;fixture.immediate_copies(&library)?;
         let device=Device{library:&library,id:0};let stream=Rc::new(Stream::new(device)?);
-        let config=cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig::from_hf(&serde_json::from_str(include_str!(
+        let config=cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         let mut buffers=std::collections::BTreeMap::new();
         for (layer,policy) in config.context.iter().enumerate(){if matches!(policy,
-            cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full){
+            cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full){
             for plane in ["k","v"]{buffers.insert(format!("cache.layer.{layer}.{plane}"),
                 Allocation::new(device,2*64*32,Tag::drafter_kv("test/host-full-pages"))?);}
         }}
@@ -311,14 +312,14 @@ mod tests{
         let fixture=cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library=fixture.load()?;fixture.immediate_copies(&library)?;
         let device=Device{library:&library,id:0};let stream=Rc::new(Stream::new(device)?);
-        let config=cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig::from_hf(&serde_json::from_str(include_str!(
+        let config=cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         let plane = cuteafd_core::GqaPlaneKvLayout::I8.plane_record_bytes(
             config.transformer.kv_heads, config.transformer.head_dim);
         let page_bytes = 64 * plane;
         let mut buffers=std::collections::BTreeMap::new();
         for (layer,policy) in config.context.iter().enumerate(){if matches!(policy,
-            cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full){
+            cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full){
             for plane in ["k","v"]{buffers.insert(format!("cache.layer.{layer}.{plane}"),
                 Allocation::new(device,2*page_bytes,Tag::drafter_kv("test/full-pages"))?);}
         }}

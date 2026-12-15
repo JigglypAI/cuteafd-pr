@@ -6,10 +6,7 @@ use anyhow::Result;
     fn native_exlr8_v4_dense_loader_verifies_xxh64_inline_and_fails_closed_on_1byte_flip() -> Result<()> {
         use crate::shared::memory::device::Allocation;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::{
-            checkpoint::{Checkpoint, CheckpointView, CoreView},
-            exlr8::v4::{FORMAT, MODEL, SCHEME, TENSOR_PREFIX},
-        };
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::exlr8::v4::FORMAT, plan::exlr8::v4::MODEL, plan::exlr8::v4::SCHEME, plan::exlr8::v4::TENSOR_PREFIX};
         use std::collections::BTreeMap;
 
         let fixture = Fixture::build_for_tests()?;
@@ -619,8 +616,8 @@ use anyhow::Result;
         run_push(false)?;
 
         // Fail closed if a native EXLR8 v4 Kimi load forgets `.with_dense_checksums(&checkpoint)`.
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
-        let core = cuteafd_loader::families::kimi_k3::core::CoreInventory {
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+        let core = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory {
             shared_pmul_k2: true,
             ..Default::default()
         };

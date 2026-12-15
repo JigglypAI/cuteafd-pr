@@ -3,7 +3,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
 use std::os::unix::fs::FileExt;
 use crate::shared::memory::Tag;
 
@@ -242,7 +242,7 @@ mod tests {
     fn native_records_replay_exact_bytes_widening_and_padded_rows() -> Result<()> {
         use crate::shared::experts::rtx::dense::{recording, testing, RankLayout, STEP_BYTES};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::testing::{t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let fixture = Fixture::build()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -301,8 +301,7 @@ mod tests {
     fn named_arena_hooks_preserve_qwen_mount_and_record_bytes() -> Result<()> {
         use crate::shared::{experts::rtx::dense::{recording, testing, RankLayout},
             memory::{weight_arena::DeviceWeightArena, receipts::Inventory}};
-        use cuteafd_loader::{plan::testing::{t, write_snapshot}, serving_capacity::WeightArenaLayout,
-            placement::planner::{CoordinatorDevices, Lifetime, Phase}};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot, serving_capacity::WeightArenaLayout, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
         use cuteafd_core::memory_layout::Category;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -364,7 +363,7 @@ mod tests {
 
     #[test]
     fn checkpoint_reads_respect_offsets_and_reject_missing_or_truncated_payloads() -> Result<()> {
-        use cuteafd_loader::SafetensorsTensorMetadata;
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("weights.bin"), [9, 9, 0, 63, 128, 63, 7])?;
         let checkpoint = Checkpoint { view: None, snapshot: dir.path().into(), config: serde_json::json!({}),

@@ -18,7 +18,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_core::coordinator_programs::AttentionReductionPlan;
-use cuteafd_loader::families::deepseek_v4::DeepseekV4Config;
+use cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
@@ -79,13 +79,13 @@ impl<'a> Dev<'a> {
 }
 
 struct KvArena<'a> {
-    layout: cuteafd_loader::serving_capacity::V4KvLayout,
+    layout: cuteafd_loader_deepseek::serving_capacity::V4KvLayout,
     owner: std::rc::Rc<DeviceAllocation<'a>>,
     _registration: cuteafd_ffi::memory_ledger::fault::ArenaRegistration,
 }
 
 impl<'a> KvArena<'a> {
-    fn new(library: &'a NativeLibrary, layout: cuteafd_loader::serving_capacity::V4KvLayout) -> Result<Self> {
+    fn new(library: &'a NativeLibrary, layout: cuteafd_loader_deepseek::serving_capacity::V4KvLayout) -> Result<Self> {
         let registration = cuteafd_ffi::memory_ledger::fault::register_arena(cuteafd_ffi::memory_ledger::fault::Arena {
             id: "v4/kv".into(), kind: KV.kind, device: library.cuda_get_device()?, bytes: layout.bytes(),
             padding_bytes: layout.bytes() - layout.views().values().map(|r| r.len()).sum::<usize>(), tail_bytes: None,
@@ -171,7 +171,7 @@ pub struct Engine<'a> {
     /// pools then hold half the units, plus per-layer scratch pages), and once the peer is
     /// attached, its buffers and exchange (dropped before the head split's exchange, whose abort
     /// words it borrows).
-    context_mode: Option<cuteafd_loader::placement::families::deepseek_v4::V4Context>,
+    context_mode: Option<cuteafd_loader_deepseek::placement::families::deepseek_v4::V4Context>,
     context: Option<context::V4ContextSplit<'a>>,
     /// Per lane and rank: this step's context tables (gather and commit counts).
     context_units: RefCell<Vec<[context::ContextUnit; 2]>>,
@@ -438,7 +438,7 @@ pub struct EngineParts<'a> {
     pub embedding: TokenEmbedding<'a>,
     pub skip_routed: bool,
     /// C4 token-split attention's programs (`Some` only when the placement chose `context`).
-    pub context: Option<cuteafd_loader::placement::families::deepseek_v4::V4Context>,
+    pub context: Option<cuteafd_loader_deepseek::placement::families::deepseek_v4::V4Context>,
 }
 
 /// C4 pool pages one GPU allocates: every unit, or under `context` its half plus the scratch
@@ -744,7 +744,7 @@ impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn kv_arena(library: &'a NativeLibrary, cfg: &DeepseekV4Config, shape: PoolShape,
         context: bool, stages: usize, positions: usize, waves: usize, decode_rows: usize) -> Result<KvArena<'a>> {
-        let layout = cuteafd_loader::serving_capacity::V4KvLayout::new(cfg, shape.sequences,
+        let layout = cuteafd_loader_deepseek::serving_capacity::V4KvLayout::new(cfg, shape.sequences,
             shape.ring_pages, shape.units, context, stages, positions, waves, decode_rows)?;
         let arena = KvArena::new(library, layout)?;
         for compressed in [false, true] {
@@ -946,9 +946,9 @@ impl<'a> Engine<'a> {
                 tokens: self.alloc(t * 4, WORKSPACE)?,
                 shared: shared.rows(index, t * h * 2),
                 attn_in: attn_in.rows(index, t * h * 2),
-                tables: self.step_buffers(rank, index, shared_page_list, t, if shared_page_list { cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS } else { t },
-                    if shared_page_list { cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS } else { 1 })?,
-                taps: self.alloc(draft_bytes(cuteafd_loader::serving_capacity::deepseek_v4_tap_rows(t, shared_page_list)
+                tables: self.step_buffers(rank, index, shared_page_list, t, if shared_page_list { cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS } else { t },
+                    if shared_page_list { cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS } else { 1 })?,
+                taps: self.alloc(draft_bytes(cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tap_rows(t, shared_page_list)
                     * self.cfg.dspark_target_layer_ids.len() * h * 2), DRAFT_WORKSPACE)?,
             };
             self.reserve_slot_uploads(&slot, lead)?;
@@ -1000,7 +1000,7 @@ impl<'a> Engine<'a> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace/step");
         let ints = |count: usize| self.alloc(count * 4, STEP_TABLES);
         // Each member's compressor headers and 16-byte pointer alignment are private.
-        let extra = if members > 1 { cuteafd_loader::serving_capacity::V4_PACKED_TABLE_EXTRA_ROWS } else { 0 };
+        let extra = if members > 1 { cuteafd_loader_deepseek::serving_capacity::V4_PACKED_TABLE_EXTRA_ROWS } else { 0 };
         let storage_rows = rows + extra;
         let metadata = |_: usize| -> Result<Vec<Dev<'a>>> { (0..9).map(|_| ints(storage_rows + 2)).collect() };
         Ok(StepBuffers {
@@ -2237,15 +2237,15 @@ impl<'a> Engine<'a> {
         ensure!(reserves.len() == self.ranks() && bootstraps.len() == self.ranks(),
             "V4 graph cache needs one reserve and bootstrap per rank");
         self.graph_sparks.set(sparks);
-        let layout = cuteafd_loader::serving_capacity::v4_graphs::v4_layout(self.ranks(), sparks)
+        let layout = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_layout(self.ranks(), sparks)
             .map_err(anyhow::Error::msg)?;
-        if !cuteafd_loader::serving_capacity::v4_graphs::v4_traced_for_rows(self.ranks(), sparks, self.decode_rows)
+        if !cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_traced_for_rows(self.ranks(), sparks, self.decode_rows)
             .map_err(anyhow::Error::msg)? {
             tracing::warn!(layout = layout.key(), decode_rows = self.decode_rows,
                 "V4 graph cache shape has no trace card: prewarm and reserve are provisional");
         }
         *self.graph_pinned.borrow_mut() =
-            cuteafd_loader::serving_capacity::v4_graphs::v4_pinned(self.ranks(), sparks)
+            cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_pinned(self.ranks(), sparks)
                 .map_err(anyhow::Error::msg)?;
         // #1612 calibrated no V4 route: one byte basis for the whole device, so
         // a miss carries no node estimate and the site bootstrap seeds its class.
@@ -2355,7 +2355,7 @@ impl<'a> Engine<'a> {
     /// after the route check: the exchange policy it settles is baked into keys.
     pub fn warm_verify_graphs(&self, transports: &mut [SparkLink<'_>], runtime: &tokio::runtime::Runtime) -> Result<()> {
         use crate::shared::decode_graph::device::{observe_device, Cycle};
-        use cuteafd_loader::serving_capacity::v4_graphs::v4_prewarm;
+        use cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_prewarm;
         // `GRAPH_PREWARM=off` skips an all-local layout; segments capture on first
         // use. A spanning layout always prewarms (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(self.graph_spans()) else { return Ok(()) };
@@ -2446,8 +2446,8 @@ impl<'a> Engine<'a> {
     /// Both ranks' device memory at a completed boundary: physical free/total
     /// plus the ledger's tracked device, pinned and managed bytes, so a graph
     /// arena can be separated from everything admission already charged.
-    fn graph_memory_samples(&self) -> Result<Vec<cuteafd_loader::placement::inventory::GraphMemorySample>> {
-        use cuteafd_loader::placement::inventory::GraphMemorySample;
+    fn graph_memory_samples(&self) -> Result<Vec<cuteafd_loader_placement::placement::inventory::GraphMemorySample>> {
+        use cuteafd_loader_placement::placement::inventory::GraphMemorySample;
         // SAFETY: both ranks' streams are live; nothing else is queued.
         unsafe { self.library.cuda_stream_synchronize(self.stream)? };
         if self.peer.is_some() {
@@ -2482,7 +2482,7 @@ impl<'a> Engine<'a> {
         // use. A spanning layout always prewarms (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(self.graph_spans()) else { return Ok(()) };
         // The checked-in list's width-0 rows are the local-expert startup set.
-        let rows: Vec<usize> = cuteafd_loader::serving_capacity::v4_graphs::v4_prewarm(
+        let rows: Vec<usize> = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_prewarm(
                 self.ranks(), self.graph_sparks.get())
             .map_err(anyhow::Error::msg)?
             .into_iter()
@@ -2887,8 +2887,8 @@ mod coverage_tests {
             device::{Basis, Cycle, Preference, Site},
             GraphBank,
         };
-        use cuteafd_loader::placement::graph_reserve;
-        use cuteafd_loader::serving_capacity::v4_graphs::{v4_reserve_policies, v4_reserves};
+        use cuteafd_loader_placement::placement::graph_reserve;
+        use cuteafd_loader_deepseek::{serving_capacity::v4_graphs::v4_reserve_policies, serving_capacity::v4_graphs::v4_reserves};
         for (gpus, sparks) in [(1, false), (1, true), (2, false), (2, true)] {
             let reserves = v4_reserves(gpus, sparks, false).unwrap();
             let policies = v4_reserve_policies(gpus, sparks, false).unwrap();

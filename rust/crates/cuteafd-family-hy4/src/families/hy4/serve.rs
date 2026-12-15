@@ -15,7 +15,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::hy4_flash::Hy4Encoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader::{families::hy4::{admission::{self, Coordinator, FactsRequest}, graph_reserve, Hy4Config}, placement::{families::hy4::{self as hy4_place, AdmittedHy4, Hy4Inputs}, planner::{ComponentKind, CoordinatorDevices, Lifetime, Location, Operation, Phase, PrefillShape, Receipt, Recipe, ResolvedPlan}, ArchContext, AttentionPlacement, Onboard}, plan::Checkpoint};
+use cuteafd_loader_hy4::{families::hy4::admission, families::hy4::admission::Coordinator, families::hy4::admission::FactsRequest, families::hy4::graph_reserve, families::hy4::Hy4Config, placement::families::hy4 as hy4_place, placement::families::hy4::AdmittedHy4, placement::families::hy4::Hy4Inputs};
+use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::Phase, placement::planner::PrefillShape, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan, placement::ArchContext, placement::AttentionPlacement, placement::Onboard, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
 use std::{
     collections::BTreeMap,
@@ -64,7 +65,7 @@ pub struct ServeArgs {
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
     #[arg(long, default_value = "auto")]
-    pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     #[arg(long, default_value_t = 16)]
     pub max_sequences: usize,
     #[arg(long, default_value = "0.0.0.0:8000")]
@@ -74,7 +75,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub prefill_rows: Option<usize>,
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
     #[arg(long, value_enum, default_value = "unrestricted")]
@@ -123,9 +124,9 @@ pub struct ServeArgs {
 
 impl ServeArgs {
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
-        Ok(cuteafd_loader::plan::resolve_decode_rows(
+        Ok(cuteafd_loader_plan::plan::resolve_decode_rows(
             "hy4",
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: self.max_sequences as u64,
                 decode_lanes: 1,
@@ -139,11 +140,11 @@ impl ServeArgs {
         )? as usize)
     }
 
-    fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
         Ok(prefill_shape(
             self.peers.len(),
-            cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::hy4::HY4),
+            cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_hy4::plan::families::hy4::HY4),
             PrefillOverrides {
                 unit_rows: self.prefill_rows.map(|rows| rows as u64),
                 waves: self.prefill_waves.map(u64::from),
@@ -158,7 +159,7 @@ pub(super) fn resolve_expert_package(
     native_lib: &Path,
     explicit: Option<&Path>,
     gpus: usize,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
 ) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
@@ -216,15 +217,15 @@ pub(super) fn validate_serve_kv_launch(
         .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
     let context_split = gpus == 2 && attention_placement == AttentionPlacement::Context;
     let draft_tp = dfly2.then_some(if tp2_dflash { 2 } else { 1 });
-    let records = cuteafd_loader::families::hy4::records::record_programs(
+    let records = cuteafd_loader_hy4::families::hy4::records::record_programs(
         kv_format,
-        cuteafd_loader::families::hy4_records::RecordScope {
+        cuteafd_loader_hy4::families::hy4_records::RecordScope {
             gpus,
             context_split,
             draft_tp,
         },
     );
-    cuteafd_loader::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
+    cuteafd_loader_hy4::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
         .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
     if decode_rows > 64 {
         ensure!(
@@ -232,7 +233,7 @@ pub(super) fn validate_serve_kv_launch(
             "{}",
             cuteafd_core::BmsError::DecodeRows(decode_rows)
         );
-        cuteafd_loader::families::hy4_records::require_hy4_wide_decode_installed(
+        cuteafd_loader_hy4::families::hy4_records::require_hy4_wide_decode_installed(
             manifest,
             gpus,
             kv_format,
@@ -247,12 +248,12 @@ pub(super) fn validate_serve_kv_launch(
 }
 
 fn pending_code_allowance(
-    sample: &cuteafd_loader::placement::RuntimeSample,
+    sample: &cuteafd_loader_placement::placement::RuntimeSample,
     rank: usize,
     split: bool,
 ) -> u64 {
     let arch = ArchContext::for_device(&sample.arch, sample.total_bytes);
-    let code = cuteafd_loader::placement::inventory::loaded_code_allowance(
+    let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
         "hy4",
         "exl3",
         split,
@@ -278,7 +279,7 @@ fn publish_provenance(
     runtime: &RuntimeInventory,
     admitted: &AdmittedHy4,
     attention: &str,
-    graph_policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    graph_policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &Path| -> Result<String> {
@@ -382,7 +383,7 @@ fn reconcile_runtime_inventory(
     );
 
     let contract = inputs.prepare(&plan.request)?;
-    let planned: BTreeMap<&str, &cuteafd_loader::placement::planner::Allocation> = plan
+    let planned: BTreeMap<&str, &cuteafd_loader_placement::placement::planner::Allocation> = plan
         .facts
         .allocations
         .iter()
@@ -498,7 +499,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
-        args.dfly2 = Some(cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(
+        args.dfly2 = Some(cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::bundled(
             &view.config()?,
         ));
         args.attention.selected_view = Some(view);
@@ -579,8 +580,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 );
             }
 
-            let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-            let model = cuteafd_loader::plan::families::hy4::Model::open(&checkpoint)?;
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_hy4::FAMILIES)?;
+            let model = cuteafd_loader_hy4::plan::families::hy4::Model::open(&checkpoint)?;
             let routed_layers = cfg.routed_layers();
             let onboard_req = worker_args.rtx_expert_layers.resolve(routed_layers.len());
             if let Onboard::Layers(n) = onboard_req {
@@ -651,9 +652,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let spark_bytes = if peer_strings.is_empty() {
                 Vec::new()
             } else {
-                cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&peer_strings)?
+                cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&peer_strings)?
             };
-            let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+            let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
             let host_cache_bytes = match worker_args.prefix.host_cache_bytes {
                 HostBudget::Auto => None,
                 HostBudget::Bytes(bytes) => Some(bytes),
@@ -715,18 +716,18 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 Onboard::Auto => anyhow::anyhow!("Hy4 shared admission refused: {error}"),
             })?;
 
-            cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "hy4");
+            cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4");
             let graph_layout = graph_reserve::Layout::resolve(
                 gpus, worker_args.peers.len(), attention_placement,
             );
             // The census admission charged (#648): bucketed where the launch resolves buckets.
-            let buckets_charged = cuteafd_loader::families::hy4_common::buckets_charged(
+            let buckets_charged = cuteafd_loader_hy4::families::hy4_common::buckets_charged(
                 worker_args.decode_graph_buckets.into(),
                 graph_reserve::BUCKETS_QUALIFIED,
                 worker_args.decode_graphs,
                 decode_rows as u32,
                 worker_args.kv_format.is_bms(),
-                cuteafd_loader::families::hy4_common::live_twins_proof(
+                cuteafd_loader_hy4::families::hy4_common::live_twins_proof(
                     Some(&worker_args.manifest), ["hy4", "hy42"][usize::from(gpus == 2)]).is_ok(),
             );
             let graph_policies: Vec<_> = (0..gpus)
@@ -772,7 +773,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 &library,
                 &device_ids,
                 vision_placement,
-                cuteafd_loader::media::ImageFamily::Hy4,
+                cuteafd_loader_io::media::ImageFamily::Hy4,
                 inputs.vision.as_ref().map_or(0, |vision| vision.media_cache),
             )?;
             let media_push = std::mem::take(&mut media.push);
@@ -847,7 +848,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     spark_intake::SparkLink,
                 };
                 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
-                use cuteafd_loader::placement::SparkWorkingSet;
+                use cuteafd_loader_placement::placement::SparkWorkingSet;
                 use cuteafd_transport::{
                     expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
                     worker_selection::ModelAdmission,
@@ -867,8 +868,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 };
                 let tcp = TcpTransportConfig::default();
                 let backend_exec =
-                    cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
-                let executions = cuteafd_loader::plan::spark_executions::admit_family(
+                    cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+                let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
                     "hy4",
                     &backend_exec.exports(),
                     Some(decode_rows as u32),
@@ -1169,7 +1170,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 Default::default(),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
-                let config = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
+                let config = cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::from_hf(
                     &checkpoint.config,
                     "hy4",
                     cfg.layers,
@@ -1438,7 +1439,7 @@ mod tests {
 
     #[test]
     fn attention_placement_defaults_to_context_on_2gpu_and_allows_explicit_heads() -> anyhow::Result<()> {
-        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
         assert_eq!(
             super::resolve_attention_placement(1, "auto")?,
             ("whole", AttentionPlacement::Heads)
@@ -1485,19 +1486,14 @@ mod tests {
 
     #[test]
     fn reconcile_runtime_inventory_accepts_exact_and_rejects_drift() -> anyhow::Result<()> {
-        use cuteafd_loader::families::hy4::execution::IndexTopkScratch;
-        use cuteafd_loader::families::hy4::weight_layout::CoordinatorWeights;
-        use cuteafd_loader::families::hy4::{Hy4Config, Hy4IndexerKind, IndexCacheSchedule};
+        use cuteafd_loader_hy4::families::hy4::execution::IndexTopkScratch;
+        use cuteafd_loader_hy4::families::hy4::weight_layout::CoordinatorWeights;
+        use cuteafd_loader_hy4::{families::hy4::Hy4Config, families::hy4::Hy4IndexerKind, families::hy4::IndexCacheSchedule};
         use cuteafd_core::MlaKvLayout;
-        use cuteafd_loader::placement::families::hy4::{
-            self as hy4_place, Hy4Inputs, LocalPackage, SparkCharge,
-        };
-        use cuteafd_loader::placement::planner::{
-            Allocation, Baseline, Budget, ComponentKind, Context, Device, Domain, Location,
-            Operation, PrefillShape, Receipt, Recipe,
-        };
-        use cuteafd_loader::placement::{AttentionPlacement, Onboard, PoolFacts, PoolMemory};
-        use cuteafd_loader::serving_capacity::WeightArenaLayout;
+        use cuteafd_loader_hy4::{placement::families::hy4 as hy4_place, placement::families::hy4::Hy4Inputs, placement::families::hy4::LocalPackage, placement::families::hy4::SparkCharge};
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Baseline, placement::planner::Budget, placement::planner::ComponentKind, placement::planner::Context, placement::planner::Device, placement::planner::Domain, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape, placement::planner::Receipt, placement::planner::Recipe};
+        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard, placement::PoolFacts, placement::PoolMemory};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
         use std::collections::BTreeMap;
 
         let kinds: Vec<Hy4IndexerKind> = (0..78)
@@ -1552,7 +1548,7 @@ mod tests {
         let routed = cfg.routed_layers();
         let mut facts = PoolFacts::new(context, None, 64);
         facts.memory = vec![PoolMemory { available_bytes: 96u64 << 30, bytes_per_unit: 48 * 64 * 1024 }];
-        let pool = cuteafd_loader::placement::prepare_pool(facts)?;
+        let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
         let target = CoordinatorWeights {
             rank: 0,
             layers: (0..78).collect(),
@@ -1631,7 +1627,7 @@ mod tests {
             ],
             code: vec![256u64 << 20],
             graph_reserve: vec![0],
-            host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners {
+            host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
                 quota_bytes: 0,
                 chunk_bytes: 1,
             },
@@ -1698,7 +1694,7 @@ mod tests {
                 "retained.hy4.rogue",
                 Location::coordinator(0),
                 4096,
-                cuteafd_loader::placement::planner::Lifetime::TARGET,
+                cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                 cuteafd_core::memory_layout::Category::Workspace,
                 "rogue",
             ),
@@ -1720,7 +1716,7 @@ mod tests {
             if alloc.id.starts_with("hy4/target/gpu") {
                 bms_weights.push(Receipt { allocation: alloc.clone(), address: addr });
             } else if super::retained_owner(&alloc.id)
-                && alloc.lifetime.contains(cuteafd_loader::placement::planner::Phase::Ready, bms_contract.phase_order)
+                && alloc.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, bms_contract.phase_order)
             {
                 let curve = bms_contract
                     .components
@@ -1826,9 +1822,9 @@ mod tests {
     #[test]
     fn serve_hy4_kv_launch_refusals_and_early_require_installed_match_admission() -> anyhow::Result<()> {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
-        use cuteafd_loader::families::hy4::{admission, records::record_programs};
-        use cuteafd_loader::families::hy4_records::RecordScope;
-        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader_hy4::{families::hy4::admission, families::hy4::records::record_programs};
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
 
         let dir = tempfile::tempdir()?;
         let complete_manifest = dir.path().join("complete-programs.json");
@@ -1935,8 +1931,8 @@ mod tests {
     #[test]
     fn serve_wide_decode_128_refuses_narrow_manifest_and_accepts_complete_m128() -> anyhow::Result<()> {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
-        use cuteafd_loader::families::hy4::records::record_programs;
-        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader_hy4::families::hy4::records::record_programs;
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
 
         let dir = tempfile::tempdir()?;
         let kv_entry = |name: &str, layout: MlaKvLayout| -> serde_json::Value {
@@ -2054,15 +2050,15 @@ mod tests {
                     if gpus == 2 { argv.extend(["--split-device", "1"]); }
                     let crate::cli::Commands::ServeHy4(args) = crate::cli::Cli::try_parse_from(argv)?.command
                         else { anyhow::bail!("not serve-hy4") };
-                    let planned = cuteafd_loader::plan::resolve_decode_rows("hy4",
-                        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                    let planned = cuteafd_loader_plan::plan::resolve_decode_rows("hy4",
+                        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                             requested: Some(rows as u32), concurrency: 32, decode_lanes: 1,
                             rtx_gpus: gpus, draft_length: if dfly2 { None } else { Some(0) },
                         });
                     let served = args.resolved_decode_rows(gpus);
                     if !dfly2 && rows > 64 {
                         let error = planned.expect_err("C32 without a drafter exceeds the verify demand");
-                        assert!(matches!(error, cuteafd_loader::plan::PlanError::InvalidOption { .. }));
+                        assert!(matches!(error, cuteafd_loader_plan::plan::PlanError::InvalidOption { .. }));
                         assert!(error.to_string().contains("exceeds boot verify demand 64"), "{error}");
                         assert_eq!(served.expect_err("serve must refuse the same boot demand").to_string(), error.to_string());
                         continue;
@@ -2106,7 +2102,7 @@ mod tests {
 
 fn dfly2_report(
     draft_devices: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
 ) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let placement = if draft_devices.len() > 1 {

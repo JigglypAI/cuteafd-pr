@@ -2,7 +2,7 @@
 use super::{Exlr8Execution, Exlr8Weights, view};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, exlr8::KernelFamily, programs::Programs};
-use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
 use std::ffi::c_void;
 
 const ROWS: usize = cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS;
@@ -74,7 +74,7 @@ impl NativePlan {
     pub fn residency(&self) -> &[Residency] { &self.plans }
 
     pub fn admit_host(&self) -> Result<()> {
-        let (_, available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
+        let (_, available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
         let available = usize::try_from(available)?;
         ensure!(
             self.host_peak <= available,
@@ -107,7 +107,7 @@ impl<'a> NativeExperts<'a> {
     }
 
     pub fn load_admitted(library: &'a NativeLibrary, plan: NativePlan,
-        admission: &cuteafd_loader::placement::families::glm5::admission::NativeLoad) -> Result<Self> {
+        admission: &cuteafd_loader_glm5::placement::families::glm5::admission::NativeLoad) -> Result<Self> {
         Self::load_validated(library, plan, |plans| admission.validate_shared(plans))
     }
 
@@ -137,7 +137,7 @@ impl<'a> NativeExperts<'a> {
                 .all(|(i, plan)| plan.layer == first + i),
             "EXLR8 shared residency must cover consecutive routed layers"
         );
-        let layout = cuteafd_loader::plan::exlr8::residency::shared_arena(&plans)?;
+        let layout = cuteafd_loader_placement::plan::exlr8::residency::shared_arena(&plans)?;
         let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout,
             cuteafd_core::memory_layout::ArenaTag::weights("glm/shared"))?;
@@ -236,15 +236,15 @@ mod receipt_tests {
 
     #[test]
     fn shared_layers_retain_one_rank_backing_and_rebase_descriptors() -> Result<()> {
-        use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
-        use cuteafd_loader::placement::planner::{ComponentKind, CoordinatorDevices, Lifetime};
+        use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
+        use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         use cuteafd_core::memory_layout::Category;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         fixture.strict_device_free(&library, true)?;
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
         for world in [1, 2] {
             for rank in 0..world {
                 library.cuda_set_device(rank as i32)?;
@@ -252,7 +252,7 @@ mod receipt_tests {
                 let mut second = first.clone();
                 second.layer += 1;
                 let plans = vec![first, second];
-                let layout = cuteafd_loader::plan::exlr8::residency::shared_arena(&plans)?;
+                let layout = cuteafd_loader_placement::plan::exlr8::residency::shared_arena(&plans)?;
                 let before = fixture.events()?.matches('D').count();
                 let shared = NativeExperts::load_validated(&library, NativePlan {
                     plans: plans.clone(), family: KernelFamily::Glm, resident: layout.payload_bytes() as u64,
@@ -284,7 +284,7 @@ mod receipt_tests {
                     library.copy_d2h_quiescent(&mut actual, weights.pointers()?)?;
                     assert_eq!(actual, pointers.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>());
                 }
-                let mut weights = cuteafd_loader::placement::families::glm5::weights::WeightInventory {
+                let mut weights = cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory {
                     ranks: world, owners: vec![], core_loading: Default::default(), dense_mount: Default::default(),
                 };
                 let all = (0..world).map(|r| {
@@ -296,7 +296,7 @@ mod receipt_tests {
                 let components = weights.components(1)?;
                 let tails = components.iter().filter_map(|component| match &component.kind {
                     ComponentKind::AllocationGranularity(tail) if tail.location
-                        == cuteafd_loader::placement::planner::Location::coordinator(rank as u8) => Some(tail),
+                        == cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8) => Some(tail),
                     _ => None,
                 }).collect::<Vec<_>>();
                 assert_eq!(tails.len(), 1);
@@ -316,7 +316,7 @@ mod receipt_tests {
         fixture.immediate_copies(&library)?;
         fixture.strict_device_free(&library, true)?;
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
         let sockets = tempfile::tempdir()?;
         for world in [1, 2] {
             for rank in 0..world {

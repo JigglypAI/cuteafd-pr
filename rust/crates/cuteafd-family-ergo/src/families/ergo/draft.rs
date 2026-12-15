@@ -24,7 +24,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
-pub use cuteafd_loader::placement::families::ergo::draft::{TAP_LAYERS, draft_batch, matrices};
+pub use cuteafd_loader_ergo::{placement::families::ergo::draft::TAP_LAYERS, placement::families::ergo::draft::draft_batch, placement::families::ergo::draft::matrices};
 use std::ffi::c_void;
 
 /// The tap index whose `LayerExit` feeds `layer`'s attention segment: the cast
@@ -346,7 +346,7 @@ pub struct DraftArgs<'p> {
 /// ambient device is restored on success and on error.
 #[allow(clippy::too_many_arguments)]
 pub fn load<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-    device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader::placement::families::ergo::draft::DraftOwners,
+    device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader_ergo::placement::families::ergo::draft::DraftOwners,
     slots: usize, context: usize, target_tokens: usize, mask: Vec<u8>) -> Result<DsparkDrafter<'a>> {
     device.run(|| load_on_home(library, programs, device, stream, args, owners, slots, context, target_tokens, mask))
 }
@@ -354,24 +354,24 @@ pub fn load<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs:
 /// [`load`]'s body; it refuses to run unless the head rank is current.
 #[allow(clippy::too_many_arguments)]
 fn load_on_home<'a>(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-    device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader::placement::families::ergo::draft::DraftOwners,
+    device: Device<'a>, stream: *mut c_void, args: DraftArgs<'_>, owners: &cuteafd_loader_ergo::placement::families::ergo::draft::DraftOwners,
     slots: usize, context: usize, target_tokens: usize, mask: Vec<u8>) -> Result<DsparkDrafter<'a>> {
     let current = library.cuda_get_device()?;
     ensure!(current == device.id, "Ergo drafter must load on its head rank GPU {}, not current GPU {current}", device.id);
     use crate::shared::{fp8_linear::{Fp8Rows, Fp8Scales}, memory::weight_arena::DeviceWeightArena,
         speculation::block_dspark};
-    use cuteafd_loader::formats::block_dspark::{BlockDsparkConfig, DraftStorage};
+    use cuteafd_loader_plan::{formats::block_dspark::BlockDsparkConfig, formats::block_dspark::DraftStorage};
     let matrices = matrices(args.fp8);
     let config = BlockDsparkConfig::read(args.snapshot)?;
     let window = config.window.context("Ergo dSpark declares a sliding window")?;
     let mut requests = DsparkDrafter::arena_requests(args.snapshot, matrices, device.id)?;
-    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("ergo/dspark/gpu{}", device.id),
+    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("ergo/dspark/gpu{}", device.id),
         requests.remove(&device.id).context("Ergo dSpark arena lacks the head rank")?)?;
     ensure!(layout.bytes() as u64 == owners.weights,
         "Ergo dSpark weight arena {} B differs from admitted ergo.draft.weights {} B", layout.bytes(), owners.weights);
     // The admitted load-stage transients follow the route `load_alone` takes.
     use crate::shared::experts::rtx::push::PushPolicy;
-    use cuteafd_loader::placement::families::ergo::draft::DraftLoad;
+    use cuteafd_loader_ergo::placement::families::ergo::draft::DraftLoad;
     let pushed = PushPolicy::for_snapshot(args.snapshot)? == PushPolicy::Required;
     ensure!(pushed == matches!(owners.load, DraftLoad::Push { .. }),
         "Ergo dSpark load route differs from its admitted ergo.draft.load owners");
@@ -441,10 +441,10 @@ mod tests {
         let home = Device { library: &library, id: 1 };
         let missing = tempfile::tempdir()?;
         let args = DraftArgs { snapshot: missing.path(), kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8, fp8: false };
-        let owners = cuteafd_loader::placement::families::ergo::draft::DraftOwners {
+        let owners = cuteafd_loader_ergo::placement::families::ergo::draft::DraftOwners {
             home: 1, weights: 0, kv_planes: Vec::new(), page_tables: 0, workspace: Vec::new(), landing: 0,
             staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0, input: Vec::new(), input_upload: 0,
-            load: cuteafd_loader::placement::families::ergo::draft::DraftLoad::Mount {
+            load: cuteafd_loader_ergo::placement::families::ergo::draft::DraftLoad::Mount {
                 prefetch: 0, sources: Vec::new(), upload: 0 },
         };
         library.cuda_set_device(0)?;

@@ -7,7 +7,7 @@ use crate::families::deepseek_v41::v41_index_query::{IndexQueryStorage, IndexQue
 use crate::families::deepseek_v41::v41_index_selection::{IndexSelectionOutput, IndexSelectionStorage, IndexSelectionWave};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
 use crate::shared::memory::row_window::RowWindow;
 
@@ -345,7 +345,7 @@ mod tests {
         let model = std::env::var_os("CUTEAFD_LANE_PLAN_MODEL")
             .context("CUTEAFD_LANE_PLAN_MODEL required")?;
         let library = unsafe { NativeLibrary::load(path)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
         )?;
         let bytes = IndexLaneWeights::device_bytes(&library, &catalog)?;
         assert_eq!(bytes, 45_916_160);
@@ -437,7 +437,7 @@ mod shared_storage_tests {
     fn run(focus: Scratch, guarded: bool, peer: bool) -> Result<()> {
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices: &[i32] = if peer { &[0, 1] } else { &[0] };
         let reader_device = Device { library: &library, id: i32::from(peer) };

@@ -221,12 +221,12 @@ fn width_plan<'s>(family: &str, geometry: cuteafd_core::ExpertGeometry, width: u
     lookup: &dyn Fn(&str) -> Result<Option<&'s cuteafd_ffi::programs::ProgramSpec>>) -> Result<WidthPlan> {
     let segments = format!("native_experts_{family}_w{width}_segments");
     let spec = lookup(&segments)?.with_context(|| format!("missing {segments}"))?;
-    let (layout, size) = cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
+    let (layout, size) = cuteafd_loader_placement::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
     let core = core_name(family, width);
     let core = match lookup(&core)? {
         Some(spec) => {
             let (core_layout, core_size) =
-                cuteafd_loader::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
+                cuteafd_loader_placement::serving_capacity::spark_waves::native_segment_layout(spec, geometry, width)?;
             ensure!(core_layout == layout && core_size == size, "{core} scratch differs from {segments}");
             true
         }

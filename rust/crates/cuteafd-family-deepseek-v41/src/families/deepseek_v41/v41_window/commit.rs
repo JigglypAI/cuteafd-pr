@@ -322,7 +322,7 @@ mod tests {
     fn commit_behind_queued_upload(shared_staging: bool) -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let model = std::env::var("CUTEAFD_CACHE_COMMIT_MODEL")?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model))?;
         let weights = WindowWeights::load(&lib, &catalog, 0,
             WindowWeights::device_bytes(&lib, &catalog, 0)?, 1024*1024)?;
         let mut state = WindowState::new(&lib, 0, 1, usize::MAX)?;
@@ -402,7 +402,7 @@ mod tests {
     fn decode_layers_share_stream_and_keep_graphs_and_passes_independent() -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let model = std::env::var("CUTEAFD_CACHE_COMMIT_MODEL")?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model))?;
         let weights = [0, 1].map(|layer| WindowWeights::load(&lib, &catalog, layer,
             WindowWeights::device_bytes(&lib, &catalog, layer)?, 1024 * 1024))
             .into_iter().collect::<Result<Vec<_>>>()?;
@@ -534,7 +534,7 @@ mod tests {
         use crate::shared::memory::row_window::RowWindow;
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let model = std::env::var("CUTEAFD_CACHE_COMMIT_MODEL")?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model))?;
         let weights = WindowWeights::load(&lib, &catalog, 0,
             WindowWeights::device_bytes(&lib, &catalog, 0)?, 1024*1024)?;
         let (unit, reserve, rows) = (16usize, 48usize, 13usize);
@@ -630,7 +630,7 @@ mod tests {
     fn queued_windows(replicated: bool) -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let model = std::env::var("CUTEAFD_CACHE_COMMIT_MODEL")?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model))?;
         let weights = WindowWeights::load(&lib, &catalog, 0,
             WindowWeights::device_bytes(&lib, &catalog, 0)?, 1024*1024)?;
         let mut state = WindowState::new(&lib, 0, 2, usize::MAX)?;

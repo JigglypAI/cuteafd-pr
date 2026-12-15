@@ -4,7 +4,8 @@ use super::{bms::DenseBms, programs::DensePrograms, weights::DenseLayer};
 use crate::shared::qwen::{GdnBank, LayerStateMap, REPLAY_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Programs, Scalar}, CuteafdDeviceBuffer};
-use cuteafd_loader::families::{qwen::HybridAttention, qwen3_5::Qwen35Config};
+use cuteafd_loader_io::qwen::HybridAttention;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
 use std::ffi::c_void;
 
 #[derive(Clone, Copy)]
@@ -54,8 +55,8 @@ impl Step {
         ensure!(matches!(self.capacity, 64 | 4096) && self.rows > 0 && self.rows <= self.capacity,
             "dense step rows exceed native export capacity");
         ensure!(!self.speculative || self.capacity == REPLAY_ROWS, "dense verify requires replay export");
-        let max_splits = if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(self.capacity) {
-            cuteafd_loader::placement::families::qwen3_5::DECODE_MAX_SPLITS
+        let max_splits = if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(self.capacity) {
+            cuteafd_loader_qwen3_5::placement::families::qwen3_5::DECODE_MAX_SPLITS
         } else {
             1
         };
@@ -81,7 +82,7 @@ pub struct Blocks<'p, 'a> {
 impl Blocks<'_, '_> {
     fn launch(&self, op: &str, capacity: Option<usize>, pointers: &[(&str, *mut c_void)], scalars: &[Scalar]) -> Result<()> {
         let prefix = self.admitted.prefix;
-        let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, capacity.unwrap_or(0), self.admitted.kv_format, self.admitted.format.fp8());
+        let name = cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_name(prefix, op, capacity.unwrap_or(0), self.admitted.kv_format, self.admitted.format.fp8());
         let names: Vec<_> = pointers.iter().map(|&(name, _)| name).collect();
         let values: Vec<_> = pointers.iter().map(|&(_, ptr)| ptr).collect();
         let program = self.programs.program(&name, &names)?;

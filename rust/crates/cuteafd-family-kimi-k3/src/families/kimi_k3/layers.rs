@@ -6,7 +6,7 @@ use crate::shared::{
     peer_split::{attention::LayerProtocol, hop::{HopLink, HopTicket}, PeerExchange},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode};
+use cuteafd_loader_placement::{placement::FfnMode, placement::Hop, placement::HopPoint, placement::LayerExecutionPlan, placement::LayerMode};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use crate::shared::peer_split::attention::{AttentionStateOwners, LayerKernels, PipelineKernels};
 use super::{block::MixSite, device::{CoreMeet, CorePartial, CoreShape, LocalLane}, spark::RoutedLane};
@@ -280,7 +280,7 @@ impl<'a> Execution<'a> {
             "Kimi commit streams differ from replay lane");
         for local in locals { local.commit_kda(tables)?; }
         for (layer, kind) in locals[0].config().attention.iter().enumerate() {
-            if *kind != cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda { continue; }
+            if *kind != cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { continue; }
             let mut ready = self.state_ready[layer].borrow_mut();
             for rank in 0..locals.len() {
                 ready[rank].record(locals[rank].stream())?;
@@ -445,8 +445,8 @@ fn validate_rank_plan(plan: &LayerExecutionPlan, ranks: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_rank_geometry(modes: &[LayerMode], spec: cuteafd_loader::placement::HopSpec, ranks: usize) -> Result<()> {
-    use cuteafd_loader::placement::TerminalHome;
+fn validate_rank_geometry(modes: &[LayerMode], spec: cuteafd_loader_placement::placement::HopSpec, ranks: usize) -> Result<()> {
+    use cuteafd_loader_placement::placement::TerminalHome;
     ensure!(spec.entry_gpu == 0 && !modes.is_empty(), "Kimi entry or layer geometry");
     match ranks {
         1 => ensure!(spec.head_gpu == 0 && spec.terminal == TerminalHome::AttentionOwner
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn execution_setup_rejects_misplaced_weights_kv_and_indexer_before_peer_binding() -> Result<()> {
         use crate::shared::{memory::device::Device, peer_split::attention::tests::execution_plan_shape};
-        use cuteafd_loader::placement::LayerPlanError;
+        use cuteafd_loader_placement::placement::LayerPlanError;
 
         struct Rank<'a> { stream: Rc<Stream<'a>>, present: [bool; 3] }
         impl<'a> AttentionRank<'a> for Rank<'a> {
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn single_device_binds_one_real_owner_without_aliasing_a_peer() -> Result<()> {
-        use cuteafd_loader::placement::{HopSpec, HopStorage, TerminalHome};
+        use cuteafd_loader_placement::{placement::HopSpec, placement::HopStorage, placement::TerminalHome};
         let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 14336, rows: 64,
             lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
         let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; 4];

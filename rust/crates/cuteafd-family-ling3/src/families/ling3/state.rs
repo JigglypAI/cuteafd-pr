@@ -17,7 +17,7 @@ use crate::shared::{memory::{device::{Allocation, Device, Stream}, Tag}, prefix:
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::ling3::{cache::{self, KdaLayout, KdaState, MlaPages}, Ling3Attention, Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::cache::MlaPages, families::ling3::Ling3Attention, families::ling3::Ling3Config};
 use std::rc::Rc;
 
 /// The placement's owner id of `name` on coordinator rank `rank`.

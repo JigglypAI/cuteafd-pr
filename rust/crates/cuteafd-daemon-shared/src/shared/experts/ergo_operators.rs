@@ -12,7 +12,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::ergo::replies::ErgoPhases;
+use cuteafd_loader_ergo::families::ergo::replies::ErgoPhases;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
@@ -208,7 +208,7 @@ mod tests {
     use super::*;
     use cuteafd_core::spark_reply::{SparkReplyFormats, SparkReplyTransform};
     use cuteafd_ffi::ergo::TOPK;
-    use cuteafd_loader::families::ergo::{
+    use cuteafd_loader_ergo::families::ergo::{
         replies::{ErgoPartialPolicy, PartialFormat as Format, ReplyInputs},
         NativeSparkFormat,
     };
@@ -218,7 +218,7 @@ mod tests {
             formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
             transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
+            sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Ready,
             spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })
         .unwrap()

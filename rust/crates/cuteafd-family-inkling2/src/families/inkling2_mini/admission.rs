@@ -1,9 +1,7 @@
 //! Runtime allocation reconciliation against solved `MiniInputs` admission.
 use anyhow::{ensure, Context as _, Result};
-use cuteafd_loader::placement::{
-    families::inkling2_mini::MiniInputs,
-    planner::{ComponentKind, Location, Receipt, Recipe, ResolvedPlan},
-};
+use cuteafd_loader_inkling2::placement::families::inkling2_mini::MiniInputs;
+use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::Location, placement::planner::Receipt, placement::planner::Recipe, placement::planner::ResolvedPlan};
 use std::collections::BTreeMap;
 
 pub fn reconcile_requests(plan: &ResolvedPlan, inputs: &MiniInputs, receipts: &[Receipt]) -> Result<()> {

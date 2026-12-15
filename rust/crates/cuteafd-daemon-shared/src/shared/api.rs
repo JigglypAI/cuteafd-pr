@@ -327,7 +327,7 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let snapshot = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(snapshot.path());
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(snapshot.path());
         let policy = ApiArgs::default().load().unwrap();
         let profile = cuteafd_api::openai::ModelProfile::new("test", cuteafd_api::openai::ModelEncoding::DeepseekV41);
         let profile = policy.serve(profile, snapshot.path()).unwrap();
@@ -351,7 +351,7 @@ mod tests {
         use tower::ServiceExt;
 
         let snapshot = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(snapshot.path());
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(snapshot.path());
         let kimi_dir = tempfile::tempdir().unwrap();
         let mut added = serde_json::Map::new();
         for (id, content) in [(163587, "<|open|>"), (163588, "<|close|>"), (163589, "<|sep|>"), (163586, "<|end_of_msg|>")] {

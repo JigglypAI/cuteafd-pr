@@ -675,7 +675,7 @@ pub fn execute(args: Args) -> Result<bool> {
         }
         Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab, kernel_ab } => {
             ensure_fixed_bootstrap(bootstrap, seed)?;
-            let load = |path: PathBuf| -> Result<Run> { Ok(cuteafd_loader::read_json_file(&path)?) };
+            let load = |path: PathBuf| -> Result<Run> { Ok(cuteafd_loader_io::read_json_file(&path)?) };
             let (ad, bd, ap, bp) = (load(a_decode)?, load(b_decode)?, load(a_prefill)?, load(b_prefill)?);
             ensure!(ad.tier == "full", "CompareFull requires the full tier");
             let hub = crate::fidelity_match::hub();
@@ -683,8 +683,8 @@ pub fn execute(args: Args) -> Result<bool> {
             emit_dual(&comparison, out)
         }
         Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab, kernel_ab } => {
-            let a: Value = cuteafd_loader::read_json_file(&a)?;
-            let b: Value = cuteafd_loader::read_json_file(&b)?;
+            let a: Value = cuteafd_loader_io::read_json_file(&a)?;
+            let b: Value = cuteafd_loader_io::read_json_file(&b)?;
             let hub = crate::fidelity_match::hub();
             if score_path == "both" {
                 ensure!(top1_margin.is_none() && kl_margin.is_none(), "both paths require fixed margins");
@@ -2174,7 +2174,7 @@ mod tests {
         let cli = Cli::try_parse_from(["fidelity","compare",both_path.to_str().unwrap(),both_path.to_str().unwrap(),
             "--score-path","both","--dataset-cache",cache_root.to_str().unwrap(),"--out",output.to_str().unwrap()]).unwrap();
         assert!(execute(cli.args).unwrap());
-        let saved: Value = cuteafd_loader::read_json_file(&output).unwrap();
+        let saved: Value = cuteafd_loader_io::read_json_file(&output).unwrap();
         assert_eq!(saved["pass"], true);
         assert_eq!(saved["tier"], crate::fidelity_dataset::STANDARD_TIER);
         assert_eq!(saved["decode"]["bootstrap"], PAIRED_BOOTSTRAP);

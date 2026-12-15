@@ -3,7 +3,7 @@ use super::{cache::Placement, experts::Dispatcher, head::Head, layers::Kernels,
     owners::RequestOwners, prefill::{HeadRows, Stateful, TokenIo}, weights::TargetWeights};
 use crate::shared::{prefill_pipeline::Unit, spark_intake::SparkLink, token_io::DeviceLogits};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::inkling2::Inkling2Config;
+use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
 
 use super::graphs::{DecodeGraphs, Mode};
 use crate::shared::decode_graph::device::Cycle;
@@ -201,7 +201,7 @@ impl<'a> Execution<'a> {
     /// and charged a bucketed launch, so bind every rank's compact (trellis / FP8) twins from
     /// the pre-weight code it loaded, refusing on any a section would lack.
     pub(super) fn bind_buckets(&mut self, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        targets: &[cuteafd_loader::families::inkling2::weight_layout::CoordinatorWeights]) -> Result<()> {
+        targets: &[cuteafd_loader_inkling2::families::inkling2::weight_layout::CoordinatorWeights]) -> Result<()> {
         let decode_rows = self.requests.decode.layout.rows;
         let ladder = crate::shared::decode_graph::effective_zero_waste_row_buckets(decode_rows);
         ensure!(targets.len() == 1 + usize::from(self.peer.is_some()), "Inkling bucket ranks differ from targets");

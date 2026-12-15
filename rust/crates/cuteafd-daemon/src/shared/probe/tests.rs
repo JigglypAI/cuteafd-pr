@@ -4,8 +4,8 @@ use anyhow::Result;
     #[test]
     fn kimi_context_replays_mandatory_graphs_after_prefill_and_ungraphed_scoring() -> Result<()> {
         use crate::families::kimi_k3::{context::split_bucket, graphs::{self, Key, Op}};
-        use cuteafd_loader::families::kimi_k3::{config::{KimiAttention, KimiK3Config}, context::DecodeBuckets};
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config, families::kimi_k3::context::DecodeBuckets};
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.layers = 1;
         cfg.attention = vec![KimiAttention::Mla];
         let decode = DecodeBuckets::from_manifest(&serde_json::json!({"programs":[{

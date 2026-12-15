@@ -7,8 +7,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::{ErnieTargetOps,
     dspark::{DraftAttention, MEMBERS, WIDTH}}, programs::{BoundProgram, Programs}};
-use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, execution::PairTransportAdmission as Pair,
-    fit::{DRAFT_EXPERT_ROWS as CAPACITY_ROWS, DraftRank, draft_stage_arena}};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::execution::PairTransportAdmission as Pair, families::ernie55_flash::fit::DRAFT_EXPERT_ROWS as CAPACITY_ROWS, families::ernie55_flash::fit::DraftRank, families::ernie55_flash::fit::draft_stage_arena};
 
 pub(super) struct Stages<'a> {
     arena: DeviceArena<'a, arena_class::ReadWrite>,

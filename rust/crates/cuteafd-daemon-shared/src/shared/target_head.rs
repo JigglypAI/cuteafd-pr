@@ -56,8 +56,8 @@ impl TargetHead {
         })
     }
 
-    pub fn blas_head(self, bf16: bool) -> cuteafd_loader::placement::planner::serving::BlasHead {
-        use cuteafd_loader::placement::planner::serving::BlasHead;
+    pub fn blas_head(self, bf16: bool) -> cuteafd_loader_placement::placement::planner::serving::BlasHead {
+        use cuteafd_loader_placement::placement::planner::serving::BlasHead;
         if !bf16 { BlasHead::Native } else {
             match self { Self::Tensor => BlasHead::TensorLt, Self::Exact => BlasHead::Gemm }
         }
@@ -142,7 +142,7 @@ impl<'a> BlockFp8Head<'a> {
     pub fn launch(&self, rows: usize, input: Buffer,
         weights: &crate::shared::native_attention::NativeAttentionWeights<'_>,
         output: Buffer, scratch: Buffer, stream: *mut c_void) -> Result<()> {
-        use cuteafd_loader::formats::trellis_core::CoreSplit;
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
         ensure!(weights.layout.shape == self.shape && weights.layout.fp8
             && weights.layout.ranks == 1 && weights.layout.rank == 0
             && weights.layout.split == CoreSplit::Whole,
@@ -180,7 +180,7 @@ mod tests {
     fn shared_block_fp8_head_matches_muse_legacy_launch_bytes() -> Result<()> {
         use crate::shared::{memory::{DeviceAllocation, device::cache_test_device, TEST},
             native_attention::NativeAttentionWeights};
-        use cuteafd_loader::formats::{native_attention::NativeLayout, trellis_core::CoreSplit};
+        use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit};
         // SAFETY: this explicit GPU test uses the slot's sealed native ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = cache_test_device(&library)?;
@@ -246,7 +246,7 @@ mod tests {
         assert!(!TargetHead::Exact.tensor_cores());
         assert_eq!(TargetHead::Tensor.native_mode(), cuteafd_ffi::programs::HeadMode::TensorLt);
         assert_eq!(TargetHead::Exact.native_mode(), cuteafd_ffi::programs::HeadMode::Gemm);
-        use cuteafd_loader::placement::planner::serving::BlasHead;
+        use cuteafd_loader_placement::placement::planner::serving::BlasHead;
         assert_eq!(TargetHead::Tensor.blas_head(true), BlasHead::TensorLt);
         assert_eq!(TargetHead::Exact.blas_head(true), BlasHead::Gemm);
         assert_eq!(TargetHead::Tensor.blas_head(false), BlasHead::Native);

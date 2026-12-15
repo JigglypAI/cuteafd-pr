@@ -114,7 +114,7 @@ pub struct KvCapacity {
 
 struct State {
     kv: Mutex<Option<KvCapacity>>,
-    mapped: Mutex<Option<cuteafd_loader::formats::mapped_preload::MappedPlacement>>,
+    mapped: Mutex<Option<cuteafd_loader_io::formats::mapped_preload::MappedPlacement>>,
     context: Mutex<ServerContext>,
     phases: Mutex<Vec<(String, SystemTime)>>,
     started: SystemTime,
@@ -269,11 +269,11 @@ impl ResolvedSettings {
     pub fn publish(&self) {
         for (name, value) in &self.0 { set_resolved(name, value); }
     }
-    pub fn prefill(plan: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan) -> Self {
+    pub fn prefill(plan: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan) -> Self {
         Self::default().value("prefill-rows", plan.unit_rows).value("prefill-waves", plan.waves)
             .value("prefill-span-rows", plan.span_rows)
     }
-    pub fn placement(placement: &cuteafd_loader::placement::Placement) -> Self {
+    pub fn placement(placement: &cuteafd_loader_placement::placement::Placement) -> Self {
         Self::default().value("pool-tokens", placement.pool_tokens)
             .value("rtx-expert-layers", placement.onboard_layers).value("onboard", placement.onboard_layers)
             .value("attention-placement", placement.attention_summary())
@@ -555,9 +555,9 @@ mod tests {
 }
 
 /// Resolved resident/mapped table owners, published only after preload admission.
-pub fn set_mapped_placement(placement: cuteafd_loader::formats::mapped_preload::MappedPlacement) {
+pub fn set_mapped_placement(placement: cuteafd_loader_io::formats::mapped_preload::MappedPlacement) {
     if let Ok(mut slot) = state().mapped.lock() { *slot = Some(placement); }
 }
-pub fn mapped_placement() -> Option<cuteafd_loader::formats::mapped_preload::MappedPlacement> {
+pub fn mapped_placement() -> Option<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
     state().mapped.lock().ok().and_then(|slot| slot.clone())
 }

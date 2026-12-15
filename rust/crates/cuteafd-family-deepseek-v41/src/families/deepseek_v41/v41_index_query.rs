@@ -7,7 +7,7 @@ use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Compressor, V41Fp8Plan};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{marker::PhantomData, rc::Rc};
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 
@@ -611,7 +611,7 @@ mod reuse_tests {
         };
         let model = std::env::var_os("CUTEAFD_INDEX_REUSE_MODEL").context("CUTEAFD_INDEX_REUSE_MODEL required")?;
         let library = unsafe { NativeLibrary::load(path)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model))?;
         let capacity = crate::families::deepseek_v41::graph_policy::max_decode_rows();
         let mut compared = 0;
         for layer in [2, 24] {
@@ -670,7 +670,7 @@ mod reuse_tests {
         let model = std::env::var_os("CUTEAFD_INDEX_REUSE_MODEL")
             .context("CUTEAFD_INDEX_REUSE_MODEL required")?;
         let library = unsafe { NativeLibrary::load(path)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
         )?;
         let weights = [2, 8, 14, 20, 24, 28, 32, 36]
             .into_iter()

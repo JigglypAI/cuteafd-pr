@@ -15,7 +15,7 @@ mod tests {
     use super::*;
     use crate::shared::speculation::{dflash::DflashConfig, weights::Source};
     use cuteafd_ffi::CuteafdDeviceBuffer;
-    use cuteafd_loader::plan::testing::{t, write_safetensors};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
 
     #[test]
     fn native_shared_owners_are_retained_across_the_recorded_group_commit() {

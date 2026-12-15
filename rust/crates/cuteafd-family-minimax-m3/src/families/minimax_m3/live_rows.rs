@@ -144,8 +144,7 @@ mod tests {
 
     #[test]
     fn the_bucketed_ladder_is_the_shared_ladder_clamped_at_the_workspace() {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-            WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS};
+        use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::WIDE_ZERO_WASTE_ROW_BUCKETS, serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS};
         assert_eq!(ladder(true, 64), ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(true, 128), WIDE_ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(true, 16), [1, 4, 8, 16]);

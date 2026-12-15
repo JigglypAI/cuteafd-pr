@@ -3,8 +3,8 @@
 //! (the K4 + Core-K6 publication, K6 tails). One view selects the Spark/RTX
 //! package, the wire each layer's request uses and the package's exports.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::formats::fp8_experts::ExpertFormat;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub(super) enum StepExperts {
     /// Native FP8 block-128 or ModelOpt NVFP4 (BF16 tails 88-90).
     Native(ExpertFormat),
     /// Standard EXL3 decoder tiers and codebook (K4 experts, K6 tails).
-    Exl3(Vec<usize>, cuteafd_loader::Exl3Codebook),
+    Exl3(Vec<usize>, cuteafd_loader_io::Exl3Codebook),
 }
 
 impl StepExperts {
@@ -89,11 +89,11 @@ mod tests {
     use super::*;
     #[test]
     fn exl3_package_resolves_family_tiers_and_fp8_wire() {
-        let exl3 = StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg);
+        let exl3 = StepExperts::Exl3(vec![4, 6], cuteafd_loader_io::Exl3Codebook::Mcg);
         assert_eq!(exl3.package_name(), "exl3-step5-k46");
         assert_eq!(exl3.package_manifest(Path::new("/opt/cuteafd/lib/libcuteafd.so")).unwrap(),
             Path::new("/opt/cuteafd/lib/exl3/exl3-step5-k46/manifest.json"));
-        let mul1 = StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1);
+        let mul1 = StepExperts::Exl3(vec![4, 6], cuteafd_loader_io::Exl3Codebook::Mul1);
         assert_eq!(mul1.package_name(), "exl3-step5-k46-mul1");
         assert_eq!(mul1.package_manifest(Path::new("/opt/cuteafd/lib/libcuteafd.so")).unwrap(),
             Path::new("/opt/cuteafd/lib/exl3/exl3-step5-k46-mul1/manifest.json"));

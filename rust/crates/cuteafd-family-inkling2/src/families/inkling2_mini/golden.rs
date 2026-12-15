@@ -8,7 +8,8 @@ use crate::shared::{
     token_io::DeviceLogits,
 };
 use anyhow::{ensure, Result};
-use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig;
+use cuteafd_loader_placement::{placement::planner::PrefillShape, plan::Checkpoint};
 use cuteafd_core::GqaRowServingLayout;
 use std::{path::PathBuf, sync::Arc};
 
@@ -109,7 +110,7 @@ fn read_logits(library: &cuteafd_ffi::NativeLibrary, device_id: i32, logits: &De
         .collect())
 }
 
-fn cache_records(cache: &cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout,
+fn cache_records(cache: &cuteafd_loader_inkling2::families::inkling2_mini::execution::MiniCacheLayout,
     cfg: &Inkling2MiniConfig) -> (Vec<crate::shared::golden_kv::Owner>, Vec<crate::shared::golden_kv::Owner>) {
     use crate::shared::golden_kv::owner;
     let target = cache.global_slots.iter().map(|&slot| owner(0, "global_pages", slot, "whole", cache.records)).collect();
@@ -139,18 +140,18 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         "Inkling 2 Mini golden needs 2..4096 valid token ids"
     );
     if args.check_headers {
-        let plan = cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
+        let plan = cuteafd_loader_inkling2::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
             &cfg, 1, 1, args.kv_format, args.swa_format)?;
         use crate::shared::golden_kv::{owner, planned};
         use cuteafd_core::{DraftRecords, DraftSpecies, KvRecords};
         let (target, swa) = cache_records(&plan, &cfg);
         let draft = if let Some(snapshot) = &args.draft {
-            let config = cuteafd_loader::families::inkling2_mini::dflash::config(snapshot, &cfg)?;
+            let config = cuteafd_loader_inkling2::families::inkling2_mini::dflash::config(snapshot, &cfg)?;
             let record = DraftRecords::new(DraftSpecies::Dflash,
                 KvRecords::gqa_planes(args.draft_kv_cache, config.kv_heads, config.head_dim));
             (0..config.layers).map(|layer| owner(0, "window", layer, "whole", record)).collect()
         } else if args.dspark {
-            use cuteafd_loader::formats::block_dspark::recurrent::{loading::RecurrentSource, ContextPolicy};
+            use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::ContextPolicy};
             let config = RecurrentSource::open(&view)?.config;
             let record = DraftRecords::new(DraftSpecies::Recurrent, KvRecords::gqa_planes(
                 args.draft_kv_cache, config.transformer.kv_heads, config.transformer.head_dim));
@@ -178,7 +179,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&args.native_lib)? });
     let programs = library.programs()?.with_manifest(&args.manifest)?;
     let vision = crate::shared::vision::still::Options {
-        vision: cuteafd_loader::plan::MediaMode::Off,
+        vision: cuteafd_loader_plan::plan::MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
         vision_peers: Vec::new(),
@@ -739,7 +740,7 @@ mod kv_tests {
     fn golden_kv_lists_each_physical_slot_once() -> Result<()> {
         let config = include_str!("../../../../cuteafd-loader/src/families/inkling2_mini/fixtures/config.json");
         let cfg = Inkling2MiniConfig::from_hf(&serde_json::from_str(config)?)?;
-        let cache = cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
+        let cache = cuteafd_loader_inkling2::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
             &cfg, 2, 4, GqaRowServingLayout::Fp8, GqaRowServingLayout::I8)?;
         let (target, swa) = cache_records(&cache, &cfg);
         let manifest = crate::shared::golden_kv::planned(target, swa, vec![]);

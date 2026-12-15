@@ -5,7 +5,7 @@ use crate::shared::decode_graph::{GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Compressor, V41Kv};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{
     ffi::c_void,
     sync::atomic::{AtomicU64, Ordering},
@@ -1564,7 +1564,7 @@ mod cold_capture_tests {
         // SAFETY: checkpoint, library, inputs and request state outlive every wave.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let query_weights = AttentionQueryWeights::load(&library, &catalog, 2, usize::MAX, 1 << 20)?;
         let weights = CompressorWeights::load(&library, &catalog, 2, usize::MAX, 1 << 20)?;

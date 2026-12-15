@@ -12,8 +12,7 @@ use super::state::owner;
 use crate::shared::memory::{device::{Allocation, Device}, Tag};
 use anyhow::{Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader::families::ling3::{cache::{align, KdaLayout, KdaState}, workspace::{mtp_bytes, Phase, RankStep},
-    Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache::align, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::workspace::mtp_bytes, families::ling3::workspace::Phase, families::ling3::workspace::RankStep, families::ling3::Ling3Config};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -172,7 +171,7 @@ pub fn kda_scratch<'a>(device: Device<'a>, rank: usize, step: &RankStep<'_>, dec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::ling3::{cache::{KdaLayout, KdaState}, Ling3Config};
+    use cuteafd_loader_ling3::{families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::Ling3Config};
 
     fn cfg() -> Ling3Config { super::super::options::tests::config() }
 

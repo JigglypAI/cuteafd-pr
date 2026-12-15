@@ -36,8 +36,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{read_safetensors_metadata, SafetensorsTensorMetadata};
-use cuteafd_loader::families::glm5::draft_representation::{
+use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_plan::draft_representation::{
     GlmDraftCapacity, GlmDraftRepresentation,
 };
 use std::cell::{Cell, RefCell};
@@ -175,7 +175,7 @@ mod draft_head_tests {
 }
 
 
-pub use cuteafd_loader::families::glm5::draft_physical::{GlmDflashConfig as DflashConfig, RING, TAP_ROWS};
+pub use cuteafd_loader_plan::draft_physical::{GlmDflashConfig as DflashConfig, RING, TAP_ROWS};
 
 /// Exactly one immutable resident representation of a GEMM.
 pub use super::weights::Weight as DraftWeight;
@@ -254,7 +254,7 @@ impl MlaAttention<'_> {
 /// This storage has no independent forward/head path and owns no target weights.
 #[allow(dead_code)]
 pub struct MlaDraftStorage<'a> {
-    layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+    layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
     buffers: Vec<Dev<'a>>,
 }
 
@@ -263,13 +263,13 @@ impl<'a> MlaDraftStorage<'a> {
     /// The caller must first admit `layout.demands(target_gpu)` and validate the
     /// native programs. All native size queries finish before the first allocation.
     pub fn allocate(library: &'a NativeLibrary,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout) -> Result<Self> {
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> Result<Self> {
         Self::allocate_with(library, layout,
             &mut |device, name, bytes| super::weights::standalone(library, device, name, bytes))
     }
 
     pub fn allocate_with(library: &'a NativeLibrary,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<Self> {
         ensure!(library.sm_count()? == layout.sm_count(), "MLA draft layout belongs to another SM count");
         let expected = |name: &str| -> Result<usize> {
@@ -314,8 +314,8 @@ impl<'a> MlaDraftStorage<'a> {
         Ok(Self { layout, buffers })
     }
 
-    fn recipes(layout: &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout)
-        -> Result<Vec<cuteafd_loader::formats::dflash::MlaDraftBuffer>> {
+    fn recipes(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout)
+        -> Result<Vec<cuteafd_loader_plan::formats::dflash::MlaDraftBuffer>> {
         let mut recipes = layout.common_device_buffers();
         if layout.context_split() {
             recipes.extend(layout.context_layout()?.buffers[1].iter()
@@ -347,7 +347,7 @@ struct AdmittedBuffers<T> {
 
 #[allow(dead_code)]
 impl<T> AdmittedBuffers<T> {
-    fn new(recipes: &[cuteafd_loader::formats::dflash::MlaDraftBuffer], owners: Vec<T>) -> Result<Self> {
+    fn new(recipes: &[cuteafd_loader_plan::formats::dflash::MlaDraftBuffer], owners: Vec<T>) -> Result<Self> {
         ensure!(recipes.len() == owners.len(), "MLA draft owner count differs from admission");
         let mut named = HashMap::with_capacity(owners.len());
         for (recipe, owner) in recipes.iter().zip(owners) {
@@ -387,19 +387,19 @@ fn box_draft_page_error(error: anyhow::Error) -> cuteafd_engine::prefix::BoxErro
 }
 
 pub struct MlaPagedState {
-    pub rings: cuteafd_loader::formats::dflash::MlaDraftCacheState,
+    pub rings: cuteafd_loader_plan::formats::dflash::MlaDraftCacheState,
     pub pool: cuteafd_engine::prefix::DraftPagePool,
     pub bindings: Vec<Option<cuteafd_engine::prefix::DraftBinding>>,
 }
 
 impl MlaPagedState {
-    fn new(layout: &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout) -> Result<Self> {
+    fn new(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> Result<Self> {
         use std::hash::{Hash, Hasher};
         let mut identity = std::collections::hash_map::DefaultHasher::new();
         (layout.program().context, layout.target_hidden(), layout.target_vocab(), layout.target_taps(),
             layout.cache_format(), layout.paged_cache().target_tokens, layout.paged_cache().record_bytes).hash(&mut identity);
         for layer in &layout.cache().layers { layer.window().hash(&mut identity); }
-        Ok(Self { rings: cuteafd_loader::formats::dflash::MlaDraftCacheState::new(layout.cache().clone())?,
+        Ok(Self { rings: cuteafd_loader_plan::formats::dflash::MlaDraftCacheState::new(layout.cache().clone())?,
             pool: cuteafd_engine::prefix::DraftPagePool::new(layout.paged_cache().target_tokens,
                 layout.capacity().context_slots, layout.program().context, identity.finish())?,
             bindings: vec![None; layout.capacity().context_slots] })
@@ -418,7 +418,7 @@ impl MlaPagedState {
     /// The rings of `slot` at a saved frontier `(origin, end)`, validated before any ownership
     /// changes (a restore commits them only after its copies retire).
     fn restored_rings(&self, slot: usize, origin: usize, end: usize)
-        -> Result<cuteafd_loader::formats::dflash::MlaDraftCacheState> {
+        -> Result<cuteafd_loader_plan::formats::dflash::MlaDraftCacheState> {
         let mut rings = self.rings.clone();
         rings.restore_frontier(slot, origin, end)?;
         Ok(rings)
@@ -442,9 +442,9 @@ impl MlaPagedState {
     }
 
     fn block_batches(&self, layer: usize,
-        requests: &[cuteafd_loader::formats::dflash::MlaDraftCacheRequest],
+        requests: &[cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest],
         reservations: &[cuteafd_engine::prefix::DraftReservation],
-        full: bool) -> Result<Vec<cuteafd_loader::formats::dflash::MlaDraftCacheBatch>> {
+        full: bool) -> Result<Vec<cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch>> {
         let mut batches = self.rings.block_batches(layer, requests)?;
         if !full { return Ok(batches); }
         for batch in &mut batches {
@@ -461,7 +461,7 @@ impl MlaPagedState {
         Ok(batches)
     }
 
-    fn reserve_proposals(&mut self, layout: &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+    fn reserve_proposals(&mut self, layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         sequences: &[DraftSeq], block: usize, reservations: &mut Vec<cuteafd_engine::prefix::DraftReservation>) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for seq in sequences {
@@ -517,8 +517,8 @@ impl Drop for MlaPageLease<'_, '_> {
 }
 
 pub struct MlaContext<'a> {
-    cfg: cuteafd_loader::formats::dflash::MlaDflashConfig,
-    layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+    cfg: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
+    layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
     pub state: RefCell<MlaPagedState>,
     split: Option<context_split::ContextOwner<'a>>,
     slots: Dev<'a>,
@@ -615,7 +615,7 @@ impl<'a> Workspace<'a> {
     }
 
     fn admitted_mla(library: &'a NativeLibrary, cfg: &DflashConfig, sequences: usize, target_projection: TargetProjection,
-        layout: &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         owners: &mut AdmittedBuffers<Dev<'a>>) -> Result<Self> {
         let plain = layout.kind().is_ml4();
         let head = if layout.has_head() {
@@ -658,13 +658,13 @@ impl<'a> Workspace<'a> {
     }
 }
 
-fn bind_draft_view(buffer: CuteafdDeviceBuffer, view: &cuteafd_loader::formats::dflash::MlaDraftView)
+fn bind_draft_view(buffer: CuteafdDeviceBuffer, view: &cuteafd_loader_plan::formats::dflash::MlaDraftView)
     -> Result<CuteafdDeviceBuffer> {
     draft_view(buffer, view.offset, view.bytes)
         .with_context(|| format!("MLA draft view {} backing {}", view.id, view.backing))
 }
 
-fn block_input(w: &Workspace<'_>, view: &cuteafd_loader::formats::dflash::MlaDraftView)
+fn block_input(w: &Workspace<'_>, view: &cuteafd_loader_plan::formats::dflash::MlaDraftView)
     -> Result<CuteafdDeviceBuffer> {
     let owner = match view.backing.as_str() {
         "n" => w.n.buffer,
@@ -710,12 +710,12 @@ pub struct MlaContextUpdate {
     first: usize,
     positions: Vec<i64>,
     slots: Vec<Vec<i64>>,
-    pub next: cuteafd_loader::formats::dflash::MlaDraftCacheState,
+    pub next: cuteafd_loader_plan::formats::dflash::MlaDraftCacheState,
 }
 
 impl MlaContextUpdate {
     pub fn checked_paged(state: &mut MlaPagedState,
-        layout: &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout, rows: &[ContextRow])
+        layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout, rows: &[ContextRow])
         -> Result<(Self, Vec<cuteafd_engine::prefix::DraftReservation>)> {
         let mut plan = Self::checked(&state.rings, layout.cache().layers.len(), rows)?;
         // Window rings own every destination; only full-context layers consume pooled pages.
@@ -747,7 +747,7 @@ impl MlaContextUpdate {
         Ok((plan, reservations))
     }
 
-    fn checked(state: &cuteafd_loader::formats::dflash::MlaDraftCacheState,
+    fn checked(state: &cuteafd_loader_plan::formats::dflash::MlaDraftCacheState,
         layers: usize, rows: &[ContextRow]) -> Result<Self> {
         ensure!(!rows.is_empty(), "MLA draft empty context update");
         let first = rows.iter().map(|r| r.tap_row).min().unwrap();
@@ -855,7 +855,7 @@ pub struct DflashDrafter<'a> {
     fc: DraftWeight<'a>,
     projections: cuteafd_ffi::draft_projection::DraftProjections<'a>,
     context_fc: Option<cuteafd_ffi::mla_draft::Ml4ContextProjection<'a>>,
-    physical: Option<cuteafd_loader::families::glm5::draft_physical::GlmDflashPhysicalLayout>,
+    physical: Option<cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout>,
     pub head_split: Option<GqaHeadSplit<'a,DflashDrafter<'a>>>,
     hidden_norm: Dev<'a>,
     norm: Dev<'a>,
@@ -939,9 +939,9 @@ impl Checkpoint {
         self.data.get(range).with_context(|| format!("{name} lies past the file"))
     }
 
-    fn loaded(&self, name: &str) -> Result<cuteafd_loader::LoadedTensor> {
+    fn loaded(&self, name: &str) -> Result<cuteafd_loader_io::LoadedTensor> {
         let t = self.tensors.get(name).with_context(|| format!("DFlash2 checkpoint has no {name}"))?;
-        Ok(cuteafd_loader::LoadedTensor {
+        Ok(cuteafd_loader_io::LoadedTensor {
             info: cuteafd_core::TensorInfo { name: name.into(), file: "model.safetensors".into(),
                 dtype: t.dtype.clone(), shape: t.shape.clone(), byte_offset: t.byte_offset, byte_length: t.byte_length,
                 role: cuteafd_core::TensorRole::Other, layer_id: None, expert_id: None,
@@ -980,28 +980,28 @@ pub fn check_checkpoint(snapshot: &Path, fp8: Option<bool>, context_slots: Optio
 pub fn check_snapshot_target_head(snapshot: &Path, head_stem: &str, hidden: usize, vocab: usize,
     explicit_fp8_head: bool) -> Result<()> {
     let prefix = format!("{head_stem}.");
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open_for_role(snapshot, "DFlash target head",
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_for_role(snapshot, "DFlash target head",
         |name| name.starts_with(&prefix))?;
     check_checkpoint_target_head(&checkpoint, head_stem, hidden, vocab, explicit_fp8_head)
 }
 
-pub fn check_view_target_head(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+pub fn check_view_target_head(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     head_stem: &str, hidden: usize, vocab: usize, explicit_fp8_head: bool) -> Result<()> {
     let prefix = format!("{head_stem}.");
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open_view_for_role(view, "DFlash selected target head",
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, "DFlash selected target head",
         |name| name.starts_with(&prefix))?;
     check_checkpoint_target_head(&checkpoint, head_stem, hidden, vocab, explicit_fp8_head)
 }
 
-fn check_checkpoint_target_head(checkpoint: &cuteafd_loader::plan::Checkpoint, head_stem: &str,
+fn check_checkpoint_target_head(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, head_stem: &str,
     hidden: usize, vocab: usize, explicit_fp8_head: bool) -> Result<()> {
-    use cuteafd_loader::formats::trellis_core::{read_projections, CoreContract, CoreSplit};
+    use cuteafd_loader_placement::{formats::trellis_core::read_projections, formats::trellis_core::CoreContract, formats::trellis_core::CoreSplit};
     use std::collections::BTreeMap;
     ensure!(!head_stem.is_empty(), "DFlash target head stem must be explicit");
     let prefix = format!("{head_stem}.");
     let weight = format!("{prefix}weight");
     let expected = BTreeMap::from([(weight.clone(), vec![vocab, hidden])]);
-    let family = cuteafd_loader::plan::family::detect(checkpoint)
+    let family = cuteafd_loader::plan::family_registry::detect(checkpoint)
         .context("DFlash target head has no recognized checkpoint family")?;
     let native = read_projections(&checkpoint, &expected, |name| name.starts_with(&prefix),
         |stem| (stem == head_stem).then_some(CoreContract {
@@ -1221,7 +1221,7 @@ impl<'a> DflashDrafter<'a> {
         let projections = Self::load_projections(programs, &cfg, representation, false, false, max_sequences)?;
         let capacity = GlmDraftCapacity::new(slots, max_sequences, cfg.block)?;
         let layout = cfg.runtime_layout(representation, capacity)?;
-        let physical = cuteafd_loader::families::glm5::draft_physical::GlmDflashPhysicalLayout::read_tp_with_config(
+        let physical = cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout::read_tp_with_config(
             snapshot, &source_cfg, representation, capacity, library.sm_count()?, fp8_rows.code() as u8, kv_cache, rank, ranks)?;
         tracing::info!(rank, ranks, resident_bytes = physical.owners().iter()
             .map(|owner| owner.bytes).sum::<u64>(), resident_weight_bytes = physical.resident_weights().0,
@@ -1310,7 +1310,7 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments, dead_code)]
     pub fn load_mla(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         program_namespace: &str, snapshot: &Path, stream: *mut c_void,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows,
         split: Option<context_split::ContextOwner<'a>>) -> Result<Self> {
@@ -1322,12 +1322,12 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load_mla_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         program_namespace: &str, snapshot: &Path, stream: *mut c_void,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows, split: Option<context_split::ContextOwner<'a>>,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
         use cuteafd_ffi::mla_draft::{MlaDraft, MlaDraftWindow};
-        use cuteafd_loader::formats::dflash::MlaDflashConfig;
+        use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
         let _scope = cuteafd_ffi::memory_ledger::scope("drafter");
         let native = MlaDflashConfig::read(snapshot)?;
         let admitted_source = if layout.complete_fp8_body() {
@@ -1359,7 +1359,7 @@ impl<'a> DflashDrafter<'a> {
         }).collect::<Result<Vec<_>>>()?;
         let mut owners = MlaDraftStorage::allocate(library, layout.clone())?.into_owners()?;
         use super::weights::MlaMatrix;
-        let weights = cuteafd_loader::families::glm5::draft_physical::mla_weight_recipe_with_attention(&native,
+        let weights = cuteafd_loader_plan::draft_physical::mla_weight_recipe_with_attention(&native,
             |parts| load.tensor_parts(parts),
             |parts, cols| load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only, scales, stream),
             |parts, cols| if layout.complete_fp8_body() {
@@ -1431,9 +1431,9 @@ impl<'a> DflashDrafter<'a> {
     /// mask rows, the target's soft-capped head and the RNN Markov head.
     #[allow(clippy::too_many_arguments)]
     pub fn load_ml4(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
+        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>) -> Result<Self> {
         Self::load_ml4_with(library, programs, target_projection, native, target, softcap, stream, layout, source,
             |device, name, bytes| super::weights::standalone(library, device, name, bytes))
@@ -1441,9 +1441,9 @@ impl<'a> DflashDrafter<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn load_ml4_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
+        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
         let (drafter, reduced) = Self::load_ml4_rank(library, programs, target_projection, native, target, softcap,
@@ -1456,9 +1456,9 @@ impl<'a> DflashDrafter<'a> {
     /// RNN Markov head and masks on GPU0, reusing the target's peer exchange).
     #[allow(clippy::too_many_arguments)]
     pub fn load_ml4_tp2_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader::families::mistral_large4::Ml4Config, softcap: f32,
-        layouts: [cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout; 2],
+        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
+        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32,
+        layouts: [cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2],
         source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
         exchange: Rc<PeerExchange<'a>>,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
@@ -1484,14 +1484,14 @@ impl<'a> DflashDrafter<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn load_ml4_rank(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
+        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
+        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
+        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
         allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<(Self, Option<Dev<'a>>)> {
         use cuteafd_core::coordinator_programs::MlaDraftKind;
         use cuteafd_ffi::mla_draft::MlaDraft;
-        use cuteafd_loader::formats::dflash::MlaDraftPacking;
+        use cuteafd_loader_plan::formats::dflash::MlaDraftPacking;
         use crate::shared::experts::rtx::dense::{DenseLoad, Finish};
         let _scope = cuteafd_ffi::memory_ledger::scope("drafter");
         ensure!(native.kind == layout.kind() && native.kind.is_ml4(),
@@ -2098,7 +2098,7 @@ impl<'a> DflashDrafter<'a> {
     }
 
     fn canonicalize_mla_windows(&self, context: &MlaContext<'_>, slots: &[usize],
-        rings: &cuteafd_loader::formats::dflash::MlaDraftCacheState) -> Result<()> {
+        rings: &cuteafd_loader_plan::formats::dflash::MlaDraftCacheState) -> Result<()> {
         let record = context.layout.paged_cache().record_bytes;
         for &slot in slots {
             for (index, layer) in self.layers.iter().enumerate() {
@@ -2617,7 +2617,7 @@ impl<'a> DflashDrafter<'a> {
     }
 
     fn forward_mla_tp2(&self, w: &Workspace<'a>, split: &GqaHeadSplit<'a, DflashDrafter<'a>>,
-        context: &MlaContext<'a>, lead_batches: &[Vec<cuteafd_loader::formats::dflash::MlaDraftCacheBatch>],
+        context: &MlaContext<'a>, lead_batches: &[Vec<cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch>],
         sequences: &[DraftSeq]) -> Result<()> {
         let rows = sequences.len() * self.cfg.block;
         let h = self.cfg.hidden;
@@ -2630,7 +2630,7 @@ impl<'a> DflashDrafter<'a> {
             anyhow::bail!("TP2 MLA peer has non-MLA workspace");
         };
         // Preflight peer frontiers and every layer/chunk before mutating either cache.
-        let requests = sequences.iter().map(|seq| cuteafd_loader::formats::dflash::MlaDraftCacheRequest {
+        let requests = sequences.iter().map(|seq| cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest {
             slot: seq.slot, position: seq.position, valid_from: seq.valid_from }).collect::<Vec<_>>();
         let peer_batches = {
             let state = peer_context.state.borrow();
@@ -2674,7 +2674,7 @@ impl<'a> DflashDrafter<'a> {
     }
 
     fn mla_attention_layer(&self, w: &Workspace<'_>, context: &MlaContext<'_>, index: usize,
-        chunks: &[cuteafd_loader::formats::dflash::MlaDraftCacheBatch]) -> Result<()> {
+        chunks: &[cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch]) -> Result<()> {
         let DraftAttention::Mla(a) = &self.layers[index].attention else { anyhow::bail!("MLA draft layer mismatch") };
         let AttentionWorkspace::Mla(attention) = &w.attention else { anyhow::bail!("MLA draft workspace mismatch") };
         for chunk in chunks {
@@ -2998,7 +2998,7 @@ impl<'a> DflashDrafter<'a> {
                 None
             }
             (DraftContext::Mla(context), AttentionWorkspace::Mla(attention)) => {
-                let requests = sequences.iter().map(|seq| cuteafd_loader::formats::dflash::MlaDraftCacheRequest {
+                let requests = sequences.iter().map(|seq| cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest {
                     slot: seq.slot, position: seq.position, valid_from: seq.valid_from }).collect::<Vec<_>>();
                 let state = context.state.borrow();
                 let mut all = Vec::with_capacity(self.layers.len());
@@ -3642,7 +3642,7 @@ mod checkpoint_header_tests {
         assert!(check_snapshot_target_head(&fixture.0, "lm_head", 128, 16, true).is_err());
         assert!(check_snapshot_target_head(&fixture.0, "lm_head", 128, 32, false).is_err());
         let index_path = fixture.0.join("model.safetensors.index.json");
-        let mut index = cuteafd_loader::plan::checkpoint::read_json(&index_path).unwrap();
+        let mut index = cuteafd_loader_placement::plan::checkpoint::read_json(&index_path).unwrap();
         index["weight_map"]["lm_head.weight"] = "missing.safetensors".into();
         std::fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
         assert!(check_snapshot_target_head(&fixture.0, "lm_head", 128, 16, false).is_err());
@@ -3656,7 +3656,7 @@ mod checkpoint_header_tests {
         use std::io::Write;
         let fixture = expert_only_snapshot();
         let index_path = fixture.0.join("model.safetensors.index.json");
-        let mut index = cuteafd_loader::plan::checkpoint::read_json(&index_path).unwrap();
+        let mut index = cuteafd_loader_placement::plan::checkpoint::read_json(&index_path).unwrap();
         let map = index["weight_map"].as_object_mut().unwrap();
         map.remove("lm_head.weight");
         // Published K6 head storage, split across indexed shards to cover every companion.
@@ -3704,7 +3704,7 @@ mod checkpoint_header_tests {
             for bits in [4, 6, 8] {
                 let fixture = native_head_snapshot_named(bits, stem);
                 let path = fixture.0.join("config.json");
-                let mut config = cuteafd_loader::plan::checkpoint::read_json(&path).unwrap();
+                let mut config = cuteafd_loader_placement::plan::checkpoint::read_json(&path).unwrap();
                 config["architectures"] = serde_json::json!([architecture]);
                 config["model_type"] = model_type.into();
                 std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
@@ -3738,13 +3738,13 @@ mod checkpoint_header_tests {
         shard.set_len(8 + bytes.len() as u64 + extent).unwrap();
         let map = headers.keys().map(|name| (name.clone(), serde_json::json!("model-00073-of-00073.safetensors")))
             .collect::<serde_json::Map<_, _>>();
-        let mut config = cuteafd_loader::plan::testing::mistral_large4_config();
+        let mut config = cuteafd_loader_placement::plan::testing::mistral_large4_config();
         config["quantization_config"] = serde_json::json!({"quant_method":"exl3"});
         std::fs::write(fixture.0.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         std::fs::remove_file(fixture.0.join("model.safetensors.index.json")).unwrap();
         std::fs::write(fixture.0.join("consolidated.safetensors.index.json"),
             serde_json::to_vec(&serde_json::json!({"weight_map":map})).unwrap()).unwrap();
-        let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config).unwrap();
+        let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&config).unwrap();
         check_snapshot_target_head(&fixture.0, cfg.head(), cfg.hidden, cfg.vocab_size, false).unwrap();
         assert!(check_snapshot_target_head(&fixture.0, "lm_head", cfg.hidden, cfg.vocab_size, false).is_err());
         assert!(check_snapshot_target_head(&fixture.0, "", cfg.hidden, cfg.vocab_size, false).is_err());
@@ -3765,14 +3765,14 @@ mod checkpoint_header_tests {
         for suffix in ["trellis", "suh", "svh", "mcg"] {
             let fixture = native_head_snapshot(6);
             let path = fixture.0.join("model.safetensors.index.json");
-            let mut index = cuteafd_loader::plan::checkpoint::read_json(&path).unwrap();
+            let mut index = cuteafd_loader_placement::plan::checkpoint::read_json(&path).unwrap();
             index["weight_map"].as_object_mut().unwrap().remove(&format!("lm_head.{suffix}"));
             std::fs::write(path, serde_json::to_vec(&index).unwrap()).unwrap();
             assert!(check_snapshot_target_head(&fixture.0, "lm_head", 128, 256, false).is_err(), "missing {suffix}");
         }
         let fixture = native_head_snapshot(6);
         let path = fixture.0.join("model.safetensors.index.json");
-        let mut index = cuteafd_loader::plan::checkpoint::read_json(&path).unwrap();
+        let mut index = cuteafd_loader_placement::plan::checkpoint::read_json(&path).unwrap();
         index["weight_map"]["lm_head.weight"] = "weights.safetensors".into();
         std::fs::write(path, serde_json::to_vec(&index).unwrap()).unwrap();
         assert!(check_snapshot_target_head(&fixture.0, "lm_head", 128, 256, false).is_err());
@@ -3814,13 +3814,13 @@ mod checkpoint_header_tests {
     fn installed_glm_k6_index_resolves_a_dflash_target_head() {
         let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(std::path::PathBuf::from).expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
         // The standalone Core-K6 checkpoint is retired; its core is the MC checkpoint's k6-compact view.
-        use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
         let snapshot = home.join("hub/models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC/snapshots")
             .join("2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e");
         let view = CheckpointView::select(&snapshot, CoreView::K6Compact)
             .expect("required installed MC k6-compact view missing");
         assert!(view.index_path().is_file(), "required installed K6 index missing");
-        let index = cuteafd_loader::plan::checkpoint::read_json(&view.index_path()).unwrap();
+        let index = cuteafd_loader_placement::plan::checkpoint::read_json(&view.index_path()).unwrap();
         assert!(index["weight_map"].get("lm_head.weight").is_none());
         assert!(index["weight_map"].get("lm_head.trellis").is_some());
         check_view_target_head(&view, "lm_head", 6144, 154880, false).unwrap();
@@ -3859,7 +3859,7 @@ mod checkpoint_header_tests {
 
     #[test]
     fn admitted_buffers_move_once_and_drop_partial_failures_without_retry() {
-        use cuteafd_loader::formats::dflash::MlaDraftBuffer;
+        use cuteafd_loader_plan::formats::dflash::MlaDraftBuffer;
         use std::rc::Rc;
         struct Owner(Rc<Cell<usize>>);
         impl Drop for Owner { fn drop(&mut self) { self.0.set(self.0.get() + 1); } }
@@ -3888,9 +3888,9 @@ mod checkpoint_header_tests {
         assert_eq!(dropped.get(), 7);
     }
 
-    fn mla_config() -> cuteafd_loader::formats::dflash::MlaDflashConfig {
-        use cuteafd_loader::formats::{dflash::MlaDflashConfig,
-            mla::MlaGeometry, block_dspark::DsparkRotaryPlan};
+    fn mla_config() -> cuteafd_loader_plan::formats::dflash::MlaDflashConfig {
+        use cuteafd_loader_io::formats::mla::MlaGeometry;
+        use cuteafd_loader_plan::{formats::dflash::MlaDflashConfig, formats::block_dspark::DsparkRotaryPlan};
         let cfg = MlaDflashConfig { hidden_stream: Default::default(), mla: MlaGeometry { hidden: 7168, heads: 64,
             q_rank: 1536, kv_rank: 512, nope: 128, rope: 64, value: 128 },
             intermediate: 14336, eps: 1e-5, block: 8, group: 16, selector_rank: 256,
@@ -3901,8 +3901,8 @@ mod checkpoint_header_tests {
         cfg
     }
 
-    fn mla_cache_state() -> cuteafd_loader::formats::dflash::MlaDraftCacheState {
-        cuteafd_loader::formats::dflash::MlaDraftCacheState::new(
+    fn mla_cache_state() -> cuteafd_loader_plan::formats::dflash::MlaDraftCacheState {
+        cuteafd_loader_plan::formats::dflash::MlaDraftCacheState::new(
             mla_config().cache_layout(2, 262144, cuteafd_core::MlaKvLayout::Bf16).unwrap()).unwrap()
     }
 
@@ -3910,7 +3910,7 @@ mod checkpoint_header_tests {
     /// rings it returns equal the clone-and-restore it replaced, and leave the live rings alone.
     #[test]
     fn restored_rings_is_the_page_restores_old_ring_step() {
-        use cuteafd_loader::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
+        use cuteafd_loader_plan::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         let layout = mla_config().runtime_layout(GlmDraftRepresentation::Fp8Only,
             GlmDraftCapacity::new(2, 2, 8).unwrap(), 262144, 128, 188, 2, cuteafd_core::MlaKvLayout::Bf16).unwrap();
         let mut state = MlaPagedState::new(&layout).unwrap();
@@ -3931,7 +3931,7 @@ mod checkpoint_header_tests {
     /// binding that resumes producers at `F`, and the same slot later rebinds cold.
     #[test]
     fn window_restore_binds_the_canonical_frontier_and_resumes_at_it() {
-        use cuteafd_loader::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
+        use cuteafd_loader_plan::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         let mut cfg = mla_config();
         cfg.windows = vec![Some(4096), Some(4096)];
         let layout = cfg.runtime_layout(GlmDraftRepresentation::Fp8Only,
@@ -3954,11 +3954,11 @@ mod checkpoint_header_tests {
 
     #[test]
     fn mla_window_slots_at_context_boundary_never_reserve_full_context_pages() {
-        use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
-            formats::dflash::MlaDraftCacheRequest};
+        use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+        use cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest;
         let mut cfg = mla_config();
         cfg.kind = cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark;
-        cfg.mla = cuteafd_loader::formats::mla::MlaGeometry { hidden: 6144, heads: 64,
+        cfg.mla = cuteafd_loader_io::formats::mla::MlaGeometry { hidden: 6144, heads: 64,
             q_rank: 0, kv_rank: 512, nope: 64, rope: 64, value: 128 };
         cfg.block = 3;
         cfg.intermediate = 24576;
@@ -4009,7 +4009,7 @@ mod checkpoint_header_tests {
 
     #[test]
     fn mla_full_layer_proposals_still_reserve_and_release_pool_pages() {
-        use cuteafd_loader::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
+        use cuteafd_loader_plan::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         let cfg = mla_config();
         let layout = cfg.runtime_layout(GlmDraftRepresentation::Fp8Only,
             GlmDraftCapacity::new(2, 2, cfg.block).unwrap(), 4096, 4096, 188, 2,
@@ -4041,8 +4041,8 @@ mod checkpoint_header_tests {
 
     #[test]
     fn mla_pooled_producers_and_proposals_share_only_the_admitted_budget() {
-        use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
-            formats::dflash::MlaDraftCacheRequest};
+        use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+        use cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest;
         let layout = mla_config().runtime_layout(GlmDraftRepresentation::Fp8Only,
             GlmDraftCapacity::new(2, 2, 8).unwrap(), 262144, 128, 188, 2, cuteafd_core::MlaKvLayout::Bf16).unwrap();
         let mut state = MlaPagedState::new(&layout).unwrap();
@@ -4086,7 +4086,7 @@ mod checkpoint_header_tests {
 
     #[test]
     fn mla_long_prefill_tail_matches_contiguous_canonical_owners_and_frontiers() {
-        use cuteafd_loader::formats::dflash::{MlaDraftCacheRequest, MlaDraftCacheState};
+        use cuteafd_loader_plan::{formats::dflash::MlaDraftCacheRequest, formats::dflash::MlaDraftCacheState};
         let mut cfg = mla_config();
         cfg.block = 3;
         cfg.windows = vec![Some(RING); 3];
@@ -4150,12 +4150,12 @@ mod checkpoint_header_tests {
 
     #[test]
     fn mla_tail_gap_preserves_pooled_frontier_and_rejects_live_missing_rows() {
-        use cuteafd_loader::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
+        use cuteafd_loader_plan::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         for windows in [vec![Some(RING); 3], vec![Some(RING), Some(RING + 1)], vec![Some(RING), None]] {
             let mut cfg = mla_config();
             cfg.windows = windows.clone();
             if windows.iter().any(|&window| window != Some(RING)) {
-                let mut rings = cuteafd_loader::formats::dflash::MlaDraftCacheState::new(
+                let mut rings = cuteafd_loader_plan::formats::dflash::MlaDraftCacheState::new(
                     cfg.cache_layout(2, 262144, cuteafd_core::MlaKvLayout::Fp8).unwrap()).unwrap();
                 rings.reset(0, 0).unwrap();
                 assert!(rings.context_rows(0, 0, 8332 - RING, RING).is_err());
@@ -4163,7 +4163,7 @@ mod checkpoint_header_tests {
                 continue;
             }
             cfg.kind = cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark;
-            cfg.mla = cuteafd_loader::formats::mla::MlaGeometry { hidden: 6144, heads: 64,
+            cfg.mla = cuteafd_loader_io::formats::mla::MlaGeometry { hidden: 6144, heads: 64,
                 q_rank: 0, kv_rank: 512, nope: 64, rope: 64, value: 128 };
             cfg.block = 3;
             cfg.intermediate = 24576;
@@ -4300,7 +4300,7 @@ mod checkpoint_header_tests {
         let view = draft_view(buffer, 128, 256).unwrap();
         assert_eq!(view.ptr as usize, 0x1080);
         assert_eq!((view.bytes, view.device_id), (256, 1));
-        let recipe = cuteafd_loader::formats::dflash::MlaDraftView {
+        let recipe = cuteafd_loader_plan::formats::dflash::MlaDraftView {
             id: "test".into(), backing: "owner".into(), offset: 128, bytes: 256 };
         let bound = bind_draft_view(buffer, &recipe).unwrap();
         assert_eq!((bound.ptr, bound.bytes, bound.device_id), (view.ptr, view.bytes, view.device_id));

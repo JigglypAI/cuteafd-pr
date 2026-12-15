@@ -17,9 +17,9 @@ impl<'a> MimoEngine<'a> {
             [RankDevice { device: self.device, stream: self.stream },
              RankDevice { device: self.peer.as_ref().context("MiMo peer")?.device, stream: self.stream_of(1) }],
             &route_sizes, (self.decode_rows() * self.cfg.topk * 4).next_multiple_of(16) * 2)?;
-            let planned = cuteafd_loader::placement::families::mimo_v2::route_exchange_bytes(
+            let planned = cuteafd_loader_mimo_v2::placement::families::mimo_v2::route_exchange_bytes(
                 rows as u64, self.cfg.topk as u64, self.prefill_waves() as u64, self.decode_rows() as u64)?;
-            let diagnostics = if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+            let diagnostics = if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                 ((route_sizes.len() + 1) * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256) as u64
             } else { 0 };
             let ledger = cuteafd_ffi::memory_ledger::snapshot();

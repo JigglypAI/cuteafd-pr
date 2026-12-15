@@ -5,12 +5,12 @@
 use anyhow::{ensure, Context, Result};
 use super::memory::device::{Device, Stream};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, PinnedBytes};
-use cuteafd_loader::{GatherFailure, GatherPoll, GatherTicket, MappedTable, TableStatsSnapshot};
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::formats::mapped_table::lookahead::{LookaheadHandle, RowSource as AheadSource, UnitPlan};
-use cuteafd_loader::formats::mapped_table::token_table::{TokenTable, TokenTableLookahead};
-use cuteafd_loader::shared::token_table::TablePipeline;
-use cuteafd_loader::shared::token_table::AdmissionTimedOut;
+use cuteafd_loader_io::{GatherFailure, GatherPoll, GatherTicket, MappedTable, TableStatsSnapshot};
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_io::{formats::mapped_table::lookahead::LookaheadHandle, formats::mapped_table::lookahead::RowSource as AheadSource, formats::mapped_table::lookahead::UnitPlan};
+use cuteafd_loader_io::{formats::mapped_table::token_table::TokenTable, formats::mapped_table::token_table::TokenTableLookahead};
+use cuteafd_loader_io::shared::token_table::TablePipeline;
+use cuteafd_loader_io::shared::token_table::AdmissionTimedOut;
 use std::{cell::{Cell, RefCell}, ffi::c_void, sync::{Arc, Mutex}, time::Duration};
 use crate::shared::memory::Tag;
 
@@ -29,7 +29,7 @@ fn gather_timeout(table: &str, cause: anyhow::Error) -> anyhow::Error {
 /// ticket (the worker returns the slot once its job ends) and is typed
 /// request-local; a failed job or stopped worker is not.
 pub fn wait_rows<S: Send + 'static, J>(table: &str, ticket: &mut GatherTicket<S, J, anyhow::Error>,
-    timeout: Duration) -> Result<cuteafd_loader::GatherLease<S, J>> {
+    timeout: Duration) -> Result<cuteafd_loader_io::GatherLease<S, J>> {
     match ticket.wait_timeout(timeout) {
         Ok(GatherPoll::Ready(lease)) => Ok(lease),
         Ok(_) => anyhow::bail!("token-table gather cancelled"),
@@ -86,7 +86,7 @@ impl<'a> MappedTableDevice<'a> {
         prefill_rows: usize, prefill_slots: usize, decode_rows: usize, rows_per_token: usize) -> Result<Self> {
         table.prepare_reads();
         let _scope = cuteafd_ffi::memory_ledger::scope("mapped-table");
-        let staging = cuteafd_loader::formats::mapped_table::MappedStaging::new(prefill_rows, prefill_slots, decode_rows, table.row_bytes())?;
+        let staging = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(prefill_rows, prefill_slots, decode_rows, table.row_bytes())?;
         let shares = TokenTable::shares(prefill_rows / rows_per_token.max(1), prefill_slots,
             decode_rows / rows_per_token.max(1), rows_per_token);
         let cache_bytes = TokenTable::cache_bytes(table.row_bytes(), shares);

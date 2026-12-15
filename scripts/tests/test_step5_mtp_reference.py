@@ -15,7 +15,10 @@ def test_mtp_runtime_gates_coordinator_checkpoint_headers_on_admitted_depth():
     backend = serve.split("fn with_backend<T>(", 1)[1].split("pub async fn", 1)[0]
     selected = backend.index("let view = args.attention.selected_view.clone()")
     validated = backend.index("args.attention.validate_view(&view)?;", selected)
-    opened = backend.index("Checkpoint::coordinator_view(&view, false, args.mtp > 0)?", validated)
+    opened = backend.index(
+        "cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_step5::FAMILIES, &view, false, args.mtp > 0)?",
+        validated,
+    )
     assert selected < validated < opened
 
 

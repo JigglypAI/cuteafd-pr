@@ -26,7 +26,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             unsafe { self.advance(layer).await?; }
             if (2..14).contains(&layer) && !self.resources.engram.staged(1)
                     && self.resources.engram.can_enqueue(1)? {
-                if let cuteafd_loader::EngramGatherPoll::Ready(lease) = requests.borrow().poll_engram_layer(batch, 1)? {
+                if let cuteafd_loader_placement::EngramGatherPoll::Ready(lease) = requests.borrow().poll_engram_layer(batch, 1)? {
                     self.resources.engram.enqueue_lease(lease, batch.engram_wave()?)?;
                 }
             }
@@ -37,7 +37,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                     self.resources.engram.wait_enqueue(gate, self.resources.timeout).await?;
                     let gathered = requests.with_requests(|r| r.poll_engram_gather(batch, &self.resources.lanes[gpu]))?;
                     match gathered {
-                        cuteafd_loader::EngramGatherPoll::Ready(lease) => self.resources.engram.enqueue_lease(lease, batch.engram_wave()?)?,
+                        cuteafd_loader_placement::EngramGatherPoll::Ready(lease) => self.resources.engram.enqueue_lease(lease, batch.engram_wave()?)?,
                         _ => anyhow::bail!("Engram gather wait returned no rows"),
                     }
                 }

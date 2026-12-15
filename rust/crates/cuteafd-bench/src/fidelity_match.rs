@@ -161,12 +161,13 @@ fn served_snapshot(hub: &Path, model: &str, snapshot: Option<&Path>) -> Option<P
 }
 
 fn check_kind(snapshot: &Path) -> Result<()> {
-    use cuteafd_loader::plan::{checkpoint::{read_json, Checkpoint}, family};
+    use cuteafd_loader_placement::{plan::checkpoint::read_json, plan::checkpoint::Checkpoint};
+    use cuteafd_loader_plan::plan::family;
     let path = snapshot.join("config.json");
     if !path.exists() { return Ok(()); }
     let checkpoint = Checkpoint { view: None, snapshot: snapshot.into(), config: read_json(&path)?,
         quantize_config: None, weight_map: Default::default(), tensors: Vec::new(), missing_shards: Vec::new(), shard_bytes: 0 };
-    ensure!(!family::registry().iter().any(|f| matches!(f.id(), "dflash2" | "dspark") && f.detect(&checkpoint)),
+    ensure!(!cuteafd_loader::plan::family_registry::registry().iter().any(|f| matches!(f.id(), "dflash2" | "dspark") && f.detect(&checkpoint)),
         "drafter checkpoint");
     Ok(())
 }

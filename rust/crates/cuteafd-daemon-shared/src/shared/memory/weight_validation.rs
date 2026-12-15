@@ -1,10 +1,7 @@
 //! CPU-only EXL3 semantic image, addressed after the device prefix in a push
 //! rank's logical arena. It is never exposed to kernels or copied to the GPU.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{
-    push_load::builder::{Builder, Destination},
-    OfficialV41Catalog, V41Exl3Residency,
-};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, OfficialV41Catalog, V41Exl3Residency};
 
 pub struct ValidationLayout {
     /// Each trellis job's codebook marker tensor and the four bytes it must hold.
@@ -81,7 +78,7 @@ mod tests {
     #[test]
     fn validation_image_is_exact_and_semantic_not_a_checksum() -> Result<()> {
         let layout = ValidationLayout {
-            entries: vec![("projection.mcg".into(), cuteafd_loader::Exl3Codebook::Mcg.multiplier())],
+            entries: vec![("projection.mcg".into(), cuteafd_loader_io::Exl3Codebook::Mcg.multiplier())],
             base: 4096,
         };
         assert!(layout.validate(&[0; 4]).is_err());
@@ -91,7 +88,7 @@ mod tests {
         assert_eq!(layout.base(), 4096);
 
         let mul1_layout = ValidationLayout {
-            entries: vec![("projection.mul1".into(), cuteafd_loader::Exl3Codebook::Mul1.multiplier())],
+            entries: vec![("projection.mul1".into(), cuteafd_loader_io::Exl3Codebook::Mul1.multiplier())],
             base: 8192,
         };
         assert!(mul1_layout.validate(&0xcbac1fedu32.to_le_bytes()).is_err());
@@ -99,7 +96,7 @@ mod tests {
 
         // FITQ markers hold the projection's tier width, not a multiplier.
         let fitq_layout = ValidationLayout {
-            entries: vec![("projection.fitq".into(), cuteafd_loader::Exl3Codebook::Fitq.marker_value(6))],
+            entries: vec![("projection.fitq".into(), cuteafd_loader_io::Exl3Codebook::Fitq.marker_value(6))],
             base: 0,
         };
         assert!(fitq_layout.validate(&4u32.to_le_bytes()).is_err());

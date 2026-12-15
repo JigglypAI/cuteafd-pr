@@ -5,8 +5,7 @@
 use super::*;
 use crate::shared::experts::{layer::ExpertLayer, ling_banks::LingBankStore,
     ling_hw::{self, Mode, ROW_BYTES, TOPK}};
-use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
-    plan::experts::{ling_bank_recipe, LingHome}};
+use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::ling_bank_recipe, plan::experts::ling::LingHome};
 use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
     ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2SourceKind};
 

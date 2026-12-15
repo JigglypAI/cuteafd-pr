@@ -57,7 +57,7 @@ fn run(queue: &Requests, prompt: &[u32], rows: usize, cold: bool, output_depende
     let probe = Probe::new(spec);
     let (events, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let images = if image {
-        vec![cuteafd_loader::V41Image::decode(IMAGE_BYTES)?]
+        vec![cuteafd_loader_io::V41Image::decode(IMAGE_BYTES)?]
     } else { Vec::new() };
     let request = NativeRequest { prefill_timing: None, image_groups: Vec::new(),
         prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images, media: Vec::new(), audio: Vec::new(),
@@ -161,7 +161,7 @@ pub(super) fn check(serve: crate::cli::NativeServeArgs, tokens: &[u32], at: &[us
                 // Each case starts cold even when a previous case retained a shorter ancestor.
                 let namespace = 1000 + (case_index * 2 + usize::from(image)) * namespace_stride;
                 prompt[0] = namespace as u32;
-                if image { prompt[8] = cuteafd_loader::V41_IMAGE_TOKEN_ID; }
+                if image { prompt[8] = cuteafd_loader_io::V41_IMAGE_TOKEN_ID; }
                 let label = format!("resume P={p} {}", if image { "image" } else { "text" });
                 let first = run(&queue, &prompt, rows, false, false, image, Vec::new())?;
                 let cold = run(&queue, &prompt, rows, true, false, image, Vec::new())?;
@@ -275,8 +275,8 @@ mod tests {
     }
     #[test]
     fn native_image_fixture_expands_through_bundled_geometry() {
-        let image = cuteafd_loader::V41Image::decode(IMAGE_BYTES).unwrap();
-        let prompt = cuteafd_loader::V41VisionPrompt::expand(&[1, cuteafd_loader::V41_IMAGE_TOKEN_ID, 2],
+        let image = cuteafd_loader_io::V41Image::decode(IMAGE_BYTES).unwrap();
+        let prompt = cuteafd_loader_io::V41VisionPrompt::expand(&[1, cuteafd_loader_io::V41_IMAGE_TOKEN_ID, 2],
             vec![image], 4096).unwrap();
         assert!(prompt.tokens.len() > 3);
         assert_eq!(prompt.images.len(), 1);

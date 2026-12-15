@@ -23,7 +23,7 @@ use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::Hy4RankWeights;
 use crate::families::hy4_common::bms::{self as bms, BmsCache, BmsRank, BmsRanks, ContextBms, GatheredBms, SealMember};
 use crate::families::hy4_common::live::{self, LivePrograms};
-use cuteafd_loader::families::hy4_bms::BmsOwners;
+use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
 use crate::families::hy4_common::native::{Hy4NativeScratch, HY4_NATIVE_TAGS};
 use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
@@ -55,23 +55,17 @@ use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{
     Bf16Add, CuteafdDeviceBuffer, CuteafdHostBuffer, DecodeStepHeaderDeviceRef, DeviceRowCopy, F32Add, F32Bf16Narrow,
 };
-use cuteafd_loader::families::hy4::execution::{
-    context_commit_limit, hy4_context_buffers, hy4_dsa_partial_scratch_bytes,
-    hy4_peer_ffn_routed_offset, hy4_peer_slot_sizes, mla_split_scratch_bytes,
-    wave_metadata_layout_for_rank, ContextStagingLayout, IndexTopkScratch, SharedScratchLayout,
-    WaveScratchLayout, CONTEXT_COMMIT_PLANES, HEAD_TILE_ROWS, INDEX_PAGE_BYTES, STEP_HEADER_BYTES, WAVE_METADATA,
-    WAVE_METADATA_CONTEXT,
-};
-use cuteafd_loader::families::hy4::Hy4Config;
+use cuteafd_loader_hy4::{families::hy4::execution::context_commit_limit, families::hy4::execution::hy4_context_buffers, families::hy4::execution::hy4_dsa_partial_scratch_bytes, families::hy4::execution::hy4_peer_ffn_routed_offset, families::hy4::execution::hy4_peer_slot_sizes, families::hy4::execution::mla_split_scratch_bytes, families::hy4::execution::wave_metadata_layout_for_rank, families::hy4::execution::ContextStagingLayout, families::hy4::execution::IndexTopkScratch, families::hy4::execution::SharedScratchLayout, families::hy4::execution::WaveScratchLayout, families::hy4::execution::CONTEXT_COMMIT_PLANES, families::hy4::execution::HEAD_TILE_ROWS, families::hy4::execution::INDEX_PAGE_BYTES, families::hy4::execution::STEP_HEADER_BYTES, families::hy4::execution::WAVE_METADATA, families::hy4::execution::WAVE_METADATA_CONTEXT};
+use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::families::hy4_common::PAGE_ROWS;
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
-use cuteafd_loader::placement::families::hy4::{DECODE_ROWS, WIDE_DECODE_ROWS};
-use cuteafd_loader::placement::AttentionPlacement;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::serving_capacity::decode_graph_key::decode_page_stride;
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS;
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_hy4::{placement::families::hy4::DECODE_ROWS, placement::families::hy4::WIDE_DECODE_ROWS};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_transport::{
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
     ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
@@ -2674,7 +2668,7 @@ impl<'a> Hy4Engine<'a> {
 
     pub fn configure_graphs(
         &mut self,
-        policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     ) -> Result<()> {
         ensure!(policies.len() == self.ranks.len(), "Hy4 graph policy rank count mismatch");
         for (r, &policy) in self.ranks.iter_mut().zip(policies) {
@@ -2707,7 +2701,7 @@ impl<'a> Hy4Engine<'a> {
         &mut self,
         requested: DecodeGraphBuckets,
         decode_graphs: bool,
-        policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
         charged: bool,
         programs: &'a Programs<'a>,
     ) -> Result<()> {
@@ -2727,7 +2721,7 @@ impl<'a> Hy4Engine<'a> {
         let width = live::resolve(
             "hy4",
             requested,
-            cuteafd_loader::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
+            cuteafd_loader_hy4::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
             state,
             self.decode_rows,
             |rungs| {

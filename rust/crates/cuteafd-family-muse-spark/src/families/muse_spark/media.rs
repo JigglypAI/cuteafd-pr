@@ -14,12 +14,12 @@ pub enum TowerKind { Image, Audio }
 struct TowerBundleMismatch(String);
 
 /// Snapshot tower loaders are valid only while both bundles select identical towers.
-fn validate_shared_towers(view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> Result<()> {
-    use cuteafd_loader::plan::{Checkpoint, checkpoint::{CoreView, CheckpointView}};
+fn validate_shared_towers(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<()> {
+    use cuteafd_loader_placement::{plan::Checkpoint, plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
     let selected = Checkpoint::inventory_view(view)?;
     let default = Checkpoint::inventory_view(&CheckpointView::select(view.snapshot(), CoreView::Original)?)?;
     let towers = |checkpoint: &Checkpoint| checkpoint.weight_map.iter().filter(|(name, _)|
-        cuteafd_loader::media::muse_vision::is_tensor(name) || name.starts_with("model.audio_tower."))
+        cuteafd_loader_io::media::muse_vision::is_tensor(name) || name.starts_with("model.audio_tower."))
         .map(|(name, shard)| (name.clone(), shard.clone())).collect::<std::collections::BTreeMap<_, _>>();
     if towers(&selected) != towers(&default) {
         return Err(TowerBundleMismatch("tower tensor names or shards differ".into()).into());
@@ -49,7 +49,7 @@ pub struct Markers {
 /// not engine-owned constants. Audio and vision share one expansion algorithm.
 pub struct Binding { markers: Vec<Markers>, video: Option<u32> }
 impl Binding {
-    pub fn from_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView, vocabulary: usize) -> Result<Self> {
+    pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, vocabulary: usize) -> Result<Self> {
         let config = view.config()?;
         let tokenizer: serde_json::Value = serde_json::from_slice(&std::fs::read(view.snapshot().join("tokenizer_config.json"))?)?;
         let marker = |text: &str| -> Result<u32> {
@@ -307,16 +307,16 @@ fn apply_audio_features(job: &NativeRequest, media: &mut RequestMedia,
     Ok(())
 }
 
-pub(super) fn inventory(view: &cuteafd_loader::plan::checkpoint::CheckpointView, vision: cuteafd_loader::plan::MediaMode,
-    audio: cuteafd_loader::plan::MediaMode, replicas: usize)
-    -> Result<cuteafd_loader::placement::families::muse_spark::MediaOptions> {
+pub(super) fn inventory(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, vision: cuteafd_loader_plan::plan::MediaMode,
+    audio: cuteafd_loader_plan::plan::MediaMode, replicas: usize)
+    -> Result<cuteafd_loader_muse_spark::placement::families::muse_spark::MediaOptions> {
     validate_shared_towers(view)?;
     // Coordinator role filtering deliberately excludes towers; read their selected headers separately.
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open_view_for_role(view, "Muse bundled media", |name| {
-        vision != cuteafd_loader::plan::MediaMode::Off && ["model.vision_tower.", "model.vision_adapter.",
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, "Muse bundled media", |name| {
+        vision != cuteafd_loader_plan::plan::MediaMode::Off && ["model.vision_tower.", "model.vision_adapter.",
             "model.vision_projection."].iter().any(|prefix| name.starts_with(prefix))
     })?;
-    cuteafd_loader::placement::families::muse_spark::MediaOptions::from_checkpoint(&checkpoint, vision, audio, replicas)
+    cuteafd_loader_muse_spark::placement::families::muse_spark::MediaOptions::from_checkpoint(&checkpoint, vision, audio, replicas)
 }
 
 pub(super) struct Ready {
@@ -351,12 +351,13 @@ impl ApiReady {
 }
 
 impl Ready {
-    pub fn load(args: &super::serve::ServeArgs, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn load(args: &super::serve::ServeArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         library: &cuteafd_ffi::NativeLibrary,
-        admitted: &cuteafd_loader::placement::families::muse_spark::MediaAdmission,
-        host: cuteafd_loader::placement::families::muse_spark::HostAdmission) -> Result<Self> {
+        admitted: &cuteafd_loader_muse_spark::placement::families::muse_spark::MediaAdmission,
+        host: cuteafd_loader_muse_spark::placement::families::muse_spark::HostAdmission) -> Result<Self> {
         use crate::shared::{qwen::Encoder, vision::{self, EncoderService, local::LocalEncoder, remote::*}};
-        use cuteafd_loader::{media::{ImageFamily, ProcessorConfig}, plan::encoder::EncoderKind};
+        use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig};
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         use std::{sync::Arc, time::Duration};
         args.validate()?;
         ensure!(view.snapshot() == args.snapshot, "Muse media snapshot differs from selected view");
@@ -455,7 +456,7 @@ mod tests {
 
     #[test]
     fn media_binding_uses_immutable_selected_config() -> Result<()> {
-        use cuteafd_loader::plan::checkpoint::{CoreView, CheckpointView};
+        use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("config.json"), "{}")?;
         std::fs::write(dir.path().join("tokenizer_config.json"), "{}")?;
@@ -472,15 +473,18 @@ mod tests {
     }
     #[test]
     fn served_media_inventory_reads_headers_excluded_from_coordinator_role() -> Result<()> {
-        use cuteafd_loader::{plan::{Checkpoint, MediaMode, testing}, placement::families::muse_spark::MediaOptions};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_muse_spark::placement::families::muse_spark::MediaOptions;
+        use cuteafd_loader_placement::plan::Checkpoint;
+        use cuteafd_loader_plan::plan::MediaMode;
         let dir = tempfile::tempdir()?;
         testing::write_muse_media_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
-        let coordinator = Checkpoint::coordinator(dir.path(), false, false)?;
+        let coordinator = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_muse_spark::FAMILIES, dir.path(), false, false)?;
         assert!(!coordinator.tensors.iter().any(|tensor| tensor.meta.name.starts_with("model.vision_tower.")));
         let full = Checkpoint::open(dir.path())?;
         let expected = MediaOptions::from_checkpoint(&full, MediaMode::Auto, MediaMode::Auto, 2)?;
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(dir.path(),
-            cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(),
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
         let actual = inventory(&view, MediaMode::Auto, MediaMode::Auto, 2)?;
         assert_eq!(actual.vision_bytes, expected.vision_bytes);
         assert_eq!(actual.audio_bytes, expected.audio_bytes);
@@ -506,7 +510,7 @@ mod tests {
     #[test]
     fn capabilities_are_installed_only_for_loaded_owners_with_live_health() -> Result<()> {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         for (vision, audio) in [(false, false), (true, false), (false, true), (true, true)] {
             let image_health = Arc::new(AtomicBool::new(true));
             let audio_health = Arc::new(AtomicBool::new(true));
@@ -534,7 +538,7 @@ mod tests {
     #[test]
     fn readiness_rejects_a_preparer_without_its_owner_health() -> Result<()> {
         use std::sync::Arc;
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let image = Arc::new(cuteafd_api::openai::media::MediaPreparer::for_loaded_encoder(
             ProcessorConfig::for_family(ImageFamily::Muse), EncoderId([1; 32]), 4)?);
         assert!(ApiReady { context: 1, image: Some(image), audio: None,
@@ -551,7 +555,7 @@ mod tests {
     fn probe_rebinds_image_encoder_and_echoes_admitted_identity() -> Result<()> {
         use std::sync::Arc;
         use cuteafd_api::openai::probe::{Probe, ProbeImageIdentity, ProbeMedia, ProbeSpec};
-        use cuteafd_loader::media::{EncoderId, ImageGrid, PreparedImage, PreprocessId};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageGrid, media::PreparedImage, media::PreprocessId};
         let grid = ImageGrid { t: 1, h: 2, w: 2 };
         let processor = PreprocessId([2; 32]);
         let rgb: Arc<[u8]> = Arc::from([37; 28*28*3]);
@@ -588,7 +592,7 @@ mod tests {
         use std::sync::Arc;
         use sha2::{Digest, Sha256};
         use cuteafd_api::openai::probe::{Probe, ProbeAudio, ProbeSpec};
-        use cuteafd_loader::media::{EncoderId, audio::prepare_pcm_with_geometry};
+        use cuteafd_loader_io::{media::EncoderId, media::audio::prepare_pcm_with_geometry};
         let policy = AudioTokenGeometry::PcmPatches { samples_per_token: 1920 };
         let clip = Arc::new(prepare_pcm_with_geometry(vec![0.125], EncoderId([3; 32]), policy)?);
         let tokens = vec![1, 11, 10, 12, 2];

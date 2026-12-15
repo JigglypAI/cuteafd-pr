@@ -9,8 +9,8 @@ use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::{BmsOwner, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, PAGE_ROWS}, MuseAttention, MuseSparkConfig};
-use cuteafd_loader::placement::Placement;
+use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseBmsPlan, families::muse_spark::cache::MuseCacheLayout, families::muse_spark::cache::PAGE_ROWS, families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
+use cuteafd_loader_placement::placement::Placement;
 
 /// Byte extents of one rank's KV storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ impl<'a> RankBms<'a> {
 
     /// The BMS owners and runtime tags of the three allocations, in [`MuseBmsPlan::owners`]
     /// order. Admission charges each under
-    /// [`cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY`], so each tag's kind
+    /// [`cuteafd_loader_muse_spark::placement::families::muse_spark::BMS_OWNER_CATEGORY`], so each tag's kind
     /// rolls up into that category.
     pub const TAGS: [(BmsOwner, Tag); 3] = [(BmsOwner::OpenPages, Tag::kv("muse/kv-bms-open-pages")),
         (BmsOwner::SealList, Tag::kv("muse/kv-bms-seal-list")), (BmsOwner::LaunchRows, Tag::kv("muse/kv-bms-launch-rows"))];
@@ -189,8 +189,8 @@ mod tests {
     #[test]
     fn bms_owner_tags_match_their_admitted_categories() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
-        let charged = cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
+        let charged = cuteafd_loader_muse_spark::placement::families::muse_spark::BMS_OWNER_CATEGORY;
         for full in [I4m, I8I4m] {
             for ranks in [1, 2] {
                 let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, I8)?;
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn mixed_integer_extent_keeps_full_pages_and_sliding_rings_independent() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout;
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1, 2] {
             let full = GqaRowServingLayout::I8I4;
             let slide = GqaRowServingLayout::Bf16;
@@ -226,14 +226,14 @@ mod tests {
     /// charge on each rank (one GPU and a head-split pair).
     #[test]
     fn ring_extents_equal_the_admitted_charge() -> Result<()> {
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for (ranks, format) in [1usize, 2].into_iter().flat_map(|rank|
             [cuteafd_core::GqaRowKvLayout::Bf16,
              cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (rank, format))) {
             let cache = MuseCacheLayout::with_format(&cfg, ranks, format)?;
             let extents = KvExtents::new(&cfg, &cache, 1 << 20, 16)?;
             let record = format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
-            let rings = cfg.sliding_layers() as u64 * cuteafd_loader::placement::families::muse_spark::ring_rows(&cfg)?
+            let rings = cfg.sliding_layers() as u64 * cuteafd_loader_muse_spark::placement::families::muse_spark::ring_rows(&cfg)?
                 * record * 16 / ranks as u64;
             assert_eq!(extents.ring_bytes() as u64, rings);
             assert_eq!(extents.pool_bytes() as u64, (1 << 20) * record / ranks as u64 * extents.full_layers as u64);

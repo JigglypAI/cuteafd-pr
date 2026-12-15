@@ -80,15 +80,8 @@ use cuteafd_ffi::{
     projected_kda::{CommitBatch, ProjectedKdaCommit},
     CuteafdDeviceBuffer as Buffer, DecodeStepHeader, NativeLibrary,
 };
-use cuteafd_loader::{
-    families::ling3::{
-        cache::{KdaLayout, PAGE_ROWS},
-        workspace::{peer_slots, Phase, RankStep},
-        Ling3Attention, Ling3Config,
-    },
-    placement::graph_reserve,
-    serving_capacity::decode_graph_key::decode_page_stride,
-};
+use cuteafd_loader_ling3::{families::ling3::cache::KdaLayout, families::ling3::cache::PAGE_ROWS, families::ling3::workspace::peer_slots, families::ling3::workspace::Phase, families::ling3::workspace::RankStep, families::ling3::Ling3Attention, families::ling3::Ling3Config};
+use cuteafd_loader_placement::{placement::graph_reserve, serving_capacity::decode_graph_key::decode_page_stride};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::rc::Rc;
 
@@ -341,7 +334,7 @@ pub struct LingExecution<'a> {
     /// Declared first: executables are destroyed before the operands they captured.
     graphs: Option<JoinedGraphs<'a>>,
     core: Core<'a>,
-    selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
+    selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     experts: RoutedExperts<'a>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
@@ -390,7 +383,7 @@ fn warm_steps(slots: usize, capacity: usize, drafts: usize, pool: usize, table: 
 
 impl<'a> LingExecution<'a> {
     pub fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>,
-        selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>)
+        selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>)
         -> Result<Self> {
         check_launch(resolved)?;
         let count = mounts.len();

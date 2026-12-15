@@ -75,7 +75,7 @@ fn ring_spans(len: usize, window: usize, rows: usize, stride: usize) -> Result<V
     Ok(spans)
 }
 
-fn staged_spans(plan: cuteafd_loader::families::inkling2::bms::BmsOwners, slot: usize, len: usize)
+fn staged_spans(plan: cuteafd_loader_inkling2::families::inkling2::bms::BmsOwners, slot: usize, len: usize)
     -> Result<Vec<std::ops::Range<usize>>> {
     let base = plan.staging_slot(slot)?.start;
     let layer = plan.staging.layer_bytes()?;
@@ -99,7 +99,7 @@ fn state(execution:&Execution<'_>,placement:&Placement)->Result<BTreeMap<String,
                 let mut bytes=Vec::new();
                 for position in (0..placement.len).step_by(64){
                     let page=bank.page(layer,placement.units[position/64] as usize)?;
-                    for span in cuteafd_loader::families::inkling2::bms::copy_page_spans(
+                    for span in cuteafd_loader_inkling2::families::inkling2::bms::copy_page_spans(
                         bank.layout.kv_format, execution.cfg.kv_heads / bank.layout.head_parts,
                         execution.cfg.head_dim, page.bytes, (placement.len-position).min(64))? {
                         bytes.extend(read(checked_view(page, span.start, span.len())?)?);
@@ -269,7 +269,7 @@ mod tests{
     #[test]
     fn committed_ring_and_staging_spans_follow_admitted_formats() -> Result<()> {
         use cuteafd_core::{GqaBmsKvLayout::{I4m, I8I4m}, GqaRowServingLayout::{I8, Bf16}};
-        use cuteafd_loader::families::inkling2::{Inkling2Config, bms::BmsOwners, execution::CacheLayout};
+        use cuteafd_loader_inkling2::{families::inkling2::Inkling2Config, families::inkling2::bms::BmsOwners, families::inkling2::execution::CacheLayout};
         let cfg = Inkling2Config::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         for parts in [1, 2] {
@@ -304,7 +304,7 @@ mod tests{
     #[test]
     fn next_token_first_seal_restores_every_record_and_header() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8I4m};
-        use cuteafd_loader::families::inkling2::bms::copy_page_spans;
+        use cuteafd_loader_inkling2::families::inkling2::bms::copy_page_spans;
         for (len, width) in [(120, 7), (126, 1)] {
             assert_eq!(len + width + 1, 128);
             let saved = Placement { len, state_len: len, units: vec![1, 0], slot: 0, media: None };
@@ -494,8 +494,8 @@ fn golden_kv_records(execution: &Execution<'_>) -> serde_json::Value {
 
 fn wide_batch_oracle(
     execution: &mut Execution<'_>,
-    inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-    admitted: &cuteafd_loader::placement::families::inkling2::AdmittedInkling,
+    inputs: &cuteafd_loader_inkling2::placement::families::inkling2::InklingInputs,
+    admitted: &cuteafd_loader_inkling2::placement::families::inkling2::AdmittedInkling,
     tokens: &[u32],
     args: &GoldenArgs,
 ) -> Result<()> {
@@ -663,7 +663,7 @@ fn wide_batch_oracle(
 }
 
 pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)->Result<()>{
-    use cuteafd_loader::{plan::Checkpoint,placement::planner::PrefillShape};
+    use cuteafd_loader_placement::{plan::Checkpoint, placement::planner::PrefillShape};
     ensure!(args.width_invariance.iter().all(|width|(1..=8).contains(width)),"Inkling width invariance supports1..=8 total verify rows, anchor included");
     ensure!(!args.save_logits.exists(),"width oracle output must be new");
     let maximum=*args.width_invariance.iter().max().context("width list empty")?;
@@ -674,11 +674,11 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
     let view=args.attention.selected_view.clone().map(Ok).unwrap_or_else(||args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     if oracle.is_some() {
-        ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+        ensure!(view.is_mc() && view.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
             "Small BMS commit verification requires the original MC view");
     }
     let checkpoint=Checkpoint::open_view(&view)?;
-    let cfg=cuteafd_loader::families::inkling2::Inkling2Config::from_hf(&checkpoint.config)?;
+    let cfg=cuteafd_loader_inkling2::families::inkling2::Inkling2Config::from_hf(&checkpoint.config)?;
     ensure!(extent <= cfg.max_position,"Inkling oracle exceeds model context");
     ensure!(tokens.iter().all(|&token|(token as usize)<cfg.unpadded_vocab_size),"width oracle invalid token id");
     args.prefix.resolve_entries(args.max_sequences);
@@ -689,12 +689,12 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
     // --check-headers in a CPU-only, network-isolated container. Stop before
     // loading CUDA, probing peers or opening a Spark transaction.
     if args.check_headers {
-        use cuteafd_loader::{families::inkling2::{self, admission::SelectedWeights,
-            bms_admission::CandidateAdmission, bms_plan}, placement::AttentionPlacement};
+        use cuteafd_loader_inkling2::{families::inkling2, families::inkling2::admission::SelectedWeights, families::inkling2::bms_admission::CandidateAdmission, families::inkling2::bms_plan};
+        use cuteafd_loader_placement::placement::AttentionPlacement;
         cfg.release_geometry()?;
         let ranks = 1 + usize::from(args.split_device.is_some());
         let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
-        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_inkling2::FAMILIES)?;
         ensure!(catalog.routed_experts().geometry()? == cuteafd_core::ExpertGeometry::INKLING2,
             "Inkling width expert geometry differs");
         let selected = SelectedWeights::new(&checkpoint, &cfg, ranks, AttentionPlacement::Heads, true)?;
@@ -719,7 +719,7 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
     let library=Arc::new(unsafe{cuteafd_ffi::NativeLibrary::load(&args.native_lib)?});
     library.cuda_set_device(args.device)?;
     let programs=library.programs()?.with_manifest(&args.manifest)?;
-    let vision=crate::shared::vision::still::Options { vision:cuteafd_loader::plan::MediaMode::Off,..Default::default() };
+    let vision=crate::shared::vision::still::Options { vision:cuteafd_loader_plan::plan::MediaMode::Off,..Default::default() };
     let (mut execution,inputs,admitted,_,_media)=super::startup::whole(&library,&programs,&view,&checkpoint,&cfg,super::startup::Options{
         bms_oracle:oracle,device:args.device,split_device:args.split_device,peers:&args.peers,manifest:&args.manifest,native_lib:&args.native_lib,
         prefill:PrefillShape{rows:args.prefill_rows as u64,waves:args.prefill_waves},decode_rows:args.decode_rows,sequences:args.max_sequences as u64,

@@ -9,7 +9,7 @@ use super::weights::{MimoLayer, MimoLoader, MimoWeights};
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::mimo_v2::{projection::MimoProjectionRepresentation, MimoV2Config};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::projection::MimoProjectionRepresentation, families::mimo_v2::MimoV2Config};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -63,7 +63,7 @@ pub fn library() -> Result<NativeLibrary> {
 /// The golden's layers, the formats serving resolves for them, and a loader.
 pub struct Setup {
     pub cfg: MimoV2Config,
-    pub checkpoint: cuteafd_loader::plan::checkpoint::Checkpoint,
+    pub checkpoint: cuteafd_loader_placement::plan::checkpoint::Checkpoint,
     pub formats: BTreeMap<String, MimoProjectionRepresentation>,
     pub checkpoint_tp: usize,
 }
@@ -72,14 +72,14 @@ pub const LAYERS: usize = 2;
 
 pub fn setup(snapshot: &std::path::Path) -> Result<Setup> {
     let cfg = MimoV2Config::read(snapshot)?;
-    let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::coordinator(snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_mimo_v2::FAMILIES, snapshot, false, true)?;
     let formats = (0..LAYERS).map(|l| format!("model.layers.{l}.self_attn.o_proj.weight"))
         .chain(std::iter::once("model.mtp.layers.0.self_attn.o_proj.weight".to_string()))
         .map(|name| (name, MimoProjectionRepresentation::Fp8)).collect();
     let sinks = checkpoint.tensors.iter().find(|t| t.meta.name == "model.layers.1.self_attn.attention_sink_bias")
         .context("layer 1 sinks")?.meta.byte_length as usize;
     SINK_BYTES.with(|s| s.set(sinks));
-    Ok(Setup { cfg, checkpoint_tp: cuteafd_loader::families::mimo_v2::checkpoint_tp(snapshot)?, checkpoint, formats })
+    Ok(Setup { cfg, checkpoint_tp: cuteafd_loader_mimo_v2::families::mimo_v2::checkpoint_tp(snapshot)?, checkpoint, formats })
 }
 
 pub fn loader<'a>(library: &'a NativeLibrary, setup: &'a Setup, peers: usize) -> MimoLoader<'a> {
@@ -143,7 +143,7 @@ fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     let setup = setup(&snapshot)?;
     let cfg = &setup.cfg;
     let first_layer = cfg.dense.iter().position(|dense| !dense).unwrap_or(cfg.layers);
-    let _ = cuteafd_core::set_expert_geometry(cuteafd_loader::RoutedExpertShape { layers: cfg.layers, first_layer,
+    let _ = cuteafd_core::set_expert_geometry(cuteafd_loader_io::RoutedExpertShape { layers: cfg.layers, first_layer,
         experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
         draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped }.geometry()?);
     let library = library()?;
@@ -166,13 +166,13 @@ fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> 
     let setup = setup(&snapshot)?;
     let cfg = &setup.cfg;
     let first_layer = cfg.dense.iter().position(|dense| !dense).unwrap_or(cfg.layers);
-    let _ = cuteafd_core::set_expert_geometry(cuteafd_loader::RoutedExpertShape { layers: cfg.layers, first_layer,
+    let _ = cuteafd_core::set_expert_geometry(cuteafd_loader_io::RoutedExpertShape { layers: cfg.layers, first_layer,
         experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
         draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped }.geometry()?);
     let library = library()?;
     library.cuda_set_device(0)?;
     for gpu in [0, 1] { Device { library: &library, id: gpu }.run(|| library.cuda_enable_peer(1 - gpu))?; }
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let load = std::rc::Rc::new(DenseLoad::push(&library));
     let split = MimoLoader { dense: load.clone(), ..loader(&library, &setup, 1) };
     let (weights, shares) = split.model(&setup.cfg, LAYERS)?;
@@ -210,7 +210,7 @@ fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> 
 #[test]
 #[ignore = "requires CUTEAFD_PUSH_MIMO, an allocated CPU build slot and explicit NVMe fixture directory"]
 fn scale_gather_matches_the_host_qkv_expansion() -> Result<()> {
-    use cuteafd_loader::families::mimo_v2::{FusedQkvLayout, MimoAttention};
+    use cuteafd_loader_mimo_v2::{families::mimo_v2::FusedQkvLayout, families::mimo_v2::MimoAttention};
     let Some(snapshot) = snapshot() else { return Ok(()) };
     let setup = setup(&snapshot)?;
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
@@ -271,11 +271,11 @@ fn installed_flash_checkpoint_formats_plan_all_dense_operands() -> Result<()> {
     fixture.extent_only(&library)?;
     for device in 0..2 { fixture.configure_memory(&library, device, 512 << 30)?; }
     let cfg = MimoV2Config::read(&snapshot)?;
-    let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::coordinator(&snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_mimo_v2::FAMILIES, &snapshot, false, true)?;
     let formats = (0..cfg.layers).map(|layer|
         (format!("model.layers.{layer}.self_attn.o_proj.weight"), MimoProjectionRepresentation::Bf16)).collect();
     let setup = Setup { cfg, checkpoint, formats,
-        checkpoint_tp: cuteafd_loader::families::mimo_v2::checkpoint_tp(&snapshot)? };
+        checkpoint_tp: cuteafd_loader_mimo_v2::families::mimo_v2::checkpoint_tp(&snapshot)? };
     let tensor = setup.checkpoint.tensor_names().find(|&name| name == "model.embed_tokens.weight")
         .and_then(|name| setup.checkpoint.tensors.iter().find(|tensor| tensor.meta.name == name))
         .context("Flash embedding headers")?;
@@ -308,8 +308,8 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
     let out = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PUSH_PLAN_DUMP").context("set CUTEAFD_PUSH_PLAN_DUMP")?);
     let (sparks, world, spark_layers) = (6usize, 8usize, 12usize..=69);
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
-    let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot, cuteafd_loader_mimo_v2::FAMILIES)?;
     let tensors = catalog.fp8().context("native expert headers")?;
     // Serving's slicing: exact native-unit slices (the max card's residents,
     // 74,544,316,416 B on rank 0, match these and not the padded layout).
@@ -329,10 +329,10 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 512 << 30)?; }
     let cfg = MimoV2Config::read(&snapshot)?;
-    let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::coordinator(&snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_mimo_v2::FAMILIES, &snapshot, false, true)?;
     let formats: BTreeMap<String, MimoProjectionRepresentation> = (0..cfg.layers)
         .map(|l| (format!("model.layers.{l}.self_attn.o_proj.weight"), MimoProjectionRepresentation::Fp8)).collect();
-    let setup = Setup { cfg, checkpoint, formats, checkpoint_tp: cuteafd_loader::families::mimo_v2::checkpoint_tp(&snapshot)? };
+    let setup = Setup { cfg, checkpoint, formats, checkpoint_tp: cuteafd_loader_mimo_v2::families::mimo_v2::checkpoint_tp(&snapshot)? };
     let load = std::rc::Rc::new(DenseLoad::push(&library));
     let planning = MimoLoader { dense: load.clone(), ..loader(&library, &setup, 1) };
     let model = planning.model(&setup.cfg, setup.cfg.layers)?;
@@ -344,7 +344,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     let (dense, _arenas) = plan_records(&snapshot, records, &devices, sparks)?;
     let mut arenas: Vec<u64> = plans.iter().map(|plan| plan.layout.logical_bytes() as u64).collect();
     arenas.extend(dense.iter().map(|plan| plan.base + plan.host_bytes));
-    let mut builder = cuteafd_loader::push_load::builder::Builder::new(&root, arenas);
+    let mut builder = cuteafd_loader_placement::push_load::builder::Builder::new(&root, arenas);
     for (rank, plan) in plans.iter().enumerate() {
         plan.append(&mut builder, &catalog, u32::try_from(rank)?, sparks)?;
     }

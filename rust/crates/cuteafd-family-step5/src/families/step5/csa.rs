@@ -16,10 +16,8 @@ use cuteafd_ffi::{
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::coordinator::{CoordinatorContract, RankWeightLayout},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::RankWeightLayout};
 use std::ffi::c_void;
 
 const H: usize = 4096;
@@ -36,7 +34,7 @@ const VALUE: usize = 4;
 const QUERY: usize = 5;
 const KEY: usize = 6;
 const LOGITS: usize = 7;
-const OUTPUT_SCRATCH: usize = cuteafd_loader::plan::families::step5::native::CSA_OUTPUT_SCRATCH;
+const OUTPUT_SCRATCH: usize = cuteafd_loader_step5::plan::families::step5::native::CSA_OUTPUT_SCRATCH;
 const ATTN: usize = 8;
 const GATED: usize = 9;
 const DELTA: usize = 10;
@@ -83,7 +81,7 @@ impl Admission {
         );
         let pages = rows.div_ceil(64);
         // Scores and top-k scratch are bounded by query tiles, never prefill length.
-        let planes = cuteafd_loader::plan::families::step5::native::csa_planes(rows)?;
+        let planes = cuteafd_loader_step5::plan::families::step5::native::csa_planes(rows)?;
         let bytes = planes
             .iter()
             .map(|&n| n as u64)
@@ -257,7 +255,7 @@ impl<'a> CsaLayer<'a> {
         reservations: &[u64],
         rank: usize,
         arena: &Arena<'a>,
-        ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
+        ownership: &cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership,
         kv_format: GqaPlaneServingLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
@@ -521,7 +519,7 @@ impl<'a> CsaLayer<'a> {
         let native_output = if (native_layer || fp8_o) && !native_o {
             Some(device.run(|| super::native::OutputProjection::load(
                 programs, &layout, layer_id, rows.min(4096), Q, H, cuteafd_ffi::draft_projection::ProjectionOutput::Bf16,
-                cuteafd_loader::plan::families::step5::native::OUTPUT_SCRATCH_BYTES))?)
+                cuteafd_loader_step5::plan::families::step5::native::OUTPUT_SCRATCH_BYTES))?)
         } else { None };
         let resolved = DEFS
             .iter()
@@ -546,7 +544,7 @@ impl<'a> CsaLayer<'a> {
         let native = super::native::NativeAttention::load(device, programs, checkpoint, &layout, layer_id,
             rows.min(4096), Q, KV, H, weight_arena)?;
         ensure!(native.is_some() == (native_layer || native_o), "CSA native attention inventory");
-        ensure!(native.as_ref().and_then(|n| n.o.as_ref()).is_none_or(|o| o.side() == cuteafd_loader::formats::dense_trellis::TrellisSide::Output),
+        ensure!(native.as_ref().and_then(|n| n.o.as_ref()).is_none_or(|o| o.side() == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output),
             "CSA attention is whole-owned; its native o_proj is never K-split");
         let weights = weights
             .into_iter()

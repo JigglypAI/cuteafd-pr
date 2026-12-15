@@ -1,7 +1,7 @@
 //! One projection of the chosen serving admission, never of a launch key.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader::placement::planner::{Allocation, CoordinatorDevices, Location, Phase, ResolvedPlan};
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::CoordinatorDevices, placement::planner::Location, placement::planner::Phase, placement::planner::ResolvedPlan};
 pub use cuteafd_bench::report::{DrafterKind as Kind, DrafterLayout, DrafterPlacement as Placement, DrafterRank as Rank};
 
 pub fn admitted(kind: Kind, placement: Placement, lead: u8, devices: &[i32], plan: &ResolvedPlan) -> Result<DrafterLayout> {
@@ -19,7 +19,7 @@ pub fn from_plan(kind: Kind, placement: Placement, lead: u8, devices: &[i32], pl
     let mut ranks = Vec::new();
     let mut arena_bytes = Vec::new();
     let facts = &plan.facts;
-    let live = |lifetime: cuteafd_loader::placement::planner::Lifetime| lifetime.contains(Phase::Ready, facts.phase_order);
+    let live = |lifetime: cuteafd_loader_placement::placement::planner::Lifetime| lifetime.contains(Phase::Ready, facts.phase_order);
     for (logical, &device) in devices.iter().enumerate() {
         if !split && logical != usize::from(lead) { continue; }
         let location = Location::coordinator(logical as u8);
@@ -27,10 +27,10 @@ pub fn from_plan(kind: Kind, placement: Placement, lead: u8, devices: &[i32], pl
             && live(owner.lifetime) && (owner.category == Category::Drafter || extra(owner))).collect::<Vec<_>>();
         let totals = facts.allocation_granularity.iter().filter(|tail| tail.location == location && live(tail.lifetime))
             .map(|tail| -> Result<u64> {
-                let owns = |backing: &&cuteafd_loader::placement::planner::GranularityBacking|
+                let owns = |backing: &&cuteafd_loader_placement::placement::planner::GranularityBacking|
                     owners.iter().any(|owner| owner.id == backing.backing);
                 if tail.backings.iter().all(|backing| owns(&backing)) { return Ok(tail.bytes()?); }
-                Ok(cuteafd_loader::placement::planner::independent_backing_slack(
+                Ok(cuteafd_loader_placement::placement::planner::independent_backing_slack(
                     tail.backings.iter().filter(owns).flat_map(|backing| backing.requests.iter().copied()))?)
             });
         let bytes = owners.iter().map(|owner| Ok(owner.bytes)).chain(totals)
@@ -75,7 +75,7 @@ pub fn resolve_serving(
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
-    use cuteafd_loader::placement::planner::{self as p, Lifetime};
+    use cuteafd_loader_placement::{placement::planner as p, placement::planner::Lifetime};
 
     pub fn plan(allocations: Vec<Allocation>) -> ResolvedPlan {
         let shape = p::PrefillShape { rows: 64, waves: 1 };

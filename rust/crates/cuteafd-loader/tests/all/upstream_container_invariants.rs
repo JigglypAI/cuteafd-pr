@@ -32,11 +32,7 @@ use std::io::Write;
 use std::path::Path;
 
 use cuteafd_core::{DType, ModelFacts, TensorCatalog, TensorInfo, TensorRole};
-use cuteafd_loader::{
-    load_tensor_bytes, load_tensor_rows, read_safetensors_metadata, read_tensor_bytes_into,
-    read_tensor_row_window_into, NativeDeepseekV4AttentionTensorFamily,
-    NativeDeepseekV4AttentionTensorSpec,
-};
+use cuteafd_loader_io::{load_tensor_bytes, load_tensor_rows, read_safetensors_metadata, read_tensor_bytes_into, read_tensor_row_window_into, NativeDeepseekV4AttentionTensorFamily, NativeDeepseekV4AttentionTensorSpec};
 
 /// Write a minimal but valid single-file safetensors container.
 ///

@@ -8,7 +8,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{formats::scale_codes::{plane_bytes, Rows}, OfficialV41Catalog, V41ExpertSelection};
+use cuteafd_loader_io::{formats::scale_codes::plane_bytes, formats::scale_codes::Rows};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection};
 
 fn expected(catalog: &OfficialV41Catalog, selection: V41ExpertSelection) -> Result<[Vec<u8>; 2]> {
     use crate::shared::experts::rtx::dense::Rect;
@@ -74,7 +75,7 @@ fn installed_mount_scale_codes_equal_cpu_pack() -> Result<()> {
     let snapshot = snapshot().context("set CUTEAFD_PUSH_V41")?;
     let library = library()?;
     library.cuda_set_device(0)?;
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     ensure!(catalog.mxfp4_scale_codes() && catalog.nvfp4().is_none(), "requires native V4.1");
     for layer in [ExpertLayer::BackboneTp2 { layer: 3, rank: 0 },
         ExpertLayer::BackboneTp2 { layer: 3, rank: 1 },
@@ -92,12 +93,12 @@ fn installed_mount_scale_codes_equal_cpu_pack() -> Result<()> {
 fn installed_pushed_scale_codes_equal_cpu_pack() -> Result<()> {
     use crate::shared::{experts::rtx::dense::{testing::FakeRank},
         memory::{push_consumer, push_native::ScalePlan}};
-    use cuteafd_loader::push_load::{builder::Builder, native::NativePlanes};
+    use cuteafd_loader_placement::{push_load::builder::Builder, push_load::native::NativePlanes};
     let snapshot = snapshot().context("set CUTEAFD_PUSH_V41")?;
     let library = library()?;
     library.cuda_set_device(0)?;
     let device = Device { library: &library, id: 0 };
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     ensure!(catalog.mxfp4_scale_codes() && catalog.nvfp4().is_none(), "requires native V4.1");
     for world in [1, 2, 3, 4, 6] {
         let rank = world - 1;
@@ -149,7 +150,7 @@ fn installed_coordinator_tp2_scale_codes_equal_cpu_pack() -> Result<()> {
     let library = library()?;
     library.cuda_set_device(0)?;
     let device = Device { library: &library, id: 0 };
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     ensure!(catalog.mxfp4_scale_codes() && catalog.nvfp4().is_none(), "requires native V4.1");
     let tensor = catalog.tensor("layers.3.ffn.experts.0.w1.scale")?;
     let rect = Rect { name: tensor.metadata.name.clone(), path: snapshot.join(&tensor.shard),
@@ -202,7 +203,7 @@ fn installed_recorded_dspark_scale_codes_equal_cpu_pack() -> Result<()> {
     let library = library()?;
     library.cuda_set_device(0)?;
     let device = Device { library: &library, id: 0 };
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     for stage in 0..3 {
         let layer = ExpertLayer::Dspark { stage };
         let budget = ExpertWeights::plan(&library, &catalog, layer)?;

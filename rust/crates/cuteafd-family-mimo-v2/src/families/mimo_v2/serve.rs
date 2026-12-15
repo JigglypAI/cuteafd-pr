@@ -85,10 +85,10 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub api: crate::shared::api::ApiArgs,
     /// Resolved global vision policy, assigned before dispatch.
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Off)]
-    pub vision: cuteafd_loader::plan::MediaMode,
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Off)]
-    pub audio: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Off)]
+    pub vision: cuteafd_loader_plan::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Off)]
+    pub audio: cuteafd_loader_plan::plan::MediaMode,
     /// Host embedding-cache quota; default min(8 GiB, 5% RAM).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub media_cache_bytes: Option<u64>,
@@ -249,7 +249,7 @@ type VisionReady = Option<(Option<Arc<cuteafd_api::openai::media::MediaPreparer>
 
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
-    draft: Policy, prefix: PrefixArgs, vision: cuteafd_loader::plan::MediaMode, audio: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>, remote_audio: Option<super::media::RemoteAudio>,
+    draft: Policy, prefix: PrefixArgs, vision: cuteafd_loader_plan::plan::MediaMode, audio: cuteafd_loader_plan::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>, remote_audio: Option<super::media::RemoteAudio>,
     mut layout: console::Layout, console_text: bool,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
     let opened = match open(&args) {
@@ -274,7 +274,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
     let mut ready = Some(ready);
     let result = opened.with_engine_reserved_media(&args, Some((&prefix, max_sequences)), media_push.records(),
-        cuteafd_loader::families::mimo_v2::MimoPrefillOutput::LastRow, |engine, host_config| {
+        cuteafd_loader_mimo_v2::families::mimo_v2::MimoPrefillOutput::LastRow, |engine, host_config| {
         layout.speculator = engine.drafter.as_ref().map(|draft| ("DFlash", draft.cfg.drafts()))
             .or_else(|| engine.mtp.as_ref().map(|mtp| ("MTP", mtp.stages.len())))
             .map(|(name, native)| console::Speculator { name: name.into(), positions: native,
@@ -366,7 +366,7 @@ struct Active<'a> {
     capacity: usize,
     lease: Lease,
     next: u32,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     generated: usize,
     buffered: usize,
     started: Instant,
@@ -562,7 +562,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
     let mut free_rings: Vec<i32> = (0..engine.rings as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, QwenEncoding::from_snapshot(snapshot)?.tokens().eos.clone());
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
     let mut active: Vec<Active<'_>> = Vec::new();
     // Decoding requests waiting for KV pages: they keep their ring, slot and pages, skip rounds.
     let mut stalled: Vec<Active<'_>> = Vec::new();
@@ -944,7 +944,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         history: p.tokens,
                         keyed_history: p.keys.tokens().to_vec(),
                         media: p.media,
-                        decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?,
+                        decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?,
                         job: p.job, constraint: p.constraint, placement: p.placement, draft_from, turn: None,
                         capacity: p.capacity, lease: p.lease, next: 0, generated: 0, buffered: 0, started: Instant::now(),
                         ticket: p.ticket,

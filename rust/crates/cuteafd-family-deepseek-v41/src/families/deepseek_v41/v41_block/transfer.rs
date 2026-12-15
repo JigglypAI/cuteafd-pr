@@ -73,7 +73,7 @@ mod tests {
             task::{Context as TaskContext, Poll, Waker},
         };
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
         let devices = [
@@ -196,11 +196,11 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let residual = Allocation::new(devices[0], 16 * 40960, crate::shared::memory::TEST)?;
         let pre = Allocation::new(devices[0], 16 * 16, crate::shared::memory::TEST)?;
-        let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
-        let modes = [0, 1].map(|gpu| cuteafd_loader::placement::LayerMode::Whole {
-            gpu, ffn: cuteafd_loader::placement::FfnMode::Owner,
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
+        let modes = [0, 1].map(|gpu| cuteafd_loader_placement::placement::LayerMode::Whole {
+            gpu, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
         });
-        let hops = cuteafd_loader::placement::plan_hops(&modes, &spec)?;
+        let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
         let mut transfer = DirectInputHop::new(devices[0], devices[1], spec)?;
         transfer.bind(&hops, spec)?;
         let addresses = blocks[1].inputs().map(|b| b.ptr);
@@ -376,8 +376,8 @@ mod tests {
             let gathered_weights = vec![0x38; rows * 24 * 256];
             let gathered_scales = vec![127; rows * 24 * 8];
             let mask: Vec<u8> = (0..rows).map(|i| (i % 2) as u8).collect();
-            let gathered = cuteafd_loader::EngramGatherView {
-                encoding: cuteafd_loader::EngramEncoding::Fp8, global_scale: 1.0,
+            let gathered = cuteafd_loader_placement::EngramGatherView {
+                encoding: cuteafd_loader_placement::EngramEncoding::Fp8, global_scale: 1.0,
                 weights: &gathered_weights,
                 scales: &gathered_scales,
                 text_mask: &mask,

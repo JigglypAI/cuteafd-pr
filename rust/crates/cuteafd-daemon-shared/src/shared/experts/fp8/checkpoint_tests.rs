@@ -2,7 +2,7 @@
 use super::*;
 use crate::shared::{decode_graph::{fatal_drain, GraphOwner}, memory::LoadStream};
 use cuteafd_core::FfnActivation;
-use cuteafd_loader::RoutedExpertShape;
+use cuteafd_loader_io::RoutedExpertShape;
 
 fn bf16(x: f32) -> f32 {
     let bits = u64::from(x.to_bits());

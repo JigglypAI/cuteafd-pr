@@ -6,7 +6,7 @@ use super::draft;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::{programs::{ProgramCapacities, Programs}, NativeLibrary};
-use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::records::DraftKv, families::kimi_k3::records::KvFormats};
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashMap}, path::Path};
 

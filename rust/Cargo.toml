@@ -25,6 +25,25 @@ members = [
   "crates/cuteafd-family-qwen4",
   "crates/cuteafd-family-step5",
   "crates/cuteafd-ffi",
+  "crates/cuteafd-loader-io",
+  "crates/cuteafd-loader-placement",
+  "crates/cuteafd-loader-plan",
+  "crates/cuteafd-loader-qwen4",
+  "crates/cuteafd-loader-deepseek",
+  "crates/cuteafd-loader-hy4",
+  "crates/cuteafd-loader-glm5",
+  "crates/cuteafd-loader-kimi-k3",
+  "crates/cuteafd-loader-inkling2",
+  "crates/cuteafd-loader-ergo",
+  "crates/cuteafd-loader-step5",
+  "crates/cuteafd-loader-mimo-v2",
+  "crates/cuteafd-loader-glm5-flash",
+  "crates/cuteafd-loader-minimax-m3",
+  "crates/cuteafd-loader-ernie55-flash",
+  "crates/cuteafd-loader-muse-spark",
+  "crates/cuteafd-loader-qwen3-5",
+  "crates/cuteafd-loader-ling3",
+  "crates/cuteafd-loader-lfm3",
   "crates/cuteafd-loader",
   "crates/cuteafd-transport",
   "crates/cuteafd-hostcache",
@@ -74,6 +93,63 @@ debug = "line-tables-only"
 # Setting this under [profile.dev.package."*"] lets [profile.test] inherit the exact same
 # external-crate artifacts while sharing them with `cargo build` / `cargo check`.
 [profile.dev.package."*"]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-io]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-placement]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-plan]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-qwen4]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-deepseek]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-hy4]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-glm5]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-kimi-k3]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-inkling2]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-ergo]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-step5]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-mimo-v2]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-glm5-flash]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-minimax-m3]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-ernie55-flash]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-muse-spark]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-qwen3-5]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-ling3]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-lfm3]
 opt-level = 2
 
 [profile.test.package.cuteafd-loader]

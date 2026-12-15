@@ -1,14 +1,14 @@
 //! Predictor input and independent cache coordinates; no scheduler frontier advances here.
 use crate::shared::memory::weight_arena::DeviceWeightArena;
 use super::{weights::load_operand, scratch::{Arena, CompactKv, Plane}};
-use cuteafd_loader::plan::families::step5::native;
+use cuteafd_loader_step5::plan::families::step5::native;
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
 use cuteafd_ffi::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer};
-use cuteafd_loader::plan::{checkpoint::Checkpoint,
-    families::step5::{Config, coordinator::{RankWeightLayout, WeightOperand}}};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand};
 use std::rc::Rc;
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -48,7 +48,7 @@ pub(super) struct InputPlan {
 }
 impl InputPlan {
     pub(super) fn prepare(programs: &Programs<'_>, checkpoint: &Checkpoint,
-        stage: usize, rows: usize, contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract) -> Result<Self> {
+        stage: usize, rows: usize, contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract) -> Result<Self> {
         let layout = RankWeightLayout::mtp_stage_from_contract(checkpoint, contract, stage)?;
         let cfg = Config::parse(checkpoint)?;
         let prefix = format!("model.layers.{}.", cfg.layers + stage);
@@ -74,7 +74,7 @@ impl InputPlan {
         let native_bytes = match &native {
             Some(name)=>layout.projection_bytes(name).unwrap().checked_add(
                 if layout.native_operand(name).is_some_and(|owner|owner.fp8()) {256}
-                else {cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new(2*H,H,rows)?.packed_bytes()? as u64})
+                else {cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::new(2*H,H,rows)?.packed_bytes()? as u64})
                 .context("Step-5 nativeEHoverflow")?,
             None => 0,
         };
@@ -583,7 +583,7 @@ impl<'a> StageOwner<'a> {
         checkpoint: &'a Checkpoint, stage: usize, rows: usize, sequences: usize,
         rope: Rc<super::rope::TargetTables<'a>>, available: u64, reservations: &[u64],
         arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: impl Into<GqaPlaneServingLayout>,
-        contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
+        contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract,
         weight_arena: &DeviceWeightArena<'a>) -> Result<Self> {
         let kv_format = kv_format.into();
         ensure!(!matches!(kv_format, GqaPlaneServingLayout::I4 | GqaPlaneServingLayout::I8I4),
@@ -643,9 +643,9 @@ impl<'a> StageOwner<'a> {
         &self,
         cache: &'c super::cache::CacheRank<'a>,
     ) -> Result<(
-        &'c cuteafd_loader::serving_capacity::step5::SlidingState,
-        cuteafd_loader::serving_capacity::step5::ByteSpan,
-        cuteafd_loader::serving_capacity::step5::ByteSpan,
+        &'c cuteafd_loader_step5::serving_capacity::step5::SlidingState,
+        cuteafd_loader_step5::serving_capacity::step5::ByteSpan,
+        cuteafd_loader_step5::serving_capacity::step5::ByteSpan,
     )> {
         ensure!(cache.stream.device.id == self.stream.device.id
             && std::ptr::eq(cache.stream.device.library, self.stream.device.library),
@@ -1599,7 +1599,7 @@ impl<'a> Runtime<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn load(contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
+    pub(super) fn load(contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract,
         rope: Rc<super::rope::TargetTables<'a>>, arena: &Arena<'a>, stream: Rc<Stream<'a>>,
         programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cache: &super::cache::CacheRank<'a>, depth: usize, rows: usize,
@@ -1612,7 +1612,7 @@ impl<'a> Runtime<'a> {
             .mtp_arena(cache.stream.device.id)?;
         let immutable = RankWeightLayout::mtp_weight_charge(checkpoint, contract, depth)?;
         let bytes = packed.bytes() as u64;
-        let tail = cuteafd_loader::placement::planner::allocation_granularity_forecast(&[bytes])?;
+        let tail = cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(&[bytes])?;
         ensure!(immutable == bytes.checked_add(tail).context("Step-5 predictor backing overflow")?,
             "Step-5 predictor arena differs from its admitted charge");
         let total = reservations.iter().try_fold(immutable, |n, bytes| n.checked_add(*bytes))
@@ -1975,7 +1975,7 @@ mod tests {
     fn retained_predictor_chain_matches_per_stage_drains_byte_exact() -> Result<()> {
         use super::super::{cache::CacheRank, rope::TargetTables};
         use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
-        use cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract;
+        use cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract;
         // SAFETY: this explicit GPU test selects the sealed slot's native ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = crate::shared::memory::device::cache_test_device(&library)?;
@@ -1984,7 +1984,7 @@ mod tests {
         let cfg = Config::parse(&checkpoint)?;
         let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
-        let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
+        let layout = cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
         let mut cache = CacheRank::new(device, layout.clone(), 0, 1, 2, 1, usize::MAX)?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let rope = Rc::new(TargetTables::load(device, &programs, &contract, "step5_", u64::MAX, &[])?);
@@ -2063,7 +2063,7 @@ mod tests {
     fn native_predictors_match_reference_replay_and_fresh_prefix() -> Result<()> {
         use sha2::{Digest, Sha256};
         use super::super::{cache::CacheRank, rope::TargetTables};
-        use cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract;
+        use cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract;
         let root = std::path::PathBuf::from(std::env::var("CUTEAFD_STEP5_MTP_FIXTURE_DIR")?);
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json"))?)?;
         ensure!(manifest["schema"] == 1 && manifest["seed"] == 274
@@ -2080,7 +2080,7 @@ mod tests {
         let cfg = Config::parse(&checkpoint)?;
         let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
-        let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
+        let layout = cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
         let mut cache = CacheRank::new(device, layout.clone(), 0, 1, 2, 1, usize::MAX)?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let rope = Rc::new(TargetTables::load(device, &programs, &contract, "step5_", u64::MAX, &[])?);
@@ -2283,7 +2283,7 @@ mod tests {
                     assert_eq!(c.global[0], (base + stage as u64 + 1) as i64);
                     assert_eq!(c.end, base + rows as u64);
                     assert!(c.table.len() * 4 <=
-                        cuteafd_loader::plan::families::step5::native::mtp_metadata_planes(rows)?[3]);
+                        cuteafd_loader_step5::plan::families::step5::native::mtp_metadata_planes(rows)?[3]);
                     let shift = base - c.local[0] as u64;
                     for row in [0, rows / 2, rows - 1] {
                         let query = base + row as u64;
@@ -2599,7 +2599,7 @@ mod tests {
     fn multi_sequence_draft_wave_matches_serial_drains_byte_exact() -> Result<()> {
         use super::super::{cache::CacheRank, rope::TargetTables};
         use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
-        use cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract;
+        use cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract;
         // SAFETY: this explicit GPU test selects the sealed slot's native ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = crate::shared::memory::device::cache_test_device(&library)?;
@@ -2637,7 +2637,7 @@ mod tests {
         };
 
         for kv_format in formats {
-            let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(
+            let layout = cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout::new(
                 &cfg, 1, 1024, 3, 64, 64, kv_format,
             )?;
             // Two disjoint sequence slot groups: [0..count) for the hand-drained

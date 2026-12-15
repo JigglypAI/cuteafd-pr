@@ -45,7 +45,7 @@ fn check_version(actual: u64, expected: u32) -> Result<()> {
 pub struct WorkerIdentity {
     checkpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<cuteafd_loader::plan::checkpoint::identity::ManifestIdentity>,
+    manifest: Option<cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pmul1x: Option<Pmul1xSource>,
     geometry: [u32; 5],
@@ -74,21 +74,21 @@ impl WorkerIdentity {
 
     pub fn from_snapshot_manifest(snapshot: &Path, geometry: cuteafd_core::ExpertGeometry,
         selected: crate::expert::SparkWorld, manifest: Option<&str>) -> Result<Self> {
-        Self::from_view(&cuteafd_loader::plan::checkpoint::CheckpointView::select_with_manifest(snapshot,
-            cuteafd_loader::plan::checkpoint::CoreView::Original, manifest)?, geometry, selected, manifest)
+        Self::from_view(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_manifest(snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original, manifest)?, geometry, selected, manifest)
     }
 
-    pub fn from_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         geometry: cuteafd_core::ExpertGeometry, selected: crate::expert::SparkWorld,
         manifest: Option<&str>) -> Result<Self> {
         Self::from_view_programs(view, geometry, selected, manifest, None)
     }
 
-    pub fn from_view_programs(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn from_view_programs(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         geometry: cuteafd_core::ExpertGeometry, selected: crate::expert::SparkWorld,
         manifest: Option<&str>, programs: Option<&cuteafd_ffi::pmul1x::RolePrograms>) -> Result<Self> {
         let world = selected.topology().world_size();
-        let identity = cuteafd_loader::plan::checkpoint::identity::CheckpointIdentity::from_view(view, manifest)?;
+        let identity = cuteafd_loader_placement::plan::checkpoint::identity::CheckpointIdentity::from_view(view, manifest)?;
         let pmul1x = match (identity.pmul1x_sha256, programs) {
             (Some(sha256), Some(programs)) if programs.role() == cuteafd_ffi::pmul1x::Role::Spark => {
                 Some(Pmul1xSource {
@@ -1742,7 +1742,7 @@ impl PendingModelAdmission {
     /// `coordinator` are in-process coordinator-GPU ranks (loopback streams under
     /// the same protocol), appended after the Spark ranks of the same group.
     pub fn push_weights(&mut self, coordinator: Vec<TcpStream>,
-        prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader::push_load::PushGroup>) -> Result<()> {
+        prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>) -> Result<()> {
         ensure!(self.selection.push_weights(), "push rendezvous was not admitted");
         let mut streams = self.streams.iter().map(TcpStream::try_clone).collect::<std::io::Result<Vec<_>>>()?;
         for stream in &coordinator { self.cancel.register(stream)?; }
@@ -1756,7 +1756,7 @@ impl PendingModelAdmission {
     /// `Weights`, or `Scales` pass) across the admitted Spark rank streams.
     pub fn push_host_arena_pass(
         &mut self,
-        prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader::push_load::PushGroup>,
+        prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>,
     ) -> Result<cuteafd_core::push_outcome::Outcome> {
         ensure!(
             self.selection
@@ -2343,7 +2343,7 @@ mod tests {
 
     #[test]
     fn exlr8_bootstrap_refuses_different_manifest_name_or_content() {
-        use cuteafd_loader::plan::checkpoint::identity::ManifestIdentity;
+        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
         let mut coordinator = identity();
         coordinator.manifest = Some(ManifestIdentity { name: "up1".into(), sha256: "a".repeat(64) });
         let selection = WorkerSelection::new(coordinator.clone(), &[13]).unwrap();
@@ -2366,7 +2366,7 @@ mod tests {
 
     #[test]
     fn exlr8_manifest_mismatch_rejects_control_handshake_without_publishing_seal() -> Result<()> {
-        use cuteafd_loader::plan::checkpoint::identity::ManifestIdentity;
+        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
         let mut coordinator = WorkerIdentity { world: 1, ..identity() };
         coordinator.manifest = Some(ManifestIdentity { name: "up1".into(), sha256: "a".repeat(64) });
         for content_mismatch in [false, true] {
@@ -2425,9 +2425,9 @@ mod tests {
     #[test]
     fn hf_indexed_glm_worker_bootstrap_identity_is_stable() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_snapshot(root.path(),
-            &cuteafd_loader::plan::testing::glm5_config(),
-            &[cuteafd_loader::plan::testing::t("model.norm.weight", "BF16", &[6144])], None);
+        cuteafd_loader_placement::plan::testing::write_snapshot(root.path(),
+            &cuteafd_loader_placement::plan::testing::glm5_config(),
+            &[cuteafd_loader_placement::plan::testing::t("model.norm.weight", "BF16", &[6144])], None);
         let geometry = cuteafd_core::ExpertGeometry::GLM5;
         let world = crate::expert::SparkWorld::canonical(1)?;
         let coordinator = WorkerIdentity::from_snapshot(root.path(), geometry, world)?;
@@ -2552,7 +2552,7 @@ mod tests {
     #[test]
     fn pmul1x_exlr8_v4_allows_manifest_and_enforces_manifest_identity() -> Result<()> {
         use cuteafd_core::expert_geometry::{Pmul1xCodec, Pmul1xWidth};
-        use cuteafd_loader::plan::checkpoint::identity::ManifestIdentity;
+        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
         let legacy = admission_selection();
         let source = "a".repeat(64);
         let program = "c".repeat(64);
@@ -2637,7 +2637,7 @@ mod tests {
     #[test]
     fn endpoint_ring_depth_contract_matches_planner_and_seals_each_endpoint() -> Result<()> {
         use cuteafd_core::{SparkEndpoint, SparkRings};
-        use cuteafd_loader::placement::SparkWorkingSet;
+        use cuteafd_loader_placement::placement::SparkWorkingSet;
         let mut selection = admission_selection();
         let model = selection.model.as_mut().unwrap();
         let endpoint = model.endpoints[0];
@@ -3719,7 +3719,7 @@ mod tests {
         for world in [7, 8] {
             let mut identity = identity();
             identity.world = world;
-            identity.manifest = Some(cuteafd_loader::plan::checkpoint::identity::ManifestIdentity {
+            identity.manifest = Some(cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity {
                 name: "up1".into(), sha256: "a".repeat(64),
             });
             let selection = WorkerSelection::new(identity.clone(), &[13, 14, 20])?;

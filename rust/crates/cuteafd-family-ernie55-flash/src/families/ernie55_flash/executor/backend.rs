@@ -18,7 +18,7 @@ use cuteafd_engine::{
     prefix::{PrefixCache, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::ernie55_flash::fit::Fit;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::Fit;
 use std::{cell::RefCell, path::Path};
 
 use super::dspark::Request as DraftRequest;
@@ -32,7 +32,7 @@ impl<'w,'a> Target<'_,'w,'a> {
     fn ranks(&self) -> &[super::RankExecutor<'w,'a>] {
         match self { Self::Pair(pair) => &pair.ranks, Self::Spark(spark) => std::slice::from_ref(&spark.rank) }
     }
-    fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+    fn selected_admission(&self) -> Option<(cuteafd_loader_placement::placement::SparkIntakeMode, bool)> {
         match self {
             Self::Pair(pair) => pair.remote.as_ref().and_then(|remote| remote.selected_admission()),
             Self::Spark(spark) => spark.selected_admission(),

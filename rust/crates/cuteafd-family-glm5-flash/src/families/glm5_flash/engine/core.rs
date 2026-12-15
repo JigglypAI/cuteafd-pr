@@ -3,12 +3,12 @@ use super::*;
 use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook, retain_partial},
     memory::{device::{Allocation, Device}, Tag}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, Bf16F32Add, F32Bf16Narrow};
-use cuteafd_loader::families::glm5_flash::core_admission::{CoreCharges, CoreRankLayout, CoreStageLayout, route_stage_names, fp8_projection_name, fp8_projection_prefix};
+use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
 use std::collections::BTreeMap;
 
 type Key = (usize, usize, usize, &'static str, usize);
 fn key(w: &CoreWeights<'_>) -> Key {
-    (w.shape[1], w.shape[0], if w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.bits)
+    (w.shape[1], w.shape[0], if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.bits)
 }
 fn rows(value: Scalar) -> Result<usize> {
     match value { Scalar::I32(n) if n > 0 => Ok(n as usize), _ => anyhow::bail!("Flash K6 positive row count") }
@@ -30,7 +30,7 @@ pub(super) fn stage_attention(layer: &GlmfLayer<'_>) -> bool {
 }
 fn native_attention(layer: &GlmfLayer<'_>) -> bool {
     layer.core.get("self_attn.o_proj").is_some_and(|w|
-        w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)
+        w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
         || layer.attention_share.split() && layer.attention_native.contains_key("self_attn.o_proj")
 }
 fn rank_order<T>(rank: usize, local: T, peer: T) -> (T, T) {
@@ -71,7 +71,7 @@ impl<'a> Rank<'a> {
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
             // FITQ_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
-            if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader::formats::exl3_storage::Exl3Codebook::Fitq {
+            if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 p.program.bind_a8(engine.programs)
                     .with_context(|| format!("FITQ_PREFILL=int8 for {k:?}; FITQ_PREFILL=exact keeps A16 prefill"))?;
             }
@@ -83,9 +83,9 @@ impl<'a> Rank<'a> {
             };
             let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
-            let mut actual: Option<cuteafd_loader::formats::trellis_core::ProjectionScratchLayout> = None;
+            let mut actual: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
             for weights in layers.iter().flat_map(|l| l.core.values()) {
-                use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
+                use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
                 // The prefill slot carries the bound A8 programs' capacity scratch (decode never
                 // does) and never runs their exact core; any slot that does run the exact core
@@ -103,7 +103,7 @@ impl<'a> Rank<'a> {
                 .allocate(device, crate::shared::memory::Tag::workspace("glmf/native-projection"))).transpose()?;
             let whole = engine.weights.layers.iter().chain(engine.peer.iter().flat_map(|p| p.layers.iter()))
                 .any(|l| l.attention == GlmNextAttention::Mla && !l.attention_share.split());
-            let owned = cuteafd_loader::families::glm5_flash::core_admission::owned_mla(
+            let owned = cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::owned_mla(
                 &engine.cfg, layers.len(), engine.ranks(), whole);
             let mut stage_bytes = 0;
             for name in route_stage_names(&engine.cfg, engine.ranks(), owned, index == 0, engine.decode_rows) {
@@ -241,14 +241,14 @@ impl<'a> GlmfEngine<'a> {
                 let suffix = self.exchange()?.slot_bytes().checked_sub(prefix).context("Flash K6 exchange prefix")?;
                 let rows = self.prefill_rows.max(self.decode_rows);
                 let expected_suffix = if admitted.ranks.iter().flat_map(|r| &r.body)
-                    .any(|w| w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)
+                    .any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
                     || self.weights.layers.iter().chain(self.peer.iter().flat_map(|p| p.layers.iter()))
-                        .any(|l| l.attention_native.values().any(|w| w.layout.ranks > 1 && w.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input)) {
+                        .any(|l| l.attention_native.values().any(|w| w.layout.ranks > 1 && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) {
                     rows * self.cfg.hidden * 2
                 } else { 0 };
                 ensure!(suffix == expected_suffix, "Flash K6 exchange slot suffix differs from admission");
                 let allocated = if suffix == 0 { 0 } else {
-                    cuteafd_loader::families::glm5_flash::core_admission::receive_suffix_bytes(
+                    cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::receive_suffix_bytes(
                         rows, self.cfg.hidden, self.prefill_waves, self.kda_output_shard)?
                 };
                 ensure!(layout.receive_suffix == allocated, "Flash K6 receive suffix differs from admission");
@@ -300,7 +300,7 @@ impl<'a> GlmfEngine<'a> {
         if let Some(weights) = layer.attention_native.get(name) {
             let [n,k] = weights.layout.shape;
             ensure!(input.bytes >= rows*k*2 && output.bytes >= rows*n*2, "Flash native projection operand extent");
-            let output = if plane == 0 && weights.layout.ranks > 1 && weights.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input {
+            let output = if plane == 0 && weights.layout.ranks > 1 && weights.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input {
                 ensure!(n == self.cfg.hidden, "Flash native retained projection extent");
                 let retained = w.core.as_ref().context("Flash native retained slot")?.retained[plane].buffer;
                 ensure!(retained.bytes >= retained_bytes(rows, self.cfg.hidden)?, "Flash native retained rows exceed slot");
@@ -362,7 +362,7 @@ impl<'a> GlmfEngine<'a> {
         // decode, verify and live graphs keep the exact route.
         let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
         self.on(rank, || {
-            if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
+            if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
                 ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
                 let bytes = retained_bytes(rows, self.cfg.hidden)?;
                 ensure!(bytes <= slot.retained[plane].buffer.bytes, "Flash K6 retained rows exceed slot");
@@ -658,7 +658,7 @@ mod tests {
         // Only FITQ_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
         // slot (index 1) alone charges their scratch.
         let new = source.split("fn new(engine: &GlmfEngine<'a>").nth(1).unwrap().split("fn slot(").next().unwrap();
-        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader::formats::exl3_storage::Exl3Codebook::Fitq {"));
+        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {"));
         assert!(new.contains("program.a8_scratch_bytes().filter(|_| index == 1)"));
     }
 
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn runtime_dense_core_selects_mul1_and_mcg_programs_by_weight_codebook() -> Result<()> {
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -959,7 +959,7 @@ mod tests {
             check_bucket_thresholds, resolve_decode_graph_buckets, zero_waste_row_buckets,
             DecodeGraphBuckets, LiveDecodeRequirements,
         };
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -1320,7 +1320,7 @@ mod tests {
             DecodeGraphBuckets, LiveDecodeRequirements,
         };
         use cuteafd_ffi::dense_trellis::{TrellisRoute, TRELLIS_LIVE_WIDE_ADMITTED};
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         assert!(TRELLIS_LIVE_WIDE_ADMITTED, "Phase 2 requires TRELLIS_LIVE_WIDE_ADMITTED == true");

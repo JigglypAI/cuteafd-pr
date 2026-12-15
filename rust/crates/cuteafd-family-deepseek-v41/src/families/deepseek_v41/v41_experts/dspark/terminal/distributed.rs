@@ -57,7 +57,7 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
     }
     pub fn capture_startup(&mut self, capacity: usize, maximum: usize) -> Result<()> {
         ensure!(self.pending.is_none() && self.ready.is_none(), "terminal startup requires idle owner");
-        let entries = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_drafts(crate::families::deepseek_v41::graph_policy::ranks(), 1, capacity, maximum);
+        let entries = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm_drafts(crate::families::deepseek_v41::graph_policy::ranks(), 1, capacity, maximum);
         let original = self.terminal.width();
         let recorded = (|| -> Result<()> {
             for entry in entries {
@@ -111,7 +111,7 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
         let width = terminal.width();
         let key = (width, mode, requests);
         if !self.graphs.contains(&key) && !crate::shared::decode_graph::census::eager("dspark") {
-            let pinned = cuteafd_loader::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), 1, requests, width);
+            let pinned = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), 1, requests, width);
             let Some(mut ticket) = self.graphs.cache_ticket(&key, pinned, None) else { return Ok(()); };
             let capture = device.run(|| unsafe {
                 ticket.capture_result(crate::shared::decode_graph::begin_capture(&device.library, terminal.stream.raw, &ticket))?;
@@ -244,7 +244,7 @@ mod tests {
     }
     fn check_terminal_width(width: usize) -> Result<()> {
         let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
         let shards = [devices[0].own(|| VocabularyShard::load(&lib, &catalog, 0..64640, 1 << 30, 16 << 20))?,

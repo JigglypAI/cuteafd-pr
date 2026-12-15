@@ -9,13 +9,8 @@ use cuteafd_ffi::{
     draft_projection::{self, ProjectionOutput},
     native_attention,
 };
-use cuteafd_loader::{
-    families::ernie55_flash::{
-        Ernie55FlashConfig,
-        projections::{LinearStorage, WeightPlan},
-    },
-    plan::checkpoint::{Checkpoint, CheckpointView, CoreView},
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::projections::LinearStorage, families::ernie55_flash::projections::WeightPlan};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum WeightFormat {
@@ -81,7 +76,7 @@ fn linked_catalog_admits_every_installed_target_view_and_rank() -> Result<()> {
         super::mla::check_all_programs(programs, rows, context, *sms)?;
         for ranks in [1, 2] {
             let query =
-                cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+                cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::hca_query_contract(ranks)?;
             query.validate(programs.spec_for_sms(&query.name, *sms)?, rows, context)?;
         }
         eprintln!(
@@ -98,7 +93,7 @@ fn linked_catalog_admits_every_installed_target_view_and_rank() -> Result<()> {
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
-            let plan = WeightPlan::target(&cfg, &checkpoint, rank, ranks, cuteafd_loader::placement::AttentionPlacement::Layers)?;
+            let plan = WeightPlan::target(&cfg, &checkpoint, rank, ranks, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
             let mut shapes = BTreeSet::new();
             for linear in plan.linears.values() {
                 let [n, k] = linear.shape;
@@ -109,7 +104,7 @@ fn linked_catalog_admits_every_installed_target_view_and_rank() -> Result<()> {
                         ensure!(
                             matches!(
                                 w.codebook,
-                                cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1
+                                cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                             ),
                             "ERNIE target core codebook"
                         );
@@ -173,10 +168,10 @@ fn linked_catalog_admits_every_installed_target_view_and_rank() -> Result<()> {
                     )?;
                 }
                 let query =
-                    cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+                    cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::hca_query_contract(ranks)?;
                 query.validate(programs.spec_for_sms(&query.name, *sms)?, rows, context)?;
-                for contract in cuteafd_loader::families::ernie55_flash::programs::mla_contracts(
-                    cuteafd_loader::families::ernie55_flash::KvFormats::DEFAULT.mla,
+                for contract in cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::mla_contracts(
+                    cuteafd_loader_ernie55_flash::families::ernie55_flash::KvFormats::DEFAULT.mla,
                     stride,
                 ) {
                     contract.validate(

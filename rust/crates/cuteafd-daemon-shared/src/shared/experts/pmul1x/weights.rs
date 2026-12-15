@@ -21,10 +21,7 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary,
     pmul1x::{Role, RolePrograms},
 };
-use cuteafd_loader::plan::exlr8::{
-    pmul1x::{HIDDEN, Pmul1xCatalog},
-    residency::pmul1x::{PmulRankData, PmulRankTables, UNIT_STAGING_BYTES},
-};
+use cuteafd_loader_placement::{plan::exlr8::pmul1x::HIDDEN, plan::exlr8::pmul1x::Pmul1xCatalog, plan::exlr8::residency::pmul1x::PmulRankData, plan::exlr8::residency::pmul1x::PmulRankTables, plan::exlr8::residency::pmul1x::UNIT_STAGING_BYTES};
 use std::{ops::Range, rc::Rc};
 
 pub fn arena_tag(role: Role) -> ArenaTag<arena_class::Immutable> {

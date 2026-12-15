@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::Context;
-use cuteafd_loader::plan::testing::exlr8::fixture;
+use cuteafd_loader_placement::plan::testing::exlr8::fixture;
 use std::{fs::File, os::unix::fs::FileExt};
 
 #[test]
@@ -35,7 +35,7 @@ fn mixed_rank_plans_land_mount_bytes_and_reject_changed_placement() -> Result<()
                         cursor += source.bytes;
                     }
                 }
-                let assignment = cuteafd_loader::placement::SparkAssignment {
+                let assignment = cuteafd_loader_placement::placement::SparkAssignment {
                     rank: rank as u32, resident_bytes: plan.layout.bytes() as u64,
                     slices: plan.placement.iter().map(|p| p.slice.clone()).collect(), io: Default::default(),
                 };
@@ -163,7 +163,7 @@ fn onboarded_tp2_destinations_join_the_exlr8_group_without_changing_residency() 
             let mut spark_entries = Vec::new();
             for rank in 0..sparks {
                 let plan = RankPlan::new(root.path(), "mixed", &[3], sparks, rank, usize::MAX)?;
-                assignments.push(cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
+                assignments.push(cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32,
                     resident_bytes: plan.layout.bytes() as u64,
                     slices: plan.placement.iter().map(|p| p.slice.clone()).collect(), io: Default::default() });
                 offers.push(Offer { rank, host: "fixture".into(), arena_bytes: plan.layout.logical_bytes() as u64,
@@ -236,10 +236,10 @@ fn onboarded_tp2_destinations_join_the_exlr8_group_without_changing_residency() 
     Ok(())
 }
 
-pub fn fixture_catalog(root: &Path) -> Result<cuteafd_loader::OfficialV41Catalog> {
+pub fn fixture_catalog(root: &Path) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
-    Ok(cuteafd_loader::OfficialV41Catalog::exlr8_transport_fixture(root,
-        cuteafd_loader::RoutedExpertShape {
+    Ok(cuteafd_loader_placement::OfficialV41Catalog::exlr8_transport_fixture(root,
+        cuteafd_loader_io::RoutedExpertShape {
             layers: config["num_hidden_layers"].as_u64().context("fixture layers")? as usize,
             first_layer: 3, experts: 2, topk: 1, hidden: 128, intermediate: 384,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped,

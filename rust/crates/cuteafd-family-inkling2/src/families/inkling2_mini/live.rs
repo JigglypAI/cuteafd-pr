@@ -33,7 +33,7 @@ use crate::shared::decode_graph::{check_bucket_thresholds, effective_zero_waste_
 use anyhow::Result;
 use cuteafd_core::GqaRowServingLayout as Kv;
 use cuteafd_ffi::LiveDecodeAbiRequirements;
-use cuteafd_loader::families::inkling2_mini::live_twins::{self, LIVE_DECODE_ROWS};
+use cuteafd_loader_inkling2::{families::inkling2_mini::live_twins, families::inkling2_mini::live_twins::LIVE_DECODE_ROWS};
 use std::collections::BTreeSet;
 
 /// Family name the shared resolver logs and errors with.
@@ -42,7 +42,7 @@ pub const FAMILY: &str = "inkling2_mini";
 /// Inkling 2 Mini bucketed decode graphs are bitwise `spec == decode`, lossless and keep
 /// fidelity on the inkling2-mini-1x-rtx card (#650), but decode slower at C1, so the default
 /// `auto` stays exact-row and `on` selects them.
-pub const QUALIFIED: bool = cuteafd_loader::serving_capacity::inkling2_mini_graphs::BUCKETS_QUALIFIED;
+pub const QUALIFIED: bool = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::BUCKETS_QUALIFIED;
 
 /// The drafter's mid-step entry taps run inside the monolithic graph on the native live
 /// narrow and row-copy kernels (the head, greedy selection and the drafter forward stay
@@ -198,8 +198,8 @@ pub fn expert_edges(capacities: &[usize], decode_rows: usize,
 mod tests {
     use super::*;
     use crate::shared::decode_graph::{zero_waste_row_bucket, zero_waste_row_buckets};
-    use cuteafd_loader::placement::graph_reserve::disabled;
-    use cuteafd_loader::serving_capacity::decode_graph_buckets::{twinned_manifest, without_program};
+    use cuteafd_loader_placement::placement::graph_reserve::disabled;
+    use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::twinned_manifest, serving_capacity::decode_graph_buckets::without_program};
 
     /// A package carrying every section program and its twin.
     fn package() -> serde_json::Value {
@@ -242,8 +242,8 @@ mod tests {
     /// the same packages: every twin installed, and not with any one of them absent.
     #[test]
     fn planner_and_startup_agree_on_every_partial_package() -> Result<()> {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
-        let planned = |manifest: &serde_json::Value| cuteafd_loader::families::inkling2::buckets_resolved(
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+        let planned = |manifest: &serde_json::Value| cuteafd_loader_inkling2::families::inkling2::buckets_resolved(
             true, BucketsMode::On, true, 64, Kv::I8, Kv::I8,
             || live_twins::proof(Some(manifest), Kv::I8, Kv::I8, 64));
         let full = package();
@@ -312,7 +312,7 @@ mod tests {
             for swa in [Kv::Bf16, Kv::I8, Kv::Fp8] {
                 for rows in [1, 17, 64, 65, 128] {
                     assert_eq!(ineligible(kv, swa, rows).is_empty(),
-                        cuteafd_loader::families::inkling2::buckets_eligible(kv, swa, rows), "{kv:?}/{swa:?}/{rows}");
+                        cuteafd_loader_inkling2::families::inkling2::buckets_eligible(kv, swa, rows), "{kv:?}/{swa:?}/{rows}");
                 }
             }
         }

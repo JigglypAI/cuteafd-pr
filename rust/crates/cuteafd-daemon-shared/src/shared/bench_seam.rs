@@ -7,7 +7,7 @@ use cuteafd_bench::report::Setting;
 use std::path::PathBuf;
 
 /// (family id, serve subcommand, golden subcommand). Kept in sync with
-/// `scripts/lib/family-keys.sh` and `cuteafd_loader::plan::family::registry`.
+/// `scripts/lib/family-keys.sh` and `cuteafd_loader::plan::family_registry::registry`.
 pub const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("deepseek_v41", "serve-native", Some("v41-golden")),
     ("deepseek_v4", "serve-dsv4", Some("dsv4-golden")),
@@ -39,8 +39,8 @@ pub struct MissingPlacementExecutor {
 
 pub fn placement_executor(
     family: &str,
-) -> std::result::Result<cuteafd_loader::placement::ExecutorModes, MissingPlacementExecutor> {
-    cuteafd_loader::placement::families::executor(family)
+) -> std::result::Result<cuteafd_loader_placement::placement::ExecutorModes, MissingPlacementExecutor> {
+    cuteafd_loader_placement::placement::executor_modes::executor(family)
         .ok_or_else(|| MissingPlacementExecutor { family: family.to_owned() })
 }
 
@@ -267,9 +267,9 @@ pub fn core_view(
     family: &str,
     sub: &ArgMatches,
     requested: &str,
-) -> Result<cuteafd_loader::placement::AttentionPlacement> {
+) -> Result<cuteafd_loader_placement::placement::AttentionPlacement> {
     let requested =
-        cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
+        cuteafd_loader_placement::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
     let executor = placement_executor(family)?;
     let peer = sub
         .try_get_one::<u32>("rtx_gpus")
@@ -283,7 +283,7 @@ pub fn core_view(
             .is_some();
     let ranks = if peer { 2 } else { 1 };
     if family == "ernie55_flash" {
-        return cuteafd_loader::families::ernie55_flash::fit::resolve_attention(requested, ranks);
+        return cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::resolve_attention(requested, ranks);
     }
     Ok(executor.check_attention(requested, ranks, peer)?)
 }

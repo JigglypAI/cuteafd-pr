@@ -17,7 +17,7 @@ pub struct Verify<'a>{
 }
 impl<'a> Verify<'a>{
  pub fn new(programs:&'a Programs<'a>,stream:Rc<Stream<'a>>,slots:usize,width:usize,decode_rows:usize)->Result<Self>{
-  let replay_rows=cuteafd_loader::families::inkling2::execution::replay_capacity(decode_rows);
+  let replay_rows=cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(decode_rows);
   let layout=Layout::contiguous_rows(slots,width,replay_rows)?;
   let commit=Commit::load(programs,layout)?;
   let mark_layout=MarkLayout::new(&[(stream.device.id,layout.history_bytes()?)])?;

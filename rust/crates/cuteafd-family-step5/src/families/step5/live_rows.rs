@@ -44,7 +44,7 @@ pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
 
 /// Widest Step-5 decode/verify step (`backend` scores `rows.min(64)`); wider
 /// steps keep exact-row keys.
-pub(super) const DECODE_ROWS: usize = cuteafd_loader::plan::families::step5::decode::DecodeCapacity::M64.rows();
+pub(super) const DECODE_ROWS: usize = cuteafd_loader_step5::plan::families::step5::decode::DecodeCapacity::M64.rows();
 
 /// Device bytes of the per-rank step header plane (16-byte `DecodeStepHeader`,
 /// floored to the staging region granularity).
@@ -145,7 +145,7 @@ pub(super) fn missing_abi(library: &cuteafd_ffi::NativeLibrary) -> Vec<String> {
 /// falls back to exact-row graphs instead of failing.
 pub(super) fn resolve(requested: DecodeGraphBuckets, qualified: bool, use_graphs: bool, max_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements, thresholds: &[ProjectionThreshold]) -> Result<bool> {
-    let capacity = cuteafd_loader::plan::families::step5::decode::DecodeCapacity::for_rows(max_rows)?;
+    let capacity = cuteafd_loader_step5::plan::families::step5::decode::DecodeCapacity::for_rows(max_rows)?;
     if !capacity.qualified_buckets() {
         ensure!(requested != DecodeGraphBuckets::On,
             "Step-5 wide decode graph buckets are unqualified; use exact-row graphs");

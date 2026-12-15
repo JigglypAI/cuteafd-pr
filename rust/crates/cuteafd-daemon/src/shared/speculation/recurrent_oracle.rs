@@ -9,10 +9,8 @@ use crate::shared::memory::{
 };
 use anyhow::{Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::{
-    formats::block_dspark::recurrent::{loading::RecurrentSource, runtime::RecurrentRuntimeLayout},
-    plan::checkpoint::{Checkpoint, CheckpointView, CoreView},
-};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
+use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout};
 use std::rc::Rc;
 
 /// Real target head weights, all nine stages of the unchanged recurrent token
@@ -23,7 +21,7 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     use crate::shared::speculation::recurrent_head::HeadStage;
     use crate::{families::inkling2::{layers::Kernels, weights::{ProjectionWeight, TargetWeights}},
         shared::memory::device::Event};
-    use cuteafd_loader::{families::inkling2::{Inkling2Config, weight_layout::{CoordinatorWeights, HEAD}}};
+    use cuteafd_loader_inkling2::{families::inkling2::Inkling2Config, families::inkling2::weight_layout::CoordinatorWeights, families::inkling2::weight_layout::HEAD};
     use cuteafd_core::GqaRowServingLayout;
 
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);

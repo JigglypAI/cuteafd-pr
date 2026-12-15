@@ -36,7 +36,7 @@ pub struct Target {
 /// A scale source already read into bounded pinned staging, and its admitted
 /// final coded plane. Gate/up sources have distinct tensor names and row bases.
 pub struct ScaleCodeTarget<'a> {
-    pub source: cuteafd_loader::formats::scale_codes::Rows<'a>,
+    pub source: cuteafd_loader_io::formats::scale_codes::Rows<'a>,
     pub destination: CuteafdDeviceBuffer,
     pub stored_rows: usize,
     pub start_row: usize,
@@ -198,7 +198,7 @@ impl<'a> LoadKernels<'a> {
     /// The stream always drains before the job table/source can be reused.
     pub fn scale_codes_from(&mut self, targets: &[ScaleCodeTarget<'_>], stream: *mut c_void) -> Result<()> {
         use cuteafd_ffi::V41ScaleCodeJob;
-        use cuteafd_loader::formats::scale_codes::{plane_bytes, ScaleCodeError};
+        use cuteafd_loader_io::{formats::scale_codes::plane_bytes, formats::scale_codes::ScaleCodeError};
         ensure!(!targets.is_empty(), "no scale-code source rectangles");
         let bytes = scale_code_table_bytes(targets.len())?;
         Self::grow(self.library, &mut self.tables, bytes, "staging/scale-code-jobs", self.push_device)?;

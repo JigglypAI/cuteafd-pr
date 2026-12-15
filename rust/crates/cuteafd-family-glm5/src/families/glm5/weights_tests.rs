@@ -13,7 +13,7 @@ use std::os::unix::fs::FileExt;
 #[test]
 fn query_head_vectors_plan_contiguous_push_slices_tp1_tp2_tp4() -> Result<()> {
     use crate::shared::experts::rtx::dense::append;
-    use cuteafd_loader::push_load::builder::Builder;
+    use cuteafd_loader_placement::push_load::builder::Builder;
     let root = tempfile::tempdir()?;
     let mut config = fixture::glm5_config();
     config["n_routed_experts"] = serde_json::json!(1);
@@ -22,7 +22,7 @@ fn query_head_vectors_plan_contiguous_push_slices_tp1_tp2_tp4() -> Result<()> {
     let names = ["model.layers.0.self_attn.query_scale_s", "model.layers.0.self_attn.query_scale_b"];
     tensors.extend(names.iter().map(|name| fixture::t(*name, "BF16", &[64])));
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     for name in names {
         let tensor = catalog.tensor(name)?;
         let expected: Vec<_> = (0..128).map(|i| i as u8).collect();
@@ -66,7 +66,7 @@ fn tp2_peer_router_names_match_installed_checkpoint_headers() -> Result<()> {
             for (operand, name) in names {
                 let shard = index["weight_map"][&name].as_str().with_context(|| format!("missing peer router {name}"))?;
                 if !headers.contains_key(shard) {
-                    headers.insert(shard.to_owned(), cuteafd_loader::read_safetensors_metadata(&snapshot.join(shard))?);
+                    headers.insert(shard.to_owned(), cuteafd_loader_io::read_safetensors_metadata(&snapshot.join(shard))?);
                 }
                 let tensor = headers[shard].iter().find(|t| t.name == name).with_context(|| format!("missing header {name}"))?;
                 assert_eq!(tensor.shape, if operand == "gate" { vec![cfg.experts, cfg.hidden] } else { vec![cfg.experts] });
@@ -84,7 +84,7 @@ fn attention_residency_does_not_depend_on_optional_operand_names() {
             let resident = owner.is_none_or(|owner| usize::from(owner) == rank);
             let layer = GlmLayer {
                 dense: false, full_indexer: false,
-                mlp_numerics: cuteafd_loader::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
+                mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
                 split: true, attention_split: owner.is_none(), attention_owner: owner,
                 attention_resident: resident, operands: HashMap::new(), native: HashMap::new(),
                 core: Default::default(), native_projections: HashMap::new(), attention_native: Default::default(),
@@ -115,7 +115,7 @@ fn attention_residency_matches_installed_variant_checkpoint_headers() -> Result<
             let name = cfg.weight(layer, Op::KvB).context("resident attention KV-B")?;
             let shard = index["weight_map"][&name].as_str().with_context(|| format!("missing attention {name}"))?;
             if !headers.contains_key(shard) {
-                headers.insert(shard.to_owned(), cuteafd_loader::read_safetensors_metadata(&snapshot.join(shard))?);
+                headers.insert(shard.to_owned(), cuteafd_loader_io::read_safetensors_metadata(&snapshot.join(shard))?);
             }
             let tensor = headers[shard].iter().find(|t| t.name == name).with_context(|| format!("missing header {name}"))?;
             assert_eq!(tensor.shape, vec![cfg.heads * (cfg.nope_dim(layer) + cfg.v_head_dim), cfg.kv_lora_rank],
@@ -128,7 +128,7 @@ fn attention_residency_matches_installed_variant_checkpoint_headers() -> Result<
 /// Deterministic, finite payloads: FP32 grids are positive normals, BF16 and
 /// E4M3 bytes vary with the tensor and position.
 fn fill(root: &std::path::Path) -> Result<()> {
-    let catalog = cuteafd_loader::read_expert_catalog(root)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root, cuteafd_loader_glm5::FAMILIES)?;
     for tensor in catalog.tensors() {
         let meta = &tensor.metadata;
         let seed = Sha256::digest(meta.name.as_bytes());
@@ -173,9 +173,10 @@ fn digests(library: &NativeLibrary, layers: &[Vec<GlmLayer<'_>>], norm: &DeviceA
 
 fn golden_inventory<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     cfg: &GlmDsaConfig) -> Result<(std::rc::Rc<std::collections::BTreeMap<i32,
-        crate::shared::memory::weight_arena::DeviceWeightArena<'a>>>, cuteafd_loader::shared::dense_read::MountLoad)> {
-    use cuteafd_loader::placement::{families::glm5::weights::WeightInventory, planner::EmbeddingHome};
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(catalog.snapshot())?;
+        crate::shared::memory::weight_arena::DeviceWeightArena<'a>>>, cuteafd_loader_placement::shared::dense_read::MountLoad)> {
+    use cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory;
+    use cuteafd_loader_placement::placement::planner::EmbeddingHome;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(catalog.snapshot())?;
     let inventory = WeightInventory::from_checkpoint(&checkpoint, 2, cfg.layers, None, false, false,
         EmbeddingHome::Device(0))?;
     let layouts = inventory.coordinator_arenas()?;
@@ -198,8 +199,8 @@ fn head_split_operands_match_the_mount_golden() -> Result<()> {
         fixture::fp8(&name.replace(".experts.0.", &format!(".experts.{expert}.")), n, k, None)).collect());
     fixture::write_snapshot(root.path(), &fixture::glm5_config(), &tensors, None);
     fill(root.path())?;
-    let mut catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-    catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+    let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
+    cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
     let cfg = GlmDsaConfig::read(root.path())?;
     let stream = std::ptr::null_mut();
     let (arenas, mount) = golden_inventory(&library, &catalog, &cfg)?;
@@ -234,8 +235,8 @@ fn pushed_head_split_operands_match_the_mount_golden() -> Result<()> {
         fixture::fp8(&name.replace(".experts.0.", &format!(".experts.{expert}.")), n, k, None)).collect());
     fixture::write_snapshot(root.path(), &fixture::glm5_config(), &tensors, None);
     fill(root.path())?;
-    let mut catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-    catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+    let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
+    cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
     let cfg = GlmDsaConfig::read(root.path())?;
     let stream = std::ptr::null_mut();
     let sink = std::rc::Rc::new(super::landing::PushSink::default());
@@ -312,7 +313,7 @@ fn exlr8_prefetch_enumerates_each_resident_encoding_in_read_order() {
                 .collect::<Vec<Range>>();
             // Reverse insertion cannot change read order, unlike HashMap iteration.
             let resident = components.iter().zip(&expected).rev().map(|(component, &range)|
-                (cuteafd_loader::plan::exlr8::dense::requests::key("q_a", component), range)).collect::<HashMap<_, _>>();
+                (cuteafd_loader_placement::plan::exlr8::dense::requests::key("q_a", component), range)).collect::<HashMap<_, _>>();
             let actual = native_projection_ranges("q_a", |key| resident.get(key).copied());
             assert_eq!(actual, expected);
             assert_eq!(crate::shared::l2_prefetch::prefix(&actual, 1 << 19),

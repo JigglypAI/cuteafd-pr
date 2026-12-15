@@ -1,11 +1,11 @@
 //! Qwen's header-only, biased LayerNorm/GELU tower plan.
 use super::*;
-use cuteafd_loader::placement::families::qwen4::encoder;
+use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
 
 impl TowerSpec {
     #[cfg(any(test, feature = "test-support"))]
     pub fn qwen(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         Self::qwen_from_config(snapshot, &cfg, max_tokens)
     }
 
@@ -39,7 +39,7 @@ impl TowerSpec {
             || cfg["text_config"]["hc_count"] != 4
             || v["hidden_act"] != "gelu_pytorch_tanh"
             || !v["deepstack_visual_indexes"].as_array().is_some_and(Vec::is_empty)
-            || !(1..=cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS).contains(&max_tokens)
+            || !(1..=cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS).contains(&max_tokens)
         {
             return Err(VisionError::Unsupported("Qwen tower config/merger geometry or image capacity".into()));
         }
@@ -181,7 +181,7 @@ mod tests {
         super::super::constants::assert_original_table(&spec);
         super::super::tests::assert_ctypes_spec(dir.path(), "qwen4", &spec);
         super::super::push::tests::assert_vision_plan(dir.path(), &spec);
-        assert_eq!(spec.image_family(), cuteafd_loader::media::ImageFamily::Qwen);
+        assert_eq!(spec.image_family(), cuteafd_loader_io::media::ImageFamily::Qwen);
         assert_eq!(spec.reads.len(), 333);
         assert_eq!(spec.native.head_dim, 72);
         assert_eq!(spec.native.max_tokens, 1024);
@@ -202,7 +202,7 @@ mod tests {
         assert!(spec.reads.iter().all(|r| r.destination % 256 == 0));
         assert!(TowerSpec::qwen(dir.path(), 4097).is_err());
         let p = dir.path().join("config.json");
-        let mut cfg: serde_json::Value = cuteafd_loader::read_json_file(&p).unwrap();
+        let mut cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&p).unwrap();
         cfg["vision_config"]["intermediate_size"] = 4305.into();
         std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(TowerSpec::qwen(dir.path(), 1024).unwrap_err().to_string().contains("intermediate_size"));
@@ -212,7 +212,7 @@ mod tests {
         for (kind, width) in [("qwen4_exp", 2560), ("qwen4_moe", 2048)] {
             let dir = snapshot(kind, width);
             let path = dir.path().join("config.json");
-            let mut cfg: serde_json::Value = cuteafd_loader::read_json_file(&path).unwrap();
+            let mut cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&path).unwrap();
             for channels in [serde_json::json!(1), serde_json::json!(4), serde_json::json!("3"), serde_json::Value::Null] {
                 cfg["vision_config"]["in_channels"] = channels;
                 std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(spec.native.output_width, 2048);
         assert_eq!(spec.reads.len(), 333);
         let p = dir.path().join("config.json");
-        let mut cfg: serde_json::Value = cuteafd_loader::read_json_file(&p).unwrap();
+        let mut cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&p).unwrap();
         cfg["text_config"]["hidden_size"] = 2560.into();
         std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(TowerSpec::from_snapshot(dir.path(), 1024).is_err());
@@ -251,7 +251,7 @@ mod tests {
     fn qwen_rejects_unknown_shards_and_inconsistent_norm_shape() {
         let dir = snapshot("qwen4_exp", 2560);
         let p = dir.path().join("model.safetensors.index.json");
-        let mut index: serde_json::Value = cuteafd_loader::read_json_file(&p).unwrap();
+        let mut index: serde_json::Value = cuteafd_loader_io::read_json_file(&p).unwrap();
         index["weight_map"]["model.visual.extra.weight"] = "../outside.safetensors".into();
         std::fs::write(&p, serde_json::to_vec(&index).unwrap()).unwrap();
         assert!(TowerSpec::qwen(dir.path(), 1).unwrap_err().to_string().contains("shard path"));

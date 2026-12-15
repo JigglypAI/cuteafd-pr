@@ -8,20 +8,21 @@ use super::{core::CorePrograms, device::{RankDevice, RankPrograms, StepPlanes, T
     storage::RankKv, weights::{load_rank, GlobalWeights, LayerWeights}};
 use crate::shared::memory::{device::{Allocation, DeviceOwner}, Tag};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::lane::{StepTables, BMS_STAGING_PLANE, STEP_HEADER_BYTES, STEP_HEADER_PLANE};
+use cuteafd_loader_muse_spark::{families::muse_spark::lane::StepTables, families::muse_spark::lane::BMS_STAGING_PLANE, families::muse_spark::lane::STEP_HEADER_BYTES, families::muse_spark::lane::STEP_HEADER_PLANE};
 use crate::shared::bms_kernels::{bind_seals, PreparedProgramSealer, PreparedRankSealer, SealLayer, SealOwner, SealPrograms};
 use crate::shared::{memory::device::Device, rope::{RotaryTables, Table}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::muse_spark::{lane::LanePlanes, MuseSparkConfig};
-use cuteafd_loader::placement::{families::muse_spark::{self as shared, AdmittedMuse}, Placement};
+use cuteafd_loader_muse_spark::{families::muse_spark::lane::LanePlanes, families::muse_spark::MuseSparkConfig};
+use cuteafd_loader_muse_spark::{placement::families::muse_spark as shared, placement::families::muse_spark::AdmittedMuse};
+use cuteafd_loader_placement::placement::Placement;
 use std::{ffi::c_void, rc::Rc};
 
 /// What one rank's load needs from startup.
 pub struct RankLoad<'c, 'a> {
     pub arena: &'c crate::shared::memory::weight_arena::DeviceWeightArena<'a>,
     pub cfg: &'c MuseSparkConfig,
-    pub checkpoint: &'c cuteafd_loader::plan::Checkpoint,
+    pub checkpoint: &'c cuteafd_loader_placement::plan::Checkpoint,
     pub built: &'c AdmittedMuse,
     pub placement: &'c Placement,
     pub rank: usize,
@@ -156,21 +157,21 @@ impl<'a> RankResources<'a> {
         let ranks = built.layouts.first().map_or(0, Vec::len);
         ensure!(rank < ranks && placement.items.len() == ranks, "Muse rank {rank} of {ranks} placement ranks");
         let library = device.library;
-        let actual_core = cuteafd_loader::families::muse_spark::core::CoreInventory::from_checkpoint(cfg, checkpoint)?;
+        let actual_core = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::from_checkpoint(cfg, checkpoint)?;
         let actual_native = (0..cfg.layers).map(|layer|
-            cuteafd_loader::families::muse_spark::weight_layout::LayerLayout::ranks(cfg, layer, ranks, &actual_core))
+            cuteafd_loader_muse_spark::families::muse_spark::weight_layout::LayerLayout::ranks(cfg, layer, ranks, &actual_core))
             .collect::<Result<Vec<_>>>()?.into_iter().flat_map(|layouts| layouts[rank].native.values()
-                .cloned().map(cuteafd_loader::families::muse_spark::weight_layout::NativeRequest::new)
+                .cloned().map(cuteafd_loader_muse_spark::families::muse_spark::weight_layout::NativeRequest::new)
                 .collect::<Vec<_>>()).collect::<Vec<_>>();
         built.projections.get(rank).context("Muse rank projections")?
             .validate_native_owners(&actual_native, unit_rows)?;
-        let actual_global = cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout::new(cfg, &actual_core)?;
+        let actual_global = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout::new(cfg, &actual_core)?;
         let expected_head = if rank + 1 == ranks { actual_global.head_native.as_ref() } else { None };
         ensure!(built.projections[rank].native_head.as_ref() == expected_head,
             "Muse native head ownership differs from admission");
         // Programs before any allocation: a missing export refuses here.
         let bound = device.run(|| RankPrograms::bind_with_formats(programs, ranks, built.cache.full_format, built.cache.sliding_format))?;
-        let bms = cuteafd_loader::families::muse_spark::cache::MuseBmsPlan::new(cfg, &built.cache, usize::try_from(slots)?,
+        let bms = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseBmsPlan::new(cfg, &built.cache, usize::try_from(slots)?,
             decode_rows, unit_rows, span_rows)?;
         let seal = bms.map(|plan| bind_bms_seal(device, programs, &built.cache, seal_owner(cfg, &built.cache, plan)?))
             .transpose()?;
@@ -183,11 +184,11 @@ impl<'a> RankResources<'a> {
         let rotary = RotaryTables::load(device, programs, plan, "muse_", u64::MAX, &[])?;
         let rope = rotary.get(recipe)?;
         let lane = Lane::allocate(device, &LanePlanes::with_sliding_format(cfg, ranks, unit_rows, waves, built.cache.sliding_format)?)?;
-        let attention_scratch_bytes = cuteafd_loader::families::muse_spark::lane::attention_scratch_for_formats(
+        let attention_scratch_bytes = cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_for_formats(
             cfg, ranks, decode_rows, built.cache.full_format, built.cache.sliding_format)?;
-        let required_full_scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+        let required_full_scratch = cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_bytes(
             cfg.heads / ranks, decode_rows, bound.full_decode_splits().max_splits)?;
-        let required_swa_scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+        let required_swa_scratch = cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_bytes(
             cfg.heads / ranks, decode_rows, bound.swa_decode_splits().max_splits)?;
         ensure!(attention_scratch_bytes >= required_full_scratch.max(required_swa_scratch),
             "Muse attention scratch {attention_scratch_bytes} B below bound decode requirement {}",
@@ -198,11 +199,11 @@ impl<'a> RankResources<'a> {
             Ok(Tp2Ops { narrow: library.f32_bf16_narrow()? })
         }).transpose()?;
         let step = StepStorage::allocate(device, tables)?;
-        let global_layout = cuteafd_loader::families::muse_spark::weight_layout::GlobalLayout::new(cfg, &actual_core)?;
+        let global_layout = cuteafd_loader_muse_spark::families::muse_spark::weight_layout::GlobalLayout::new(cfg, &actual_core)?;
         let globals = GlobalWeights::load(device, checkpoint, &global_layout, rank, ranks, arena)?;
         let has_head = globals.head.is_some() || globals.head_bf16.is_some() || globals.head_native.is_some();
         let head = if has_head {
-            let (stored, trimmed) = cuteafd_loader::families::muse_spark::lane::head_planes_for_rows(
+            let (stored, trimmed) = cuteafd_loader_muse_spark::families::muse_spark::lane::head_planes_for_rows(
                 decode_rows, globals.stored_head_outputs(cfg.vocab_size), cfg.vocab_size)?;
             Some((Allocation::new(device, stored, Tag::workspace("muse/head-logits"))?,
                 Allocation::new(device, trimmed, Tag::workspace("muse/head-logits"))?))
@@ -212,7 +213,7 @@ impl<'a> RankResources<'a> {
         let native_head = head_workspace.as_ref().map(|workspace| device.own(|| {
             // SAFETY: the rank retains this device's admitted workspace beyond the handle.
             unsafe { library.vocabulary_head_rows(workspace.buffer.ptr, u32::try_from(cfg.hidden)?,
-                u32::try_from(cuteafd_loader::families::muse_spark::lane::HEAD_ROWS)?,
+                u32::try_from(cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS)?,
                 u32::try_from(cfg.vocab_size)?, crate::shared::target_head::TargetHead::configured().native_mode()) }
         })).transpose()?;
 
@@ -243,8 +244,8 @@ impl<'a> RankResources<'a> {
 /// The seal owner one rank's BMS pages and staging have: one `[K|V]` row record of the rank's
 /// KV heads per token, so every BMS layer seals one row page with the one export pair the
 /// rank binds. Checked against the loader's plan.
-pub fn seal_owner(cfg: &MuseSparkConfig, cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout,
-    plan: cuteafd_loader::families::muse_spark::cache::MuseBmsPlan) -> Result<SealOwner> {
+pub fn seal_owner(cfg: &MuseSparkConfig, cache: &cuteafd_loader_muse_spark::families::muse_spark::cache::MuseCacheLayout,
+    plan: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseBmsPlan) -> Result<SealOwner> {
     let owner = SealOwner::Rows { layout: plan.layout, kv_heads: cfg.kv_heads / cache.ranks, k_dim: cfg.head_dim,
         v_dim: cfg.head_dim };
     let geometry = owner.geometry();
@@ -255,7 +256,7 @@ pub fn seal_owner(cfg: &MuseSparkConfig, cache: &cuteafd_loader::families::muse_
 /// Bind this rank's two seal programs after checking their exported geometry, before any
 /// allocation.
 fn bind_bms_seal<'a>(device: Device<'a>, programs: &'a Programs<'a>,
-    cache: &cuteafd_loader::families::muse_spark::cache::MuseCacheLayout, owner: SealOwner) -> Result<SealPrograms<'a>> {
+    cache: &cuteafd_loader_muse_spark::families::muse_spark::cache::MuseCacheLayout, owner: SealOwner) -> Result<SealPrograms<'a>> {
     let bms = cache.full_format.bms_layout().context("Muse BMS plan without a BMS format")?;
     bind_seals(device, programs, super::programs::prefix(cache.ranks)?, bms.program_suffix(), owner)
 }
@@ -341,7 +342,7 @@ fn check_head_stream(owner: *mut c_void, borrower: *mut c_void) -> Result<()> {
 /// What the Spark link of an admitted Muse layout needs at connect.
 pub struct LinkPlan {
     pub spark: super::admission::SparkPlan,
-    pub cutoff: cuteafd_loader::families::muse_spark::replies::Cutoff,
+    pub cutoff: cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff,
     pub unit_rows: usize,
     pub waves: usize,
     /// Each rank's intake plane row width (`shared::intake`).
@@ -485,14 +486,14 @@ mod terminal_tests {
 #[cfg(test)]
 mod bms_tests {
     use super::*;
-    use cuteafd_loader::families::muse_spark::cache::{MuseBmsPlan, MuseCacheLayout};
+    use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseBmsPlan, families::muse_spark::cache::MuseCacheLayout};
 
     /// One seal export per rank: its geometry is the rank's BMS page and staging, and every BMS
     /// layer seals one K|V row plane over its own launch rows, staging layer and pool, in order.
     #[test]
     fn seal_geometry_and_planes_follow_the_rank_storage() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8};
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         let cache = MuseCacheLayout::with_formats(&cfg, 2, I4m, I8)?;
         let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 2048)?.context("BMS plan")?;
         let owner = seal_owner(&cfg, &cache, plan)?;

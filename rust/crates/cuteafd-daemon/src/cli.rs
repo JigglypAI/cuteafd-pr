@@ -24,7 +24,7 @@ pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatc
     if let Commands::ServeKimi(args) = command {
         if let Some(snapshot) = &args.draft {
             if !crate::shared::speculation::block_dspark::is_dspark(snapshot)? {
-                args.tp2_dflash = cuteafd_loader::families::kimi_k3::draft::resolve_context_split(snapshot,
+                args.tp2_dflash = cuteafd_loader_kimi_k3::families::kimi_k3::draft::resolve_context_split(snapshot,
                     explicit.then_some(args.tp2_dflash), args.split_device.is_some())?;
                 return Ok(());
             }
@@ -111,9 +111,9 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
     pub(crate) spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]
-    pub(crate) vision: Option<cuteafd_loader::plan::MediaMode>,
+    pub(crate) vision: Option<cuteafd_loader_plan::plan::MediaMode>,
     #[arg(long, global = true, env = "AUDIO")]
-    pub(crate) audio: Option<cuteafd_loader::plan::MediaMode>,
+    pub(crate) audio: Option<cuteafd_loader_plan::plan::MediaMode>,
     /// Generic-family per-image LM token cap (detail=low also caps at 256).
     #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..=16384))]
     pub(crate) max_image_tokens: Option<u32>,
@@ -308,10 +308,10 @@ pub(crate) struct PlanArgs {
     pub(crate) test_host_memory: Option<(u64, u64)>,
     /// Activation precision over already-resident FP8 projections: auto, off or group list.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
-    pub fp8_prefill: cuteafd_loader::plan::fp8_prefill::Policy,
+    pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
     /// GLM Flash FITQ dense core prefill precision: int8 (A8 IMMA, default) or exact (A16).
     #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     #[command(flatten)]
     pub attention: CoreViewArgs,
     /// Published EXLR8 manifest name (defaults to bit325).
@@ -320,7 +320,7 @@ pub(crate) struct PlanArgs {
     /// Native EXLR8 trellis prefill activations the layout charges (default a16); a8 adds every
     /// prefill lane's MX8 records, as `serve-glm --exlr8-prefill-activations a8` admits them.
     #[arg(long, value_parser = exlr8_prefill_activations_parser())]
-    pub(crate) exlr8_prefill_activations: Option<cuteafd_loader::plan::exlr8::PrefillActivations>,
+    pub(crate) exlr8_prefill_activations: Option<cuteafd_loader_placement::plan::exlr8::PrefillActivations>,
     /// Host RAM cap for preloading mapped tables: every table (rows and scales)
     /// when all fit and the runtime preloads rows (V4.1 Engram), else all separate
     /// per-row scales when they fit; 0 keeps all mapped.
@@ -329,11 +329,11 @@ pub(crate) struct PlanArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub(crate) vision_replicas: u32,
     /// Vision policy (auto does not imply an implemented encoder).
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
-    pub(crate) vision: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Auto)]
+    pub(crate) vision: cuteafd_loader_plan::plan::MediaMode,
     /// Auto enables qualified bundled audio towers, otherwise off.
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
-    pub(crate) audio: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Auto)]
+    pub(crate) audio: cuteafd_loader_plan::plan::MediaMode,
     /// GLM 5.3 Flash's explicit vision template source, as serve-glmf takes it (not opened here).
     /// Without one, automatic vision plans text only when the checkpoint's own chat template
     /// cannot mark images, as serve-glmf serves it.
@@ -500,8 +500,8 @@ pub(crate) struct PlanArgs {
     /// Families on the shared placement solver (V4): `auto` (pool first),
     /// `all` (every routed-expert layer of the target model) or an exact
     /// layer count `N` (the KV pool is then the output).
-    #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader::placement::OnboardSetting>())]
-    pub(crate) rtx_expert_layers: Option<cuteafd_loader::placement::OnboardSetting>,
+    #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
+    pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
     /// Removed whole-layer GPU1 placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = reject_peer_expert_ranges)]
     pub(crate) deprecated_peer_expert_ranges: bool,
@@ -531,7 +531,7 @@ pub(crate) struct PlanArgs {
     /// Global decode/verify row budget for --layout: `auto` (64) or 1..=CONCURRENCY*(max_draft+1)
     /// within the family's exported program capacity (`DECODE_ROWS`).
     #[arg(long, default_value = "auto")]
-    pub(crate) decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub(crate) decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Fixed draft length cap (`DRAFT_LENGTH`) for validating `DECODE_ROWS` demand in --layout.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub(crate) draft_length: Option<u32>,
@@ -624,7 +624,7 @@ pub(crate) struct PlanArgs {
     #[arg(long, default_value_t = 0)]
     pub(crate) draft_context_window: usize,
     /// Muse Spark partial replies (serve-muse's flags): the per-request BF16 row cutoff.
-    #[arg(long, default_value_t = cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS)]
+    #[arg(long, default_value_t = cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS)]
     pub(crate) expert_partial_bf16_max_rows: usize,
     /// Explicit MiMo drafter context arena for --layout.
     #[arg(long)]
@@ -680,7 +680,8 @@ pub(crate) enum PlanReplayRecords {
 mod tests {
     #[test]
     fn core_view_is_reported_only_for_checkpoints_that_declare_views() -> anyhow::Result<()> {
-        use cuteafd_loader::plan::{checkpoint::{CheckpointView, CoreView, view::FP8_RECIPE}, testing};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::checkpoint::view::FP8_RECIPE};
         let shapes = std::collections::BTreeMap::from([("lm_head.weight".to_owned(), vec![128, 128])]);
         let mc = tempfile::tempdir()?;
         testing::write_mc_snapshot(mc.path(), &serde_json::json!({}), &[], &shapes);
@@ -1461,7 +1462,7 @@ mod tests {
             assert_eq!(plan.decode_graphs == "on", expected);
             assert_eq!(serve.engine.decode_graphs, expected);
         }
-        assert!(cuteafd_loader::plan::layout::LayoutOptions::default().decode_graphs);
+        assert!(cuteafd_loader_plan::plan::layout::LayoutOptions::default().decode_graphs);
         for flags in [vec!["--decode-graphs"], vec!["--decode-graphs", "true"],
             vec!["--decode-graphs", "false"], vec!["--decode-graphs", "auto"],
             vec!["--mimo-decode-graphs", "on"], vec!["--step5-decode-graphs", "on"], vec!["--glm-decode-graphs", "on"]] {

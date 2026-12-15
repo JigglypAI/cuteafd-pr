@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 use crate::shared::golden_scores::{select_scored_rows, scored_nll, scored_kl};
 use std::path::PathBuf;
-use cuteafd_loader::families::qwen3_5::Qwen35Checkpoint;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Checkpoint;
 
 fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, String> {
     use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvFormatSet, KvPrecision, PhysicalKvLayout};
@@ -114,7 +114,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let header = Qwen35Checkpoint::read(&args.snapshot)?;
     let cfg = &header.config;
     let ranks = 1 + usize::from(args.split_device.is_some());
-    if !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, args.kv_cache, ranks) {
+    if !cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, args.kv_cache, ranks) {
         cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
     }
     if args.kv_cache.bms_layout().is_some() {
@@ -138,7 +138,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         }
         let record = KvRecords::gqa_serving_rows(args.kv_cache, cfg.kv_heads, cfg.head_dim);
         let target = cfg.attention.iter().enumerate().filter(|(_, kind)|
-            matches!(kind, cuteafd_loader::families::qwen::HybridAttention::Full))
+            matches!(kind, cuteafd_loader_io::qwen::HybridAttention::Full))
             .map(|(layer, _)| owner(0, "kv", layer, "whole", record)).collect();
         let draft = if let Some(snapshot) = args.draft.as_ref().filter(|_| args.spec_decode.is_some()) {
             let draft = crate::shared::speculation::block_dspark::DsparkConfig::read(snapshot)?;
@@ -201,7 +201,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         for row in 0..reference_rows { reference.row(row)?; }
         Some(reference)
     };
-    let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::open(&args.snapshot)?;
+    let checkpoint = cuteafd_loader_placement::plan::checkpoint::Checkpoint::open(&args.snapshot)?;
     let native = args.native_lib.as_ref().context("dense golden requires --native-lib")?;
     // SAFETY: the selected library remains loaded until programs and all GPU owners drop.
     let library = unsafe { cuteafd_ffi::NativeLibrary::load(native)? };

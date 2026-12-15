@@ -612,9 +612,9 @@ mod load_stream_lifetime_tests {
 /// Test support for fake SparkNest push sources.
 #[cfg(any(test, feature = "test-support"))]
 pub mod push_testing {
-    pub fn bind(socket: &str) -> std::io::Result<cuteafd_loader::push_load::Listener> {
-        cuteafd_loader::push_load::validate_socket_endpoint(socket)?;
-        cuteafd_loader::push_load::Listener::bind(socket)
+    pub fn bind(socket: &str) -> std::io::Result<cuteafd_loader_placement::push_load::Listener> {
+        cuteafd_loader_placement::push_load::validate_socket_endpoint(socket)?;
+        cuteafd_loader_placement::push_load::Listener::bind(socket)
     }
 
     #[test]
@@ -624,22 +624,22 @@ pub mod push_testing {
             Err(error) => error,
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.get_ref().unwrap().is::<cuteafd_loader::push_load::SocketEndpointError>());
+        assert!(error.get_ref().unwrap().is::<cuteafd_loader_placement::push_load::SocketEndpointError>());
         assert!(error.to_string().contains("socket path is 108 bytes > 107 bytes"));
     }
 
     /// A fake SparkNest's `accept`, bounded: a rank that never connects fails the
     /// test after `timeout` with a clear error instead of hanging (Listener has no
     /// accept timeout; a waker connects at the deadline).
-    pub fn accept_within(listener: &cuteafd_loader::push_load::Listener, socket: &str, timeout: std::time::Duration)
-        -> anyhow::Result<cuteafd_loader::push_load::Conn> {
+    pub fn accept_within(listener: &cuteafd_loader_placement::push_load::Listener, socket: &str, timeout: std::time::Duration)
+        -> anyhow::Result<cuteafd_loader_placement::push_load::Conn> {
         let (accepted, watch) = std::sync::mpsc::channel::<()>();
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (path, flag) = (socket.to_string(), fired.clone());
         let watchdog = std::thread::spawn(move || {
             if watch.recv_timeout(timeout).is_err() {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = cuteafd_loader::push_load::Conn::connect(&path);
+                let _ = cuteafd_loader_placement::push_load::Conn::connect(&path);
             }
         });
         let conn = listener.accept();

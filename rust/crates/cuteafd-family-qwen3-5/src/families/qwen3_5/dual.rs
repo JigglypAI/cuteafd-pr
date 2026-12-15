@@ -1,7 +1,7 @@
 //! Native whole-layer execution on shared device-ordered residual hops.
 use super::*;
 use crate::shared::peer_split::{hop::HopLink, RankDevice};
-use cuteafd_loader::placement::{plan_hops, HopPoint};
+use cuteafd_loader_placement::{placement::plan_hops, placement::HopPoint};
 
 pub(super) struct Peer<'a> {
     pub stream: Stream<'a>,
@@ -104,8 +104,8 @@ pub(super) fn make_peer<'a>(device: Device<'a>, programs: &'a Programs<'a>, cfg:
         let prefix = if buffers.prefix == 0 { None } else { Some(std::rc::Rc::new(
             Allocation::new(device, buffers.prefix, Tag::prefix("qwen35/peer-prefix"))?)) };
         let mark = std::rc::Rc::new(Allocation::new(device, buffers.verify[0], Tag::kv("qwen35/peer-verify-mark"))?);
-        let modes = owners.iter().map(|&gpu| cuteafd_loader::placement::LayerMode::Whole {
-            gpu, ffn: cuteafd_loader::placement::FfnMode::Owner }).collect::<Vec<_>>();
+        let modes = owners.iter().map(|&gpu| cuteafd_loader_placement::placement::LayerMode::Whole {
+            gpu, ffn: cuteafd_loader_placement::placement::FfnMode::Owner }).collect::<Vec<_>>();
         let spec = qwen3_5::dual::hop_spec(cfg);
         let hops = plan_hops(&modes, &spec)?;
         ensure!(hops.len() == 2 && matches!(hops[0].at, HopPoint::BeforeLayer(_)) && hops[1].at == HopPoint::Exit,
@@ -114,7 +114,7 @@ pub(super) fn make_peer<'a>(device: Device<'a>, programs: &'a Programs<'a>, cfg:
         let link = primary.device.run(|| HopLink::new(device.library,
             [RankDevice { device: primary.device.id, stream: primary.raw }, RankDevice { device: device.id, stream: stream.raw }],
             &hops, spec, HEAD_ROWS * cfg.hidden * 2))?;
-        let variant = format!("{}-layers-rtx2-rank1", cuteafd_loader::serving_capacity::qwen35_graphs::variant(
+        let variant = format!("{}-layers-rtx2-rank1", cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::variant(
             cfg, admitted.format.fp8(), admitted.kv_format));
         let graphs = graphs::Graphs::new(device, variant, decode_graphs)?;
         Ok(Peer { stream, graphs, programs, planes, _planes: allocations, bank, prefix, mark, hops: link, boundary })

@@ -1,0 +1,292 @@
+//! RTX expert onboarding shared by every family whose routed experts run the
+//! shared RTX expert packages (EXL3 mixed trellis, or fp8moe FP8 / NVFP4 /
+//! BF16): exact header-only residency per routed layer, whole (TP1) and as
+//! TP2 halves, and the installed package's workspace arena. The package family
+//! comes from the routed geometry, so a family adds no onboarding code here.
+use super::{inventory, Bytes2, ExpertCost};
+use crate::serving_capacity::Exl3Epilogue;
+use anyhow::{ensure, Context, Result};
+
+/// Whole and (when `tp2`) TP2-half residency of each routed layer, from the
+/// checkpoint's own expert headers.
+pub fn expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> Result<Vec<ExpertCost>> {
+    if catalog.exl3().is_none() { return fp8_expert_costs(catalog, tp2); }
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    let shape = catalog.routed_experts();
+    let cost = |layer, tp, rank| -> Result<Bytes2> {
+        Ok(Bytes2 { resident: exl3.resident_arena_bytes(crate::V41Exl3Layer::Backbone(layer), tp, rank, false)?, staging: 0 })
+    };
+    (shape.first_layer..shape.layers).map(|layer| Ok(ExpertCost { whole: cost(layer, 1, 0)?,
+        half: if tp2 { [cost(layer, 2, 0)?, cost(layer, 2, 1)?] } else { [Bytes2::default(); 2] },
+        tp2, whole_supported: true, spark_ok: true })).collect()
+}
+
+/// fp8moe (FP8 block-128, NVFP4, MXFP4, BF16) residency over whole H128 blocks.
+fn fp8_expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> Result<Vec<ExpertCost>> {
+    use crate::formats::fp8_experts::Slicing;
+    let fp8 = catalog.fp8().context("RTX onboarding needs EXL3 or fp8moe expert headers")?;
+    let shape = catalog.routed_experts();
+    let coordinator = fp8.for_coordinator();
+    (shape.first_layer..shape.layers).map(|layer| {
+        let view = coordinator.for_layer_metadata(layer)?;
+        let supported = view.format() == fp8.format();
+        let cost = |tp, rank| -> Result<Bytes2> {
+            let resident = view.projections().iter().try_fold(0u64, |sum, &p| -> Result<u64> {
+                let (w, _) = view.slice_bytes_with(p, tp, rank, Slicing::Blocks(128))?;
+                Ok(sum + (shape.experts * w).max(256) as u64
+                    + view.scale_region_bytes_with(p, tp, rank, Slicing::Blocks(128))?.max(256) as u64)
+            })?;
+            Ok(Bytes2 { resident, staging: 0 })
+        };
+        // One RTX executor owns one homogeneous package; other native formats stay on Sparks.
+        Ok(ExpertCost { whole: cost(1, 0)?,
+            half: if tp2 { [cost(2, 0)?, cost(2, 1)?] } else { [Bytes2::default(); 2] },
+            tp2: tp2 && supported, whole_supported: supported, spark_ok: true })
+    }).collect()
+}
+
+/// The installed RTX expert package's arena at `rows` for TP1 or TP2, plus
+/// the routed output. `family` names the family's fp8moe package
+/// (`fp8-<family>[-format]`); EXL3 packages follow the routed geometry.
+/// Missing packages fail closed rather than becoming zero scratch.
+pub fn expert_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, family: &str) -> Result<u64> {
+    ensure!([1, 2].contains(&tp), "RTX experts need TP1 or TP2");
+    ensure!((1..=4096).contains(&rows), "RTX expert capacity must be 1..=4096 rows");
+    expert_workspace_requests(catalog, manifest, rows, tp, family)?.into_iter()
+        .try_fold(0u64, |sum, bytes| sum.checked_add(bytes)).context("RTX workspace sum overflow")
+}
+
+/// Physical CUDA requests, excluding expert weights and family exchange planes.
+pub fn expert_workspace_requests(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, family: &str) -> Result<Vec<u64>> {
+    ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX workspace geometry");
+    if catalog.exl3().is_some() {
+        Ok(exl3_workspace(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Policy::Exact)?
+            .into_iter().map(|(_, bytes)| bytes).collect())
+    }
+    else { fp8_workspace(catalog, manifest, rows, tp, family) }
+}
+
+/// `fp8-<family>[-format]/tp<tp>` scratch (and a BF16-input sibling's, when
+/// installed) plus the TP2 BF16 partial plane.
+fn fp8_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, family: &str) -> Result<Vec<u64>> {
+    fp8_workspace_requests(catalog.fp8().context("fp8moe expert catalog missing")?, manifest, rows, tp, family)
+}
+
+/// One homogeneous native catalog view, including mixed-format checkpoints.
+/// Returns the same requests as `expert_workspace_requests`, without reopening
+/// the checkpoint or replacing its selected view.
+pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensors,
+    manifest: Option<&std::path::Path>, rows: u64, tp: usize, family: &str) -> Result<Vec<u64>> {
+    ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX workspace geometry");
+    let shape = fp8.shape();
+    let name = fp8.format().package_name(family);
+    // Beside the program manifest (a WIP slot's share), else the image lib.
+    let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
+        .context("program manifest directory")?;
+    let lib = [parent.to_path_buf(), inventory::image_lib(manifest)].into_iter()
+        .find(|lib| lib.join("fp8").join(&name).join("manifest.json").is_file())
+        .with_context(|| format!("missing {name} package"))?;
+    if fp8.format() == crate::formats::fp8_experts::ExpertFormat::Nvfp4 {
+        ensure!(lib.join("fp8").join(&name).join(format!("tp{tp}")).is_dir(), "missing {name}/tp{tp} package");
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(lib.join("fp8").join(&name).join("manifest.json"))?)?;
+    let scratch = inventory::fp8moe_scratch_bytes(&value, &format!("tp{tp}"), rows)?
+        .with_context(|| format!("missing {name} tp{tp} scratch for {rows} rows"))?;
+    let bf16 = lib.join("fp8").join(format!("{name}-bf16"));
+    let sibling = if bf16.join(format!("tp{tp}")).is_dir() {
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(bf16.join("manifest.json"))?)?;
+        inventory::fp8moe_scratch_bytes(&manifest, &format!("tp{tp}"), rows)?
+            .with_context(|| format!("missing BF16-input {name} scratch"))?
+    } else { 0 };
+    let mut requests = vec![scratch.max(sibling)];
+    if tp == 2 { requests.push(rows * shape.hidden as u64 * 2); }
+    Ok(requests)
+}
+
+/// Locate an installed `<package>/<layout>` EXL3 directory beside `manifest` (or in `image_lib`),
+/// returning `Ok(None)` when absent so callers with a sealed census fallback can distinguish an
+/// uninstalled layout from a malformed one.
+pub fn exl3_layout_package(
+    catalog: &crate::OfficialV41Catalog,
+    manifest: Option<&std::path::Path>,
+    layout: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let exl3 = catalog.exl3().context("EXL3 package lookup needs EXL3 expert headers")?;
+    let family = catalog
+        .routed_experts()
+        .geometry()?
+        .family()
+        .context("EXL3 routed geometry has no expert package family")?;
+    let stem = exl3.package_name(family);
+    let lib = inventory::image_lib(manifest);
+    let parent = manifest
+        .unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"))
+        .parent()
+        .context("program manifest directory")?;
+    let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
+    Ok(exl3_roots.iter().map(|r| r.join(&stem).join(layout)).find(|p| p.is_dir()))
+}
+
+/// Resolve the exact rank package used for the workspace plan and the native loader.
+pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>,
+    tp: usize) -> Result<std::path::PathBuf> {
+    ensure!([1, 2].contains(&tp), "RTX EXL3 package topology");
+    let layout = format!("rtx-tp{tp}");
+    if let Some(dir) = exl3_layout_package(catalog, manifest, &layout)? {
+        return Ok(dir);
+    }
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    let family = catalog.routed_experts().geometry()?.family().context("EXL3 routed geometry has no expert package family")?;
+    let lib = inventory::image_lib(manifest);
+    let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
+        .context("program manifest directory")?;
+    let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
+    anyhow::bail!(
+        "{}",
+        exl3.codebook().missing_package_detail(family, exl3.decoder_tiers(), &layout, &exl3_roots)
+    )
+}
+
+/// Whether an RTX package rank root (`<package>/rtx-tp<n>`) ships FITQ WS A8 prefill programs:
+/// any `m<capacity>-a8` export with its manifest. Which capacities need one is checked where
+/// they bind ([`routed_capacity_manifest`]).
+pub fn package_ships_a8(root: &std::path::Path) -> Result<bool> {
+    for entry in std::fs::read_dir(root).with_context(|| format!("read {}", root.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let a8 = name.to_str().and_then(|name| name.strip_prefix('m')).and_then(|rest| rest.strip_suffix("-a8"))
+            .is_some_and(|capacity| !capacity.is_empty() && capacity.bytes().all(|b| b.is_ascii_digit()));
+        if a8 && entry.path().join("v41_exl3.json").is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The routed prefill policy the RTX `tp` package of `catalog`'s experts runs under the
+/// requested `fitq_prefill`: [`crate::plan::fitq_prefill::Policy::routed_for`] of whether the
+/// installed package ships A8 prefill programs. Exact for MCG/MUL1 and for `exact` without
+/// reading the package.
+pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, tp: usize,
+    fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<crate::plan::fitq_prefill::Policy> {
+    use crate::plan::fitq_prefill::Policy;
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    if exl3.codebook() != cuteafd_loader_io::Exl3Codebook::Fitq || fitq_prefill == Policy::Exact {
+        return Ok(Policy::Exact);
+    }
+    Ok(fitq_prefill.routed_for(exl3.codebook(), package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?))
+}
+
+/// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
+/// `m<capacity>-a8` prefill sibling under `FITQ_PREFILL=int8`. A missing or mislabeled
+/// sibling fails closed; it never sizes (or runs) another precision.
+pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
+    fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
+    let a8 = fitq_prefill.routed_a8(codebook, capacity);
+    let path = root.join(fitq_prefill.routed_export(codebook, capacity)).join("v41_exl3.json");
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
+        "read {}{}", path.display(),
+        if a8 { " (FITQ_PREFILL=int8 needs the FITQ WS A8 export; FITQ_PREFILL=exact keeps A16)" } else { "" }))?)?;
+    codebook.check_aot_manifest(&value)?;
+    let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
+    ensure!(recorded == a8, "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
+    Ok(value)
+}
+
+/// [`exl3_workspace`] of a checkpoint with no A8 routed prefill (every codebook but FITQ).
+pub fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize) -> Result<Vec<(String, u64)>> {
+    exl3_workspace(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Policy::Exact)
+}
+
+/// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
+/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`) when
+/// the package ships them, as the engine binds them; every other codebook, a FITQ package
+/// without A8 programs and `exact` size the A16 exports ([`exl3_routed_prefill`]).
+pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Vec<(String, u64)>> {
+    ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    let fitq_prefill = exl3_routed_prefill(catalog, manifest, tp, fitq_prefill)?;
+    let shape = catalog.routed_experts();
+    let geometry = shape.geometry()?;
+    let root = exl3_rank_package(catalog, manifest, tp)?;
+    let ernie = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(usize::try_from(rows)?)?;
+    let manifests = capacities.into_iter().map(|capacity| -> Result<serde_json::Value> {
+        let value = routed_capacity_manifest(&root, exl3.codebook(), capacity, fitq_prefill)?;
+        ensure!(value["hidden"].as_u64() == Some(shape.hidden as u64)
+            && value["intermediate"].as_u64() == Some((shape.intermediate / tp) as u64)
+            && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
+        ensure!(!geometry.exl3_bf16_input() || value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16")),
+            "{}/m{capacity} must take BF16 token rows", root.display());
+        if ernie {
+            ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))
+                && value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16"))
+                && value["top_k"].as_u64() == Some(shape.topk as u64)
+                && value["activation"].as_str() == Some("situ")
+                && value["output_dtype"].as_str() == Some("fp32")
+                && value["bits"] == serde_json::json!(exl3.decoder_tiers()),
+                "{}/m{capacity} does not implement the selected ERNIE BF16/SiTU/FP32 decoder", root.display());
+        }
+        Ok(value)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+        &manifests, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
+    requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
+    Ok(requests)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::Exl3Codebook;
+    use crate::plan::fitq_prefill::Policy;
+
+    /// `FITQ_PREFILL=int8` sizes a FITQ package's A8 prefill siblings (#587) and nothing else.
+    #[test]
+    fn fitq_int8_sizes_the_a8_prefill_siblings_and_fails_closed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write = |name: &str, codebook: Option<&str>, a8: bool| -> Result<()> {
+            let directory = root.path().join(name);
+            std::fs::create_dir_all(&directory)?;
+            let mut manifest = serde_json::json!({"marker": name});
+            if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
+            if a8 { manifest["activations"] = "a8".into(); }
+            Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
+        };
+        for capacity in [128, 256, 4096] { write(&format!("m{capacity}"), Some("fitq"), false)?; }
+        write("m256-a8", Some("fitq"), true)?;
+        let read = |codebook, capacity, policy| routed_capacity_manifest(root.path(), codebook, capacity, policy);
+        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Int8)?["marker"], "m256-a8");
+        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Exact)?["marker"], "m256");
+        // Decode capacities are A16 under either policy.
+        assert_eq!(read(Exl3Codebook::Fitq, 128, Policy::Int8)?["marker"], "m128");
+        // A missing sibling names the opt-out; a mislabeled one is refused in both directions.
+        let missing = format!("{:#}", read(Exl3Codebook::Fitq, 4096, Policy::Int8).unwrap_err());
+        assert!(missing.contains("m4096-a8") && missing.contains("FITQ_PREFILL=exact"), "{missing}");
+        write("m4096-a8", Some("fitq"), false)?;
+        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Int8).is_err());
+        write("m4096", Some("fitq"), true)?;
+        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Exact).is_err());
+        // The A16 path accepts only the encodings the runtime binds (absent, null, "a16").
+        for (label, accepted) in [(serde_json::json!("a16"), true), (serde_json::Value::Null, true),
+            (serde_json::json!("A16"), false), (serde_json::json!("int8"), false), (serde_json::json!(16), false)] {
+            std::fs::write(root.path().join("m128/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+                "marker": "m128", "codebook": "fitq", "activations": label}))?)?;
+            for policy in [Policy::Int8, Policy::Exact] {
+                assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
+            }
+        }
+        // Other codebooks never read an A8 sibling.
+        write("m256", None, false)?;
+        assert_eq!(read(Exl3Codebook::Mcg, 256, Policy::Int8)?["marker"], "m256");
+        write("m256", Some("mul1"), false)?;
+        assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Int8)?["marker"], "m256");
+        Ok(())
+    }
+}

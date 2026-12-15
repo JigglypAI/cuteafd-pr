@@ -5,10 +5,8 @@ use crate::shared::vision::{
     remote::{AudioHandshake, RemoteEncoder},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{
-    media::audio::MAX_CLIP_SAMPLES,
-    plan::encoder::{EncoderKind, EncoderPlacement},
-};
+use cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES;
+use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 /// Local configuration joins the image owner's single queue. Remote clients use
@@ -110,7 +108,7 @@ impl ReadyAudio {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use cuteafd_loader::media::pcm_audio::{scratch_bytes, tensor_shapes, PATCHES, WIDTHS};
+    use cuteafd_loader_io::{media::pcm_audio::scratch_bytes, media::pcm_audio::tensor_shapes, media::pcm_audio::PATCHES, media::pcm_audio::WIDTHS};
     use std::io::Write;
 
     #[test]

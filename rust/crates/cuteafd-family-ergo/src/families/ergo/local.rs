@@ -23,11 +23,8 @@ use cuteafd_ffi::{
     },
     programs::Programs,
 };
-use cuteafd_loader::{
-    OfficialV41Catalog,
-    formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors},
-    placement::families::ergo::{local_exl3_load_bytes, local_mxfp4_workspace},
-};
+use cuteafd_loader_ergo::{placement::families::ergo::local_exl3_load_bytes, placement::families::ergo::local_mxfp4_workspace};
+use cuteafd_loader_placement::{OfficialV41Catalog, formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors};
 use std::ffi::c_void;
 
 enum Backend<'a> {
@@ -97,7 +94,7 @@ impl<'a> LocalRank<'a> {
             let width = tensors.rank_width(ranks, rank, slicing)?;
             ensure!(width == 4096 / ranks, "Ergo local exact slice width");
             let range = (1..=layers).collect::<Vec<_>>();
-            let regions = cuteafd_loader::serving_capacity::fp8_expert_regions(
+            let regions = cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
                 &tensors, &range, ranks, rank, slicing,
             )?;
             // One static packed arena for this independently retired local rank's weights.

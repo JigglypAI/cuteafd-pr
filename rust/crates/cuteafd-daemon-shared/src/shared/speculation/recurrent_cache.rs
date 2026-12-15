@@ -2,7 +2,7 @@
 use super::{recurrent_forward::Rank,dflash::DraftSeq};
 use anyhow::{ensure,Context,Result};
 use cuteafd_engine::prefix::{DraftBinding,DraftPagePool,DraftReservation};
-use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
+use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::cell::RefCell;
 

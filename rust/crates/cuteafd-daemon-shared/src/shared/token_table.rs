@@ -2,7 +2,7 @@
 //! destination reuse gates are satisfied; never park these copies behind waits.
 use anyhow::{ensure, Result};
 use super::memory::{HostAllocation, device::{Device, Event, Stream}};
-use cuteafd_loader::shared::token_table::{UploadCursor, UploadShape, METADATA_SM_COPY_BYTES};
+use cuteafd_loader_io::{shared::token_table::UploadCursor, shared::token_table::UploadShape, shared::token_table::METADATA_SM_COPY_BYTES};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use std::ffi::c_void;
 use crate::shared::memory::Tag;
@@ -235,7 +235,7 @@ mod retained_inventory_tests {
     use super::super::memory::receipts::Inventory;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
 
     #[test]
     fn batched_upload_lands_every_plane_with_one_copy_and_one_fence() -> Result<()> {
@@ -328,7 +328,7 @@ mod retained_inventory_tests {
         let mut census = super::super::memory::receipts::Census::default();
         census.owners(inventory.receipts);
         census.mapped("fixture.uploads.mapped".into(), "fixture.uploads".into(), owner.mapped_alias(), devices)?;
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         assert_eq!(census.aliases[0].bytes, shape.capacity_bytes()? as u64);
         assert_eq!(census.aliases[0].backing, "fixture.uploads");
         assert_eq!(fixture.events()?, before);

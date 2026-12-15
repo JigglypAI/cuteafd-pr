@@ -7,7 +7,7 @@
 //! forecast or inventory fallback: without a live sample there is no budget.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::NodeRole;
-use cuteafd_loader::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase};
+use cuteafd_loader_placement::{placement::planner::Baseline, placement::planner::Budget, placement::planner::Device, placement::planner::Domain, placement::planner::Location, placement::planner::Phase};
 use cuteafd_transport::worker_selection::{PreweightMemorySample, PreweightSamplePhase};
 use std::time::Duration;
 

@@ -150,7 +150,7 @@ mod tests {
     fn arena_pack_matches_reference_and_retains_backing() -> Result<()> {
         use crate::shared::memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena, receipts::Inventory};
         use cuteafd_core::{memory_layout::Category, packed_head::PackedReference};
-        use cuteafd_loader::{serving_capacity::WeightArenaLayout, placement::planner::{CoordinatorDevices, Lifetime, Phase}};
+        use cuteafd_loader_placement::{serving_capacity::WeightArenaLayout, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 1, 1 << 30)?;
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn arena_failed_pack_drain_retains_destination_and_module() -> Result<()> {
         use crate::shared::memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena};
-        use cuteafd_loader::serving_capacity::WeightArenaLayout;
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.stage(&library)?;

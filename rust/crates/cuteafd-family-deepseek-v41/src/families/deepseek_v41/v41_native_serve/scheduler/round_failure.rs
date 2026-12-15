@@ -281,7 +281,7 @@ pub(super) mod tests {
         std::fs::write(dir.path().join("tokenizer.json"), serde_json::json!({
             "version":"1.0", "model":{"type":"WordLevel", "vocab":{"?":0,"end":1}, "unk_token":"?"}
         }).to_string()).unwrap();
-        let decoder = cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap();
+        let decoder = cuteafd_loader_io::streaming_token_decoder(dir.path(), false).unwrap();
         let log = Arc::new(UsageLog::default());
         let usage = cuteafd_api::usage::UsageHandle::new(Default::default(), log.clone());
         usage.finished(200);

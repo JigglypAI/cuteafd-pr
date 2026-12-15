@@ -46,7 +46,7 @@ pub mod cli {
         if let Commands::ServeKimi(args) = command {
             if let Some(snapshot) = &args.draft {
                 if !crate::shared::speculation::block_dspark::is_dspark(snapshot)? {
-                    args.tp2_dflash = cuteafd_loader::families::kimi_k3::draft::resolve_context_split(snapshot,
+                    args.tp2_dflash = cuteafd_loader_kimi_k3::families::kimi_k3::draft::resolve_context_split(snapshot,
                         explicit.then_some(args.tp2_dflash), args.split_device.is_some())?;
                     return Ok(());
                 }

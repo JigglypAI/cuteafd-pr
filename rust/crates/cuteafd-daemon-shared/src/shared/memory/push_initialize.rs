@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::{push_load::native::NativePlanes, V41Exl3Residency};
+use cuteafd_loader_placement::{push_load::native::NativePlanes, V41Exl3Residency};
 use std::{ffi::c_void, ops::Range};
 use crate::shared::memory::Tag;
 
@@ -38,12 +38,12 @@ pub enum Layer<'a> {
     },
     Exlr8 {
         region: usize,
-        residency: &'a cuteafd_loader::plan::exlr8::residency::Residency,
+        residency: &'a cuteafd_loader_placement::plan::exlr8::residency::Residency,
     },
     Fp8 {
         widen: Vec<Range<usize>>,
         scalars: Vec<Range<usize>>,
-        scalar_convention: cuteafd_loader::formats::fp8_experts::Nvfp4ScaleConvention,
+        scalar_convention: cuteafd_loader_placement::formats::fp8_experts::Nvfp4ScaleConvention,
         inputs: Option<(Range<usize>, Range<usize>, usize)>,
         /// Scale grids landed packed (`rows` x `width` from the region start)
         /// whose execution layout pads each row to `pitch`: (region, rows, width, pitch).
@@ -56,15 +56,15 @@ impl Layer<'_> {
     /// (`[Gate, Up, Down]` when gated; `[Up, Down]` when ungated), from
     /// Builder::fp8_projection. No checkpoint reads are needed to derive work.
     pub fn fp8(
-        tensors: &cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors,
+        tensors: &cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors,
         layer: usize,
         expert: usize,
         world: usize,
         rank: usize,
-        slicing: cuteafd_loader::formats::fp8_experts::Slicing,
+        slicing: cuteafd_loader_placement::formats::fp8_experts::Slicing,
         scales: &[Range<usize>],
     ) -> Result<Self> {
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         let tensors = tensors.for_layer_metadata(layer)?;
         let projections = tensors.projections();
         ensure!(
@@ -183,7 +183,7 @@ pub fn initialize<'a>(
                         arena.device().run(|| {
                             arena.device().library.copy_d2h_quiescent(&mut a, arena.buffer(gate.clone())?)?;
                             arena.device().library.copy_d2h_quiescent(&mut b, arena.buffer(up.clone())?)?;
-                            cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors::check_input_scales(*layer, &a, &b)
+                            cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors::check_input_scales(*layer, &a, &b)
                         })?;
                     }
                 }
@@ -548,7 +548,7 @@ pub fn exl3(
 pub fn exlr8(
     arena: &DeliveredArena<'_>,
     layer: usize,
-    residency: &cuteafd_loader::plan::exlr8::residency::Residency,
+    residency: &cuteafd_loader_placement::plan::exlr8::residency::Residency,
 ) -> Result<()> {
     let owner = arena.region(layer)?;
     arena.device().run(|| {
@@ -583,7 +583,7 @@ pub fn exlr8(
             bits.iter().flat_map(|v| v.to_le_bytes()).collect(),
         ),
     ];
-    if residency.set == cuteafd_loader::plan::exlr8::residency::ExpertSet::Routed {
+    if residency.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed {
         let (counts, units, _) = residency.compact_descriptors()?;
         uploads.push((
             residency.compact_offsets[0],

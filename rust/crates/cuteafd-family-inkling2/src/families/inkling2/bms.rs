@@ -11,8 +11,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, prefill_unit_end, GqaBmsKvLayout};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2::{bms::BmsOwners,bms_admission::RankCandidate};
-pub use cuteafd_loader::families::inkling2::bms_admission::GLOBAL_VISITS;
+use cuteafd_loader_inkling2::{families::inkling2::bms::BmsOwners, families::inkling2::bms_admission::RankCandidate};
+pub use cuteafd_loader_inkling2::families::inkling2::bms_admission::GLOBAL_VISITS;
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 fn global_index(layer: usize) -> Result<usize> {
@@ -123,7 +123,7 @@ impl<'a> RankBms<'a> {
         let upload = device.library.ordered_h2d_staging_buffer(list.buffer,stream.raw)?
             .context("Inkling BMS seal-list pinned mirror missing")?;
         let planned = candidate.owner(&upload_id)?;
-        ensure!(planned.location == cuteafd_loader::placement::planner::Location::PINNED
+        ensure!(planned.location == cuteafd_loader_placement::placement::planner::Location::PINNED
             && planned.bytes == upload.bytes as u64 && upload.bytes == list.buffer.bytes,
             "Inkling BMS seal-list pinned mirror differs from planned payload");
         Ok(Self {sealer:ProgramSealer::new(vec![rank]),stream,plan,staging,rows,list,
@@ -136,7 +136,7 @@ impl<'a> RankBms<'a> {
     /// Callers must not also enumerate generic ordered uploads for this list.
     pub fn inventory(&self,inventory:&mut crate::shared::memory::receipts::Inventory<'_>)->Result<()> {
         let location = inventory.location(self.stream.device.id)?;
-        ensure!(location == cuteafd_loader::placement::planner::Location::coordinator(self.rank),
+        ensure!(location == cuteafd_loader_placement::placement::planner::Location::coordinator(self.rank),
             "Inkling BMS candidate rank differs from observed device");
         for (id,allocation) in self.owner_ids.iter().zip([&self.staging,&self.rows,&self.list]) {
             allocation.inventory(inventory,id)?;
@@ -364,7 +364,7 @@ impl CallSchedule {
 pub struct LaunchMember<'p> {
     pub sequence: usize,
     pub rows: Range<usize>,
-    pub metadata: &'p cuteafd_loader::families::inkling2::execution::UnitMetadata,
+    pub metadata: &'p cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata,
     /// Whole call end for prefill; None for decode/verify.
     pub call_end: Option<usize>,
 }
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn inkling_bms_actual_packed_metadata_plan_and_schedule_fail_closed()->Result<()> {
-        use cuteafd_loader::families::inkling2::{Inkling2Config,execution::UnitMetadata};
+        use cuteafd_loader_inkling2::{families::inkling2::Inkling2Config, families::inkling2::execution::UnitMetadata};
         use crate::shared::prefill_pipeline::{Unit,UnitSegment};
         let cfg=Inkling2Config::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;

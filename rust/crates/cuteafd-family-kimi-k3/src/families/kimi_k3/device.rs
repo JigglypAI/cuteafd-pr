@@ -11,7 +11,8 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, programs::VocabularyHead};
 use std::rc::Rc;
 use super::weights::GlobalWeights;
 use cuteafd_core::memory_layout::{Basis, Category};
-use cuteafd_loader::{families::kimi_k3::{config::{KimiAttention, KimiK3Config}, records::{DraftKv, KvFormats}}, placement::Demand};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config, families::kimi_k3::records::DraftKv, families::kimi_k3::records::KvFormats};
+use cuteafd_loader_placement::placement::Demand;
 use std::collections::BTreeMap;
 
 /// A device-resident batch: `rows` BF16 rows of `width` in one plane.
@@ -440,7 +441,7 @@ pub struct NativePrograms<'a> {
     pub core:Option<super::core_runtime::CorePrograms<'a>>,
     pub shared_k2: Option<super::core_runtime::SharedPmulK2Executor<'a>>,
     pub packing_cap: usize,
-    graph_core: cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat,
+    graph_core: cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat,
     ranks: usize,
     decode_rows: usize,
     scratch: NativeScratch,
@@ -462,7 +463,7 @@ fn ensure_shared_k2_exact_rows(live_rows_ptr: *const u32) -> Result<()> {
 }
 
 impl NativePrograms<'_> {
-    pub fn graph_core(&self) -> cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat {
+    pub fn graph_core(&self) -> cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat {
         self.graph_core
     }
     pub fn decode_rows(&self) -> usize { self.decode_rows }
@@ -532,15 +533,15 @@ struct DsaPrograms<'a> {
     diagnostic_decode: cuteafd_ffi::KimiIndexTopK<'a>,
     partial: [[cuteafd_ffi::KimiSparseMla<'a>; 2]; 2],
     merge: cuteafd_ffi::KimiCandidateMerge<'a>,
-    scratch: cuteafd_loader::families::kimi_k3::allocation::DsaScratch,
+    scratch: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DsaScratch,
     row_chunk_size: usize,
 }
 
 impl<'a> DsaPrograms<'a> {
     fn load(programs: &'a Programs<'a>, format: cuteafd_core::MlaKvLayout, decode_rows: usize) -> Result<Self> {
         use cuteafd_ffi::{KimiIndexMode, KimiIndexProducer, KimiIndexTopK, KimiSparseMla};
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
-        let pages = cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT.div_ceil(64);
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
+        let pages = cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT.div_ceil(64);
         let producer = [KimiIndexProducer::load(programs, decode_cap)?, KimiIndexProducer::load(programs, 4096)?];
         let selector = [KimiIndexTopK::load(programs, decode_cap, pages, KimiIndexMode::Decode, false)?,
             KimiIndexTopK::load(programs, 4096, pages, KimiIndexMode::Prefill, false)?];
@@ -554,7 +555,7 @@ impl<'a> DsaPrograms<'a> {
             [KimiSparseMla::load(programs, 96, 4096, format, Some(0))?,
              KimiSparseMla::load(programs, 96, 4096, format, Some(48))?],
         ];
-        let scratch = cuteafd_loader::families::kimi_k3::allocation::DsaScratch {
+        let scratch = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DsaScratch {
             producer: producer.iter().map(|p| p.scratch_bytes()).max().unwrap(),
             selector: selector.iter().chain(scored.iter()).map(|p| p.scratch_bytes()).max().unwrap(),
         };
@@ -577,16 +578,16 @@ impl<'a> DsaPrograms<'a> {
 
 /// Reusable native temporary storage for one serialized layer lane. These are
 /// validated manifest requirements, not estimated total-engine allowances.
-pub use cuteafd_loader::families::kimi_k3::allocation::NativeScratch;
+pub use cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeScratch;
 
-pub fn native_manifest(programs: &Programs<'_>) -> Result<cuteafd_loader::placement::inventory::ProgramsManifest> {
+pub fn native_manifest(programs: &Programs<'_>) -> Result<cuteafd_loader_placement::placement::inventory::ProgramsManifest> {
     let specs = programs.names().map(|name| programs.spec(name)).collect::<Result<Vec<_>>>()?;
-    Ok(cuteafd_loader::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?)
+    Ok(cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?)
 }
 
 pub fn resolve_native_programs(programs: &Programs<'_>,
-    inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize)
-    -> Result<cuteafd_loader::placement::planner::native_attention::NativePrograms> {
+    inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize)
+    -> Result<cuteafd_loader_placement::placement::planner::native_attention::NativePrograms> {
     inventory.native_programs(rows, ranks, Some(&native_manifest(programs)?))
 }
 
@@ -597,21 +598,21 @@ impl<'a> NativePrograms<'a> {
     }
     pub fn load_with_core(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
         ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
-        inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize) -> Result<Self> {
+        inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize) -> Result<Self> {
         Self::load_for_ranks(device, cfg, programs, ffn_mode, cache_format, inventory, rows, 2)
     }
 
     pub fn load_for_ranks(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
         ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
-        inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize) -> Result<Self> {
+        inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize) -> Result<Self> {
         let native = device.run(|| resolve_native_programs(programs, inventory, rows, ranks))?;
         Self::load_resolved(device, cfg, programs, ffn_mode, cache_format, inventory, rows, ranks, &native)
     }
 
     pub fn load_resolved(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
         ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
-        inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
-        native: &cuteafd_loader::placement::planner::native_attention::NativePrograms) -> Result<Self> {
+        inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
+        native: &cuteafd_loader_placement::placement::planner::native_attention::NativePrograms) -> Result<Self> {
         // No caller of this wrapper has an MLA drafter; `startup` calls `load_resolved_rows`.
         Self::load_resolved_rows(device, cfg, programs, ffn_mode, KvFormats::new(cache_format, DraftKv::Absent)?,
             inventory, rows, ranks, native, 64)
@@ -620,11 +621,11 @@ impl<'a> NativePrograms<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load_resolved_rows(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
         ffn_mode: cuteafd_ffi::KimiFfnMode, formats: KvFormats,
-        inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
-        native: &cuteafd_loader::placement::planner::native_attention::NativePrograms, decode_rows: usize) -> Result<Self> {
-        use cuteafd_loader::placement::planner::native_attention::NativeResolution;
+        inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
+        native: &cuteafd_loader_placement::placement::planner::native_attention::NativePrograms, decode_rows: usize) -> Result<Self> {
+        use cuteafd_loader_placement::placement::planner::native_attention::NativeResolution;
         ensure!(matches!(ranks, 1 | 2) && (1..=128).contains(&decode_rows), "Kimi native program physical rank/decode count");
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
         ensure!(device.id >= 0 && std::ptr::eq(device.library, programs.library()),
             "Kimi programs and device must share their native library");
         ensure!(native.resolution == NativeResolution::Exact, "Kimi live native programs require exact manifest resolution");
@@ -660,7 +661,7 @@ impl<'a> NativePrograms<'a> {
                     else { KimiKdaCommit::load_heads_rows(programs, heads, decode_cap)? }, mla, dsa, latent: KimiLatent::load(programs)?,
                 router: KimiRouter::load(programs)?, wire: KimiExpertInput::load(programs)?,
                 add: device.library.bf16_add()?, core, shared_k2, packing_cap, ranks, decode_rows, scratch,
-                graph_core: cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat::from_inventory(inventory),
+                graph_core: cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::from_inventory(inventory),
                 wire_grid: crate::shared::launch_grid::Fp8QuantizeGrid::new(device.library.sm_count()?, None)? })
         })
     }
@@ -682,7 +683,7 @@ impl<'a> NativePrograms<'a> {
         ensure!(rank < self.ranks, "Kimi lane rank outside physical owners");
         ensure!(self.mla.iter().all(|p| [p.decode.max_context(), p.verify.max_context(), p.extend.max_context()]
             .into_iter().all(|capacity| max_context <= capacity)), "Kimi lane context exceeds native programs");
-        let mut layout=LaneLayout { base: cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout::for_ranks_with_decode_rows(
+        let mut layout=LaneLayout { base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout::for_ranks_with_decode_rows(
             cfg, rows, unit, max_context, self.scratch, self.ranks, self.decode_rows)?, core: None };
         if let Some(dsa) = &self.dsa {
             layout.base = layout.base.with_sparse_mla_rows(attention_heads, dsa.row_chunk_size)?.with_dsa(cfg, dsa.scratch)?
@@ -694,19 +695,19 @@ impl<'a> NativePrograms<'a> {
             // producers; admission retains the larger exact requirement.
             let kda=core.kda.iter().map(|p|p.scratch_bytes()).max().unwrap_or(0);
             let mla=core.mla.values().map(|p|p.scratch_bytes()).max().unwrap_or(0);
-            let mut stages = cuteafd_loader::families::kimi_k3::core::lane_extents_for_ranks(rows, unit,
+            let mut stages = cuteafd_loader_kimi_k3::families::kimi_k3::core::lane_extents_for_ranks(rows, unit,
                 layout.operands["KDA scratch"],layout.operands["MLA producer scratch"],kda,mla,self.ranks)?;
             stages = core.native_inventory.split_stages(stages, unit, self.ranks, cfg.dense_intermediate);
             stages.extend(core.native_inventory.native_attention_stages(rows, self.ranks)?);
             if core.native_scratch != 0 { stages.insert("native attention FP8 scratch", core.native_scratch); }
             if self.shared_k2.is_some() {
-                let inv = cuteafd_loader::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
+                let inv = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
                 stages.extend(inv.shared_k2_stages(rows, unit, self.ranks)?);
             }
             layout.base = layout.base.with_core_stages(stages)?;
             layout.bytes()?;
         } else if self.shared_k2.is_some() {
-            let inv = cuteafd_loader::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
+            let inv = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
             layout.base = layout.base.with_core_stages(inv.shared_k2_stages(rows, unit, self.ranks)?)?;
             layout.bytes()?;
         }
@@ -719,12 +720,12 @@ impl<'a> NativePrograms<'a> {
 /// owners; these bytes must not be used as a total-engine allowance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneLayout {
-    base: cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout,
+    base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout,
     core: Option<crate::shared::dense_trellis::ProjectionLayout>,
 }
 
 impl std::ops::Deref for LaneLayout {
-    type Target = cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout;
+    type Target = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout;
     fn deref(&self) -> &Self::Target { &self.base }
 }
 impl std::ops::DerefMut for LaneLayout {
@@ -739,7 +740,7 @@ impl LaneLayout {
 
     pub fn for_ranks(cfg: &KimiK3Config, rows: usize, unit: usize, max_context: usize,
         scratch: NativeScratch, ranks: usize) -> Result<Self> {
-        Ok(Self { base: cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(
+        Ok(Self { base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(
             cfg, rows, unit, max_context, scratch, ranks)?, core: None })
     }
 
@@ -756,13 +757,13 @@ impl LaneLayout {
     pub fn max_context(&self) -> usize { self.max_context }
 
     pub fn shaped_owner(&self, rank: u8, lane: usize)
-        -> Result<cuteafd_loader::placement::families::kimi::ShapedOwner> {
+        -> Result<cuteafd_loader_kimi_k3::placement::families::kimi::ShapedOwner> {
         let extra_requests = self.core.as_ref().map(|core| -> Result<Vec<usize>> {
-            let layout = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout {
+            let layout = cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout {
                 extents: core.extents.clone(), rows: core.rows };
             Ok(layout.storage()?.owners.values().copied().collect())
         }).transpose()?.unwrap_or_default();
-        Ok(cuteafd_loader::placement::families::kimi::ShapedOwner::Lane {
+        Ok(cuteafd_loader_kimi_k3::placement::families::kimi::ShapedOwner::Lane {
             rank, lane, layout: self.base.clone(), extra_requests })
     }
 
@@ -823,10 +824,10 @@ fn subwave_extent(name: &str, bytes: usize, capacity: usize, window: &std::ops::
     -> Result<(usize, usize)> {
     ensure!(capacity > 0 && window.start < window.end && window.end <= capacity,
         "Kimi sub-wave operand {name} differs from admitted row layout");
-    if cuteafd_loader::families::kimi_k3::allocation::HOOK_SCRATCH.contains(&name)
+    if cuteafd_loader_kimi_k3::families::kimi_k3::allocation::HOOK_SCRATCH.contains(&name)
         || DSA_SCRATCH.contains(&name)
         || matches!(name, "native attention FP8 scratch" | "shared k2 summed" | "shared k2 egress")
-        || name == cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER {
+        || name == cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER {
         return Ok((0, bytes));
     }
     ensure!(bytes % capacity == 0, "Kimi row plane {name} stride differs from admission");
@@ -872,8 +873,8 @@ impl Lane<'_> {
                 })?;
             }
         }
-        if self.layout.operands.contains_key(cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER) {
-            let header = self.buffer(cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
+        if self.layout.operands.contains_key(cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER) {
+            let header = self.buffer(cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
             let mut initial = vec![0u8; header.bytes];
             let step = cuteafd_ffi::DecodeStepHeader::new(1, 1, false)?;
             initial[..step.as_bytes().len()].copy_from_slice(step.as_bytes());
@@ -959,7 +960,7 @@ impl Drop for LocalLane<'_> {
 pub(super) fn layer_attention_resident(cfg: &KimiK3Config, layer: usize, lane_index: usize,
     weights: &super::weights::LayerWeights<'_>, kda: &super::state::KdaBank<'_>,
     mla: &super::mla::CacheBank<'_>) -> Result<(bool, bool, Option<bool>)> {
-    use cuteafd_loader::families::kimi_k3::config::KimiAttention;
+    use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention;
     Ok(match cfg.attention.get(layer) {
         Some(KimiAttention::Kda) => (
             weights.kda().is_ok() || weights.is_core("kda.output") || weights.native.contains_key("kda.output"),
@@ -1028,7 +1029,7 @@ impl<'a> LocalLane<'a> {
 
     pub(super) fn rows(&self) -> usize { self.lane.rows() }
     pub(super) fn decode_rows(&self) -> usize { self.programs.decode_rows }
-    fn decode_cap(&self) -> usize { cuteafd_loader::families::kimi_k3::decode_capacity(self.programs.decode_rows) }
+    fn decode_cap(&self) -> usize { cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(self.programs.decode_rows) }
     pub fn check_context_live_ready(&self) -> Result<()> {
         if let Some((context, _)) = &self.context {
             context.exchange.check_live_ready()?;
@@ -1056,7 +1057,7 @@ impl<'a> LocalLane<'a> {
         result
     }
     fn step_header(&self) -> Result<cuteafd_ffi::DecodeStepHeaderDeviceRef> {
-        let header = self.lane.buffer(cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
+        let header = self.lane.buffer(cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
         cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header)
             .context("Kimi decode step header pointer/extent invalid")
     }
@@ -1070,7 +1071,7 @@ impl<'a> LocalLane<'a> {
     }
     fn upload_step_header(&self, live_rows: usize, bucket_rows: usize, speculative: bool) -> Result<()> {
         let header = cuteafd_ffi::DecodeStepHeader::new(live_rows, bucket_rows, speculative)?;
-        let destination = self.lane.buffer(cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
+        let destination = self.lane.buffer(cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER)?;
         self.stream().device.run(|| {
             // SAFETY: fixed admitted decode step header and retained lane stream
             // outlive all bucketed replays; ordered staging owns the host source.
@@ -1114,7 +1115,7 @@ impl<'a> LocalLane<'a> {
     pub fn reset_cold_state(&self) -> Result<()> {
         self.stream().device.run(|| {
             for (layer, attention) in self.cfg.attention.iter().enumerate() {
-                if *attention != cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda { continue; }
+                if *attention != cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { continue; }
                 for buffer in self.kda.slot(layer, 0)? {
                     // SAFETY: retained slot zero belongs to this lane and all
                     // previous work is ordered before this exact stream.
@@ -1247,7 +1248,7 @@ impl<'a> LocalLane<'a> {
                 self.upload_attention(metadata)?;
                 self.attention = Some(AttentionShape { rows: metadata.rows, sequences: 1 });
                 if self.context.is_some() && self.cfg.attention[layer]
-                    == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla {
+                    == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla {
                     self.context_gathered(layer, metadata.rows)?;
                 } else { self.attention_body(layer, metadata.rows, false, 1)?; }
                 first += metadata.rows;
@@ -1363,7 +1364,7 @@ impl<'a> LocalLane<'a> {
         self.kda.zero_startup_state()
     }
 
-    pub fn graph_core(&self) -> cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat {
+    pub fn graph_core(&self) -> cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat {
         self.programs.graph_core()
     }
 
@@ -1516,7 +1517,7 @@ impl<'a> LocalLane<'a> {
         let [state, conv, replay, table] = self.kda.commit_operands(self.lane_index)?;
         let bytes = tables.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
         let layers = self.cfg.attention.iter().filter(|kind|
-            **kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda).count();
+            **kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda).count();
         let stream = self.stream();
         stream.device.run(|| {
             // SAFETY: ordered copy fence, not a compute drain. The admitted table
@@ -1617,7 +1618,7 @@ impl<'a> LocalLane<'a> {
     pub fn attention(&mut self, layer: usize, rows: usize, speculative: bool) -> Result<CuteafdDeviceBuffer> {
         let shape = self.attention.ok_or_else(|| anyhow::anyhow!("Kimi attention metadata not staged"))?;
         ensure!(shape.rows == rows && (!speculative || rows <= self.decode_rows()), "Kimi attention staged row shape/speculation");
-        let sequences = if self.cfg.attention[layer] == cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda {
+        let sequences = if self.cfg.attention[layer] == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda {
             shape.sequences
         } else { 1 };
         // Speculative keys replay the verify programs (replay records, verify MLA);
@@ -1651,7 +1652,7 @@ impl<'a> LocalLane<'a> {
         let device = self.lane.stream.device;
         let live = self.live_rows_ptr();
         match self.programs.w8.cfg.attention.get(layer) {
-            Some(cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda) => {
+            Some(cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda) => {
                 let [state, conv_state, replay] = self.kda.layer(layer, self.lane_index)?;
                 let weights = weights.kda()?;
                 let wide = rows > self.decode_rows();
@@ -1664,7 +1665,7 @@ impl<'a> LocalLane<'a> {
                 // on `self.lane.stream.device`, disjoint from writable KDA buffers.
                 device.run(|| { unsafe { self.programs.kda[usize::from(wide)].launch_live(weights, batch, live, self.lane.stream.raw)?; } Ok(()) })?;
             }
-            Some(cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla) => {
+            Some(cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla) => {
                 let programs = &self.programs.mla[usize::from(weights.attention == crate::shared::placement::layers::AttentionShare::Whole)];
                 let wide = rows > self.decode_rows();
                 let program = if wide { &programs.extend } else if speculative { &programs.verify } else { &programs.decode };
@@ -1696,7 +1697,7 @@ impl<'a> LocalLane<'a> {
     }
 
     fn context_slot(&self, layer: usize) -> Result<crate::shared::peer_split::context::SlotBuffers> {
-        use cuteafd_loader::families::kimi_k3::config::KimiAttention;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention;
         ensure!(self.cfg.attention.get(layer) == Some(&KimiAttention::Mla), "Kimi context requires MLA");
         let ordinal = self.cfg.attention[..layer].iter().filter(|&&kind| kind == KimiAttention::Mla).count();
         let owner = &self.context.as_ref().context("Kimi context not bound")?.0;
@@ -1979,7 +1980,7 @@ impl<'a> LocalLane<'a> {
         let rank = self.rank;
         let lane = self.lane_index;
         let ordinal = self.cfg.attention[..layer].iter().filter(|&&kind|
-            kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).count();
+            kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).count();
         let live = self.live_rows_ptr();
         if !live.is_null() {
             // SAFETY: `live` is the lane's admitted persistent `DECODE_STEP_HEADER` on this
@@ -2059,7 +2060,7 @@ impl<'a> LocalLane<'a> {
         let (context, programs) = self.context.as_ref().context("Kimi context not bound")?;
         let owner = &context.ranks[self.rank];
         let ordinal = self.cfg.attention[..layer].iter().filter(|&&kind|
-            kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).count();
+            kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).count();
         let staging = owner.staging(ordinal % 2)?;
         let attention = &self.programs.mla[0].extend;
         let batch = cuteafd_ffi::KimiMlaBatch { rows, requests: 1,
@@ -2112,12 +2113,12 @@ impl<'a> LocalLane<'a> {
                     let split = local.native_attention(self.layer)?;
                     let q_b_shape = if let Some(q_b) = weights.native.get("mla.q_b") {
                         ensure!(q_b.layout.rank==local.rank && q_b.layout.ranks==2
-                            && q_b.layout.split==cuteafd_loader::formats::trellis_core::CoreSplit::Output,
+                            && q_b.layout.split==cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output,
                             "Kimi capture native q_b shard identity");
                         q_b.layout.shape
                     } else if split {
                         let q_b=weights.core("mla.q_b")?;
-                        ensure!(q_b.side==cuteafd_loader::formats::dense_trellis::TrellisSide::Output,
+                        ensure!(q_b.side==cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
                             "Kimi capture K6 q_b output share");
                         q_b.shape
                     } else {
@@ -2470,7 +2471,7 @@ impl<'a> LocalLane<'a> {
         }
         if let Some(capture) = &self.capture {
             let layout = &weights.layout;
-            let partial = layout.ranks == 2 && layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input;
+            let partial = layout.ranks == 2 && layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input;
             let mut site = self.capture_site(layer, name, rows)?;
             site["native"] = serde_json::json!({"stem":layout.stem,"shape_nk":layout.shape,
                 "fp8":layout.fp8,"rank":layout.rank,"ranks":layout.ranks,"split":format!("{:?}",layout.split)});
@@ -2507,7 +2508,7 @@ impl<'a> LocalLane<'a> {
     }
     fn attention_core(&self,layer:usize,rows:usize,speculative:bool)->Result<CuteafdDeviceBuffer> {
         use cuteafd_ffi::{KimiKdaCoreWeights,KimiKdaCoreBatch};
-        use cuteafd_loader::families::kimi_k3::config::KimiAttention;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention;
         let weights=self.layer(layer)?;
         let programs=self.programs.core.as_ref().context("K6 programs not resolved before admission")?;
         let input=self.plane("normalized",rows,7168)?;
@@ -2708,7 +2709,7 @@ impl<'a> LocalLane<'a> {
             }
             CoreMeet::K6 { local, peer } => {
                 let weights=self.layer(layer)?;
-                let name=if ffn {"ffn.down"}else if self.cfg.attention[layer]==cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda {
+                let name=if ffn {"ffn.down"}else if self.cfg.attention[layer]==cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda {
                     "kda.output"
                 }else{"mla.output"};
                 let weight=weights.core(name)?;
@@ -2926,7 +2927,7 @@ pub struct SequenceRows<'p> {
     pub pages: &'p [u32],
 }
 
-use cuteafd_loader::families::kimi_k3::allocation::{ATTENTION_METADATA, DSA_METADATA, DSA_SCRATCH};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::ATTENTION_METADATA, families::kimi_k3::allocation::DSA_METADATA, families::kimi_k3::allocation::DSA_SCRATCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AttentionShape {
@@ -3344,15 +3345,15 @@ impl IoLayout {
     }
 
     pub fn for_ranks(cfg: &KimiK3Config, rank: usize, rows: usize,
-        core: &cuteafd_loader::families::kimi_k3::core::CoreInventory, ranks: usize) -> Result<Self> {
+        core: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, ranks: usize) -> Result<Self> {
         Self::for_ranks_rows(cfg, rank, rows, core, ranks, 64)
     }
 
     pub fn for_ranks_rows(cfg: &KimiK3Config, rank: usize, rows: usize,
-        core: &cuteafd_loader::families::kimi_k3::core::CoreInventory, ranks: usize, decode_rows: usize) -> Result<Self> {
+        core: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, ranks: usize, decode_rows: usize) -> Result<Self> {
         ensure!(cfg.hidden == 7168 && cfg.vocab_size == 163840, "Kimi native IO hidden/vocabulary geometry");
         ensure!(matches!(ranks, 1 | 2) && rank < ranks
-            && (1..=cuteafd_loader::families::kimi_k3::allocation::LANE_ROWS_MAX).contains(&rows)
+            && (1..=cuteafd_loader_kimi_k3::families::kimi_k3::allocation::LANE_ROWS_MAX).contains(&rows)
             && (1..=128).contains(&decode_rows),
             "Kimi IO rank/row geometry");
         Ok(Self { rank, ranks, rows, decode_rows, hidden: cfg.hidden, vocab: cfg.vocab_size,
@@ -3360,7 +3361,7 @@ impl IoLayout {
     }
 
     pub fn with_core(cfg:&KimiK3Config,rank:usize,rows:usize,
-        core:&cuteafd_loader::families::kimi_k3::core::CoreInventory)->Result<Self> {
+        core:&cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory)->Result<Self> {
         Self::for_ranks(cfg, rank, rows, core, 2)
     }
 
@@ -3369,7 +3370,7 @@ impl IoLayout {
     }
 
     fn extents(&self) -> [usize; 3] {
-        cuteafd_loader::families::kimi_k3::allocation::io_extents_with_logits(
+        cuteafd_loader_kimi_k3::families::kimi_k3::allocation::io_extents_with_logits(
             self.vocab, self.rank, self.rows, self.logit_rows(), self.core_head, self.ranks).expect("validated token IO owners")
     }
 
@@ -3584,7 +3585,7 @@ mod packing_inventory_tests {
             ensure!(!required.is_empty(), "installed Kimi program group is empty");
             // The filter drops none of a BF16 or FP8 launch's record programs, and keeps unlisted ones.
             for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
-                for name in cuteafd_loader::families::kimi_k3::records::record_programs(format) {
+                for name in cuteafd_loader_kimi_k3::families::kimi_k3::records::record_programs(format) {
                     assert!(!packing_program(&name, core) || required.contains(name.as_str()), "{name} (core={core})");
                 }
             }
@@ -3613,7 +3614,7 @@ mod packing_inventory_tests {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
         // Without and with every integer-record program; `manifest` above is the publication.
-        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let (baseline, full) = cuteafd_loader_kimi_k3::plan::testing::kimi_record_manifests(&manifest);
         let entries = baseline["programs"].as_array().context("installed program inventory")?.iter()
             .map(|program| Ok((program["name"].as_str().context("installed program name")?, &program["geometry"])))
             .collect::<Result<Vec<_>>>()?;
@@ -3647,7 +3648,7 @@ mod packing_inventory_tests {
         integer: std::collections::BTreeSet<String>,
         /// `coordinator_packing_cap` without and with a compact core.
         packing_caps: [usize; 2],
-        charged: Vec<cuteafd_loader::placement::ProgramSet>,
+        charged: Vec<cuteafd_loader_placement::placement::ProgramSet>,
     }
 
     fn built_library_facts(library: &str, manifest: &str) -> Result<LibraryFacts> {
@@ -3657,7 +3658,7 @@ mod packing_inventory_tests {
         let native = unsafe { cuteafd_ffi::NativeLibrary::load(input(library)?)? };
         // An explicit SM count: a CPU-only run has no device to ask.
         let programs = native.programs()?.with_manifest_for_sms(&input(manifest)?, 188)?;
-        let listed = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        let listed = cuteafd_loader_kimi_k3::families::kimi_k3::records::integer_record_programs();
         let packing_caps = [coordinator_packing_cap(&programs, false, 4096, &[], fp8())?,
             coordinator_packing_cap(&programs, true, 4096, &[], fp8())?];
         let catalogue = packing_inventory(None, &[])?;
@@ -3671,7 +3672,7 @@ mod packing_inventory_tests {
                         let set = super::super::startup::charged_programs(
                             fp8(),
                             programs.names(),
-                            cuteafd_loader::families::kimi_k3::records::ProgramChargeScope {
+                            cuteafd_loader_kimi_k3::families::kimi_k3::records::ProgramChargeScope {
                                 is_k31,
                                 has_split_core,
                                 gpus,
@@ -3719,7 +3720,7 @@ mod packing_inventory_tests {
         ensure!(!records.is_empty() && records.iter().all(|record| record.int().is_some()),
             "the mixed library must be checked for integer records, not {records:?}");
         let expected = records.iter().flat_map(|record|
-            cuteafd_loader::families::kimi_k3::records::record_programs(*record)).collect();
+            cuteafd_loader_kimi_k3::families::kimi_k3::records::record_programs(*record)).collect();
         let mixed = built_library_facts("CUTEAFD_MIXED_NATIVE_LIB", "CUTEAFD_MIXED_PROGRAM_MANIFEST")?;
         assert!(!mixed.integer.is_empty(), "the mixed library has no integer programs");
         assert_eq!(mixed.integer, expected, "the mixed library must export exactly the named records' programs");
@@ -3820,8 +3821,8 @@ mod packing_inventory_tests {
 
     #[test]
     fn native_packing_uses_only_resolver_selected_names() -> Result<()> {
-        use cuteafd_loader::{formats::native_attention::NativeProjection,
-            families::kimi_k3::core::{CoreInventory, CoreSplit}};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::core::CoreInventory, families::kimi_k3::core::CoreSplit};
+        use cuteafd_loader_placement::formats::native_attention::NativeProjection;
         for fp8 in [false, true] { for ranks in [1, 2] { for rows in [64, 2752] {
             let core = CoreInventory { native: BTreeMap::from([
                 ("language_model.model.layers.0.self_attn.o_proj".into(),
@@ -3853,7 +3854,7 @@ mod packing_inventory_tests {
 mod tests {
     use super::*;
     use cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE;
-    use cuteafd_loader::families::kimi_k3::allocation::{SCRATCH_PHASES, ARENA_ALIGNMENT};
+    use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::SCRATCH_PHASES, families::kimi_k3::allocation::ARENA_ALIGNMENT};
 
     fn i32_metadata(bytes: &[u8]) -> Vec<i32> {
         bytes.chunks_exact(4).map(|value| i32::from_le_bytes(value.try_into().unwrap())).collect()
@@ -3867,15 +3868,15 @@ mod tests {
 
     #[test]
     fn native_partial_accepts_the_published_bf16_wire() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::core::CoreInventory;
-        use cuteafd_loader::formats::{native_attention::NativeProjection, trellis_core::CoreSplit};
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory;
+        use cuteafd_loader_placement::{formats::native_attention::NativeProjection, formats::trellis_core::CoreSplit};
         let mut inventory = CoreInventory::default();
         for (stem, input) in [("language_model.model.layers.0.self_attn.o_proj", 12288),
             ("language_model.model.layers.1.block_sparse_moe.shared_experts.down_proj", 6144)] {
             inventory.native.insert(stem.into(), NativeProjection {
                 shape: [7168, input], split: CoreSplit::Input, fp8: true });
         }
-        let hidden = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?.hidden;
+        let hidden = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?.hidden;
         let capacity = inventory.attention_receive_bytes(4096, 2)?;
         assert_eq!(capacity, 117_440_512);
         for rows in 1..=4096 {
@@ -3945,13 +3946,13 @@ mod tests {
 
     #[test]
     fn subwave_views_partition_persistent_rows_and_preserve_residual_planes() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for (rows, unit, waves) in [(4096, 1408, 1), (8192, 4096, 2), (8256, 2752, 3), (8192, 2048, 4)] {
             let mut layout = LaneLayout::new(&cfg, rows, unit, 1_048_576, NativeScratch { kda: 16, mla: [16; 3] })?;
-            layout.base=layout.base.with_core_stages(cuteafd_loader::families::kimi_k3::core::
+            layout.base=layout.base.with_core_stages(cuteafd_loader_kimi_k3::families::kimi_k3::core::
                 lane_extents(rows,unit,16,16,16,16)?)?;
             let windows = crate::shared::prefill_pipeline::prefill_units(rows, unit, waves, 256)?;
-            for name in cuteafd_loader::families::kimi_k3::allocation::CORE_MEET_PLANES {
+            for name in cuteafd_loader_kimi_k3::families::kimi_k3::allocation::CORE_MEET_PLANES {
                 let element=if name=="K6 reduced" {4}else{2};
                 assert_eq!(layout.operands[name],rows*7168*element);
                 for window in &windows {
@@ -3962,8 +3963,8 @@ mod tests {
             assert_eq!(windows.len(), if waves == 1 { 3 } else { waves });
             for (&name, &bytes) in &layout.operands {
                 if layout.arena_offsets.contains_key(name) || ATTENTION_METADATA.contains(&name) { continue; }
-                if cuteafd_loader::families::kimi_k3::allocation::HOOK_SCRATCH.contains(&name)
-                    || name == cuteafd_loader::families::kimi_k3::allocation::DECODE_STEP_HEADER {
+                if cuteafd_loader_kimi_k3::families::kimi_k3::allocation::HOOK_SCRATCH.contains(&name)
+                    || name == cuteafd_loader_kimi_k3::families::kimi_k3::allocation::DECODE_STEP_HEADER {
                     for window in &windows {
                         assert_eq!(subwave_extent(name, bytes, layout.rows, window)?, (0, bytes));
                     }
@@ -4006,7 +4007,7 @@ mod tests {
 
     #[test]
     fn three_wave_metadata_preserves_exact_unpadded_tail_rows() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = LaneLayout::new(&cfg, 8256, 2752, 16384, NativeScratch { kda: 16, mla: [16; 3] })?;
         for rows in [65usize, 1375, 1376, 2751, 2752] {
             let start = 63;
@@ -4033,7 +4034,7 @@ mod tests {
 
     #[test]
     fn unit_metadata_banks_match_individual_staging_including_decode_sized_tail() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = LaneLayout::new(&cfg, 8256, 2752, 16384, NativeScratch { kda: 16, mla: [16; 3] })?;
         for span in [65usize, 2048, 2752, 5505, 8256] {
             let mut pool = cuteafd_engine::prefix::RefPagePool::new(256, 64);
@@ -4104,8 +4105,8 @@ mod tests {
 
     #[test]
     fn k31_gathered_index_tables_keep_causal_decode_tails_in_independent_banks() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::{allocation::DsaScratch, config::KimiDsaConfig};
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::DsaScratch, families::kimi_k3::config::KimiDsaConfig};
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.dsa = Some(KimiDsaConfig { heads: 32, head_dim: 128, topk: 2048 });
         let mut layout = LaneLayout::new(&cfg, 5505, 2752, 8192, NativeScratch { kda: 16, mla: [16; 3] })?;
         layout.base = layout.base.with_dsa(&cfg, DsaScratch { producer: 16, selector: 16 })?;
@@ -4200,8 +4201,8 @@ mod tests {
         let table = i32_metadata(&metadata.page_table);
         for row in 0..3 { assert_eq!(&table[row * 4..row * 4 + 4], &[a[0] as i32, a[1] as i32, 0, 0]); }
         for row in 3..5 { assert_eq!(&table[row * 4..row * 4 + 4], &[b[0] as i32, 0, 0, 0]); }
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(
-            &cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
+            &cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = LaneLayout::new(&cfg, 64, 64, 256, NativeScratch { kda: 16, mla: [16; 3] })?;
         metadata.check_layout(&layout)?;
         for (name, bytes) in metadata.uploads() { assert!(bytes.len() <= layout.operands[name]); }
@@ -4240,7 +4241,7 @@ mod tests {
         let mut pool = cuteafd_engine::prefix::RefPagePool::parity(16, 64, 0);
         pool.alloc_for(0..16)?;
         let pages = [14, 9, 4, 3, 12, 5, 6, 7];
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let lane = LaneLayout::new(&cfg, 384, 128, 512, NativeScratch { kda: 16, mla: [16; 3] })?;
         for start in [0, 63, 64, 127, 255] { for rows in [1, 4, 64, 65, 128] {
             let sequences = [SequenceRows { slot: 1, start, rows, pages: &pages }];
@@ -4349,7 +4350,7 @@ mod tests {
         let fixture = Fixture::build()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 1 };
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let mut layout = LaneLayout::new(&cfg, 64, 64, 128, NativeScratch { kda: 16, mla: [16; 3] })?;
         layout.operands.retain(|name, _| ATTENTION_METADATA.contains(name));
         layout.arena_offsets.clear();
@@ -4403,11 +4404,11 @@ mod tests {
     #[test]
     fn k31_index_uploads_retain_sources_and_graph_pointers_across_unit_banks() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::kimi_k3::{allocation::DsaScratch, config::KimiDsaConfig};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::DsaScratch, families::kimi_k3::config::KimiDsaConfig};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 1 };
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.dsa = Some(KimiDsaConfig { heads: 32, head_dim: 128, topk: 2048 });
         let mut layout = LaneLayout::new(&cfg, 130, 65, 512, NativeScratch { kda: 16, mla: [16; 3] })?;
         layout.base = layout.base.with_dsa(&cfg, DsaScratch { producer: 16, selector: 16 })?;
@@ -4509,7 +4510,7 @@ mod tests {
         let lane = Lane { stream: stream.clone(),
             operands: BTreeMap::from([("delta", Allocation::new(device, 16, crate::shared::memory::TEST)?)]),
             arena: Some(Allocation::new(device, 32, crate::shared::memory::TEST)?),
-            layout: LaneLayout { base: cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout {
+            layout: LaneLayout { base: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout {
                 rows: 1, unit: 1, decode_rows: 64, max_context: 64, operands: BTreeMap::from([("delta", 16)]),
                 arena_offsets: BTreeMap::new(), arena_bytes: 32 }, core: None }, window: None, metadata_bank: 0, core: None };
         assert!(!fixture.events()?.contains('d'));
@@ -4528,12 +4529,12 @@ mod tests {
     fn entry_token_io_retains_weights_and_drains_before_storage() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_core::{DType, TensorInfo, TensorRole};
-        use cuteafd_loader::LoadedTensor;
+        use cuteafd_loader_io::LoadedTensor;
         use super::super::weights::GlobalLayout;
         let fixture = Fixture::build()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 1 };
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.hidden = 4;
         cfg.vocab_size = 8;
         let layout = GlobalLayout::pair(&cfg)?;
@@ -4580,7 +4581,7 @@ mod tests {
 
     #[test]
     fn head_output_extent_is_independent_of_prefill_span() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for ranks in [1, 2] {
             for rank in 0..ranks {
                 let decode = IoLayout::for_ranks(&cfg, rank, 64, &Default::default(), ranks)?;
@@ -4596,7 +4597,7 @@ mod tests {
 
     #[test]
     fn token_io_extents_are_native_bounded_and_lane_private() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for rows in [1, 16, 64, 4096, 8192, 8256] {
             let entry = IoLayout::new(&cfg, 0, rows)?;
             let terminal = IoLayout::new(&cfg, 1, rows)?;
@@ -4622,9 +4623,9 @@ mod tests {
 
     #[test]
     fn native_head_reuses_layer_scratch_and_drops_only_legacy_head_workspace() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::core::{CoreInventory,CoreProjection,CoreSplit};
-        use cuteafd_loader::formats::exl3_storage::Exl3Codebook;
-        let cfg=KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::core::CoreInventory, families::kimi_k3::core::CoreProjection, families::kimi_k3::core::CoreSplit};
+        use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+        let cfg=KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem="language_model.lm_head".to_owned();
         let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{stem,bits:6,
             codebook:Exl3Codebook::Mcg,shape:[cfg.vocab_size,cfg.hidden],stored_outputs:cfg.vocab_size,
@@ -4641,9 +4642,9 @@ mod tests {
 
     #[test]
     fn single_owner_token_io_combines_entry_and_terminal_extents() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::core::{CoreInventory, CoreProjection, CoreSplit};
-        use cuteafd_loader::formats::exl3_storage::Exl3Codebook;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::core::CoreInventory, families::kimi_k3::core::CoreProjection, families::kimi_k3::core::CoreSplit};
+        use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem = "language_model.lm_head".to_owned();
         let core = CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
             stem, bits: 6, codebook: Exl3Codebook::Mcg, shape: [cfg.vocab_size, cfg.hidden],
@@ -4667,7 +4668,7 @@ mod tests {
 
     #[test]
     fn fused_residual_schedule_matches_every_layer_and_output_frontier() {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         let mut stored = 0;
         for layer in 0..cfg.layers {
             let attention = residual_site(&cfg, MixSite::Attention(layer)).unwrap();
@@ -4690,8 +4691,8 @@ mod tests {
 
     #[test]
     fn owned_mla_and_kda_keep_replicated_stored_residuals_bit_equal() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::{config::KimiAttention, reference::bf16};
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::reference::bf16};
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let embedding = (0..32).map(|i| bf16((i as f32 - 15.0) / 13.0)).collect::<Vec<_>>();
         let mut prefixes = [embedding.clone(), embedding.clone()];
         let mut stored: [Vec<Vec<f32>>; 2] = [vec![], vec![]];
@@ -4774,7 +4775,7 @@ mod tests {
 
     #[test]
     fn lane_layout_uses_native_extents_without_hidden_engine_allowances() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let scratch = NativeScratch { kda: 4096, mla: [512, 0, 1024] };
         for rows in [1, 16, 4096] {
             let layout = LaneLayout::new(&cfg, rows, (rows).min(4096), 1_048_576, scratch)?;
@@ -4857,7 +4858,7 @@ mod tests {
                 }
             }
         }
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for rows in [1, 4, 16, 64, 4096] {
             let layout = LaneLayout::new(&cfg, rows, (rows).min(4096), 1_048_576,
                 NativeScratch { kda: 4096, mla: [1024, 8192, 4096] })?;
@@ -4868,11 +4869,11 @@ mod tests {
             for layer in 0..cfg.layers {
                 serial.kernel(0, None)?; // attention residual mix
                 match cfg.attention[layer] {
-                    cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda => {
+                    cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda => {
                         serial.kernel(0, Some(0))?; // recurrent producer
                         serial.kernel(0, Some(0))?; // normalized output projection consumer
                     }
-                    cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla => {
+                    cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla => {
                         for _ in 0..3 { serial.kernel(0, Some(1))?; } // producer, attention, output
                     }
                 }
@@ -4914,8 +4915,8 @@ mod tests {
 
     #[test]
     fn core_stage_arena_preserves_bf16_offsets_and_full_prefill_capacity() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::{allocation::CORE_MEET_PLANES, core::lane_extents};
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::CORE_MEET_PLANES, families::kimi_k3::core::lane_extents};
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         // Installed-package peaks; the split KDA recurrence is larger than fused.
         let scratch = NativeScratch { kda: 629_464_064,
             mla: [168_296_448, 101_056_512, 201_326_592] };
@@ -4965,9 +4966,9 @@ mod tests {
 
     #[test]
     fn captured_core_phases_require_lane_order_and_fenced_peer_meets() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::{allocation::CORE_MEET_PLANES, core::lane_extents};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::CORE_MEET_PLANES, families::kimi_k3::core::lane_extents};
         struct Schedule<'a> {
-            layout: &'a cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout,
+            layout: &'a cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout,
             clocks: [[usize; 2]; 2],
             uses: Vec<(&'static str, [usize; 2])>,
         }
@@ -5008,7 +5009,7 @@ mod tests {
                 Ok(())
             }
         }
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for (rows, unit) in [(1, 1), (4, 4), (16, 16), (64, 64), (4096, 4096), (8192, 4096), (8256, 2752), (8192, 2048)] {
             let scratch = NativeScratch { kda: 629_464_064,
                 mla: [168_296_448, 101_056_512, 201_326_592] };
@@ -5021,11 +5022,11 @@ mod tests {
                 // Mixed checkpoints retain fused BF16 captures between K6 ones.
                 if layer % 2 == 0 {
                     let phase = usize::from(cfg.attention[layer]
-                        == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla);
+                        == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla);
                     captured.kernel(0, SCRATCH_PHASES[phase])?;
                 } else {
                     let range = if cfg.attention[layer]
-                        == cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda { 0..3 } else { 3..7 };
+                        == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Kda { 0..3 } else { 3..7 };
                     for phase in &phases[range] { captured.kernel(0, phase)?; }
                     captured.meet("K6 attention partial")?;
                 }
@@ -5072,8 +5073,8 @@ mod tests {
 
     #[test]
     fn unbound_ops_name_their_work_item() {
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(
-            &cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
+            &cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         let plane = Plane { ptr: std::ptr::null_mut(), rows: 1, width: cfg.hidden };
         let error = super::super::block::forward(&cfg, &mut Pending, plane, cfg.layers).unwrap_err().to_string();
         // Layer 0 runs no attention mix: the first op is its input norm.
@@ -5220,8 +5221,8 @@ mod expert_usage_tests {
 
     #[test]
     fn shared_k2_tp2_partial_wire_and_meet_are_full_f32_and_refuse_bf16_basis() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::core::CoreInventory;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let mut core = CoreInventory::default();
         core.shared_pmul_k2 = true;
         assert!(core.needs_f32_peer_receive(2));
@@ -5229,7 +5230,7 @@ mod expert_usage_tests {
 
         // TP2 lane layout includes shared K2 partial, summed, egress, and phase-arena rot/gate/up.
         let scratch = NativeScratch { kda: 4096, mla: [512, 0, 1024] };
-        let base = cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(
+        let base = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(
             &cfg, 8256, 2752, 1_048_576, scratch, 2,
         )?
         .with_core_stages(core.shared_k2_stages(8256, 2752, 2)?)?;

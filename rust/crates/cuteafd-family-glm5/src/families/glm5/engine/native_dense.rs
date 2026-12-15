@@ -36,7 +36,7 @@ pub struct NativeScratch<'a> {
 
 impl<'a> NativeScratch<'a> {
     pub fn new(engine: &GlmEngine<'a>,
-        layout: &cuteafd_loader::families::glm5::native::ScratchLayout) -> Result<Self> {
+        layout: &cuteafd_loader_glm5::families::glm5::native::ScratchLayout) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("native-dense-scratch");
         let device = crate::shared::memory::device::Device {
             library: engine.library, id: engine.library.cuda_get_device()? };
@@ -90,7 +90,7 @@ impl<'a> GlmEngine<'a> {
         let s = self.native_scratch(rank, w)?;
         let projection_geometry = layer.native_projections.get(projection).context("native projection geometry")?;
         self.on(rank, || programs.linear(projection_geometry,
-            |component| layer.native(&cuteafd_loader::plan::exlr8::dense::requests::key(projection, component)),
+            |component| layer.native(&cuteafd_loader_placement::plan::exlr8::dense::requests::key(projection, component)),
             s.linear.view(),
             x, rows, bf16_out, self.exlr8_prefill_activations == super::super::Exlr8PrefillActivations::A8,
             self.stream_of(rank)))
@@ -175,7 +175,7 @@ impl<'a> GlmEngine<'a> {
             self.on(rank, || unsafe { programs.companion("exlr8_dense_f32_narrow_pack_n128_p160")?
                 .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], count as u32, 0, stream).map_err(anyhow::Error::from) })?;
             self.on(rank, || unsafe { programs.companion("exlr8_dense_bf16_index_weights")?
-                .launch(&[x.ptr, layer.native(&cuteafd_loader::plan::exlr8::dense::requests::key("index_w", "bf16"))?.ptr, s.linear.view().acc.ptr],
+                .launch(&[x.ptr, layer.native(&cuteafd_loader_placement::plan::exlr8::dense::requests::key("index_w", "bf16"))?.ptr, s.linear.view().acc.ptr],
                     count as u32, 0, stream)?;
                 programs.companion("exlr8_dense_f32_narrow_pack_n32_p160")?
                     .launch(&[s.linear.view().acc.ptr, s.kw.buffer.ptr], count as u32, 128, stream).map_err(anyhow::Error::from) })?;
@@ -270,9 +270,9 @@ impl<'a> GlmEngine<'a> {
             return false;
         }
         layer.core.get(key).is_some_and(|weight|
-            weight.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)
+            weight.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
             || layer.attention_native.get(key).is_some_and(|w| w.layout.ranks > 1
-                && w.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input)
+                && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)
     }
 
     /// Native cores occupy a disjoint partition of each existing receive slot:
@@ -412,7 +412,7 @@ impl<'a> GlmEngine<'a> {
                     crate::shared::dense_trellis::retain_partial(&programs.narrow, core, retained,
                         rows * weights.shape[0], stream)
                 }
-            } else if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
+            } else if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
                 if step_header.is_some() {
                     projection.local_partial_live(rows, input, weights, trellis_scratch, output, step_header, stream)
                 } else {
@@ -602,25 +602,25 @@ mod charge_tests {
     /// width, so a 4096-row prefill lane charges no gigabyte-class partials.
     #[test]
     fn prefill_lane_scratch_charges_decode_sized_partials() {
-        use cuteafd_loader::families::glm5::GlmIndexer;
+        use cuteafd_loader_glm5::families::glm5::GlmIndexer;
         let cfg = GlmDsaConfig { vocab_size: 154880, hidden: 6144, layers: 78, heads: 64, q_lora_rank: 2048,
             kv_lora_rank: 512, qk_nope_head_dim: 192, qk_rope_head_dim: 64, v_head_dim: 256,
             index_heads: 32, index_head_dim: 128, index_topk: 2048, indexers: vec![GlmIndexer::Full; 78],
             first_moe_layer: 3, dense_intermediate: 12288, experts: 256, topk: 8, moe_intermediate: 2048,
             shared_experts: 1, routed_scale: 2.5, rope_theta: 8000000.0, rms_norm_eps: 1e-5,
-            mtp_layers: 1, eos_tokens: vec![154820], variant: cuteafd_loader::families::glm5::GlmVariant::Glm,
+            mtp_layers: 1, eos_tokens: vec![154820], variant: cuteafd_loader_glm5::families::glm5::GlmVariant::Glm,
             kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         let root = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::exlr8::glm_snapshot(root.path());
-        let records = cuteafd_loader::plan::exlr8::dense::DenseRecord::inventory(root.path()).unwrap();
-        let plan = cuteafd_loader::plan::exlr8::dense::DensePlan::for_rank(&records, 2, 0).unwrap();
-        let layouts = cuteafd_loader::families::glm5::native::scratch_layouts(&cfg, &records, &plan,
+        cuteafd_loader_glm5::plan::testing::exlr8::glm_snapshot(root.path());
+        let records = cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(root.path()).unwrap();
+        let plan = cuteafd_loader_placement::plan::exlr8::dense::DensePlan::for_rank(&records, 2, 0).unwrap();
+        let layouts = cuteafd_loader_glm5::families::glm5::native::scratch_layouts(&cfg, &records, &plan,
             NATIVE_DECODE_ROWS, 4096, false).unwrap();
         let (decode, prefill) = (layouts[0].bytes().unwrap(), layouts[1].bytes().unwrap());
         // Rows-proportional terms only: no 1 GiB (4096 x 8 x 8192 x 4) partial.
         assert!(prefill < 640 << 20, "prefill lane scratch {prefill}");
         assert!(decode < 32 << 20, "decode scratch {decode}");
-        let wide = cuteafd_loader::families::glm5::native::scratch_layouts(&cfg, &records, &plan,
+        let wide = cuteafd_loader_glm5::families::glm5::native::scratch_layouts(&cfg, &records, &plan,
             NATIVE_DECODE_ROWS, 4096, true).unwrap();
         let a8 = wide[1].linear.records.unwrap();
         assert_eq!(a8, 256 * (128 / 32) * 528);

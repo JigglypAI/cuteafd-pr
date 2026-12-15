@@ -7,7 +7,7 @@ use cuteafd_engine::media::{EmbeddingCache, EncoderClient, MediaAdmission, Media
 pub(super) struct Prepared {
     pub job: NativeRequest,
     pub prompt: Vec<u32>,
-    pub images: Vec<cuteafd_loader::V41ImageSpan>,
+    pub images: Vec<cuteafd_loader_io::V41ImageSpan>,
 }
 impl Prepared {
     pub fn new(
@@ -16,12 +16,12 @@ impl Prepared {
         limits: cuteafd_api::openai::NativeLimits,
     ) -> Result<Self> {
         let prompt = crate::shared::probe::prompt_ids(&job.probe, || {
-            Ok(cuteafd_loader::encode_tokenizer_prompt(snapshot, &job.prompt, &job.literal_spans)?)
+            Ok(cuteafd_loader_io::encode_tokenizer_prompt(snapshot, &job.prompt, &job.literal_spans)?)
         }).map_err(cuteafd_api::openai::NativeFailure::from_admission_error)?;
         let (prompt, images) = if job.images.is_empty() {
             (prompt, Vec::new())
         } else {
-            let expanded = cuteafd_loader::V41VisionPrompt::expand(
+            let expanded = cuteafd_loader_io::V41VisionPrompt::expand(
                 &prompt,
                 std::mem::take(&mut job.images),
                 limits.context() as usize,
@@ -103,10 +103,10 @@ impl<C: EncoderClient> Media<C> {
     pub fn new(encoder: C, slots: usize) -> Result<Self> {
         let limit = image_admission_limit(slots)?;
         // Room for every waiter's largest prompt pinned at once, else a share of host RAM.
-        let pinned = limit * cuteafd_loader::V41_MAX_IMAGES * 1024 * IMAGE_ROW_BYTES;
+        let pinned = limit * cuteafd_loader_io::V41_MAX_IMAGES * 1024 * IMAGE_ROW_BYTES;
         let budget = EmbeddingCache::default_budget(crate::shared::prefix::budget::host_total()? as usize).max(pinned);
         let mut admission = MediaAdmission::new(EmbeddingCache::new(budget), encoder, limit);
-        admission.set_encode_limits(cuteafd_loader::V41_MAX_IMAGES, usize::MAX);
+        admission.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
         Ok(Self { admission, leased: (0..slots).map(|_| None).collect(), backlog: Default::default(), limit,
             leased_waits: 0 })
     }
@@ -319,14 +319,14 @@ mod tests {
     #[test]
     fn malformed_image_prompt_is_a_bad_request_and_next_request_survives() {
         let mut job = with_ids(vec![1]); // No placeholder for the supplied image.
-        job.images.push(cuteafd_loader::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
+        job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
         reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(1024, 4).unwrap());
     }
 
     #[test]
     fn expanded_image_over_context_is_a_bad_request_and_next_request_survives() {
-        let mut job = with_ids(vec![cuteafd_loader::V41_IMAGE_TOKEN_ID]);
-        job.images.push(cuteafd_loader::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
+        let mut job = with_ids(vec![cuteafd_loader_io::V41_IMAGE_TOKEN_ID]);
+        job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
         reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(8, 4).unwrap());
     }
 

@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn windows_tile_the_reserve_at_every_pinned_depth() -> Result<()> {
-        use cuteafd_loader::serving_capacity::prefill_waves::unit_rows;
+        use cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows;
         for k in 1..=4u64 {
             let unit = unit_rows(k) as usize;
             let reserve = k as usize * unit;

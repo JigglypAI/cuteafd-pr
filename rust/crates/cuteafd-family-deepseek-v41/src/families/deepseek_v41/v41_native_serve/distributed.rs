@@ -40,7 +40,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Ok(())
     };
     memory_checkpoint("CUDA contexts and peer access")?;
-    let catalog = cuteafd_loader::read_official_v41_catalog(&args.snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&args.snapshot)?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
 
     let map = CachePlacement::encoder_decoder();
@@ -387,7 +387,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let draft_budgets = |gpu: usize| -> usize { draft_load.iter().filter(|d| usize::from(d.gpu) == gpu)
         .map(|d| d.bytes as usize).sum::<usize>() };
     if args.dspark {
-        ensure!(cuteafd_loader::placement::draft::home(&pool.placement) == Some(1), "V4.1 dSpark must be placed beside the decoder head");
+        ensure!(cuteafd_loader_plan::placement::draft::home(&pool.placement) == Some(1), "V4.1 dSpark must be placed beside the decoder head");
     }
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(records.is_some())?;
     let prepared_draft = if args.dspark && args.tp2_dspark_experts && records.is_some() {
@@ -687,7 +687,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // predicted runtime bases against what their devices hold.
     if let Some(draft) = &draft {
         let physical = devices.map(|device| device.id);
-        let lead = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?.logical_rank(draft.device.id)?;
+        let lead = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?.logical_rank(draft.device.id)?;
         crate::shared::draft::report::publish(super::drafter_report(lead, &physical, &pool.solved)?);
     }
     admission::publish_provenance(&args, &inventory, &pool)?;

@@ -12,7 +12,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout;
+use cuteafd_loader_inkling2::families::inkling2_mini::execution::MiniCacheLayout;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub fn view(buffer: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
@@ -125,8 +125,8 @@ impl<'a> CacheBank<'a> {
     /// Private candidate allocation only; ordinary startup/layout resolution
     /// continues to refuse BMS until pin, placement and G8-11 qualification.
     pub fn new_bms_candidate(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig,
-        candidate:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+        stream:Rc<Stream<'a>>,cfg:&cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig,
+        candidate:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         // Verify the exact selected AOT role before even the private
         // candidate's page/mark allocation. Production still refuses.
         candidate.require_linked_programs(programs)?;
@@ -289,7 +289,7 @@ impl<'a> CacheBank<'a> {
             from != to && (1..=64).contains(&rows),
             "Inkling 2 Mini page tail copy aliases or exceeds page"
         );
-        let spans = cuteafd_loader::families::inkling2::bms::copy_page_spans(
+        let spans = cuteafd_loader_inkling2::families::inkling2::bms::copy_page_spans(
             self.layout.kv_format, 8, 128, self.layout.page_bytes, rows)?;
         let mut copies = Vec::new();
         for &slot in &self.layout.global_slots {

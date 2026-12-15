@@ -4,7 +4,7 @@ use super::{device::{LocalLane, SequenceRows, TokenIo}, layers::{Execution, Loca
 use crate::shared::{experts::rtx::pair::{submit_scoped, teardown, Teardown},
     peer_split::{hop::HopLink, PeerExchange, TerminalState}};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::placement::LayerExecutionPlan;
+use cuteafd_loader_placement::placement::LayerExecutionPlan;
 use std::{cell::{Cell, RefCell}, rc::Rc};
 use crate::shared::memory::device::Stream;
 
@@ -25,7 +25,7 @@ pub struct Engine<'a> {
     pub probe_media: RefCell<std::collections::BTreeMap<usize, cuteafd_engine::media::RequestMedia>>,
     pub max_pool_tokens_no_onboard: Option<u64>,
     pub host_prefix: Option<cuteafd_hostcache::config::Config>,
-    target_view: cuteafd_loader::plan::checkpoint::CheckpointView,
+    target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     draft: Option<Rc<super::draft::NativeDraft<'a>>>,
     execution: Execution<'a>,
     lanes: RefCell<Lanes<'a>>,
@@ -79,9 +79,9 @@ fn check_exchange_handles(expected: [(i32, *mut std::ffi::c_void); 2],
     Ok(())
 }
 
-fn check_expert_owners<const RANKS: usize>(layers: &[cuteafd_loader::placement::LayerAssignment],
+fn check_expert_owners<const RANKS: usize>(layers: &[cuteafd_loader_placement::placement::LayerAssignment],
     owners: [&[usize]; RANKS]) -> Result<()> {
-    use cuteafd_loader::placement::ExpertHome;
+    use cuteafd_loader_placement::placement::ExpertHome;
     ensure!(matches!(RANKS, 1 | 2), "Kimi expert physical owner count");
     ensure!(layers.iter().all(|layer| match layer.experts {
         ExpertHome::RtxTp2 => RANKS == 2,
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn whole_expert_bindings_require_exact_sparse_owner_sets() -> Result<()> {
-        use cuteafd_loader::placement::{LayerAssignment, LayerMode, ExpertHome};
+        use cuteafd_loader_placement::{placement::LayerAssignment, placement::LayerMode, placement::ExpertHome};
         let layers = [ExpertHome::Dense, ExpertHome::RtxTp2,
             ExpertHome::RtxTp2, ExpertHome::RtxTp2, ExpertHome::Spark]
             .map(|experts| LayerAssignment { mode: LayerMode::HeadSplit, experts });
@@ -168,7 +168,7 @@ impl<'a> Engine<'a> {
         draft_records: crate::shared::experts::rtx::dense::Records,
         mut admission: super::admission::Admission<'a>,
         usage_reader: cuteafd_core::expert_usage::Reader,
-        checkpoint: &cuteafd_loader::plan::Checkpoint,
+        checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
         programs: [std::rc::Rc<super::device::NativePrograms<'a>>; RANKS],
         context_programs: [Option<Rc<super::context::Programs<'a>>>; RANKS],
         peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>, peers: Vec<std::net::SocketAddr>,
@@ -187,7 +187,7 @@ impl<'a> Engine<'a> {
         let coordinator_packing_cap = programs.iter().map(|programs| programs.packing_cap).min().unwrap_or(0);
         let plan = admission.execution_plan()?;
         let expert_usage = admission.expert_usage.take().map(|geometry| {
-            let devices = cuteafd_loader::placement::families::kimi::usage_devices(&geometry, RANKS)
+            let devices = cuteafd_loader_kimi_k3::placement::families::kimi::usage_devices(&geometry, RANKS)
                 .into_iter().map(|logical| cuteafd_ffi::expert_usage::UsageDevice {
                     logical, cuda: programs[usize::from(logical)].device.id }).collect::<Vec<_>>();
             cuteafd_ffi::expert_usage::ExpertUsage::new(library, geometry, &devices, usage_reader)
@@ -220,15 +220,15 @@ impl<'a> Engine<'a> {
         let rows = u32::try_from(admission.unit_rows())?;
         let endpoints = vec![SparkEndpoint { ring_depth: None, capacity: rows, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
             plan.spec().lanes as usize];
-        let catalog = cuteafd_loader::read_expert_catalog_view(checkpoint.view.as_ref()
-            .context("Kimi engine requires the immutable selected checkpoint view")?)?;
-        let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(checkpoint.view.as_ref()
+            .context("Kimi engine requires the immutable selected checkpoint view")?, cuteafd_loader_kimi_k3::FAMILIES)?;
+        let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
         let decode_handoff = backend.decode_handoff_rows(u32::try_from(programs[0].decode_rows())?);
         let executions = if catalog.pmul1x().is_some() {
-            cuteafd_loader::families::kimi_k3::spark::pmul_executions(admission.waves() as u64,
+            cuteafd_loader_kimi_k3::families::kimi_k3::spark::pmul_executions(admission.waves() as u64,
                 u64::from(rows), u64::from(decode_handoff))?
         } else {
-            cuteafd_loader::plan::spark_executions::admit_family("kimi_k3", &backend.exports(),
+            cuteafd_loader_plan::plan::spark_executions::admit_family("kimi_k3", &backend.exports(),
                 Some(decode_handoff), u64::from(rows), admission.waves() as u64)?
         };
         let model = ModelAdmission::new(endpoints, spark_rings(config.max_frame_bytes)?, executions)?;
@@ -324,7 +324,7 @@ impl<'a> Engine<'a> {
         io: Vec<Vec<TokenIo<'a>>>,
         experts: Vec<Vec<Option<LocalExpert<'a>>>>,
         prefill: PrefillUnits, coordinator_packing_cap: usize,
-        target_view: cuteafd_loader::plan::checkpoint::CheckpointView) -> Result<Self> {
+        target_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Self> {
         ensure!(matches!(exchange_streams.len(), 1 | 2) && !local.is_empty()
             && local.len() == routed.len() && local.len() == io.len() && local.len() == experts.len(),
             "Kimi engine physical ranks or local/Spark/IO lane counts differ");
@@ -341,7 +341,7 @@ impl<'a> Engine<'a> {
             }
         }
         let mut execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
-        execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
+        execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();
         Ok(Self { probe_media: RefCell::new(Default::default()), host_prefix: None, max_pool_tokens_no_onboard: None, target_view, depth, draft: None, execution, lanes: RefCell::new(Lanes { local, routed, io, experts }),
@@ -356,7 +356,7 @@ impl<'a> Engine<'a> {
         Ok(self)
     }
 
-    pub fn target_view(&self) -> &cuteafd_loader::plan::checkpoint::CheckpointView {
+    pub fn target_view(&self) -> &cuteafd_loader_placement::plan::checkpoint::CheckpointView {
         &self.target_view
     }
 
@@ -610,7 +610,7 @@ impl<'a> Engine<'a> {
     /// Prewarm the pinned geometry on every lane and measure the startup arena
     /// once. `reserves` is one bounded graph reserve per physical rank.
     pub fn warm_graphs(&self, keys: &[super::graphs::Key],
-        policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<GraphWarmup> {
+        policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> Result<GraphWarmup> {
         ensure!(policies.len() == self.exchange_streams.len(),
             "Kimi graph reserve per physical rank");
         let reserves: Vec<u64> = policies.iter().map(|policy| policy.bytes).collect();

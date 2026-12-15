@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
-const PAGE_ROWS: usize = cuteafd_loader::families::ling3::cache::PAGE_ROWS as usize;
+const PAGE_ROWS: usize = cuteafd_loader_ling3::families::ling3::cache::PAGE_ROWS as usize;
 
 /// How a decode step runs: the serving graphs, or the eager scoring route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -454,8 +454,8 @@ fn real_capture_head_split_geometry_preflight()->Result<()> {
     Ok(())
 }
 
-pub(in super::super) fn check_view(p:&Value)->Result<cuteafd_loader::plan::checkpoint::CheckpointView>{
-    use cuteafd_loader::plan::checkpoint::CheckpointView;
+pub(in super::super) fn check_view(p:&Value)->Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView>{
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
     let snapshot=PathBuf::from(p["snapshot"].as_str().context("checkpoint path")?);
     ensure!(snapshot.file_name().and_then(|n|n.to_str())==p["checkpoint_revision"].as_str(),"Kimi capture revision path");
     let view=CheckpointView::select(&snapshot,p["core_view"].as_str().context("core view")?.parse()?)?;
@@ -470,14 +470,15 @@ pub(in super::super) fn check_view(p:&Value)->Result<cuteafd_loader::plan::check
 #[ignore="real full model FP8 KV Context TP2; sealed WIP, real Spark ranks and operator lease required"]
 fn capture_real_fresh_kimi_layer()->Result<()> {
     use cuteafd_engine::prefix::PrefixFamily;
-    use cuteafd_loader::{families::kimi_k3::config::{KimiAttention,KimiK3Config},placement::{AttentionPlacement,OnboardSetting}};
+    use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config};
+    use cuteafd_loader_placement::{placement::AttentionPlacement, placement::OnboardSetting};
     use std::sync::Arc;
     let packet_path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_PACKET")?);
     let output=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_OUTPUT")?);
     let rows=std::env::var("CUTEAFD_KIMI_BMS_CAPTURE_ROWS")?.parse::<usize>()?;
     let (p,tokens,packet_hash)=packet(&packet_path,rows)?;
     let view=check_view(&p)?;
-    let checkpoint=cuteafd_loader::plan::Checkpoint::coordinator_view(&view,false,false)?;
+    let checkpoint=cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view,false,false)?;
     let cfg=KimiK3Config::from_hf(&checkpoint.config)?;
     cfg.release_geometry()?;
     ensure!(cfg.attention[3]==KimiAttention::Mla && cfg.dsa.is_some()==(p["family"]=="kimik31"),
@@ -501,7 +502,7 @@ fn capture_real_fresh_kimi_layer()->Result<()> {
                 expert_usage:false,expert_usage_reader:Default::default(),cache_format:cuteafd_core::MlaKvLayout::Fp8,
                 devices:[0,1],attention:Some(AttentionPlacement::Context),native_lib:&native,manifest:&manifest,
                 peers,rtx_expert_layers:onboard,rows:4096,waves:1,prefill_rows:Some(4096),slots:1,marks:0,
-                max_context:4096,context:cuteafd_loader::placement::planner::Context::pinned(4096),
+                max_context:4096,context:cuteafd_loader_placement::placement::planner::Context::pinned(4096),
                 pool_tokens:Some(8192),graphs:true,decode_graphs:true,
                 decode_graph_buckets:crate::shared::decode_graph::DecodeGraphBuckets::Auto,ffn_mode:Default::default(),
                 hosted_layers:None,draft:None,verify_rows:0,decode_rows:64,prefix:None,prove_serve_admission:false,

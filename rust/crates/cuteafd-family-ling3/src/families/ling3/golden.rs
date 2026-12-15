@@ -21,7 +21,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_bench::{fidelity::{verdict, Run}, fidelity_dataset, fidelity_precision, reference::{Fidelity, Reference, Window}};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::{families::ling3::{cache, Ling3Config}, plan::PlanInput};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
+use cuteafd_loader_plan::plan::PlanInput;
 use identity::{Cases, Part, Report, Route, Rows, Runner, Tier};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, path::{Path, PathBuf}};
@@ -344,7 +345,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blo
 
 fn run(args: &GoldenArgs) -> Result<()> {
     cuteafd_bench::context::set_family("ling3");
-    let input = PlanInput::open(&args.serve.snapshot)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_ling3::FAMILIES)?;
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
     let (resolved, prefix) = serve::checked(&args.serve, &input, &cfg)?;
     let reference = load_published_reference(&args.golden, cfg.vocab, fidelity_dataset::LING3_CONFIG,

@@ -1,7 +1,7 @@
 //! Shared encoder-thread owner for the checkpoint's causal BF16 PCM pyramid.
 use super::{Result, VisionError};
 use cuteafd_ffi::pcm_audio::{NativePcmAudio, PcmBlock, PcmLedger, PcmSpec, PcmStage};
-use cuteafd_loader::media::pcm_audio::{scratch_bytes, PcmAudioPlan};
+use cuteafd_loader_io::{media::pcm_audio::scratch_bytes, media::pcm_audio::PcmAudioPlan};
 use std::path::Path;
 #[derive(Clone, Debug)]
 pub struct PcmTowerSpec {
@@ -53,7 +53,7 @@ impl PcmTowerSpec {
         }
         Ok(Self { plan, native })
     }
-    pub(super) fn push_reads(&self) -> impl Iterator<Item = &cuteafd_loader::media::audio_tower::AudioTensorRead> {
+    pub(super) fn push_reads(&self) -> impl Iterator<Item = &cuteafd_loader_io::media::audio_tower::AudioTensorRead> {
         self.plan.reads().values()
     }
     pub(super) fn prepare(&self, library: &Path, device: i32, admitted: u64) -> Result<PcmTower> {
@@ -80,7 +80,7 @@ impl PcmTowerSpec {
     pub fn native_spec(&self) -> &PcmSpec {
         &self.native
     }
-    pub fn encoder_id(&self, revision: &str, sm: u32) -> cuteafd_loader::media::EncoderId {
+    pub fn encoder_id(&self, revision: &str, sm: u32) -> cuteafd_loader_io::media::EncoderId {
         self.plan.encoder_id(revision, sm)
     }
     /// Load on the shared media owner's CUDA thread after planner admission.

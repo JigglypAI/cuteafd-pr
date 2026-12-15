@@ -168,7 +168,7 @@ mod tests {
         assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, DecodeGraphState::NoReserve, 64, true, ready).unwrap());
         // The banks' state is the effective one: zero on every rank is no reserve.
-        use cuteafd_loader::placement::graph_reserve::disabled;
+        use cuteafd_loader_placement::placement::graph_reserve::disabled;
         assert_eq!(DecodeGraphState::effective(true, [disabled(0), disabled(1)]), DecodeGraphState::NoReserve);
         assert_eq!(DecodeGraphState::effective(false, Vec::new()), DecodeGraphState::Off);
         let missing = || LiveDecodeRequirements::checked(Vec::new(),
@@ -190,9 +190,9 @@ mod tests {
 
     #[test]
     fn ladder_is_the_shared_ladder_clamped_and_every_edge_is_a_rung() {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS;
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
-        assert_eq!(ladder(cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS), [1, 4, 8, 16, 32, 48, 64, 96, 128]);
+        assert_eq!(ladder(cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS), [1, 4, 8, 16, 32, 48, 64, 96, 128]);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
         assert_eq!(ladder(1), [1]);
         for max_rows in 1..=64 {

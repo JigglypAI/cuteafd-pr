@@ -68,7 +68,7 @@ use std::ffi::c_void;
 const POOL_KEY_BYTES: usize = 128;
 /// Leading units pool marks keep out of every allocation (unit 0: the decode sparse MLA's
 /// stand-in record for masked candidates).
-const RESERVED_UNITS: usize = cuteafd_loader::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS as usize;
+const RESERVED_UNITS: usize = cuteafd_loader_placement::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS as usize;
 const POOL_SCALES: usize = PAGE_ROWS * POOL_KEY_BYTES;
 const POOL_PAGE_BYTES: usize = PAGE_ROWS * (POOL_KEY_BYTES + 4);
 
@@ -119,10 +119,10 @@ impl ArenaMarks {
     /// engine builds, not the one requested (a head split keeps the token keys, whose marks are
     /// smaller than compact ones, so a byte budget can hold one mark more): its marks are then
     /// the engine's slot regions, and this count is the arena `prefix_cache` allocates.
-    pub fn slots_on(self, cfg: &cuteafd_loader::families::glm5_flash::GlmNextConfig, layers: usize,
+    pub fn slots_on(self, cfg: &cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig, layers: usize,
         index_cache: IndexCache, kda_state: KdaState) -> Result<usize> {
         let Self::Rule(_) = self else { return Ok(self.slots(0)) };
-        let mark = cuteafd_loader::serving_capacity::glm_flash_budget_mark_bytes(cfg, layers,
+        let mark = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_budget_mark_bytes(cfg, layers,
             index_cache.into(), kda_state.bytes() as u64)?;
         ensure!(mark > 0, "GLM 5.3 Flash cache geometry without a rank");
         Ok(self.slots(usize::try_from(mark)?))
@@ -1206,11 +1206,11 @@ mod tests {
     }
 
     /// GLM-5.3-Flash's text config: 34 KDA layers (64 heads of 128) and 11 MLA layers.
-    fn glm53_flash() -> cuteafd_loader::families::glm5_flash::GlmNextConfig {
+    fn glm53_flash() -> cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig {
         let types: Vec<&str> = (0..45)
             .map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect();
         let mlp: Vec<&str> = (0..45).map(|l| if l < 3 { "dense" } else { "sparse" }).collect();
-        cuteafd_loader::families::glm5_flash::GlmNextConfig::from_hf(&serde_json::json!({
+        cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&serde_json::json!({
             "model_type": "glm5_next", "text_config": {
                 "model_type": "glm5_next_text", "vocab_size": 154880, "hidden_size": 4096, "num_hidden_layers": 45,
                 "layer_types": types, "mlp_layer_types": mlp, "intermediate_size": 12288, "n_routed_experts": 288,
@@ -1234,8 +1234,9 @@ mod tests {
         use super::super::engine::{kda_layer_bytes, IndexCache, KdaState, DECODE_ROWS, KEY_BYTES, TAIL_BYTES};
         use crate::shared::prefix::PrefixArgs;
         use clap::Parser;
-        use cuteafd_loader::families::glm5_flash::GlmNextAttention;
-        use cuteafd_loader::serving_capacity::{glm_flash_rank_cache_geometry, GlmfIndexCache};
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention;
+        use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_rank_cache_geometry;
+        use cuteafd_loader_placement::serving_capacity::GlmfIndexCache;
         #[derive(Parser)]
         struct Cli {
             #[command(flatten)]
@@ -1314,9 +1315,9 @@ mod tests {
     /// The engine's own mark (`slot_regions_on` summed over its GPUs, as `GlmfPrefix::new` sums
     /// them): every KDA layer's state and conv window over each GPU's heads, and with the compact
     /// index cache (one GPU) every MLA layer's index tail.
-    fn engine_mark(cfg: &cuteafd_loader::families::glm5_flash::GlmNextConfig, ranks: usize,
+    fn engine_mark(cfg: &cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig, ranks: usize,
         index: super::IndexCache, state: super::KdaState) -> (Vec<usize>, usize) {
-        use cuteafd_loader::families::glm5_flash::GlmNextAttention;
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention;
         let kda = cfg.attention.iter().filter(|&&a| a == GlmNextAttention::Kda).count();
         let mla = cfg.attention.iter().filter(|&&a| a == GlmNextAttention::Mla).count();
         let (state, conv, _) = super::super::engine::kda_layer_bytes(cfg, cfg.kda_heads / ranks, state, super::super::engine::DECODE_ROWS);
@@ -1329,11 +1330,11 @@ mod tests {
     #[test]
     fn whole_mla_owner_marks_equal_admission_on_both_first_owners() {
         use super::super::engine::{self, IndexCache, KdaState};
-        use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-        use cuteafd_loader::placement::AttentionPlacement;
-        use cuteafd_loader::serving_capacity::glm_flash_placed_cache_geometry_rows;
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_placed_cache_geometry_rows;
         for layers in [2, 6] {
-        let cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(layers)).unwrap();
+        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(layers)).unwrap();
         for index in [IndexCache::Keys, IndexCache::Compact] {
             for first_owner in [0, 1] {
                 let geometry = glm_flash_placed_cache_geometry_rows(&cfg, cfg.layers, 2, index.into(),
@@ -1371,9 +1372,9 @@ mod tests {
     #[test]
     fn context_marks_count_one_index_tail_but_reserve_both_physical_replicas() {
         use super::super::engine::{self, IndexCache, KdaState};
-        use cuteafd_loader::families::glm5_flash::GlmNextAttention;
-        use cuteafd_loader::placement::AttentionPlacement;
-        use cuteafd_loader::serving_capacity::glm_flash_placed_cache_geometry_rows;
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_placed_cache_geometry_rows;
         let cfg = glm53_flash();
         let tails = cfg.attention.iter().filter(|&&kind| kind == GlmNextAttention::Mla).count();
         assert!(tails > 0);
@@ -1414,10 +1415,10 @@ mod tests {
     fn a_head_split_counts_its_mark_arena_on_the_token_keys_it_serves() {
         use super::super::engine::{IndexCache, KdaState};
         use super::super::served_index_cache;
-        use cuteafd_loader::serving_capacity::glm_flash_rank_cache_geometry;
+        use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_rank_cache_geometry;
         let cfg = glm53_flash();
-        let served = served_index_cache(IndexCache::Compact, true, cuteafd_loader::placement::AttentionPlacement::Heads);
-        assert_eq!((served, served_index_cache(IndexCache::Compact, false, cuteafd_loader::placement::AttentionPlacement::Heads)), (IndexCache::Keys, IndexCache::Compact));
+        let served = served_index_cache(IndexCache::Compact, true, cuteafd_loader_placement::placement::AttentionPlacement::Heads);
+        assert_eq!((served, served_index_cache(IndexCache::Compact, false, cuteafd_loader_placement::placement::AttentionPlacement::Heads)), (IndexCache::Keys, IndexCache::Compact));
         let (parts, mark) = engine_mark(&cfg, 2, served, KdaState::F32);
         let compact = engine_mark(&cfg, 1, IndexCache::Compact, KdaState::F32).1;
         assert_eq!((parts[0], mark, compact), (73_809_920, 147_619_840, 147_636_912));
@@ -1447,12 +1448,12 @@ mod tests {
     #[test]
     fn planned_mark_arena_is_the_runtime_arena_on_every_layout() {
         use super::super::engine::{IndexCache, KdaState};
-        use cuteafd_loader::serving_capacity::glm_flash_rank_cache_geometry;
+        use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_rank_cache_geometry;
         let cfg = glm53_flash();
         let mut binding = 0;
         for split in [false, true] {
             for requested in [IndexCache::Keys, IndexCache::Compact] {
-                let served = super::super::served_index_cache(requested, split, cuteafd_loader::placement::AttentionPlacement::Heads);
+                let served = super::super::served_index_cache(requested, split, cuteafd_loader_placement::placement::AttentionPlacement::Heads);
                 let ranks = if split { 2 } else { 1 };
                 for state in [KdaState::F32, KdaState::Bf16] {
                     let (parts, mark) = engine_mark(&cfg, ranks, served, state);

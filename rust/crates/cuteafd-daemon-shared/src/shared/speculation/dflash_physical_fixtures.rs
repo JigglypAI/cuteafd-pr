@@ -1,7 +1,7 @@
 //! Shared allocation-only MLA draft arena test fixtures.
 use super::*;
 
-pub fn assert_arena_bindings(layout: &cuteafd_loader::serving_capacity::WeightArenaLayout,
+pub fn assert_arena_bindings(layout: &cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
     requests: &[(String, usize)], bound: &[(String, usize, usize)]) {
     let mut end = 0usize;
     let mut names = std::collections::BTreeSet::new();
@@ -22,22 +22,22 @@ pub fn assert_arena_bindings(layout: &cuteafd_loader::serving_capacity::WeightAr
 /// Full production MLA geometry, sparse checkpoint and allocation-only DSO.
 /// Exercises the real loader, not a second test-only traversal or numerical oracle.
 pub fn with_mla_arena_fixture(verify: impl FnMut(&DflashDrafter<'_>,
-    &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
-    &cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
+    &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
+    &cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
     with_mla_arena_fixture_precision(false, verify)
 }
 
 pub fn with_mla_arena_fixture_precision(complete: bool, verify: impl FnMut(&DflashDrafter<'_>,
-    &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
-    &cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
+    &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
+    &cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
     with_mla_arena_fixture_config(complete, false, verify)
 }
 
 pub fn with_mla_arena_fixture_config(complete: bool, windows_only: bool, mut verify: impl FnMut(&DflashDrafter<'_>,
-    &cuteafd_loader::formats::dflash::MlaDraftRuntimeLayout,
-    &cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
-    use cuteafd_loader::{formats::dflash::MlaDflashConfig,
-        plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout};
+    &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
+    &cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -124,10 +124,10 @@ pub fn with_mla_arena_fixture_config(complete: bool, windows_only: bool, mut ver
             std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
             let programs = library.programs()?.with_manifest(&manifest)?;
             let requests = if complete {
-                std::collections::BTreeMap::from([(1, cuteafd_loader::families::glm5::draft_physical::mla_complete_fp8_arena_requests(&cfg)?)])
+                std::collections::BTreeMap::from([(1, cuteafd_loader_plan::draft_physical::mla_complete_fp8_arena_requests(&cfg)?)])
             } else { DflashDrafter::mla_arena_requests(snapshot, representation, 1)? };
             assert_eq!(layout.weight_arena_requests(), requests[&1]);
-            if !complete { assert_eq!(cuteafd_loader::families::glm5::draft_physical::mla_arena_requests(
+            if !complete { assert_eq!(cuteafd_loader_plan::draft_physical::mla_arena_requests(
                 &cfg, representation)?, requests[&1]); }
             let planned = WeightArenaLayout::new("kimi/draft/1", requests[&1].clone())?;
             assert_eq!(planned.payload_bytes() as u64, layout.weights().resident_bytes()?);

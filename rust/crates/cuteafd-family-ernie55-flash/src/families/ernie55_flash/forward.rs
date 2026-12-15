@@ -103,7 +103,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         rows: usize,
         decode_rows: usize,
         programs: &cuteafd_ffi::programs::Programs<'a>,
-        cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+        cfg: &cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig,
         format: cuteafd_core::MlaKvLayout,
         context_split: bool,
     ) -> Result<Self> {
@@ -1029,7 +1029,7 @@ impl OrdinaryRank<'_, '_, '_> {
 /// layer records are initialized. No prefix publication until full layer and
 /// request completion.
 pub unsafe fn ordinary_attention(
-    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+    cfg: &cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig,
     layer: usize,
     batch: &HcaBatch,
     ranks: &[OrdinaryRank<'_, '_, '_>],
@@ -1042,7 +1042,7 @@ pub unsafe fn ordinary_attention(
 /// Same contract as ordinary_attention. For a deferred wave the exclusive
 /// lanes retain all per-layer staging, across every layer and through accept.
 pub(super) unsafe fn attention_with_commits(
-    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig, layer: usize,
+    cfg: &cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig, layer: usize,
     batch: &HcaBatch, ranks: &[OrdinaryRank<'_, '_, '_>],
     exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
     mut deferred: Option<&mut [&mut super::deferred::DeferredHca<'_>]>,
@@ -1144,7 +1144,7 @@ pub(super) unsafe fn attention_with_commits(
 /// `ranks` carry the flipped FFN view (`residual_next` / `residual`). The
 /// exchange slot must be exclusive until both rank consumers complete.
 pub unsafe fn ordinary_local_ffn(
-    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+    cfg: &cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig,
     layer: usize,
     rows: usize,
     ranks: &[OrdinaryRank<'_, '_, '_>],
@@ -1191,7 +1191,7 @@ pub unsafe fn ordinary_local_ffn(
 /// waits, before reusing or retiring the rank and expert allocations. The
 /// abort callback publishes terminal ownership before any local teardown.
 pub unsafe fn ordinary_resident_pair_ffn(
-    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+    cfg: &cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig,
     layer: usize, rows: usize,
     ranks: &[OrdinaryRank<'_, '_, '_>; 2],
     experts: &mut [crate::shared::experts::rtx::exl3::Exl3Tp2<'_>; 2],
@@ -1437,7 +1437,7 @@ pub struct OrdinaryUnit<'a> {
 impl<'a> OrdinaryUnit<'a> {
     pub fn allocate(
         device: Device<'a>,
-        layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
+        layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
         admitted: usize,
         owner: &'static str,
     ) -> Result<Self> {

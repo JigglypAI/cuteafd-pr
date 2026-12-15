@@ -63,7 +63,7 @@ pub fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
     // rank runs decode eagerly, so `on` must fail closed rather than report active.
     // Only `--decode-graphs false` or `GPU_GRAPH_RESERVE=0` zero it, in either
     // bucket mode, so the exact-row reserve answers before the mode resolves.
-    let reserve = (0..ranks).map(|rank| cuteafd_loader::placement::graph_reserve::v41_current(
+    let reserve = (0..ranks).map(|rank| cuteafd_loader_placement::placement::graph_reserve::v41_current(
         ranks, rank, lanes, max_decode_rows(), decode_graphs, false).map_err(anyhow::Error::msg))
         .collect::<Result<Vec<_>>>()?;
     let graphs = crate::shared::decode_graph::DecodeGraphState::effective(decode_graphs, reserve);
@@ -132,7 +132,7 @@ fn graph_rows_for(active: bool, rows: u32, max_decode: u32, capacity: u32) -> u3
 
 pub fn pinned_shape(device: i32, rows: u32) -> bool {
     let Ok(rank) = usize::try_from(device) else { return false };
-    let Some(list) = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm(ranks(), rank) else { return false };
+    let Some(list) = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm(ranks(), rank) else { return false };
     list.entries.iter().chain(&list.prefill_entries)
         .any(|entry| entry.rows == rows as usize && entry.pin)
 }
@@ -156,7 +156,7 @@ pub struct DecodePrewarm {
 
 /// The trace-qualified decode rows of `rank`, capped at the decode width.
 pub fn traced_decode_rows(rank: usize) -> Vec<usize> {
-    cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(ranks(), rank, max_decode_rows() as usize)
+    cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm_rows(ranks(), rank, max_decode_rows() as usize)
         .into_iter().map(|entry| entry.rows).collect()
 }
 
@@ -165,7 +165,7 @@ pub fn traced_decode_rows(rank: usize) -> Vec<usize> {
 /// Rows are keyed by rank, never by CUDA device id: a remapped layout (devices
 /// [1, 0] or [2, 3]) keeps rank 0's and rank 1's inventories.
 pub fn tp2_decode_prewarm() -> (DecodePrewarm, [Vec<usize>; 2]) {
-    let joint = cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(ranks(),
+    let joint = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_joint_prewarm_rows(ranks(),
         max_decode_rows() as usize);
     (decode_prewarm(joint), std::array::from_fn(traced_decode_rows))
 }
@@ -253,7 +253,7 @@ pub fn prefill_prewarm_rows(rank: usize, capacity: usize) -> Vec<usize> {
 }
 
 fn prefill_rows(rank: usize, capacity: usize, chunk: Option<u32>) -> Vec<usize> {
-    cuteafd_loader::serving_capacity::v41_graphs::v41_prefill_rows(ranks(), rank, capacity, chunk.map(|row| row as usize))
+    cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prefill_rows(ranks(), rank, capacity, chunk.map(|row| row as usize))
 }
 
 /// Records one eager run of a shape the policy would graph but this owner's
@@ -337,8 +337,8 @@ pub fn attach(library: &cuteafd_ffi::NativeLibrary, ranks: usize, lanes: u8, dec
 /// is and logged.
 fn attach_reserve(ranks: usize, rank: usize, lanes: u8, rows: u32, decode_graphs: bool,
     requested: crate::shared::decode_graph::DecodeGraphBuckets, active: bool)
-    -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
-    use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
+    -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved> {
+    use cuteafd_loader_placement::{placement::graph_reserve::v41_buckets, placement::graph_reserve::v41_current};
     let planned = v41_buckets(requested.into(), decode_graphs, rows).map_err(anyhow::Error::msg)?;
     let policy = v41_current(ranks, rank, lanes, rows, decode_graphs, active).map_err(anyhow::Error::msg)?;
     if planned != active {
@@ -400,7 +400,7 @@ mod tests {
         // coincides with replay and a capacity that excludes the chunk.
         for (capacity, chunk, expected) in [(2048, 2048, vec![128]),
             (128, 128, vec![128]), (128, 2048, vec![128])] {
-            let rows = cuteafd_loader::serving_capacity::v41_graphs::v41_prefill_rows(1, 0, capacity, Some(chunk as usize));
+            let rows = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prefill_rows(1, 0, capacity, Some(chunk as usize));
             assert_eq!(rows, expected);
             let keys: Vec<_> = PREFILL_PREWARM_SLOTS.into_iter().flat_map(|slot| {
                 rows.iter().map(move |&rows| (slot, rows, RowWindow::NONE, false))
@@ -620,13 +620,13 @@ mod tests {
         // or 3 and would silently prewarm nothing.
         std::thread::spawn(|| {
             set_layout(2);
-            let expected = [0, 1].map(|rank| cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(
+            let expected = [0, 1].map(|rank| cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_prewarm_rows(
                 2, rank, max_decode_rows() as usize).into_iter().map(|entry| entry.rows).collect::<Vec<_>>());
             assert!(expected.iter().all(|rows| !rows.is_empty()));
             for devices in [[0i32, 1], [1, 0], [2, 3]] {
                 let (plan, lanes) = tp2_decode_prewarm();
                 assert_eq!(lanes, expected, "devices {devices:?}");
-                assert_eq!(plan.traced, cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(
+                assert_eq!(plan.traced, cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_joint_prewarm_rows(
                     2, max_decode_rows() as usize));
                 // The pre-fix lookup keyed rows by device id.
                 let by_device = devices.map(|device| traced_decode_rows(device as usize));
@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn attach_reserve_refuses_a_resolved_mode_admission_did_not_budget() {
         use crate::shared::decode_graph::DecodeGraphBuckets;
-        use cuteafd_loader::placement::graph_reserve::v41_current;
+        use cuteafd_loader_placement::placement::graph_reserve::v41_current;
         for (ranks, lanes, rows) in [(1usize, 1u8, 128u32), (2, 2, 64)] {
             for rank in 0..ranks {
                 let reserve = |buckets| v41_current(ranks, rank, lanes, rows, true, buckets).unwrap();
@@ -690,7 +690,7 @@ mod tests {
             device::{Basis, Cycle, Preference, Site},
             GraphBank,
         };
-        use cuteafd_loader::placement::graph_reserve::{disabled, v41_current};
+        use cuteafd_loader_placement::{placement::graph_reserve::disabled, placement::graph_reserve::v41_current};
         for (ranks, lanes, rows) in [(1usize, 1u8, 64u32), (1, 1, 128), (2, 2, 64), (2, 2, 128)] {
             for rank in 0..ranks {
                 let policy = v41_current(ranks, rank, lanes, rows, false, false).unwrap();

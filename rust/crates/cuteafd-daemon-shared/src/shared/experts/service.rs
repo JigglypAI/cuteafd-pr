@@ -14,12 +14,12 @@ mod push_exlr8;
 mod push_pmul1x;
 mod qwen4_moe;
 
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use crate::shared::experts::execution::HostExpertExchange;
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_transport::expert::{BackboneRequest, SparkWorld};
 use std::{path::PathBuf, sync::{mpsc, Arc}, thread};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -102,7 +102,7 @@ pub struct NativeExpertServiceConfig {
     pub exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule,
     /// FITQ routed prefill activations (`--fitq-prefill`): `int8` runs a FITQ checkpoint's
     /// units above 128 rows on the `m<capacity>-a8` FITQ WS A8 exports.
-    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// FP8 package layout directory (default `<libdir>/fp8/fp8-<family>/tp<world>`).
     pub fp8_package: Option<PathBuf>,
     pub snapshot: PathBuf,
@@ -125,7 +125,7 @@ pub struct NativeExpertServiceConfig {
     bf16_ingress: bool,
     /// Ergo's per-phase reply wires, resolved once from the forwarded keys when the worker
     /// opens its checkpoint (`ErgoPartialPolicy::resolve`); `None` for every other family.
-    ergo_replies: Option<cuteafd_loader::families::ergo::replies::ErgoPhases>,
+    ergo_replies: Option<cuteafd_loader_ergo::families::ergo::replies::ErgoPhases>,
 }
 
 /// The native Spark TP role family a checkpoint's experts select.
@@ -152,20 +152,20 @@ pub(super) enum Experts {
     /// Every catalog-backed format: EXL3, FP8, EXLR8 and native MXFP4/NVFP4.
     Catalog(OfficialV41Catalog),
     /// Qwen4 MoE's own unit-major FP8 inventory. It has no expert catalog.
-    Qwen4Moe(cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources),
+    Qwen4Moe(cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources),
 }
 
 impl Experts {
     /// The detected family selects the source; only the official Qwen4 MoE FP8 publication
     /// starts without a catalog (its MC EXL3 quants read theirs, #614).
-    fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         family: &str) -> Result<Self> {
         let mut catalog = match family {
-            "qwen4_moe" if cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
-                == cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 =>
+            "qwen4_moe" if cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
+                == cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Exl3 =>
                 cuteafd_loader::read_expert_catalog_view(view)?,
             "qwen4_moe" => {
-                let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
+                let sources = cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
                     &config.snapshot)?;
                 let cfg = &sources.inventory().geometry;
                 let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
@@ -175,11 +175,11 @@ impl Experts {
                     "Qwen4 MoE inventory differs from the Qwen4 MoE expert geometry");
                 return Ok(Self::Qwen4Moe(sources));
             }
-            "deepseek_v41" => cuteafd_loader::read_official_v41_spark_catalog(&config.snapshot, config.rank, config.world)?,
-            "ergo" => cuteafd_loader::read_ergo_spark_catalog_view(view, config.rank, config.world)?,
+            "deepseek_v41" => cuteafd_loader_placement::read_official_v41_spark_catalog(&config.snapshot, config.rank, config.world)?,
+            "ergo" => cuteafd_loader_ergo::plan::families::ergo::read_ergo_spark_catalog_view(view, config.rank, config.world)?,
             _ => cuteafd_loader::read_expert_catalog_view(view)?,
         };
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         Ok(Self::Catalog(catalog))
     }
 
@@ -277,7 +277,7 @@ fn load_pmul1x<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, con
     -> Result<(backend::Weights<'a>, usize)> {
     use super::pmul1x::weights::PmulWeights;
     let source = catalog.pmul1x().context("expected selected Kimi PMUL1x source catalog")?;
-    use cuteafd_loader::families::kimi_k3::pmul;
+    use cuteafd_loader_kimi_k3::families::kimi_k3::pmul;
     let required = pmul::uses_push(catalog.snapshot())?;
     ensure!(!required || push.is_some(), "PMUL SparkNest weights require a coordinated push transaction");
     let rank = pmul::spark_rank_source(source, programs, layers, config.world, config.rank, required)?;
@@ -291,7 +291,7 @@ fn load_pmul1x<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, con
     let model = config.model_admission.as_ref().context("PMUL Spark worker requires coordinator admission")?;
     model.validate_pmul1x()?;
     let owners = model.executions.workspace_bytes(|extent|
-        cuteafd_loader::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit))?
+        cuteafd_loader_kimi_k3::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit))?
         .context("PMUL Spark execution workspace overflow")?;
     let workspace = usize::try_from(owners.total().context("PMUL Spark workspace sum overflow")?)?;
     let remaining = config.device_budget.checked_sub(resident).context("PMUL Spark arena exceeds budget")?;
@@ -373,7 +373,7 @@ fn load_weights<'a>(
         let geometry = cuteafd_core::expert_geometry();
         let waves = if nvfp4 { Default::default() } else {
             let info = config.selection(layers[0])?.select_info(library, compiled, false)?;
-            cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry,
+            cuteafd_loader_placement::serving_capacity::spark_waves::staging_for_input(extent, geometry,
                 info.input_row_bytes()?.try_into()?)?
         };
         let segments = if !nvfp4 && extent.segment_rows().is_some() {
@@ -381,7 +381,7 @@ fn load_weights<'a>(
             let manifest = serde_json::from_reader(std::fs::File::open(path)?)?;
             let widths = layers.iter().map(|&layer| config.selection(layer)?.native_shard().map(|shard| shard.width))
                 .collect::<Result<Vec<_>>>()?;
-            cuteafd_loader::serving_capacity::spark_waves::native_scratch(&manifest, extent, geometry, widths)?
+            cuteafd_loader_placement::serving_capacity::spark_waves::native_scratch(&manifest, extent, geometry, widths)?
         } else { 0 };
         Ok((scratch + usize::try_from(segments)?, device - scratch + usize::try_from(waves.plane_bytes + waves.table_bytes)?,
             staging + usize::try_from(waves.pinned_per_unit)?))
@@ -543,8 +543,8 @@ fn spark_ring_bytes_for_ingress(capacity: u32, max_frame_bytes: usize, depth: us
 }
 
 fn selected_spark_io(config: &NativeExpertServiceConfig, geometry: cuteafd_core::ExpertGeometry,
-    _rings: cuteafd_loader::placement::SparkRingGeometry) -> Result<cuteafd_loader::placement::SparkIoBytes> {
-    let working = cuteafd_loader::placement::SparkWorkingSet {
+    _rings: cuteafd_loader_placement::placement::SparkRingGeometry) -> Result<cuteafd_loader_placement::placement::SparkIoBytes> {
+    let working = cuteafd_loader_placement::placement::SparkWorkingSet {
         spark_layers: vec![0], spark_ranks: config.world,
         prefill_lanes: 1, ..Default::default()
     };
@@ -563,9 +563,9 @@ fn worker_host_exchange(config: &NativeExpertServiceConfig) -> Result<(HostExper
 }
 
 fn worker_ring_geometry(config: &NativeExpertServiceConfig)
-    -> Result<cuteafd_loader::placement::SparkRingGeometry> {
+    -> Result<cuteafd_loader_placement::placement::SparkRingGeometry> {
     let model = config.model_admission.as_ref().context("Spark rings require coordinator model admission")?;
-    Ok(cuteafd_loader::placement::SparkRingGeometry {
+    Ok(cuteafd_loader_placement::placement::SparkRingGeometry {
         max_frame_bytes: model.rings.max_frame_bytes, depth: model.rings.depth,
         slot_bytes: model.rings.slot_bytes, endpoints: model.endpoints.len(),
         alignment: model.rings.alignment,
@@ -736,7 +736,8 @@ mod tests {
     #[test]
     fn mimo_planner_spark_io_equals_worker_sample() {
         use cuteafd_core::memory_layout::DeviceKind;
-        use cuteafd_loader::plan::{layout::LayoutOptions, testing as fixture, ExpertPlacement, PlanOptions};
+        use cuteafd_loader::plan::testing as fixture;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         for (pro, ranks) in [(false, 2usize), (true, 4)] {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = if pro { fixture::mimo_pro_config() } else { fixture::mimo_flash_mopd_config() };
@@ -744,12 +745,12 @@ mod tests {
             fixture::write_snapshot(dir.path(), &cfg, &if pro { fixture::mimo_pro_tensors() }
                 else { fixture::mimo_flash_mopd_tensors() }, Some(if pro { 8 } else { 4 }));
             let geometry = if pro { cuteafd_core::ExpertGeometry::MIMO_V26_PRO } else { cuteafd_core::ExpertGeometry::MIMO_V2_FLASH };
-            for input in [cuteafd_loader::families::mimo_v2::MimoExpertInput::Fp8,
-                cuteafd_loader::families::mimo_v2::MimoExpertInput::Bf16] {
+            for input in [cuteafd_loader_mimo_v2::families::mimo_v2::MimoExpertInput::Fp8,
+                cuteafd_loader_mimo_v2::families::mimo_v2::MimoExpertInput::Bf16] {
                 let report = cuteafd_loader::plan::plan(dir.path(), &PlanOptions {
                     placement: ExpertPlacement::Sparks { ranks },
-                    layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), pool_tokens: Some(32768), context_tokens: 32768, concurrency: 4, mimo_expert_input: input,
-                        onboard: Some(cuteafd_loader::placement::OnboardSetting::Layers(0)), ..Default::default() }),
+                    layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), pool_tokens: Some(32768), context_tokens: 32768, concurrency: 4, mimo_expert_input: input,
+                        onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)), ..Default::default() }),
                     ..Default::default() }).unwrap();
                 let capacity = u32::try_from(report.prefill_unit_rows.unwrap()).unwrap();
                 let layout = report.memory_layout.unwrap();
@@ -765,7 +766,7 @@ mod tests {
                     worker.bf16_ingress = input.bf16(false);
                     set_model(&mut worker, capacity, input.bf16(false), 2);
                     worker.model_admission.as_mut().unwrap().endpoints =
-                        cuteafd_loader::families::mimo_v2::admission::spark_endpoints(capacity as usize, input, Default::default())
+                        cuteafd_loader_mimo_v2::families::mimo_v2::admission::spark_endpoints(capacity as usize, input, Default::default())
                             .unwrap().to_vec();
                     let rings = worker_ring_geometry(&worker).unwrap();
                     let sample = selected_spark_io(&worker, geometry, rings).unwrap();
@@ -835,10 +836,10 @@ mod tests {
             Ok((rss, peak))
         };
         sample("start")?;
-        let inventory = cuteafd_loader::plan::Checkpoint::inventory(&snapshot)?;
+        let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory(&snapshot)?;
         sample("inventory")?;
         let mut catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         let geometry = catalog.routed_experts().geometry()?;
         cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run alone"))?;
         drop(inventory);
@@ -869,7 +870,7 @@ mod tests {
         let snapshot = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_EXL3_SNAPSHOT").context("Kimi snapshot")?);
         let package = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_SPARK_PACKAGE").context("Kimi Spark package")?);
         let mut catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         let available = std::env::var("CUTEAFD_KIMI_MIN_AVAILABLE").ok().map(|s| s.parse::<usize>()).transpose()?;
         let measured_host = std::env::var("CUTEAFD_KIMI_MEASURED_HOST_BYTES").ok()
             .map(|s| s.parse::<usize>()).transpose()?;
@@ -929,7 +930,7 @@ mod tests {
 
     #[test]
     fn worker_refuses_unqualified_recipe_after_selection_before_weight_load() -> Result<()> {
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let (tensors, _) = qwen4_exl3(3, 4);
         write_snapshot(root.path(), &qwen4_config(3), &tensors, None);
@@ -948,7 +949,7 @@ mod tests {
         };
         admit(3)?;
         let error = admit(5).unwrap_err();
-        assert!(error.downcast_ref::<cuteafd_loader::plan::experts::SparkRecipeRefusal>().is_some(),
+        assert!(error.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>().is_some(),
             "{error:#}");
         Ok(())
     }
@@ -959,7 +960,7 @@ mod tests {
         let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_TEST_SNAPSHOT") else { return Ok(()); };
         let snapshot = PathBuf::from(snapshot);
         let mut catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         let shape = catalog.routed_experts();
         let mut worker = config(4, 0);
         worker.snapshot = snapshot.clone();
@@ -1013,7 +1014,7 @@ mod tests {
                 }
                 assert_eq!(selection, ExpertLayer::BackboneSparkTp { layer: 7, rank, world });
                 assert_eq!(selection.expert(3),
-                    cuteafd_loader::V41ExpertSelection::BackboneTp { layer: 7, expert: 3, rank, world });
+                    cuteafd_loader_placement::V41ExpertSelection::BackboneTp { layer: 7, expert: 3, rank, world });
                 if let Some(role) = match world {
                     2 => Some(crate::shared::spark_topology::SPARK_TP2_ROLE),
                     3 => Some(crate::shared::spark_topology::SPARK_TP3_ROLE),
@@ -1049,14 +1050,14 @@ mod tests {
         let one = config(1, 0);
         assert_eq!(one.selection(7).unwrap(), ExpertLayer::BackboneExl3Tp { layer: 7, rank: 0, world: 1 });
         assert!(one.selection(7).unwrap().role() > 7);
-        assert!(one.exl3_directory_for(&[4, 5], cuteafd_loader::Exl3Codebook::Mcg, "tp1-rank0").ends_with("tp1-rank0"));
-        assert!(one.exl3_directory_for(&[4, 5], cuteafd_loader::Exl3Codebook::Mcg, "tp6-compact-rank0").ends_with("tp6-compact-rank0"));
-        let mul1 = one.exl3_directory_for(&[4, 5], cuteafd_loader::Exl3Codebook::Mul1, "tp1-rank0");
+        assert!(one.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mcg, "tp1-rank0").ends_with("tp1-rank0"));
+        assert!(one.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mcg, "tp6-compact-rank0").ends_with("tp6-compact-rank0"));
+        let mul1 = one.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mul1, "tp1-rank0");
         assert!(mul1.ends_with("tp1-rank0") && mul1.parent().unwrap().file_name().unwrap().to_str().unwrap().ends_with("-mul1"));
         let mut explicit = one;
         explicit.exl3_aot_dir = Some("/custom-export".into());
-        assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader::Exl3Codebook::Mcg, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
-        assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader::Exl3Codebook::Mul1, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
+        assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mcg, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
+        assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mul1, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
     }
 
     #[test]
@@ -1085,7 +1086,7 @@ mod tests {
         for rank in 0..3 {
             assert_eq!(config(3, rank).exl3_selection(7).unwrap(),
                 ExpertLayer::BackboneExl3Tp { layer: 7, rank, world: 3 });
-            assert!(config(3, rank).exl3_directory_for(&[2, 3], cuteafd_loader::Exl3Codebook::Mcg, &format!("tp3-rank{rank}")).ends_with(format!("tp3-rank{rank}")));
+            assert!(config(3, rank).exl3_directory_for(&[2, 3], cuteafd_loader_io::Exl3Codebook::Mcg, &format!("tp3-rank{rank}")).ends_with(format!("tp3-rank{rank}")));
         }
         let geometry = cuteafd_core::expert_geometry();
         for family in ["v41", "dsv4f", "dsv4p"] {
@@ -1333,7 +1334,7 @@ mod tests {
     /// FP8 native push (shared by the MXFP4/NVFP4 and Ergo MXFP4 loaders).
     #[test]
     fn fp8_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
-        use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Slicing};
+        use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Slicing};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let root = tempfile::tempdir_in(fixture.directory())?;
@@ -1355,7 +1356,7 @@ mod tests {
 
     #[test]
     fn exl3_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let root = tempfile::tempdir_in(fixture.directory())?;
@@ -1391,7 +1392,7 @@ mod tests {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let root = tempfile::tempdir_in(fixture.directory())?;
-        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
         sparknest_namespace(root.path())?;
         let plan = |config: &NativeExpertServiceConfig| {
             crate::shared::memory::push_exlr8::RankPlan::new(root.path(), "mixed", &[3], config.world, config.rank,
@@ -1424,7 +1425,8 @@ mod tests {
     #[test]
     fn kimi_min_worker_peaks_are_charged_but_zero_onboard_exceeds_110_gib() -> Result<()> {
         use cuteafd_core::ExpertGeometry;
-        use cuteafd_loader::{families::kimi_k3, placement::SparkWorkingSet};
+        use cuteafd_loader_kimi_k3::families::kimi_k3;
+        use cuteafd_loader_placement::placement::SparkWorkingSet;
         let geometry = ExpertGeometry::KIMI_K3;
         let executions = kimi_k3::spark_executions(3, 1024)?;
         let working = SparkWorkingSet { spark_layers: (1..93).collect(), spark_ranks: 6,
@@ -1482,13 +1484,13 @@ mod tests {
     #[ignore = "CPU-only real Kimi checkpoint/package preflight; requires CUTEAFD_KIMI_EXL3_SNAPSHOT and CUTEAFD_KIMI_SPARK_PACKAGE; run alone"]
     fn mounted_kimi_min_worker_preflight_matches_coordinator() -> Result<()> {
         use crate::shared::experts::exl3::{execution::Exl3Epilogue, Exl3Weights, worker::Exl3Worker};
-        use cuteafd_loader::families::kimi_k3;
+        use cuteafd_loader_kimi_k3::families::kimi_k3;
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
             .map_err(|_| anyhow::anyhow!("run mounted Kimi preflight alone"))?;
         let snapshot = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_EXL3_SNAPSHOT").context("checkpoint")?);
         let package = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_SPARK_PACKAGE").context("package")?);
         let mut catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         for rank in 0..6 {
             let mut config = config(6, rank);
             config.snapshot = snapshot.clone();
@@ -1533,7 +1535,7 @@ mod tests {
             for world in 1..=8 {
                 let mut config = config(world, 0);
                 config.model_admission.as_mut().unwrap().executions =
-                    cuteafd_loader::families::kimi_k3::spark_executions(3, 1024)?;
+                    cuteafd_loader_kimi_k3::families::kimi_k3::spark_executions(3, 1024)?;
                 assert_eq!(spark_runtime_headroom(&config, geometry, 0)? as u64,
                     0);
                 assert_eq!(spark_runtime_headroom(&config, geometry, 64 << 30)? as u64,
@@ -1543,7 +1545,7 @@ mod tests {
         for (world, rows) in [(4, 1024), (6, 2752), (8, 1024)] {
             let mut config = config(world, 0);
             config.model_admission.as_mut().unwrap().executions =
-                cuteafd_loader::families::kimi_k3::spark_executions(3, rows)?;
+                cuteafd_loader_kimi_k3::families::kimi_k3::spark_executions(3, rows)?;
             assert_eq!(spark_runtime_headroom(&config, ExpertGeometry::KIMI_K3, 0)? as u64,
                 0);
         }
@@ -1636,7 +1638,7 @@ mod tests {
     #[test]
     fn narrow_prefill_units_allocate_the_planned_host_exchange() -> Result<()> {
         use cuteafd_core::{SparkEndpoint, SparkIngress};
-        use cuteafd_loader::placement::SparkWorkingSet;
+        use cuteafd_loader_placement::placement::SparkWorkingSet;
         let geometry = cuteafd_core::expert_geometry();
         let working = SparkWorkingSet { spark_layers: vec![3], spark_ranks: 6,
             prefill_lanes: 1, ..Default::default() };
@@ -1679,7 +1681,7 @@ mod tests {
     #[test]
     fn step5_two_rank_clients_admit_all_rings_and_shared_staging_before_allocation() -> Result<()> {
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress, SparkRings};
-        use cuteafd_loader::placement::SparkWorkingSet;
+        use cuteafd_loader_placement::placement::SparkWorkingSet;
         use cuteafd_transport::worker_selection::ModelAdmission;
         let geometry = ExpertGeometry::STEP5;
         let endpoint = SparkEndpoint { ring_depth: None, capacity: 640, ingress: SparkIngress::Bf16, partial_reply_bytes: None };
@@ -1785,7 +1787,7 @@ mod tests {
     #[test]
     fn spark_io_equals_actual_transport_allocation_for_every_family() {
         use cuteafd_core::ExpertGeometry as G;
-        use cuteafd_loader::placement::{SparkRingGeometry, SparkWorkingSet};
+        use cuteafd_loader_placement::{placement::SparkRingGeometry, placement::SparkWorkingSet};
         let cases = [(G::DEEPSEEK_V41, 2), (G::DEEPSEEK_V4_FLASH, 2),
             (G::DEEPSEEK_V4_PRO, 2), (G::GLM5, 4), (G::GLM5_FLASH, 2),
             (G::QWEN4, 1), (G::MIMO_V2_FLASH, 2), (G::MIMO_V26_PRO, 3)];
@@ -1820,7 +1822,7 @@ mod tests {
     #[test]
     fn selected_endpoint_planner_runtime_and_peak_agree_across_family_layouts() {
         use cuteafd_core::{ExpertGeometry as G, SparkEndpoint, SparkIngress};
-        use cuteafd_loader::placement::SparkWorkingSet;
+        use cuteafd_loader_placement::placement::SparkWorkingSet;
         for geometry in [G::DEEPSEEK_V41, G::DEEPSEEK_V4_FLASH, G::DEEPSEEK_V4_PRO,
             G::GLM5, G::GLM5_FLASH, G::QWEN4, G::MIMO_V2_FLASH, G::MIMO_V26_PRO] {
             for world in [3, 4, 6] {
@@ -1931,13 +1933,13 @@ mod tests {
     #[test]
     fn ergo_native_topology_keeps_generic_package_gate_and_exact_exported_worlds() {
         let dir = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir.path());
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+        cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot(dir.path());
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
             dir.path(),
-            cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,
         )
         .unwrap();
-        let catalog = cuteafd_loader::read_ergo_spark_catalog_view(&view, 0, 6).unwrap();
+        let catalog = cuteafd_loader_ergo::plan::families::ergo::read_ergo_spark_catalog_view(&view, 0, 6).unwrap();
         let mut cfg = config(6, 0);
         cfg.snapshot = dir.path().to_path_buf();
         cfg.selected_layers = Some((1..64).collect());
@@ -1959,10 +1961,10 @@ mod tests {
     #[test]
     fn ergo_native_mxfp4_topology_accepts_only_exported_k32_worlds() {
         let dir = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
-            dir.path(), cuteafd_loader::plan::checkpoint::CoreView::Original).unwrap();
-        let catalog = cuteafd_loader::read_ergo_spark_catalog_view(&view, 0, 4).unwrap();
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+            dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
+        let catalog = cuteafd_loader_ergo::plan::families::ergo::read_ergo_spark_catalog_view(&view, 0, 4).unwrap();
         for ranks in [2usize,3,4,5,6,7,8] {
             let mut cfg = config(ranks, 0);
             cfg.snapshot = dir.path().to_path_buf();
@@ -1989,7 +1991,7 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
         let tp = world.topology().tp() as usize;
         cuteafd_core::resolve_ergo_spark_exl3_mode(catalog.exl3().is_some(), tp)?;
         let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
-            cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
+            cuteafd_loader_plan::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
         cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &layers)?;
     } else {
         crate::shared::spark_topology::require_world(world, catalog, &layers)?;
@@ -2007,7 +2009,7 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
 
 impl NativeExpertServiceConfig {
     /// The Ergo reply phases this worker resolved when it opened its checkpoint.
-    fn ergo_replies(&self) -> Result<cuteafd_loader::families::ergo::replies::ErgoPhases> {
+    fn ergo_replies(&self) -> Result<cuteafd_loader_ergo::families::ergo::replies::ErgoPhases> {
         self.ergo_replies.context("Ergo reply phases are resolved when the Spark worker opens its checkpoint")
     }
 
@@ -2058,7 +2060,7 @@ impl NativeExpertServiceConfig {
     fn exl3_directory_for(
         &self,
         tiers: &[usize],
-        codebook: cuteafd_loader::Exl3Codebook,
+        codebook: cuteafd_loader_io::Exl3Codebook,
         layout: &str,
     ) -> PathBuf {
         self.exl3_aot_dir.clone().unwrap_or_else(|| {
@@ -2067,7 +2069,7 @@ impl NativeExpertServiceConfig {
     }
 
     /// The export sibling each capacity of a `codebook` checkpoint runs on this worker.
-    pub fn exl3_exports(&self, codebook: cuteafd_loader::Exl3Codebook)
+    pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
         -> crate::shared::experts::exl3::execution::Exl3Exports {
         crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
             prefill: crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(self.fitq_prefill, codebook) }

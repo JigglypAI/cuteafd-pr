@@ -26,12 +26,12 @@ use cuteafd_transport::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::glm5::GlmDsaConfig;
+use cuteafd_loader_glm5::families::glm5::GlmDsaConfig;
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use cuteafd_loader::serving_capacity::glm_decode_table_width;
-use cuteafd_loader::serving_capacity::glm_graphs::{GlmGraphKey as GraphKey, GlmGraphPrevious as Previous};
+use cuteafd_loader_placement::serving_capacity::glm_decode_table_width;
+use cuteafd_loader_glm5::{serving_capacity::glm_graphs::GlmGraphKey as GraphKey, serving_capacity::glm_graphs::GlmGraphPrevious as Previous};
 use std::ffi::c_void;
 use crate::shared::experts::rtx::{pair::Pair, ExpertInput, Routes, ExchangeDtype, RtxExpertLayer};
 use crate::shared::decode_graph::{
@@ -55,10 +55,10 @@ mod allocation;
 
 /// Expert weights are loaded before KV; execution, pair and check owners bind later.
 pub fn resident_expert_weights(
-    receipts: &mut [cuteafd_loader::placement::planner::Receipt],
+    receipts: &mut [cuteafd_loader_placement::placement::planner::Receipt],
 ) -> Result<()> {
     use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader::placement::planner::{Domain, Lifetime};
+    use cuteafd_loader_placement::{placement::planner::Domain, placement::planner::Lifetime};
     use std::collections::{BTreeMap, BTreeSet};
 
     let weight_name = |id: &str| {
@@ -108,7 +108,7 @@ pub mod native_dense;
 #[cfg(test)]
 #[path = "engine/exlr8/golden.rs"]
 mod exlr8_golden;
-pub use cuteafd_loader::placement::families::glm5::GlmContext;
+pub use cuteafd_loader_glm5::placement::families::glm5::GlmContext;
 
 type Dev<'a> = DeviceAllocation<'a>;
 
@@ -124,11 +124,11 @@ pub const INDEX_PAGE_BYTES: usize = 8448;
 /// Most Spark ranks a step's partials come from (the compact reducer's limit).
 const MAX_RANKS: usize = crate::shared::spark_intake::MAX_INTAKE_RANKS;
 /// Ranks whose (zero) partials a skipped exchange uploads: the TP4 layout.
-const SKIP_RANKS: usize = cuteafd_loader::placement::families::glm5::SKIP_RANKS;
+const SKIP_RANKS: usize = cuteafd_loader_glm5::placement::families::glm5::SKIP_RANKS;
 /// Rows of the default decode-route programs (`_m64`), imported from loader `glm_graphs`.
-pub const DECODE_ROWS: usize = cuteafd_loader::serving_capacity::glm_graphs::DECODE_ROWS;
+pub const DECODE_ROWS: usize = cuteafd_loader_glm5::serving_capacity::glm_graphs::DECODE_ROWS;
 /// Rows of the wide decode-route programs (`_m128`).
-pub const WIDE_DECODE_ROWS: usize = cuteafd_loader::placement::families::glm5::WIDE_DECODE_ROWS as usize;
+pub const WIDE_DECODE_ROWS: usize = cuteafd_loader_glm5::placement::families::glm5::WIDE_DECODE_ROWS as usize;
 
 /// Decode program capacity suffix for `rows` (`"m64"` for `1..=64`, `"m128"` for `65..=128`).
 pub fn decode_cap(rows: usize) -> &'static str {
@@ -519,14 +519,14 @@ fn decode_graph_eligible(decode: bool, logit_rows: usize, hooked: bool,
 }
 
 fn usage_lookup() -> Vec<i32> {
-    use cuteafd_loader::placement::families::glm5::USAGE_MAX_ROWS;
+    use cuteafd_loader_glm5::placement::families::glm5::USAGE_MAX_ROWS;
     [false, true].into_iter().flat_map(|decode| (0..=USAGE_MAX_ROWS).flat_map(move |rows| {
         if decode { [0, rows as i32] } else { [rows as i32, 0] }
     })).collect()
 }
 
 fn usage_lookup_offset(decode: bool, rows: usize) -> Result<usize> {
-    use cuteafd_loader::placement::families::glm5::USAGE_MAX_ROWS;
+    use cuteafd_loader_glm5::placement::families::glm5::USAGE_MAX_ROWS;
     ensure!(rows <= USAGE_MAX_ROWS, "GLM usage rows exceed the admitted unit");
     Ok((usize::from(decode) * (USAGE_MAX_ROWS + 1) + rows) * 8)
 }
@@ -726,9 +726,9 @@ pub struct GlmEngine<'a> {
     /// Per rank: bound native dense programs and the prefill unpack staging
     /// (EXLR8 checkpoint dense operands); empty on the official path.
     pub native_dense: Vec<Option<native_dense::NativePrograms<'a>>>,
-    pub native_scratch: Vec<[cuteafd_loader::families::glm5::native::ScratchLayout; 2]>,
+    pub native_scratch: Vec<[cuteafd_loader_glm5::families::glm5::native::ScratchLayout; 2]>,
     core_programs: Vec<Option<super::core_runtime::CorePrograms<'a>>>,
-    core_admission: Option<cuteafd_loader::families::glm5::core::CoreCharges>,
+    core_admission: Option<cuteafd_loader_glm5::families::glm5::core::CoreCharges>,
     /// Target decode/prefill share one arena; CoreHead enforces same-stream FIFO.
     target_core_head: Option<Rc<super::core_runtime::CoreHead<'a>>>,
     pub exlr8_prefill_activations: super::Exlr8PrefillActivations,
@@ -832,7 +832,7 @@ pub struct GlmEngine<'a> {
     /// The token embedding table (resident on this GPU or read from its shard).
     pub embedding: TokenEmbedding<'a>,
     /// Activation policy for selectable FP8 prefill projections; auto uses W8A8.
-    pub fp8_prefill: cuteafd_loader::plan::fp8_prefill::Policy,
+    pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
     /// `CUTEAFD_DIAG_SELECTION_DUMP` (diagnostic): eager decode reads back each
     /// full indexer layer's top-k as logical tokens. None: no drain or copy.
     pub(super) selection_dump: Option<std::sync::Arc<crate::shared::selection_dump::SelectionDump>>,
@@ -918,7 +918,8 @@ fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
 #[cfg(test)]
 mod paged_layer_tests {
     use super::paged_layers;
-    use cuteafd_loader::{families::glm5::GlmDsaConfig, plan::testing};
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_glm5::families::glm5::GlmDsaConfig;
 
     /// The prefix snapshot once selected Mistral Large 4's layers by GLM's q-LoRA norm and came
     /// back empty: every family config, on every placement shape, must page the records its
@@ -963,9 +964,9 @@ fn latent_cache<'b, T>(cfg: &GlmDsaConfig, index: usize, caches: &'b [T]) -> &'b
 /// declaration, so a coverage or fingerprint mismatch is refused there.
 pub struct StartupGraphCapture {
     pub rank: usize,
-    pub keys: Vec<cuteafd_loader::serving_capacity::glm_graphs::GlmGraphKey>,
-    pub before: cuteafd_loader::placement::inventory::GraphMemorySample,
-    pub after: cuteafd_loader::placement::inventory::GraphMemorySample,
+    pub keys: Vec<cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmGraphKey>,
+    pub before: cuteafd_loader_placement::placement::inventory::GraphMemorySample,
+    pub after: cuteafd_loader_placement::placement::inventory::GraphMemorySample,
 }
 
 /// The caches store `stored` records; the loaded programs write and read `loaded` ones.
@@ -1019,10 +1020,10 @@ impl<'a> GlmEngine<'a> {
             &[cuteafd_ffi::expert_usage::UsageDevice { logical: 0, cuda: self.device }], reader)?);
         let _owner = cuteafd_ffi::memory_ledger::owner("glm.usage.lookup");
         let lookup = HostAllocation::new(self.library,
-            cuteafd_loader::placement::families::glm5::USAGE_LOOKUP_BYTES, Tag::staging("glm/usage-lookup"))?;
+            cuteafd_loader_glm5::placement::families::glm5::USAGE_LOOKUP_BYTES, Tag::staging("glm/usage-lookup"))?;
         // SAFETY: fresh pinned owner is private; all later readers see immutable row pairs.
         unsafe { std::ptr::copy_nonoverlapping(usage_lookup().as_ptr(), lookup.buffer.ptr.cast(),
-            cuteafd_loader::placement::families::glm5::USAGE_LOOKUP_BYTES / 4); }
+            cuteafd_loader_glm5::placement::families::glm5::USAGE_LOOKUP_BYTES / 4); }
         self.usage_lookup = Some(lookup);
         Ok(())
     }
@@ -1038,14 +1039,14 @@ impl<'a> GlmEngine<'a> {
         unsafe { self.library.copy_host_buffer_h2d_async(destination.buffer, source, 8, self.stream) }
     }
 
-    pub fn bind_core(&mut self, admission: Option<cuteafd_loader::families::glm5::core::CoreCharges>) -> Result<()> {
+    pub fn bind_core(&mut self, admission: Option<cuteafd_loader_glm5::families::glm5::core::CoreCharges>) -> Result<()> {
         ensure!(self.core_programs.is_empty() && self.core_admission.is_none(), "GLM K6 programs already bound");
         ensure!(admission.as_ref().is_none_or(|a| a.ranks.len() == self.ranks()), "GLM K6 admitted rank count");
         for rank in 0..self.ranks() {
             let layers = if rank == 0 { &self.weights.layers } else { &self.peer()?.layers };
             let admitted = admission.as_ref().map(|a| &a.ranks[rank]);
             if let Some(admitted) = admitted {
-                let span = cuteafd_loader::placement::families::glm5::prefill_span(
+                let span = cuteafd_loader_glm5::placement::families::glm5::prefill_span(
                     self.prefill_rows as u64, self.prefill_lanes as u64) as usize;
                 ensure!(admitted.retained_rows == if admitted.body.is_empty() && admitted.native.is_empty() { 0 } else { self.decode_rows + span },
                     "GLM K6 retained row reserve differs from admission");
@@ -1218,9 +1219,9 @@ impl<'a> GlmEngine<'a> {
         let rows = self.prefill_rows.max(self.decode_rows);
         let core_bytes = if layers.iter().chain(&self.weights.layers).any(|layer|
             layer.attention_native.values().any(|w| w.layout.ranks > 1
-                && w.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input)) { 4 }
+                && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) { 4 }
         else if layers.iter().chain(&self.weights.layers).any(|layer|
-            layer.core.values().any(|weight| weight.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)) { 2 } else { 0 };
+            layer.core.values().any(|weight| weight.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)) { 2 } else { 0 };
         let expected_slot_bytes = rows * self.cfg.hidden * (self.tp2_exchange.element_bytes() + core_bytes);
         let exchange = match shared {
             Some(exchange) => {
@@ -1596,14 +1597,14 @@ impl<'a> GlmEngine<'a> {
     }
 
     /// Program and top-k scratch of a step (`decode`: covers `m64`, and `m128` when wide decode is active).
-    fn step_scratch(&self, decode: bool) -> Result<cuteafd_loader::placement::families::glm5::GlmScratch> {
+    fn step_scratch(&self, decode: bool) -> Result<cuteafd_loader_glm5::placement::families::glm5::GlmScratch> {
         let split = self.weights.layers.first().is_some_and(|l| l.split);
         let whole = self.weights.layers.iter().any(|layer| layer.attention_owner.is_some());
         let lookup = |name: &str| self.scratch(name).ok().map(|n| n as u64);
-        let mut scratch = cuteafd_loader::placement::families::glm5::step_scratch_rows(
+        let mut scratch = cuteafd_loader_glm5::placement::families::glm5::step_scratch_rows(
             &self.cfg, split, decode, self.decode_rows as u64, lookup)?;
         if self.cfg.variant.is_glm() && self.weights.layers.iter().any(|layer|
-            layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8) {
+            layer.mlp_numerics == cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::W8A8) {
             let (prefix, dense) = if split { ("glm2", self.cfg.dense_intermediate / 2) } else { ("glm", self.cfg.dense_intermediate) };
             let caps: &[&str] = if !decode { &["m4096"] } else if self.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
             for &cap in caps {
@@ -1612,7 +1613,7 @@ impl<'a> GlmEngine<'a> {
             }
         }
         if whole {
-            let extra = cuteafd_loader::placement::families::glm5::step_scratch_rows(
+            let extra = cuteafd_loader_glm5::placement::families::glm5::step_scratch_rows(
                 &self.cfg, false, decode, self.decode_rows as u64, lookup)?;
             scratch.programs = scratch.programs.max(extra.programs);
             scratch.topk = scratch.topk.max(extra.topk);
@@ -1629,7 +1630,7 @@ impl<'a> GlmEngine<'a> {
         let lead = rank == 0;
         let scratch = self.step_scratch(decode)?;
         let native_head = matches!(self.weights.head, super::weights::GlmHead::K6(_) | super::weights::GlmHead::BlockFp8(_));
-        let head_workspace = cuteafd_loader::placement::families::glm5::head_workspace_bytes(lead, native_head)
+        let head_workspace = cuteafd_loader_glm5::placement::families::glm5::head_workspace_bytes(lead, native_head)
             .map(|bytes| self.alloc(bytes as usize).map(Buf::owned)).transpose()?;
         let topk = self.alloc(scratch.topk as usize)?;
         self.library.cuda_zero_bytes(topk.buffer, topk.buffer.bytes)?;
@@ -1681,7 +1682,7 @@ impl<'a> GlmEngine<'a> {
         let lead = rank == 0;
         let split = self.weights.layers.first().is_some_and(|l| l.split);
         let whole = self.weights.layers.iter().any(|layer| layer.attention_owner.is_some());
-        let widths = cuteafd_loader::placement::families::glm5::step_row_widths(&self.cfg, lead, split && !whole,
+        let widths = cuteafd_loader_glm5::placement::families::glm5::step_row_widths(&self.cfg, lead, split && !whole,
             self.tp2.is_some());
         let arenas = widths.iter().map(|&(_, width)| self.alloc(rows * width as usize).map(Buf::owned))
             .collect::<Result<Vec<_>>>()?;
@@ -1733,11 +1734,11 @@ impl<'a> GlmEngine<'a> {
 
     fn prefill_slots_here(&self, rank: usize) -> Result<SlotViews<'a>> {
         let (unit, slots) = (self.prefill_rows, self.prefill_lanes);
-        let reserve = cuteafd_loader::placement::families::glm5::prefill_span(unit as u64, slots as u64) as usize;
+        let reserve = cuteafd_loader_glm5::placement::families::glm5::prefill_span(unit as u64, slots as u64) as usize;
         let shared = self.shared_here(rank, unit, false)?;
         let logits = unit.min(DECODE_ROWS);
         let arenas = self.rows_slots_here(rank, reserve, logits, self.pages * 4, slots, false)?;
-        let views = cuteafd_loader::placement::families::glm5::slot_views(unit as u64, slots as u64).into_iter()
+        let views = cuteafd_loader_glm5::placement::families::glm5::slot_views(unit as u64, slots as u64).into_iter()
             .enumerate().map(|(slot, rows)| arenas.view(&shared, slot, rows.start as usize,
                 (rows.end - rows.start) as usize, arenas.page_tables[slot].clone()))
             .collect::<Result<SlotViews<'a>>>()?;
@@ -2138,11 +2139,11 @@ impl<'a> GlmEngine<'a> {
     }
 
     /// The checked-in working-set reserve identity of this checkpoint.
-    fn prewarm_family(&self) -> cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily {
-        cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily::of(&self.cfg.variant)
+    fn prewarm_family(&self) -> cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily {
+        cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::of(&self.cfg.variant)
     }
 
-    pub fn configure_graph_cache(&self, policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    pub fn configure_graph_cache(&self, policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
         bootstraps: &[u64]) -> Result<()> {
         use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
         ensure!(self.selection_dump.is_none(), "{} refuses CUDA graph capture",
@@ -3332,7 +3333,7 @@ impl<'a> GlmEngine<'a> {
         ensure!(first + rows <= w.rows, "packed rows exceed slot");
         let split = self.weights.layers.first().is_some_and(|l| l.split);
         let whole = self.weights.layers.iter().any(|l| l.attention_owner.is_some());
-        let widths = cuteafd_loader::placement::families::glm5::step_row_widths(&self.cfg, rank == 0,
+        let widths = cuteafd_loader_glm5::placement::families::glm5::step_row_widths(&self.cfg, rank == 0,
             split && !whole, self.tp2.is_some());
         let mut out = w.clone();
         let fields = [&mut out.h, &mut out.x, &mut out.query, &mut out.q_resid, &mut out.q_fp8,
@@ -3670,7 +3671,7 @@ impl<'a> GlmEngine<'a> {
     }
 
     fn fp8_group(&self, group: &'static str) -> bool {
-        self.fp8_prefill.requests(cuteafd_loader::plan::fp8_prefill::Group::auto(group))
+        self.fp8_prefill.requests(cuteafd_loader_plan::plan::fp8_prefill::Group::auto(group))
     }
 
     /// SwiGLU MLP (dense layers, or the shared expert) into `out`.
@@ -3697,7 +3698,7 @@ impl<'a> GlmEngine<'a> {
             return self.native_ffn(rank, w, layer, rows, is_decode_cap(cap), out);
         }
         let intermediate = intermediate / if layer.split { 2 } else { 1 };
-        let declared_w8a8 = layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8;
+        let declared_w8a8 = layer.mlp_numerics == cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::W8A8;
         if declared_w8a8 || (!is_decode_cap(cap) && self.fp8_group("ffn")
             && layer.range("w_gate_up_tscale").is_some()) {
             // ModelOpt per-tensor FP8: static W8A8 with the checkpoint's input and weight scales.
@@ -4074,7 +4075,7 @@ impl GlmLayerLiveSpec {
             owns_kv,
             split: layer.split,
             attention_split: layer.attention_split,
-            w8a8_mlp: layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8,
+            w8a8_mlp: layer.mlp_numerics == cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::W8A8,
             core_qa: layer.core.contains_key("q_a") || layer.attention_native.contains_key("q_a"),
             core_qb: layer.core.contains_key("q_b") || layer.attention_native.contains_key("q_b"),
             core_kva: layer.core.contains_key("kv_a") || layer.attention_native.contains_key("kv_a"),
@@ -4804,7 +4805,7 @@ mod decode_extent_tests {
 
     #[test]
     fn ml4_decode_extent_matches_checkpoint_transfers() -> Result<()> {
-        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config())?;
+        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::mistral_large4_config())?;
         assert_eq!((cfg.hidden, cfg.topk), (6144, 4));
         let residual_hop = DECODE_ROWS * cfg.hidden * std::mem::size_of::<u16>();
         assert_eq!(residual_hop, 786_432);
@@ -6059,15 +6060,15 @@ mod live_bucket_tests {
     }
 
     /// Admission charges the graph working set of the mode the planner resolves
-    /// (`cuteafd_loader::placement::graph_reserve::glm_buckets`, before any library
+    /// (`cuteafd_loader_glm5::serving_capacity::glm_graphs::glm_buckets`, before any library
     /// or programs load); the engine charges the mode `set_decode_graph_buckets`
     /// resolves. They agree for every requested mode, graph switch, attention
     /// placement, EXLR8 native flag, and static W8A8 FFN flag when every `*_live`
     /// twin and ABI symbol is present and thresholds align.
     #[test]
     fn planned_bucket_mode_agrees_with_engine_resolver() {
-        use cuteafd_loader::placement::AttentionPlacement;
-        use cuteafd_loader::placement::graph_reserve::{glm_buckets, GlmBucketEligibility};
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        use cuteafd_loader_glm5::{serving_capacity::glm_graphs::glm_buckets, serving_capacity::glm_graphs::GlmBucketEligibility};
 
         assert!(GlmEngine::QUALIFIED, "GLM 5.3 and ML4 are qualified for bucketed decode graphs");
         let buckets = zero_waste_row_buckets(DECODE_ROWS);

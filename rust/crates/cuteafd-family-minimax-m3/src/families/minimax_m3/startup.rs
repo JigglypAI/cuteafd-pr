@@ -11,11 +11,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_usage::Reader, ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::{families::minimax_m3::{admission::{Coordinator, FactsRequest},
-    execution::{ForwardPrograms, MsaPrograms, ProducerPrograms}, weight_layout::CoordinatorWeights,
-    MiniMaxM3Config}, placement::{families::minimax_m3::{AdmittedMiniMax, LocalPackage, MiniMaxInputs,
-    RequestCapacity}, planner::PrefillShape, Onboard, ResidentWeights, SparkWorkingSet},
-    plan::{checkpoint::CheckpointView, Checkpoint}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::Coordinator, families::minimax_m3::admission::FactsRequest, families::minimax_m3::execution::ForwardPrograms, families::minimax_m3::execution::MsaPrograms, families::minimax_m3::execution::ProducerPrograms, families::minimax_m3::weight_layout::CoordinatorWeights, families::minimax_m3::MiniMaxM3Config, placement::families::minimax_m3::AdmittedMiniMax, placement::families::minimax_m3::LocalPackage, placement::families::minimax_m3::MiniMaxInputs, placement::families::minimax_m3::RequestCapacity};
+use cuteafd_loader_placement::{placement::planner::PrefillShape, placement::Onboard, placement::ResidentWeights, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, plan::Checkpoint};
 use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     worker_selection::ModelAdmission, ExpertV2Dtype, SparkSessionShape, TcpTransportConfig};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, rc::Rc, sync::Arc};
@@ -29,7 +26,7 @@ pub struct Options<'a> {
     pub native_lib: &'a Path,
     pub manifest_path: &'a Path,
     pub split_wire: super::dense::PartialPrecision,
-    pub attention_placement: cuteafd_loader::placement::AttentionPlacement,
+    pub attention_placement: cuteafd_loader_placement::placement::AttentionPlacement,
     pub prefill: PrefillShape,
     pub decode_rows: u32,
     pub sequences: u64,
@@ -99,7 +96,7 @@ fn validate_wire(peer: Option<i32>, wire: super::dense::PartialPrecision) -> Res
 fn validate_spark_world(world: usize, intermediate: usize) -> Result<()> {
     ensure!(world <= cuteafd_core::MAX_SPARK_WORLD, "MiniMax Spark world exceeds eight ranks");
     if world > 0 {
-        cuteafd_loader::plan::experts::spark_recipe("minimax:nvfp4a4", intermediate, world)
+        cuteafd_loader_placement::plan::experts_core::spark_recipe("minimax:nvfp4a4", intermediate, world)
             .context("MiniMax serving Spark count has no native NVFP4 package recipe")?;
     }
     Ok(())
@@ -127,28 +124,28 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     fix_geometry()?;
     ensure!(checkpoint.snapshot == view.snapshot(), "MiniMax startup checkpoint view differs");
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest_path)?)?);
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_minimax_m3::FAMILIES)?;
     let physical = std::iter::once(options.device).chain(options.split_device).collect::<Vec<_>>();
     let gpus = physical.len();
     if let Some(peer) = options.split_device {
         ensure!(crate::shared::peer_split::probed_device(library, options.device, Some(peer))? == Some(peer),
             "MiniMax split serving requires bidirectional peer access");
     }
-    let heads = gpus == 2 && options.attention_placement == cuteafd_loader::placement::AttentionPlacement::Heads;
-    let owners = cuteafd_loader::placement::families::minimax_m3::layer_owners(cfg.layers, gpus);
+    let heads = gpus == 2 && options.attention_placement == cuteafd_loader_placement::placement::AttentionPlacement::Heads;
+    let owners = cuteafd_loader_minimax_m3::placement::families::minimax_m3::layer_owners(cfg.layers, gpus);
     let targets = if heads {
-        cuteafd_loader::families::minimax_m3::weight_layout::HeadsWeights::plan(checkpoint, cfg,
-            cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?
+        cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::HeadsWeights::plan(checkpoint, cfg,
+            cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?
             .into_iter().map(|rank| rank.target).collect::<Vec<_>>()
     } else if gpus == 2 {
-        cuteafd_loader::families::minimax_m3::weight_layout::SplitFfnWeights::plan(checkpoint, cfg,
+        cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::SplitFfnWeights::plan(checkpoint, cfg,
             &owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>(),
-            cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?
+            cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?
             .into_iter().map(|rank| rank.target).collect::<Vec<_>>()
     } else { CoordinatorWeights::plan(checkpoint, cfg, 1, &vec![0; cfg.layers])? };
     let decode_cap = if options.decode_rows == 0 { 64 } else { options.decode_rows };
     let queries = if options.draft {
-        let draft = cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(&checkpoint.snapshot.join("dspark"))?;
+        let draft = cuteafd_loader_plan::formats::block_dspark::BlockDsparkConfig::read(&checkpoint.snapshot.join("dspark"))?;
         options.sequences.checked_mul((draft.block + 1) as u64).context("MiniMax query rows overflow")?.min(u64::from(decode_cap))
     } else if decode_cap > 64 { options.sequences.max(u64::from(decode_cap)) }
     else { options.sequences };
@@ -170,7 +167,7 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
         catalog.fp8().context("MiniMax requires native NVFP4 experts")?.format());
     let routed = cfg.moe.iter().enumerate().filter_map(|(layer, moe)| moe.then_some(layer)).collect::<Vec<_>>();
     let may_onboard = options.onboard.layers(routed.len()) != Some(0);
-    let local = cuteafd_loader::families::minimax_m3::admission::local_package(
+    let local = cuteafd_loader_minimax_m3::families::minimax_m3::admission::local_package(
         &catalog, options.manifest_path, capacity, gpus);
     let mut native = Vec::new();
     let mut expert_modules = Vec::new();
@@ -182,7 +179,7 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
             capacity.decode.rows, capacity.execution_rows(), u32::try_from(context)?, gpus == 2, heads, options.kv_layout)?);
         if gpus == 2 { library.peer_exchange_initialize()?; library.peer_abort_initialize()?; }
         if may_onboard && matches!(local, LocalPackage::Installed { .. }) {
-            expert_modules.push(fp8::Fp8Modules::load(&package, None, &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
+            expert_modules.push(fp8::Fp8Modules::load(&package, None, &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
         }
         if !options.peers.is_empty() {
             library.v41_compact_reducer()?.require_plane_reduction(options.peers.len() as u32)?;
@@ -193,30 +190,30 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     let samples = runtime.gpus.iter().map(|sample| Sample { total: sample.total_bytes,
         cap: policy.gpu_cap_bytes(sample.total_bytes), free: sample.free_bytes, pending_code: 0 }).collect::<Vec<_>>();
     let usage_enabled = options.usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?;
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let host_cache_bytes = match options.prefix.host_cache_bytes {
         HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes),
     };
-    let gathered_checkpoint = if options.media.vision != cuteafd_loader::plan::MediaMode::Off {
+    let gathered_checkpoint = if options.media.vision != cuteafd_loader_plan::plan::MediaMode::Off {
         Some(Checkpoint::open_view_for_role(view, "MiniMax target and still tower", |name|
-            checkpoint.has_header(name) || cuteafd_loader::families::minimax_m3::vision::VisionContract::is_tensor(name))?)
+            checkpoint.has_header(name) || cuteafd_loader_io::media::vision_contracts::minimax::VisionContract::is_tensor(name))?)
     }else{None};
     let replies = cuteafd_core::spark_reply::requested();
     fp8::validate_reply_formats(catalog.fp8().context("MiniMax expert catalog")?.format(), replies)?;
     let (inputs, admitted) = serve_admission::prepare(FactsRequest { kv_layout: options.kv_layout, target_pool_tokens: None,
         vision: options.media.vision, vision_replicas: options.media.vision_replicas,
         media_cache_bytes: options.media.media_cache_bytes,
-        spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?,
+        spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?,
         checkpoint: gathered_checkpoint.as_ref().unwrap_or(checkpoint), cfg,
         catalog: &catalog, manifest_path: options.manifest_path, manifest: Arc::clone(&manifest),
         coordinator: Coordinator::Measured { samples: vec![], loaded_code: vec![] },
         attention: Some(options.attention_placement), split_wire: Some(options.split_wire), physical_devices: &physical,
-        spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
+        spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
         prefill: options.prefill, decode_rows: decode_cap, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
         sequences: options.sequences, host, host_cache_bytes,
         prefix_entries: options.prefix.prefix_cache_entries as u64,
         prefix_mark_budget: options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),
-        drafter: if options.draft { Some(cuteafd_loader::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
+        drafter: if options.draft { Some(cuteafd_loader_plan::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
             &checkpoint.snapshot.join("dspark"),options.sequences as usize,options.prefill.rows as usize,
             options.prefill.waves as usize,library.sm_count()? as usize,options.prefix.prefix_cache_entries,
             options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),options.prefix.host_cache_bytes.enabled(),
@@ -237,16 +234,16 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
     let spark = if options.peers.is_empty() { None } else {
         let model = ModelAdmission::for_clients(ExpertGeometry::MINIMAX_M3, endpoint,
             spark_rings(config.max_frame_bytes)?, 1,
-            cuteafd_loader::placement::families::minimax_m3::spark_executions_for_rows(options.prefill,
+            cuteafd_loader_minimax_m3::placement::families::minimax_m3::spark_executions_for_rows(options.prefill,
                 inputs.drafter.as_ref().map(|draft| u32::try_from(draft.native.verify_rows))
-                    .transpose()?.unwrap_or(cuteafd_loader::placement::families::minimax_m3::spark_verify_rows(options.sequences,0)?))?)?;
+                    .transpose()?.unwrap_or(cuteafd_loader_minimax_m3::placement::families::minimax_m3::spark_verify_rows(options.sequences,0)?))?)?;
         Some(SparkAdmission::plan_view(view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
             &working, options.peers.len(), model, None)?)
     };
     let placement = inputs.vision.as_ref().and_then(|vision|vision.admitted(&admitted.solved));
     let cache_bytes = inputs.vision.as_ref().map_or(0,|vision|vision.media_cache);
     let mut media = crate::shared::vision::still::Ready::load(options.media, &checkpoint.snapshot,
-        options.native_lib, library, &physical, placement, cuteafd_loader::media::ImageFamily::MiniMax, cache_bytes)?;
+        options.native_lib, library, &physical, placement, cuteafd_loader_io::media::ImageFamily::MiniMax, cache_bytes)?;
     let (pending, membership) = push::prepare_serving(view, &catalog, checkpoint, &devices, &inputs, &admitted)?;
     let pending=pending.with_media(view.snapshot(),std::mem::take(&mut media.push))?;
     let spark = spark.map(|spark| spark.start_with(options.peers, membership)).transpose()?;

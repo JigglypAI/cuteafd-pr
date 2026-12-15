@@ -80,8 +80,8 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub api: crate::shared::api::ApiArgs,
     /// Resolved global vision policy, assigned before dispatch (Mistral Large 4's tower).
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
-    pub vision: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Auto)]
+    pub vision: cuteafd_loader_plan::plan::MediaMode,
     /// Host embedding-cache quota; default min(8 GiB, 5% RAM).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub media_cache_bytes: Option<u64>,
@@ -116,7 +116,7 @@ fn chat_encoding(snapshot: &std::path::Path, thinking_off: GlmThinkingOff) -> Re
 
 pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_sequences: usize) {
     if engine_args.draft_context_slots.is_none() {
-        engine_args.draft_context_slots = Some(cuteafd_loader::families::glm5::draft_representation::serving_draft_context_slots(
+        engine_args.draft_context_slots = Some(cuteafd_loader_plan::draft_representation::serving_draft_context_slots(
             engine_args.draft_sequences, max_sequences, None));
     }
     cuteafd_bench::context::set_resolved("max-sequences", &max_sequences.to_string());
@@ -134,9 +134,9 @@ pub(super) fn resolve_decode_rows(
     max_sequences: usize,
     draft_length: Option<usize>,
 ) -> Result<u32> {
-    let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
+    let verify_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         family,
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             // BMS pages (#419 stage 1) have no wide-decode writer: an unset value resolves to 64.
             requested: engine_args.decode_rows.as_option().or_else(|| engine_args.mla_kv_cache.is_bms()
                 .then_some(DECODE_ROWS as u32)),
@@ -150,7 +150,7 @@ pub(super) fn resolve_decode_rows(
             },
         },
     )?;
-    engine_args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
+    engine_args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
     cuteafd_bench::context::set_resolved("decode-rows", &verify_rows.to_string());
     Ok(verify_rows)
 }
@@ -160,9 +160,9 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let view = args.engine.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.engine.attention.select(&args.engine.snapshot))?;
     args.engine.attention.validate_view(&view)?;
-    let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
+    let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
     let record = super::check_records(&args.engine, &cfg)?;
-    if !cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
+    if !cuteafd_loader_placement::plan::exlr8::recognizes(&args.engine.snapshot)? {
         super::check_view_record_writer(&cfg.clone().with_kv_cache(record), &view)?;
     }
     super::validate_selected_attention(&view, &cfg)?;
@@ -178,7 +178,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     ensure!(!record.is_bms() || verify_rows as usize <= DECODE_ROWS,
         "{}", cuteafd_core::BmsError::DecodeRows(verify_rows as usize));
     args.prefix.resolve_entries(max_sequences);
-    if cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
+    if cuteafd_loader_placement::plan::exlr8::recognizes(&args.engine.snapshot)? {
         super::check_native_record(args.engine.mla_kv_cache, true)?;
         super::native_activation(&args.engine, cfg.first_moe_layer, cfg.layers, true)?;
     }
@@ -198,7 +198,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let mut engine_args = args.engine.clone();
     resolve_serving_capacity(&mut engine_args, max_sequences);
     let mut engine_args = super::ResolvedEngineArgs::new(&engine_args)?;
-    let bms_marks = cuteafd_loader::placement::families::glm5::bms_mark_segment(&cfg.clone().with_kv_cache(record),
+    let bms_marks = cuteafd_loader_glm5::placement::families::glm5::bms_mark_segment(&cfg.clone().with_kv_cache(record),
         args.engine.layers.unwrap_or(cfg.layers));
     size_prefix_marks(&mut engine_args, &args.prefix, max_sequences, bms_marks)?;
     let (worker_stats, max_sequences) = (stats.clone(), max_sequences);
@@ -247,31 +247,31 @@ fn size_prefix_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &PrefixAr
     // Marks and engine admission consume the same concrete context, never the auto sentinel.
     let draft = if args.dspark {
         let cache_format = cuteafd_core::MlaKvLayout::ml4_draft(Some(args.draft_kv_cache))?;
-        let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&args.snapshot,
+        let layout = cuteafd_loader_glm5::placement::families::glm5::ml4_draft_layout(&args.snapshot,
             args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1, cache_format)?;
-        cuteafd_loader::placement::families::glm5::draft_window_mark_bytes(&layout)?
+        cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes(&layout)?
     } else { 0 };
     let mark_bytes = draft + bms.map_or(0, |segment| segment.bytes());
     if mark_bytes == 0 { return Ok(()); }
     let mut rule = prefix.mark_rule(max_sequences);
-    let attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
-        .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader::placement::AttentionPlacement::Context);
-    rule.host = cuteafd_loader::families::glm5::host_prefix_enabled(
+    let attention = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
+        .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader_placement::placement::AttentionPlacement::Context);
+    rule.host = cuteafd_loader_glm5::families::glm5::host_prefix_enabled(
         if args.split_device.is_some() { 2 } else { 1 }, attention, rule.host, rule.entries as u64);
     args.prefix_mark_slots = rule.slots(mark_bytes);
     Ok(())
 }
 
 /// What the live console shows for GLM 5.3.
-fn console_layout(args: &ServeArgs, model: &str, cfg: &cuteafd_loader::families::glm5::GlmDsaConfig, max_sequences: usize, native: usize) -> console::Layout {
+fn console_layout(args: &ServeArgs, model: &str, cfg: &cuteafd_loader_glm5::families::glm5::GlmDsaConfig, max_sequences: usize, native: usize) -> console::Layout {
     use console::{Color::*, StepGroup};
     let mut layout = console::Layout::new("glm5", model.into(), args.engine.snapshot.clone());
     let sparks = args.engine.peers.as_deref().map_or(0, |peers| peers.split(',').count());
     layout.hardware = console::hardware(1 + usize::from(args.engine.split_device.is_some()), sparks, false);
     layout.split = args.engine.split_device.map(|_| {
-        let requested = cuteafd_loader::placement::attention::parse(&args.engine.attention_placement).ok().flatten();
-        let resolved = cuteafd_loader::placement::families::glm5::resolve_attention(cfg, requested, 2)
-            .unwrap_or(cuteafd_loader::placement::AttentionPlacement::Context);
+        let requested = cuteafd_loader_placement::placement::attention::parse(&args.engine.attention_placement).ok().flatten();
+        let resolved = cuteafd_loader_glm5::placement::families::glm5::resolve_attention(cfg, requested, 2)
+            .unwrap_or(cuteafd_loader_placement::placement::AttentionPlacement::Context);
         format!("{resolved} split")
     });
     layout.concurrency = max_sequences;
@@ -306,7 +306,7 @@ type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Optio
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(resolved: super::ResolvedEngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
-    policy: Policy, prefix: PrefixArgs, vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>,
+    policy: Policy, prefix: PrefixArgs, vision: cuteafd_loader_plan::plan::MediaMode, media_cache_bytes: Option<u64>,
     remote: Option<crate::shared::vision::encoder::RemoteVision>,
     mut layout: console::Layout, console_text: bool,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
@@ -402,7 +402,7 @@ struct Prefill<'a> {
 struct Active<'a> {
     job: NativeRequest,
     /// The prompt's image spans (the turn snapshot keys its rows like the prompt's).
-    spans: Vec<cuteafd_loader::media::MediaSpan>,
+    spans: Vec<cuteafd_loader_io::media::MediaSpan>,
     /// Serial number for routed-expert logging.
     id: u64,
     /// Prompt and generated tokens, for copy-window drafts.
@@ -423,7 +423,7 @@ struct Active<'a> {
     capacity: usize,
     lease: Lease,
     next: u32,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     generated: usize,
     buffered: usize,
     started: Instant,
@@ -665,13 +665,13 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     max_sequences: usize, policy: Policy, prefix: &PrefixArgs,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig, select: SelectPlacement,
     media: &mut MediaAdmission<ml4_media::Prompt, ml4_media::Encoder>,
-    expander: Option<&cuteafd_loader::media::MistralSpanExpander>, ready: impl FnOnce()) -> Result<()> {
+    expander: Option<&cuteafd_loader_io::media::MistralSpanExpander>, ready: impl FnOnce()) -> Result<()> {
     let (family, mut cache) = prefix_cache(engine, prefix, max_sequences)?;
     let markers = crate::shared::prefix::marker_ids(&opened.snapshot,
         &crate::shared::serve::GLM_MESSAGE_STARTS)?;
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(&opened.snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;
     let drafter = engine.drafter.as_ref();
     let mut free_slots: Vec<usize> = drafter.map_or(Vec::new(), |d| (0..d.slots).rev().collect());
     let mut shared = drafter.map(|d| {
@@ -849,7 +849,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
             let admit_started = Instant::now();
             // Lookup and fork of the retained pages (byte-exact: the pages are the whole state);
             // image rows match only the same image (keyed rows, verified identities).
-            let (lookup, spans): (&[u32], &[cuteafd_loader::media::MediaSpan]) =
+            let (lookup, spans): (&[u32], &[cuteafd_loader_io::media::MediaSpan]) =
                 if cold { (&[], &[]) } else { (keys.tokens(), keys.spans()) };
             let admitted = match cache.admit_media(&family, lookup, spans, rows, true,
                 |pages| GlmPlacement { pages, len: 0, draft_slot: slot, bms_slot }) {
@@ -1074,7 +1074,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                         history: p.tokens,
                         slot,
                         counts: [0; 3],
-                        decoder: cuteafd_loader::streaming_token_decoder(&opened.snapshot, false)?,
+                        decoder: cuteafd_loader_io::streaming_token_decoder(&opened.snapshot, false)?,
                         job: p.job, constraint: p.constraint, placement: p.placement,
                         // An MLA drafter restored warm from its prefix mark holds history from 0.
                         draft_from: match (engine.drafter.as_ref(), slot) {
@@ -1622,7 +1622,7 @@ mod draft_tests {
                 "target_activation_layers": "1,18,36,54,71", "norm_strategy": "eagle",
                 "dspark": { "markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific" } }
         }))?)?;
-        let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::read(dir.path())?;
+        let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::read(dir.path())?;
         for (placement, expected) in [("auto", "context split"), ("layers", "layers split"),
             ("context", "context split"), ("heads", "heads split")] {
             let args = Cli::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
@@ -1678,7 +1678,7 @@ mod draft_tests {
             args.prefix.resolve_entries(args.max_sequences.unwrap());
             let mut resolved = super::super::ResolvedEngineArgs::new(&args.engine)?;
             assert_eq!(resolved.args.max_context, 1_048_576);
-            assert_eq!(matches!(resolved.context.pin, cuteafd_loader::placement::planner::Pin::Auto), context == 0);
+            assert_eq!(matches!(resolved.context.pin, cuteafd_loader_placement::placement::planner::Pin::Auto), context == 0);
             assert_eq!(args.engine.max_context, context, "CLI auto policy must remain intact");
             // Removing the manifest after resolution proves sizing does not resolve it again.
             std::fs::remove_file(&manifest)?;
@@ -1688,13 +1688,13 @@ mod draft_tests {
             resolved.args.split_device = Some(1);
             resolved.args.attention_placement = "heads".into();
             size_prefix_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap(), None)?;
-            let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&resolved.args.snapshot,
+            let layout = cuteafd_loader_glm5::placement::families::glm5::ml4_draft_layout(&resolved.args.snapshot,
                 resolved.args.draft_context_slots.unwrap_or(20), resolved.args.draft_sequences,
                 resolved.args.max_context, 1, cuteafd_core::MlaKvLayout::Fp8)?;
             let mut rule = args.prefix.mark_rule(args.max_sequences.unwrap());
             rule.host = false;
             assert_eq!(resolved.args.prefix_mark_slots, rule.slots(
-                cuteafd_loader::placement::families::glm5::draft_window_mark_bytes(&layout)?));
+                cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes(&layout)?));
             assert!(resolved.args.prefix_mark_slots > census.last().unwrap().1);
 
             let pool_context = crate::shared::context::pool_context("glm5", resolved.context, 524_288);
@@ -1726,7 +1726,7 @@ mod draft_tests {
             assert_eq!(cuteafd_core::concurrency::state_slots(c as u64), c as u64);
             assert_eq!(cuteafd_core::concurrency::queue_depth(c as u64), c as u64);
         }
-        assert_eq!(DECODE_ROWS, cuteafd_loader::plan::families::mistral_large4::DECODE_ROWS as usize);
+        assert_eq!(DECODE_ROWS, cuteafd_loader_glm5::plan::families::mistral_large4::DECODE_ROWS as usize);
     }
 
 

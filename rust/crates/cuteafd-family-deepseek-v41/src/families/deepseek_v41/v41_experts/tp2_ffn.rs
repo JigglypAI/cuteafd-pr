@@ -16,7 +16,7 @@ use std::rc::Rc;
 /// workspace by the family placement request. Shared loading rechecks peak usage.
 pub fn load_routed_weights<'a>(
     devices: [Device<'a>; 2],
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     layers: usize,
     capacity: u32,
     budgets: [usize; 2],
@@ -56,7 +56,7 @@ pub fn load_routed_weights<'a>(
 /// [`load_routed_weights`] over native halves a push group delivered.
 pub fn pushed_routed_weights<'a>(
     devices: [Device<'a>; 2],
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     layers: usize,
     capacity: u32,
     budgets: [usize; 2],
@@ -564,7 +564,7 @@ mod tests {
     fn real_tp2_ffn_broadcast_and_combine_independent_lanes() -> Result<()> {
         let lib =
             unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
         let devices = [
@@ -987,7 +987,7 @@ mod shared_storage_tests {
     use crate::shared::memory::{chain::StageChain,row_window::RowWindow};
     fn run(guarded:bool)->Result<()> {
         let lib=unsafe {cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};lib.cuda_set_device(0)?;
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let routed=load_routed_weights(devices,&catalog,1,16,[4_000_000_000;2])?;
         let shared=[Rc::new(vec![SharedWeights::load(devices[0],&catalog,0,SharedWeights::load_peak_device_bytes())?]),
@@ -1074,7 +1074,7 @@ mod shared_storage_tests {
     #[ignore = "requires actual TP2 routed/shared kernels, snapshot and two GPUs"]
     fn one_routed_load_builds_slot_storage_and_decode_lanes_at_every_k()->Result<()> {
         let lib=unsafe {cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};lib.cuda_set_device(0)?;
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let decode=crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS;
         for unit in [4096u32,2752,2048] {

@@ -193,7 +193,7 @@ fn parse_call(body: &str) -> Result<OutputChunk> {
 
 pub struct OutputParser {
     phase: Phase,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     call: String,
     call_state: CallState,
     calls: usize,

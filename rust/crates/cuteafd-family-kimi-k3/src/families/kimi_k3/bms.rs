@@ -3,7 +3,7 @@
 //! publication seam remains unwired; the launch/allocator refusal stays in place.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS, require_bms_split_resume_sync};
-use cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners;
+use cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners;
 use crate::shared::bms_kernels::{encode, mla_staging_slots, SealLists, SealPages};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use std::{cell::RefCell, collections::BTreeSet, ops::Range};
@@ -52,7 +52,7 @@ pub struct ParityPrograms<'a> {
 impl<'a> ParityPrograms<'a> {
     pub fn bind(device: crate::shared::memory::device::Device<'a>,
         programs: &cuteafd_ffi::programs::Programs<'a>,
-        role: &cuteafd_loader::families::kimi_k3::records::KimiBmsCandidateRole,
+        role: &cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole,
         format: MlaKvLayout, sparse: bool) -> Result<Self> {
         ensure!(std::ptr::eq(device.library, programs.library()), "Kimi BMS native library differs");
         role.check_linked(programs)?;
@@ -351,10 +351,10 @@ mod tests {
     use cuteafd_core::{BmsSplitResumeNotSynced, BmsMarkSegment};
 
     fn owners(format: MlaKvLayout) -> [KimiBmsOwners; 2] {
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(
-            &cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
+            &cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         let resident = cfg.attention.iter().enumerate().filter_map(|(layer, kind)|
-            (*kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).then_some(layer)).collect::<Vec<_>>();
+            (*kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).then_some(layer)).collect::<Vec<_>>();
         [0, 1].map(|rank| KimiBmsOwners::new(format, rank, resident.clone(), 8, 3, 64, 4096, 2, true).unwrap().unwrap())
     }
 

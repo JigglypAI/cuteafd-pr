@@ -57,7 +57,7 @@ pub struct PrefixArgs {
     #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS)]
     pub host_cache_evict_tokens: u64,
     /// RAM kept outside an automatic pinned prefix pool, at least 10% of total RAM.
-    #[arg(long, default_value_t = cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, value_parser = parse_bytes)]
+    #[arg(long, default_value_t = cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, value_parser = parse_bytes)]
     pub host_cache_headroom_bytes: u64,
     /// Shortest snapshot the host tier keeps. Families with positional marks clamp it to
     /// --prefix-cache-min-tokens: with the host tier on, their marks are staged and live on the host.
@@ -175,7 +175,7 @@ impl PrefixArgs {
 
     pub fn media_headroom(&self, requested: Option<u64>, memory: budget::HostMemory) -> Result<(Self, usize)> {
         let bytes = requested.unwrap_or((8u64 << 30).min(memory.total / 20));
-        let base = cuteafd_loader::placement::reserve::host(memory.total, self.host_cache_headroom_bytes);
+        let base = cuteafd_loader_placement::placement::reserve::host(memory.total, self.host_cache_headroom_bytes);
         let headroom = base.checked_add(bytes).ok_or_else(|| anyhow::anyhow!("media host headroom overflow"))?;
         let fixed = match self.host_cache_bytes { HostBudget::Bytes(bytes) => bytes, HostBudget::Auto => 0 };
         anyhow::ensure!(memory.available >= headroom.checked_add(fixed).ok_or_else(|| anyhow::anyhow!("media and prefix host quota overflow"))?,
@@ -292,7 +292,7 @@ impl PrefixArgs {
 
 /// Explicit added-token message boundaries from the checkpoint's native tokenizer.
 pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u32>> {
-    Ok(cuteafd_loader::cached_tokenizer(snapshot)?.added_token_ids(markers))
+    Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
 /// Positions of any of `markers` in `tokens` (message boundaries, in order).

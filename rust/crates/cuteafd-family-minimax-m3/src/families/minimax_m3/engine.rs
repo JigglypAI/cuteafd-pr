@@ -6,10 +6,10 @@ use crate::shared::{prefill_packing::{self, Limits},
     prefill_pipeline::{prefill_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment},
     token_io::DeviceLogits};
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader::families::minimax_m3::MiniMaxM3Config;
+use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
 use cuteafd_transport::{ExpertProtocolV2RowDescriptor, ExpertV2SourceKind};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::placement::families::minimax_m3::RequestCapacity;
+use cuteafd_loader_minimax_m3::placement::families::minimax_m3::RequestCapacity;
 use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +34,7 @@ impl Requests {
         ensure!(capacity.validate()? == capacity,
             "MiniMax request capacity differs from admission");
         ensure!(context > 0 && layers > 0, "MiniMax request geometry must be positive");
-        super::admission::serve_admission::validate_prefill(cuteafd_loader::placement::planner::PrefillShape {
+        super::admission::serve_admission::validate_prefill(cuteafd_loader_placement::placement::planner::PrefillShape {
             rows: u64::from(capacity.prefill.rows), waves: u64::try_from(waves)?,
         })?;
         Ok(Self { capacity, context, layers, waves, bms: false })
@@ -174,11 +174,11 @@ pub struct SplitExecution<'a> {
 }
 
 impl<'a> SplitExecution<'a> {
-    pub fn new(inputs: &cuteafd_loader::placement::families::minimax_m3::MiniMaxInputs,
-        admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+    pub fn new(inputs: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::MiniMaxInputs,
+        admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
         ranks: &[super::owners::Rank<'a>]) -> Result<Self> {
         use crate::shared::peer_split::{hop::HopLink, RankDevice};
-        use cuteafd_loader::placement::{ExpertHome, HopSpec, HopStorage, TerminalHome};
+        use cuteafd_loader_placement::{placement::ExpertHome, placement::HopSpec, placement::HopStorage, placement::TerminalHome};
         ensure!(inputs.split() && ranks.len() == 2 && inputs.split_wire.is_some(),
             "MiniMax split execution needs two admitted ranks and a selected wire");
         let endpoints = [0, 1].map(|gpu| {
@@ -199,7 +199,7 @@ impl<'a> SplitExecution<'a> {
                 }
             })?;
         }
-        let peak = 1 + cuteafd_loader::push_load::COPY_STREAMS as u64 + 1 + 1;
+        let peak = 1 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64 + 1 + 1;
         for gpu in 0..2 {
             let expected = format!("minimax/driver-stream-slabs/gpu{gpu} ({peak} peak live streams: model + push copies + rotary; split abort 1)");
             ensure!(admitted.solved.facts.allowances.iter().any(|allowance| allowance.source == expected),
@@ -217,7 +217,7 @@ impl<'a> SplitExecution<'a> {
         let [abort0, abort1] = abort;
         hops.attach_abort([abort0?, abort1?])?;
         let hop_indices = (0..inputs.cfg.layers).map(|layer| admitted.placement.hops.iter()
-            .position(|hop| hop.at == cuteafd_loader::placement::HopPoint::AfterAttention(layer))
+            .position(|hop| hop.at == cuteafd_loader_placement::placement::HopPoint::AfterAttention(layer))
             .context("MiniMax split residual broadcast missing from admission")).collect::<Result<_>>()?;
         let compute_streams = [0, 1].map(|gpu| std::rc::Rc::clone(&ranks[gpu].decode.borrow().stream));
         let abort_words = [0, 1].map(|gpu| std::iter::once(&ranks[gpu].decode).chain(&ranks[gpu].prefill)
@@ -1531,7 +1531,7 @@ mod tests {
         memory::device::{Allocation, Device, Stream}};
     use cuteafd_core::memory_layout::Tag;
     use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, native_library_lifetime_fixture::Fixture};
-    use cuteafd_loader::families::minimax_m3::execution::{MsaCache, MsaRope};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::MsaCache, families::minimax_m3::execution::MsaRope};
     use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
     struct ModelSlot<'a> {
@@ -1832,9 +1832,8 @@ mod tests {
     #[test]
     fn actual_split_transport_cpu_model_orders_partials_routed_sum_and_fault_abort() -> Result<()> {
         use super::super::{owners::{self, LoadedRank, Owners}, weights::TargetWeights, cache::RequestStreams};
-        use cuteafd_loader::{families::minimax_m3::execution::WirePrecision,
-            placement::{families::minimax_m3 as canonical, planner::{Context as ModelContext, Operation}},
-            families::minimax_m3::weight_layout::SplitFfnWeights};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::WirePrecision, placement::families::minimax_m3 as canonical, families::minimax_m3::weight_layout::SplitFfnWeights};
+        use cuteafd_loader_placement::{placement::planner::Context as ModelContext, placement::planner::Operation};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;
@@ -1847,7 +1846,7 @@ mod tests {
             let mut inputs = owners::tests::inputs(&checkpoint, &cfg, &[0, 1], 1)?;
             inputs.split_wire = Some(wire);
             let request = canonical::request(inputs.context, Some(129 * 64),
-                cuteafd_loader::placement::Onboard::Layers(0), inputs.prefill,
+                cuteafd_loader_placement::placement::Onboard::Layers(0), inputs.prefill,
                 Operation::Serving, None, Default::default());
             let admitted = inputs.admit(request)?;
             fixture.register_programs(&library, inputs.manifest["programs"].as_array().unwrap())?;
@@ -1856,7 +1855,7 @@ mod tests {
             let programs = library.programs()?.with_manifest(&manifest)?;
             let layouts = SplitFfnWeights::plan(&checkpoint, &cfg,
                 &inputs.owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>(),
-                cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?;
+                cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?;
             let mut loaded = Vec::new();
             let mut embedding = None;
             for gpu in 0..2 {
@@ -1926,9 +1925,8 @@ mod tests {
     #[test]
     fn dropped_split_push_is_terminal_and_no_later_wait_consumes_a_stale_receive() -> Result<()> {
         use super::super::{owners::{self, LoadedRank, Owners}, weights::TargetWeights, cache::RequestStreams};
-        use cuteafd_loader::{families::minimax_m3::execution::WirePrecision,
-            placement::{families::minimax_m3 as canonical, planner::Operation},
-            families::minimax_m3::weight_layout::SplitFfnWeights};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::WirePrecision, placement::families::minimax_m3 as canonical, families::minimax_m3::weight_layout::SplitFfnWeights};
+        use cuteafd_loader_placement::placement::planner::Operation;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;
@@ -1943,7 +1941,7 @@ mod tests {
             let mut inputs = owners::tests::inputs(&checkpoint, &cfg, &[0, 1], 1)?;
             inputs.split_wire = Some(wire);
             let request = canonical::request(inputs.context, Some(129 * 64),
-                cuteafd_loader::placement::Onboard::Layers(0), inputs.prefill,
+                cuteafd_loader_placement::placement::Onboard::Layers(0), inputs.prefill,
                 Operation::Serving, None, Default::default());
             let admitted = inputs.admit(request)?;
             fixture.register_programs(&library, inputs.manifest["programs"].as_array().unwrap())?;
@@ -1952,7 +1950,7 @@ mod tests {
             let programs = library.programs()?.with_manifest(&manifest)?;
             let layouts = SplitFfnWeights::plan(&checkpoint, &cfg,
                 &inputs.owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>(),
-                cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?;
+                cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?;
             let mut loaded = Vec::new();
             let mut embedding = None;
             for gpu in 0..2 {
@@ -2016,7 +2014,7 @@ mod tests {
 
     #[test]
     fn split_routed_broadcast_uses_existing_payload_and_disjoint_charged_controls() -> Result<()> {
-        use cuteafd_loader::families::minimax_m3::execution::{SplitLayout, WirePrecision};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::SplitLayout, families::minimax_m3::execution::WirePrecision};
         for rows in [1, 16, 64, 128] {
             for wire in [WirePrecision::Bf16, WirePrecision::F32] {
                 let layout = SplitLayout::new(rows, wire)?;

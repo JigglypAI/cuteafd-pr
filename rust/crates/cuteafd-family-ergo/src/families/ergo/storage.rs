@@ -10,10 +10,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ergo::{
-    cache::{PAGE_ROWS, SWA_RING_STEP},
-    lane::{ALIGN, LanePlanes, STEP_HEADER_BYTES, STEP_HEADER_PLANE, StepTables},
-};
+use cuteafd_loader_ergo::{families::ergo::cache::PAGE_ROWS, families::ergo::cache::SWA_RING_STEP, families::ergo::lane::ALIGN, families::ergo::lane::LanePlanes, families::ergo::lane::STEP_HEADER_BYTES, families::ergo::lane::STEP_HEADER_PLANE, families::ergo::lane::StepTables};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::c_void,
@@ -356,10 +353,10 @@ mod tests {
         // Test actual loader ring geometry, not numerical CUDA behavior. Native
         // MimoRingCommit writes only the newest step row per slot for long
         // prefill; short decode append preserves all old visible ring rows.
-        let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(
-            &cuteafd_loader::plan::testing::ergo_config(),
+        let cfg = cuteafd_loader_ergo::families::ergo::ErgoConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::ergo_config(),
         )?;
-        let ring = cuteafd_loader::families::ergo::cache::swa_ring(&cfg)?;
+        let ring = cuteafd_loader_ergo::families::ergo::cache::swa_ring(&cfg)?;
         assert_eq!((ring.window, ring.step, ring.rows), (512, 64, 576));
         let slots = |runs: Vec<cuteafd_core::prefix::RingRun>| {
             runs.into_iter()
@@ -381,7 +378,7 @@ mod tests {
     }
     #[test]
     fn one_million_context_sixteen_slots_has_exact_decode_metadata_bank() -> Result<()> {
-        use cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS;
+        use cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS;
         let slots=16;
         let context=1<<20;
         let pages=(0..16384u32).collect::<Vec<_>>();
@@ -423,11 +420,11 @@ mod tests {
 
     #[test]
     fn decode_metadata_has_stable_pitch_and_ring_addresses() -> Result<()> {
-        let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(
-            &cuteafd_loader::plan::testing::ergo_config(),
+        let cfg = cuteafd_loader_ergo::families::ergo::ErgoConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::ergo_config(),
         )?;
         let layout = StepTables::new(2752, 64, 4096, 3)?;
-        let ring = cuteafd_loader::families::ergo::cache::swa_ring(&cfg)?.rows as usize;
+        let ring = cuteafd_loader_ergo::families::ergo::cache::swa_ring(&cfg)?.rows as usize;
         let a = (0..12).collect::<Vec<_>>();
         let b = (20..40).collect::<Vec<_>>();
         let meta = Metadata::build(

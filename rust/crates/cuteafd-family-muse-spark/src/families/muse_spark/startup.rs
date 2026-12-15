@@ -1,17 +1,17 @@
 //! Muse Spark startup: manifest preflight, then measured admission over the
 //! same contract facts the planner builds
-//! (`cuteafd_loader::placement::families::muse_spark`). Admission precedes
+//! (`cuteafd_loader_muse_spark::placement::families::muse_spark`). Admission precedes
 //! every retained operand; nothing here allocates.
 use super::programs;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{families::muse_spark::{core::CoreInventory, MuseSparkConfig},
-    placement::{families::muse_spark as shared, Onboard}};
+use cuteafd_loader_muse_spark::{families::muse_spark::core::CoreInventory, families::muse_spark::MuseSparkConfig, placement::families::muse_spark as shared};
+use cuteafd_loader_placement::placement::Onboard;
 use std::path::Path;
 
 /// Every program a coordinator layout binds is in the image's manifest, before
 /// any module load or device query.
 pub fn preflight(manifest: &Path, gpus: usize) -> Result<serde_json::Value> {
-    let default = cuteafd_loader::families::muse_spark::cache::DEFAULT_KV;
+    let default = cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV;
     preflight_with_formats(manifest, gpus, default, default)
 }
 
@@ -61,13 +61,13 @@ pub struct Options<'a> {
     pub sliding_format: cuteafd_core::GqaRowServingLayout,
     pub cfg: &'a MuseSparkConfig,
     pub core: &'a CoreInventory,
-    pub projections: Vec<cuteafd_loader::families::muse_spark::weight_layout::RankProjections>,
-    pub catalog: &'a cuteafd_loader::OfficialV41Catalog,
+    pub projections: Vec<cuteafd_loader_muse_spark::families::muse_spark::weight_layout::RankProjections>,
+    pub catalog: &'a cuteafd_loader_placement::OfficialV41Catalog,
     pub manifest: &'a serde_json::Value,
     pub measured: Vec<Measured>,
     pub headroom_bytes: u64,
     pub spark_ranks: usize,
-    pub prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
+    pub prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan,
     pub slots: u64,
     pub decode_rows: u32,
     /// Device mark slots from the shared prefix rule (`PrefixArgs::mark_rule`).
@@ -103,8 +103,8 @@ pub fn admit(options: Options<'_>) -> Result<shared::AdmittedMuse> {
     for (rank, sample) in options.measured.iter().enumerate() {
         let mut programs = programs.clone();
         options.projections[rank].include_native_programs(&mut programs);
-        let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", sample.total_bytes);
-        let code = cuteafd_loader::placement::inventory::loaded_code_allowance("muse", "exl3", gpus == 2,
+        let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", sample.total_bytes);
+        let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("muse", "exl3", gpus == 2,
             rank as u8, arch, Some(&programs));
         fixed.push(shared::code_demand(rank, code.pending(sample.untracked_bytes, arch.context_bytes))?);
         let capacity = cuteafd_ffi::coordinator_gpu_budget().map_or(sample.total_bytes, |b| b.0.min(sample.total_bytes));
@@ -114,15 +114,15 @@ pub fn admit(options: Options<'_>) -> Result<shared::AdmittedMuse> {
     budgets.extend((0..options.spark_ranks).map(|rank| shared::spark_budget(rank as u8, options.spark_rank_bytes[rank])));
     let context = options.max_context.unwrap_or(options.cfg.max_position as u64);
     let capacities = options.measured.iter().map(|sample| sample.total_bytes).collect::<Vec<_>>();
-    let cache = cuteafd_loader::families::muse_spark::cache::MuseCacheLayout::with_formats(options.cfg,
+    let cache = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseCacheLayout::with_formats(options.cfg,
         gpus, options.full_format, options.sliding_format)?;
-    let mut facts = cuteafd_loader::placement::PoolFacts::new(cuteafd_loader::placement::planner::Context::resolve(context, options.max_context),
+    let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(context, options.max_context),
         options.pool_tokens, shared::PAGE_ROWS);
     facts.memory = cache.geometry.ranks.iter().zip(&capacities).map(|(rank, &available_bytes)|
-        cuteafd_loader::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
-    let pool = cuteafd_loader::placement::prepare_pool(facts)?;
-    let media = options.media.unwrap_or(shared::MediaOptions { vision: cuteafd_loader::plan::MediaMode::Off,
-        audio: cuteafd_loader::plan::MediaMode::Off, replicas: 1, vision_bytes: (0, 0), audio_bytes: (0, 0) });
+        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+    let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
+    let media = options.media.unwrap_or(shared::MediaOptions { vision: cuteafd_loader_plan::plan::MediaMode::Off,
+        audio: cuteafd_loader_plan::plan::MediaMode::Off, replicas: 1, vision_bytes: (0, 0), audio_bytes: (0, 0) });
     let prepared = shared::ProductionInput { full_format: options.full_format, sliding_format: options.sliding_format, cfg: options.cfg, core: options.core, projections: options.projections,
         catalog: options.catalog,
         budgets, host: options.host, prefill: options.prefill,
@@ -131,12 +131,12 @@ pub fn admit(options: Options<'_>) -> Result<shared::AdmittedMuse> {
         partial_bf16_max_rows: options.partial_bf16_max_rows, partial_reply_formats: options.partial_reply_formats,
         local: options.local, drafter: options.drafter, fixed, media, decode_graphs: options.decode_graphs,
         graph_buckets: options.graph_buckets }.prepare()?;
-    let request = shared::production_request(cuteafd_loader::placement::planner::Context::resolve(context, options.max_context), options.pool_tokens, options.onboard,
-        cuteafd_loader::placement::planner::PrefillShape { rows: options.prefill.unit_rows, waves: options.prefill.waves },
-        cuteafd_loader::placement::planner::Operation::Serving,
+    let request = shared::production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, options.max_context), options.pool_tokens, options.onboard,
+        cuteafd_loader_placement::placement::planner::PrefillShape { rows: options.prefill.unit_rows, waves: options.prefill.waves },
+        cuteafd_loader_placement::placement::planner::Operation::Serving,
         Some(crate::shared::memory::budget::resident_weight_limit()), options.partial_reply_formats);
     let admitted = prepared.admit(request)?;
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "muse_spark");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "muse_spark");
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
     cuteafd_bench::context::ResolvedSettings::prefill(options.prefill)
         .value("decode-rows", options.decode_rows)
@@ -148,16 +148,17 @@ pub fn admit(options: Options<'_>) -> Result<shared::AdmittedMuse> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::plan::{layout::LayoutOptions, testing, ExpertPlacement, PlanOptions};
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
 
-    fn without_sampled_baseline(mut placement: cuteafd_loader::placement::Placement,
-        occupied: u64) -> cuteafd_loader::placement::Placement {
+    fn without_sampled_baseline(mut placement: cuteafd_loader_placement::placement::Placement,
+        occupied: u64) -> cuteafd_loader_placement::placement::Placement {
         for items in &mut placement.items {
             let owners = items.iter().filter(|item|
-                cuteafd_loader::placement::sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
+                cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
             assert_eq!(owners.len(), usize::from(occupied > 0));
             assert_eq!(owners.iter().map(|item| item.bytes).sum::<u64>(), occupied);
-            items.retain(|item| !cuteafd_loader::placement::sampled_baseline::is_source(&item.group));
+            items.retain(|item| !cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group));
         }
         placement
     }
@@ -165,15 +166,15 @@ mod tests {
     /// The bucketed census serve charges for the default `DECODE_GRAPH_BUCKETS=auto`
     /// (`serve.rs`), so serve-side admissions match the planner's.
     fn auto_buckets(decode_rows: u32, full: cuteafd_core::GqaRowServingLayout, gpus: usize) -> bool {
-        cuteafd_loader::serving_capacity::muse_graphs::buckets(
-            cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode::Auto, true, decode_rows, full, gpus)
+        cuteafd_loader_muse_spark::serving_capacity::muse_graphs::buckets(
+            cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto, true, decode_rows, full, gpus)
             .unwrap()
     }
 
     fn manifest(gpus: usize) -> serde_json::Value {
         use cuteafd_core::GqaRowServingLayout as Layout;
         let mut names = std::collections::BTreeSet::new();
-        for format in [cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, Layout::Bf16, Layout::Fp8] {
+        for format in [cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV, Layout::Bf16, Layout::Fp8] {
             for (name, _) in programs::required_with_formats(gpus, format, format).unwrap() {
                 names.insert(name);
             }
@@ -247,14 +248,14 @@ mod tests {
     #[test]
     fn plan_equals_serve_admission_for_bms_pages_with_no_other_bytes() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout as Layout;
-        use cuteafd_loader::families::muse_spark::{cache::MuseKvFormats, replies::DEFAULT_BF16_MAX_ROWS};
+        use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseKvFormats, families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS};
         let dir = tempfile::tempdir()?;
         testing::write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
         let input = testing::BudgetedPlanInput::open(dir.path())?;
         let checkpoint = input.checkpoint();
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
-        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
+        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES);
         let formats = cuteafd_core::spark_reply::SparkReplyFormats::default();
         for full in [Layout::I4m, Layout::I8I4m] {
             // One image per value: the planner reads a manifest path once.
@@ -272,27 +273,27 @@ mod tests {
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks),
                 layout: Some(opts.clone()), ..Default::default() })?;
             let planned = report.solver_placement.clone().with_context(|| format!("{full:?}: {:?}", report.hints))?;
-            let descriptor = cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK);
-            let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor, Default::default())?;
-            let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
+            let descriptor = cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK);
+            let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor, Default::default())?;
+            let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total);
             let live = crate::commands::bench::assert_resolved_family_seam("muse_spark", &[], || {
                 crate::commands::bench::fixture_prefix().resolve_entries(16);
                 admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, full, gpus), full_format: full, sliding_format: Layout::I8,
                     host: shared::HostInput { total: 256 << 30, available: 256 << 30,
-                        reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0),
+                        reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0),
                         prefix_entries: opts.mimo_prefix_entries, media_bytes: opts.media_cache_bytes, device_sampling: true },
                     cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                     manifest: &preflight_with_formats(&path, gpus, full, Layout::I8)?,
-                    projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                    projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(&cfg, &core,
                         gpus, prefill.unit_rows as usize)?,
                     measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
                         untracked_bytes: arch.context_bytes }; gpus],
-                    headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill,
+                    headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill,
                     slots: 16, decode_rows: 64,
                     mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
                         shared::total_mark_bytes(&cfg, gpus, opts.muse_kv), opts.mimo_prefix_mark_bytes, false),
                     max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
-                    spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
+                    spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
                     partial_bf16_max_rows: DEFAULT_BF16_MAX_ROWS, partial_reply_formats: formats,
                     local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
                     drafter: None, media: None })
@@ -306,7 +307,7 @@ mod tests {
                     assert!(owners.len() == 1 && owners[0].bytes > 0, "{full:?}: GPU {gpu} {group}");
                     assert_eq!(owners[0].category, cuteafd_core::memory_layout::Category::Kv, "{full:?}: GPU {gpu} {group}");
                 }
-                let owners = cuteafd_loader::placement::reserve::breakdown(format!("gpu{gpu}"),
+                let owners = cuteafd_loader_placement::placement::reserve::breakdown(format!("gpu{gpu}"),
                     cuteafd_core::memory_policy::DeviceKind::Gpu, total, 0, items);
                 assert_eq!(owners.other_bytes, 0, "{full:?}: GPU {gpu}");
                 let bms = items.iter().filter(|item| item.group.starts_with("kv bms")).map(|item| item.bytes).sum::<u64>();
@@ -325,7 +326,7 @@ mod tests {
     /// transport is `shared::host_transport` at the serve cutoff, nonzero.
     #[test]
     fn plan_equals_serve_admission_for_representative_overrides() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, DEFAULT_BF16_MAX_ROWS};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS};
         use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::{Bf16, Fp8, Nvfp4}};
         let dir = tempfile::tempdir()?;
@@ -335,7 +336,7 @@ mod tests {
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         let drafters = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures/drafters");
-        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
+        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES);
         let image = dir.path().join("image");
         let path = testing::write_muse_exl3_capacities(&image);
         std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
@@ -362,14 +363,14 @@ mod tests {
                 testing::write_safetensors(&dir.path().join("model.safetensors"), &tensors);
                 Ok(dir)
             }).transpose()?;
-            let opts = LayoutOptions { context_tokens: 786432, host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
+            let opts = LayoutOptions { context_tokens: 786432, host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
                 head_split: true, tp2_dflash: tp2, muse_kv: target_kv.into(), host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
                 muse_partial_bf16_max_rows: cutoff_rows, spark_reply_formats: formats, draft_kv_cache: draft_kv,
                 muse_drafter_snapshot: snapshot.as_ref().map(|d| d.path().to_path_buf()), ..Default::default() };
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks),
                 layout: Some(opts.clone()), ..Default::default() })?;
             let planned = report.solver_placement.clone().unwrap_or_else(|| panic!("{label}: {:?}", report.hints));
-            let prefill = cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan {
+            let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan {
                 unit_rows: report.prefill_unit_rows.context("resolved unit rows")?,
                 waves: report.prefill_waves.context("resolved waves")?,
                 span_rows: report.prefill_span_rows.context("resolved span rows")?,
@@ -377,12 +378,12 @@ mod tests {
             if cutoff_rows == DEFAULT_BF16_MAX_ROWS && formats.prefill == Some(Nvfp4) && formats.decode.is_none() && drafter.is_none() {
                 for rank in 0..2 {
                     let items = &report.solver_placement.as_ref().unwrap().items[rank];
-                    let owners = cuteafd_loader::placement::reserve::breakdown(format!("gpu{rank}"),
+                    let owners = cuteafd_loader_placement::placement::reserve::breakdown(format!("gpu{rank}"),
                         cuteafd_core::memory_policy::DeviceKind::Gpu, total, 0, items);
                     let graph = owners.reserve.iter().filter(|row| row.name == "graph reserve").collect::<Vec<_>>();
                     // The untraced bootstrap is empty; an explicit policy may charge a
                     // nonzero reserve, but never a second family-named owner or tail.
-                    let policy = cuteafd_loader::serving_capacity::muse_graphs::policy(2, report.onboard_layers.unwrap_or(0), rank, true,
+                    let policy = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy(2, report.onboard_layers.unwrap_or(0), rank, true,
                         auto_buckets(64, target_kv.into(), 2))?;
                     assert_eq!(graph.iter().map(|row| row.bytes).sum::<u64>(), policy.bytes);
                     assert!(graph.len() <= 1);
@@ -390,7 +391,7 @@ mod tests {
                 }
                 let placement = report.solver_placement.as_ref().unwrap();
                 let charged = placement.items[1].iter().find(|item| item.group == "Muse head logits").unwrap().bytes;
-                let (stored, trimmed) = cuteafd_loader::families::muse_spark::lane::head_planes(202112, 202048)?;
+                let (stored, trimmed) = cuteafd_loader_muse_spark::families::muse_spark::lane::head_planes(202112, 202048)?;
                 assert_eq!(charged, (stored + trimmed) as u64);
                 assert!(placement.items[0].iter().all(|item| item.group != "Muse head logits"), "head rank only");
                 let placement = report.solver_placement.clone().context("placed")?;
@@ -411,42 +412,42 @@ mod tests {
                     opts.muse_kv.full)?;
                 assert_eq!(charged, tables.bytes() as u64);
                 // The coordinator intake the link allocates (ranks x waves x unit x row) is the charge.
-                let (row, planes) = shared::intake(&cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
+                let (row, planes) = shared::intake(&cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
                     &testing::muse_spark_config())?, prefill, folded_cutoff, 16, 6)?;
                 assert_eq!(planes, 6 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(prefill.span_rows * row as u64)?);
                 let charged = placement.items[0].iter().find(|item| item.group == "Muse Spark partial reply planes")
                     .context("intake charge")?.bytes;
                 assert_eq!(charged, planes);
             }
-            let descriptor = cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK);
-            let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor, Default::default())?;
+            let descriptor = cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK);
+            let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor, Default::default())?;
             // serve-muse's own derivations from the same flags.
             let cutoff = Cutoff::with_formats(cutoff_rows, DEFAULT_BF16_MAX_ROWS, opts.spark_reply_formats)?;
             let served_drafter = snapshot.as_ref().map(|d| -> Result<_> {
                 let config: serde_json::Value = serde_json::from_slice(&std::fs::read(d.path().join("config.json"))?)?;
-                let sms = cuteafd_loader::placement::ArchContext::for_device("sm_120", total).sms;
+                let sms = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total).sms;
                 let draft = shared::drafter_inventory(&cfg, &config, 16, 16, 202_112, u64::from(sms), draft_kv)?;
                 if tp2 { draft.with_tp2(d.path(), &[u64::from(sms); 2], draft_kv) }
                 else { Ok(draft) }
             }).transpose()?;
-            let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
+            let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total);
             let live = crate::commands::bench::assert_resolved_family_seam("muse_spark", &[], || {
                 crate::commands::bench::fixture_prefix().resolve_entries(16);
                 admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, target_kv.into(), gpus), full_format: target_kv.into(), sliding_format: target_kv.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
-                reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
+                reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                 manifest: &preflight_with_formats(&path, gpus, target_kv.into(), target_kv.into())?,
-                projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(&cfg, &core,
                     gpus, prefill.unit_rows as usize)?,
                 measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
                     untracked_bytes: arch.context_bytes }; gpus],
 
-                headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
+                headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
                 mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
                     shared::mark_bytes_with_format(&cfg, 1, target_kv), opts.mimo_prefix_mark_bytes, false),
                 max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
 
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
                 partial_bf16_max_rows: cutoff_rows, partial_reply_formats: formats,
                 local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
                 drafter: served_drafter, media: None })
@@ -502,51 +503,51 @@ mod tests {
         let mut refused = 0;
         let mut reduced_pools = 0;
         for (gpus, sparks, kv) in [
-            (2, 4, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV),
-            (1, 4, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV),
+            (2, 4, cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV),
+            (1, 4, cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV),
             (1, 4, cuteafd_core::GqaRowServingLayout::Bf16),
         ] {
             // A complete image: the program manifest with the coordinator EXL3 package beside it.
             let image = dir.path().join(format!("image-{gpus}-{kv:?}"));
             let path = testing::write_muse_exl3_capacities(&image);
             std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
-            let total = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
-            let opts = LayoutOptions { context_tokens: 634304, host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
-                head_split: gpus == 2, muse_kv: cuteafd_loader::families::muse_spark::cache::MuseKvFormats { full: kv, sliding: kv }, host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
+            let total = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+            let opts = LayoutOptions { context_tokens: 634304, host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
+                head_split: gpus == 2, muse_kv: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats { full: kv, sliding: kv }, host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
                 ..Default::default() };
-            let vision = cuteafd_loader::plan::MediaMode::Spark(None);
+            let vision = cuteafd_loader_plan::plan::MediaMode::Spark(None);
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision,
                 layout: Some(opts.clone()), ..Default::default() })?;
             let planned = report.solver_placement.clone()
                 .unwrap_or_else(|| panic!("{gpus} RTX + {sparks}: {:?}", report.hints));
-            let descriptor = cuteafd_loader::plan::Family::prefill_limits(
-                &cuteafd_loader::plan::families::muse_spark::MUSE_SPARK);
-            let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor,
+            let descriptor = cuteafd_loader_plan::plan::Family::prefill_limits(
+                &cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK);
+            let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(sparks, descriptor,
                 Default::default())?;
             assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(prefill.unit_rows), Some(prefill.waves)));
-            let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
+            let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total);
             let inventory = preflight_with_formats(&path, gpus, kv, kv)?;
             let live = admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, kv, gpus), full_format: kv, sliding_format: kv, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
-                reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
+                reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                 manifest: &inventory,
-                projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(&cfg, &core,
                     gpus, prefill.unit_rows as usize)?,
                 measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
                     untracked_bytes: arch.context_bytes }; gpus],
 
-                headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
+                headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
                 mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
                     shared::mark_bytes_with_sliding(&cfg, 1, kv), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
                 max_context: Some(opts.context_tokens),
                 pool_tokens: None, onboard: Onboard::Auto,
 
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
-                partial_bf16_max_rows: cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
+                partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
                 partial_reply_formats: Default::default(),
                 local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
                 drafter: None, media: Some(shared::MediaOptions::from_checkpoint(checkpoint,
-                    vision, cuteafd_loader::plan::MediaMode::Off, 1)?) })?;
+                    vision, cuteafd_loader_plan::plan::MediaMode::Off, 1)?) })?;
             assert_eq!(report.phase_ledger.as_ref().context("solved ledger")?.pool_policy, live.solved.pool_policy);
             let live = without_sampled_baseline(live.placement, arch.context_bytes);
             assert_eq!(live, planned, "{gpus} RTX + {sparks} Sparks");
@@ -564,7 +565,7 @@ mod tests {
             }
             let layout = report.memory_layout.as_ref().context("vision layout")?;
             let native: u64 = layout.devices.iter().flat_map(|device| &device.items)
-                .filter(|item| item.group == cuteafd_loader::media::still_tower::vision_weight_arena_label() || item.group == "vision scratch")
+                .filter(|item| item.group == cuteafd_loader_placement::media::still_tower::vision_weight_arena_label() || item.group == "vision scratch")
                 .map(|item| item.bytes).sum();
             assert_eq!(native, encoder.admitted_bytes());
             assert!(live.pool_tokens > 0);
@@ -575,24 +576,24 @@ mod tests {
                 let local = shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?;
                 assert!(matches!(local, shared::LocalPackage::Missing(_)));
                 let error = admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, kv, gpus), full_format: kv, sliding_format: kv, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
-                    reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
+                    reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                     media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                     manifest: &inventory,
-                projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(&cfg, &core,
                     gpus, prefill.unit_rows as usize)?,
                     measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
                         untracked_bytes: arch.context_bytes }; gpus],
 
-                    headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
+                    headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
                     mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
                         shared::mark_bytes_with_sliding(&cfg, 1, kv), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
                     max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
 
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
-                    partial_bf16_max_rows: cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
+                    partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
                     partial_reply_formats: Default::default(), local, drafter: None,
                     media: Some(shared::MediaOptions::from_checkpoint(checkpoint,
-                        vision, cuteafd_loader::plan::MediaMode::Off, 1)?)
+                        vision, cuteafd_loader_plan::plan::MediaMode::Off, 1)?)
                 }).err().expect("missing package refuses").to_string();
                 assert!(error.contains("rebuild with the Muse coordinator scope"), "{error}");
                 refused += 1;
@@ -605,32 +606,32 @@ mod tests {
 
     #[test]
     fn mixed_rtx_media_ledgers_equal_measured_startup() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         media_ledger_case(MediaMode::Rtx(Some(0)), MediaMode::Rtx(Some(1)), 1)
     }
 
     #[test]
     fn replicated_spark_media_ledgers_equal_measured_startup() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         media_ledger_case(MediaMode::Spark(Some(0)), MediaMode::Spark(Some(1)), 2)
     }
 
     #[test]
     fn audio_only_ledger_equals_measured_startup() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         media_ledger_case(MediaMode::Off, MediaMode::Rtx(Some(0)), 1)
     }
 
     #[test]
     fn disabled_media_has_no_native_or_host_reservation() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         media_ledger_case(MediaMode::Off, MediaMode::Off, 1)
     }
 
-    fn media_ledger_case(vision: cuteafd_loader::plan::MediaMode, audio: cuteafd_loader::plan::MediaMode,
+    fn media_ledger_case(vision: cuteafd_loader_plan::plan::MediaMode, audio: cuteafd_loader_plan::plan::MediaMode,
         replicas: usize) -> Result<()> {
         use cuteafd_core::memory_layout::DeviceKind;
-        use cuteafd_loader::plan::{encoder::EncoderKind, MediaMode};
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::MediaMode};
         let dir = tempfile::tempdir()?;
         testing::write_muse_media_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
         let input = testing::BudgetedPlanInput::open(dir.path())?;
@@ -638,35 +639,35 @@ mod tests {
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         let (gpus, sparks) = (2, 6);
-        let total = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
+        let total = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
         let path = testing::write_muse_exl3_capacities(&dir.path().join("image"));
         std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
-        let opts = LayoutOptions { context_tokens: 786432, host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
+        let opts = LayoutOptions { context_tokens: 786432, host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
             head_split: true, host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
             vision_replicas: replicas, media_cache_bytes: Some(123_456_789), ..Default::default() };
         let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision, audio,
             layout: Some(opts.clone()), ..Default::default() })?;
         assert!(report.fits, "{:?}", report.hints);
         let planned = report.solver_placement.as_ref().context("media solver placement")?;
-        let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(sparks,
-            cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK),
+        let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(sparks,
+            cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK),
             Default::default())?;
-        let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
-        let built = admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), gpus), full_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
-                reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
+        let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total);
+        let built = admit(Options { decode_graphs: true, graph_buckets: auto_buckets(64, cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), gpus), full_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+                reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
             manifest: &preflight(&path, gpus)?,
-                projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
+                projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(&cfg, &core,
                     gpus, prefill.unit_rows as usize)?,
             measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
                 untracked_bytes: arch.context_bytes }; gpus],
 
-            headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
+            headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
             mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
                 shared::mark_bytes(&cfg, 1), opts.mimo_prefix_mark_bytes, false),
             max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
 
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
             partial_bf16_max_rows: opts.muse_partial_bf16_max_rows, partial_reply_formats: opts.spark_reply_formats,
             local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
             drafter: None, media: Some(shared::MediaOptions::from_checkpoint(checkpoint, vision, audio, replicas)?) })?;
@@ -691,7 +692,7 @@ mod tests {
         assert_eq!(report.host_budget_bytes, built.host.prefix_bytes);
         for device in report.memory_layout.as_ref().context("admitted devices")?.devices.iter()
             .filter(|device| device.kind == DeviceKind::Spark) {
-            assert_eq!(device.capacity_bytes, cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[device.index as usize]);
+            assert_eq!(device.capacity_bytes, cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes()[device.index as usize]);
             assert_eq!(device.worker_budget_bytes, device.capacity_bytes);
         }
         let admitted = &built.media;
@@ -703,7 +704,7 @@ mod tests {
             ("audio", audio, &admitted.audio, 246_586_368, 1),
         ] {
             let native = layout.devices.iter().flat_map(|device| &device.items)
-                .filter(|item| item.group == if name == "vision" { cuteafd_loader::media::still_tower::vision_weight_arena_label() } else { "audio tower" } || item.group == format!("{name} scratch"))
+                .filter(|item| item.group == if name == "vision" { cuteafd_loader_placement::media::still_tower::vision_weight_arena_label() } else { "audio tower" } || item.group == format!("{name} scratch"))
                 .map(|item| item.bytes).sum::<u64>();
             if mode == MediaMode::Off { assert_eq!(native, 0); continue; }
             assert_eq!(encoder.admitted_bytes(), bytes);
@@ -713,7 +714,7 @@ mod tests {
         for device in layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark) {
             let expected = &admitted.spark_items[device.index as usize];
             for item in expected { assert!(device.items.contains(item)); }
-            let native = device.items.iter().filter(|item| item.group == cuteafd_loader::media::still_tower::vision_weight_arena_label()
+            let native = device.items.iter().filter(|item| item.group == cuteafd_loader_placement::media::still_tower::vision_weight_arena_label()
                 || matches!(item.group.as_str(), "vision scratch" | "audio tower" | "audio scratch"))
                 .map(|item| item.bytes).sum::<u64>();
             assert_eq!(native, expected.iter().map(|item| item.bytes).sum::<u64>());
@@ -740,14 +741,14 @@ mod tests {
         let checkpoint = input.checkpoint();
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
-        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
+        let (gpus, sparks, total) = (2usize, 6usize, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES);
         let path = testing::write_muse_exl3_capacities(&dir.path().join("image"));
         std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
         for rows in [64u32, 65, 96, 128] {
             let opts = LayoutOptions {
                 context_tokens: 786432,
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost {
-                    host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor()
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost {
+                    host_ram: (256 << 30, 256 << 30), ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor()
                 }.host_ram),
                 rtx_bytes: vec![total; gpus],
                 head_split: true,
@@ -765,33 +766,33 @@ mod tests {
             assert!(report.fits, "{:?}", report.hints);
             assert_eq!(report.decode_rows, rows);
             let planned = report.solver_placement.clone().context("planned width")?;
-            let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(
+            let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
                 sparks,
-                cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK),
+                cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK),
                 Default::default(),
             )?;
-            let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
+            let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", total);
             let live = admit(Options { decode_graphs: true,
-                graph_buckets: auto_buckets(rows, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), gpus),
-                full_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(),
+                graph_buckets: auto_buckets(rows, cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), gpus),
+                full_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(),
                 host: shared::HostInput {
-                    total: 256 << 30, available: 256 << 30, reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR,
+                    total: 256 << 30, available: 256 << 30, reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
                     prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                     media_bytes: opts.media_cache_bytes, device_sampling: true,
                 },
                 cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                 manifest: &preflight(&path, gpus)?,
-                projections: cuteafd_loader::families::muse_spark::weight_layout::projections(
+                projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections(
                     &cfg, &core, gpus, prefill.unit_rows as usize)?,
                 measured: vec![Measured {
                     total_bytes: total, free_bytes: total - arch.context_bytes, untracked_bytes: arch.context_bytes,
                 }; gpus],
-                headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"),
+                headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"),
                 spark_ranks: sparks, prefill, slots: 16, decode_rows: rows,
                 mark_slots: cuteafd_core::prefix::mark_slots_with_host(
                     16, opts.mimo_prefix_entries, shared::mark_bytes(&cfg, 1), opts.mimo_prefix_mark_bytes, false),
                 max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes(),
                 partial_bf16_max_rows: opts.muse_partial_bf16_max_rows,
                 partial_reply_formats: opts.spark_reply_formats,
                 local: shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?,
@@ -800,10 +801,10 @@ mod tests {
             let live = without_sampled_baseline(live.placement, arch.context_bytes);
             assert_eq!(live, planned);
             let head_logits = live.items[1].iter().find(|item| item.group == "Muse head logits").unwrap().bytes;
-            let (stored, trimmed) = cuteafd_loader::families::muse_spark::lane::head_planes_for_rows(rows as usize, 202112, 202048)?;
+            let (stored, trimmed) = cuteafd_loader_muse_spark::families::muse_spark::lane::head_planes_for_rows(rows as usize, 202112, 202048)?;
             assert_eq!(head_logits, (stored + trimmed) as u64);
-            let cutoff = cuteafd_loader::families::muse_spark::replies::Cutoff::new(
-                opts.muse_partial_bf16_max_rows, cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS)?;
+            let cutoff = cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff::new(
+                opts.muse_partial_bf16_max_rows, cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS)?;
             let spark = super::super::admission::spark_plan(&live, prefill, cutoff, 16, sparks, rows)?;
             assert_eq!(spark.model.executions.decode[0].capacity, rows);
             assert_eq!(spark.model.executions.decode[0].compiled_capacity, if rows <= 80 { 80 } else { 128 });
@@ -816,7 +817,7 @@ mod tests {
                 let rings = device.items.iter().find(|item| item.group == "rdma rings").context("rings")?.bytes;
                 assert_eq!(rings, spark.model.ring_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK)? as u64);
             }
-            let tables = shared::step_tables(prefill.unit_rows as usize, 16, opts.context_tokens, prefill.waves as usize, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)?;
+            let tables = shared::step_tables(prefill.unit_rows as usize, 16, opts.context_tokens, prefill.waves as usize, cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV)?;
             assert_eq!(live.items[0].iter().find(|item| item.group == "Muse step metadata").context("step metadata")?.bytes,
                 tables.bytes() as u64);
             let host = shared::host_transport(&cfg, prefill, cutoff, 16, sparks)?;

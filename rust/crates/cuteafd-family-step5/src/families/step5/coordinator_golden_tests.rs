@@ -9,7 +9,8 @@
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::plan::{checkpoint::Checkpoint, families::step5::coordinator::RankWeightLayout};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -30,9 +31,9 @@ pub const LAYERS: [usize; 4] = [0, 3, 4, 7];
 
 /// (key prefix, device, layout) of every layout the golden covers.
 pub fn layouts(checkpoint: &Checkpoint) -> Result<Vec<(String, i32, RankWeightLayout)>> {
-    let cfg = cuteafd_loader::plan::families::step5::Config::parse(checkpoint)?;
+    let cfg = cuteafd_loader_step5::plan::families::step5::Config::parse(checkpoint)?;
     let ownership = super::golden::split_ownership(&cfg, 16)?;
-    let single = cuteafd_loader::plan::families::step5::coordinator::RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?;
+    let single = cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?;
     let mut out = Vec::new();
     for rank in 0..2 {
         out.push((format!("split.rank{rank}"), rank as i32, RankWeightLayout::for_execution(checkpoint, rank, &ownership)?));
@@ -84,7 +85,7 @@ pub fn check(actual: &Digests, subset: bool) -> Result<()> {
 #[ignore = "requires CUTEAFD_PUSH_STEP5, CUTEAFD_NATIVE_LIB and two RTX GPUs"]
 fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let checkpoint = Checkpoint::coordinator(&snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &snapshot, false, true)?;
     let library = library()?;
     let mut actual = Digests::new();
     for (prefix, device, layout) in layouts(&checkpoint)? {
@@ -105,7 +106,7 @@ fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
 #[ignore = "requires CUTEAFD_PUSH_STEP5, an allocated CPU build slot and explicit NVMe fixture directory"]
 fn records_match_the_host_packing_on_installed_headers() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let checkpoint = Checkpoint::coordinator(&snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &snapshot, false, true)?;
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 256 << 30)?; }
@@ -161,9 +162,9 @@ fn narrowing_matches_bf16_round_on_edge_values() -> Result<()> {
 fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     use crate::shared::experts::rtx::dense::{Recorder, STEP_BYTES};
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let checkpoint = Checkpoint::coordinator(&snapshot, false, true)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &snapshot, false, true)?;
     let library = library()?;
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let recorder = Recorder::start(true)?.context("recorder")?;
     let mut owners = Vec::new();
     for (prefix, device, layout) in layouts(&checkpoint)?.into_iter().filter(|(p, ..)| p.starts_with("split")) {
@@ -178,7 +179,7 @@ fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> 
     eprintln!("records: class2 {bytes} B in {operands} operands; class3 {staged} B in {steps} steps (largest {largest} B); \
         {finishes} finishes");
     anyhow::ensure!(steps > 0 && largest <= STEP_BYTES, "narrowing steps within the bound");
-    let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot, cuteafd_loader_step5::FAMILIES)?;
     let sockets = tempfile::tempdir()?;
     for gpu in 0..2 {
         crate::shared::experts::rtx::push::tests::receive_pushed(Device { library: &library, id: gpu }, Some(&catalog), &root,

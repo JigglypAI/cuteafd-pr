@@ -6,10 +6,8 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::native_dense::{DenseEmbedding, DenseLinear};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
-use cuteafd_loader::plan::exlr8::dense::{
-    DenseEncoding, DensePlan, DenseRange, DenseRecord, DenseSelection, DenseSlice, ShardSide,
-};
-use cuteafd_loader::plan::exlr8::dense::requests::row_requests;
+use cuteafd_loader_placement::{plan::exlr8::dense::DenseEncoding, plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseRange, plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseSelection, plan::exlr8::dense::DenseSlice, plan::exlr8::dense::ShardSide};
+use cuteafd_loader_placement::plan::exlr8::dense::requests::row_requests;
 use crate::shared::memory::Tag;
 
 const EMBEDDING: &str = "model.embed_tokens.weight";
@@ -33,7 +31,7 @@ impl VocabularyPlan {
         vocabulary: usize,
     ) -> Result<Self> {
         // One validation recipe for loading and admission.
-        let selected = cuteafd_loader::plan::exlr8::dense::requests::vocabulary_records(
+        let selected = cuteafd_loader_placement::plan::exlr8::dense::requests::vocabulary_records(
             records, selection, hidden, vocabulary)?;
         let dense = DensePlan::for_rank(&selected, world, rank)?;
         // Vocabulary streams native units, not Mount's component batches and row cache.
@@ -48,7 +46,7 @@ impl VocabularyPlan {
 
     pub fn resident_groups(&self, selection: &DenseSelection, layers: usize)
         -> Result<Vec<(String, String, u64)>> {
-        Ok(cuteafd_loader::plan::exlr8::dense::resident_native(selection, layers, &self.dense)?)
+        Ok(cuteafd_loader_placement::plan::exlr8::dense::resident_native(selection, layers, &self.dense)?)
     }
 
     pub fn dense_plan(&self) -> &DensePlan { &self.dense }
@@ -206,7 +204,7 @@ impl<'a> NativeVocabulary<'a> {
     }
 
     pub fn load_admitted(library: &'a NativeLibrary, programs: &'a Programs<'a>,
-        plan: VocabularyPlan, admission: &cuteafd_loader::placement::families::glm5::admission::NativeLoad,
+        plan: VocabularyPlan, admission: &cuteafd_loader_glm5::placement::families::glm5::admission::NativeLoad,
     ) -> Result<Option<Self>> {
         admission.validate_vocabulary(plan.staging_bytes() as u64)?;
         Self::load_inner(library, programs, plan, library.cuda_get_device()?, None, &mut |_, bytes| {
@@ -436,7 +434,7 @@ fn load_rows_with<'a>(library: &'a NativeLibrary, slice: &DenseSlice, staging: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::plan::exlr8::dense::{DenseComponent, DenseRange};
+    use cuteafd_loader_placement::{plan::exlr8::dense::DenseComponent, plan::exlr8::dense::DenseRange};
 
     #[test]
     fn compact_native_row_uploads_match_component_requests() -> Result<()> {
@@ -459,7 +457,7 @@ mod tests {
     fn vocabulary_and_placeholder_hooks_preserve_bytes_and_backing_receipts() -> Result<()> {
         use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena, receipts::Census},
             token_io::{EmbedSource, TokenEmbedding}};
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, PhaseOrder};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::PhaseOrder};
         use serde_json::json;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -503,9 +501,8 @@ mod tests {
             for (record, name) in records.iter_mut().zip(selection.vocabulary_names()) { record.tensor = name; }
             let plan = |rank| VocabularyPlan::new(&records, &selection, world, rank, 128, 256);
             let layouts = if flash {
-                use cuteafd_loader::{families::glm5_flash::{GlmNextConfig, weight_layout::native_target},
-                    plan::exlr8::{native::DenseFacts, dense::{DenseExecution, DenseOwnership,
-                        requests::NativeDenseRecords}}};
+                use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig, families::glm5_flash::weight_layout::native_target};
+                use cuteafd_loader_placement::{plan::exlr8::native::DenseFacts, plan::exlr8::dense::DenseExecution, plan::exlr8::dense::DenseOwnership, plan::exlr8::dense::requests::NativeDenseRecords};
                 let configs: serde_json::Value = serde_json::from_str(include_str!(
                     "../../../../cuteafd-loader/tests/fixtures/exlr8-dense-configs.json"))?;
                 let mut cfg = GlmNextConfig::from_hf(&configs["flash"])?;
@@ -519,7 +516,7 @@ mod tests {
                     components: vec![DenseComponent { suffix: "bf16".into(), dtype: "BF16".into(),
                         shape: vec![128], source: DenseRange { path: "not-read".into(), offset: 0, bytes: 256 }, window: None }] });
                 let mla = cfg.attention.iter().position(|kind| *kind ==
-                    cuteafd_loader::families::glm5_flash::GlmNextAttention::Mla).context("fixture MLA")?;
+                    cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Mla).context("fixture MLA")?;
                 let mut body = all.last().unwrap().clone();
                 body.tensor = format!("{}.input_layernorm.weight", selection.layer_prefix(mla)?);
                 body.ownership = DenseOwnership::new(DenseExecution::Replicated);
@@ -534,7 +531,7 @@ mod tests {
                 }).collect::<Result<Vec<_>>>()?;
                 native_target(&facts, &dense, &cfg, embedding_rank)?
             } else {
-                use cuteafd_loader::plan::exlr8::dense::{DenseExecution, DenseOwnership};
+                use cuteafd_loader_placement::{plan::exlr8::dense::DenseExecution, plan::exlr8::dense::DenseOwnership};
                 let mut all = records.to_vec();
                 all.push(DenseRecord { tensor: "model.layers.0.input_layernorm.weight".into(),
                     encoding: DenseEncoding::Bf16, shape: vec![128], side: ShardSide::Output,
@@ -544,7 +541,7 @@ mod tests {
                         shape: vec![128], source: DenseRange { path: "not-read".into(), offset: 0, bytes: 256 }, window: None }] });
                 let plans = (0..world).map(|rank| DensePlan::for_rank(&all, world, rank)
                     .map_err(anyhow::Error::from)).collect::<Result<Vec<_>>>()?;
-                cuteafd_loader::placement::families::glm5::weights::WeightInventory::from_native(
+                cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory::from_native(
                     &selection, 1, &plans)?.coordinator_arenas()?
             };
             let backing = layouts[0].id().to_owned();
@@ -602,8 +599,8 @@ mod tests {
         std::fs::write(&path, [&payload[..], &scales[..]].concat()).unwrap();
         DenseRecord {
             tensor: name.into(),
-            ownership: cuteafd_loader::plan::exlr8::dense::DenseOwnership::new(
-                cuteafd_loader::plan::exlr8::dense::DenseExecution::RankZero),
+            ownership: cuteafd_loader_placement::plan::exlr8::dense::DenseOwnership::new(
+                cuteafd_loader_placement::plan::exlr8::dense::DenseExecution::RankZero),
             encoding: DenseEncoding::RowFp8,
             shape: vec![n, k],
             side: ShardSide::Output,
@@ -856,13 +853,14 @@ mod tests {
 
     #[test]
     fn glm_native_owner_totals_match_admission_with_whole_and_tp2_experts() -> Result<()> {
-        use cuteafd_loader::placement::{families::glm5::weights::WeightInventory, planner::Location};
-        use cuteafd_loader::plan::exlr8::residency::{ExpertSet, MetadataInput};
-        use cuteafd_loader::shared::token_table::native_embedding_owner_bytes;
+        use cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory;
+        use cuteafd_loader_placement::placement::planner::Location;
+        use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::MetadataInput};
+        use cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes;
         // Mixed K2/K3/K4, including both tight and padded native payloads.
         for padded in [false, true] {
             let root = tempfile::tempdir()?;
-            cuteafd_loader::plan::testing::exlr8::fixture(root.path(), padded);
+            cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), padded);
             let metadata = MetadataInput::open(root.path(), "mixed")?;
             let records = [record(root.path(), EMBEDDING), record(root.path(), HEAD)];
             for world in [1, 2] {
@@ -885,7 +883,7 @@ mod tests {
                     // Fresh loader residency and the planner's cached census must agree
                     // for zero, one and two resident Whole layers (or TP2 halves).
                     let loaded_layer = metadata.plan(3, world, rank, ExpertSet::Routed)?;
-                    let cost = cuteafd_loader::plan::exlr8::routed_expert_costs(&metadata, &[3])?[0];
+                    let cost = cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(&metadata, &[3])?[0];
                     let admitted_layer = if world == 1 { cost.whole.resident } else { cost.half[rank].resident } as usize;
                     for onboard in 0..=2 {
                         assert_eq!(embedding_bytes + head_bytes + onboard * loaded_layer.resident_bytes,

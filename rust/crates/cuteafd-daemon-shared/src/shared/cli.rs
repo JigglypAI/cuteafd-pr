@@ -157,9 +157,9 @@ pub struct GlobalCliArgs {
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
     pub spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]
-    pub vision: Option<cuteafd_loader::plan::MediaMode>,
+    pub vision: Option<cuteafd_loader_plan::plan::MediaMode>,
     #[arg(long, global = true, env = "AUDIO")]
-    pub audio: Option<cuteafd_loader::plan::MediaMode>,
+    pub audio: Option<cuteafd_loader_plan::plan::MediaMode>,
     /// Generic-family per-image LM token cap (detail=low also caps at 256).
     #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..=16384))]
     pub max_image_tokens: Option<u32>,
@@ -226,7 +226,7 @@ pub struct FabricArgs {
 /// `a16|a8` for `--exlr8-prefill-activations` on `plan` and the engine: the loader owns the one
 /// enum (the planner charges what admission charges), so clap lists its values via a parser.
 pub fn exlr8_prefill_activations_parser()
-    -> impl clap::builder::TypedValueParser<Value = cuteafd_loader::plan::exlr8::PrefillActivations> {
+    -> impl clap::builder::TypedValueParser<Value = cuteafd_loader_placement::plan::exlr8::PrefillActivations> {
     use clap::builder::TypedValueParser;
     clap::builder::PossibleValuesParser::new(["a16", "a8"])
         .map(|name| name.parse().expect("clap admits only the listed values"))
@@ -239,20 +239,20 @@ pub struct CoreViewArgs {
     #[arg(long, default_value = "bf16")]
     pub attention_precision: cuteafd_core::attention::AttentionPrecision,
     #[arg(skip)]
-    pub selected_view: Option<cuteafd_loader::plan::checkpoint::CheckpointView>,
+    pub selected_view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
-    pub core_view: cuteafd_loader::plan::checkpoint::CoreView,
+    pub core_view: cuteafd_loader_placement::plan::checkpoint::CoreView,
 }
 impl CoreViewArgs {
-    pub fn mode(&self) -> cuteafd_loader::plan::checkpoint::CoreView { self.core_view }
-    pub fn validate_view(&self, _view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> anyhow::Result<()> { Ok(()) }
-    pub fn select(&self, snapshot: &std::path::Path) -> anyhow::Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
-        cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot, self.mode())
+    pub fn mode(&self) -> cuteafd_loader_placement::plan::checkpoint::CoreView { self.core_view }
+    pub fn validate_view(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> anyhow::Result<()> { Ok(()) }
+    pub fn select(&self, snapshot: &std::path::Path) -> anyhow::Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot, self.mode())
     }
     pub fn select_with_manifest(&self, snapshot: &std::path::Path, exlr8_manifest: Option<&str>)
-        -> anyhow::Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
-        cuteafd_loader::plan::checkpoint::CheckpointView::select_with_manifest(
+        -> anyhow::Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_manifest(
             snapshot, self.mode(), exlr8_manifest)
     }
 }
@@ -261,7 +261,7 @@ impl CoreViewArgs {
 /// the FP8 recipe and original dtype, published only when the checkpoint declares views
 /// (MC). A plain checkpoint has only its own core, so every such record, the `--core-view`
 /// launch default included, is withdrawn rather than reported as `original`.
-pub fn publish_core_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView) {
+pub fn publish_core_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) {
     for (name, value) in core_view_settings(view) {
         match value {
             Some(value) => cuteafd_bench::context::set_resolved(name, &value),
@@ -272,7 +272,7 @@ pub fn publish_core_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView
         fp8_recipe = view.fp8_recipe(), "selected immutable dense-core view");
 }
 
-pub fn core_view_settings(view: &cuteafd_loader::plan::checkpoint::CheckpointView)
+pub fn core_view_settings(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
     -> [(&'static str, Option<String>); 4] {
     let declared = view.declared_view();
     [("core-view", declared.map(|v| v.name().to_owned())),
@@ -355,8 +355,8 @@ pub struct NativeExpertDaemonArgs {
     /// FITQ routed-expert prefill of this worker's EXL3 units above 128 rows (`FITQ_PREFILL`):
     /// `int8` (default) runs the `m<capacity>-a8` FITQ WS A8 exports of a FITQ checkpoint,
     /// `exact` the A16 ones. Decode and verify units always run A16; other codebooks ignore it.
-    #[arg(long, env = cuteafd_loader::plan::fitq_prefill::ENV, default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
+    #[arg(long, env = cuteafd_loader_placement::plan::fitq_prefill::ENV, default_value = "int8")]
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Override the FP8 expert package layout directory (`fp8-<family>/tp<world>`).
     #[arg(long)]
     pub fp8_package: Option<PathBuf>,
@@ -552,7 +552,7 @@ pub fn reject_peer_expert_ranges(text: &str) -> Result<bool, String> {
 
 pub fn parse_scale_preload_gib(value: &str) -> Result<f64, String> {
     let gib: f64 = value.parse::<f64>().map_err(|error| error.to_string())?;
-    cuteafd_loader::plan::mapped_scale_preload_bytes(gib).map_err(|error| error.to_string())?;
+    cuteafd_loader_plan::plan::mapped_scale_preload_bytes(gib).map_err(|error| error.to_string())?;
     Ok(gib)
 }
 

@@ -6,7 +6,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::qwen::{GdnGeometry, HybridAttention};
+use cuteafd_loader_io::{qwen::GdnGeometry, qwen::HybridAttention};
 use std::{ffi::c_void, rc::Rc};
 use crate::shared::memory::Tag;
 
@@ -303,7 +303,7 @@ impl<'a> GdnBank<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::qwen::GdnOutputGate;
+    use cuteafd_loader_io::qwen::GdnOutputGate;
 
     #[test]
     fn global_layers_use_owner_local_gdn_ordinals() -> Result<()> {

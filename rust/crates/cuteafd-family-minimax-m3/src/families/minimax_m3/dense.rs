@@ -6,7 +6,7 @@ use super::weights::TargetWeights;
 use std::ffi::c_void;
 use std::{collections::BTreeMap, rc::Rc};
 use cuteafd_core::memory_layout::Tag;
-use cuteafd_loader::families::minimax_m3::weight_layout::{CoordinatorWeights, DenseInput, DenseWorkspace};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::weight_layout::CoordinatorWeights, families::minimax_m3::weight_layout::DenseInput, families::minimax_m3::weight_layout::DenseWorkspace};
 
 /// Loaded handles borrow the installed program table; no weights or writable
 /// workspaces are allocated here. Each physical device binds its own handles.
@@ -115,7 +115,7 @@ impl<'a> ExecutionOwner<'a> {
     pub fn producer_destination(&self) -> CuteafdDeviceBuffer { self.activation.buffer }
 
     pub fn prepare<'o, 'p>(&'o mut self, programs: &'p NativePrograms<'a>,
-        projection: &cuteafd_loader::families::minimax_m3::weight_layout::Mxfp8Projection,
+        projection: &cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::Mxfp8Projection,
         rows: u32, stream: *mut c_void) -> Result<Prepared<'o, 'p, 'a>> {
         ensure!((1..=self.input_layout.rows).contains(&rows), "MiniMax rows exceed execution owner");
         ensure!(projection.input as u64 <= self.input_layout.width, "MiniMax input exceeds execution owner");
@@ -152,7 +152,7 @@ impl<'o, 'p, 'a> Prepared<'o, 'p, 'a> {
     /// The result borrows this prepared owner exclusively. A sibling cannot
     /// overwrite its F32 temporary until the result is consumed or discarded.
     pub fn project<'r>(&'r mut self, weights: &TargetWeights<'_>,
-        projection: &cuteafd_loader::families::minimax_m3::weight_layout::Mxfp8Projection)
+        projection: &cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::Mxfp8Projection)
         -> Result<ProjectionOutput<'r, 'o, 'p, 'a>> {
         ensure!(projection.input == self.width, "MiniMax prepared input width differs");
         let linear = self.programs.linears.get(&projection.program_name())
@@ -183,7 +183,7 @@ pub struct ProjectionOutput<'r, 'o, 'p, 'a> {
     linear: &'p Mxfp8A8<'a>,
 }
 
-pub use cuteafd_loader::families::minimax_m3::execution::WirePrecision as PartialPrecision;
+pub use cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision as PartialPrecision;
 
 /// Retains an admitted partial destination and its two ordering streams. This
 /// owns no device storage: the unit inventories the destination exactly once.
@@ -324,8 +324,8 @@ impl ProjectionOutput<'_, '_, '_, '_> {
 mod tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::{families::minimax_m3::weight_layout::Mxfp8Projection,
-        placement::planner::{ComponentKind, CoordinatorDevices, Lifetime}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::Mxfp8Projection;
+    use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Lifetime, serving_capacity::WeightArenaLayout};
     use cuteafd_core::memory_layout::Category;
 
     #[test]

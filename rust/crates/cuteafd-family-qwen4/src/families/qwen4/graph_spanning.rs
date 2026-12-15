@@ -10,8 +10,8 @@ use crate::shared::decode_graph::{
     device::{Basis, Cycle, Preference, Site},
     sites::{Scope, Table},
 };
-use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
-use cuteafd_loader::serving_capacity::qwen_graphs::{QWEN4_MOE_GRAPH_BYTES_PER_GRAPH, QWEN4_MOE_LIVE_BYTES_PER_GRAPH, QWEN_GRAPH_BYTES_PER_GRAPH};
+use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
+use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH, serving_capacity::qwen_graphs::QWEN4_MOE_LIVE_BYTES_PER_GRAPH, serving_capacity::qwen_graphs::QWEN_GRAPH_BYTES_PER_GRAPH};
 
 // (visitor site, scope, capture/dependency evidence).
 pub(super) const SITES: &Table = &[

@@ -1,11 +1,11 @@
 //! Flash adapter facts; execution and storage remain in the shared native backend.
 use super::{engine, fp8, EngineArgs, GlmNextConfig};
-use cuteafd_loader::plan::exlr8::dense::requests::NativeDenseRecords;
+use cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords;
 use crate::shared::token_io::native::VocabularyPlan;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::plan::checkpoint::CheckpointFormat;
-use cuteafd_loader::plan::exlr8::{self, dense::{DensePlan, DenseRecord, DenseSelection},
-    native::{DenseFacts, FlashCharges}, residency::MetadataInput};
+use cuteafd_loader_placement::plan::checkpoint::CheckpointFormat;
+use cuteafd_loader_placement::{plan::exlr8, plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseSelection, plan::exlr8::native::DenseFacts, plan::exlr8::residency::MetadataInput};
+use cuteafd_loader_glm5_flash::{families::glm5_flash::exlr8_native::FlashCharges};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,7 +27,7 @@ pub(super) fn normalize(args: &mut EngineArgs) {
     args.kda_output_shard = false;
     args.kda_prefill_expanded = false;
     args.kda_nvfp4_gate = None;
-    args.fp8_prefill = cuteafd_loader::plan::fp8_prefill::Policy::Off;
+    args.fp8_prefill = cuteafd_loader_plan::plan::fp8_prefill::Policy::Off;
 }
 
 pub fn normalize_head(args: &mut EngineArgs, native_head: bool) {
@@ -81,8 +81,8 @@ pub(super) fn whole_mla(cfg: &GlmNextConfig, layers: usize, attention: engine::G
     -> BTreeMap<usize, usize> {
     let mut owner = attention.first_owner as usize;
     cfg.attention[..layers].iter().enumerate().filter_map(|(layer, kind)| {
-        if attention.mode != cuteafd_loader::placement::AttentionPlacement::Layers
-            || *kind != cuteafd_loader::families::glm5_flash::GlmNextAttention::Mla { return None; }
+        if attention.mode != cuteafd_loader_placement::placement::AttentionPlacement::Layers
+            || *kind != cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Mla { return None; }
         let assigned = owner; owner ^= 1; Some((layer, assigned))
     }).collect()
 }
@@ -92,7 +92,7 @@ pub(super) struct Admission {
     pub metadata: MetadataInput,
     pub dense: Vec<NativeDenseRecords>,
     pub charges: FlashCharges,
-    pub resident: Vec<cuteafd_loader::families::glm5_flash::resident::GlmfResidentRank>,
+    pub resident: Vec<cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfResidentRank>,
 }
 
 impl Admission {
@@ -103,7 +103,7 @@ impl Admission {
         let metadata = MetadataInput::open(&args.snapshot, args.exlr8_manifest.as_deref()
             .context("native Flash requires --exlr8-manifest k2, k3 or k4")?)?;
         let first = cfg.dense.iter().position(|dense| !dense).context("Flash routed suffix")?;
-        let shared = exlr8::shared_expert_resident(&metadata, &(first..layers).collect::<Vec<_>>(), ranks)?;
+        let shared = cuteafd_loader_plan::plan::exlr8_native_plan::shared_expert_resident(&metadata, &(first..layers).collect::<Vec<_>>(), ranks)?;
         let records = DenseRecord::inventory(&args.snapshot)?;
         let config = serde_json::from_slice(&std::fs::read(args.snapshot.join("config.json"))?)?;
         let selection = DenseSelection::from_hf(&config)?;
@@ -112,7 +112,7 @@ impl Admission {
             .collect::<Result<Vec<_>>>()?;
         let facts = DenseFacts::new(records, selection, layers, shared)?;
         let resident = owners_resident(&facts, &dense.iter().map(|r| r.plan.clone()).collect::<Vec<_>>(), cfg)?;
-        let canonical = cuteafd_loader::families::glm5_flash::resident::native_resident(
+        let canonical = cuteafd_loader_glm5_flash::families::glm5_flash::resident::native_resident(
             &facts.selection, layers, &facts.plans(&owners)?, &facts.shared_bytes)?;
         ensure!(resident.iter().zip(&canonical).all(|(a, b)| a.weights == b.weights && a.embedding == b.embedding),
             "Flash native runtime owners differ from shared planner residency");
@@ -122,32 +122,32 @@ impl Admission {
     }
 
     pub(super) fn arena_layouts(&self, cfg: &GlmNextConfig, embedding_rank: usize)
-        -> Result<Vec<cuteafd_loader::serving_capacity::WeightArenaLayout>> {
+        -> Result<Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>> {
         Self::target_layouts(&self.facts, &self.dense, cfg, embedding_rank)
     }
 
     /// The loader recipe admission charges; this loader binds its views.
     fn target_layouts(facts: &DenseFacts, dense: &[NativeDenseRecords], cfg: &GlmNextConfig, embedding_rank: usize)
-        -> Result<Vec<cuteafd_loader::serving_capacity::WeightArenaLayout>> {
-        cuteafd_loader::families::glm5_flash::weight_layout::native_target(facts, dense, cfg, embedding_rank)
+        -> Result<Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>> {
+        cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout::native_target(facts, dense, cfg, embedding_rank)
     }
 
     pub(super) fn load_owners(&self, cfg: &GlmNextConfig)
-        -> Result<cuteafd_loader::placement::families::glm5_flash::admission::NativeLoad> {
-        use cuteafd_loader::plan::exlr8::residency::ExpertSet;
+        -> Result<cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::NativeLoad> {
+        use cuteafd_loader_placement::plan::exlr8::residency::ExpertSet;
         let world = self.dense.len();
         let vocabulary = VocabularyPlan::new(&self.facts.records, &self.facts.selection, world, 0,
             cfg.hidden, cfg.vocab_size)?;
         let shared = (0..world).map(|rank| (0..cfg.layers).filter(|&layer| !cfg.dense[layer])
             .map(|layer| self.metadata.plan(layer, world, rank, ExpertSet::Shared))
             .collect::<std::result::Result<Vec<_>, _>>()).collect::<std::result::Result<Vec<_>, _>>()?;
-        cuteafd_loader::placement::families::glm5_flash::admission::NativeLoad::from_plans(
+        cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::NativeLoad::from_plans(
             &self.dense.iter().map(|rank| rank.plan.clone()).collect::<Vec<_>>(), vocabulary.dense_plan(), &shared)
     }
 
     pub(super) fn load_shared<'a>(&self, args: &EngineArgs, cfg: &GlmNextConfig,
         library: &'a cuteafd_ffi::NativeLibrary, programs: &cuteafd_ffi::programs::Programs<'_>,
-        admitted: &cuteafd_loader::placement::families::glm5_flash::admission::NativeLoad)
+        admitted: &cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::NativeLoad)
         -> Result<Vec<crate::shared::experts::exlr8::NativeExperts<'a>>> {
         use crate::shared::{experts::exlr8::{NativeExperts, NativePlan}, memory::device::Device};
         let first = cfg.dense.iter().position(|dense| !dense).context("Flash routed suffix")?;
@@ -168,8 +168,8 @@ impl Admission {
 
     pub(super) fn load<'a>(&self, library: &'a cuteafd_ffi::NativeLibrary,
         programs: &'a cuteafd_ffi::programs::Programs<'a>, loader: &super::weights::GlmfLoader<'a>,
-        cfg: &GlmNextConfig, execution: &cuteafd_loader::placement::LayerExecutionPlan, embedding_device: i32,
-        admitted: &cuteafd_loader::placement::families::glm5_flash::admission::NativeLoad)
+        cfg: &GlmNextConfig, execution: &cuteafd_loader_placement::placement::LayerExecutionPlan, embedding_device: i32,
+        admitted: &cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::NativeLoad)
         -> Result<(crate::shared::token_io::TokenEmbedding<'a>,
             (super::weights::GlmfWeights<'a>, Vec<Vec<super::weights::GlmfLayer<'a>>>))> {
         use crate::shared::token_io::{native::NativeVocabulary, TokenEmbedding};
@@ -192,8 +192,8 @@ impl Admission {
 
 /// Disjoint owners: body/norm, shared arenas, and the one vocabulary owner.
 fn owners_resident(facts: &DenseFacts, body: &[DensePlan], cfg: &GlmNextConfig)
-    -> Result<Vec<cuteafd_loader::families::glm5_flash::resident::GlmfResidentRank>> {
-    use cuteafd_loader::families::glm5_flash::resident::GlmfResidentRank;
+    -> Result<Vec<cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfResidentRank>> {
+    use cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfResidentRank;
     ensure!(body.len() == facts.shared_bytes.len(), "native resident rank count");
     body.iter().enumerate().map(|(rank, plan)| {
         ensure!(plan.rank == rank && plan.world == body.len(), "native resident body rank/world");
@@ -217,32 +217,32 @@ mod tests {
 
     #[test]
     fn installed_native_admission_arenas_equal_runtime_requests() -> Result<()> {
-        use cuteafd_loader::{placement::families::glm5_flash::{admission::ProcessOwners, GlmfInputs},
-            placement::{planner::allocation_granularity_forecast, Baseline}, plan::exlr8::residency::ExpertSet};
+        use cuteafd_loader_glm5_flash::{placement::families::glm5_flash::admission::ProcessOwners, placement::families::glm5_flash::GlmfInputs};
+        use cuteafd_loader_placement::{placement::planner::allocation_granularity_forecast, placement::Baseline, plan::exlr8::residency::ExpertSet};
         let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_FLASH_SNAPSHOT") else { return Ok(()); };
         let snapshot = std::path::Path::new(&snapshot);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(snapshot, false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_glm5_flash::FAMILIES, snapshot, false, false)?;
         let cfg = GlmNextConfig::read(snapshot)?;
         let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         for selected in ["k2", "k3", "k4"] {
             let metadata = MetadataInput::open(snapshot, selected)?;
             for ranks in [1, 2] {
                 let first = cfg.dense.iter().position(|dense| !dense).context("native routed suffix")?;
-                let shared = exlr8::shared_expert_resident(&metadata, &(first..cfg.layers).collect::<Vec<_>>(), ranks)?;
+                let shared = cuteafd_loader_plan::plan::exlr8_native_plan::shared_expert_resident(&metadata, &(first..cfg.layers).collect::<Vec<_>>(), ranks)?;
                 let facts = DenseFacts::new(DenseRecord::inventory(snapshot)?, DenseSelection::from_hf(&config)?, cfg.layers, shared)?;
-                for mode in if ranks == 1 { vec![cuteafd_loader::placement::AttentionPlacement::Heads] }
-                    else { vec![cuteafd_loader::placement::AttentionPlacement::Heads, cuteafd_loader::placement::AttentionPlacement::Layers] } {
+                for mode in if ranks == 1 { vec![cuteafd_loader_placement::placement::AttentionPlacement::Heads] }
+                    else { vec![cuteafd_loader_placement::placement::AttentionPlacement::Heads, cuteafd_loader_placement::placement::AttentionPlacement::Layers] } {
                     let attention = engine::GlmfAttention { mode, ..Default::default() };
                     let owners = whole_mla(&cfg, cfg.layers, attention);
                     let dense = (0..ranks).map(|rank| NativeDenseRecords::new(snapshot, cfg.layers, ranks, rank, &owners))
                         .collect::<Result<Vec<_>>>()?;
-                    let resident = cuteafd_loader::families::glm5_flash::resident::native_resident(
+                    let resident = cuteafd_loader_glm5_flash::families::glm5_flash::resident::native_resident(
                         &facts.selection, cfg.layers, &facts.plans(&owners)?, &facts.shared_bytes)?;
                     // Only the target recipe fields participate in this header-only check.
                     let input = GlmfInputs { decode_graphs: true, target_pool_tokens: None, cfg: &cfg, layers: cfg.layers, attention, resident: resident.clone(),
                         gpus: vec![(96 << 30, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }); ranks],
                         ..native_test_inputs(&cfg, ranks) };
-                    let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader::serving_capacity::spark_memory::serving_bytes());
+                    let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
                     process.target(&checkpoint, &input, Some((&facts, &metadata)))?;
                     for home in 0..ranks {
                         let runtime = Admission::target_layouts(&facts, &dense, &cfg, home)?;
@@ -272,9 +272,10 @@ mod tests {
         Ok(())
     }
 
-    fn native_test_inputs(cfg: &GlmNextConfig, ranks: usize) -> cuteafd_loader::placement::families::glm5_flash::GlmfInputs<'_> {
-        use cuteafd_loader::placement::{families::glm5_flash::GlmfInputs, planner, Onboard};
-        GlmfInputs { decode_graphs: true, target_pool_tokens: None, blas_head: cuteafd_loader::placement::planner::serving::BlasHead::Native, cfg, layers: cfg.layers, attention: Default::default(), resident: vec![], gpus: vec![],
+    fn native_test_inputs(cfg: &GlmNextConfig, ranks: usize) -> cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfInputs<'_> {
+        use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfInputs;
+        use cuteafd_loader_placement::{placement::planner, placement::Onboard};
+        GlmfInputs { decode_graphs: true, target_pool_tokens: None, blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, cfg, layers: cfg.layers, attention: Default::default(), resident: vec![], gpus: vec![],
             context: planner::Context::pinned(262_144), resident_weight_limit: None,
             spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, pending_code: vec![0; ranks],
             local_tp2_exl3: false, headroom_bytes: 0, spark_ranks: 4, prefill_lanes: 2, prefill_rows: 4096,
@@ -318,7 +319,7 @@ mod tests {
         let source = embedding_source(&records, &selection, hidden, vocab)?;
         assert_eq!((source.path, source.offset, source.snapshot), (path, 32, None));
         assert!(legacy_embedding_source(true, || panic!("native startup attempted BF16 source"))?.is_none());
-        let mut meta = cuteafd_loader::SafetensorsTensorMetadata { name, dtype: cuteafd_core::DType::Bf16,
+        let mut meta = cuteafd_loader_io::SafetensorsTensorMetadata { name, dtype: cuteafd_core::DType::Bf16,
             shape: vec![vocab, hidden], byte_offset: 64, byte_length: (vocab * hidden * 2) as u64 };
         let legacy = || EmbedSource::new(root.path(), "legacy.safetensors", &meta, hidden);
         let source = legacy_embedding_source(false, legacy)?.context("legacy embedding")?;
@@ -372,7 +373,7 @@ mod tests {
             for embedding_rank in 0..world {
                 let layouts = Admission::target_layouts(&facts, &dense, &cfg, embedding_rank)?;
                 let vocabulary = VocabularyPlan::new(&facts.records, &selection, world, 0, cfg.hidden, cfg.vocab_size)?;
-                let embedding_bytes = cuteafd_loader::plan::exlr8::dense::requests::row_requests(&vocabulary.dense_plan().tensors[0])?
+                let embedding_bytes = cuteafd_loader_placement::plan::exlr8::dense::requests::row_requests(&vocabulary.dense_plan().tensors[0])?
                     .into_iter().map(|(_, bytes)| bytes).sum::<usize>();
                 for (rank, layout) in layouts.iter().enumerate() {
                     let expected = body[rank].resident_bytes + if rank == 0 { vocabulary.resident_bytes() - embedding_bytes + 256 } else { 0 }
@@ -383,7 +384,7 @@ mod tests {
                 }
             }
             let actual = owners_resident(&facts, &body, &cfg)?;
-            let canonical = cuteafd_loader::families::glm5_flash::resident::native_resident(
+            let canonical = cuteafd_loader_glm5_flash::families::glm5_flash::resident::native_resident(
                 &selection, cfg.layers, &facts.plans(&BTreeMap::new())?, &shared)?;
             for rank in 0..world {
                 let vocabulary = VocabularyPlan::new(&facts.records, &selection, world, rank, cfg.hidden, cfg.vocab_size)?;

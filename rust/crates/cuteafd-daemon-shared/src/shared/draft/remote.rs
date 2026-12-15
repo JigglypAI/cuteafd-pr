@@ -21,12 +21,12 @@ pub const CONTEXT: usize = 0;
 pub const INPUT: usize = 1;
 pub const HIDDEN: usize = 2;
 pub const LOGITS: usize = 3;
-use cuteafd_loader::placement::draft::BRIDGE_SLOT_SIZES;
+use cuteafd_loader_plan::placement::draft::BRIDGE_SLOT_SIZES;
 
 /// The bridge's sampled controls on each GPU: four zero-payload receive slots
 /// (256 B each), the control block and the abort word. The solver charges the
 /// same bytes as the bridge's exchange demand on both GPUs.
-pub const EXCHANGE_BYTES: u64 = cuteafd_loader::placement::draft::BRIDGE_EXCHANGE_BYTES;
+pub const EXCHANGE_BYTES: u64 = cuteafd_loader_plan::placement::draft::BRIDGE_EXCHANGE_BYTES;
 
 /// Created before admission so its controls are in the measured sample; it is
 /// dropped unused when the solver keeps the drafter beside the target.

@@ -3,7 +3,8 @@ use super::execution::Execution;
 pub(super) use admission::RuntimeInputs;
 use anyhow::{ensure, Result};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::plan::{checkpoint::Checkpoint, families::step5::admission};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::plan::families::step5::admission;
 
 pub(super) fn prefix_marks(prefix: &crate::shared::prefix::PrefixArgs, sequences: usize) -> admission::MarkRule {
     let rule = prefix.mark_rule(sequences);
@@ -23,19 +24,19 @@ pub(super) fn admit_mtp<'a>(
     programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
     inputs: &RuntimeInputs, depth: usize,
 ) -> Result<admission::Admission> {
-    let contract = std::rc::Rc::new(cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?);
-    let cfg = cuteafd_loader::plan::families::step5::Config::parse(checkpoint)?;
+    let contract = std::rc::Rc::new(cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?);
+    let cfg = cuteafd_loader_step5::plan::families::step5::Config::parse(checkpoint)?;
     let specs = programs.names().map(|name| programs.spec(name)).collect::<Result<Vec<_>>>()?;
-    let manifest = cuteafd_loader::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
-    let selection = std::rc::Rc::new(cuteafd_loader::plan::families::step5::native::NativeSelection::resolve(
+    let manifest = cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
+    let selection = std::rc::Rc::new(cuteafd_loader_step5::plan::families::step5::native::NativeSelection::resolve(
         &contract, &cfg, inputs.inventory.gpus.len(), depth, inputs.unit_rows(), Some(&manifest))?);
     Ok(admit_mtp_with_contract(programs, checkpoint, inputs, depth, contract, selection)?.0)
 }
 
 pub(super) fn admit_mtp_with_contract<'a>(programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
     inputs: &RuntimeInputs, depth: usize,
-    contract: std::rc::Rc<cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract>,
-    selection: std::rc::Rc<cuteafd_loader::plan::families::step5::native::NativeSelection>,
+    contract: std::rc::Rc<cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract>,
+    selection: std::rc::Rc<cuteafd_loader_step5::plan::families::step5::native::NativeSelection>,
 ) -> Result<(admission::Admission, super::execution::NativePlan)> {
     measured(inputs)?;
     let admitted = admission::admit_mtp_with_contract(checkpoint, inputs, depth, &contract)?;
@@ -51,8 +52,8 @@ pub(super) fn admit_mtp_with_contract<'a>(programs: &'a Programs<'a>, checkpoint
         let native =
             Execution::serving_admission_with_plan(programs, checkpoint, ownership, rank, inputs.unit_rows(), inputs.rows,
                 inputs.logit_rows(), &plan)?;
-        let shared = cuteafd_loader::plan::families::step5::native::rank_admission_for_layout(
-            &plan.contract, &cuteafd_loader::plan::families::step5::Config::parse(checkpoint)?, &plan.layouts[rank],
+        let shared = cuteafd_loader_step5::plan::families::step5::native::rank_admission_for_layout(
+            &plan.contract, &cuteafd_loader_step5::plan::families::step5::Config::parse(checkpoint)?, &plan.layouts[rank],
             ownership,
             rank,
             inputs.unit_rows(),
@@ -71,7 +72,7 @@ fn measured(inputs: &RuntimeInputs) -> Result<()> {
     ensure!(
         inputs.inventory.gpus.iter().all(|g| matches!(
             g.baseline,
-            cuteafd_loader::placement::Baseline::Measured { .. }
+            cuteafd_loader_placement::placement::Baseline::Measured { .. }
         )),
         "Step-5 runtime requires a pre-weight measured baseline"
     );
@@ -84,7 +85,7 @@ fn checkpoint_admission(
 ) -> Result<admission::Admission> {
     measured(inputs)?;
     let admitted = admission::admit(checkpoint, inputs)?;
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "step5");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "step5");
     Ok(admitted)
 }
 
@@ -92,20 +93,19 @@ fn checkpoint_admission(
 fn checkpoint_admission_with_contract(
     checkpoint: &Checkpoint,
     inputs: &RuntimeInputs,
-    contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
+    contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract,
 ) -> Result<admission::Admission> {
     measured(inputs)?;
     let admitted = admission::admit_mtp_with_contract(checkpoint, inputs, 0, contract)?;
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "step5");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "step5");
     Ok(admitted)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{
-        placement::*,
-        plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions},
-    };
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_placement::placement::*;
+    use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
 
     #[test]
     fn production_reconciliation_registers_tp2_and_spark_owner_rows() -> Result<()> {
@@ -231,10 +231,10 @@ mod tests {
             std::fs::write(root.join("manifest.json"), serde_json::to_vec(&serde_json::json!({"layouts": {
                 "tp1": {"abi_version":7,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities": capacities(65536)}, "tp2": {"abi_version":7,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities": capacities(32768)}}}))?)?;
         }
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_step5::FAMILIES)?;
         let prefixes: &[&str] = if ranks == 2 { &["step5", "step52"] } else { &["step5"] };
         let programs = ProgramSet::from_manifest(&manifest, prefixes);
-        let checkpoint = Checkpoint::coordinator(dir.path(), false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, dir.path(), false, false)?;
         #[derive(clap::Parser)]
         struct PrefixCli {
             #[command(flatten)]
@@ -245,12 +245,12 @@ mod tests {
         // context instead of clamping the pool and serving a smaller one.
         let full_context_fits = !nvfp4;
         let plan_input = testing::BudgetedPlanInput::open(dir.path())?;
-        let descriptor = cuteafd_loader::plan::Family::prefill_limits(
-            &cuteafd_loader::plan::families::step5::STEP5);
-        let daemon = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(
+        let descriptor = cuteafd_loader_plan::plan::Family::prefill_limits(
+            &cuteafd_loader_step5::plan::families::step5::STEP5);
+        let daemon = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
             sparks, descriptor, Default::default())?;
         let (waves, rows, unit) = (daemon.waves as usize, daemon.span_rows as usize, daemon.unit_rows as usize);
-        let rtx_bytes = vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks];
+        let rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; ranks];
         let mut base_code = Vec::new();
         let base_gpus: Vec<GpuBudget> = rtx_bytes
             .iter()
@@ -270,31 +270,31 @@ mod tests {
                 );
                 GpuBudget {
                     capacity_bytes,
-                    reserve_bytes: cuteafd_loader::placement::reserve::gpu("step5"),
+                    reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("step5"),
                     baseline: Baseline::Measured {
                         free_bytes: capacity_bytes - arch.context_bytes,
                     },
                 }
             })
             .collect();
-        let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
-        let base_onboard = cuteafd_loader::plan::families::step5::admission::OnboardInputs::new(
-            &catalog, Some(&path), unit, ranks, waves, cuteafd_loader::placement::Onboard::Auto)?;
+        let contract = cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+        let base_onboard = cuteafd_loader_step5::plan::families::step5::admission::OnboardInputs::new(
+            &catalog, Some(&path), unit, ranks, waves, cuteafd_loader_placement::placement::Onboard::Auto)?;
         let base_spark_owners = {
             let probe = RuntimeInputs {
-                decode: cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(64)?,
+                decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape::for_rows(64)?,
                 vision: None, spark_owners: Vec::new(),
-                spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8),
+                spark_bytes: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8),
                 graph_layout: None, decode_graphs: true, bf16_target_head: LayoutOptions::default().bf16_target_head,
                 host: admission::HostInputs::from_contract(
-                    &contract, ranks, cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram, None, 8 << 30)?,
+                    &contract, ranks, cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram, None, 8 << 30)?,
                 resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
                 spark_reply_formats: Default::default(),
                 full_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
                 kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
                 inventory: Inventory { gpus: base_gpus.clone(), spark_ranks: sparks, peer_access: ranks == 2 },
                 rows, waves, unit, sequences: 16,
-                context: 262_144, serving_context: cuteafd_loader::placement::planner::Context::pinned(262_144),
+                context: 262_144, serving_context: cuteafd_loader_placement::placement::planner::Context::pinned(262_144),
                 requested_pool: Some(262_144), target_pool: None,
                 marks: prefix_marks(&<PrefixCli as clap::Parser>::parse_from(["step5"]).prefix, 16),
                 peer_diagnostics: false, pending_code: base_code.clone(), onboard: base_onboard.clone(),
@@ -322,7 +322,7 @@ mod tests {
                 && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
                 continue;
             }
-            let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
+            let opts = LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                 step5_kv: kv_format.into(),
                 concurrency: sequences as u64,
                 decode_rows: budget.unwrap_or(64),
@@ -357,8 +357,8 @@ mod tests {
             assert_eq!(report.prefill_unit_rows, Some(daemon.unit_rows));
             assert_eq!(report.prefill_waves, Some(daemon.waves));
             assert_eq!(report.prefill_span_rows, Some(daemon.span_rows));
-            let mut inputs = RuntimeInputs { decode: cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(opts.decode_rows as usize)?, vision: None, spark_owners: base_spark_owners.clone(),
-                spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: opts.decode_graphs,
+            let mut inputs = RuntimeInputs { decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape::for_rows(opts.decode_rows as usize)?, vision: None, spark_owners: base_spark_owners.clone(),
+                spark_bytes: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: opts.decode_graphs,
                 bf16_target_head: opts.bf16_target_head,
                 host: admission::HostInputs::from_contract(&contract, ranks,
                     opts.host_memory.unwrap(), host, 8 << 30)?, resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
@@ -373,7 +373,7 @@ mod tests {
                 waves,
                 unit,
                 sequences,
-                context, serving_context: cuteafd_loader::placement::planner::Context::pinned(context),
+                context, serving_context: cuteafd_loader_placement::placement::planner::Context::pinned(context),
                 requested_pool: pool, target_pool: None,
                 marks: prefix_marks(&<PrefixCli as clap::Parser>::parse_from([
                     "step5", "--host-cache-bytes", &host.map_or_else(|| "auto".into(), |n| n.to_string()),
@@ -430,7 +430,7 @@ mod tests {
             }
             let live = live?;
             if !nvfp4 && std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some() {
-                let view = plan::checkpoint::CheckpointView::select(dir.path(), plan::checkpoint::CoreView::Original)?;
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
                 check_joint_spark_owners("fp8", &report, &view, plan_input.expert_catalog()?, sparks)?;
                 // Isolated child: do not let the fixture helper's publication mask
                 // missing owner registration in the production serve path.
@@ -471,10 +471,10 @@ mod tests {
                 let future = super::super::serve::future_allocation_bytes(items, gpu)?;
                 let Baseline::Measured { free_bytes } = gpu.baseline else { unreachable!() };
                 let owners = items.iter().filter(|item|
-                    cuteafd_loader::placement::sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
+                    cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
                 assert_eq!(owners.len(), usize::from(gpu.capacity_bytes > free_bytes));
                 assert_eq!(owners.iter().map(|item| item.bytes).sum::<u64>(), gpu.capacity_bytes - free_bytes);
-                items.retain(|item| !cuteafd_loader::placement::sampled_baseline::is_source(&item.group));
+                items.retain(|item| !cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group));
                 assert_eq!(future, items.iter().map(|item| item.bytes).sum::<u64>());
                 assert_eq!(gpu.available(), available_before, "conversion does not change CUDA-available bytes");
                 ensure!(future <= available_before, "future allocations exceed sampled free budget");
@@ -512,7 +512,7 @@ mod tests {
                 let source = tempfile::tempdir()?;
                 testing::write_step5_exl3_snapshot(source.path());
                 let cp = Checkpoint::open(source.path())?;
-                let cfg = plan::families::step5::Config::parse(&cp)?;
+                let cfg = cuteafd_loader_step5::plan::families::step5::Config::parse(&cp)?;
                 let tensors = cp.tensors.iter().map(|tensor| testing::t(&tensor.meta.name,
                     match &tensor.meta.dtype {
                         cuteafd_core::DType::Bf16 => "BF16", cuteafd_core::DType::F16 => "F16",
@@ -520,7 +520,7 @@ mod tests {
                         cuteafd_core::DType::I16 => "I16", cuteafd_core::DType::I32 => "I32",
                         cuteafd_core::DType::U8 => "U8", other => panic!("{other:?}"),
                     }, &tensor.meta.shape)).collect::<Vec<_>>();
-                let (mtp, target) = plan::families::step5::exl3::expected(&cfg).into_iter()
+                let (mtp, target) = cuteafd_loader_step5::plan::families::step5::exl3::expected(&cfg).into_iter()
                     .partition(|(name, _)| name.strip_prefix("model.layers.")
                         .and_then(|rest| rest.split('.').next()).and_then(|layer| layer.parse::<usize>().ok())
                         .is_some_and(|layer| layer >= cfg.layers));
@@ -535,8 +535,8 @@ mod tests {
             }
             let manifest = testing::step5_native_manifest(dir.path());
             let (gpus, sparks) = if kind == "nvfp4" { (1, 4) } else { (2, 6) };
-            let view = plan::checkpoint::CheckpointView::select(dir.path(), plan::checkpoint::CoreView::Original)?;
-            let input = plan::PlanInput::open_view(&view)?;
+            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+            let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_step5::FAMILIES)?;
             let report = input.plan(&PlanOptions {
                 placement: ExpertPlacement::Sparks { ranks: sparks },
                 draft_ownership: Some(plan::spec::DraftOwnership::None),
@@ -554,7 +554,7 @@ mod tests {
     }
 
     fn check_joint_spark_owners(kind: &str, report: &plan::PlanReport,
-        view: &plan::checkpoint::CheckpointView, catalog: &cuteafd_loader::OfficialV41Catalog,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         sparks: usize) -> Result<()> {
         use anyhow::Context;
         use cuteafd_core::memory_layout::{Category, DeviceKind};
@@ -611,7 +611,7 @@ mod tests {
         );
         for rows in [1, 64, 256, 4096] {
             assert_eq!(
-                cuteafd_loader::plan::families::step5::native::head_planes(rows)?[3],
+                cuteafd_loader_step5::plan::families::step5::native::head_planes(rows)?[3],
                 cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE
             );
         }

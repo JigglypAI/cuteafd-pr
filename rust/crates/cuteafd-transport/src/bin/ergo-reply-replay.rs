@@ -29,7 +29,7 @@ use cuteafd_core::expert_geometry::PARTIAL_RESPONSE_HEADER_BYTES;
 use cuteafd_core::memory_layout::{MemoryKind, Tag};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::ergo::replies::PartialFormat;
+use cuteafd_loader_placement::family_options::ErgoPartialFormat as PartialFormat;
 use cuteafd_transport::expert::{BackboneRequest, SparkExperts, SparkWorld, V41Tp4Tcp, WaveReceipt};
 use cuteafd_transport::traffic::{self, HostLoad, PortSample};
 use cuteafd_transport::{

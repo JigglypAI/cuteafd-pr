@@ -5,19 +5,20 @@ use crate::shared::{memory::device::{Allocation, Device}, placement::layers::Att
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, memory_layout::{Basis, Category}};
 use cuteafd_ffi::{CuteafdDeviceBuffer, KimiIndexWeights, KimiKdaWeights, KimiMlaWeights};
-use cuteafd_loader::{families::kimi_k3::{config::{KimiAttention, KimiK3Config}, kda, mla,
-    w8::{self, ResidualWeightSite}}, formats::mla::MlaOperand, kda::{KdaOperand, KdaTensor}, placement::{Demand, LayerMode}, LoadedTensor};
+use cuteafd_loader_io::{formats::mla::MlaOperand, LoadedTensor};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config, families::kimi_k3::kda, families::kimi_k3::mla, families::kimi_k3::w8, families::kimi_k3::w8::ResidualWeightSite};
+use cuteafd_loader_placement::{kda::KdaOperand, kda::KdaTensor, placement::Demand, placement::LayerMode};
 use std::collections::BTreeMap;
-use cuteafd_loader::families::kimi_k3::core::CoreInventory;
-use cuteafd_loader::formats::dense_trellis::{LoadedDenseTrellis, TrellisSide};
+use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory;
+use cuteafd_loader_io::{formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide};
 use crate::shared::dense_trellis::{CoreWeightLayout, CoreWeights};
 
 /// One canonical front end per routed ordinal, independent of attention placement.
-pub use cuteafd_loader::families::kimi_k3::weight_layout::routed_owner;
+pub use cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::routed_owner;
 
 /// Reads only the coordinator's header-selected tensors through the standard
 /// checkpoint inventory (the shared reader). Routed payloads remain on the Spark loading path.
-pub fn read_tensor(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &str) -> Result<LoadedTensor> {
+pub fn read_tensor(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, name: &str) -> Result<LoadedTensor> {
     crate::shared::checkpoint_read::read_tensor(checkpoint, name)
 }
 
@@ -30,12 +31,12 @@ pub struct GlobalLayout {
     vocab: usize,
     operands: BTreeMap<&'static str, usize>,
     core_head: Option<CoreWeightLayout>,
-    pub fp8_head: Option<cuteafd_loader::formats::native_attention::NativeLayout>,
+    pub fp8_head: Option<cuteafd_loader_placement::formats::native_attention::NativeLayout>,
 }
 
 impl GlobalLayout {
-    pub fn shared_layout(&self) -> cuteafd_loader::families::kimi_k3::weight_layout::GlobalLayout {
-        cuteafd_loader::families::kimi_k3::weight_layout::GlobalLayout {
+    pub fn shared_layout(&self) -> cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::GlobalLayout {
+        cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::GlobalLayout {
             rank: self.rank, hidden: self.hidden, vocab: self.vocab, operands: self.operands.clone(),
             core_head: self.core_head.as_ref().map(CoreWeightLayout::shared_layout), fp8_head: self.fp8_head.clone(),
         }
@@ -48,7 +49,7 @@ impl GlobalLayout {
         Ok(Self::ranks_with_core(cfg, inventory, 2)?.try_into().ok().expect("two global layouts"))
     }
     pub fn ranks_with_core(cfg: &KimiK3Config, inventory: &CoreInventory, ranks: usize) -> Result<Vec<Self>> {
-        Ok(cuteafd_loader::families::kimi_k3::weight_layout::GlobalLayout::ranks_with_core(cfg, inventory, ranks)?
+        Ok(cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::GlobalLayout::ranks_with_core(cfg, inventory, ranks)?
             .into_iter().map(|layout| Self { rank: layout.rank, hidden: layout.hidden, vocab: layout.vocab,
                 operands: layout.operands, core_head: layout.core_head.map(CoreWeightLayout::from_shared), fp8_head: layout.fp8_head }).collect())
     }
@@ -65,7 +66,7 @@ impl GlobalLayout {
     pub fn demand(&self) -> Result<Demand> {
         let bytes = self.bytes()? as u64;
         Ok(Demand::new(self.rank as u8, Category::Weights, "Kimi global weights", bytes, Basis::Exact)
-            .with_resident_weights(cuteafd_loader::placement::ResidentWeights(bytes)))
+            .with_resident_weights(cuteafd_loader_placement::placement::ResidentWeights(bytes)))
     }
 
     #[cfg(test)]
@@ -170,14 +171,14 @@ pub struct LayerLayout {
     operands: BTreeMap<&'static str, usize>,
     pub attention: AttentionShare,
     core: BTreeMap<&'static str, CoreWeightLayout>,
-    pub native: BTreeMap<&'static str, cuteafd_loader::formats::native_attention::NativeLayout>,
-    pub shared_k2: Option<cuteafd_loader::plan::exlr8::v4::SharedPmulK2Layout>,
+    pub native: BTreeMap<&'static str, cuteafd_loader_placement::formats::native_attention::NativeLayout>,
+    pub shared_k2: Option<cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout>,
 }
 
 impl LayerLayout {
-    pub fn shared_layout(&self) -> cuteafd_loader::families::kimi_k3::weight_layout::LayerLayout {
-        use cuteafd_loader::families::kimi_k3::weight_layout::WeightAttention;
-        cuteafd_loader::families::kimi_k3::weight_layout::LayerLayout {
+    pub fn shared_layout(&self) -> cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::LayerLayout {
+        use cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::WeightAttention;
+        cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::LayerLayout {
             operands: self.operands.clone(), native: self.native.clone(),
             attention: match self.attention { AttentionShare::Absent => WeightAttention::Absent,
                 AttentionShare::Whole => WeightAttention::Whole, AttentionShare::Split => WeightAttention::Split },
@@ -195,7 +196,7 @@ impl LayerLayout {
     }
     pub fn ranks_with_core(cfg: &KimiK3Config, layer: usize, mode: LayerMode,
         inventory: &CoreInventory, ranks: usize) -> Result<Vec<Self>> {
-        use cuteafd_loader::families::kimi_k3::weight_layout::{LayerLayout as Shared, WeightAttention};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::weight_layout::LayerLayout as Shared, families::kimi_k3::weight_layout::WeightAttention};
         Ok(Shared::ranks_with_core(cfg, layer, mode, inventory, ranks)?.into_iter().map(|layout| Self {
             operands: layout.operands,
             native: layout.native,
@@ -306,7 +307,7 @@ impl PackedLayer {
             ] { pack_projection_pair(&layouts, &mut pair, name, &format!("{root}.{leaf}"), shape, side, &all_owners, &mut read)?; }
         }
         if !cfg.dense[layer] {
-            let owner=cuteafd_loader::families::kimi_k3::weight_layout::routed_owner_for(cfg,layer,ranks)?;
+            let owner=cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::routed_owner_for(cfg,layer,ranks)?;
             let root=format!("language_model.model.layers.{layer}.block_sparse_moe");
             if layouts[owner].core.contains_key("latent.down") {
                 for (name,leaf,shape) in [("latent.down","routed_expert_down_proj",[cfg.latent,cfg.hidden]),
@@ -367,7 +368,7 @@ impl PackedLayer {
                 let owners: Vec<_> = shares.iter().enumerate().filter(|(_, share)| share.present())
                     .map(|(rank, _)| rank).collect();
                 if cfg.dsa.is_some() {
-                    use cuteafd_loader::families::kimi_k3::dsa::{load_native, IndexerOperand};
+                    use cuteafd_loader_kimi_k3::{families::kimi_k3::dsa::load_native, families::kimi_k3::dsa::IndexerOperand};
                     for operand in [IndexerOperand::Query, IndexerOperand::Norm, IndexerOperand::Bias] {
                         let tensor = load_native(cfg, layer, operand, &mut read)?;
                         for &owner in &owners {
@@ -467,7 +468,7 @@ fn check(tensor: &LoadedTensor, dtype: DType, shape: &[usize]) -> Result<()> {
 /// Quantized persistent device storage for one MoE layer's native EXLR8 v4 K2
 /// `pmul1x-f16` shared experts inside the coordinator weight arena (zero BF16 expansion).
 pub struct SharedPmulK2Weights<'a> {
-    pub layout: cuteafd_loader::plan::exlr8::v4::SharedPmulK2Layout,
+    pub layout: cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout,
     pub signs_in: Allocation<'a>,
     pub signs_out: Allocation<'a>,
     pub gate_packed: Allocation<'a>,
@@ -565,10 +566,10 @@ pub mod coordinator_golden_tests;
 mod tests {
     use super::*;
     use cuteafd_core::{TensorInfo, TensorRole};
-    use cuteafd_loader::placement::FfnMode;
+    use cuteafd_loader_placement::placement::FfnMode;
 
     fn cfg() -> KimiK3Config {
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         cfg.hidden = 4; cfg.heads = 4; cfg.q_lora_rank = 3; cfg.kv_lora_rank = 2;
         cfg.qk_nope_dim = 2; cfg.qk_rope_dim = 1; cfg.v_head_dim = 1;
         cfg.dense_intermediate = 8; cfg.latent = 2; cfg.experts = 4;
@@ -604,14 +605,14 @@ mod tests {
 
     #[test]
     fn checkpoint_reader_uses_header_offsets_and_refuses_index_mismatch() -> Result<()> {
-        use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("weights.safetensors"), [9, 8, 7, 0x80, 0x3f, 0, 0x40])?;
         let name = "language_model.model.norm.weight";
         let mut checkpoint = Checkpoint { view: None, snapshot: directory.path().into(), config: serde_json::json!({}),
             quantize_config: None, weight_map: BTreeMap::from([(name.into(), "weights.safetensors".into())]),
             tensors: vec![CheckpointTensor { shard: "weights.safetensors".into(),
-                meta: cuteafd_loader::SafetensorsTensorMetadata { name: name.into(), dtype: DType::Bf16,
+                meta: cuteafd_loader_io::SafetensorsTensorMetadata { name: name.into(), dtype: DType::Bf16,
                     shape: vec![2], byte_offset: 3, byte_length: 4 } }], missing_shards: vec![], shard_bytes: 7 };
         let loaded = read_tensor(&checkpoint, name)?;
         assert_eq!(loaded.bytes, [0x80, 0x3f, 0, 0x40]);
@@ -724,7 +725,7 @@ mod tests {
 
     #[test]
     fn k31_indexer_native_bytes_follow_every_attention_owner() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::{config::KimiDsaConfig, dsa::IndexerOperand};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiDsaConfig, families::kimi_k3::dsa::IndexerOperand};
         let mut cfg = cfg();
         cfg.dsa = Some(KimiDsaConfig { heads: 2, head_dim: 4, topk: 2 });
         for mode in [LayerMode::HeadSplit, LayerMode::ContextSplit,
@@ -895,10 +896,10 @@ mod tests {
 #[cfg(test)]
 mod core_owner_tests {
     use super::*;
-    use cuteafd_loader::{families::kimi_k3::core::{CoreProjection,CoreSplit},
-        formats::{dense_trellis::TrellisSide,exl3_storage::Exl3Codebook}};
+    use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+    use cuteafd_loader_kimi_k3::{families::kimi_k3::core::CoreProjection, families::kimi_k3::core::CoreSplit};
     fn fixture_config() -> KimiK3Config {
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         cfg.hidden = 256;
         cfg.heads = 4;
         cfg.kda_heads = 16;
@@ -920,7 +921,7 @@ mod core_owner_tests {
         CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: leaves.iter().map(|(leaf, shape)| {
             let stem = format!("language_model.model.layers.{layer}.{leaf}");
             let projection = CoreProjection { stem: stem.clone(), bits: 6, codebook: Exl3Codebook::Mul1,
-                shape: *shape, stored_outputs: shape[0], split: cuteafd_loader::families::kimi_k3::core::split(&stem).unwrap(),
+                shape: *shape, stored_outputs: shape[0], split: cuteafd_loader_kimi_k3::families::kimi_k3::core::split(&stem).unwrap(),
                 source_bytes: 0 };
             (stem, projection)
         }).collect() }
@@ -952,8 +953,8 @@ mod core_owner_tests {
 
     #[test]
     fn mla_native_padding_and_ownership_leave_absorbed_kv_b_unchanged() -> Result<()> {
-        use cuteafd_loader::placement::FfnMode;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_placement::placement::FfnMode;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let mut core = inventory(3, &[("self_attn.kv_a_proj_with_mqa", [576, 7168]),
             ("self_attn.o_proj", [7168, 12288])]);
         core.projections.get_mut("language_model.model.layers.3.self_attn.kv_a_proj_with_mqa").unwrap().stored_outputs = 640;
@@ -1031,7 +1032,7 @@ mod core_owner_tests {
 
     #[test]
     fn one_rank_mixed_packing_keeps_whole_projection_and_routed_ownership() -> Result<()> {
-        use cuteafd_loader::placement::FfnMode;
+        use cuteafd_loader_placement::placement::FfnMode;
         let cfg = fixture_config();
         for layer in [1, 3] {
             let mut leaves = vec![("block_sparse_moe.shared_experts.gate_proj", [256, 256]),
@@ -1055,7 +1056,7 @@ mod core_owner_tests {
 
     #[test]
     fn mixed_layer_pack_matches_each_admitted_operand_without_bf16_shadows() -> Result<()> {
-        use cuteafd_loader::placement::FfnMode;
+        use cuteafd_loader_placement::placement::FfnMode;
         let cfg = fixture_config();
         for layer in [1, 3] {
             let mut leaves = vec![("block_sparse_moe.shared_experts.gate_proj", [256, 256]),
@@ -1172,7 +1173,7 @@ mod core_owner_tests {
 
     #[test]
     fn native_member_checks_reject_compensating_vector_extent_errors() -> Result<()> {
-        use cuteafd_loader::formats::dense_trellis::{DenseTrellisCheckpoint, LoadedDenseTrellis};
+        use cuteafd_loader_io::{formats::dense_trellis::DenseTrellisCheckpoint, formats::dense_trellis::LoadedDenseTrellis};
         let projection = inventory(1, &[("self_attn.q_proj", [256, 256])]);
         let p = projection.projections.values().next().unwrap();
         let layout = CoreWeightLayout::new(p, TrellisSide::Output, 0, 2)?;
@@ -1239,7 +1240,7 @@ mod core_owner_tests {
 
     #[test]
     fn shared_k2_replaces_bf16_shared_experts_in_single_coordinator_arena() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let mut core = CoreInventory::default();
         core.shared_pmul_k2 = true;
         // Dense layer 0 keeps its BF16 dense MLP untouched.

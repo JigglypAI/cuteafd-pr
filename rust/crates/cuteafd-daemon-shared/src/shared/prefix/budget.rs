@@ -51,7 +51,7 @@ pub struct HostMemory {
 
 /// Shared MemAvailable/cgroup working-set inventory for prefix admission.
 pub fn host_memory() -> Result<HostMemory> {
-    let (total, available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
+    let (total, available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
     Ok(HostMemory { total, available })
 }
 
@@ -130,14 +130,16 @@ mod tests {
 
     #[test]
     fn planner_matches_runtime_for_bf16_qwen_with_native_mtp() -> Result<()> {
-        use cuteafd_loader::{families::qwen4::{Qwen4Attention, Qwen4Config}, plan::{testing, layout::LayoutOptions, PlanInput, PlanOptions, MediaMode}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::PlanInput, plan::PlanOptions, plan::MediaMode};
+        use cuteafd_loader_qwen4::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
         use cuteafd_core::GqaRowServingLayout;
         let dir = tempfile::tempdir()?;
         let mut config = testing::qwen4_config(4);
         config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
         testing::write_snapshot(dir.path(), &config, &testing::qwen4_coordinator(&config, true), None);
         let cfg = Qwen4Config::from_hf(&config)?;
-        let input = PlanInput::open(dir.path())?;
+        let input = cuteafd_loader::plan::open(dir.path())?;
         let memory = HostMemory { total: 128 * GIB, available: 128 * GIB };
         let context = 1 << 18;
         let concurrency = 1;

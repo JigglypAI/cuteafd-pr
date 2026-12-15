@@ -1,7 +1,7 @@
 //! Immutable per-layer expert binding beside P3's attention execution plan.
 //! An installed backend is not a default for unbound layers: every routed
 //! layer must match the solver, even when local and Spark backends coexist.
-use cuteafd_loader::placement::{ExpertHome, LayerAssignment};
+use cuteafd_loader_placement::{placement::ExpertHome, placement::LayerAssignment};
 use thiserror::Error;
 
 /// Attention residency is independent of a layer's FFN width. A whole DSA
@@ -14,8 +14,8 @@ pub enum AttentionShare {
 }
 
 impl AttentionShare {
-    pub fn bind(mode: cuteafd_loader::placement::LayerMode, ranks: usize) -> Result<Vec<Self>, BindingError> {
-        use cuteafd_loader::placement::LayerMode;
+    pub fn bind(mode: cuteafd_loader_placement::placement::LayerMode, ranks: usize) -> Result<Vec<Self>, BindingError> {
+        use cuteafd_loader_placement::placement::LayerMode;
         match mode {
             LayerMode::HeadSplit | LayerMode::ContextSplit if ranks == 2 => Ok(vec![Self::Split; ranks]),
             LayerMode::Whole { gpu, .. } if (1..=2).contains(&ranks) && usize::from(gpu) < ranks => {
@@ -47,7 +47,7 @@ pub struct BackendLayers<'a> {
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum BindingError {
     #[error("attention mode {mode:?} cannot bind to {ranks} ranks")]
-    Attention { mode: cuteafd_loader::placement::LayerMode, ranks: usize },
+    Attention { mode: cuteafd_loader_placement::placement::LayerMode, ranks: usize },
     #[error("expert binding needs matching nonempty layer and dense inventories")]
     Geometry,
     #[error("backend {home:?} binds layer {layer} outside the routed inventory")]
@@ -98,11 +98,11 @@ impl ExpertRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::LayerMode;
+    use cuteafd_loader_placement::placement::LayerMode;
 
     #[test]
     fn whole_attention_residency_is_independent_of_split_ffns() {
-        use cuteafd_loader::placement::FfnMode;
+        use cuteafd_loader_placement::placement::FfnMode;
         for ffn in [FfnMode::Split, FfnMode::Owner] {
             for gpu in 0..2 {
                 let shares = AttentionShare::bind(LayerMode::Whole { gpu, ffn }, 2).unwrap();

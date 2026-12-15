@@ -54,9 +54,9 @@ impl<'a> Compiler<'a> {
 fn grammar_tokenizer_json(tokenizer: &std::path::Path) -> Result<String> {
     if tokenizer.file_name().is_some_and(|name| name == "tokenizer.json") {
         let snapshot = tokenizer.parent().ok_or_else(|| anyhow::anyhow!("grammar tokenizer has no parent"))?;
-        cuteafd_loader::cached_tokenizer(snapshot)?.grammar_tokenizer_json()
+        cuteafd_loader_io::cached_tokenizer(snapshot)?.grammar_tokenizer_json()
     } else {
-        cuteafd_loader::LoadedTokenizer::from_file(tokenizer)?.grammar_tokenizer_json()
+        cuteafd_loader_io::LoadedTokenizer::from_file(tokenizer)?.grammar_tokenizer_json()
     }
 }
 
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn grammar_input_uses_loaded_tiktoken_without_tokenizer_json() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(dir.path());
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(dir.path());
         let document = grammar_tokenizer_json(&dir.path().join("tokenizer.json"))?;
         let value: serde_json::Value = serde_json::from_str(&document)?;
         assert_eq!(value["model"]["type"], "BPE");
@@ -252,7 +252,7 @@ mod tests {
         // SAFETY: the library outlives every compiler and matcher in this test.
         let library = unsafe { NativeLibrary::load(path)? };
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(dir.path());
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(dir.path());
         let mut compiler = Compiler::with_vocab(&library, dir.path().join("tokenizer.json"), 512, vec![257]);
         let spec = cuteafd_api::openai::NativeConstraint(serde_json::json!({
             "type":"structural_tag", "format":{"type":"ds41_json_schema", "strict":true, "json_schema":{
@@ -282,7 +282,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let tokenizer = temp.path().join("grammar-tokenizer");
         std::fs::create_dir(&tokenizer)?;
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(&tokenizer);
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(&tokenizer);
         std::fs::write(temp.path().join("chat_template.jinja"), "{{ messages[0].content }}")?;
         let markers = [(200001, "<|message_model|>"), (200008, "<|content_thinking|>"),
             (200004, "<|content_text|>"), (200049, "<|content_invoke_tool_json|>"),
@@ -421,7 +421,7 @@ mod tests {
         // SAFETY: the test retains this native DSO until all matchers are gone.
         let library = unsafe { NativeLibrary::load(path).unwrap() };
         let encoding = Arc::new(openai::chat::muse::MuseEncoding::from_snapshot(&snapshot).unwrap());
-        let tokenizer = cuteafd_loader::cached_tokenizer(&snapshot).unwrap();
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot).unwrap();
         let encode = |text: &str| tokenizer.encode_ids(text).unwrap();
         for required in [false, true] {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
@@ -478,7 +478,7 @@ mod tests {
         // SAFETY: the native DSO outlives its compiler, grammars and matchers.
         let library = unsafe { NativeLibrary::load(path).unwrap() };
         let encoding = Arc::new(openai::chat::minimax::MiniMaxEncoding::from_snapshot(snapshot).unwrap());
-        let tokenizer = cuteafd_loader::cached_tokenizer(snapshot).unwrap();
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot).unwrap();
         let n = "]<]minimax[>[";
         let args = json!({"s":"001", "i":3, "f":1.25, "b":true, "cfg":{"code":"002"}, "rows":[1,2], "union":"007"});
         let schema = json!({"type":"object", "properties":{

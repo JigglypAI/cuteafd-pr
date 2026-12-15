@@ -158,7 +158,7 @@ impl LatentOwners {
     }
 
     /// The owners of `cfg`'s layers (`cfg.kv_source`, `cfg.rope`).
-    pub fn of(cfg: &cuteafd_loader::families::glm5::GlmDsaConfig) -> Result<Self> {
+    pub fn of(cfg: &cuteafd_loader_glm5::families::glm5::GlmDsaConfig) -> Result<Self> {
         Self::new((0..cfg.layers).map(|layer| (cfg.kv_source(layer), cfg.rope(layer))))
     }
 
@@ -426,7 +426,7 @@ mod tests {
     /// Review N1: one owner index; per rank and geometry views of it, never compacted apart.
     #[test]
     fn one_owner_index_with_rank_and_geometry_views() {
-        let ml4 = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config())
+        let ml4 = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::mistral_large4_config())
             .unwrap();
         let owners = LatentOwners::of(&ml4).unwrap();
         assert_eq!(owners.len(), 63);
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(view.len(), 63);
         assert!(view.iter().flatten().all(|&layer| layer < 40));
         // GLM: every layer owns its own bank and seals it around its own attention.
-        let glm5 = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).unwrap();
+        let glm5 = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config()).unwrap();
         let owners = LatentOwners::of(&glm5).unwrap();
         let seals = owners.seals(&vec![true; glm5.layers]);
         assert_eq!(owners.len(), glm5.layers);

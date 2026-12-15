@@ -25,12 +25,12 @@ pub enum PushStartupError {
 
 impl PushPolicy {
     pub fn for_snapshot(snapshot: &Path) -> Result<Self, PushStartupError> {
-        Self::from_namespace(snapshot, cuteafd_loader::push_load::namespace(snapshot))
+        Self::from_namespace(snapshot, cuteafd_loader_placement::push_load::namespace(snapshot))
     }
 
     pub fn from_namespace(snapshot: &Path,
         namespace: std::io::Result<(PathBuf, String)>) -> Result<Self, PushStartupError> {
-        cuteafd_loader::push_load::required_namespace(snapshot, namespace)
+        cuteafd_loader_placement::push_load::required_namespace(snapshot, namespace)
             .map(|selected| if selected.is_some() { Self::Required } else { Self::Mount })
             .map_err(|source| PushStartupError::Namespace { snapshot: snapshot.into(), source })
     }

@@ -7,12 +7,12 @@ use std::os::unix::fs::FileExt;
 #[test]
 fn real_1017_coded_scale_plan_file_order_has_bounded_staging_and_no_holes() -> Result<()> {
     use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
-    use cuteafd_loader::push_load::{plan::{Entry, FileEntries, RunWalk, Steps}, slot};
+    use cuteafd_loader_placement::{push_load::plan::Entry, push_load::plan::FileEntries, push_load::plan::RunWalk, push_load::plan::Steps, push_load::slot};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     let Some(snapshot) = std::env::var_os("CUTEAFD_SCALE_CODES_LAYOUT_SNAPSHOT") else { return Ok(()); };
     let snapshot = std::path::PathBuf::from(snapshot);
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     let shape = catalog.routed_experts();
     ensure!(catalog.mxfp4_scale_codes() && catalog.nvfp4().is_none(), "requires coded native V4.1");
     assert_eq!((shape.hidden, shape.intermediate, shape.experts, shape.layers), (5120, 2304, 384, 40));
@@ -355,7 +355,7 @@ fn native_plane_geometry_keeps_tp4_tp6_mount_admission() -> Result<()> {
                 cuteafd_core::mxfp4_layouts::stored_width(5120, logical).unwrap()
             };
             let planes = NativePlanes::new(5120, logical, stored, 384, nvfp4)?;
-            let resident = cuteafd_loader::placement::families::deepseek_v41::resident_bytes(
+            let resident = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_bytes(
                 5120, stored as u64, 384, nvfp4)?;
             assert_eq!(planes.bytes as u64, resident);
             let layout = ArenaLayout::new([planes.bytes, planes.bytes], planes.bytes * 2)?;
@@ -389,7 +389,7 @@ fn installed_native_rank_plan_tp4_tp6_rejects_changed_worker_placement() -> Resu
             let checked = plan.checked(&catalog, root, world, rank)?;
             checked.plan.check(&checked.file_sizes, &checked.arenas)?;
             assert_eq!(plan.placement[0].slice.legacy(), Some(&slice));
-            let assignment = cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
+            let assignment = cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32,
                 resident_bytes: resident as u64, slices: vec![slice.clone().into()], io: Default::default() };
             let offer = Offer { rank, host: format!("rank-{rank}"),
                 arena_bytes: plan.logical_bytes(), placement: plan.placement.clone() };
@@ -419,7 +419,7 @@ fn installed_native_rank_plan_tp4_tp6_rejects_changed_worker_placement() -> Resu
 
 #[test]
 fn coordinator_suffix_preserves_native_spark_plans() -> Result<()> {
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
     let root = tempfile::tempdir()?;
     let config = serde_json::json!({"model_type":"deepseek_v4"});
     let args = serde_json::json!({
@@ -476,7 +476,7 @@ fn coordinator_suffix_preserves_native_spark_plans() -> Result<()> {
 /// Synthetic MXFP4 headers, plus the checkpoint when CUTEAFD_PUSH_V41 is set.
 #[test]
 fn coordinator_native_tp2_halves_land_the_mount_staging_bytes() -> Result<()> {
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
     let synthetic = tempfile::tempdir()?;
     let config = serde_json::json!({"model_type":"deepseek_v4"});
     let args = serde_json::json!({
@@ -549,8 +549,8 @@ fn coordinator_native_tp2_halves_land_the_mount_staging_bytes() -> Result<()> {
                 let base = plan.layout.region(region)?.start;
                 for expert in [0, planes.experts - 1] {
                     let selection = if expert_world == 1 {
-                        cuteafd_loader::V41ExpertSelection::BackboneFull { layer, expert }
-                    } else { cuteafd_loader::V41ExpertSelection::BackboneTp2 { layer, expert, rank: gpu } };
+                        cuteafd_loader_placement::V41ExpertSelection::BackboneFull { layer, expert }
+                    } else { cuteafd_loader_placement::V41ExpertSelection::BackboneTp2 { layer, expert, rank: gpu } };
                     let staging = catalog.expert_staging(selection)?;
                     let mut staged = vec![0u8; staging.staging_bytes()];
                     let mut scratch = vec![0u8; staging.minimum_read_scratch_bytes().max(1 << 20)];
@@ -588,8 +588,8 @@ fn coordinator_coded_scales_and_family_dense_staging_are_independent_host_owners
     use crate::shared::{memory::push_coordinator::CoordinatorExpertPlan,
         experts::rtx::dense::{HostStaging, STEP_BYTES}};
     let root = tempfile::tempdir()?;
-    cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
-    let catalog = cuteafd_loader::read_official_v41_catalog(root.path())?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(root.path())?;
     for world in [1, 2] {
         let plans = (0..world).map(|rank| if world == 1 {
             CoordinatorExpertPlan::whole_native(&catalog, &[0], usize::MAX)
@@ -615,8 +615,8 @@ fn coordinator_coded_scales_and_family_dense_staging_are_independent_host_owners
 fn coordinator_mixed_native_backbone_and_dspark_tp2_preserves_sources() -> Result<()> {
     use crate::shared::{experts::layer::ExpertLayer, memory::push_coordinator::CoordinatorExpertPlan};
     let root = tempfile::tempdir()?;
-    cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
-    let catalog = cuteafd_loader::read_official_v41_catalog(root.path())?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(root.path())?;
     for gpu in 0..2 {
         let selections = std::iter::once(ExpertLayer::BackboneTp2 { layer: 0, rank: gpu })
             .chain((0..3).map(|stage| ExpertLayer::DsparkTp2 { stage, rank: gpu })).collect::<Vec<_>>();
@@ -691,8 +691,8 @@ fn coordinator_mixed_native_backbone_and_dspark_tp2_preserves_sources() -> Resul
 fn coordinator_nvfp4_whole_and_tp2_plan_scalar_tails_without_mount_reads() -> Result<()> {
     use super::super::push_coordinator::CoordinatorExpertPlan;
     let root = tempfile::tempdir()?;
-    cuteafd_loader::plan::testing::write_v41_nvfp4_snapshot(root.path());
-    let catalog = cuteafd_loader::read_official_v41_role_catalog(root.path(), "push-test",
+    cuteafd_loader_placement::plan::testing::write_v41_nvfp4_snapshot(root.path());
+    let catalog = cuteafd_loader_placement::read_official_v41_role_catalog(root.path(), "push-test",
         |name| name.starts_with("layers.0.ffn.experts.") || name.starts_with("layers.1.ffn.experts."))?;
     for (world, rank) in [(1, 0), (2, 0), (2, 1)] {
         let make = |budget| if world == 1 { CoordinatorExpertPlan::whole_native(&catalog, &[0, 1], budget) }

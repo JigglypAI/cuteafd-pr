@@ -53,7 +53,7 @@ impl Rank<'_> {
         n: usize, stored: usize, stage: Buffer, transpose: Buffer, mut project: impl FnMut(Buffer, Buffer, usize) -> Result<()>) -> Result<()> {
         use crate::shared::experts::rtx::dense::Finish;
         use cuteafd_core::DType;
-        use cuteafd_loader::families::inkling2::draft::{fold_programs, FOLD_TILE as TILE};
+        use cuteafd_loader_inkling2::{families::inkling2::draft::fold_programs, families::inkling2::draft::FOLD_TILE as TILE};
         let c = &self.config.transformer;
         let (h, r) = (c.hidden, c.markov_rank);
         ensure!(r % TILE == 0 && stored >= n && first_token + n <= self.config.padded_vocab, "invalid compact fold geometry");

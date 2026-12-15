@@ -24,7 +24,7 @@ pub mod push;
 
 use cuteafd_core::DType;
 use cuteafd_ffi::vision::{NativeVision, VisionBlock, VisionLedger, VisionSpec, NO_VISION_OFFSET};
-use cuteafd_loader::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,11 +45,11 @@ pub enum VisionError {
     #[error("vision I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("vision config: {0}")]
-    JsonFile(#[from] cuteafd_loader::JsonFileError),
+    JsonFile(#[from] cuteafd_loader_io::JsonFileError),
     #[error("vision native: {0}")]
     Native(#[from] cuteafd_ffi::vision::VisionError),
     #[error("audio tower: {0}")]
-    AudioPlan(#[from] cuteafd_loader::media::audio_tower::AudioTowerError),
+    AudioPlan(#[from] cuteafd_loader_io::media::audio_tower::AudioTowerError),
     #[error("audio native: {0}")]
     AudioNative(#[from] cuteafd_ffi::audio::AudioError),
     #[error("vision encoder queue is full")]
@@ -151,10 +151,10 @@ pub struct TowerSpec {
     pub native: VisionSpec,
     reads: Vec<TensorRead>,
     constants: Vec<ConstantRegion>,
-    family: Option<cuteafd_loader::media::ImageFamily>,
+    family: Option<cuteafd_loader_io::media::ImageFamily>,
 }
 impl TowerSpec {
-    pub fn with_family(mut self, family: cuteafd_loader::media::ImageFamily) -> Self {
+    pub fn with_family(mut self, family: cuteafd_loader_io::media::ImageFamily) -> Self {
         self.family=Some(family);
         self
     }
@@ -208,7 +208,7 @@ fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (Path
     let mut files = BTreeSet::new();
     let index_path = snapshot.join("model.safetensors.index.json");
     if index_path.exists() {
-        let index: serde_json::Value = cuteafd_loader::read_json_file(&index_path)?;
+        let index: serde_json::Value = cuteafd_loader_io::read_json_file(&index_path)?;
         let map = index["weight_map"]
         .as_object()
         .ok_or_else(|| VisionError::Unsupported("safetensors weight_map absent".into()))?;
@@ -258,7 +258,7 @@ fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (Path
 }
 
 impl TowerSpec {
-    pub fn from_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
+    pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
         let cfg = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
         if cfg["model_type"] == "glm5_next" {
             Self::glm_flash_view(view, max_tokens)
@@ -268,10 +268,10 @@ impl TowerSpec {
     }
 
     pub fn from_snapshot(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         match cfg["model_type"].as_str() {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
-            Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS)),
+            Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash(snapshot, max_tokens),
             Some("muse_spark") => Self::muse(snapshot, max_tokens),
             Some("inkling2"|"inkling2_loop"|"step5_vl") => Self::perception(snapshot,max_tokens),
@@ -280,9 +280,9 @@ impl TowerSpec {
             Some("minimax_m3_vl") => Self::minimax(snapshot,max_tokens)
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
             // `max_tokens` is the tower's merged capacity; newline rows are added per image.
-            Some("hy_v4_flash") => Self::hy4_flash(snapshot,max_tokens.min(cuteafd_loader::families::hy4_flash::vision::MAX_MERGED_ROWS))
+            Some("hy_v4_flash") => Self::hy4_flash(snapshot,max_tokens.min(cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS))
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
-            Some("hy_v4_vl") => Self::hy4(snapshot,max_tokens.min(cuteafd_loader::families::hy4::vision::MAX_MERGED_ROWS))
+            Some("hy_v4_vl") => Self::hy4(snapshot,max_tokens.min(cuteafd_loader_io::media::vision_contracts::hy4::MAX_MERGED_ROWS))
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
             // `max_tokens` counts the LM span; the tower's capacity is its merged [IMG] rows.
             Some("mistral_large4") => Self::mistral_large4(snapshot, mistral::merged_capacity(max_tokens)),
@@ -294,8 +294,8 @@ impl TowerSpec {
         u32::from(self.native.reserved == mistral::RESERVED
             || self.native.tower.is_some_and(|tower| tower.projection_order == 3))
     }
-    pub fn image_family(&self) -> cuteafd_loader::media::ImageFamily {
-        use cuteafd_loader::media::ImageFamily;
+    pub fn image_family(&self) -> cuteafd_loader_io::media::ImageFamily {
+        use cuteafd_loader_io::media::ImageFamily;
         if let Some(family)=self.family {return family;}
         match self.native.reserved {
             2 => ImageFamily::Qwen,
@@ -308,7 +308,7 @@ impl TowerSpec {
         }
     }
     pub fn mimo(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let cfg: MimoConfig = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg: MimoConfig = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         cfg.validate(max_tokens)?;
         let tensors = tower_catalog(snapshot, "visual.")?;
         for bias in [
@@ -414,26 +414,26 @@ impl TowerSpec {
         Self::from_parts_with_constants(native,reads,vec![constant])
     }
     /// Canonical header extents, sorted by tensor name; no tower payload is read.
-    pub fn encoder_id(&self, revision: &str, sm: u32) -> cuteafd_loader::media::EncoderId {
+    pub fn encoder_id(&self, revision: &str, sm: u32) -> cuteafd_loader_io::media::EncoderId {
         let mut headers: BTreeMap<String, serde_json::Value> = self.reads.iter().map(|read| {
             let m = &read.metadata;
             (m.name.clone(), serde_json::json!({"dtype": format!("{:?}", m.dtype),
                 "shape": m.shape, "byte_offset": m.byte_offset, "byte_length": m.byte_length}))
         }).collect();
         let family = match self.image_family() {
-            cuteafd_loader::media::ImageFamily::Mimo => "mimo_v2",
-            cuteafd_loader::media::ImageFamily::Qwen => "qwen4",
-            cuteafd_loader::media::ImageFamily::GlmFlash => "glm5_flash",
-            cuteafd_loader::media::ImageFamily::Muse => "muse_spark",
-            cuteafd_loader::media::ImageFamily::Mistral => "mistral_large4",
-            cuteafd_loader::media::ImageFamily::Inkling2 => "inkling2",
-            cuteafd_loader::media::ImageFamily::Step5 => "step5",
-            cuteafd_loader::media::ImageFamily::Kimi => "kimi_k3",
-            cuteafd_loader::media::ImageFamily::MiniMax => "minimax_m3",
-            cuteafd_loader::media::ImageFamily::Hy4Flash => "hy4_flash",
-            cuteafd_loader::media::ImageFamily::Hy4 => "hy4",
+            cuteafd_loader_io::media::ImageFamily::Mimo => "mimo_v2",
+            cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
+            cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
+            cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
+            cuteafd_loader_io::media::ImageFamily::Mistral => "mistral_large4",
+            cuteafd_loader_io::media::ImageFamily::Inkling2 => "inkling2",
+            cuteafd_loader_io::media::ImageFamily::Step5 => "step5",
+            cuteafd_loader_io::media::ImageFamily::Kimi => "kimi_k3",
+            cuteafd_loader_io::media::ImageFamily::MiniMax => "minimax_m3",
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash => "hy4_flash",
+            cuteafd_loader_io::media::ImageFamily::Hy4 => "hy4",
         };
-        let numerics = if self.image_family() == cuteafd_loader::media::ImageFamily::Muse {
+        let numerics = if self.image_family() == cuteafd_loader_io::media::ImageFamily::Muse {
             headers.insert("feature_norm_eps".into(), serde_json::json!(self.native.norm_eps.to_bits()));
             2
         } else { 1 };
@@ -442,7 +442,7 @@ impl TowerSpec {
                 "offset":region.offset,"alignment":region.alignment,"bytes":region.bytes.len(),
                 "recipe":region.provenance.recipe,"content_sha256":region.provenance.content_sha256}));
         }
-        cuteafd_loader::media::EncoderId::derive(family, revision, &headers, numerics, sm)
+        cuteafd_loader_io::media::EncoderId::derive(family, revision, &headers, numerics, sm)
     }
 
     /// Bounded host staging chunk size for streaming vision weights onto the
@@ -574,12 +574,12 @@ fn axial_frequency(index: usize, frequencies: usize) -> f32 {
 }
 
 /// Matches the CPU reference's f64 rescale followed by f32 normalize, without FMA.
-pub fn normalization_parameters(config:&cuteafd_loader::media::ProcessorConfig) -> Arc<[f32;768]> {
+pub fn normalization_parameters(config:&cuteafd_loader_io::media::ProcessorConfig) -> Arc<[f32;768]> {
     Arc::new(config.normalization_parameters())
 }
 /// Legacy callers keep their name and byte-identical LUT. PE uses the same
 /// bounded parameter storage, with its declared per-family interpretation.
-pub fn normalization_lut(config:&cuteafd_loader::media::ProcessorConfig) -> Arc<[f32;768]> {
+pub fn normalization_lut(config:&cuteafd_loader_io::media::ProcessorConfig) -> Arc<[f32;768]> {
     normalization_parameters(config)
 }
 
@@ -1316,7 +1316,7 @@ mod tests {
             }
             let config = snapshot.path().join("config.json");
             let mut cfg: serde_json::Value =
-                cuteafd_loader::read_json_file(&config).unwrap();
+                cuteafd_loader_io::read_json_file(&config).unwrap();
             cfg["vision_config"]["patch_size"] = serde_json::json!(14);
             std::fs::write(config, serde_json::to_vec(&cfg).unwrap()).unwrap();
             assert!(TowerSpec::mimo(snapshot.path(), 4096)

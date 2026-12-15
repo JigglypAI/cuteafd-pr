@@ -45,7 +45,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::mimo_v2::MimoAttention;
+use cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention;
 use std::rc::Rc;
 use std::cell::RefCell;
 
@@ -185,7 +185,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             }
             offsets[0] += 8;
             debug_assert_eq!((offsets[0] - draft_offset) as u64,
-                cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
+                cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                     drafter.cfg.layers as u64, drafter.cfg.kv_heads as u64, drafter.cfg.head_dim as u64, drafter.kv_cache)?);
             Some(Rc::new(Allocation::dmabuf_exportable(Device { library: engine.library, id: engine.kv_layer_on(0, 0).1.device_id },
                 engine.rings * 8, Tag::drafter_workspace("mimo/prefix-draft-floors"))?))
@@ -204,7 +204,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         let draft_records = engine.drafter.as_ref().filter(|_| draft_metadata.is_some())
             .map(|drafter| drafter.draft_records());
         let rht128_digest = engine.rht128_digest()?;
-        let identity = engine.kv_cache().prefix_identity(
+        let identity = cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(engine.kv_cache(), 
             &engine.cfg,
             engine.ranks(),
             engine.mtp.as_ref().map(|mtp| mtp.stages.len()),
@@ -266,7 +266,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             arenas, slots: 1, partial: false, lineage: RefCell::new(vec![None; engine.rings]),
             draft_slots: RefCell::new(vec![None; engine.rings]),
             draft_floors: RefCell::new(vec![0; engine.rings]), draft_metadata: None, draft_offset: 0,
-            identity: engine.kv_cache().prefix_identity(&engine.cfg, engine.ranks(), None, None),
+            identity: cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(engine.kv_cache(), &engine.cfg, engine.ranks(), None, None),
             copies: copy_readers(engine)? })
     }
 
@@ -677,7 +677,7 @@ mod rollback_tests {
     #[test]
     fn mtp_with_i8_i4mr_uses_only_unrotated_swa_rings_and_preserves_prefix_schema_and_geometry() {
         use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
-        use cuteafd_loader::families::mimo_v2::{bms::MimoBmsRank, MimoAttention, MimoKvFormats, MimoV2Config};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::bms::MimoBmsRank, families::mimo_v2::MimoAttention, families::mimo_v2::MimoKvFormats, families::mimo_v2::MimoV2Config};
 
         // (a) Source + table-plan check: mtp.rs never reads BMS full KV or rht128 sign tables;
         //     rht128-sign-tables covers ONLY backbone Full layers (0 bytes for SWA / MTP stages).
@@ -690,7 +690,7 @@ mod rollback_tests {
         for forbidden in ["rht128", "v_signs", "k_signs", "MimoBms", "bms_layer"] {
             assert!(!mtp_code.contains(forbidden), "mtp.rs code must not reference {forbidden}");
         }
-        let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
+        let cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config()).unwrap();
         let full_layers = cfg.attention.iter().filter(|&&a| a == MimoAttention::Full).count();
         let plan = MimoBmsRank::rht128_table_plan(&cfg.attention, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr)).unwrap();
         assert_eq!(plan.total_bytes(), full_layers * cuteafd_core::RHT128_SLICE_ALIGN);
@@ -711,7 +711,7 @@ mod rollback_tests {
             &cfg.attention, 1, cfg.full_kv_heads, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4m),
         ).unwrap();
         assert_eq!(unrot_digest, None);
-        let unrot_base = unrot_kv.prefix_identity(&cfg, 1, Some(3), None);
+        let unrot_base = cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(unrot_kv, &cfg, 1, Some(3), None);
         let unrot_id = unrot_base.clone().with_rht128_digest(unrot_digest);
         assert_eq!(unrot_id.to_string(), unrot_base.to_string());
         assert!(!unrot_id.to_string().contains("/rht128="));
@@ -719,7 +719,7 @@ mod rollback_tests {
         let rot_digest = MimoBmsRank::rht128_prefix_digest(
             &cfg.attention, 1, cfg.full_kv_heads, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr),
         ).unwrap().expect("i8:i4mr digest");
-        let rot_base = rot_kv.prefix_identity(&cfg, 1, Some(3), None);
+        let rot_base = cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(rot_kv, &cfg, 1, Some(3), None);
         let rot_id = rot_base.clone().with_rht128_digest(Some(rot_digest));
         let rendered = rot_id.to_string();
         assert!(rendered.starts_with("mimo_swa_rings_mtp_hidden_bf16_v1/"), "schema preserved: {rendered}");
@@ -734,7 +734,7 @@ mod rollback_tests {
         let rot_digest_tp2 = MimoBmsRank::rht128_prefix_digest(
             &cfg.attention, 2, cfg.full_kv_heads / 2, cfg.v_head_dim, Some(GqaBmsKvLayout::I8I4mr),
         ).unwrap().expect("2xRTX i8:i4mr digest");
-        let rot_id_tp2 = rot_kv.prefix_identity(&cfg, 2, Some(3), None).with_rht128_digest(Some(rot_digest_tp2));
+        let rot_id_tp2 = cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(rot_kv, &cfg, 2, Some(3), None).with_rht128_digest(Some(rot_digest_tp2));
         assert_ne!(rot_id, rot_id_tp2);
     }
 }

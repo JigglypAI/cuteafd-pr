@@ -4,10 +4,10 @@ use crate::shared::memory::DeviceAllocation;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, ProgramSpec, Programs, Scalar};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::plan::exlr8::residency::ExpertSet;
+use cuteafd_loader_placement::plan::exlr8::residency::ExpertSet;
 use std::ffi::c_void;
 use cuteafd_ffi::exlr8::KernelFamily;
-use cuteafd_loader::plan::exlr8::ExecutionVariant;
+use cuteafd_loader_placement::plan::exlr8::ExecutionVariant;
 
 const DECODE_CAPACITY: usize = cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS;
 
@@ -151,7 +151,7 @@ impl Workspace {
         unit_limit: usize,
         activations: Exlr8PrefillActivations,
     ) -> Result<Self> {
-        use cuteafd_loader::plan::exlr8::{execution_workspace, ExecutionVariant};
+        use cuteafd_loader_placement::{plan::exlr8::execution_workspace, plan::exlr8::ExecutionVariant};
         let variant = match variant {
             Variant::SharedDecode => ExecutionVariant::SharedDecode,
             Variant::DecodeCompact => ExecutionVariant::DecodeCompact,
@@ -393,11 +393,11 @@ impl<'a> Exlr8Execution<'a> {
     }
     /// Census retained storage and the actual kernel bindings, not forecast records.
     pub fn workspace_receipts(&self, prefix: &str,
-        location: cuteafd_loader::placement::planner::Location, physical_device: i32,
-        lifetime: cuteafd_loader::placement::planner::Lifetime)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        location: cuteafd_loader_placement::placement::planner::Location, physical_device: i32,
+        lifetime: cuteafd_loader_placement::placement::planner::Lifetime)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Allocation, Domain, Receipt, View};
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Domain, placement::planner::Receipt, placement::planner::View};
         ensure!(!prefix.is_empty() && location.domain == Domain::Device,
             "invalid EXLR8 workspace census identity");
         let arena = self.arena.buffer;

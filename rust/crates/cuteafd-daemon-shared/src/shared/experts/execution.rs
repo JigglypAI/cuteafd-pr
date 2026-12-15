@@ -594,7 +594,7 @@ impl<'weights, 'library> ExpertExecution<'weights, 'library> {
         if self._weights.is_nvfp4() { return Ok(()); }
         let geometry = cuteafd_core::expert_geometry();
         let row = self.kernel.info().input_row_bytes()?;
-        let layout = cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry, row.try_into()?)?;
+        let layout = cuteafd_loader_placement::serving_capacity::spark_waves::staging_for_input(extent, geometry, row.try_into()?)?;
         if layout.rows == 0 { return Ok(()); }
         let plane = DeviceAllocation::new(self.library, layout.plane_bytes.try_into()?,
             crate::shared::memory::Tag::workspace("experts/workspace/staged_units"))?;

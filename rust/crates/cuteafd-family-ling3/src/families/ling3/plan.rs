@@ -42,7 +42,7 @@
 //! [`Plan::build`] proves that for the step repeated on one lane and refuses
 //! a plan that does not hold it ([`PlanError::SlotReuse`]).
 use super::layers::Ffn;
-use cuteafd_loader::families::ling3::{cache::mla_owner, Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache::mla_owner, families::ling3::Ling3Config};
 use std::{collections::HashMap, ops::Range};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -389,7 +389,7 @@ fn order(steps: &[Vec<Entry>], spans: &[Range<usize>]) -> Result<(Vec<Chunk>, bo
 mod tests {
     use super::*;
     use crate::shared::peer_split::order::{check, Schedule};
-    use cuteafd_loader::families::ling3::Ling3Attention;
+    use cuteafd_loader_ling3::families::ling3::Ling3Attention;
 
     fn config() -> Ling3Config { super::super::options::tests::config() }
 
@@ -546,6 +546,6 @@ mod tests {
         let error = plan.check_reuse().unwrap_err();
         assert!(matches!(error, PlanError::SlotReuse { rank: 1, slot: Slot::Ffn, .. }), "{error}");
         assert_eq!((Slot::Attention.index(0), Slot::Ffn.index(0), Slot::Attention.index(3)), (0, 1, 6));
-        assert_eq!(SLOTS as u64, cuteafd_loader::families::ling3::workspace::PEER_SLOTS_PER_LANE);
+        assert_eq!(SLOTS as u64, cuteafd_loader_ling3::families::ling3::workspace::PEER_SLOTS_PER_LANE);
     }
 }

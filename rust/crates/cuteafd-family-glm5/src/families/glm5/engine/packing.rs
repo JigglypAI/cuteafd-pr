@@ -156,7 +156,7 @@ fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item =
         family: "glm", split_family: split.then_some("glm2") };
     let required = names.into_iter().filter(|name| {
         (selected.contains(name)
-            || cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, split))
+            || cuteafd_loader_glm5::families::glm5::DensePrograms::Trellis.stage(name, split))
             && !name.ends_with("_m64") && !name.ends_with("_m128") && !name.contains("_decode_") && !name.ends_with("_live")
     }).collect::<Vec<_>>();
     let mut inventory = Vec::new();
@@ -259,7 +259,7 @@ mod tests {
     use super::*;
 
     fn glm_cfg() -> GlmDsaConfig {
-        GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).expect("GLM 5.3 test config")
+        GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config()).expect("GLM 5.3 test config")
     }
 
     /// Every `ml4_*` program of a real Mistral Large 4 manifest (a #419 BMS slot's), under each

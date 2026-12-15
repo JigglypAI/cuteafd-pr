@@ -2,7 +2,7 @@
 use crate::shared::memory::{device::{Device, DeviceOwner}, HostAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
-use cuteafd_loader::{OfficialV41Catalog, V41Exl3TensorSlice};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41Exl3TensorSlice};
 use crate::shared::memory::Tag;
 
 pub struct Projection {

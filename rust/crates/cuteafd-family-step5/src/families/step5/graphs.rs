@@ -4,7 +4,7 @@ use crate::shared::{decode_graph::{device::{self, Basis, Cycle, Preference, Site
     GraphOwner}, memory::device::Stream};
 use anyhow::Result;
 use std::{cell::{Cell, RefCell}, collections::HashSet};
-use cuteafd_loader::serving_capacity::step5_graphs::{self, Step5GraphLayout};
+use cuteafd_loader_step5::{serving_capacity::step5_graphs, serving_capacity::step5_graphs::Step5GraphLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Section { Projection, Attention, Dense, Frontend }
@@ -281,7 +281,7 @@ mod tests {
     }
     #[test]
     fn untraced_zero_reserve_runs_every_section_eagerly_without_capture() {
-        let policy = cuteafd_loader::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
+        let policy = cuteafd_loader_placement::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
         assert_eq!(policy.bytes, 0);
         let mut bank: GraphBank<Key, ()> = GraphBank::with_family("step5");
         bank.attach_device_for_test(-1639, policy.bytes, Site {

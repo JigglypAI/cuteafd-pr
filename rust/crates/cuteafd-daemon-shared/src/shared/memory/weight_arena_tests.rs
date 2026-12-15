@@ -1,8 +1,5 @@
 use super::*;
-use cuteafd_loader::push_load::{
-    builder::{Builder, Destination},
-    plan::{Entry, Pattern, RunWalk},
-};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, push_load::plan::Entry, push_load::plan::Pattern, push_load::plan::RunWalk};
 use std::collections::{BTreeMap, VecDeque};
 
 #[test]
@@ -16,7 +13,7 @@ fn static_weight_views_retain_backing_and_match_tensor_checksums() -> Result<()>
     fixture.strict_device_free(&library, true)?;
     let device = Device { library: &library, id: 1 };
     let tensors = [("payload".to_string(), vec![3u8; 513]), ("scales".into(), vec![17u8; 258])];
-    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/core/1",
+    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/core/1",
         tensors.iter().map(|(name, data)| (name.clone(), data.len())))?;
     let arena = DeviceWeightArena::new(device, layout, crate::shared::memory::TEST_ARENA)?;
     assert_eq!(arena.layout().padding_bytes(), 255);
@@ -54,14 +51,14 @@ fn static_weight_views_retain_backing_and_match_tensor_checksums() -> Result<()>
 
 #[test]
 fn static_weight_receipts_share_one_backing_across_inventories() -> Result<()> {
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::PhaseOrder};
     use cuteafd_core::memory_layout::Category;
     use super::super::receipts::{Census, Inventory};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.strict_device_free(&library, true)?;
     let device = Device { library: &library, id: 1 };
-    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/core/1",
+    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/core/1",
         [("first".into(), 257), ("second".into(), 2)])?;
     let arena = DeviceWeightArena::new(device, layout, crate::shared::memory::TEST_ARENA)?;
     let first = arena.view("first", 257)?;
@@ -101,7 +98,7 @@ fn static_weight_partial_load_and_failed_drain_keep_owner_contract() -> Result<(
         fixture.strict_device_free(&library, true)?;
         let device = Device { library: &library, id: 1 };
         let load = || -> Result<()> {
-            let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/core/1",
+            let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/core/1",
                 [("first".into(), 257), ("second".into(), 2)])?;
             let arena = DeviceWeightArena::new(device, layout, crate::shared::memory::TEST_ARENA)?;
             let first = arena.view("first", 257)?;
@@ -189,7 +186,7 @@ fn full_exl3_plan(variable: &str) -> Result<()> {
         let residencies = (shape.first_layer..shape.layers)
             .map(|layer| {
                 catalog.exl3().unwrap().balanced_residency(
-                    cuteafd_loader::V41Exl3Layer::Backbone(layer),
+                    cuteafd_loader_placement::V41Exl3Layer::Backbone(layer),
                     6,
                     rank,
                 )
@@ -225,7 +222,7 @@ fn full_exl3_plan(variable: &str) -> Result<()> {
 /// Deliver a rank's plan from six then eight interleaved sources in file
 /// order plus one whole-file replay; returns the peak coverage intervals.
 pub fn simulate(
-    plan: &cuteafd_loader::push_load::builder::CheckedPlan,
+    plan: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
     rank: usize,
     label: &str,
 ) -> Result<usize> {
@@ -271,7 +268,7 @@ fn real_v41_full_plan_interleaved_sources_and_file_replay() -> Result<()> {
         return Ok(());
     };
     let snapshot = std::path::PathBuf::from(snapshot);
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     let shape = catalog.routed_experts();
     for rank in 0..6 {
         let mut sizes = vec![0; 6];
@@ -281,7 +278,7 @@ fn real_v41_full_plan_interleaved_sources_and_file_replay() -> Result<()> {
         for layer in shape.first_layer..shape.layers {
             for expert in 0..shape.experts {
                 let staging =
-                    catalog.expert_staging(cuteafd_loader::V41ExpertSelection::BackboneTp {
+                    catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::BackboneTp {
                         layer,
                         expert,
                         world: 6,
@@ -314,7 +311,7 @@ fn real_v41_full_plan_interleaved_sources_and_file_replay() -> Result<()> {
 
 #[test]
 fn v41_workspace_components_allocate_once_and_retain_independent_generations() -> Result<()> {
-    use cuteafd_loader::serving_capacity::v41_workspace;
+    use cuteafd_loader_deepseek::serving_capacity::v41_workspace;
     use cuteafd_core::memory_layout::ArenaTag;
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -358,7 +355,7 @@ fn arena_views_inherit_one_backing_tag() -> Result<()> {
     let library = fixture.load()?;
     fixture.configure_memory(&library, 1, 1 << 20)?;
     let device = Device { library: &library, id: 0 };
-    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/kv-arena/0",
+    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/kv-arena/0",
         [("pages".to_string(), 4096), ("index".to_string(), 512)])?;
     let audit = memory_ledger::AllocationAudit::begin();
     let start = audit.checkpoint();
@@ -378,7 +375,7 @@ fn arena_views_inherit_one_backing_tag() -> Result<()> {
         assert_eq!(view.tag().unwrap().kind, MemoryKind::Kv);
     }
     // A weight arena view ignores the standalone tag a caller passes.
-    let weights = DeviceWeightArena::new(device, cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+    let weights = DeviceWeightArena::new(device, cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
         "test/weight-arena/0", [("w".to_string(), 256)])?, ArenaTag::weights("test/weight-arena"))?;
     let view = weight_allocation(device, Some(&weights), "w", 256, ArenaTag::drafter_weights("test/elsewhere"))?;
     assert_eq!(view.tag(), Some(memory_ledger::Tag::weights("test/weight-arena")));

@@ -8,8 +8,8 @@ use super::{
 };
 use crate::shared::prefill_pipeline::{run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_loader::families::inkling2::execution::UnitMetadata;
-use cuteafd_loader::families::inkling2_mini::{Inkling2MiniConfig, LoopVisit};
+use cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata;
+use cuteafd_loader_inkling2::{families::inkling2_mini::Inkling2MiniConfig, families::inkling2_mini::LoopVisit};
 
 pub trait UnitIo<'a> {
     fn begin(
@@ -784,7 +784,7 @@ mod tests {
     use super::*;
     use crate::shared::memory::device::{Device, Stream};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::inkling2_mini::{execution::{MiniCacheLayout, MiniUnitLayout}};
+    use cuteafd_loader_inkling2::{families::inkling2_mini::execution::MiniCacheLayout, families::inkling2_mini::execution::MiniUnitLayout};
     use cuteafd_core::GqaRowServingLayout;
     use std::rc::Rc;
 
@@ -1111,11 +1111,11 @@ mod tests {
         )?;
         owner.decode_attention = true;
         let mut uploads = owner.uploads(&cfg, 2)?;
-        let policy = cuteafd_loader::serving_capacity::inkling2_mini_graphs::policy(
+        let policy = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::policy(
             0,
-            cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
+            cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
                 2,
-                cuteafd_loader::families::inkling2_mini::execution::DECODE_ROWS,
+                cuteafd_loader_inkling2::families::inkling2_mini::execution::DECODE_ROWS,
                 true,
             ),
             true,

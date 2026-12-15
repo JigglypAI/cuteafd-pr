@@ -42,13 +42,13 @@ pub struct RowMarkers {
 
 #[derive(Clone, Copy)]
 pub enum ImageMarkers {
-    Bounded(cuteafd_loader::media::SpanExpander),
+    Bounded(cuteafd_loader_io::media::SpanExpander),
     Rows(RowMarkers),
 }
 
 /// Bind explicit probe ids to prepared image identities and checkpoint marker positions.
 pub fn image_spans(spec: &cuteafd_api::openai::probe::ProbeSpec, tokens: &[u32],
-    images: &[cuteafd_loader::media::PreparedImage], markers: ImageMarkers, max_context: usize)
+    images: &[cuteafd_loader_io::media::PreparedImage], markers: ImageMarkers, max_context: usize)
     -> Result<Vec<cuteafd_core::MediaSpan>> {
     use cuteafd_core::media::ImageTokenGeometry;
     let (vocabulary, placeholder, reserved, geometry) = match markers {
@@ -143,7 +143,7 @@ pub fn graph_capture_stats(stats: &mut serde_json::Value) {
     stats["totals"] = crate::shared::console::totals::snapshot();
     static PREVIOUS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
     let mut previous = PREVIOUS.lock().unwrap_or_else(|p| p.into_inner());
-    let tables = cuteafd_loader::mapped_table_stats_with_intervals();
+    let tables = cuteafd_loader_io::mapped_table_stats_with_intervals();
     if !tables.is_empty() { stats["mapped_tables"] = serde_json::json!(tables); }
     stats["graph_cache"] = serde_json::json!(crate::shared::decode_graph::device::snapshots());
     stats["decode_graph_buckets"] = serde_json::json!(crate::shared::decode_graph::bucket_resolution());
@@ -242,11 +242,11 @@ mod graph_stats_tests {
 mod image_span_tests {
     use super::*;
     use cuteafd_api::openai::probe::{ProbeImageUrl, ProbeMedia, ProbeSpec};
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage, SpanExpander};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage, media::SpanExpander};
 
     #[test]
     fn row_marker_fixture_rebinds_encoder_but_not_prepared_bytes() {
-        use cuteafd_loader::media::{EncoderId, PreprocessId};
+        use cuteafd_loader_io::{media::EncoderId, media::PreprocessId};
         use cuteafd_api::openai::probe::ProbeImageIdentity;
         let grid = ImageGrid { t: 1, h: 4, w: 4 };
         let processor = PreprocessId([2; 32]);
@@ -273,7 +273,7 @@ mod image_span_tests {
         let bounded = ImageMarkers::Bounded(SpanExpander { placeholder: 5, start: 4, end: 6, vocabulary: 32 });
         for (markers, tokens, start, len) in [(bounded, vec![1, 4, 5, 5, 5, 5, 6, 2], 2, 4),
             (rows, vec![1, 5, 5, 4, 5, 5, 6, 2], 1, 6)] {
-            let image = PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
+            let image = PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
                 rgb8: Arc::from([]), pixels:cuteafd_core::media::ImagePixels::full(56,56), tokens: len };
             let mut spec = ProbeSpec { prompt_ids: Some(tokens.clone()), media: vec![ProbeMedia { start, len,
                 kind: "image".into(), key: "07".repeat(32), grid: [1, 4, 4], identity: None, input_key: None, fixture: None,

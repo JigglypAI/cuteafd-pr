@@ -4,7 +4,7 @@ use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{ffi::c_void, rc::Rc};
 use crate::shared::memory::Tag;
 

@@ -6,7 +6,7 @@ use crate::shared::{distributed_head::Handoff, memory::{HostAllocation, Tag, dev
     peer_split::PeerExchange};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::dspark::{DraftWindow, MEMBERS, WIDTH}};
-use cuteafd_loader::families::ernie55_flash::{fit::{DraftRank, DRAFT_EXPERT_ROWS as ROWS, WAVE_INPUT_BYTES}, execution::PairTransportAdmission};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::DraftRank, families::ernie55_flash::fit::DRAFT_EXPERT_ROWS as ROWS, families::ernie55_flash::fit::WAVE_INPUT_BYTES, families::ernie55_flash::execution::PairTransportAdmission};
 
 /// ERNIE 5.5 Flash vocabulary: target embedding rows and dSpark head rows.
 const VOCAB: usize = 201216;
@@ -59,7 +59,7 @@ pub(super) struct WaveIo<'a> {
 }
 impl<'a> WaveIo<'a> {
     pub fn new(device: Device<'a>, rank: usize, admitted: &DraftRank) -> Result<Self> {
-        ensure!(admitted.wave_pinned == cuteafd_loader::families::ernie55_flash::fit::wave_pinned(rank),
+        ensure!(admitted.wave_pinned == cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::wave_pinned(rank),
             "ERNIE wave pinned admission differs");
         let host = device.run(|| HostAllocation::new(device.library, admitted.wave_pinned, Tag::staging("ernie55_flash/dspark-wave")))?;
         let upload_fence = super::UploadFence::new(device)?;
@@ -295,8 +295,7 @@ pub(super) mod tests {
     fn ernie_wave_io_uploads_fences_and_collects_active_member_slices() -> Result<()> {
         use crate::shared::memory::device::Allocation;
         use cuteafd_ffi::ernie55_flash::draft_head::HeadShard;
-        use cuteafd_loader::families::ernie55_flash::fit::{DraftRank, draft_context_arena,
-            draft_ring_arena, draft_stage_arena, proposal_arena, wave_pinned};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::DraftRank, families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena, families::ernie55_flash::fit::draft_stage_arena, families::ernie55_flash::fit::proposal_arena, families::ernie55_flash::fit::wave_pinned};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -364,5 +363,5 @@ pub(super) mod tests {
             "WaveIo::collect must use BlockingWait instead of stream.drain()");
         Ok(())
     }
-    use cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig as ErnieConfig;
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig as ErnieConfig;
 }

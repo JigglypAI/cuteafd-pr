@@ -32,7 +32,7 @@ pub fn report(failed: bool) -> Report {
         speculator: Some("dSpark (≤5 drafts)".into()),
         layout: Some("1 RTX · experts TP4 over 4 Sparks".into()),
         // The V4.1 Engram tables served as classic demand-paged mmap (#809).
-        mapped_placement: Some(cuteafd_loader::formats::mapped_preload::MappedPlacement::resolve(2, 0, 0, 0, 0)),
+        mapped_placement: Some(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(2, 0, 0, 0, 0)),
         settings: vec![setting("dspark", "true", Some("false"), "cli"), setting("concurrency", "16", Some("16"), "cli"),
             setting("prefill-batch-tokens", "4096", Some("2048"), "cli"),
             setting("engram-placement", "local", Some("auto"), "resolved"),
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn engram_style_is_the_resolved_runtime_placement_on_the_capacity_line() {
-        use cuteafd_loader::formats::mapped_preload::MappedPlacement;
+        use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
         let (scales, tables) = (6u64 << 30, 200u64 << 30);
         let local = |placement: MappedPlacement| {
             let mut report = super::report(false);

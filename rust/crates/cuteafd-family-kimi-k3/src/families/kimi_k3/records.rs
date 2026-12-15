@@ -13,7 +13,7 @@
 use super::*;
 use crate::shared::dense_trellis::{CoreWeightLayout, CoreWeights};
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, TRANSFORM_BYTES};
-use cuteafd_loader::plan::Checkpoint;
+use cuteafd_loader_placement::plan::Checkpoint;
 use crate::shared::memory::weight_arena::DeviceWeightArena;
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -48,7 +48,7 @@ fn rect(checkpoint: &Checkpoint, name: &str, rows: Option<std::ops::Range<usize>
         row_bytes, rows, cols })
 }
 
-fn meta<'c>(checkpoint: &'c Checkpoint, name: &str) -> Result<&'c cuteafd_loader::SafetensorsTensorMetadata> {
+fn meta<'c>(checkpoint: &'c Checkpoint, name: &str) -> Result<&'c cuteafd_loader_io::SafetensorsTensorMetadata> {
     let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name))
         .map_err(|_| anyhow::anyhow!("Kimi coordinator checkpoint lacks {name}"))?;
     Ok(&checkpoint.tensors[at].meta)
@@ -76,7 +76,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
     fn scoped(&self, prefix: String, devices: &[Device<'a>], tensors: Vec<Vec<(String, usize)>>) -> Result<Self> {
         let arenas = if self.arenas.is_empty() {
             devices.iter().zip(tensors).map(|(&device, tensors)| {
-                let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+                let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
                     format!("kimi/{prefix}/{}", device.id), tensors)?;
                 Ok((device.id, DeviceWeightArena::new(device, layout, ArenaTag::weights("kimi/coordinator"))?))
             }).collect::<Result<BTreeMap<_, _>>>()?.into()
@@ -220,13 +220,13 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
             "Kimi recorded load streams differ from physical owners");
         let cfg = self.cfg;
         let mode = if ranks == 1 {
-            LayerMode::Whole { gpu: 0, ffn: cuteafd_loader::placement::FfnMode::Owner }
+            LayerMode::Whole { gpu: 0, ffn: cuteafd_loader_placement::placement::FfnMode::Owner }
         } else if layouts.iter().all(|layout| layout.attention == AttentionShare::Split) {
             LayerMode::HeadSplit
         } else {
             let owner = layouts.iter().position(|layout| layout.attention == AttentionShare::Whole)
                 .context("Kimi recorded layer lacks whole attention owner")?;
-            LayerMode::Whole { gpu: owner as u8, ffn: cuteafd_loader::placement::FfnMode::Split }
+            LayerMode::Whole { gpu: owner as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Split }
         };
         ensure!(LayerLayout::ranks_with_core(cfg, layer, mode, self.core, ranks)? == layouts,
             "Kimi recorded layers differ from admitted geometry");
@@ -282,7 +282,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
             }
         }
         if !cfg.dense[layer] {
-            let owner = cuteafd_loader::families::kimi_k3::weight_layout::routed_owner_for(cfg, layer, ranks)?;
+            let owner = cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::routed_owner_for(cfg, layer, ranks)?;
             let device = devices[owner];
             let root = format!("{base}.block_sparse_moe");
             if layouts[owner].core.contains_key("latent.down") || layouts[owner].native.contains_key("latent.down") {
@@ -328,7 +328,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
     /// `kimi/coordinator/{rank}` (zero repack, zero BF16 expansion), verifying
     /// every owned unit's `xxh64` checksum before landing.
     fn shared_k2(&self, device: Device<'a>, layer: usize,
-        layout: &cuteafd_loader::plan::exlr8::v4::SharedPmulK2Layout) -> Result<SharedPmulK2Weights<'a>> {
+        layout: &cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout) -> Result<SharedPmulK2Weights<'a>> {
         let pmul_layer = self.checkpoint.view.as_ref()
             .context("Kimi shared K2 loading requires immutable selected CheckpointView")?
             .pmul1x_catalog()?
@@ -346,14 +346,14 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
         };
         let slice_packed = |proj: &str| -> Result<Rect> {
             let name = format!("{ns}.shared.trellis.{proj}.pmul1x-f16");
-            let total = usize::try_from(cuteafd_loader::plan::exlr8::v4::SHARED_PROJECTION_BYTES)?;
+            let total = usize::try_from(cuteafd_loader_placement::plan::exlr8::v4::SHARED_PROJECTION_BYTES)?;
             let start = layout.rank * packed_bytes;
             slice_1d(&name, DType::U8, &[total], start..start + packed_bytes)
         };
         let slice_channel = |leaf: &str| -> Result<Rect> {
             let name = format!("{ns}.shared.k2.{leaf}");
             let start = layout.rank * channel_bytes;
-            slice_1d(&name, DType::F16, &[1, cuteafd_loader::plan::exlr8::v4::SHARED_INTERMEDIATE], start..start + channel_bytes)
+            slice_1d(&name, DType::F16, &[1, cuteafd_loader_placement::plan::exlr8::v4::SHARED_INTERMEDIATE], start..start + channel_bytes)
         };
         let whole_block = |leaf: &str| -> Result<Rect> {
             let name = format!("{ns}.shared.k2.{leaf}");
@@ -392,7 +392,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
     }
 
     fn native(&self, device: Device<'a>, name: &str,
-        layout: &cuteafd_loader::formats::native_attention::NativeLayout)
+        layout: &cuteafd_loader_placement::formats::native_attention::NativeLayout)
         -> Result<crate::shared::native_attention::NativeAttentionWeights<'a>> {
         use crate::shared::native_attention::{attention_records, AttentionRecord, NativeAttentionWeights};
         use crate::shared::memory::DeviceAllocation;
@@ -404,7 +404,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
                 self.allocate(device, &format!("{name}.scales"), usize::try_from(bytes)?)?))).transpose()?,
         )))?;
         let records = attention_records(&self.checkpoint.snapshot, &selected, self.checkpoint.projection_view(&layout.stem),
-            layout, cuteafd_loader::families::kimi_k3::core::fp8_role(&layout.stem), crate::shared::fp8_linear::Fp8Scales::Amax,
+            layout, cuteafd_loader_kimi_k3::families::kimi_k3::core::fp8_role(&layout.stem), crate::shared::fp8_linear::Fp8Scales::Amax,
             values.buffer, scales.as_ref().map(|scales| scales.buffer))?;
         let stream = self.streams.iter().find(|(id, _)| *id == device.id).context("Kimi native load stream")?.1;
         let admitted = self.core.native_mount_load(self.streams.len())?;
@@ -444,9 +444,9 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
 
     /// A KDA operand from the shared plan: pieces land unchanged; A_log's
     /// raw vector is staged whole, checked, and its active heads uploaded.
-    fn kda_operand(&self, devices: &[Device<'a>], layer: usize, key: &str, operand: cuteafd_loader::kda::KdaOperand)
+    fn kda_operand(&self, devices: &[Device<'a>], layer: usize, key: &str, operand: cuteafd_loader_placement::kda::KdaOperand)
         -> Result<Vec<Allocation<'a>>> {
-        use cuteafd_loader::kda::{KdaError, KdaRole};
+        use cuteafd_loader_placement::{kda::KdaError, kda::KdaRole};
         let name = |role: KdaRole| kda::tensor_name(layer, role).context("Kimi KDA role absent");
         let plan = kda::geometry(self.cfg).plan(operand, devices.len(), |role| {
             let tensor = meta(self.checkpoint, &name(role).map_err(|e| KdaError::Source(e.to_string()))?)
@@ -487,7 +487,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
     fn kda(&self, devices: &[Device<'a>], layer: usize, layouts: &[LayerLayout],
         ops: &mut [BTreeMap<&'static str, Allocation<'a>>], core: &mut [BTreeMap<&'static str, CoreWeights<'a>>])
         -> Result<()> {
-        use cuteafd_loader::kda::KdaOperand;
+        use cuteafd_loader_placement::kda::KdaOperand;
         let ranks = devices.len();
         let fused = layouts[0].operands.contains_key("kda.input");
         for (operand, name) in [(KdaOperand::WIn, "kda.input"), (KdaOperand::WFg, "kda.forget"),
@@ -534,7 +534,7 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
         let (heads, nope, v, lat) = (cfg.heads, cfg.qk_nope_dim, cfg.v_head_dim, cfg.kv_lora_rank);
         let local = heads / owners.len();
         if cfg.dsa.is_some() {
-            use cuteafd_loader::families::kimi_k3::dsa::IndexerOperand;
+            use cuteafd_loader_kimi_k3::families::kimi_k3::dsa::IndexerOperand;
             for operand in [IndexerOperand::Query, IndexerOperand::Norm, IndexerOperand::Bias] {
                 let (name, shape) = operand.specification(cfg, layer)?;
                 for &owner in &owners {
@@ -661,9 +661,8 @@ impl LayerLayout {
 mod native_record_tests {
     use super::*;
     use crate::shared::native_attention::{attention_records, AttentionRecord};
-    use cuteafd_loader::{formats::{native_attention::{NativeLayout, NativeProjection}, trellis_core::CoreSplit},
-        plan::checkpoint::{CoreView, CheckpointTensor, ProjectionStorage, SelectedProjection},
-        SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::native_attention::NativeProjection, formats::trellis_core::CoreSplit, plan::checkpoint::CoreView, plan::checkpoint::CheckpointTensor, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
 
     #[test]
     fn native_mount_estimate_covers_actual_qb_and_o_records() -> Result<()> {
@@ -689,8 +688,8 @@ mod native_record_tests {
                         bytes: local[0] / 128 * (local[1] / 128) * 4, ..Default::default() });
                     let mode = if fp8 { CoreView::Fp8Compact } else { CoreView::Original };
                     let records = attention_records(std::path::Path::new("/not-opened"), &selected, mode,
-                        &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, scales)?;
-                    let mut actual = cuteafd_loader::shared::dense_read::MountLoad::default();
+                        &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, scales)?;
+                    let mut actual = cuteafd_loader_placement::shared::dense_read::MountLoad::default();
                     for record in records {
                         actual.merge(match record {
                             AttentionRecord::Operand(record) => record.mount_load()?,

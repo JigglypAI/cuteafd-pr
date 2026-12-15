@@ -17,8 +17,8 @@ use cuteafd_engine::{
     media::{EncodeJob, EmbeddingCache, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
 };
-use cuteafd_loader::families::hy4_common::PAGE_ROWS;
-use cuteafd_loader::formats::mapped_table::ReadPriority;
+use cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS;
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -138,7 +138,7 @@ pub struct Hy4Backend<'a> {
     profile: RefCell<[f64; 2]>,
     pending: RefCell<Option<Vec<(usize, usize, Vec<u32>)>>>,
     /// Bundled 40-layer ViT contract when vision is enabled (None: VISION=off).
-    vision: Option<cuteafd_loader::families::hy4_flash::vision::VisionContract>,
+    vision: Option<cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract>,
     config: serde_json::Value,
     /// A BMS launch's seal launch, shared with the engine's prefill (RFC #402).
     bms: Option<std::rc::Rc<crate::families::hy4_common::bms::BmsRanks<'a>>>,
@@ -153,9 +153,9 @@ impl<'a> Hy4Backend<'a> {
         snapshot: &Path,
         vision: bool,
     ) -> Result<Self> {
-        let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let vision = vision
-            .then(|| cuteafd_loader::families::hy4::vision::vision_contract(&config))
+            .then(|| cuteafd_loader_io::media::vision_contracts::hy4::vision_contract(&config))
             .transpose()?;
         let library = engine.library();
         let family = engine.prefix()?;
@@ -282,7 +282,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
     type Placement = Hy4Placement;
     type Draft = Draft;
     type History = usize;
-    type Coordinates = Arc<cuteafd_loader::families::hy4::vision::RopePositions>;
+    type Coordinates = Arc<cuteafd_loader_io::media::vision_contracts::hy4::RopePositions>;
     type Encoder = crate::shared::qwen::Encoder;
     type Meta = ();
     type Prefix = Hy4Prefix<'a>;
@@ -391,7 +391,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
                 media,
                 cache,
                 snapshot,
-                cuteafd_loader::media::ImageFamily::Hy4,
+                cuteafd_loader_io::media::ImageFamily::Hy4,
             )?;
         }
         Ok(())
@@ -843,8 +843,8 @@ mod tests {
     /// three serial calls of [1408, 1344], [1408, 1344], [2688] (#2550).
     #[test]
     fn scheduler_geometry_hands_prefill_the_full_wave_span() -> Result<()> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan};
-        let shape = prefill_shape(4, cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::hy4::HY4),
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
+        let shape = prefill_shape(4, cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_hy4::plan::families::hy4::HY4),
             PrefillOverrides::default())?;
         assert_eq!(shape, PrefillPlan { unit_rows: 2752, waves: 3, span_rows: 8256 });
         let (unit_rows, waves) = (shape.unit_rows as usize, shape.waves as usize);
@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn decode_verify_retains_complete_multi_tile_logits_for_65_and_128() -> Result<()> {
         use crate::families::hy4_common::{head_tile_plan, ContiguousLogits};
-        use cuteafd_loader::families::hy4::execution::{head_logits_rows, HEAD_TILE_ROWS};
+        use cuteafd_loader_hy4::{families::hy4::execution::head_logits_rows, families::hy4::execution::HEAD_TILE_ROWS};
 
         // End-to-end multi-tile verify accumulation matches HeadMode::Contiguous + ContiguousLogits.
         let vocab = 32usize;

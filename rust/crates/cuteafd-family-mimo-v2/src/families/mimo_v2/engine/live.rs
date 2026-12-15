@@ -186,7 +186,7 @@ impl MimoEngine<'_> {
     /// geometry, a non-resident layer, a missing `*_live` program or ABI symbol,
     /// or a route threshold off the ladder. An unbound launch resolves as `off`.
     pub fn resolve_buckets(&mut self,
-        policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<()> {
+        policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> Result<()> {
         if self.bucket_mode != DecodeGraphBuckets::Off {
             tracing::info!(family = self.family, mode = ?self.bucket_mode, bound = self.bucketed,
                 "MiMo decode graph buckets requested");
@@ -206,7 +206,7 @@ impl MimoEngine<'_> {
 
     /// This placed engine's [`LiveFacts`]: the reserve the graph cache attached
     /// with, and exactly the twins and live ABI its layers launch.
-    fn live_facts(&self, policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> LiveFacts {
+    fn live_facts(&self, policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> LiveFacts {
         let mut ineligible = Vec::new();
         if self.family != "mimop" {
             ineligible.push("only the MiMo V2.6 Pro geometry exports live programs".to_string());
@@ -426,7 +426,7 @@ mod tests {
     /// only an explicit `on` fails closed.
     #[test]
     fn auto_resolves_on_only_when_complete_and_never_fails_where_off_starts() -> Result<()> {
-        use cuteafd_loader::placement::graph_reserve::disabled;
+        use cuteafd_loader_placement::placement::graph_reserve::disabled;
         assert!(QUALIFIED);
         assert_eq!(effective_mode(DecodeGraphBuckets::Auto), DecodeGraphBuckets::Auto);
         let nothing_missing = |_: &LiveFacts| Vec::new();
@@ -567,7 +567,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&json!({"programs": entries}))?)?;
         let programs = library.programs()?.with_manifest(&path)?;
         let stream = Stream::new(Device { library: &library, id: 5 })?;
-        let mut cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config())?;
+        let mut cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config())?;
         cfg.layers = 0;
         cfg.attention.clear();
         cfg.dense.clear();
@@ -646,7 +646,7 @@ mod tests {
     /// qualified: `auto` falls back without probing, `on` fails closed naming the reason.
     #[test]
     fn wide_capacity_ladder_twins_and_exact_row_policy() -> Result<()> {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
         let wide = MimoDecodeCapacity::M128;
         let ladder = zero_waste_row_buckets(wide.rows());
         check_thresholds(ladder, wide)?;

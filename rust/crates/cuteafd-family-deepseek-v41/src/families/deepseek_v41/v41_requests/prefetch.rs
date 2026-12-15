@@ -5,8 +5,8 @@
 /// A wave that must be cancelled (its queued I/O drained) before it drops.
 pub trait CancelWave { fn cancel(&mut self); }
 
-impl CancelWave for cuteafd_loader::EngramWave {
-    fn cancel(&mut self) { cuteafd_loader::EngramWave::cancel(self) }
+impl CancelWave for cuteafd_loader_placement::EngramWave {
+    fn cancel(&mut self) { cuteafd_loader_placement::EngramWave::cancel(self) }
 }
 
 /// What a prefetched wave was prepared for: the request, its reserved

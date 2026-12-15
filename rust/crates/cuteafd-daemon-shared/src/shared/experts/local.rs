@@ -140,7 +140,7 @@ impl<'a> LocalExpertWave<'a> {
             Ok::<_, anyhow::Error>(largest.max(usize::try_from(info.scratch_bytes)?))
         })?;
         Ok(usize::try_from(
-            cuteafd_loader::placement::families::deepseek_v41::NativeWorkspace {
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::NativeWorkspace {
                 scratch_bytes: arena as u64,
                 kernel_intermediate: 0,
             }
@@ -288,7 +288,7 @@ impl<'a> LocalExpertWave<'a> {
         );
         for (layer, weight) in weights.iter().enumerate() {
             ensure!(
-                matches!(weight.layout.layer, cuteafd_loader::V41Exl3Layer::Backbone(index) if index == layer)
+                matches!(weight.layout.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(index) if index == layer)
                     && weight.layout.world == 1
                     && weight.layout.rank == 0,
                 "local EXL3 layer ownership differs"

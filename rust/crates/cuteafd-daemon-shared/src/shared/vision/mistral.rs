@@ -14,17 +14,17 @@
 //! `tok_embeddings`) into those positions, so the injected span is exactly
 //! what the LM's embedding gather would produce for the marker tokens.
 use super::{ReadTransform,ConstantRegion, Result, TensorRead, TowerSpec, VisionError};
-pub use cuteafd_loader::families::mistral_large4::vision::*;
+pub use cuteafd_loader_glm5::families::mistral_large4::vision::*;
 use cuteafd_core::DType;
 use cuteafd_ffi::vision::{VisionBlock, VisionSpec, NO_VISION_OFFSET};
-use cuteafd_loader::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
 
 fn catalog(snapshot: &Path) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
-    let index: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("consolidated.safetensors.index.json"))?;
+    let index: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("consolidated.safetensors.index.json"))?;
     let map = index["weight_map"].as_object()
         .ok_or_else(|| VisionError::Unsupported("consolidated weight_map absent".into()))?;
     let wanted = |name: &str| ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.",
@@ -54,7 +54,7 @@ fn catalog(snapshot: &Path) -> Result<BTreeMap<String, (PathBuf, SafetensorsTens
 
 impl TowerSpec {
     pub fn mistral_large4(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         validate(&config, max_tokens).map_err(VisionError::Unsupported)?;
         let markers = Markers::from_snapshot(snapshot).map_err(VisionError::Unsupported)?;
         let tensors = catalog(snapshot)?;
@@ -188,7 +188,7 @@ mod tests {
             assert_eq!(at("attention.wv"), block.qkv + 2 * 2048 * 2048 * 2);
             assert_eq!(at("feed_forward.w3"), block.gate_up + 6144 * 2048 * 2);
         }
-        assert_eq!(spec.image_family(), cuteafd_loader::media::ImageFamily::Mistral);
+        assert_eq!(spec.image_family(), cuteafd_loader_io::media::ImageFamily::Mistral);
     }
 
     /// The planner's tower scratch (`mistral_scratch_bytes`) is the native
@@ -205,6 +205,6 @@ mod tests {
         let ledger = cuteafd_ffi::vision::NativeVision::required(&library, &spec.native).unwrap();
         assert_eq!(ledger.weights, resident_weight_bytes());
         assert_eq!(ledger.scratch + ledger.blas_workspace,
-            cuteafd_loader::plan::layout::mistral_scratch_bytes(MAX_MERGED_TOKENS as u64));
+            cuteafd_loader_plan::plan::layout::mistral_scratch_bytes(MAX_MERGED_TOKENS as u64));
     }
 }

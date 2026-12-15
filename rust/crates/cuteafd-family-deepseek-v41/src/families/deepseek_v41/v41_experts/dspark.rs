@@ -31,7 +31,7 @@ use crate::families::deepseek_v41::v41_dspark_cache::DsparkWindow;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
 use cuteafd_core::memory_layout::ArenaTag;
 mod expert_backend;
@@ -238,7 +238,7 @@ impl<'library> DsparkWeights<'library> {
                 .context("dSpark expert residency overflow")?;
             load_staging_bytes = load_staging_bytes.max(budget.device_staging_bytes);
         }
-        let padding = cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?.padding_bytes();
+        let padding = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?.padding_bytes();
         let auxiliary_resident_bytes = NativeRtxTensors::plan(catalog, &Self::auxiliary_names(catalog))?
             .checked_add(padding).context("dSpark arena padding overflow")?;
         let execution_bytes_per_wave = ExpertWeights::plan_execution(ExpertLayer::Dspark { stage: 0 }, library, capacity, capacity, false)?.total()?
@@ -273,20 +273,20 @@ impl<'library> DsparkWeights<'library> {
     /// the loader's load phase. Marks are 0; the caller fills `marks`.
     pub fn single_inventory(library: &NativeLibrary, catalog: &OfficialV41Catalog,
         context_capacity: u32, decode_rows: u32, requests: u32, lanes: u8, width: usize)
-        -> Result<cuteafd_loader::placement::families::deepseek_v41::DraftInventory> {
+        -> Result<cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory> {
         use cuteafd_core::memory_layout::{Basis, Category};
         let (resident, runtime, staging) = Self::serving_bytes(library, catalog, context_capacity, decode_rows, requests, lanes, width)?;
         // `load_serving_with_width` plans at the full request batch; its check is weights-only.
         let capacity = DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1, width)?;
         let budget = Self::plan_with_width(library, catalog, capacity, width)?;
         let peak = budget.load_bound()?;
-        Ok(cuteafd_loader::placement::families::deepseek_v41::DraftInventory {
+        Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory {
             resident: resident as u64,
-            runtime: vec![cuteafd_loader::placement::Demand::new(0, Category::Drafter, "dSpark lanes/windows",
+            runtime: vec![cuteafd_loader_placement::placement::Demand::new(0, Category::Drafter, "dSpark lanes/windows",
                 runtime as u64, Basis::Exact)],
             marks: 0, peer_half: 0, staging: [staging as u64, 0],
             loading_experts: [budget.expert_resident_bytes as u64, 0], loader_peak: [peak as u64, 0],
-            dense: Some(cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
+            dense: Some(cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
     }
 
     /// Every owner the distributed (two-RTX) drafter retains, before any
@@ -299,9 +299,9 @@ impl<'library> DsparkWeights<'library> {
     pub fn distributed_inventory(library: &NativeLibrary, catalog: &OfficialV41Catalog,
         context_capacity: u32, decode_rows: u32, requests: u32, lanes: u8, width: usize, tp2_experts: bool,
         split: usize, mark_bytes: usize)
-        -> Result<cuteafd_loader::placement::families::deepseek_v41::DraftInventory> {
+        -> Result<cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory> {
         use cuteafd_core::memory_layout::{Basis, Category};
-        use cuteafd_loader::placement::Demand;
+        use cuteafd_loader_placement::placement::Demand;
         let (lanes, lane_requests) = draft_lanes(requests, lanes)?;
         let capacity = DsparkAttentionWave::projection_capacity_with_width(lane_requests, width)?;
         let experts = if tp2_experts { DraftExpertKind::Tp2 } else { DraftExpertKind::Full };
@@ -346,11 +346,11 @@ impl<'library> DsparkWeights<'library> {
         let runtime = vec![demand(0, "dSpark request lanes", lane[0] * lanes as usize),
             demand(1, "dSpark request lanes", lane[1] * lanes as usize),
             demand(1, "dSpark main context", main), demand(1, "dSpark windows", windows)];
-        Ok(cuteafd_loader::placement::families::deepseek_v41::DraftInventory {
+        Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory {
             resident: resident as u64, runtime: runtime.into_iter().filter(|d| d.bytes > 0).collect(),
             marks: mark_bytes as u64, peer_half: peer_half as u64, staging: staging.map(|b| b as u64),
             loading_experts: loading_experts.map(|b| b as u64), loader_peak: loader_peak.map(|b| b as u64),
-            dense: Some(cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
+            dense: Some(cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
     }
 
     /// Exact single-coordinator serving owners, before reading any payload.
@@ -507,7 +507,7 @@ impl<'library> DsparkWeights<'library> {
         resident: usize) -> Result<PreparedDspark<'library>> {
         ensure!(budget.load_bound()? <= device_budget, "dSpark auxiliary preparation exceeds load admission");
         ensure!((1..=64 * 1024 * 1024).contains(&pinned_staging_bytes), "invalid dSpark auxiliary staging");
-        let layout = cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?;
+        let layout = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?;
         ensure!(layout.bytes() <= device_budget.checked_sub(resident).context("dSpark auxiliary budget underflow")?,
             "dSpark dense arena exceeds remaining admission");
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(

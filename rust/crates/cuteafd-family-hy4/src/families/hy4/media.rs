@@ -5,11 +5,9 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{
-    families::hy4::vision::{ImageSpan, RopePositions},
-    families::hy4_flash::vision::VisionContract,
-    media::{ImageFamily, MediaSpan, SpanExpander},
-};
+use cuteafd_loader_io::media::vision_contracts::hy4::{ImageSpan, RopePositions};
+use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
+use cuteafd_loader_io::{media::ImageFamily, media::MediaSpan, media::SpanExpander};
 use std::sync::Arc;
 
 /// Expand native images (or bind a probe's already-expanded ids) into spans.
@@ -154,7 +152,7 @@ pub(super) fn rope_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
 
     fn contract() -> (serde_json::Value, VisionContract) {
         let cfg = serde_json::json!({
@@ -195,7 +193,7 @@ mod tests {
                 "vision_full_attention": false
             }
         });
-        let contract = cuteafd_loader::families::hy4::vision::vision_contract(&cfg).unwrap();
+        let contract = cuteafd_loader_io::media::vision_contracts::hy4::vision_contract(&cfg).unwrap();
         (cfg, contract)
     }
 
@@ -222,8 +220,8 @@ mod tests {
     fn image(key: u8, h: u32, w: u32) -> Arc<PreparedImage> {
         Arc::new(PreparedImage {
             key: ImageKey([key; 32]),
-            encoder: cuteafd_loader::media::EncoderId([0; 32]),
-            processor: cuteafd_loader::media::PreprocessId([0; 32]),
+            encoder: cuteafd_loader_io::media::EncoderId([0; 32]),
+            processor: cuteafd_loader_io::media::PreprocessId([0; 32]),
             grid: ImageGrid { t: 1, h, w },
             rgb8: Arc::from(vec![0; (h * w * 768) as usize]),
             pixels: cuteafd_core::media::ImagePixels::full(w * 16, h * 16),

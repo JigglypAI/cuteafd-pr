@@ -50,13 +50,13 @@ impl<'a> CommonDraft<'a> {
     pub fn drafts(&self) -> usize {
         match self { Self::Mla(d) => d.cfg.drafts(), Self::Block { draft:d,.. } => d.cfg.drafts() }
     }
-    pub fn allocation_receipts(&self, devices:cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    pub fn allocation_receipts(&self, devices:cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         match self {
             Self::Mla(d) => super::draft::common_draft_receipts(d,devices),
             Self::Block { draft:d,.. } => {
                 let mut receipts=d.runtime_receipts(devices,"kimi.draft")?;
-                for receipt in &mut receipts { receipt.allocation.lifetime=cuteafd_loader::placement::planner::Lifetime::RESIDENT; }
+                for receipt in &mut receipts { receipt.allocation.lifetime=cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT; }
                 Ok(receipts)
             }
         }

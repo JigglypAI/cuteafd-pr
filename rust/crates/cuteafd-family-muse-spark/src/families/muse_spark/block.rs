@@ -6,7 +6,7 @@
 //! chain against the shared Python reference; the device backend binds the
 //! native exports to the same calls.
 use anyhow::{ensure, Result};
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 
 /// One routed selection per row: global expert ids and their renormalized weights.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn decoder_layer_order_follows_the_official_module() {
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config()).unwrap();
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config()).unwrap();
         let mut trace = Trace::default();
         forward(&cfg, &mut trace, &[1, 2], 2).unwrap();
         assert_eq!(&trace.calls[..13], ["embed", "0 Input", "0 attention", "0 PostAttention", "0 Attention gate",

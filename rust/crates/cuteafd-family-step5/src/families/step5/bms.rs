@@ -20,7 +20,7 @@ use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, stagi
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, BmsKernelsNotExported, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
-use cuteafd_loader::serving_capacity::step5::{Step5BmsRank, Step5CacheLayout, Step5KvFormats, HEAD_DIM};
+use cuteafd_loader_step5::{serving_capacity::step5::Step5BmsRank, serving_capacity::step5::Step5CacheLayout, serving_capacity::step5::Step5KvFormats, serving_capacity::step5::HEAD_DIM};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::ops::Range;
 
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn seal_geometry_covers_one_i4_plane_of_the_rank_heads_named_by_its_pool() {
-        use cuteafd_loader::serving_capacity::step5::Step5CacheLayout;
+        use cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout;
         for (full, channels, named) in [(GqaPlaneServingLayout::I4m, 4 * 384, "i4m"), (GqaPlaneServingLayout::I8I4m, 4 * 192, "i8:i4m")] {
             let cfg = super::super::cache::tests::config();
             let layout = Step5CacheLayout::with_formats(&cfg, 1, 4096, 0, 64, 64, full, GqaPlaneServingLayout::Fp8).unwrap();

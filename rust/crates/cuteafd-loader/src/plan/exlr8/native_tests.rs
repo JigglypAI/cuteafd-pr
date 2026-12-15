@@ -1,8 +1,17 @@
+use anyhow::Context;
 use super::*;
+use cuteafd_ffi::exlr8::KernelFamily;
+use cuteafd_loader_placement::plan::exlr8::native::*;
+use cuteafd_loader_placement::plan::exlr8::dense::{DenseRecord, DenseSelection};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use cuteafd_loader_glm5_flash::{families::glm5_flash::exlr8_native::flash_index_stage, families::glm5_flash::exlr8_native::FlashCharges, families::glm5_flash::exlr8_native::FlashRankLayout, families::glm5_flash::exlr8_native::FlashStageLayout};
+use cuteafd_loader_placement::{plan::exlr8::dense::scratch::LinearScratchLayout, plan::exlr8::residency::MetadataInput};
+use std::collections::BTreeSet;
 
 #[test]
 fn family_geometry_uses_nested_flash_config_and_excludes_mtp() -> Result<()> {
-    let mut flash = crate::plan::testing::glm5_flash_config(45);
+    let mut flash = cuteafd_loader_placement::plan::testing::glm5_flash_config(45);
     flash["text_config"]["mlp_layer_types"] = serde_json::json!((0..45)
         .map(|layer| if layer < 3 { "dense" } else { "sparse" }).collect::<Vec<_>>());
     flash["text_config"]["first_k_dense_replace"] = serde_json::json!(3);
@@ -15,7 +24,7 @@ fn family_geometry_uses_nested_flash_config_and_excludes_mtp() -> Result<()> {
 
 #[test]
 fn flash_native_stages_charge_separate_projected_inputs_once() -> Result<()> {
-    let cfg = crate::families::glm5_flash::GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45))?;
+    let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(45))?;
     for ranks in [1, 2] {
         for rows in [1, 64, 128, 4096] {
             let stage = FlashStageLayout::new(&cfg, rows, ranks, false, 128, 4096)?;
@@ -23,7 +32,7 @@ fn flash_native_stages_charge_separate_projected_inputs_once() -> Result<()> {
             assert_eq!(stage.extents["output_gate"], stage.extents["decay"]);
             assert_eq!(stage.extents["beta"], (rows * cfg.kda_heads / ranks * 2).max(256));
             assert_eq!(stage.extents["aux"], rows * 128 * 2);
-            let old = crate::families::glm5_flash::core_admission::CoreStageLayout::new(&cfg, rows, ranks, false, 4096)?;
+            let old = cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreStageLayout::new(&cfg, rows, ranks, false, 4096)?;
             assert_eq!(stage.extents["index_query"], rows * 32 * 128 * 2);
             assert_eq!(stage.extents["index_packed"], rows * 288 * 2);
             assert_eq!(stage.bytes()?, old.bytes()? + ["decay", "output_gate", "beta", "aux", "index_query", "index_packed"].iter()
@@ -83,7 +92,7 @@ fn index_stage_fixture(prefix: &str, capacity: usize, compact: bool) -> Value {
 
 #[test]
 fn flash_index_admission_selects_effective_cache_without_fallback() -> Result<()> {
-    use crate::serving_capacity::GlmfIndexCache::{Compact, Keys};
+    use cuteafd_loader_placement::{serving_capacity::GlmfIndexCache::Compact, serving_capacity::GlmfIndexCache::Keys};
     for prefix in ["glmf_stage", "glmf2_stage"] {
         for capacity in [64, 128, 4096] {
             for (cache, other, compact) in [(Compact, Keys, true), (Keys, Compact, false)] {
@@ -107,7 +116,7 @@ fn flash_index_admission_selects_effective_cache_without_fallback() -> Result<()
 #[test]
 #[ignore = "requires CUTEAFD_FLASH_STAGE_ABIS with actual TP1/TP2 exporter listings"]
 fn exported_flash_index_admission_selects_effective_cache() -> Result<()> {
-    use crate::serving_capacity::GlmfIndexCache::{Compact, Keys};
+    use cuteafd_loader_placement::{serving_capacity::GlmfIndexCache::Compact, serving_capacity::GlmfIndexCache::Keys};
     let paths = std::env::var_os("CUTEAFD_FLASH_STAGE_ABIS").context("actual stage ABI paths required")?;
     let mut checked = BTreeSet::new();
     for path in std::env::split_paths(&paths) {
@@ -134,8 +143,8 @@ fn published_flash_native_facts_match_resident_bridge_and_owned_mla() -> Result<
     let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_EXLR8_FLASH_SNAPSHOT")
         .context("CUTEAFD_EXLR8_FLASH_SNAPSHOT required")?);
     let config: Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-    let cfg = crate::families::glm5_flash::GlmNextConfig::from_hf(&config)?;
-    let catalog = crate::families::deepseek_v41::v41_catalog::read_expert_catalog(&snapshot)?;
+    let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&config)?;
+    let catalog = crate::read_expert_catalog(&snapshot)?;
     assert_eq!(catalog.routed_experts().layers, cfg.layers);
     assert_eq!(catalog.routed_experts().first_layer, 3);
     assert_eq!(catalog.routed_experts().experts, cfg.experts);
@@ -147,19 +156,19 @@ fn published_flash_native_facts_match_resident_bridge_and_owned_mla() -> Result<
     let records = DenseRecord::inventory(&snapshot)?;
     let routed = cfg.dense.iter().enumerate().filter_map(|(layer, &dense)| (!dense).then_some(layer)).collect::<Vec<_>>();
     for ranks in [1, 2] {
-        let shared = crate::plan::exlr8::shared_expert_resident(&metadata, &routed, ranks)?;
+        let shared = cuteafd_loader_plan::plan::exlr8_native_plan::shared_expert_resident(&metadata, &routed, ranks)?;
         let facts = DenseFacts::new(records.clone(), DenseSelection::from_hf(&config)?, cfg.layers, shared)?;
         let mut owners = BTreeMap::new();
         for owned in [false, true] {
             if owned && ranks == 1 { continue; }
             if owned {
                 for (index, layer) in cfg.attention.iter().enumerate().filter_map(|(layer, kind)|
-                    (*kind == crate::families::glm5_flash::GlmNextAttention::Mla).then_some(layer)).enumerate() {
+                    (*kind == cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Mla).then_some(layer)).enumerate() {
                     owners.insert(layer, index % ranks);
                 }
             }
             let plans = facts.plans(&owners)?;
-            let resident = crate::families::glm5_flash::resident::native_resident(&facts.selection, cfg.layers, &plans, &facts.shared_bytes)?;
+            let resident = cuteafd_loader_glm5_flash::families::glm5_flash::resident::native_resident(&facts.selection, cfg.layers, &plans, &facts.shared_bytes)?;
             for (rank, plan) in plans.iter().enumerate() {
                 assert_eq!(resident[rank].weights + resident[rank].embedding,
                     plan.resident_bytes as u64 + facts.shared_bytes[rank]);

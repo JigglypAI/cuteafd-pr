@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_core::DsparkRingKvLayout;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DsparkRingView, V41DsparkCache, V41KvWrite};
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::{ops::Range, rc::Rc};
 
 const STAGES: usize = DsparkRingKvLayout::STAGES;
@@ -165,7 +165,7 @@ fn cursor_image(end: u64) -> [u8; DsparkRingKvLayout::CURSOR_BYTES] {
 
 impl<'a> DraftContext<'a> {
     pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_plan: &WeightArenaLayout, ring_layout: DsparkRingKvLayout, descriptors: usize, state_slots: usize) -> Result<Self> {
-        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena};
         let device = stream.device;
         let capacity = context.view("positions.0").context("ERNIE tap positions plane")?.bytes() / 4;
         let slots = (0..).take_while(|slot| context.view(&format!("positions.{slot}")).is_some()).count();
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn ernie_physical_prefix_restores_all_rings_and_validates_cursor() -> Result<()> {
         use crate::shared::memory::device::Allocation;
-        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn invalid_descriptor_bank_does_not_upload_or_publish() -> Result<()> {
-        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn ernie_draft_commit_publish_skips_stream_drain_and_fences_host_descriptors() -> Result<()> {
-        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };

@@ -36,7 +36,7 @@ use cuteafd_engine::{
     prefix::{PrefixCache, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::ling3::{cache, Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
 use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::Mutex};
 
 const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;

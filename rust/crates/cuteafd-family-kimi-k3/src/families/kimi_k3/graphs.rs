@@ -10,9 +10,8 @@ use crate::shared::{decode_graph::{device::{Basis, Cycle, Preference, Site}, Cac
     memory::device::Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{families::kimi_k3::config::{KimiAttention, KimiK3Config},
-    placement::inventory::StartupGraphs,
-    serving_capacity::kimi_prewarm::{kimi_bootstrap, kimi_layout, kimi_selected, KimiCoreFormat, KimiPrewarmLayout, KimiPrewarmOp}};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config, serving_capacity::kimi_prewarm::kimi_bootstrap, serving_capacity::kimi_prewarm::kimi_layout, serving_capacity::kimi_prewarm::kimi_selected, serving_capacity::kimi_prewarm::KimiCoreFormat, serving_capacity::kimi_prewarm::KimiPrewarmLayout, serving_capacity::kimi_prewarm::KimiPrewarmOp};
+use cuteafd_loader_placement::placement::inventory::StartupGraphs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -58,9 +57,8 @@ pub fn replay_allowed(op: Op, optional: bool, window: bool) -> Result<bool> {
     }
 }
 
-pub use cuteafd_loader::families::kimi_k3::allocation::{GRAPH_RESERVE as RESERVE,
-    graph_demand as demand};
-use cuteafd_loader::families::kimi_k3::allocation::{graph_rows, verify_graph_rows, verify_graph_rows_limit};
+pub use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::GRAPH_RESERVE as RESERVE, families::kimi_k3::allocation::graph_demand as demand};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::allocation::graph_rows, families::kimi_k3::allocation::verify_graph_rows, families::kimi_k3::allocation::verify_graph_rows_limit};
 
 fn geometry(op: Op) -> KimiPrewarmOp {
     match op {
@@ -241,7 +239,7 @@ pub fn fit_bucketed_prewarm(
             executables.saturating_mul(bootstraps[rank]) <= base
         })
     };
-    let selected = cuteafd_loader::placement::graph_reserve::prewarm_selection(&pins, bases, fits);
+    let selected = cuteafd_loader_placement::placement::graph_reserve::prewarm_selection(&pins, bases, fits);
     if selected.len() < widths.len() {
         tracing::warn!(
             skipped_widths = widths.len() - selected.len(),
@@ -284,7 +282,7 @@ pub fn fit_prewarm(keys: Vec<Key>, layout: &KimiPrewarmLayout,
             measured.saturating_add(unmeasured.saturating_mul(bootstraps[rank])) <= *base
         })
     };
-    let selected = cuteafd_loader::placement::graph_reserve::prewarm_selection(&pins, bases, fits);
+    let selected = cuteafd_loader_placement::placement::graph_reserve::prewarm_selection(&pins, bases, fits);
     if selected.len() < layout.entries.len() {
         tracing::warn!(skipped_entries = layout.entries.len() - selected.len(), base_bytes = ?bases,
             "Kimi prewarm exceeds base; skipped entries remain runtime misses (pinned set is indivisible)");
@@ -309,7 +307,7 @@ pub fn inventory_for_ranks(cfg: &KimiK3Config, lanes: usize, capacity: usize, sl
 #[allow(clippy::too_many_arguments)]
 pub fn inventory_with_context(cfg: &KimiK3Config, lanes: usize, capacity: usize, slots: usize,
     verify: usize, ranks: usize, resident: impl Fn(usize, usize) -> bool, context: impl Fn(usize) -> bool,
-    decode: Option<&cuteafd_loader::families::kimi_k3::context::DecodeBuckets>)
+    decode: Option<&cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets>)
     -> Result<StartupGraphs<Key>> {
     ensure!(matches!(ranks, 1 | 2) && (1..=2).contains(&lanes) && (1..=4096).contains(&capacity) && (1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "Kimi graph lane/row capacity");
     let mut keys = Vec::new();
@@ -322,7 +320,7 @@ pub fn inventory_with_context(cfg: &KimiK3Config, lanes: usize, capacity: usize,
                         let mut attention = |speculative| {
                             keys.push(Key { lane, rank, rows, op: Op::Attention { layer, speculative } });
                         };
-                        if cuteafd_loader::families::kimi_k3::allocation::GRAPH_ROWS.contains(&rows) {
+                        if cuteafd_loader_kimi_k3::families::kimi_k3::allocation::GRAPH_ROWS.contains(&rows) {
                             attention(false);
                         }
                         if verify_graph_rows(verify, 1, capacity).contains(&rows) {
@@ -347,7 +345,7 @@ pub fn inventory_with_context(cfg: &KimiK3Config, lanes: usize, capacity: usize,
             }
         }
     }
-    cuteafd_loader::families::kimi_k3::allocation::graphs_with_context(cfg, lanes, capacity, slots, verify, ranks, resident, context, decode)?
+    cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graphs_with_context(cfg, lanes, capacity, slots, verify, ranks, resident, context, decode)?
         .startup(keys).map_err(anyhow::Error::msg)
 }
 
@@ -355,20 +353,20 @@ pub fn inventory_with_context(cfg: &KimiK3Config, lanes: usize, capacity: usize,
 /// gaps must not alter the MLA owner's ordinal.
 pub fn owned_inventory(cfg: &KimiK3Config, lanes: usize, rows: usize, slots: usize, verify: usize)
     -> Result<StartupGraphs<Key>> {
-    let owners = cuteafd_loader::placement::attention::alternating_owners(
+    let owners = cuteafd_loader_placement::placement::attention::alternating_owners(
         cfg.attention.iter().map(|kind| (*kind == KimiAttention::Mla, None)), 0)?;
     inventory(cfg, lanes, rows, slots, verify, |rank, layer|
         cfg.attention[layer] == KimiAttention::Kda || rank == usize::from(owners[layer]))
 }
 
-pub fn check_placement(cfg: &KimiK3Config, placement: &cuteafd_loader::placement::Placement,
+pub fn check_placement(cfg: &KimiK3Config, placement: &cuteafd_loader_placement::placement::Placement,
     keys: &[Key]) -> Result<()> {
     check_placement_for_ranks(cfg, placement, keys, 2)
 }
 
-pub fn check_placement_for_ranks(cfg: &KimiK3Config, placement: &cuteafd_loader::placement::Placement,
+pub fn check_placement_for_ranks(cfg: &KimiK3Config, placement: &cuteafd_loader_placement::placement::Placement,
     keys: &[Key], ranks: usize) -> Result<()> {
-    use cuteafd_loader::placement::LayerMode;
+    use cuteafd_loader_placement::placement::LayerMode;
     ensure!(matches!(ranks, 1 | 2) && keys.iter().all(|key| key.rank < ranks),
         "Kimi graph physical rank count");
     ensure!(placement.layers.len() == cfg.layers, "Kimi graph placement layer count");
@@ -1064,8 +1062,8 @@ mod tests {
 
     #[test]
     fn every_observed_geometry_expands_to_reachable_keys_and_nothing_else() -> Result<()> {
-        use cuteafd_loader::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = KimiPrewarmLayout { core: KimiCoreFormat::K6, ranks: 1, layout: "trace".into(),
             reserve_base_bytes: vec![1], reserve_extra_bytes: 2 << 20,
             entries: vec![
@@ -1094,8 +1092,8 @@ mod tests {
 
     #[test]
     fn context_and_generic_trace_entries_expand_only_their_class() -> Result<()> {
-        use cuteafd_loader::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layer = cfg.attention.iter().position(|kind| *kind == KimiAttention::Mla).unwrap();
         let templates = [Op::Context { layer, speculative: false },
             Op::Attention { layer, speculative: false },
@@ -1117,7 +1115,7 @@ mod tests {
 
     #[test]
     fn prewarm_base_keeps_pins_indivisible_then_takes_a_prefix() {
-        use cuteafd_loader::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
         let keys = [1, 2, 4].map(|rows| Key { lane: 0, rank: 0, rows, op: Op::Ffn(0) });
         let layout = KimiPrewarmLayout { core: KimiCoreFormat::K6, ranks: 1, layout: "base-test".into(),
             reserve_base_bytes: vec![20], reserve_extra_bytes: 2 << 20,
@@ -1132,7 +1130,7 @@ mod tests {
 
     #[test]
     fn prewarm_base_uses_measured_rank_costs_including_zero_and_unmeasured_fallback() {
-        use cuteafd_loader::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
         let keys = (0..2).flat_map(|rank| [1, 2, 4].map(|rows|
             Key { lane: 0, rank, rows, op: Op::Ffn(0) })).collect::<Vec<_>>();
         let mut layout = KimiPrewarmLayout { core: KimiCoreFormat::K6, ranks: 2, layout: "measured".into(),
@@ -1155,7 +1153,7 @@ mod tests {
 
     #[test]
     fn prewarm_base_deduplicates_overlapping_unmeasured_bootstrap_entries() {
-        use cuteafd_loader::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiPrewarmEntry;
         let keys = vec![Key { lane: 0, rank: 0, rows: 4, op: Op::Ffn(0) }];
         let layout = KimiPrewarmLayout { core: KimiCoreFormat::K6, ranks: 1, layout: "bootstrap".into(),
             reserve_base_bytes: vec![10], reserve_extra_bytes: 2 << 20,
@@ -1191,9 +1189,9 @@ mod tests {
     #[test]
     fn decode_graphs_off_empties_prewarm_and_runs_attention_ffn_context_eagerly() {
         use crate::shared::decode_graph::device::Miss;
-        use cuteafd_loader::families::kimi_k3::allocation::graph_reserve_policies;
-        use cuteafd_loader::placement::graph_reserve::disabled;
-        use cuteafd_loader::serving_capacity::kimi_prewarm::{kimi_bootstrap, kimi_layout, KimiCoreFormat};
+        use cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_policies;
+        use cuteafd_loader_placement::placement::graph_reserve::disabled;
+        use cuteafd_loader_kimi_k3::{serving_capacity::kimi_prewarm::kimi_bootstrap, serving_capacity::kimi_prewarm::kimi_layout, serving_capacity::kimi_prewarm::KimiCoreFormat};
         for (core, ranks) in [(KimiCoreFormat::K6, 2), (KimiCoreFormat::McK8, 1), (KimiCoreFormat::McK8, 2)] {
             let policies = graph_reserve_policies(core, ranks, false).unwrap();
             assert_eq!(policies.len(), ranks);
@@ -1273,14 +1271,14 @@ mod tests {
 
     #[test]
     fn context_whole_steps_match_admission_and_capture_each_native_row_bucket() -> Result<()> {
-        use cuteafd_loader::placement::LayerMode;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_placement::placement::LayerMode;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let inputs = super::super::admission::tests::inputs(&cfg);
         let mut placement = super::super::admission::admit(inputs)?.placement;
         for (kind, assignment) in cfg.attention.iter().zip(&mut placement.layers) {
             if *kind == KimiAttention::Mla { assignment.mode = LayerMode::ContextSplit; }
         }
-        let decode = cuteafd_loader::families::kimi_k3::context::DecodeBuckets::from_manifest(
+        let decode = cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets::from_manifest(
             &serde_json::json!({"programs":[{"name":"dense_trellis_k6_trellis_mla_q_a_mcg",
                 "geometry":{"bits":6,"decode_route_thresholds":[8,16,32,48]}}]}))?;
         for slots in [1, 4, 16] { for capacity in [64, 2752, 4096] { for verify in [0, 8, 64] {
@@ -1320,8 +1318,8 @@ mod tests {
 
     #[test]
     fn mixed_dense_edges_preserve_existing_graph_count_and_trace_selected_variants() -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::context::DecodeBuckets;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let manifest = |edges: &[usize]| serde_json::json!({"programs":[{
             "name":"dense_trellis_k6_trellis_mla_q_a_mcg",
             "geometry":{"bits":6,"decode_route_thresholds":edges}}]});
@@ -1356,12 +1354,12 @@ mod tests {
 
     #[test]
     fn context_startup_covers_every_c1_to_c16_mixed_verify_batch() -> Result<()> {
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         // One MLA layer is sufficient for the exhaustive row/slot geometry;
         // the full-family test checks every real layer and graph accounting.
         cfg.layers = 1;
         cfg.attention = vec![KimiAttention::Mla];
-        let decode = cuteafd_loader::families::kimi_k3::context::DecodeBuckets::from_manifest(
+        let decode = cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets::from_manifest(
             &serde_json::json!({"programs":[{"name":"dense_trellis_k6_trellis_mla_q_a_mcg",
                 "geometry":{"bits":6,"decode_route_thresholds":[8,16,32,48]}}]}))?;
         for slots in 1..=16 { for verify in 2..=64 {
@@ -1396,7 +1394,7 @@ mod tests {
 
     #[test]
     fn single_owner_keys_have_no_shadow_rank_or_standalone_residual() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         for capacity in [64, 2752, 4096] {
             let set = inventory_for_ranks(&cfg, 2, capacity, 16, 8, 1, |rank, _| rank == 0)?;
             assert_eq!(set.inventory.ranks.len(), 1);
@@ -1413,7 +1411,7 @@ mod tests {
 
     #[test]
     fn owned_keys_match_shared_admission_and_reject_wrong_residency() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let mut inputs = super::super::admission::tests::inputs(&cfg);
         let provisional = owned_inventory(&cfg, inputs.lanes, inputs.rows, inputs.state_slots, inputs.verify_rows)?;
         inputs.startup.extend((0..2).map(|rank| demand(&provisional.inventory, rank)));
@@ -1434,7 +1432,7 @@ mod tests {
 
     #[test]
     fn startup_inventory_is_exact_and_partition_sensitive() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let admitted = inventory(&cfg, 2, 4096, 16, 0, |rank, layer|
             cfg.attention[layer] == KimiAttention::Kda || rank == (layer % 2))?;
         let unique = admitted.keys.iter().collect::<std::collections::HashSet<_>>();
@@ -2147,12 +2145,12 @@ mod tests {
 
     #[test]
     fn bucketed_prewarm_fit_retains_full_ladder_for_admitted_reserves_and_respects_tight_base() -> Result<()> {
-        use cuteafd_loader::placement::graph_reserve::{kimi_default, resolve_with_extra};
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
-        use cuteafd_loader::serving_capacity::kimi_prewarm::{kimi_bootstrap, KimiCoreFormat};
+        use cuteafd_loader_placement::placement::graph_reserve::resolve_with_extra;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
+        use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::{kimi_bootstrap, kimi_default, KimiCoreFormat};
 
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
-        let decode_ctx = cuteafd_loader::families::kimi_k3::context::DecodeBuckets::from_manifest(
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        let decode_ctx = cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets::from_manifest(
             &serde_json::json!({"programs":[{"name":"dense_trellis_k6_trellis_mla_q_a_mcg",
                 "geometry":{"bits":6,"decode_route_thresholds":[8,16,32,48]}}]}))?;
 

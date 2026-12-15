@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{event_waiters::EventWaiters, push_ring::RegisteredRing};
-use cuteafd_loader::push_load::{proto::Event, slot, Poll, PushRank};
+use cuteafd_loader_placement::{push_load::proto::Event, push_load::slot, push_load::Poll, push_load::PushRank};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -80,7 +80,7 @@ impl RankEvents for PushRank {
         self.next()
     }
     fn first(&self) -> std::io::Result<Event> {
-        use cuteafd_loader::push_load::{PUSH_IDLE_TIMEOUT, PUSH_START_TIMEOUT};
+        use cuteafd_loader_placement::{push_load::PUSH_IDLE_TIMEOUT, push_load::PUSH_START_TIMEOUT};
         self.first(PUSH_START_TIMEOUT, PUSH_IDLE_TIMEOUT)
     }
     fn try_next(&self) -> std::io::Result<Poll> {
@@ -91,7 +91,7 @@ impl RankEvents for PushRank {
     }
 }
 
-use cuteafd_loader::push_load::COPY_STREAMS;
+use cuteafd_loader_placement::push_load::COPY_STREAMS;
 
 struct Copies<'a> {
     device: Device<'a>,

@@ -48,7 +48,7 @@ impl<'a> RemoteDflash<'a> {
         let c = &draft.cfg;
         let rows = draft.max_batch_sequences().checked_mul(c.block)
             .ok_or_else(|| anyhow::anyhow!("remote draft rows overflow"))?;
-        let inventory = cuteafd_loader::placement::draft::remote_dflash_bridge_demands(
+        let inventory = cuteafd_loader_plan::placement::draft::remote_dflash_bridge_demands(
             c.hidden as u64, c.vocab as u64, c.taps.len() as u64, rows as u64, 0)?;
         let bridge = RemoteBridge::new(prepared);
         ensure!(bridge.head_rank() == 0 && bridge.head_device() == bridge.target_device(),
@@ -289,8 +289,8 @@ mod tests {
         use crate::shared::fp8_linear::{Fp8Rows, Fp8Scales};
         use crate::shared::memory::DeviceAllocation;
         use crate::shared::token_io::{EmbedPlacement, EmbedSource};
-        use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
-        use cuteafd_loader::plan::checkpoint::Checkpoint;
+        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
+        use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
         use std::os::unix::fs::FileExt;
         use std::path::PathBuf;
 

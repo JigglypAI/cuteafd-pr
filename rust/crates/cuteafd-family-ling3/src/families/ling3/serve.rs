@@ -13,7 +13,9 @@ use crate::shared::{
 };
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::ling3::LingEncoding, ModelEncoding, ModelProfile, NativeRequest};
-use cuteafd_loader::{families::ling3::Ling3Config, placement::OnboardSetting, plan::PlanInput};
+use cuteafd_loader_ling3::families::ling3::Ling3Config;
+use cuteafd_loader_placement::placement::OnboardSetting;
+use cuteafd_loader_plan::plan::PlanInput;
 use std::{net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -136,7 +138,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| {
             cuteafd_bench::context::set_family("ling3");
-            let input = PlanInput::open(&worker_args.snapshot)?;
+            let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(&worker_args.snapshot, cuteafd_loader_ling3::FAMILIES)?;
             start(&worker_args, &input, worker_eos, &mut receive, &worker_stats, |cfg, resolved, onboard| {
                 let layout = console_layout(&worker_args, model, eos, cfg, resolved, onboard);
                 let _ = ready.take().context("Ling duplicate readiness")?.send(Ok((resolved.context, layout)));

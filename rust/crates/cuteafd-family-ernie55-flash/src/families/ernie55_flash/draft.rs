@@ -8,11 +8,8 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::{ernie55_flash::dspark::DraftAttention, programs::Programs};
-use cuteafd_loader::{
-    families::ernie55_flash::{Ernie55FlashConfig, fit::{DRAFT_EXPERT_ROWS, DraftRank, ResidentExpertRank},
-        projections::WeightPlan},
-    plan::PlanInput,
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit::DRAFT_EXPERT_ROWS, families::ernie55_flash::fit::DraftRank, families::ernie55_flash::fit::ResidentExpertRank, families::ernie55_flash::projections::WeightPlan};
+use cuteafd_loader_plan::plan::PlanInput;
 use std::path::Path;
 
 pub(super) struct DraftWeights<'a> {

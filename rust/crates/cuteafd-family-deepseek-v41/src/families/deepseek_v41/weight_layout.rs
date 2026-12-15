@@ -1,13 +1,11 @@
 //! Device owners for the loader's immutable final target recipe.
 use super::{v41_backbone_cache::CachePlacement, v41_tensors::Fp8Head};
 use anyhow::{ensure, Result};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
 use cuteafd_core::memory_layout::ArenaTag;
 pub use super::v41_tensors::allocation;
-pub use cuteafd_loader::placement::families::deepseek_v41::weight_layout::{
-    TargetLayout, packed_scale_name,
-};
+pub use cuteafd_loader_deepseek::{placement::families::deepseek_v41::weight_layout::TargetLayout, placement::families::deepseek_v41::weight_layout::packed_scale_name};
 
 pub fn target_layout(catalog: &OfficialV41Catalog, placement: Option<CachePlacement>,
     gpu_embedding: bool, head: Fp8Head, split_query: bool, split_output: bool) -> Result<TargetLayout> {
@@ -18,7 +16,7 @@ pub fn target_layout(catalog: &OfficialV41Catalog, placement: Option<CachePlacem
 pub fn probe_weights(library: &cuteafd_ffi::NativeLibrary, devices: &[i32],
     stage: &str, visit: impl FnOnce(&mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()>) -> Result<()> {
     use crate::shared::memory::receipts::{Census, Inventory};
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::PhaseOrder};
     if !crate::shared::inventory::startup_probe_enabled() { return Ok(()); }
     let mut inventory = Inventory::new(CoordinatorDevices::new(devices)?, "v41.weights",
         Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights, "target weights");
@@ -59,11 +57,11 @@ impl<'a> TargetArenas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::families::deepseek_v41::weight_layout::head_requests;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::head_requests;
     #[test]
     fn installed_target_arenas_inventory() -> Result<()> {
         let Some(snapshot) = super::super::coordinator_golden_tests::snapshot() else { return Ok(()) };
-        let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
         for (placement, gpu_embedding) in [(None, false), (Some(CachePlacement::encoder_decoder()), true)] {
             for mode in [Fp8Head::Off, Fp8Head::Draft, Fp8Head::All, Fp8Head::Packed] {
                 let layout = target_layout(&catalog, placement, gpu_embedding, mode, false, false)?;
@@ -92,10 +90,10 @@ mod tests {
         }
         // The planner's dense dSpark charge is the serving arena, padding
         // included, on the installed checkpoint (routed draft experts present).
-        let draft = cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(&catalog)?;
+        let draft = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(&catalog)?;
         let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
         for ranks in [1, 2] {
-            let items = cuteafd_loader::placement::families::deepseek_v41::resident::resident_headers(&config,
+            let items = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::resident_headers(&config,
                 catalog.tensors().iter().map(|t| &t.metadata), ranks, true)
                 .ok_or_else(|| anyhow::anyhow!("installed dSpark residency unsupported"))?;
             let auxiliary = items[ranks - 1].iter().filter(|i| i.group == "dspark-auxiliary").map(|i| i.bytes).sum::<u64>();
@@ -113,19 +111,18 @@ mod tests {
     /// charge priced (so B+tail replaces, never stacks on, the payload).
     #[test]
     fn installed_arena_charges_replace_per_tensor_weights() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::{admission, owners, resident, DraftInventory};
-        use cuteafd_loader::placement::{Bytes2, ExpertCost};
-        use cuteafd_loader::placement::planner::{allocation_granularity_forecast,
-            ComponentKind, Lifetime, Operation, PrefillShape};
+        use cuteafd_loader_deepseek::{placement::families::deepseek_v41::admission, placement::families::deepseek_v41::owners, placement::families::deepseek_v41::resident, placement::families::deepseek_v41::DraftInventory};
+        use cuteafd_loader_placement::{placement::Bytes2, placement::ExpertCost};
+        use cuteafd_loader_placement::{placement::planner::allocation_granularity_forecast, placement::planner::ComponentKind, placement::planner::Lifetime, placement::planner::Operation, placement::planner::PrefillShape};
         let Some(snapshot) = super::super::coordinator_golden_tests::snapshot() else { return Ok(()) };
-        let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
         let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
-        let charge = |layout: &cuteafd_loader::serving_capacity::WeightArenaLayout, ranks: usize,
+        let charge = |layout: &cuteafd_loader_placement::serving_capacity::WeightArenaLayout, ranks: usize,
             gpu: u8, draft: bool| -> Result<(u64, u64)> {
             let demand = owners::arena_demand(gpu, layout);
             let prepared = admission::ProductionInput {
                 blas: Vec::new(),
-                expert_usage: false, config: &config, gpus: ranks, context: 512, pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
+                expert_usage: false, config: &config, gpus: ranks, context: 512, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
                 prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
                 replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
                 experts: vec![ExpertCost { whole: Bytes2 { resident: 0, staging: 0 },
@@ -160,9 +157,9 @@ mod tests {
             let tail = tails[0];
             let b = layout.bytes() as u64;
             ensure!(root.id == layout.id() && root.bytes == b && root.view.is_none() && !deferred
-                && root.location == cuteafd_loader::placement::planner::Location::coordinator(gpu)
+                && root.location == cuteafd_loader_placement::placement::planner::Location::coordinator(gpu)
                 && root.group == "weight arena" && root.lifetime == Lifetime::RESIDENT && claim.id == root.id
-                && claim.weights == cuteafd_loader::placement::ResidentWeights(layout.payload_bytes() as u64)
+                && claim.weights == cuteafd_loader_placement::placement::ResidentWeights(layout.payload_bytes() as u64)
                 && tail.id == format!("{}.tail", layout.id()) && tail.requests() == [b]
                 && tail.backings[0].backing == root.id, "production arena components differ from the layout");
             let tail = tail.bytes()?;
@@ -193,7 +190,7 @@ mod tests {
                 }
             }
         }
-        let draft = cuteafd_loader::placement::families::deepseek_v41::weight_layout::draft_layout(&catalog)?;
+        let draft = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(&catalog)?;
         for ranks in [1, 2] {
             let items = resident::resident_headers(&config, catalog.tensors().iter().map(|t| &t.metadata), ranks, true)
                 .ok_or_else(|| anyhow::anyhow!("unsupported draft residency"))?;
@@ -209,7 +206,7 @@ mod tests {
                 (b + tail) as i128 - old_payload as i128, tail);
         }
         // Vision: the shared header recipe is the tower's runtime layout.
-        let vision = cuteafd_loader::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
+        let vision = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
             catalog.tensors().iter().map(|t| &t.metadata))?;
         let names = super::super::v41_vision::VisionRuntime::names();
         ensure!(vision.views().len() == names.len() && names.iter().all(|n| vision.view(n).is_some()),

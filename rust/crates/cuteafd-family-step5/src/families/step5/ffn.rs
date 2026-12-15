@@ -7,10 +7,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, FfnActivation};
 use super::live_rows::LiveProgram;
 use cuteafd_ffi::programs::{Programs, Scalar};
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::{Config, coordinator::{LayerContract, RankWeightLayout, WeightOperand}},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::coordinator::LayerContract, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand};
 
 const HIDDEN: usize = 4096;
 const DENSE: usize = 13824;
@@ -52,7 +50,7 @@ impl Admission {
             rows > 0 && rows <= 4096,
             "Step-5 dense row capacity must be 1..=4096"
         );
-        let planes = cuteafd_loader::plan::families::step5::native::dense_planes(rows)?;
+        let planes = cuteafd_loader_step5::plan::families::step5::native::dense_planes(rows)?;
         let mut bytes = planes.iter().try_fold(0u64, |n, &v| n.checked_add(v as u64))
             .context("dense workspace overflow")?;
         for weight in weights {
@@ -114,15 +112,15 @@ impl DensePlan {
     }
 
     pub fn workspace_bytes(&self) -> u64 {
-        cuteafd_loader::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
+        cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
     }
 
     /// Live planes hold `span` rows (every in-flight unit); scratch holds one.
     pub(super) fn with_span(mut self, span: usize) -> Result<Self> {
         ensure!(span >= self.admission.rows, "Step-5 dense span smaller than unit capacity");
-        let live = cuteafd_loader::plan::families::step5::native::dense_planes(span)?;
+        let live = cuteafd_loader_step5::plan::families::step5::native::dense_planes(span)?;
         for plane in 0..6 {
-            if cuteafd_loader::plan::families::step5::native::dense_live(plane) {
+            if cuteafd_loader_step5::plan::families::step5::native::dense_live(plane) {
                 self.admission.planes[plane] = live[plane];
             }
         }
@@ -150,8 +148,8 @@ impl DensePlan {
         available: u64,
         reservations: &[u64],
         rank: usize,
-        ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
-        _contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract, layout: &RankWeightLayout,
+        ownership: &cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership,
+        _contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract, layout: &RankWeightLayout,
     ) -> Result<Self> {
         ensure!(ownership.layer(layer, rank)?.ffn, "Step-5 dense FFN is not owned by rank {rank}");
         Self::prepare_layout(programs, checkpoint, layer, rows, available, reservations,
@@ -160,7 +158,7 @@ impl DensePlan {
 
     pub(super) fn for_mtp_stage(
         programs: &Programs<'_>, checkpoint: &Checkpoint, stage: usize, rows: usize,
-        available: u64, reservations: &[u64], contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
+        available: u64, reservations: &[u64], contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract,
     ) -> Result<Self> {
         let layout = RankWeightLayout::mtp_stage_from_contract(checkpoint, contract, stage)?;
         let cfg = Config::parse(checkpoint)?;
@@ -323,7 +321,7 @@ impl DensePlan {
 
 impl<'a> DenseFfn<'a> {
     pub(super) fn workspace_bytes(&self) -> u64 {
-        cuteafd_loader::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
+        cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
     }
 
 
@@ -461,7 +459,7 @@ impl<'a> DenseFfn<'a> {
     fn workspace(device: Device<'a>, admission: Admission,
         immutable: std::rc::Rc<DenseWeights<'a>>, arena: Option<(&Arena<'a>, usize)>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("workspace/step5-dense");
-        let spans = cuteafd_loader::plan::families::step5::native::dense_layout(admission.rows, admission.span)?;
+        let spans = cuteafd_loader_step5::plan::families::step5::native::dense_layout(admission.rows, admission.span)?;
         ensure!(spans.iter().zip(&admission.planes).all(|(span, &bytes)| span.1 == bytes),
             "Step-5 dense region layout differs from admission");
         let planes = scratch::region_planes(device, &spans, arena,
@@ -507,7 +505,7 @@ impl<'a> DenseFfn<'a> {
     /// Live planes (INPUT, OUTPUT) are viewed at the selected unit's rows.
     fn plane(&self, index: usize) -> cuteafd_ffi::CuteafdDeviceBuffer {
         let buffer = self.planes[index].buffer;
-        if !cuteafd_loader::plan::families::step5::native::dense_live(index) { return buffer; }
+        if !cuteafd_loader_step5::plan::families::step5::native::dense_live(index) { return buffer; }
         let offset = self.unit.get() * (buffer.bytes / self.admission.span);
         cuteafd_ffi::CuteafdDeviceBuffer { ptr: buffer.ptr.wrapping_byte_add(offset), bytes: buffer.bytes - offset, ..buffer }
     }
@@ -849,8 +847,8 @@ mod tests {
             )?))?;
         let checkpoint =
             Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
-        let planes = cuteafd_loader::plan::families::step5::native::dense_planes(128)?;
-        let bytes = cuteafd_loader::plan::families::step5::native::plane_bytes(&planes)?;
+        let planes = cuteafd_loader_step5::plan::families::step5::native::dense_planes(128)?;
+        let bytes = cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&planes)?;
         let arena = Arena::new(device, usize::try_from(bytes)?, crate::shared::memory::TEST)?;
         for &layer in layers {
             native_dense_component(device, &programs, &checkpoint, &arena, layer)?;

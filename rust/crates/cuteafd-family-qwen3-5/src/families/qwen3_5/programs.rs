@@ -3,7 +3,7 @@ use super::weights::DenseFormat;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen3_5::Qwen35Config;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
 
 pub struct DensePrograms {
     pub kv_format: cuteafd_core::GqaRowServingLayout,
@@ -11,32 +11,32 @@ pub struct DensePrograms {
     pub format: DenseFormat,
     pub norm_dtype: DType,
     pub scratch_bytes: usize,
-    pub decode_splits: cuteafd_loader::placement::families::qwen3_5::FullGqaSplits,
+    pub decode_splits: cuteafd_loader_qwen3_5::placement::families::qwen3_5::FullGqaSplits,
     pub required_names: Vec<String>,
 }
 
-fn native(spec: &ProgramSpec) -> cuteafd_loader::placement::families::qwen3_5::NativeProgram {
-    cuteafd_loader::placement::families::qwen3_5::NativeProgram { name: spec.name.clone(),
+fn native(spec: &ProgramSpec) -> cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeProgram {
+    cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeProgram { name: spec.name.clone(),
         geometry: spec.geometry.clone(), capacity_rows: spec.capacity_rows as u64,
         pointers: spec.pointers.clone(), scalar_kinds: spec.scalar_kinds.clone(), scratch: spec.scratch.clone() }
 }
 
 fn norm_dtype(spec: &ProgramSpec) -> Result<DType> {
-    cuteafd_loader::placement::families::qwen3_5::norm_dtype(&native(spec))
+    cuteafd_loader_qwen3_5::placement::families::qwen3_5::norm_dtype(&native(spec))
 }
 
 fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout, spec: &ProgramSpec) -> Result<()> {
-    cuteafd_loader::placement::families::qwen3_5::validate(cfg, op, rows, format, &native(spec))
+    cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate(cfg, op, rows, format, &native(spec))
 }
 
 fn validate_abi(op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout, spec: &ProgramSpec) -> Result<()> {
-    cuteafd_loader::placement::families::qwen3_5::validate_abi(op, rows, &native(spec), format)
+    cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_abi(op, rows, &native(spec), format)
 }
 
 impl DensePrograms {
     pub fn new(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout, format: DenseFormat) -> Result<Self> {
         if let Some(bms) = kv_format.bms_layout() {
-            let allowed_rotated = cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, kv_format, 1);
+            let allowed_rotated = cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, kv_format, 1);
             ensure!(!bms.rotated() || allowed_rotated,
                 "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
         }
@@ -68,12 +68,12 @@ impl DensePrograms {
         let mut norm = None;
         let mut decode_splits = None;
         let mut required_names = Vec::new();
-        for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory_for_kv(format.fp8(), kv_format) {
-            let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
+        for (op, rows) in cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_inventory_for_kv(format.fp8(), kv_format) {
+            let name = cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
             required_names.push(name.clone());
             let spec = programs.spec(&name)?;
             let native_spec = native(spec);
-            cuteafd_loader::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native_spec)?;
+            cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native_spec)?;
             validate(cfg, op, rows, kv_format, spec)?;
             validate_abi(op, rows, kv_format, spec)?;
             if op == "gdn" {
@@ -82,9 +82,9 @@ impl DensePrograms {
                 norm = Some(dtype);
             }
             if op == "full_gqa" {
-                let splits = cuteafd_loader::placement::families::qwen3_5::validate_full_gqa_splits_and_scratch(
+                let splits = cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_full_gqa_splits_and_scratch(
                     cfg, rows, &native_spec)?;
-                if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(rows) {
+                if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(rows) {
                     decode_splits = Some(splits);
                 }
             }
@@ -98,7 +98,7 @@ impl DensePrograms {
     }
 
     pub fn splits_for_capacity(&self, capacity: usize) -> usize {
-        if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(capacity) {
+        if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(capacity) {
             self.decode_splits.max_splits
         } else {
             1
@@ -109,7 +109,7 @@ impl DensePrograms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+    use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate, qwen::HybridAttention};
     use serde_json::json;
 
     fn cfg() -> Qwen35Config {

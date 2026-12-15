@@ -35,14 +35,14 @@ pub const FAMILY: &str = "muse_spark";
 
 /// Whether Muse bucketed decode graphs have cleared qualification; the planner
 /// (`muse_graphs::buckets`) reads the same flag.
-pub const QUALIFIED: bool = cuteafd_loader::serving_capacity::muse_graphs::BUCKETS_QUALIFIED;
+pub const QUALIFIED: bool = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::BUCKETS_QUALIFIED;
 
 /// Head, greedy and the drafter stay outside the bucketed graphs at exact rows.
 pub const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
 /// Widest bucketed decode/verify step: every section twin, the native FP8 decode
 /// stage and the non-fused trellis chain cover `<= 64` rows.
-pub const MAX_ROWS: usize = cuteafd_loader::serving_capacity::muse_graphs::BUCKET_MAX_ROWS as usize;
+pub const MAX_ROWS: usize = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::BUCKET_MAX_ROWS as usize;
 
 /// The mode Muse resolves: `auto` on an unqualified family stays exact-row.
 pub fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
@@ -186,7 +186,7 @@ pub fn resolve_launch(requested: DecodeGraphBuckets, graphs: impl Into<DecodeGra
 /// charges the exact-row census it runs, and `on` fails before any weight loads.
 pub fn admitted_buckets(requested: DecodeGraphBuckets, decode_graphs: bool, decode_rows: usize,
     full: cuteafd_core::GqaRowServingLayout, ranks: usize, probe: &Probe) -> Result<bool> {
-    let planned = cuteafd_loader::serving_capacity::muse_graphs::buckets(requested.into(), decode_graphs,
+    let planned = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::buckets(requested.into(), decode_graphs,
         u32::try_from(decode_rows)?, full, ranks).map_err(anyhow::Error::msg)?;
     // Planned implies graphs on with a non-zero reserve: the engine's `Captured` state.
     Ok(planned && resolve_launch(requested, true, decode_rows, full, probe)?)
@@ -324,7 +324,8 @@ mod tests {
     #[test]
     fn planner_and_engine_agree_on_every_launch_shape() {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8};
-        use cuteafd_loader::serving_capacity::{decode_graph_buckets::BucketsMode, muse_graphs::buckets};
+        use cuteafd_loader_muse_spark::serving_capacity::muse_graphs::buckets;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
         for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
             for graphs in [false, true] {
                 for rows in [1usize, 16, 64, 65, 128] {
@@ -350,7 +351,7 @@ mod tests {
     #[test]
     fn admission_charges_the_census_of_the_mode_the_engine_runs() {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8};
-        use cuteafd_loader::serving_capacity::muse_graphs::policy;
+        use cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy;
         use DecodeGraphBuckets::{Auto, Off, On};
         let ready = Probe { missing: Vec::new(), program_edges: vec![16, 8, 16], core_edges: vec![4, 1] };
         let missing = Probe { missing: vec!["muse_input_norm_live".into()], ..ready.clone() };

@@ -111,7 +111,7 @@ pub(super) struct Inputs<'a> {
 }
 impl<'a> Inputs<'a> {
     pub(super) fn bytes(rows: usize) -> Result<u64> {
-        cuteafd_loader::plan::families::step5::admission::input_bytes(rows)
+        cuteafd_loader_step5::plan::families::step5::admission::input_bytes(rows)
     }
 
     pub(super) fn allocate(device: Device<'a>, rows: usize, available: u64) -> Result<Self> {
@@ -136,7 +136,7 @@ pub(super) struct Step5Backend<'e, 'a> {
     // The boot scheduler's exact row limit and the compiled envelope are
     // distinct. Public startup passes the exact budget already priced by
     // admission. Wide activation requires separate qualified owners.
-    decode: cuteafd_loader::plan::families::step5::decode::DecodeShape,
+    decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape,
     context: usize,
     sequences: usize,
     library: &'a NativeLibrary,
@@ -165,7 +165,7 @@ enum Call {
 impl<'e, 'a> Step5Backend<'e, 'a> {
     pub(super) fn new(execution: &'e Execution<'e, 'a>, ranks: Vec<&'e RefCell<CacheRank<'a>>>,
         embedding: &'e TokenEmbedding<'a>, inputs: &'e Inputs<'a>,
-        decode: cuteafd_loader::plan::families::step5::decode::DecodeShape) -> Result<Self> {
+        decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape) -> Result<Self> {
         execution.require_live()?;
         ensure!(ranks.len() == execution.ownership().ranks(), "Step-5 backend owner inventory");
         let first = ranks.first().context("Step-5 backend missing cache")?.borrow();
@@ -262,11 +262,11 @@ impl<'e, 'a> Step5Backend<'e, 'a> {
     /// Startup owns slot zero and disposable pages before the scheduler exists.
     /// Run the real joins, but never publish a scratch proposal or prefix mark.
     pub(super) fn warm_decode_graphs(&self,
-        layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<()> {
+        layout: Option<cuteafd_loader_step5::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<()> {
         // Bucketed sections warm each rung once at an admitted width; the banks'
         // `graph_key` captures the rung (never cap-then-round in two places).
         let selected = super::live_rows::startup_rows(|rows| self.execution.graph_rows(rows),
-            &cuteafd_loader::serving_capacity::step5_graphs::selected_rows(
+            &cuteafd_loader_step5::serving_capacity::step5_graphs::selected_rows(
                 layout, self.prefill.0.min(self.rows).min(self.context))?);
         if selected.is_empty() { return Ok(()); }
         // Every Step-5 section is rank-local: `GRAPH_PREWARM=off` leaves them to
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn input_admission_checks_row_bounds_and_complete_bridge_storage() -> Result<()> {
-        let limit = cuteafd_loader::serving_capacity::prefill_waves::PrefillLimits::default().max_span_rows as usize;
+        let limit = cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits::default().max_span_rows as usize;
         for rows in [1, 16, 4096, 8192, limit] { assert_eq!(Inputs::bytes(rows)?, (rows * (4 + H * 6)) as u64); }
         for rows in [0, limit + 1, usize::MAX] { assert!(Inputs::bytes(rows).is_err()); }
         Ok(())

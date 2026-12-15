@@ -1,7 +1,7 @@
 use super::*;
 use crate::shared::memory::Tag;
 use crate::shared::memory::DeviceAllocation;
-use cuteafd_loader::placement::families::deepseek_v41::owners;
+use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
 
 /// One retained row (residual + pre-norm scales) and a prompt's rows: the
 /// planner's constants, so the startup pool is exactly what it charges.

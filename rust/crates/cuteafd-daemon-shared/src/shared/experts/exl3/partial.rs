@@ -17,7 +17,7 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary,
 };
-use cuteafd_loader::serving_capacity::ErgoPartialOwners;
+use cuteafd_loader_placement::serving_capacity::ErgoPartialOwners;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
@@ -782,7 +782,7 @@ mod tests {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
         use cuteafd_ffi::ergo::{Exl3RotPartial, PartialFormat, EXPERTS, HIDDEN, TOPK};
         use cuteafd_core::spark_reply::SparkReplyTransform;
-        use cuteafd_loader::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
+        use cuteafd_loader_ergo::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
         let make_entry = |format: PartialFormat, max_region_rows: usize| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -856,7 +856,7 @@ mod tests {
             },
             transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
+            sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Ready,
             spark_exl3,
         });
         use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
@@ -893,7 +893,7 @@ mod tests {
                 layers: vec![3, 5], fingerprints: Vec::new(), sha256: String::new(),
             })
         } else { None };
-        let planned = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, 6)?;
+        let planned = cuteafd_loader_ergo::placement::families::ergo::ReplyRefOwners::worker(policy, 6)?;
         let charged = planned.map(|owners| owners.q(2)).transpose()?.unwrap_or_default();
         let measured = table.as_ref().map_or(0, |table| table.device.raw_buffer().bytes);
         assert_eq!(charged, measured as u64);

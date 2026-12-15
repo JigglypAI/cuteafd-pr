@@ -5,8 +5,8 @@ use crate::shared::{dense_trellis::{CoreWeightLayout, CoreWeights},
     memory::{device::{Allocation, Device}, receipts::Inventory, weight_arena::DeviceWeightArena}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::{families::inkling2::weight_layout::{fp8_role, projection_prefix, CoordinatorWeights, NativeSource}, plan::Checkpoint,
-    serving_capacity::WeightArenaLayout};
+use cuteafd_loader_inkling2::{families::inkling2::weight_layout::fp8_role, families::inkling2::weight_layout::projection_prefix, families::inkling2::weight_layout::CoordinatorWeights, families::inkling2::weight_layout::NativeSource};
+use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
 use std::collections::BTreeMap;
 
 /// Views retain their physical backing independently of the loading object.
@@ -45,10 +45,10 @@ pub struct PendingTarget<'a> {
 }
 
 impl<'a> PendingTarget<'a> {
-    pub fn prepare(devices: Vec<Device<'a>>, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
-        checkpoint: &Checkpoint, catalog: &cuteafd_loader::OfficialV41Catalog,
-        inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-        admitted: &cuteafd_loader::placement::families::inkling2::AdmittedInkling,
+    pub fn prepare(devices: Vec<Device<'a>>, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        checkpoint: &Checkpoint, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        inputs: &cuteafd_loader_inkling2::placement::families::inkling2::InklingInputs,
+        admitted: &cuteafd_loader_inkling2::placement::families::inkling2::AdmittedInkling,
         media: crate::shared::vision::push::Contribution)
         -> Result<(Self, (Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks))> {
         use crate::shared::experts::{layer::ExpertLayer, rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy, WholeOwner}};
@@ -59,13 +59,13 @@ impl<'a> PendingTarget<'a> {
             let planned = admitted.solved.facts.allocations.iter().find(|owner| owner.id == layout.id())
                 .context("Inkling target or drafter arena absent from solved admission")?;
             ensure!(planned.bytes == layout.bytes() as u64
-                && planned.location == cuteafd_loader::placement::planner::Location::coordinator(rank as u8),
+                && planned.location == cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8),
                 "Inkling weight backing differs from solved admission: {}", layout.id());
             Ok(())
         };
         for (rank, target) in inputs.targets.iter().enumerate() { check(rank, &target.execution_arena()?)?; }
         let backings = match &inputs.local {
-            cuteafd_loader::placement::families::inkling2::LocalPackage::Installed { backings } =>
+            cuteafd_loader_inkling2::placement::families::inkling2::LocalPackage::Installed { backings } =>
                 backings.get(admitted.onboard).context("Inkling selected expert prefix missing")?.as_slice(),
             _ if admitted.onboard == 0 => &[],
             _ => anyhow::bail!("Inkling selected local expert backend missing"),
@@ -85,7 +85,7 @@ impl<'a> PendingTarget<'a> {
                 TargetWeights::record_push(device, checkpoint, layout)).collect::<Result<Vec<_>>>()?;
             let draft = if let Some(draft) = &inputs.drafter {
                 ensure!(draft.layout.weights.len() == devices.len(), "Inkling admitted drafter ranks differ");
-                let source = cuteafd_loader::formats::block_dspark::recurrent::loading::RecurrentSource::open(view)?;
+                let source = cuteafd_loader_inkling2::families::inkling2::recurrent_draft::loading::RecurrentSource::open(view)?;
                 devices.iter().zip(&draft.layout.weights).enumerate().map(|(rank, (&device, layout))| {
                     check(rank, &layout.arena)?;
                     crate::shared::speculation::recurrent_weights::Weights::load(device, &source, layout.clone(), std::ptr::null_mut())
@@ -99,7 +99,7 @@ impl<'a> PendingTarget<'a> {
         Ok((Self { targets, draft, push, dense, devices, sparks: inputs.spark_ranks, media }, (streams, ranks)))
     }
 
-    pub fn finish(self, catalog: &cuteafd_loader::OfficialV41Catalog,
+    pub fn finish(self, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         pending: crate::shared::placement::PendingSparkAdmission)
         -> Result<(Vec<TargetWeights<'a>>, Vec<Vec<crate::shared::experts::rtx::push::PushedExperts<'a>>>,
             Vec<crate::shared::speculation::recurrent_weights::Weights<'a>>)> {
@@ -114,8 +114,8 @@ impl<'a> PendingTarget<'a> {
     }
 }
 
-pub fn local_groups(backings: &[cuteafd_loader::placement::families::inkling2::LocalBacking], gpus: usize)
-    -> Result<Vec<&[cuteafd_loader::placement::families::inkling2::LocalBacking]>> {
+pub fn local_groups(backings: &[cuteafd_loader_inkling2::placement::families::inkling2::LocalBacking], gpus: usize)
+    -> Result<Vec<&[cuteafd_loader_inkling2::placement::families::inkling2::LocalBacking]>> {
     ensure!(matches!(gpus, 1 | 2) && backings.len().is_multiple_of(gpus), "Inkling expert backing rank count differs");
     backings.chunks_exact(gpus).map(|group| {
         ensure!(!group[0].layers.is_empty() && group.iter().enumerate().all(|(rank, owner)|
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn push_records_source_and_generated_final_view_without_reading_or_host_transform() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::testing::{t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let directory = tempfile::tempdir()?;
         write_snapshot(directory.path(), &serde_json::json!({}), &[
             t("model.llm.layers.0.attn.rel_logits_proj.proj", "BF16", &[16, 1024])], None);

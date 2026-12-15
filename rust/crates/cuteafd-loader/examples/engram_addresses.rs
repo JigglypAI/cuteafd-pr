@@ -1,7 +1,7 @@
 //! Reproduce request hash transactions for the official-reference qualification tool.
 use anyhow::{Context, Result};
 use cuteafd_core::EngramHistory;
-use cuteafd_loader::EngramTokenMap;
+use cuteafd_loader_io::EngramTokenMap;
 use serde::Deserialize;
 #[derive(Deserialize)]
 struct Event {

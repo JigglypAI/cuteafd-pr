@@ -157,7 +157,7 @@ pub struct MiniBackend<'a> {
     host: Option<cuteafd_hostcache::config::Config>,
     profile: RefCell<[f64; 2]>,
     pending: RefCell<Option<Pending<'a>>>,
-    selector: Vec<cuteafd_loader::placement::planner::Allocation>,
+    selector: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     selector_ready: std::cell::Cell<bool>,
     vision: Option<crate::shared::vision::perception::Binding>,
 }
@@ -167,7 +167,7 @@ impl<'a> MiniBackend<'a> {
         execution: Execution<'a>,
         context: usize,
         host: Option<cuteafd_hostcache::config::Config>,
-        plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+        plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
     ) -> Result<Self> {
         let library = execution.requests.decode.stream.device.library;
         let cache = execution.requests.cache.clone();
@@ -286,8 +286,8 @@ impl<'a> MiniBackend<'a> {
         for (index, (placement, tokens)) in sequences.iter().enumerate() {
             self.check(placement, tokens, pool)?;
             let t = &self.execution.borrow().cfg.text;
-            let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(t, true, 1)?.ring_rows;
-            cuteafd_loader::families::inkling2::verify::verify_ring(t.window, ring, tokens.len())?;
+            let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(t, true, 1)?.ring_rows;
+            cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(t.window, ring, tokens.len())?;
             ensure!(slots.insert(placement.slot), "Mini decode aliases a request state slot");
             members.push(UnitSegment {
                 sequence: index,
@@ -397,14 +397,14 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
     }
 
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Location};
         ensure!(!self.selector_ready.get(), "Mini selector initialized twice");
         selector.reserve_sampler()?;
         let physical = [self.execution.borrow().requests.decode.stream.device.id];
         let mut inventory = crate::shared::memory::receipts::Inventory::new(
             CoordinatorDevices::new(&physical)?,
             "selector",
-            cuteafd_loader::placement::planner::serving::ServingOwners::LIFETIME,
+            cuteafd_loader_placement::placement::planner::serving::ServingOwners::LIFETIME,
             cuteafd_core::memory_layout::Category::Workspace,
             "Inkling 2 Mini selector",
         );
@@ -460,7 +460,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             self.execution.borrow().requests.decode.layout.rows,
             self.unit_rows, self.vocab)?;
         let future = self.selector.iter()
-            .filter(|owner| owner.location == cuteafd_loader::placement::planner::Location::PINNED)
+            .filter(|owner| owner.location == cuteafd_loader_placement::placement::planner::Location::PINNED)
             .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
         let bytes = self.host.as_ref().map_or(0, |config|
             config.bytes / config.chunk_bytes * config.chunk_bytes);
@@ -956,11 +956,11 @@ impl crate::shared::bms_seal::BmsPageSealer for MiniBackend<'_> {
 
 fn scoring_verify_capacity(
     decode_rows: usize,
-    cfg: &cuteafd_loader::families::inkling2::Inkling2Config,
+    cfg: &cuteafd_loader_inkling2::families::inkling2::Inkling2Config,
 ) -> usize {
-    let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)
+    let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)
         .map(|layout| layout.ring_rows.saturating_sub(cfg.window))
-        .unwrap_or(cuteafd_loader::families::inkling2_mini::execution::DECODE_ROWS);
+        .unwrap_or(cuteafd_loader_inkling2::families::inkling2_mini::execution::DECODE_ROWS);
     decode_rows.min(ring)
 }
 
@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn wide_decode_rows_chunks_mini_scoring_within_swa_ring_allowance() -> Result<()> {
-        let cfg = cuteafd_loader::families::inkling2::Inkling2Config {
+        let cfg = cuteafd_loader_inkling2::families::inkling2::Inkling2Config {
             vocab_size: 201024, unpadded_vocab_size: 200058, hidden: 2304, layers: 24,
             heads: 24, kv_heads: 8, head_dim: 128, d_rel: 16, rel_extent: 1024,
             local: (0..24).map(|l| (l + 1) % 6 != 0).collect(), window: 1024, sconv_kernel: 4,
@@ -1080,7 +1080,7 @@ mod tests {
             gate_softcap: 15.0, up_softcap: 15.0, route_scale: 1.0, final_softcap: 30.0,
             max_position: 1_048_576, eos: vec![200_006],
         };
-        let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg, true, 1)?.ring_rows;
+        let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(&cfg, true, 1)?.ring_rows;
         assert_eq!(ring - cfg.window, 64);
 
         let capacity = scoring_verify_capacity(128, &cfg);
@@ -1092,7 +1092,7 @@ mod tests {
         assert!(!decode_steps.is_empty());
         for step in decode_steps {
             assert!(step.tokens.len() <= 64, "scoring chunk {} exceeds 64-row ring step", step.tokens.len());
-            cuteafd_loader::families::inkling2::verify::verify_ring(cfg.window, ring, step.tokens.len())?;
+            cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(cfg.window, ring, step.tokens.len())?;
         }
 
         let err = score_plan(583, 64, 4096, capacity, Some(65), ScorePath::Decode, false).unwrap_err();

@@ -4,7 +4,7 @@ use crate::families::hy4_common::{record_program, StepPhase, ROUTER_WIDE_SKINNY_
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::families::{hy4::records::record_programs, hy4_records::RecordScope};
+use cuteafd_loader_hy4::{families::hy4::records::record_programs, families::hy4_records::RecordScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -242,7 +242,7 @@ impl<'a> Hy4Programs<'a> {
             // A BMS record: the pre-pass leaving BF16 latent and RoPE rows for the open-page
             // writer ([`crate::families::hy4_common::bms`]; RFC #402 C4).
             mla_rank_norm_pack: if kv_format.is_bms() {
-                load(cuteafd_loader::families::hy4_bms::LATENT_STEM, cuteafd_loader::families::hy4_bms::LATENT_POINTERS)?
+                load(cuteafd_loader_hy4::families::hy4_bms::LATENT_STEM, cuteafd_loader_hy4::families::hy4_bms::LATENT_POINTERS)?
             } else {
                 load_kv(
                     &format!("mla_rank_norm_pack_{kv}"),

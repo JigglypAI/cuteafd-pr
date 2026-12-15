@@ -50,7 +50,7 @@ pub struct NativeServeArgs {
     /// concurrency * (max_draft + 1) (`DECODE_ROWS`). Serve resolves this once
     /// at boot before any allocation.
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Host RAM cap for preloading mapped tables: every table (rows and scales)
     /// when all fit and the runtime preloads rows (V4.1 Engram), else all separate
     /// per-row scales when they fit; 0 keeps all mapped.
@@ -196,7 +196,7 @@ impl NativeServeArgs {
     }
     /// Resolved decode lanes: explicit `--decode-lanes`, else 1 on 1× RTX and 2 on 2× RTX (1 at C1).
     pub fn resolved_decode_lanes(&self) -> u8 {
-        cuteafd_loader::plan::resolve_decode_lanes(
+        cuteafd_loader_plan::plan::resolve_decode_lanes(
             "deepseek_v41",
             self.decode_lanes,
             u64::from(self.concurrency),

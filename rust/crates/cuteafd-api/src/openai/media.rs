@@ -1,9 +1,7 @@
 //! Family-neutral, bounded preparation. CUDA work stays on the encoder owner.
 pub mod audio;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::media::{
-    decode_pixels_bounded, EncoderId, ImageProcessor, PreparedImage, PreprocessId, ProcessorConfig,
-};
+use cuteafd_loader_io::{media::decode_pixels_bounded, media::EncoderId, media::ImageProcessor, media::PreparedImage, media::PreprocessId, media::ProcessorConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -314,7 +312,7 @@ impl MediaPreparer {
     /// from source dimensions/grids and calls `PreparedImageGroup::expand_prompt`
     /// to check source counts, markers, vocabulary and the final context bound.
     pub fn prepare_groups(&self,sources:&[MediaSource])
-        -> Result<Vec<cuteafd_loader::media::PreparedImageGroup>> {
+        -> Result<Vec<cuteafd_loader_io::media::PreparedImageGroup>> {
         ensure!(sources.len()<=self.limits.images,"too many source images");
         let deadline=Instant::now()+Duration::from_secs(60);
         let mut decoded_bytes=0usize;let mut groups=Vec::with_capacity(sources.len());

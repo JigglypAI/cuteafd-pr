@@ -7,8 +7,8 @@
 //! recorded and the served checkpoint's own declared numerics, never from the
 //! status stored in the file.
 use crate::report::{Check, CheckStatus, Report, ServerInfo};
-use cuteafd_loader::formats::modelopt::ModelOpt;
-use cuteafd_loader::plan::checkpoint::read_json;
+use cuteafd_loader_placement::formats::modelopt::ModelOpt;
+use cuteafd_loader_placement::plan::checkpoint::read_json;
 use std::path::Path;
 
 /// Why a fidelity check is informational rather than gated.

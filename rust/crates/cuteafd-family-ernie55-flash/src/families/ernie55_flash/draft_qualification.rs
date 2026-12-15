@@ -42,7 +42,7 @@ impl Bundle {
         let actual = cuteafd_ffi::host_isa::native_library(&native);
         let actual = if actual == native { native.clone() } else { sealed_file(&root, &seal, &actual)? };
         let header: serde_json::Value = serde_json::from_reader(File::open(&manifest)?)?;
-        cuteafd_loader::families::ernie55_flash::programs::validate_coordinator_source(&header)?;
+        cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::validate_coordinator_source(&header)?;
         let names = header["programs"].as_array().context("qualification program inventory")?.iter()
             .filter_map(|p| p["name"].as_str().filter(|name| name.starts_with("ernie55")).map(str::to_owned))
             .collect::<Vec<_>>();

@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn development_preserves_muse_partial_default_but_refuses_explicit_combined_compression() {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, PartialFormat};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::PartialFormat};
         let development = ["expert_partial_bf16", "expert_partial_nvfp4", "expert_partial_fp8",
             "expert_reply_quantize", "expert_reply_dequantize", "expert_reply_stage", "expert_reply_reduce"];
         let present = |name: &str| development.contains(&name);

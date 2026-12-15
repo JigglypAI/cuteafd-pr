@@ -4,7 +4,7 @@ use crate::shared::{experts::rtx::pair::submit_scoped,
     peer_split::{attention::{self, HeadKernels, HeadMerge, HeadPrecision, HeadProjection, HeadSequence},
         PeerExchange, RankDevice, TerminalState}};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::minimax_m3::execution::HeadsLayout;
+use cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,13 +23,8 @@ use cuteafd_ffi::{
     native_attention::Fp8Projections,
     programs::Programs,
 };
-use cuteafd_loader::{
-    families::ernie55_flash::{
-        projections::{Linear, LinearStorage, NativeTensor, WeightPlan},
-        weights::fp8_role,
-    },
-    plan::checkpoint::{Checkpoint, CoreView, ProjectionStorage, SelectedProjection},
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::projections::Linear, families::ernie55_flash::projections::LinearStorage, families::ernie55_flash::projections::NativeTensor, families::ernie55_flash::projections::WeightPlan, families::ernie55_flash::weights::fp8_role};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CoreView, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
 use std::collections::BTreeMap;
 
 struct LinearProgram<'a> {
@@ -138,7 +133,7 @@ impl<'a> RankProjections<'a> {
             for (stem, layout) in &plan.linears {
                 let trellis = if let LinearStorage::Trellis(w) = &layout.storage {
                     let book = match w.codebook {
-                        cuteafd_loader::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
+                        cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1 => "mul1",
                         _ => anyhow::bail!("{stem}: ERNIE target expects MUL1"),
                     };
                     let p = Projection::load_geometry_bits(
@@ -186,7 +181,7 @@ impl<'a> RankProjections<'a> {
                 else { ArenaTag::weights("ernie55_flash/target") },
             )?;
             let dense = DenseLoad::mount(device.library);
-            dense.admit_mount(cuteafd_loader::shared::dense_read::MountLoad::from_headers(
+            dense.admit_mount(cuteafd_loader_placement::shared::dense_read::MountLoad::from_headers(
                 checkpoint
                     .tensors
                     .iter()
@@ -388,7 +383,7 @@ impl<'a> RankProjections<'a> {
     }
     pub fn scratch_bytes(&self) -> Result<usize> {
         if self.scratch_layout.extents.is_empty() { return Ok(0); }
-        cuteafd_loader::formats::trellis_core::ProjectionScratchLayout {
+        cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout {
             extents: self.scratch_layout.extents.clone(), rows: self.scratch_layout.rows,
         }.packed_bytes()
     }
@@ -648,14 +643,14 @@ fn markov_steps(rect: Rect, dst: Buffer) -> Result<Vec<Step>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::shared::dense_read::{MountLoad, STEP_BYTES};
+    use cuteafd_loader_placement::{shared::dense_read::MountLoad, shared::dense_read::STEP_BYTES};
 
     #[test]
     #[ignore = "reads the selected ERNIE checkpoint headers"]
     fn installed_draft_markov_windows_cover_each_checkpoint_word_once() -> Result<()> {
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_ERNIE55_SNAPSHOT")?);
         for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
-            let selected = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot, view)?;
+            let selected = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot, view)?;
             let checkpoint = Checkpoint::open_view(&selected)?;
             let name = "model.mtp.markov_head.markov_w1.weight";
             let rect = Rect::tensor(&checkpoint, name, None, None)?;

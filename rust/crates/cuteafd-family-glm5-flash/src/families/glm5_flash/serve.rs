@@ -78,8 +78,8 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     /// Resolved global vision policy, assigned before dispatch.
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
-    pub vision: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Auto)]
+    pub vision: cuteafd_loader_plan::plan::MediaMode,
     /// Explicit vendor template source for vision: cached HF id or snapshot directory.
     #[arg(long)]
     pub chat_template_from: Option<String>,
@@ -121,21 +121,21 @@ pub use crate::shared::serve::model_id;
 /// (`GlmEncoding::vision_template_gap`): text only, with the note to log. An explicit placement, an
 /// explicit template source and a checkpoint without a tower are returned as given; serving still
 /// refuses an explicit placement its template cannot serve.
-pub fn auto_vision(mode: cuteafd_loader::plan::MediaMode, snapshot: &std::path::Path,
-    template_from: Option<&str>) -> Result<(cuteafd_loader::plan::MediaMode, Option<String>)> {
-    use cuteafd_loader::plan::MediaMode;
+pub fn auto_vision(mode: cuteafd_loader_plan::plan::MediaMode, snapshot: &std::path::Path,
+    template_from: Option<&str>) -> Result<(cuteafd_loader_plan::plan::MediaMode, Option<String>)> {
+    use cuteafd_loader_plan::plan::MediaMode;
     if mode != MediaMode::Auto || template_from.is_some() || super::media::vision_config(mode, snapshot)?.is_none() {
         return Ok((mode, None));
     }
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
     auto_vision_view(mode, &view, template_from)
 }
 
-pub fn auto_vision_view(mode: cuteafd_loader::plan::MediaMode,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView, template_from: Option<&str>)
-    -> Result<(cuteafd_loader::plan::MediaMode, Option<String>)> {
-    use cuteafd_loader::plan::MediaMode;
+pub fn auto_vision_view(mode: cuteafd_loader_plan::plan::MediaMode,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, template_from: Option<&str>)
+    -> Result<(cuteafd_loader_plan::plan::MediaMode, Option<String>)> {
+    use cuteafd_loader_plan::plan::MediaMode;
     if mode != MediaMode::Auto || template_from.is_some() || super::media::vision_config_view(mode, view)?.is_none() {
         return Ok((mode, None));
     }
@@ -160,9 +160,9 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
 }
 
 pub(super) fn resolve_decode_rows(engine_args: &mut super::EngineArgs, max_sequences: usize, draft_length: Option<usize>) -> Result<u32> {
-    let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
+    let verify_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         "glm5_flash",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             // BMS pages (#419 stage 1) have no wide-decode writer: an unset value resolves to 64.
             requested: engine_args.decode_rows.as_option().or_else(|| engine_args.mla_kv_cache.is_bms()
                 .then_some(super::engine::DECODE_ROWS as u32)),
@@ -172,7 +172,7 @@ pub(super) fn resolve_decode_rows(engine_args: &mut super::EngineArgs, max_seque
             draft_length: if engine_args.draft.is_some() { draft_length.map(|n| n as u32) } else { Some(0) },
         },
     )?;
-    engine_args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
+    engine_args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
     cuteafd_bench::context::set_resolved("decode-rows", &verify_rows.to_string());
     Ok(verify_rows)
 }
@@ -272,7 +272,7 @@ type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Optio
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
     policy: Policy, decode_share: DecodeShareArgs, prefix: PrefixArgs,
-    vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
+    vision: cuteafd_loader_plan::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
     mut layout: console::Layout, console_text: bool,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
     args.serving_graph_policy = Some((max_sequences, args.draft.is_some()));
@@ -304,7 +304,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
     };
     let bytes = if args.serving_encoder.is_some() {
-        let (total, _) = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+        let (total, _) = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
         usize::try_from(media_cache_bytes.unwrap_or((8 << 30).min(total / 20)))?
     } else { 0 };
     args.serving_prefix = Some(prefix.clone());
@@ -413,7 +413,7 @@ struct Active<'a> {
     capacity: usize,
     lease: Lease,
     next: u32,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     generated: usize,
     buffered: usize,
     started: Instant,
@@ -530,7 +530,7 @@ fn digest(state: u64, token: u32) -> u64 {
     (state ^ u64::from(token)).wrapping_mul(0x0100_0000_01b3)
 }
 
-fn media_digest(tokens: &[u32], spans: &[cuteafd_loader::media::MediaSpan]) -> u64 {
+fn media_digest(tokens: &[u32], spans: &[cuteafd_loader_io::media::MediaSpan]) -> u64 {
     let mut state = tokens.iter().fold(DIGEST_SEED, |d, &t| digest(d, t));
     // Radix hints truncate image identity; speculative grouping must see every key byte.
     for span in spans {
@@ -627,7 +627,7 @@ mod media_tests {
 
     #[test]
     fn speculation_digest_keeps_text_and_binds_full_image_identity() {
-        use cuteafd_loader::media::{ImageKey, MediaSpan};
+        use cuteafd_loader_io::{media::ImageKey, media::MediaSpan};
         let tokens = [1, 4, 5, 6, 2];
         assert_eq!(super::media_digest(&tokens, &[]), tokens.iter().fold(super::DIGEST_SEED, |d, &t| super::digest(d, t)));
         let a = MediaSpan { start: 2, len: 1, key: ImageKey([0; 32]).into() };
@@ -679,7 +679,7 @@ fn prefix_cache<'e, 'a>(engine: &'e GlmfEngine<'a>, args: &PrefixArgs, (marks, a
 /// (41,943,040 B for DFlash2).
 pub fn draft_capacity(max_sequences: usize, draft_sequences: usize, context_slots: Option<usize>)
     -> (Option<usize>, usize) {
-    cuteafd_loader::families::glm5::draft_representation::flash_serving_draft_limits(
+    cuteafd_loader_plan::draft_representation::flash_serving_draft_limits(
         max_sequences, draft_sequences, context_slots)
 }
 
@@ -859,7 +859,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos.clone());
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
     let config = opened.view.config()?;
     let drafter = engine.drafter.as_ref();
     let mut free_slots: Vec<usize> = drafter.map_or(Vec::new(), |d| (0..d.slots()).rev().collect());
@@ -1233,7 +1233,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                         _media: p.media,
                         slot,
                         counts: [0; 4],
-                        decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?,
+                        decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?,
                         job: p.job, constraint: p.constraint, placement: p.placement, draft_from: resume, turn: None,
                         capacity: p.capacity, lease: p.lease, next: 0, generated: 0, buffered: 0, started: Instant::now(),
                         ticket: p.ticket,
@@ -2091,7 +2091,7 @@ pub mod auto_vision_tests {
     #[cfg(test)]
     use super::auto_vision;
     #[cfg(test)]
-    use cuteafd_loader::plan::MediaMode;
+    use cuteafd_loader_plan::plan::MediaMode;
     use serde_json::json;
     use std::path::Path;
 

@@ -500,7 +500,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // mHC output is not complete on the host).
         if (2..14).contains(&layer) && !self.resources.upload.staged(1)
                     && self.resources.upload.can_enqueue(1)? {
-            if let cuteafd_loader::EngramGatherPoll::Ready(lease) = requests.borrow().poll_engram_layer(batch, 1)? {
+            if let cuteafd_loader_placement::EngramGatherPoll::Ready(lease) = requests.borrow().poll_engram_layer(batch, 1)? {
                 self.resources.upload.enqueue_lease(lease, batch.engram_wave()?)?;
             }
         }

@@ -14,10 +14,8 @@ use cuteafd_ffi::{
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::coordinator::{CoordinatorContract, RankWeightLayout, WeightOperand},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand};
 use std::ffi::c_void;
 
 /// Builds a gate's Spark request for (layer, rows) from its staged routes and
@@ -68,7 +66,7 @@ impl Admission {
             (1..=4096).contains(&rows),
             "Step-5 routed rows must be 1..=4096"
         );
-        let planes = cuteafd_loader::plan::families::step5::native::routed_planes(rows)?;
+        let planes = cuteafd_loader_step5::plan::families::step5::native::routed_planes(rows)?;
         let span = rows;
         let bytes = planes
             .iter()
@@ -119,9 +117,9 @@ impl RoutedPlan {
     /// Live planes hold `span` rows (every in-flight unit); scratch holds one.
     pub(super) fn with_span(mut self, span: usize) -> Result<Self> {
         ensure!(span >= self.admission.rows, "Step-5 routed span smaller than unit capacity");
-        let live = cuteafd_loader::plan::families::step5::native::routed_planes(span)?;
+        let live = cuteafd_loader_step5::plan::families::step5::native::routed_planes(span)?;
         for plane in 0..15 {
-            if cuteafd_loader::plan::families::step5::native::routed_live(plane) {
+            if cuteafd_loader_step5::plan::families::step5::native::routed_live(plane) {
                 self.admission.planes[plane] = live[plane];
             }
         }
@@ -129,7 +127,7 @@ impl RoutedPlan {
         Ok(self)
     }
     pub fn workspace_bytes(&self) -> u64 {
-        cuteafd_loader::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
+        cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
     }
 
     pub fn prepare(
@@ -152,7 +150,7 @@ impl RoutedPlan {
         available: u64,
         reservations: &[u64],
         rank: usize,
-        ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
+        ownership: &cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
     ) -> Result<Self> {
         ensure!(ownership.layer(layer, rank)?.ffn, "Step-5 routed FFN is not owned by rank {rank}");
@@ -345,7 +343,7 @@ pub(super) struct RoutedFfn<'a> {
 }
 impl<'a> RoutedFfn<'a> {
     pub(super) fn workspace_bytes(&self) -> u64 {
-        cuteafd_loader::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
+        cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
     }
 
     pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
@@ -464,7 +462,7 @@ impl<'a> RoutedFfn<'a> {
     fn workspace(device: Device<'a>, admission: Admission,
         immutable: std::rc::Rc<RoutedWeights<'a>>, arena: Option<(&Arena<'a>, usize)>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("workspace/step5-routed");
-        let spans = cuteafd_loader::plan::families::step5::native::routed_layout(admission.rows,
+        let spans = cuteafd_loader_step5::plan::families::step5::native::routed_layout(admission.rows,
             admission.span, admission.full)?;
         let planes = scratch::region_planes(device, &spans, arena,
             crate::shared::memory::Tag::workspace("step5/routed-scratch"))?;
@@ -479,7 +477,7 @@ impl<'a> RoutedFfn<'a> {
     /// unit's rows; hook-local scratch always starts at row zero.
     fn plane(&self, index: usize) -> CuteafdDeviceBuffer {
         let buffer = self.planes[index].buffer;
-        if !cuteafd_loader::plan::families::step5::native::routed_live(index) { return buffer; }
+        if !cuteafd_loader_step5::plan::families::step5::native::routed_live(index) { return buffer; }
         let stride = buffer.bytes / self.admission.span;
         let offset = self.unit.get() * stride;
         CuteafdDeviceBuffer { ptr: buffer.ptr.wrapping_byte_add(offset), bytes: buffer.bytes - offset, ..buffer }

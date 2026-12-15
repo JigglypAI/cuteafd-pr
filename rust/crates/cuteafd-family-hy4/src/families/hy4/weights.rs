@@ -21,15 +21,13 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{Programs, VocabularyHead};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::hy4::weight_layout::{
-    fp8_role, target_arenas, target_mount_load, CoordinatorWeights, ROPE_INV_FREQ,
-};
-use cuteafd_loader::families::hy4::Hy4Config;
-use cuteafd_loader::families::hy4_common::core_split;
-use cuteafd_loader::placement::families::hy4 as hy4_placement;
-use cuteafd_loader::placement::AttentionPlacement;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::plan::families::hy4 as hy4_plan;
+use cuteafd_loader_hy4::{families::hy4::weight_layout::fp8_role, families::hy4::weight_layout::target_arenas, families::hy4::weight_layout::target_mount_load, families::hy4::weight_layout::CoordinatorWeights, families::hy4::weight_layout::ROPE_INV_FREQ};
+use cuteafd_loader_hy4::families::hy4::Hy4Config;
+use cuteafd_loader_hy4::families::hy4_common::core_split;
+use cuteafd_loader_hy4::placement::families::hy4 as hy4_placement;
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_hy4::plan::families::hy4 as hy4_plan;
 use std::collections::BTreeMap;
 
 const HEAD_WS_BYTES: usize = cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE;

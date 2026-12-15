@@ -12,8 +12,8 @@ impl CachePlacement {
         }
         Ok(Self { attention })
     }
-    pub fn from_execution_plan(plan: &cuteafd_loader::placement::LayerExecutionPlan) -> Result<Self> {
-        use cuteafd_loader::placement::{FfnMode, HopStorage, LayerMode, ResidualHome};
+    pub fn from_execution_plan(plan: &cuteafd_loader_placement::placement::LayerExecutionPlan) -> Result<Self> {
+        use cuteafd_loader_placement::{placement::FfnMode, placement::HopStorage, placement::LayerMode, placement::ResidualHome};
         ensure!(plan.modes().len() == 40, "V4.1 execution requires 40 layers");
         ensure!(plan.spec().storage == HopStorage::DirectInput && plan.spec().row_bytes == 40976,
             "V4.1 residual hops must land in the existing block inputs");
@@ -44,11 +44,9 @@ mod tests {
     use super::*;
     #[test]
     fn execution_plan_binds_single_and_ced_ownership() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::admission::{
-            live_budgets, production_request, ProductionInput,
-        };
-        use cuteafd_loader::placement::planner::{Operation, PrefillShape};
-        use cuteafd_loader::placement::*;
+        use cuteafd_loader_deepseek::{placement::families::deepseek_v41::admission::live_budgets, placement::families::deepseek_v41::admission::production_request, placement::families::deepseek_v41::admission::ProductionInput};
+        use cuteafd_loader_placement::{placement::planner::Operation, placement::planner::PrefillShape};
+        use cuteafd_loader_placement::placement::*;
         let config: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
         ))?;
@@ -57,7 +55,7 @@ mod tests {
             let placement = ProductionInput {
             blas: Vec::new(),
             expert_usage: false,
-                config: &config, gpus: ranks, context: 4096, pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(4096, Some(4096), 512)).unwrap(),
+                config: &config, gpus: ranks, context: 4096, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(4096, Some(4096), 512)).unwrap(),
                 prefill, concurrency: 1, retained_turns: 0, replicated: false, spark_ranks: 4,
                 onboard_minimum: 0, onboard_counts: None,
                 experts: vec![ExpertCost { whole: Bytes2::default(), half: [Bytes2::default(); 2],
@@ -67,10 +65,10 @@ mod tests {
                 resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
                 operation: Operation::Serving,
                 budgets: live_budgets(&vec![(1 << 40, 1 << 40, 1 << 39); ranks],
-                    &cuteafd_loader::serving_capacity::spark_memory::serving_bytes()[..4])?,
+                    &cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes()[..4])?,
             }.prepare()?.admit(production_request(4096, Some(4096), Onboard::Layers(0), prefill,
                 Operation::Serving, u64::MAX, Default::default()))?.placement;
-            let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(ranks);
+            let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(ranks);
             let plan = LayerExecutionPlan::new(&placement, spec)?;
             let map = CachePlacement::from_execution_plan(&plan)?;
             for layer in 0..40 {

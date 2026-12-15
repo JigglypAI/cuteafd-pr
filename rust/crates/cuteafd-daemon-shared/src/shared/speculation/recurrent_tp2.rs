@@ -14,7 +14,7 @@ fn reduce_output(lead: &Rank<'_>, split: &GqaHeadSplit<'_, Rank<'_>>, layer: usi
     let elements = rows * lead.config.transformer.hidden;
     match weights {
         [ProjectionWeight::Trellis(a), ProjectionWeight::Trellis(b)] => {
-            use cuteafd_loader::formats::dense_trellis::TrellisSide;
+            use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
             ensure!(a.side == TrellisSide::Input && b.side == a.side && b.shape == a.shape
                 && b.bits == a.bits && b.codebook == a.codebook, "recurrent trellis rank partials differ");
             let name = if attention { format!("layers.{layer}.self_attn.o_proj.weight") }

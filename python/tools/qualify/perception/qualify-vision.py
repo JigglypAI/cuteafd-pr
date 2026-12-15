@@ -83,7 +83,7 @@ def pack(kind, tensors, max_tokens):
             ("downsample2","vit_downsampler2.weight"),("downsample2_bias","vit_downsampler2.bias")]:setattr(extension,field,put(prefix+"."+suffix))
         spec.merger_fc2=put("vit_large_projector.weight")
     assert set(offsets)==set(tensors),set(tensors)-set(offsets)
-    source=Path(__file__).resolve().parents[4]/"rust/crates/cuteafd-loader/src/media/perception_vision.rs"
+    source=Path(__file__).resolve().parents[4]/"rust/crates/cuteafd-loader-io/src/media/perception_vision.rs"
     import re
     text=source.read_text().split("impl PerceptionKind {",1)[1]
     key="Inkling2" if ink else "Step5"
