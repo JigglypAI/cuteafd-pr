@@ -8,7 +8,9 @@ frame's argument values when the call fails. minimal_env() gives a child only:
   NO_LOGINS, TMPDIR and GIT_CEILING_DIRECTORIES), plus locale, terminal and Python
   start-up basics, and the job's device, offline and thread-count limits, and
 - whatever this pytest process set or changed after it started: conftest and
-  monkeypatch settings, the stubs and fake hosts tests point helpers at.
+  monkeypatch settings, the stubs and fake hosts tests point helpers at. A name counts
+  as set while the monkeypatch.setenv that set it is in force, also when the job had
+  already started with that same value.
 
 Everything else inherited from the launching job is dropped, whatever its name, so a
 direct pytest run in a job behaves like one under cpu-gate.
@@ -20,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
+import weakref
 
 INHERITED = frozenset((
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM',
@@ -41,8 +45,31 @@ def _digest(value: str) -> bytes:
 _STARTUP = {name: _digest(value) for name, value in os.environ.items()}
 
 
+# Names each live MonkeyPatch has set and not undone. The digests alone cannot tell a value
+# a test set again from the same value inherited unchanged.
+_PATCHED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _record_setenv(monkeypatch_type: type) -> None:
+    setenv, undo = monkeypatch_type.setenv, monkeypatch_type.undo
+
+    def recording_setenv(self, name, value, prepend=None):
+        setenv(self, name, value, prepend)
+        _PATCHED.setdefault(self, set()).add(name)
+
+    def recording_undo(self):
+        undo(self)
+        _PATCHED.pop(self, None)
+
+    monkeypatch_type.setenv, monkeypatch_type.undo = recording_setenv, recording_undo
+
+
+if 'pytest' in sys.modules:
+    _record_setenv(sys.modules['pytest'].MonkeyPatch)
+
+
 def _set_by_tests(name: str, value: str) -> bool:
-    return _STARTUP.get(name) != _digest(value)
+    return _STARTUP.get(name) != _digest(value) or any(name in names for names in _PATCHED.values())
 
 
 def minimal_env(extra: dict[str, str] | None = None, /, **overrides: str) -> dict[str, str]:

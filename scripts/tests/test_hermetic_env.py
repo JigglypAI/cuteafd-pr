@@ -108,3 +108,38 @@ def test_minimal_env_keeps_the_jobs_limits() -> None:
     child = json.loads(result.stdout)
     assert {name: child.get(name) for name in limits} == limits
     assert SECRET_NAME not in child
+
+
+def test_a_value_set_again_to_the_jobs_value_reaches_children(tmp_path: Path) -> None:
+    """Setting a variable to the value the job already had still counts as set, until it is undone."""
+    (tmp_path / "test_same_value_inner.py").write_text(f"""
+import sys
+
+import pytest
+
+sys.path.insert(0, {str(ROOT / "scripts/lib")!r})
+from hermetic_env import minimal_env
+
+NAME = "HERMETIC_ENV_846_SAME"
+
+
+def test_same_value(monkeypatch):
+    assert NAME not in minimal_env()
+    with pytest.MonkeyPatch.context() as outer:
+        outer.setenv(NAME, "1")
+        assert minimal_env()[NAME] == "1"
+        with pytest.MonkeyPatch.context() as inner:
+            inner.setenv(NAME, "1")
+        assert minimal_env()[NAME] == "1"
+        with pytest.MonkeyPatch.context() as inner:
+            inner.delenv(NAME)
+            assert NAME not in minimal_env()
+    assert NAME not in minimal_env()
+""")
+    env = minimal_env(HERMETIC_ENV_846_SAME="1")
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=", "--rootdir", str(tmp_path),
+         "--basetemp", str(tmp_path / "bt"), str(tmp_path / "test_same_value_inner.py")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr

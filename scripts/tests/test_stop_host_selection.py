@@ -1,10 +1,13 @@
 """Lean mocked stop.sh contract tests: exact host/process scope and fail-closed validation."""
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when run without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 STOP = ROOT / "stop.sh"
