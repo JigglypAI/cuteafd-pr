@@ -314,6 +314,7 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     next_transfer_id: u64,
     next_qp_cursor: usize,
     pending_ops: VecDeque<PendingOp>,
+    pending_read_bytes: usize,
     /// Strictly live in-flight transfers; entries are evicted immediately on completion or drain.
     transfers: HashMap<TransferId, InFlightTransfer>,
     /// Transfers that were still in-flight when `fail_and_drain` ran; entries are retired on query.
@@ -343,6 +344,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             next_transfer_id: 1,
             next_qp_cursor: 0,
             pending_ops: VecDeque::new(),
+            pending_read_bytes: 0,
             transfers: HashMap::new(),
             failed_transfers: HashSet::new(),
         })
@@ -411,6 +413,17 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn in_flight_write_bytes(&self) -> usize {
         self.window.in_flight_write_bytes()
+    }
+
+    pub fn in_flight_read_bytes(&self) -> usize {
+        self.window.in_flight_read_bytes()
+    }
+
+    /// Total RDMA_READ bytes currently posted in hardware SQs or queued in `pending_ops`.
+    pub fn outstanding_read_bytes(&self) -> usize {
+        self.window
+            .in_flight_read_bytes()
+            .saturating_add(self.pending_read_bytes)
     }
 
     pub fn pending_ops_len(&self) -> usize {
@@ -498,6 +511,10 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             },
         );
         for (idx, op) in ops.into_iter().enumerate() {
+            if opcode == RemoteArenaOpcode::Read {
+                self.pending_read_bytes =
+                    self.pending_read_bytes.saturating_add(op.bytes as usize);
+            }
             self.pending_ops.push_back(PendingOp {
                 transfer_id,
                 op24: idx as u32,
@@ -581,6 +598,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 let mut popped = Vec::with_capacity(chain_len);
                 for i in 0..chain_len {
                     let pending = self.pending_ops.pop_front().unwrap();
+                    if pending.opcode == RemoteArenaOpcode::Read {
+                        self.pending_read_bytes = self
+                            .pending_read_bytes
+                            .saturating_sub(pending.op.bytes as usize);
+                    }
                     let seq = seqs[i];
                     let wr_id = pack_wr_id(seq, pending.op24)?;
                     let signaled =
@@ -694,6 +716,35 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         Ok(retired_count)
     }
 
+    /// Non-blocking completion check that reads already-polled engine state **without** polling
+    /// the CQ (for callers that already called [`Self::poll_once`] in the same cycle).
+    ///
+    /// Preserves the same idempotent retirement and terminal-error semantics as [`Self::completed`]:
+    /// - Returns `Ok(true)` once every WR of `id` has completed (including on repeated queries
+    ///   while active).
+    /// - Returns `Ok(false)` while `id` still has in-flight or queued WRs.
+    /// - Returns `Err(RemoteArenaError::UnknownTransfer(id))` for never-submitted IDs.
+    /// - Once `EngineState::Terminal` is entered, returns `Err(RemoteArenaError::TransferFailed)`
+    ///   once for transfers that were in-flight at crash time, and `Err(RemoteArenaError::Terminal)`
+    ///   thereafter or for already-retired IDs.
+    pub fn completed_polled(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
+        if id.0 == 0 || id.0 >= self.next_transfer_id {
+            return Err(RemoteArenaError::UnknownTransfer(id));
+        }
+        if let EngineState::Terminal { reason } = &self.state {
+            if self.failed_transfers.remove(&id) {
+                return Err(RemoteArenaError::TransferFailed {
+                    transfer_id: id,
+                    reason: reason.clone(),
+                });
+            }
+            return Err(RemoteArenaError::Terminal {
+                reason: reason.clone(),
+            });
+        }
+        Ok(!self.transfers.contains_key(&id))
+    }
+
     /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
     ///
     /// Completion checks are intentionally **idempotent** for retired transfer IDs so the engine's
@@ -795,6 +846,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         };
         self.terminal_state = Some(TerminalState::Unproven);
         self.pending_ops.clear();
+        self.pending_read_bytes = 0;
 
         // Step 2: Transition every QP to ERR and post a signaled 0-byte flush marker.
         let mut drain_notes = Vec::new();

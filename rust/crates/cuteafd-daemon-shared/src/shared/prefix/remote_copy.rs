@@ -18,7 +18,7 @@ use crate::shared::prefix::cuda_copy::{Regions, SnapshotOwner};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_core::remote_arena::{
     split_striped_extent, StripeSlice, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_DRAIN_BOUND_MS,
-    REMOTE_ARENA_STRIPE_BYTES,
+    REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_STRIPE_BYTES,
 };
 use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
@@ -40,6 +40,54 @@ pub const DEFAULT_RELEASE_BARRIER_TIMEOUT: Duration =
     Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS * 10);
 /// Hard ceiling on configurable release-barrier deadlines so callers cannot disable the bound.
 pub const MAX_RELEASE_BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Short active-poll window after recent progress in [`RemoteArenaCopyEngine::wait`] before
+/// falling back to `std::thread::sleep` (not varied independently in the #835 sweep; avoids
+/// Linux timer-slack gaps between paced READ waves without spinning indefinitely on a stall).
+const WAIT_ACTIVE_SPIN_NS: u64 = 250_000;
+
+/// Completion-driven RDMA_READ pacing policy for [`RemoteArenaCopyEngine`].
+///
+/// Caps concurrent Spark reading ranks, total outstanding RDMA_READ bytes, and per-WR slice size
+/// (while serializing destination GPUs one `device_id` at a time) so multi-Spark fan-in does not
+/// overrun coordinator RX buffers on an otherwise idle port and trigger PFC / RoCE
+/// adaptive-retransmit stalls (#835).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadPacingConfig {
+    /// Maximum total RDMA_READ bytes outstanding across all Spark ranks simultaneously.
+    pub max_inflight_read_bytes: usize,
+    /// Maximum number of Spark ranks allowed to have RDMA_READs outstanding simultaneously.
+    pub max_concurrent_read_ranks: usize,
+    /// Maximum RDMA_READ WR payload length (splits larger 2 MiB stripes into finer slices so
+    /// CQE-driven refill stays smooth and active ranks share the read window evenly).
+    pub max_read_chunk_bytes: usize,
+}
+
+/// Default completion-driven RDMA_READ pacing policy (measured on `raptor` 400 GbE coordinator
+/// with 100 GbE Sparks in #835):
+/// - `max_concurrent_read_ranks = 3`: caps concurrent 100 GbE Spark fan-in to 300 GbE, staying
+///   below `raptor`'s 400 GbE pause watermark **on an otherwise idle port** (concurrent
+///   shared-port or active-decode traffic is unmeasured and tracked in #852; `1x4` and `2x4` are
+///   unmeasured, and `3` is tuned for a 400 GbE coordinator with 100 GbE Sparks). In the live
+///   `1x6` sweep, 3 ranks at 4, 6, and 8 MiB all produced 0 pauses and 0 stalls, whereas 4 and 6
+///   ranks at 6 MiB stalled (`r4-b6m`: 1,306 pauses, 85 ms max; `r6-b6m`: 1,826 pauses, 130 ms
+///   max) and 2 ranks capped throughput at 21.8 GB/s; only the rank bound was shown to separate
+///   clean from stalled runs.
+/// - `max_inflight_read_bytes = 4 MiB`: lowest tested in-flight read byte cap at 3 ranks (4, 6,
+///   and 8 MiB all achieved 0 pauses/0 stalls and 28.4–29.7 GB/s median on an idle port, with
+///   4 MiB showing the tightest p95 in the `1x6` sweep).
+/// - `max_read_chunk_bytes = 512 KiB`: splits coalesced 2 MiB stripes into finer WRs for
+///   CQE-driven refill (not varied independently in the sweep).
+/// - Single destination GPU at a time: multi-GPU restores drain one target `device_id` to 0
+///   outstanding READ bytes before activating the next so `mlx5_0` does not interleave
+///   cross-root-complex GPUDirect P2P writes to two GPUs simultaneously (measured on `2x6`, where
+///   concurrent dual-GPU reads stalled 20/20 even at 3 ranks / 4 MiB, whereas per-GPU serialized
+///   reads ran at 28.6 GB/s median with 0 pauses and 0 stalls on an idle port).
+pub const DEFAULT_READ_PACING: ReadPacingConfig = ReadPacingConfig {
+    max_inflight_read_bytes: 4 * 1024 * 1024,
+    max_concurrent_read_ranks: 3,
+    max_read_chunk_bytes: 512 * 1024,
+};
 
 /// Validates the coordinator host's kernel page size against [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB).
 ///
@@ -127,6 +175,13 @@ struct PendingTransfer {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct QueuedReadOp {
+    stream_i: usize,
+    issue_seq: u64,
+    op: TransferOp,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RecordedEvent {
     stream: Stream,
     up_to_seq: u64,
@@ -152,6 +207,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     regions: Regions,
     /// Sorted in lockstep with `regions.buffers` by `buffer.ptr as u64`.
     device_regions: Vec<RegisteredDeviceRegion>,
+    /// Sorted unique CUDA `device_id`s across `device_regions` (length 1 on single-GPU, 2 on TP2).
+    read_device_ids: Vec<i32>,
+    /// Index into `read_device_ids` for each entry of `device_regions`.
+    region_dev_slots: Vec<usize>,
     ranks: Vec<RemoteRankEndpoint<B>>,
     rank_arena_bytes: u64,
     chunks: Vec<Option<VirtualChunk>>,
@@ -162,11 +221,19 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     issue_seq: u64,
     stream_last_seq: [u64; 2],
     stream_transfers: [VecDeque<PendingTransfer>; 2],
+    read_pacing: ReadPacingConfig,
+    /// Paced RDMA_READ queues indexed `[dev_slot][rank_idx]` so multi-GPU restores drain one
+    /// destination GPU at a time without cross-root-complex P2P write contention.
+    queued_read_ops: Vec<Vec<VecDeque<QueuedReadOp>>>,
+    queued_read_count: [usize; 2],
+    active_read_dev_slot: Option<usize>,
+    read_rank_cursor: usize,
     terminal: TerminalState,
     /// Reusable scratch buffers to keep hot-path submissions allocation-light.
     routed: Vec<(usize, HostRange, CuteafdDeviceBuffer)>,
     stripes: Vec<StripeSlice>,
     per_rank_ops: Vec<Vec<TransferOp>>,
+    per_dev_rank_read_ops: Vec<Vec<Vec<TransferOp>>>,
     /// Registered allocation owners outlive every in-flight RDMA op (retained on unproven drain).
     owners: Vec<Rc<Allocation<'a>>>,
     retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
@@ -367,10 +434,23 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             );
         }
 
+        let mut read_device_ids: Vec<i32> = device_regions
+            .iter()
+            .map(|r| r.buffer.device_id)
+            .collect();
+        read_device_ids.sort_unstable();
+        read_device_ids.dedup();
+        let region_dev_slots: Vec<usize> = device_regions
+            .iter()
+            .map(|r| read_device_ids.binary_search(&r.buffer.device_id).unwrap())
+            .collect();
+        let num_dev_slots = read_device_ids.len();
         let num_ranks = ranks.len();
         Ok(Self {
             regions,
             device_regions,
+            read_device_ids,
+            region_dev_slots,
             ranks,
             rank_arena_bytes,
             chunks: Vec::new(),
@@ -381,10 +461,20 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             issue_seq: 0,
             stream_last_seq: [0; 2],
             stream_transfers: [VecDeque::new(), VecDeque::new()],
+            read_pacing: DEFAULT_READ_PACING,
+            queued_read_ops: (0..num_dev_slots)
+                .map(|_| (0..num_ranks).map(|_| VecDeque::new()).collect())
+                .collect(),
+            queued_read_count: [0; 2],
+            active_read_dev_slot: None,
+            read_rank_cursor: 0,
             terminal: TerminalState::Active,
             routed: Vec::new(),
             stripes: Vec::new(),
             per_rank_ops: (0..num_ranks).map(|_| Vec::new()).collect(),
+            per_dev_rank_read_ops: (0..num_dev_slots)
+                .map(|_| (0..num_ranks).map(|_| Vec::new()).collect())
+                .collect(),
             owners,
             retained,
             mr_cleanup: None,
@@ -414,6 +504,49 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
 
     pub fn is_drain_quiescent(&self) -> bool {
         matches!(self.terminal, TerminalState::Quiescent { .. })
+    }
+
+    pub fn read_pacing(&self) -> ReadPacingConfig {
+        self.read_pacing
+    }
+
+    /// Total RDMA_READ bytes currently outstanding across all Spark ranks (posted in SQs or
+    /// queued in per-rank engine `pending_ops`).
+    pub fn outstanding_read_bytes(&self) -> usize {
+        self.ranks
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.engine.outstanding_read_bytes()))
+    }
+
+    /// Number of Spark ranks currently carrying at least one outstanding RDMA_READ.
+    pub fn active_read_ranks(&self) -> usize {
+        self.ranks
+            .iter()
+            .filter(|r| r.engine.outstanding_read_bytes() > 0)
+            .count()
+    }
+
+    /// Number of RDMA_READ ops waiting in the paced refill queues across all Spark ranks.
+    pub fn queued_read_ops_len(&self) -> usize {
+        self.queued_read_count[0].saturating_add(self.queued_read_count[1])
+    }
+
+    /// Destination GPU `device_id` currently receiving in-flight RDMA_READ landings, if any.
+    pub fn active_read_device_id(&self) -> Option<i32> {
+        self.active_read_dev_slot
+            .map(|slot| self.read_device_ids[slot])
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_read_pacing(&mut self, config: ReadPacingConfig) -> Result<()> {
+        ensure!(
+            config.max_inflight_read_bytes > 0
+                && config.max_concurrent_read_ranks > 0
+                && config.max_read_chunk_bytes > 0,
+            "ReadPacingConfig bounds must all be positive: {config:?}"
+        );
+        self.read_pacing = config;
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -507,8 +640,16 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         ensure!(max_msg_bytes > 0, "RemoteArena backend reported max_msg_sz == 0");
 
         self.routed.clear();
-        for ops in &mut self.per_rank_ops {
-            ops.clear();
+        if d2h {
+            for ops in &mut self.per_rank_ops {
+                ops.clear();
+            }
+        } else {
+            for dev_ops in &mut self.per_dev_rank_read_ops {
+                for ops in dev_ops {
+                    ops.clear();
+                }
+            }
         }
 
         // Phase 1: complete upfront validation & dual-boundary splitting (device region + 2 MiB stripe).
@@ -526,9 +667,16 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             return Ok(());
         }
 
+        let slice_max_bytes = if d2h {
+            max_msg_bytes
+        } else {
+            max_msg_bytes.min(self.read_pacing.max_read_chunk_bytes.max(1))
+        };
+
         for &(reg_idx, host_piece, dev_piece) in &self.routed {
             let flat_offset = self.resolve_flat_offset(host_piece)?;
             let reg = self.device_regions[reg_idx];
+            let dev_slot = self.region_dev_slots[reg_idx];
             let local_base_offset = (dev_piece.ptr as u64)
                 .checked_sub(reg.buffer.ptr as u64)
                 .context("routed device pointer precedes registered region base")?;
@@ -544,7 +692,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 dev_piece.bytes,
                 num_ranks,
                 rank_arena_bytes,
-                max_msg_bytes,
+                slice_max_bytes,
                 &mut self.stripes,
             )
             .map_err(|e| anyhow!("{e}"))?;
@@ -556,46 +704,152 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                     .checked_add(slice.offset_in_extent as u64)
                     .context("RemoteArena local_offset overflow")?;
                 let rkey = self.ranks[slice.rank].rkey;
-                self.per_rank_ops[slice.rank].push(TransferOp {
+                let op = TransferOp {
                     local_region,
                     local_offset,
                     remote_offset: slice.remote_offset,
                     rkey,
                     bytes,
-                });
+                };
+                if d2h {
+                    self.per_rank_ops[slice.rank].push(op);
+                } else {
+                    self.per_dev_rank_read_ops[dev_slot][slice.rank].push(op);
+                }
             }
         }
 
         // Phase 2: submit per-rank single-opcode transfers immediately (RFC I1).
-        let opcode = if d2h {
-            RemoteArenaOpcode::Write
-        } else {
-            RemoteArenaOpcode::Read
-        };
+        // RDMA_WRITE (d2h) posts directly per rank; RDMA_READ (h2d) uses the zero-overhead fast
+        // path when targeting one destination GPU (matching any active GPU) and combined read
+        // bytes and active ranks fit within `read_pacing`, otherwise feeds the completion-driven
+        // per-GPU read pacer immediately.
         let next_seq = self.issue_seq + 1;
         let stream_i = stream_index(stream);
 
-        for rank_idx in 0..num_ranks {
-            if self.per_rank_ops[rank_idx].is_empty() {
-                continue;
+        if d2h {
+            for rank_idx in 0..num_ranks {
+                if self.per_rank_ops[rank_idx].is_empty() {
+                    continue;
+                }
+                let ops = std::mem::take(&mut self.per_rank_ops[rank_idx]);
+                match self.ranks[rank_idx]
+                    .engine
+                    .submit(RemoteArenaOpcode::Write, ops, None)
+                {
+                    Ok(transfer_id) => {
+                        self.stream_transfers[stream_i].push_back(PendingTransfer {
+                            issue_seq: next_seq,
+                            rank_idx,
+                            transfer_id,
+                        });
+                    }
+                    Err(err) => {
+                        let reason = format!(
+                            "RemoteArena Write submit failed on Spark rank {}: {err}",
+                            self.ranks[rank_idx].rank
+                        );
+                        self.fail_all_ranks(reason.clone());
+                        bail!("{reason}");
+                    }
+                }
             }
-            let ops = std::mem::take(&mut self.per_rank_ops[rank_idx]);
-            match self.ranks[rank_idx].engine.submit(opcode, ops, None) {
-                Ok(transfer_id) => {
-                    self.stream_transfers[stream_i].push_back(PendingTransfer {
-                        issue_seq: next_seq,
-                        rank_idx,
-                        transfer_id,
-                    });
+        } else {
+            let num_dev_slots = self.read_device_ids.len();
+            let mut single_dev_slot: Option<usize> = None;
+            let mut multi_dev = false;
+            for d in 0..num_dev_slots {
+                if self.per_dev_rank_read_ops[d].iter().any(|v| !v.is_empty()) {
+                    if single_dev_slot.is_none() {
+                        single_dev_slot = Some(d);
+                    } else {
+                        multi_dev = true;
+                        break;
+                    }
                 }
-                Err(err) => {
-                    let reason = format!(
-                        "RemoteArena {opcode:?} submit failed on Spark rank {}: {err}",
-                        self.ranks[rank_idx].rank
-                    );
-                    self.fail_all_ranks(reason.clone());
-                    bail!("{reason}");
+            }
+
+            let direct_dev_slot = if !multi_dev
+                && self.queued_read_count[0] == 0
+                && self.queued_read_count[1] == 0
+            {
+                single_dev_slot.filter(|&d| {
+                    let existing_inflight = self.outstanding_read_bytes();
+                    let dev_compatible =
+                        existing_inflight == 0 || self.active_read_dev_slot == Some(d);
+                    if !dev_compatible {
+                        return false;
+                    }
+                    let mut total_bytes = 0usize;
+                    let mut union_ranks = 0usize;
+                    for rank_idx in 0..num_ranks {
+                        let existing = self.ranks[rank_idx].engine.outstanding_read_bytes();
+                        let added: usize = self.per_dev_rank_read_ops[d][rank_idx]
+                            .iter()
+                            .fold(0usize, |acc, op| acc.saturating_add(op.bytes as usize));
+                        total_bytes = total_bytes
+                            .saturating_add(existing)
+                            .saturating_add(added);
+                        if existing > 0 || added > 0 {
+                            union_ranks += 1;
+                        }
+                    }
+                    total_bytes <= self.read_pacing.max_inflight_read_bytes
+                        && union_ranks <= self.read_pacing.max_concurrent_read_ranks
+                })
+            } else {
+                None
+            };
+
+            if let Some(d) = direct_dev_slot {
+                self.active_read_dev_slot = Some(d);
+                for rank_idx in 0..num_ranks {
+                    if self.per_dev_rank_read_ops[d][rank_idx].is_empty() {
+                        continue;
+                    }
+                    let ops = std::mem::take(&mut self.per_dev_rank_read_ops[d][rank_idx]);
+                    match self.ranks[rank_idx]
+                        .engine
+                        .submit(RemoteArenaOpcode::Read, ops, None)
+                    {
+                        Ok(transfer_id) => {
+                            self.stream_transfers[stream_i].push_back(PendingTransfer {
+                                issue_seq: next_seq,
+                                rank_idx,
+                                transfer_id,
+                            });
+                        }
+                        Err(err) => {
+                            let reason = format!(
+                                "RemoteArena Read submit failed on Spark rank {}: {err}",
+                                self.ranks[rank_idx].rank
+                            );
+                            self.fail_all_ranks(reason.clone());
+                            bail!("{reason}");
+                        }
+                    }
                 }
+            } else {
+                for d in 0..num_dev_slots {
+                    for rank_idx in 0..num_ranks {
+                        if self.per_dev_rank_read_ops[d][rank_idx].is_empty() {
+                            continue;
+                        }
+                        let queue = &mut self.queued_read_ops[d][rank_idx];
+                        let count = self.per_dev_rank_read_ops[d][rank_idx].len();
+                        queue.reserve(count);
+                        for op in self.per_dev_rank_read_ops[d][rank_idx].drain(..) {
+                            queue.push_back(QueuedReadOp {
+                                stream_i,
+                                issue_seq: next_seq,
+                                op,
+                            });
+                        }
+                        self.queued_read_count[stream_i] =
+                            self.queued_read_count[stream_i].saturating_add(count);
+                    }
+                }
+                self.pump_paced_reads()?;
             }
         }
 
@@ -605,22 +859,235 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         Ok(())
     }
 
+    fn dev_slot_min_queued_seq(&self, dev_slot: usize) -> Option<u64> {
+        self.queued_read_ops[dev_slot]
+            .iter()
+            .filter_map(|q| q.front().map(|op| op.issue_seq))
+            .min()
+    }
+
+    /// Completion-driven RDMA_READ refill pump: serializes destination GPUs (one `device_id`
+    /// receiving GPUDirect P2P writes at a time) and keeps up to
+    /// `read_pacing.max_concurrent_read_ranks` Spark ranks balanced within
+    /// `read_pacing.max_inflight_read_bytes` by always feeding the least-loaded eligible rank
+    /// first, advancing `read_rank_cursor` as idle ranks activate.
+    fn pump_paced_reads(&mut self) -> Result<usize> {
+        let num_ranks = self.ranks.len();
+        if self.queued_read_count[0] == 0 && self.queued_read_count[1] == 0 {
+            if self.outstanding_read_bytes() == 0 {
+                self.active_read_dev_slot = None;
+            }
+            return Ok(0);
+        }
+        let max_bytes = self.read_pacing.max_inflight_read_bytes.max(1);
+        let max_ranks = self
+            .read_pacing
+            .max_concurrent_read_ranks
+            .max(1)
+            .min(num_ranks);
+        let mut total_posted_ops = 0usize;
+
+        loop {
+            let mut total_inflight = 0usize;
+            for r in 0..num_ranks {
+                total_inflight =
+                    total_inflight.saturating_add(self.ranks[r].engine.outstanding_read_bytes());
+            }
+
+            let cur_dev_slot = if total_inflight > 0 {
+                let Some(d) = self.active_read_dev_slot else {
+                    break;
+                };
+                if self.dev_slot_min_queued_seq(d).is_none() {
+                    // Wait for the current GPU's remaining in-flight READs to drain before
+                    // activating another destination GPU.
+                    break;
+                }
+                d
+            } else {
+                // Wire is completely idle for READs: pick the queued destination GPU with the
+                // earliest `issue_seq`, preferring the current `active_read_dev_slot` on ties so
+                // one GPU finishes cleanly before switching.
+                let mut best: Option<(usize, u64, bool)> = None;
+                for d in 0..self.read_device_ids.len() {
+                    let Some(min_seq) = self.dev_slot_min_queued_seq(d) else {
+                        continue;
+                    };
+                    let is_cur = self.active_read_dev_slot == Some(d);
+                    let better = match best {
+                        None => true,
+                        Some((_, best_seq, best_is_cur)) => {
+                            min_seq < best_seq || (min_seq == best_seq && is_cur && !best_is_cur)
+                        }
+                    };
+                    if better {
+                        best = Some((d, min_seq, is_cur));
+                    }
+                }
+                let Some((d, _, _)) = best else {
+                    self.active_read_dev_slot = None;
+                    break;
+                };
+                self.active_read_dev_slot = Some(d);
+                d
+            };
+
+            let mut active_ranks = 0usize;
+            let mut active_with_work = 0usize;
+            let mut idle_with_work = 0usize;
+            let mut draining_only_bytes = 0usize;
+
+            for r in 0..num_ranks {
+                let rb = self.ranks[r].engine.outstanding_read_bytes();
+                let has_work = !self.queued_read_ops[cur_dev_slot][r].is_empty();
+                if rb > 0 {
+                    active_ranks += 1;
+                    if has_work {
+                        active_with_work += 1;
+                    } else {
+                        draining_only_bytes = draining_only_bytes.saturating_add(rb);
+                    }
+                } else if has_work {
+                    idle_with_work += 1;
+                }
+            }
+
+            let idle_slots = max_ranks.saturating_sub(active_ranks);
+            let effective_eligible = active_with_work + idle_slots.min(idle_with_work);
+            if effective_eligible == 0 {
+                break;
+            }
+
+            let remaining_bytes = max_bytes.saturating_sub(total_inflight);
+            let mut chosen: Option<(usize, usize, bool)> = None;
+            for step in 0..num_ranks {
+                let r = (self.read_rank_cursor + step) % num_ranks;
+                let Some(front) = self.queued_read_ops[cur_dev_slot][r].front() else {
+                    continue;
+                };
+                let rb = self.ranks[r].engine.outstanding_read_bytes();
+                let was_idle = rb == 0;
+                if was_idle && active_ranks >= max_ranks {
+                    continue;
+                }
+                let front_bytes = front.op.bytes as usize;
+                // Allow a single op exceeding `max_bytes` strictly alone when nothing is in flight.
+                if total_inflight > 0 && front_bytes > remaining_bytes {
+                    continue;
+                }
+                if chosen.is_none_or(|(_, best_rb, _)| rb < best_rb) {
+                    chosen = Some((r, rb, was_idle));
+                }
+            }
+
+            let Some((rank_idx, rank_bytes, was_idle)) = chosen else {
+                break;
+            };
+
+            let first = *self.queued_read_ops[cur_dev_slot][rank_idx].front().unwrap();
+            let target_stream_i = first.stream_i;
+            let target_issue_seq = first.issue_seq;
+            let first_bytes = first.op.bytes as usize;
+
+            let oversized_alone = total_inflight == 0 && first_bytes > remaining_bytes;
+            let turn_budget = if oversized_alone {
+                first_bytes
+            } else {
+                let shareable_bytes = max_bytes.saturating_sub(draining_only_bytes);
+                let fair_target = shareable_bytes / effective_eligible;
+                if rank_bytes < fair_target {
+                    (fair_target - rank_bytes)
+                        .max(first_bytes)
+                        .min(remaining_bytes)
+                } else {
+                    remaining_bytes
+                        .div_ceil(effective_eligible)
+                        .max(first_bytes)
+                        .min(remaining_bytes)
+                }
+            };
+
+            let mut batch = Vec::with_capacity(REMOTE_ARENA_MAX_CHAIN);
+            let mut batch_bytes = 0usize;
+            while batch.len() < REMOTE_ARENA_MAX_CHAIN {
+                let Some(next) = self.queued_read_ops[cur_dev_slot][rank_idx].front() else {
+                    break;
+                };
+                if next.stream_i != target_stream_i || next.issue_seq != target_issue_seq {
+                    break;
+                }
+                let op_bytes = next.op.bytes as usize;
+                if !batch.is_empty() && batch_bytes.saturating_add(op_bytes) > turn_budget {
+                    break;
+                }
+                let popped = self.queued_read_ops[cur_dev_slot][rank_idx]
+                    .pop_front()
+                    .unwrap();
+                self.queued_read_count[target_stream_i] =
+                    self.queued_read_count[target_stream_i].saturating_sub(1);
+                batch_bytes = batch_bytes.saturating_add(op_bytes);
+                batch.push(popped.op);
+                if oversized_alone {
+                    break;
+                }
+            }
+
+            let batch_len = batch.len();
+            debug_assert!(batch_len > 0);
+            match self.ranks[rank_idx]
+                .engine
+                .submit(RemoteArenaOpcode::Read, batch, None)
+            {
+                Ok(transfer_id) => {
+                    self.stream_transfers[target_stream_i].push_back(PendingTransfer {
+                        issue_seq: target_issue_seq,
+                        rank_idx,
+                        transfer_id,
+                    });
+                    if was_idle {
+                        self.read_rank_cursor = (rank_idx + 1) % num_ranks;
+                    }
+                    total_posted_ops += batch_len;
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "RemoteArena Read submit failed on Spark rank {}: {err}",
+                        self.ranks[rank_idx].rank
+                    );
+                    self.fail_all_ranks(reason.clone());
+                    bail!("{reason}");
+                }
+            }
+        }
+
+        Ok(total_posted_ops)
+    }
+
     /// Polls every Spark rank that has in-flight WRs or queued ops, pruning completed transfers
-    /// on both logical streams and cascading `#408` drain on any rank error (RFC I1, I2).
-    fn poll_all_ranks(&mut self) -> Result<()> {
+    /// on both logical streams, refilling any paced READ queues, and cascading `#408` drain on
+    /// any rank error (RFC I1, I2). Returns `true` when any CQE retired or paced op was posted.
+    fn poll_all_ranks(&mut self) -> Result<bool> {
         self.ensure_active()?;
+        let mut made_progress = false;
         for rank_idx in 0..self.ranks.len() {
             let engine = &mut self.ranks[rank_idx].engine;
             if engine.in_flight_wrs() == 0 && engine.pending_ops_len() == 0 {
                 continue;
             }
-            if let Err(err) = engine.poll_once() {
-                let reason = format!(
-                    "RemoteArena CQ poll failed on Spark rank {}: {err}",
-                    self.ranks[rank_idx].rank
-                );
-                self.fail_all_ranks(reason.clone());
-                bail!("{reason}");
+            match engine.poll_once() {
+                Ok(retired) => {
+                    if retired > 0 {
+                        made_progress = true;
+                    }
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "RemoteArena CQ poll failed on Spark rank {}: {err}",
+                        self.ranks[rank_idx].rank
+                    );
+                    self.fail_all_ranks(reason.clone());
+                    bail!("{reason}");
+                }
             }
         }
 
@@ -628,9 +1095,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             let mut idx = 0;
             while idx < self.stream_transfers[stream_i].len() {
                 let entry = self.stream_transfers[stream_i][idx];
-                match self.ranks[entry.rank_idx].engine.completed(entry.transfer_id) {
+                match self.ranks[entry.rank_idx]
+                    .engine
+                    .completed_polled(entry.transfer_id)
+                {
                     Ok(true) => {
                         self.stream_transfers[stream_i].remove(idx);
+                        made_progress = true;
                     }
                     Ok(false) => {
                         idx += 1;
@@ -646,7 +1117,16 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 }
             }
         }
-        Ok(())
+
+        if self.queued_read_count[0] > 0 || self.queued_read_count[1] > 0 {
+            if self.pump_paced_reads()? > 0 {
+                made_progress = true;
+            }
+        } else if self.outstanding_read_bytes() == 0 {
+            self.active_read_dev_slot = None;
+        }
+
+        Ok(made_progress)
     }
 
     /// Cascades `#408` terminal drain across EVERY Spark rank and records whether DMA quiescence
@@ -660,6 +1140,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         }
         self.stream_transfers[0].clear();
         self.stream_transfers[1].clear();
+        for dev_qs in &mut self.queued_read_ops {
+            for q in dev_qs {
+                q.clear();
+            }
+        }
+        self.queued_read_count = [0; 2];
+        self.active_read_dev_slot = None;
         let mut all_quiescent = true;
         for rank in &mut self.ranks {
             let _ = rank.engine.fail_and_drain(reason.clone());
@@ -705,9 +1192,22 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     }
 
     fn event_done(&self, recorded: RecordedEvent) -> bool {
-        !self.stream_transfers[stream_index(recorded.stream)]
+        let stream_i = stream_index(recorded.stream);
+        if self.stream_transfers[stream_i]
             .iter()
             .any(|t| t.issue_seq <= recorded.up_to_seq)
+        {
+            return false;
+        }
+        if self.queued_read_count[stream_i] == 0 {
+            return true;
+        }
+        !self.queued_read_ops.iter().any(|dev_qs| {
+            dev_qs.iter().any(|q| {
+                q.iter()
+                    .any(|op| op.stream_i == stream_i && op.issue_seq <= recorded.up_to_seq)
+            })
+        })
     }
 }
 
@@ -797,26 +1297,33 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
 
     fn completed(&mut self, event: Event) -> Result<bool> {
         let recorded = self.lookup_event(event)?;
-        self.poll_all_ranks()?;
+        let _ = self.poll_all_ranks()?;
         Ok(self.event_done(recorded))
     }
 
     fn wait(&mut self, event: Event, budget_ns: u64) -> Result<bool> {
         let recorded = self.lookup_event(event)?;
-        let deadline = self.now_ns().saturating_add(budget_ns);
+        let start_ns = self.now_ns();
+        let deadline = start_ns.saturating_add(budget_ns);
+        let mut last_progress_ns = start_ns;
         loop {
-            self.poll_all_ranks()?;
+            let made_progress = self.poll_all_ranks()?;
             if self.event_done(recorded) {
                 return Ok(true);
             }
-            let remaining = deadline.saturating_sub(self.now_ns());
+            let now = self.now_ns();
+            let remaining = deadline.saturating_sub(now);
             if remaining == 0 {
                 return Ok(false);
             }
-            if remaining > 50_000 {
-                std::thread::sleep(Duration::from_nanos(remaining.min(20_000)));
-            } else {
+            if made_progress {
+                last_progress_ns = now;
+                continue;
+            }
+            if now.saturating_sub(last_progress_ns) < WAIT_ACTIVE_SPIN_NS || remaining <= 50_000 {
                 std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_nanos(remaining.min(20_000)));
             }
         }
     }
@@ -834,13 +1341,20 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
         let started = Instant::now();
         let mut spins = 0u32;
         loop {
-            if let Err(err) = self.poll_all_ranks() {
-                return match &self.terminal {
-                    TerminalState::Quiescent { .. } => Ok(()),
-                    TerminalState::Unproven { .. } | TerminalState::Active => Err(err),
-                };
+            match self.poll_all_ranks() {
+                Ok(made_progress) => {
+                    if made_progress {
+                        spins = 0;
+                    }
+                }
+                Err(err) => {
+                    return match &self.terminal {
+                        TerminalState::Quiescent { .. } => Ok(()),
+                        TerminalState::Unproven { .. } | TerminalState::Active => Err(err),
+                    };
+                }
             }
-            if self.stream_transfers[stream_i].is_empty() {
+            if self.stream_transfers[stream_i].is_empty() && self.queued_read_count[stream_i] == 0 {
                 return Ok(());
             }
             let remaining = bounded_timeout.saturating_sub(started.elapsed());
@@ -1624,6 +2138,1250 @@ pub mod tests {
                 *expected,
                 "chunk {} aliased by mixed-size allocation",
                 chunk.id
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_bounds_peak_inflight_bytes_and_concurrent_ranks_across_multi_rank_restore()
+        -> Result<()>
+    {
+        // 6 Spark ranks x 4 MiB = 24 MiB cluster; store 12 MiB (2 MiB per rank) and restore under
+        // strict pacing (max 1 MiB in-flight, max 3 concurrent ranks, max 256 KiB chunk).
+        let gpu_base = 0x5000_0000u64;
+        let payload_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, payload_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        let pacing = ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        };
+        copy.set_read_pacing(pacing)?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 9) ^ 0x5a) as u8)
+            .collect();
+        shared.write(0, 0, &expected);
+
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Disable auto-execution so we step completions deterministically and audit every peak.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        shared.write(0, 0, &vec![0u8; payload_len]);
+
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+
+        let mut peak_bytes = copy.outstanding_read_bytes();
+        let mut peak_ranks = copy.active_read_ranks();
+        let mut seen_ranks = [false; 6];
+        for r in 0..6 {
+            if copy.rank_engine(r).outstanding_read_bytes() > 0 {
+                seen_ranks[r] = true;
+            }
+        }
+        assert!(peak_bytes <= pacing.max_inflight_read_bytes);
+        assert!(peak_ranks <= pacing.max_concurrent_read_ranks);
+        assert_eq!(peak_ranks, 3, "initial wave must saturate all 3 allowed concurrent ranks");
+        assert_eq!(
+            peak_bytes, pacing.max_inflight_read_bytes,
+            "initial wave must fill the 1 MiB byte window"
+        );
+        assert!(copy.queued_read_ops_len() > 0);
+        assert!(!copy.completed(ev)?);
+
+        // Complete one QP at a time across active ranks, asserting strict bounds after every step.
+        let mut steps = 0usize;
+        let mut qp_cursor = 0usize;
+        while !copy.completed(ev)? {
+            steps += 1;
+            assert!(steps < 500, "paced restore did not converge within 500 steps");
+
+            let bytes_now = copy.outstanding_read_bytes();
+            let ranks_now = copy.active_read_ranks();
+            assert!(
+                bytes_now <= pacing.max_inflight_read_bytes,
+                "step {steps}: outstanding READ bytes {bytes_now} exceeded bound {}",
+                pacing.max_inflight_read_bytes
+            );
+            assert!(
+                ranks_now <= pacing.max_concurrent_read_ranks,
+                "step {steps}: active READ ranks {ranks_now} exceeded bound {}",
+                pacing.max_concurrent_read_ranks
+            );
+            peak_bytes = peak_bytes.max(bytes_now);
+            peak_ranks = peak_ranks.max(ranks_now);
+
+            let mut completed_any = false;
+            for r in 0..6 {
+                if copy.rank_engine(r).outstanding_read_bytes() > 0 {
+                    seen_ranks[r] = true;
+                    let qp = qp_cursor % copy.rank_engine(r).backend().num_qps();
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                    completed_any = true;
+                    break;
+                }
+            }
+            qp_cursor += 1;
+            assert!(completed_any, "stalled with incomplete event and no active READ rank");
+        }
+
+        assert_eq!(peak_bytes, pacing.max_inflight_read_bytes);
+        assert_eq!(peak_ranks, pacing.max_concurrent_read_ranks);
+        assert!(seen_ranks.iter().all(|&s| s), "all 6 ranks must participate: {seen_ranks:?}");
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert_eq!(copy.active_read_ranks(), 0);
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(shared.read(0, 0, payload_len), expected);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_handles_single_op_larger_than_bound_and_unequal_chunk_sizes() -> Result<()> {
+        // 4 ranks; byte bound = 256 KiB, max_read_chunk_bytes = 2 MiB so a 512 KiB contiguous
+        // slice becomes a single op exceeding the byte bound (deadlock-prevention path), mixed
+        // with unequal smaller extents across all 4 ranks.
+        let gpu_base = 0x6000_0000u64;
+        let gpu_len = 8 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            4,
+            4 << 20,
+            &[(gpu_base, gpu_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        let pacing = ReadPacingConfig {
+            max_inflight_read_bytes: 256 << 10,
+            max_concurrent_read_ranks: 2,
+            max_read_chunk_bytes: 2 << 20,
+        };
+        copy.set_read_pacing(pacing)?;
+        let chunk = copy.allocate_chunk(8 << 20)?;
+
+        // Place unequal ranges on distinct 2 MiB stripes (ranks 0, 1, 2, 3):
+        // rank 0: 512 KiB (> 256 KiB bound!) + 16 KiB
+        // rank 1: 192 KiB + 64 KiB
+        // rank 2: 384 KiB (> 256 KiB bound!) + 4 KiB
+        // rank 3: 128 KiB + 96 KiB
+        let spans: &[(usize, usize)] = &[
+            (0, 512 << 10),
+            (512 << 10, 16 << 10),
+            (2 << 20, 192 << 10),
+            ((2 << 20) + (192 << 10), 64 << 10),
+            (4 << 20, 384 << 10),
+            ((4 << 20) + (384 << 10), 4 << 10),
+            (6 << 20, 128 << 10),
+            ((6 << 20) + (128 << 10), 96 << 10),
+        ];
+
+        // Fill GPU with deterministic non-zero bytes and store each span to Spark ranks.
+        let mut expected_map = Vec::new();
+        let mut store_pairs = Vec::new();
+        let mut restore_pairs = Vec::new();
+        for (idx, &(off, len)) in spans.iter().enumerate() {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i + idx * 17).wrapping_mul(29) ^ 0xa5) as u8)
+                .collect();
+            shared.write(0, off, &data);
+            expected_map.push((off, data));
+            let dev = DeviceRange {
+                addr: gpu_base + off as u64,
+                bytes: len,
+            };
+            let host = HostRange {
+                chunk: chunk.id,
+                offset: off,
+                bytes: len,
+            };
+            store_pairs.push((dev, host));
+            restore_pairs.push((host, dev));
+        }
+        copy.d2h_many(Stream::Store, &store_pairs)?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Zero GPU, switch to manual completion, and verify oversized ops ALWAYS run strictly alone.
+        shared.write(0, 0, &vec![0u8; gpu_len]);
+        for r in 0..4 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        copy.h2d_many(Stream::Restore, &restore_pairs)?;
+        let ev = copy.record(Stream::Restore)?;
+
+        let mut saw_oversized_alone = false;
+        let mut steps = 0usize;
+        while !copy.completed(ev)? {
+            steps += 1;
+            assert!(steps < 200, "unequal/oversized restore did not converge");
+            let inflight = copy.outstanding_read_bytes();
+            let active = copy.active_read_ranks();
+            assert!(active <= pacing.max_concurrent_read_ranks);
+            if inflight > pacing.max_inflight_read_bytes {
+                // Must ONLY happen for a single oversized op running completely alone!
+                assert_eq!(active, 1, "oversized op must run strictly alone on 1 rank");
+                let total_wrs: usize = (0..4).map(|r| copy.rank_engine(r).in_flight_wrs()).sum();
+                assert_eq!(total_wrs, 1, "oversized op must post strictly 1 WR alone");
+                saw_oversized_alone = true;
+            }
+            for r in 0..4 {
+                if copy.rank_engine(r).outstanding_read_bytes() > 0 {
+                    for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                        copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                    }
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_oversized_alone, "expected to observe single oversized op running alone");
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        for (off, expected) in expected_map {
+            assert_eq!(shared.read(0, off, expected.len()), expected);
+        }
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_zero_overhead_passthrough_and_write_path_independence() -> Result<()> {
+        let gpu_base = 0x7000_0000u64;
+        let cluster_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, cluster_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        assert_eq!(copy.read_pacing(), DEFAULT_READ_PACING);
+        let chunk = copy.allocate_chunk(cluster_len)?;
+        let pattern: Vec<u8> = (0..cluster_len)
+            .map(|i| (i.wrapping_mul(13) ^ 0x3c) as u8)
+            .collect();
+        shared.write(0, 0, &pattern);
+
+        // Manual completion to observe exact immediate posting behavior.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+
+        // 1. WRITE path (d2h) of 12 MiB across all 6 ranks is NOT throttled by READ pacing.
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: cluster_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: cluster_len,
+            },
+        )?;
+        let store_ev = copy.record(Stream::Store)?;
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        for r in 0..6 {
+            assert_eq!(
+                copy.rank_engine(r).in_flight_write_bytes(),
+                2 << 20,
+                "WRITE path must post all 6 ranks immediately (rank {r})"
+            );
+            assert_eq!(copy.rank_engine(r).outstanding_read_bytes(), 0);
+        }
+        // Complete all WRITEs cleanly.
+        for r in 0..6 {
+            for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        }
+        assert!(copy.completed(store_ev)?);
+
+        // 2. Small READ below bound (3 MiB across 2 ranks <= 4 MiB & <= 3 ranks) uses zero-overhead
+        //    direct passthrough: zero queued ops, all 3 MiB posted immediately!
+        let small_len = 3 << 20;
+        shared.write(0, 0, &vec![0u8; small_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: small_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: small_len,
+            },
+        )?;
+        let fast_ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.queued_read_ops_len(), 0, "below-bound READ must bypass paced queue");
+        assert_eq!(copy.active_read_ranks(), 2);
+        assert_eq!(copy.outstanding_read_bytes(), small_len);
+        assert_eq!(copy.rank_engine(0).in_flight_transfers_len(), 1);
+        assert_eq!(copy.rank_engine(1).in_flight_transfers_len(), 1);
+        for r in 0..2 {
+            for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        }
+        assert!(copy.completed(fast_ev)?);
+        assert_eq!(shared.read(0, 0, small_len), pattern[..small_len]);
+
+        // 3. Concurrent in-flight WRITEs across all 6 ranks must NOT count against or block READ pacing.
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: cluster_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: cluster_len,
+            },
+        )?;
+        let conc_store_ev = copy.record(Stream::Store)?;
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: cluster_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: cluster_len,
+            },
+        )?;
+        let conc_restore_ev = copy.record(Stream::Restore)?;
+        assert_eq!(
+            copy.active_read_ranks(),
+            DEFAULT_READ_PACING.max_concurrent_read_ranks,
+            "in-flight WRITEs must not suppress READ pacing rank slots"
+        );
+        assert!(copy.outstanding_read_bytes() <= DEFAULT_READ_PACING.max_inflight_read_bytes);
+        assert!(copy.outstanding_read_bytes() > 0);
+        for _ in 0..64 {
+            for r in 0..6 {
+                for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                }
+            }
+            if copy.completed(conc_store_ev)? && copy.completed(conc_restore_ev)? {
+                break;
+            }
+        }
+        assert!(copy.completed(conc_store_ev)?);
+        assert!(copy.completed(conc_restore_ev)?);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_partial_failure_during_refill_cascades_408_drain_and_clears_queues() -> Result<()>
+    {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let owner = Rc::new(Allocation::dmabuf_exportable(
+            device,
+            8 << 20,
+            crate::shared::memory::TEST,
+        )?);
+        let weak = Rc::downgrade(&owner);
+        let (mut copy, _shared, failures) = make_mock_cluster(
+            4,
+            2 << 20,
+            &[(owner.buffer.ptr as u64, owner.buffer.bytes, 0, false)],
+            vec![Rc::clone(&owner)],
+            None,
+        )?;
+        let ptr = owner.buffer.ptr as u64;
+        drop(owner);
+
+        copy.set_read_pacing(ReadPacingConfig {
+            max_inflight_read_bytes: 512 << 10,
+            max_concurrent_read_ranks: 2,
+            max_read_chunk_bytes: 256 << 10,
+        })?;
+        for r in 0..4 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+
+        // Inject PartialPost on rank 2, which stays queued until ranks 0/1 complete and refill fires.
+        copy.rank_engine_mut(2)
+            .backend_mut()
+            .push_fault(MockFault::PartialPost {
+                qp_idx: 0,
+                posted: 0,
+            });
+        let chunk = copy.allocate_chunk(8 << 20)?;
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: 8 << 20,
+            },
+            DeviceRange {
+                addr: ptr,
+                bytes: 8 << 20,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.active_read_ranks(), 2);
+        assert!(copy.queued_read_ops_len() > 0);
+
+        // Drain ranks 0 and 1 until completion-driven refill posts to rank 2 and hits PartialPost.
+        let mut saw_err = false;
+        for _ in 0..32 {
+            for r in 0..2 {
+                for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                }
+            }
+            if copy.completed(ev).is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "refill submit fault on rank 2 must fail closed");
+        assert!(copy.is_terminal());
+        assert!(copy.is_drain_quiescent());
+        assert_eq!(
+            copy.queued_read_ops_len(),
+            0,
+            "fail_all_ranks must clear all queued paced READ ops"
+        );
+        for r in 0..4 {
+            assert!(copy.rank_engine(r).is_terminal());
+            assert!(copy.rank_engine(r).backend().destroyed);
+        }
+        assert!(!failures.lock().unwrap().is_empty());
+        drop(copy);
+        assert!(
+            weak.upgrade().is_none(),
+            "quiescent drain after refill fault must release device owners cleanly"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_wait_and_release_barrier_drain_multi_wave_six_rank_restore() -> Result<()> {
+        // Exercises `wait()` and `release_barrier()` across a 24 MiB 6-rank restore under the
+        // shipping `DEFAULT_READ_PACING` (3 ranks, 4 MiB, 512 KiB) so multi-wave refill and
+        // exact event ordering are verified end-to-end.
+        let gpu_base = 0x8000_0000u64;
+        let payload_len = 24 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, payload_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(53) ^ (i >> 11) ^ 0xc3) as u8)
+            .collect();
+        shared.write(0, 0, &expected);
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Restore via `wait()`
+        shared.write(0, 0, &vec![0u8; payload_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        assert!(copy.queued_read_ops_len() > 0);
+        assert!(copy.wait(ev, 5_000_000_000)?);
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert_eq!(shared.read(0, 0, payload_len), expected);
+
+        // Restore via `release_barrier()`
+        shared.write(0, 0, &vec![0u8; payload_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+        )?;
+        assert!(copy.queued_read_ops_len() > 0);
+        copy.release_barrier(Stream::Restore)?;
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert_eq!(shared.read(0, 0, payload_len), expected);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_serializes_multi_gpu_destinations_without_cross_gpu_overlap() -> Result<()> {
+        // 2 GPUs (device_id 0 -> read_reg 0, device_id 1 -> read_reg 2) x 6 Spark ranks.
+        let gpu0_base = 0x9000_0000u64;
+        let gpu1_base = 0xa000_0000u64;
+        let gpu_len = 6 << 20;
+        let total_len = gpu_len * 2;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[
+                (gpu0_base, gpu_len, 0, true),
+                (gpu1_base, gpu_len, 1, true),
+            ],
+            Vec::new(),
+            None,
+        )?;
+        let pacing = ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        };
+        copy.set_read_pacing(pacing)?;
+        let chunk = copy.allocate_chunk(total_len)?;
+
+        // Interleave 256 KiB slices from GPU 0 and GPU 1 across the entire 12 MiB chunk so every
+        // 2 MiB Spark stripe contains segments belonging to BOTH GPUs (mirroring TP2 KV layout).
+        let expected_gpu0: Vec<u8> = (0..gpu_len)
+            .map(|i| (i.wrapping_mul(19) ^ (i >> 7) ^ 0x2a) as u8)
+            .collect();
+        let expected_gpu1: Vec<u8> = (0..gpu_len)
+            .map(|i| (i.wrapping_mul(41) ^ (i >> 8) ^ 0x7d) as u8)
+            .collect();
+        shared.write(0, 0, &expected_gpu0);
+        shared.write(2, 0, &expected_gpu1);
+
+        let unit = 256 << 10;
+        let mut store_pairs = Vec::new();
+        let mut restore_pairs = Vec::new();
+        let mut host_off = 0usize;
+        for step in 0..(gpu_len / unit) {
+            let dev_off = step * unit;
+            let d0 = DeviceRange {
+                addr: gpu0_base + dev_off as u64,
+                bytes: unit,
+            };
+            let h0 = HostRange {
+                chunk: chunk.id,
+                offset: host_off,
+                bytes: unit,
+            };
+            host_off += unit;
+            let d1 = DeviceRange {
+                addr: gpu1_base + dev_off as u64,
+                bytes: unit,
+            };
+            let h1 = HostRange {
+                chunk: chunk.id,
+                offset: host_off,
+                bytes: unit,
+            };
+            host_off += unit;
+            store_pairs.push((d0, h0));
+            store_pairs.push((d1, h1));
+            restore_pairs.push((h0, d0));
+            restore_pairs.push((h1, d1));
+        }
+        assert_eq!(host_off, total_len);
+        copy.d2h_many(Stream::Store, &store_pairs)?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Switch to manual completion so we audit every single WR posted across all 6 ranks.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+
+        let posted_read_regions = |c: &RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>,
+                                   cursors: &mut [usize; 6]|
+         -> Vec<u32> {
+            let mut newly_posted = Vec::new();
+            for r in 0..6 {
+                let posted = &c.rank_engine(r).backend().posted_local_regions;
+                for &(op, reg_id) in &posted[cursors[r]..] {
+                    if op == RemoteArenaOpcode::Read {
+                        newly_posted.push(reg_id);
+                    }
+                }
+                cursors[r] = posted.len();
+            }
+            newly_posted
+        };
+        let mut cursors = [0usize; 6];
+        for r in 0..6 {
+            cursors[r] = copy.rank_engine(r).backend().posted_local_regions.len();
+        }
+
+        // Case A: small interleaved multi-GPU batch (512 KiB total <= 1 MiB bound, 1 rank) MUST
+        // STILL serialize GPU 0 before GPU 1 instead of firing both GPUs simultaneously.
+        shared.write(0, 0, &vec![0u8; unit]);
+        shared.write(2, 0, &vec![0u8; unit]);
+        copy.h2d_many(Stream::Restore, &restore_pairs[..2])?;
+        let small_ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.active_read_device_id(), Some(0));
+        assert!(copy.queued_read_ops_len() > 0, "multi-GPU batch must not fire both GPUs at once");
+        let wave0 = posted_read_regions(&copy, &mut cursors);
+        assert!(!wave0.is_empty());
+        assert!(
+            wave0.iter().all(|&reg| reg == 0),
+            "only GPU 0 (reg 0) may post initially, got {wave0:?}"
+        );
+        // Complete GPU 0; GPU 1 activates ONLY after GPU 0 reaches 0 outstanding READ bytes.
+        for r in 0..6 {
+            for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        }
+        assert!(!copy.completed(small_ev)?);
+        assert_eq!(copy.active_read_device_id(), Some(1));
+        let wave1 = posted_read_regions(&copy, &mut cursors);
+        assert!(!wave1.is_empty());
+        assert!(
+            wave1.iter().all(|&reg| reg == 2),
+            "after GPU 0 drains, only GPU 1 (reg 2) may post, got {wave1:?}"
+        );
+        for r in 0..6 {
+            for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        }
+        assert!(copy.completed(small_ev)?);
+        assert_eq!(copy.active_read_device_id(), None);
+        assert_eq!(shared.read(0, 0, unit), expected_gpu0[..unit]);
+        assert_eq!(shared.read(2, 0, unit), expected_gpu1[..unit]);
+
+        // Case B: full 12 MiB interleaved multi-GPU restore across all 6 ranks under pacing.
+        shared.write(0, 0, &vec![0u8; gpu_len]);
+        shared.write(2, 0, &vec![0u8; gpu_len]);
+        copy.h2d_many(Stream::Restore, &restore_pairs)?;
+        let full_ev = copy.record(Stream::Restore)?;
+
+        let mut phase_switches = Vec::new();
+        let mut cur_dev: Option<i32> = None;
+        let mut peak_bytes = 0usize;
+        let mut peak_ranks = 0usize;
+        let mut seen_ranks = [false; 6];
+        let mut steps = 0usize;
+        let mut qp_cursor = 0usize;
+
+        loop {
+            let active_dev = copy.active_read_device_id();
+            let newly_posted = posted_read_regions(&copy, &mut cursors);
+            if let Some(dev) = active_dev {
+                if cur_dev != Some(dev) {
+                    phase_switches.push(dev);
+                    cur_dev = Some(dev);
+                }
+                let expected_reg = if dev == 0 { 0 } else { 2 };
+                assert!(
+                    newly_posted.iter().all(|&reg| reg == expected_reg),
+                    "step {steps}: while GPU {dev} active (reg {expected_reg}), saw cross-GPU READ posts {newly_posted:?}"
+                );
+            } else {
+                assert!(newly_posted.is_empty());
+            }
+
+            let bytes_now = copy.outstanding_read_bytes();
+            let ranks_now = copy.active_read_ranks();
+            assert!(bytes_now <= pacing.max_inflight_read_bytes);
+            assert!(ranks_now <= pacing.max_concurrent_read_ranks);
+            peak_bytes = peak_bytes.max(bytes_now);
+            peak_ranks = peak_ranks.max(ranks_now);
+
+            if copy.completed(full_ev)? {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 600, "multi-GPU paced restore did not converge");
+
+            let mut completed_any = false;
+            for r in 0..6 {
+                if copy.rank_engine(r).outstanding_read_bytes() > 0 {
+                    seen_ranks[r] = true;
+                    let qp = qp_cursor % copy.rank_engine(r).backend().num_qps();
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                    completed_any = true;
+                    break;
+                }
+            }
+            qp_cursor += 1;
+            assert!(completed_any, "stalled with incomplete multi-GPU restore");
+        }
+
+        assert_eq!(
+            phase_switches,
+            vec![0, 1],
+            "multi-GPU restore must drain GPU 0 completely before switching once to GPU 1"
+        );
+        assert_eq!(peak_bytes, pacing.max_inflight_read_bytes);
+        assert_eq!(peak_ranks, pacing.max_concurrent_read_ranks);
+        assert!(seen_ranks.iter().all(|&s| s));
+        assert_eq!(copy.active_read_device_id(), None);
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(shared.read(0, 0, gpu_len), expected_gpu0);
+        assert_eq!(shared.read(2, 0, gpu_len), expected_gpu1);
+
+        // Case C: back-to-back single-GPU small `h2d` calls (GPU 0 direct passthrough, then GPU 1
+        // submitted while GPU 0 is still in flight) must serialize GPU 1 behind GPU 0.
+        shared.write(0, 0, &vec![0u8; unit]);
+        shared.write(2, 0, &vec![0u8; unit]);
+        copy.h2d(Stream::Restore, restore_pairs[0].0, restore_pairs[0].1)?;
+        assert_eq!(copy.queued_read_ops_len(), 0, "first single-GPU small READ takes direct path");
+        assert_eq!(copy.active_read_device_id(), Some(0));
+        let c0 = posted_read_regions(&copy, &mut cursors);
+        assert!(c0.iter().all(|&reg| reg == 0) && !c0.is_empty());
+
+        copy.h2d(Stream::Restore, restore_pairs[1].0, restore_pairs[1].1)?;
+        let c_ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.active_read_device_id(), Some(0));
+        assert!(
+            copy.queued_read_ops_len() > 0,
+            "second GPU must queue while GPU 0 is still in flight"
+        );
+        assert!(
+            posted_read_regions(&copy, &mut cursors).is_empty(),
+            "GPU 1 must not post any WR before GPU 0 drains"
+        );
+        for _ in 0..4 {
+            for r in 0..6 {
+                for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                }
+            }
+            if copy.completed(c_ev)? {
+                break;
+            }
+        }
+        assert!(copy.completed(c_ev)?);
+        assert_eq!(copy.active_read_device_id(), None);
+        assert_eq!(shared.read(0, 0, unit), expected_gpu0[..unit]);
+        assert_eq!(shared.read(2, 0, unit), expected_gpu1[..unit]);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_error_completion_with_queued_ops_clears_queues_and_never_posts_after_failure()
+        -> Result<()>
+    {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let payload_len = 12 << 20;
+        let owner = Rc::new(Allocation::dmabuf_exportable(
+            device,
+            payload_len,
+            crate::shared::memory::TEST,
+        )?);
+        let ptr = owner.buffer.ptr as u64;
+        let weak = Rc::downgrade(&owner);
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(ptr, payload_len, 0, false)],
+            vec![Rc::clone(&owner)],
+            None,
+        )?;
+        drop(owner);
+
+        copy.set_read_pacing(ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        })?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let pattern: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(23) ^ 0x6b) as u8)
+            .collect();
+        shared.write(0, 0, &pattern);
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: ptr,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Manual completion + MidChainError on rank 1 so wave 1 posts normally across ranks 0..2
+        // while ranks 3..5 stay queued, and rank 1 emits an error CQE on the next poll.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        let rank1_qps = copy.rank_engine(1).backend().num_qps();
+        for qp_idx in 0..rank1_qps {
+            copy.rank_engine_mut(1)
+                .backend_mut()
+                .push_fault(MockFault::MidChainError {
+                    qp_idx,
+                    fail_index: 0,
+                    status: 12,
+                    garbage_opcode: 0xdead_beef,
+                });
+        }
+        shared.write(0, 0, &vec![0u8; payload_len]);
+
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: ptr,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.active_read_ranks(), 3);
+        assert!(copy.queued_read_ops_len() > 0);
+
+        let read_posts = |c: &RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>| -> Vec<usize> {
+            (0..6)
+                .map(|r| {
+                    c.rank_engine(r)
+                        .backend()
+                        .posted_local_regions
+                        .iter()
+                        .filter(|&&(op, _)| op == RemoteArenaOpcode::Read)
+                        .count()
+                })
+                .collect()
+        };
+        let posts_before = read_posts(&copy);
+        assert!(posts_before[0..3].iter().all(|&n| n > 0));
+        assert_eq!(
+            &posts_before[3..6],
+            &[0, 0, 0],
+            "ranks 3..5 must remain strictly queued before poll"
+        );
+
+        // Retire success CQEs on rank 0 BEFORE rank 1's error CQE in the same `poll_all_ranks`
+        // pass to verify error handling aborts BEFORE `pump_paced_reads()` can refill anything.
+        let rank0_qps = copy.rank_engine(0).backend().num_qps();
+        for qp in 0..rank0_qps {
+            copy.rank_engine_mut(0).backend_mut().complete_qp(qp, false);
+        }
+
+        assert!(
+            copy.completed(ev).is_err(),
+            "error completion on rank 1 must fail closed"
+        );
+        assert!(copy.is_terminal());
+        assert!(copy.is_drain_quiescent());
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.active_read_device_id(), None);
+        assert_eq!(
+            read_posts(&copy),
+            posts_before,
+            "fail_all_ranks must never post queued READ ops after an error completion"
+        );
+        for r in 0..6 {
+            assert!(copy.rank_engine(r).is_terminal());
+            assert!(copy.rank_engine(r).backend().destroyed);
+        }
+        assert!(
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: 4096,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: 4096,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(read_posts(&copy), posts_before);
+        assert!(!failures.lock().unwrap().is_empty());
+        drop(copy);
+        assert!(
+            weak.upgrade().is_none(),
+            "quiescent drain after error completion must release device owners"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_wait_honors_budget_expiry_while_progress_arrives_and_barrier_drains()
+        -> Result<()>
+    {
+        // With `auto_execute_on_post = true`, every `poll_all_ranks()` retires a wave and refills
+        // the next (`made_progress == true`). With `budget_ns == 0`, `wait()` must check the
+        // deadline BEFORE `continue` and return `Ok(false)` after at most one poll instead of
+        // running through all remaining waves past its budget (N1).
+        let gpu_base = 0xb000_0000u64;
+        let payload_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, payload_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        copy.set_read_pacing(ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        })?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(47) ^ (i >> 10) ^ 0x91) as u8)
+            .collect();
+        shared.write(0, 0, &expected);
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        shared.write(0, 0, &vec![0u8; payload_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        let queued_before = copy.queued_read_ops_len();
+        assert!(queued_before > 8, "expected multi-wave queued READ ops");
+
+        let done = copy.wait(ev, 0)?;
+        assert!(
+            !done,
+            "wait(ev, 0) must return Ok(false) at deadline even when poll_all_ranks made progress"
+        );
+        let queued_after_wait = copy.queued_read_ops_len();
+        assert!(
+            queued_after_wait < queued_before,
+            "first poll must still advance one paced wave (before={queued_before}, after={queued_after_wait})"
+        );
+        assert!(
+            queued_after_wait > 0,
+            "wait(ev, 0) must stop after one poll while pieces remain queued"
+        );
+
+        // Subsequent release_barrier must drain every remaining wave cleanly and restore exact data.
+        copy.release_barrier(Stream::Restore)?;
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert!(copy.completed(ev)?);
+        assert_eq!(shared.read(0, 0, payload_len), expected);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_drop_with_queued_ops_drains_or_times_out_without_posting_queued_ranks()
+        -> Result<()>
+    {
+        const HANG: Duration = Duration::from_secs(30);
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let payload_len: usize = 12 << 20;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(59) ^ (i >> 9) ^ 0x4e) as u8)
+            .collect();
+        let pacing = ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        };
+
+        // Case A: Healthy engine dropped while READ pieces remain queued drains all queued waves
+        // cleanly via Drop's release_barrier and releases device owners.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            drop(copy);
+            assert!(weak.upgrade().is_none());
+            assert!(failures.lock().unwrap().is_empty());
+            assert_eq!(shared.read(0, 0, payload_len), expected);
+        }
+
+        // Case B: Hung rank dropped while ranks 3..5 remain queued times out promptly, cascades
+        // quiescent #408 drain, releases device owners, and never posts/DMAs queued ranks 3..5.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            let started = Instant::now();
+            drop(copy);
+            assert!(started.elapsed() < HANG);
+            assert!(
+                weak.upgrade().is_none(),
+                "quiescent drain on drop timeout must release device owners"
+            );
+            assert!(failures
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("release_barrier timed out after 15 ms")));
+            assert!(
+                shared.read(0, 6 << 20, 6 << 20).iter().all(|&b| b == 0),
+                "queued stripes for ranks 3..5 must never be posted or written after drop timeout"
+            );
+        }
+
+        // Case C: Hung rank + DropMarkerFlush (unproven quiescence) on drop with queued ops exits
+        // promptly, retains device owners via mem::forget, and never posts queued ranks 3..5.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, _failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            copy.rank_engine_mut(0)
+                .backend_mut()
+                .push_fault(MockFault::DropMarkerFlush { qp_idx: 0 });
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            let started = Instant::now();
+            drop(copy);
+            assert!(started.elapsed() < HANG);
+            assert!(
+                weak.upgrade().is_some(),
+                "unproven quiescence on drop with queued ops must retain device owners"
+            );
+            assert!(
+                shared.read(0, 6 << 20, 6 << 20).iter().all(|&b| b == 0),
+                "queued stripes for ranks 3..5 must remain untouched after unproven drop"
             );
         }
         Ok(())

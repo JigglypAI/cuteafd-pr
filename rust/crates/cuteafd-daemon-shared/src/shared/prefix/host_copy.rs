@@ -409,11 +409,15 @@ where
                     &committed_ranks,
                 ),
             );
+            let read_pacing = remote.read_pacing();
             tracing::info!(
                 ranks = rank_count,
                 per_rank_arena_bytes,
                 cluster_bytes = per_rank_arena_bytes.saturating_mul(rank_count),
                 max_inflight_write_bytes = ?EngineConfig::default().max_inflight_write_bytes,
+                max_inflight_read_bytes = read_pacing.max_inflight_read_bytes,
+                max_concurrent_read_ranks = read_pacing.max_concurrent_read_ranks,
+                max_read_chunk_bytes = read_pacing.max_read_chunk_bytes,
                 use_ro1_write_source = REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
                 "HOST_CACHE_PLACEMENT=spark attached RemoteArenaCopyEngine"
             );

@@ -131,6 +131,7 @@ pub struct CreditWindow {
     next_seq: u64,
     in_flight_wrs: usize,
     in_flight_write_bytes: usize,
+    in_flight_read_bytes: usize,
 }
 
 impl CreditWindow {
@@ -167,6 +168,7 @@ impl CreditWindow {
             next_seq: 1,
             in_flight_wrs: 0,
             in_flight_write_bytes: 0,
+            in_flight_read_bytes: 0,
         })
     }
 
@@ -194,6 +196,10 @@ impl CreditWindow {
 
     pub fn in_flight_write_bytes(&self) -> usize {
         self.in_flight_write_bytes
+    }
+
+    pub fn in_flight_read_bytes(&self) -> usize {
+        self.in_flight_read_bytes
     }
 
     pub fn live_table_len(&self) -> usize {
@@ -283,10 +289,17 @@ impl CreditWindow {
             );
             qp.fifo.push_back(entry);
             self.in_flight_wrs += 1;
-            if entry.opcode == RemoteArenaOpcode::Write {
-                self.in_flight_write_bytes = self
-                    .in_flight_write_bytes
-                    .saturating_add(entry.bytes as usize);
+            match entry.opcode {
+                RemoteArenaOpcode::Write => {
+                    self.in_flight_write_bytes = self
+                        .in_flight_write_bytes
+                        .saturating_add(entry.bytes as usize);
+                }
+                RemoteArenaOpcode::Read => {
+                    self.in_flight_read_bytes = self
+                        .in_flight_read_bytes
+                        .saturating_add(entry.bytes as usize);
+                }
             }
         }
         Ok(())
@@ -444,6 +457,7 @@ impl CreditWindow {
         debug_assert!(self.live_table.is_empty());
         debug_assert_eq!(self.in_flight_wrs, 0);
         debug_assert_eq!(self.in_flight_write_bytes, 0);
+        debug_assert_eq!(self.in_flight_read_bytes, 0);
         all
     }
 
@@ -453,10 +467,17 @@ impl CreditWindow {
             let removed = self.live_table.remove(&entry.seq);
             debug_assert!(removed.is_some());
             self.in_flight_wrs = self.in_flight_wrs.saturating_sub(1);
-            if entry.opcode == RemoteArenaOpcode::Write {
-                self.in_flight_write_bytes = self
-                    .in_flight_write_bytes
-                    .saturating_sub(entry.bytes as usize);
+            match entry.opcode {
+                RemoteArenaOpcode::Write => {
+                    self.in_flight_write_bytes = self
+                        .in_flight_write_bytes
+                        .saturating_sub(entry.bytes as usize);
+                }
+                RemoteArenaOpcode::Read => {
+                    self.in_flight_read_bytes = self
+                        .in_flight_read_bytes
+                        .saturating_sub(entry.bytes as usize);
+                }
             }
             retired.push(RetiredWr {
                 seq: entry.seq,
@@ -644,5 +665,63 @@ mod tests {
                 ref retired_wrs,
             } if failed_seq == seqs[0] && retired_wrs.len() == 1
         ));
+    }
+
+    #[test]
+    fn tracks_in_flight_read_bytes_separately_from_write_bytes() {
+        let mut win = CreditWindow::new(&[10, 20], 8).unwrap();
+        let seqs = win.reserve_sequences(3).unwrap();
+        win.record_posted(
+            0,
+            &[
+                PostedWr {
+                    seq: seqs[0],
+                    op24: 0,
+                    transfer_id: TransferId(1),
+                    opcode: RemoteArenaOpcode::Write,
+                    bytes: 4096,
+                    signaled: true,
+                },
+                PostedWr {
+                    seq: seqs[1],
+                    op24: 1,
+                    transfer_id: TransferId(2),
+                    opcode: RemoteArenaOpcode::Read,
+                    bytes: 8192,
+                    signaled: true,
+                },
+            ],
+        )
+        .unwrap();
+        win.record_posted(
+            1,
+            &[PostedWr {
+                seq: seqs[2],
+                op24: 0,
+                transfer_id: TransferId(3),
+                opcode: RemoteArenaOpcode::Read,
+                bytes: 16384,
+                signaled: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(win.in_flight_write_bytes(), 4096);
+        assert_eq!(win.in_flight_read_bytes(), 8192 + 16384);
+
+        let wc_read_qp1 = CuteafdRemoteArenaWc {
+            wr_id: pack_wr_id(seqs[2], 0).unwrap(),
+            status: CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
+            opcode: CUTEAFD_REMOTE_ARENA_OP_READ,
+            qp_num: 20,
+            vendor_err: 0,
+        };
+        win.retire_success_cqe(&wc_read_qp1).unwrap();
+        assert_eq!(win.in_flight_write_bytes(), 4096);
+        assert_eq!(win.in_flight_read_bytes(), 8192);
+
+        let flushed = win.force_flush_all();
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(win.in_flight_write_bytes(), 0);
+        assert_eq!(win.in_flight_read_bytes(), 0);
     }
 }
