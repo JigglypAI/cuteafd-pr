@@ -708,12 +708,12 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         ensure!(rows > 0 && rows <= self.decode.rows(), "Step-5 verify rows exceed admitted budget");
         self.state.verify(|| self.execute(sequences, pool, verify_kind(speculative), Call::Append, None)).map(Some)
     }
-    /// Teacher-forced rows reach the Sparks as prefill-shaped scoring rows.
+    /// Teacher-forced rows take the wire of a plain live step (#838), with graphs off.
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         self.state.retire();
         self.execution.without_graphs(|| self.immediate(sequences, pool,
-            cuteafd_transport::ExpertV2SourceKind::Prefill, Call::Append, None).map(Some))
+            verify_kind(false), Call::Append, None).map(Some))
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
@@ -879,14 +879,14 @@ mod tests {
     }
 
     #[test]
-    fn source_metadata_separates_scoring_decode_and_speculation() {
+    fn scored_decode_steps_take_the_decode_wave_and_speculation_its_own() {
         use cuteafd_transport::ExpertV2SourceKind::{Decode, MtpVerify};
         assert_eq!(verify_kind(false), Decode);
         assert_eq!(verify_kind(true), MtpVerify);
         let source = include_str!("backend.rs");
         let scoring = source.split_once("    fn score_device(").unwrap().1
             .split_once("    fn verify_bucket_rows(").unwrap().0;
-        assert!(scoring.contains("ExpertV2SourceKind::Prefill"));
+        assert!(scoring.contains("verify_kind(false), Call::Append, None") && !scoring.contains("Prefill"));
         assert!(scoring.contains("without_graphs("));
     }
 

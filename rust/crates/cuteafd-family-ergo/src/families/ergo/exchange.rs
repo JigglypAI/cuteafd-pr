@@ -517,9 +517,9 @@ mod tests {
         Ok(())
     }
 
-    /// RFC #573 C3/C4: same-format i8 in both phases with `mean`. Prefill (and Score, which
-    /// sends `Prefill` rows) records are 8592 B under flag bit 22; decode and MtpVerify
-    /// records are 8576 B without it. The intake plane and the endpoint ring are the max
+    /// RFC #573 C3/C4: same-format i8 in both phases with `mean`. Prefill records are
+    /// 8592 B under flag bit 22; decode, MtpVerify and scored decode records are 8576 B
+    /// without it. The intake plane and the endpoint ring are the max
     /// over the phases, so a full referenced prefill unit never trips `validate_payload`.
     #[test]
     fn referenced_i8_prefill_fits_its_return_slot_and_ring() -> Result<()> {

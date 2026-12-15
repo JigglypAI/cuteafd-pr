@@ -33,8 +33,8 @@ pub struct Reply {
 impl Reply {
     pub const LOCAL: Self = Self { format: SparkReplyFormat::Bf16, reference: false };
 
-    /// The phase's resolved wire: prefill and Score steps take `phases.prefill`, decode and
-    /// MtpVerify `phases.decode`.
+    /// The phase's resolved wire: prefill units take `phases.prefill`; decode, MtpVerify and
+    /// scored decode steps `phases.decode`.
     pub fn spark(phases: ErgoPhases, prefill: bool) -> Self {
         let wire = phases.phase(prefill);
         Self { format: wire.format.into(), reference: wire.reference }

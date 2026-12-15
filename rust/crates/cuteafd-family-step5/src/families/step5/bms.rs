@@ -463,7 +463,7 @@ mod tests {
         let backend = include_str!("backend.rs");
         assert!(backend.contains("self.bms.map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer)"));
         // Teacher-forced and verify rows are appends: staged whole, sealed by the scheduler's commit.
-        for append in ["verify_kind(speculative), Call::Append", "ExpertV2SourceKind::Prefill, Call::Append, None"] {
+        for append in ["verify_kind(speculative), Call::Append", "verify_kind(false), Call::Append, None"] {
             assert!(backend.contains(append), "{append}");
         }
     }

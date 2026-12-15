@@ -56,9 +56,9 @@ impl VerifyMode {
     pub fn source_kind(self) -> cuteafd_transport::ExpertV2SourceKind {
         use cuteafd_transport::ExpertV2SourceKind::*;
         match self {
-            Self::Decode => Decode,
+            // Scored decode steps take the wire, format and kernels of live decode (#838).
+            Self::Decode | Self::Score => Decode,
             Self::Verify => MtpVerify,
-            Self::Score => Prefill,
         }
     }
     pub fn eager(self) -> bool {
@@ -1026,7 +1026,7 @@ mod tests {
         use cuteafd_transport::ExpertV2SourceKind::*;
         assert_eq!(VerifyMode::Decode.source_kind(), Decode);
         assert_eq!(VerifyMode::Verify.source_kind(), MtpVerify);
-        assert_eq!(VerifyMode::Score.source_kind(), Prefill);
+        assert_eq!(VerifyMode::Score.source_kind(), Decode);
         assert!(VerifyMode::Score.eager());
         assert!(!VerifyMode::Decode.eager() && !VerifyMode::Verify.eager());
     }
@@ -1259,6 +1259,8 @@ mod tests {
     struct PackedHeads<'a> {
         library: &'a NativeLibrary,
         heads: usize,
+        /// The wave kind and rows of every verify.
+        verified: Vec<(cuteafd_transport::ExpertV2SourceKind, usize)>,
     }
     impl<'a> Execution<'a> for PackedHeads<'a> {
         type Ticket = ();
@@ -1347,10 +1349,12 @@ mod tests {
         }
         fn verify(
             &mut self,
-            _: &[(&mut Placement, &[u32])],
-            _: VerifyMode,
+            sequences: &[(&mut Placement, &[u32])],
+            mode: VerifyMode,
         ) -> Result<DeviceLogits> {
-            unreachable!()
+            let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
+            self.verified.push((mode.source_kind(), rows));
+            Ok(DeviceLogits { ptr: std::ptr::null(), rows, vocab: 8, stride: 8, stream: std::ptr::null_mut(), greedy: None })
         }
         fn accept(&mut self, _: &[common::Verified<'_, Placement, DraftState, ()>]) -> Result<()> {
             unreachable!()
@@ -1396,6 +1400,7 @@ mod tests {
             execution: RefCell::new(PackedHeads {
                 library: &library,
                 heads: 0,
+                verified: vec![],
             }),
             library: &library,
             shape,
@@ -1442,6 +1447,54 @@ mod tests {
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes.iter().all(Result::is_ok));
         assert_eq!((read, adapter.execution.borrow().heads), (2, 2));
+        Ok(())
+    }
+
+    /// #838: both sections of a fidelity run scored through prefill waves. The decode section
+    /// sends decode waves of at most `DECODE_ROWS` rows, in the decode reply format.
+    #[test]
+    fn decode_scoring_sends_decode_waves_and_prefill_scoring_prefill_waves() -> Result<()> {
+        use common::Backend;
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use cuteafd_core::{spark_reply::SparkReplyFormats, ErgoSparkExl3Mode, SparkReplyFormat::{Bf16, I8}};
+        use cuteafd_loader_ergo::families::ergo::{replies::{ErgoPartialPolicy, PartialFormat, ReplyInputs}, NativeSparkFormat};
+        use cuteafd_transport::ExpertV2SourceKind::{self, Decode, Prefill};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        let shape = Shape { unit_rows: 128, waves: 3, context: 1024, slots: 4, decode_rows: 64, host_prefix_bytes: 0 };
+        let adapter = Adapter {
+            drafter: None, prefix_drafter: None, cfg: &cfg, caches: &[], readers: vec![],
+            execution: RefCell::new(PackedHeads { library: &library, heads: 0, verified: vec![] }),
+            library: &library, shape, packing: PackingMode::Unrestricted, profile: RefCell::new([0.; 2]),
+        };
+        let section = |path: &str| -> Result<Vec<(ExpertV2SourceKind, usize)>> {
+            let mut pool = RefPagePool::new(32, 64);
+            let mut placement = Placement { slot: 0, pages: pool.alloc(8)?, len: 0 };
+            // No wanted position: nothing is read back from the fake's logits.
+            let probe = Some(Probe::new(ProbeSpec { score_from: Some(100), score_path: Some(path.into()),
+                score_positions: Some(Default::default()), ..Default::default() }));
+            let scored = probe::score(&library, &probe, &[7; 400], 100, 384, adapter.scoring_verify_capacity(), None, true,
+                false, &mut placement,
+                |placement, chunk, _, _| {
+                    placement.len += chunk.len();
+                    // `Mounted` begins every prefill unit with this kind.
+                    adapter.execution.borrow_mut().verified.push((Prefill, chunk.len()));
+                    Ok(Some(probe::ScoreLogits::Recorded))
+                },
+                |placement, chunk| adapter.score_device(&mut [(placement, chunk)], &pool)?.context("logits"))?;
+            assert_eq!(scored, 300);
+            Ok(std::mem::take(&mut adapter.execution.borrow_mut().verified))
+        };
+        let decode = section("decode")?;
+        assert_eq!(decode, [(Prefill, 100), (Decode, 64), (Decode, 64), (Decode, 64), (Decode, 64), (Decode, 43)]);
+        assert_eq!(section("prefill")?, [(Prefill, 100), (Prefill, 299)]);
+        // What `Exchange::send` picks for each kind.
+        let phases = ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats { prefill: Some(I8), decode: Some(Bf16) }, transform: Default::default(),
+            experts: NativeSparkFormat::Exl3, sidecar: cuteafd_loader_ergo::families::ergo::replies::SidecarState::Absent, spark_exl3: ErgoSparkExl3Mode::Grouped })?;
+        let format = |kind| phases.phase(kind == Prefill).format;
+        assert_eq!((format(decode[0].0), format(decode[1].0)), (PartialFormat::I8, PartialFormat::Bf16));
         Ok(())
     }
 

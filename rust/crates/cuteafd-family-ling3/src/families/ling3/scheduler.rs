@@ -54,7 +54,8 @@ pub enum VerifyMode {
 impl VerifyMode {
     pub fn source_kind(self) -> cuteafd_transport::ExpertV2SourceKind {
         use cuteafd_transport::ExpertV2SourceKind::*;
-        match self { Self::Decode => Decode, Self::Verify => MtpVerify, Self::Score => Prefill }
+        // Scored decode steps are decode waves (#838).
+        match self { Self::Decode | Self::Score => Decode, Self::Verify => MtpVerify }
     }
 }
 
@@ -761,7 +762,7 @@ mod tests {
         use cuteafd_transport::ExpertV2SourceKind::*;
         assert_eq!(VerifyMode::Decode.source_kind(), Decode);
         assert_eq!(VerifyMode::Verify.source_kind(), MtpVerify);
-        assert_eq!(VerifyMode::Score.source_kind(), Prefill);
+        assert_eq!(VerifyMode::Score.source_kind(), Decode);
         use crate::shared::decode_graph::device::Cycle;
         for mode in [VerifyMode::Decode, VerifyMode::Verify, VerifyMode::Score] {
             assert_eq!(mode.graph_cycle(false), None);
@@ -769,6 +770,35 @@ mod tests {
         assert_eq!(VerifyMode::Score.graph_cycle(true), None);
         assert_eq!(VerifyMode::Decode.graph_cycle(true), Some(Cycle::Decode));
         assert_eq!(VerifyMode::Verify.graph_cycle(true), Some(Cycle::Verify));
+    }
+
+    /// #838: both sections of a fidelity run scored through prefill waves. The decode section
+    /// sends decode waves of at most `DECODE_ROWS` rows and the prefill section none.
+    #[test]
+    fn decode_scoring_sends_decode_waves_and_prefill_scoring_none() -> Result<()> {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use cuteafd_transport::ExpertV2SourceKind::Decode;
+        with_adapter(4, 1, |adapter| {
+            let section = |path: &str| -> Result<Vec<(cuteafd_transport::ExpertV2SourceKind, usize)>> {
+                let mut pool = RefPagePool::new(64, 64);
+                let mut p = placement(&mut pool, 0, 8)?;
+                // No wanted position: nothing is read back from the recorder's logits.
+                let probe = Some(Probe::new(ProbeSpec { score_from: Some(100), score_path: Some(path.into()),
+                    score_positions: Some(vec![]), ..Default::default() }));
+                let scored = probe::score(adapter.library, &probe, &[7; 400], 100, 3072, adapter.scoring_verify_capacity(),
+                    None, true, false, &mut p,
+                    |p, chunk, rows, position| adapter.prefill_scoring(p, chunk, rows, position, &probe, &pool),
+                    |p, chunk| adapter.score_device(&mut [(p, chunk)], &pool)?.context("logits"))?;
+                assert_eq!((scored, p.len), (300, 399));
+                Ok(calls(adapter).into_iter().filter_map(|call| match call {
+                    Call::Verify(step, _) => Some((step.mode.source_kind(), step.rows)),
+                    _ => None,
+                }).collect())
+            };
+            assert_eq!(section("decode")?, [(Decode, 64), (Decode, 64), (Decode, 64), (Decode, 64), (Decode, 43)]);
+            assert_eq!(section("prefill")?, []);
+            Ok(())
+        })
     }
 
     #[test]
