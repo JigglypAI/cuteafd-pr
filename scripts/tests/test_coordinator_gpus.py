@@ -20,7 +20,9 @@ import pytest
 
 from launcher_sandbox import FAKE_GPU_PCI, FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
 from test_run_family_dispatch import SPLIT_CONFIGS, _coordinator_gpus, _family_launch_result
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = ROOT / "scripts/lib/coordinator-gpus.py"

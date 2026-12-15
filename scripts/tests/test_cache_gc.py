@@ -18,7 +18,9 @@ _SCRIPTS_LIB = str(ROOT / 'scripts/lib')
 if _SCRIPTS_LIB not in sys.path:
     sys.path.insert(0, _SCRIPTS_LIB)
 import cache_gc_host_agent as gc  # noqa: E402
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 NOW = time.time()
 OLD = NOW - 30 * 86400

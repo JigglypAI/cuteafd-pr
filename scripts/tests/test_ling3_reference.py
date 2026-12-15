@@ -14,7 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference"))
 from families.ling3 import sources
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 FIXTURE = ROOT / "scripts/tests/fixtures/ling3-inventory.json"
 

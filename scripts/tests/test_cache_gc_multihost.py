@@ -29,7 +29,9 @@ sys.path.insert(0, str(ROOT / 'scripts/lib'))
 
 import cache_gc_host_agent as agent
 import cache_gc_multihost as mh
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 _REAL_SCAN_PROCESSES_DETAILED = agent._scan_processes_detailed
 _REAL_PROC_CHECK_TARGET = agent._proc_check_target

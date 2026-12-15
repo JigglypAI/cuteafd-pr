@@ -38,7 +38,9 @@ sys.path.insert(0, str(ROOT / 'scripts/lib'))
 import wip_slot_lifecycle as lc  # noqa: E402
 import cache_gc_host_agent as ha  # noqa: E402
 import cache_gc_multihost as mh  # noqa: E402
-from hermetic_env import minimal_env  # #846: children never get the job's environment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 _CARDS_SPEC = importlib.util.spec_from_file_location('wip_cards', ROOT / 'scripts/bench/wip-cards.py')
 cards = importlib.util.module_from_spec(_CARDS_SPEC)
