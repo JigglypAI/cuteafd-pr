@@ -315,8 +315,11 @@ mod tests {
         let backend = include_str!("backend.rs");
         let verify = backend.split_once("    fn verify_device(").unwrap().1.split_once("    fn score_device(").unwrap().0;
         assert!(verify.contains("self.decode(sequences, pool, true, true)"));
-        let score = backend.split_once("    fn score_device(").unwrap().1.split_once("if let Some(retained)").unwrap().0;
-        assert!(score.contains("if self.owners.storage.bms.is_some() {") && score.contains("return self.decode(sequences, pool, false, false);"));
+        let score = backend.split_once("    fn score_device(").unwrap().1.split_once("    fn verify_bucket_rows(").unwrap().0;
+        assert!(score.contains("self.decode(sequences, pool, false, false)"));
+        assert!(!score.contains("self.prefill(") && !score.contains("draft_prefix") && !score.contains("storage.bms"));
+        let prefill = backend.split_once("    fn prefill_scoring(").unwrap().1.split_once("    fn packed_limits(").unwrap().0;
+        assert!(prefill.contains("self.prefill(") && !prefill.contains("self.decode("));
         assert!(include_str!("attention.rs").contains("let attention = match super::bms::reader(decode) {"));
         assert_eq!(reader(true), Mode::AttentionDecode);
         assert_eq!(reader(false), Mode::AttentionExtend);

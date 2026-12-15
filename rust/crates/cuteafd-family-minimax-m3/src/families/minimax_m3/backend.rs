@@ -107,6 +107,71 @@ fn publish<F: PrefixFamily<Placement = Placement>>(family: &F,
     Ok(())
 }
 
+// Live dSpark rounds stage until selection. A score step knows every input
+// already and must commit both frontiers before the next scheduler call.
+fn decode_step<F: PrefixFamily<Placement = Placement>, T>(
+    family: &F, sequences: &mut [(&mut Placement, &[u32])], submitted: Vec<Submitted>,
+    pending: &RefCell<Option<Vec<Submitted>>>, retain_receipt: bool, has_draft: bool,
+    run: impl FnOnce(&[ServingRequest<'_>]) -> Result<T>,
+    commit_draft: impl FnOnce(usize, usize, &[crate::shared::speculation::dflash::ContextRow], &mut T) -> Result<usize>,
+) -> Result<T> {
+    let queries = submitted.iter().enumerate().flat_map(|(sequence, request)|
+        (0..request.tokens.len()).map(move |row| (sequence, row))).collect::<Vec<_>>();
+    let mut placements = queries.iter().map(|&(sequence, row)| Placement {
+        len: submitted[sequence].placement.len + row, ..submitted[sequence].placement.clone()
+    }).collect::<Vec<_>>();
+    let requests = placements.iter_mut().zip(&queries).map(|(placement, &(sequence, row))| {
+        let request = &submitted[sequence];
+        ServingRequest { identity: request.identity, kind: ExpertV2SourceKind::Decode,
+            start: placement.len, heads: placement.len..placement.len + 1,
+            tokens: &request.tokens[row..row + 1], placement }
+    }).collect::<Vec<_>>();
+    let mut logits = run(&requests)?;
+    if has_draft {
+        if retain_receipt {
+            *pending.borrow_mut() = Some(submitted);
+            return Ok(logits);
+        }
+        let [sent] = submitted.as_slice() else { anyhow::bail!("MiniMax score requires one sequence"); };
+        let slot = sent.placement.slot;
+        let start = sent.placement.len;
+        let rows = (0..sent.tokens.len()).map(|tap_row| crate::shared::speculation::dflash::ContextRow {
+            tap_row, slot, position: start + tap_row }).collect::<Vec<_>>();
+        // A score request has no subsequent accept. Check even the last
+        // callback before publishing the target, when no next query can
+        // detect a stale drafter frontier.
+        let committed = commit_draft(slot, start, &rows, &mut logits)?;
+        ensure!(committed == start + rows.len(), "MiniMax scored draft commit incomplete");
+    }
+    publish(family, sequences, &submitted)?;
+    *pending.borrow_mut() = retain_receipt.then_some(submitted);
+    Ok(logits)
+}
+
+/// A scorer has no later lane accept. Keep its target placement private until
+/// both the eager draft accept and stream completion (including peer health)
+/// succeed. Any started round goes through completion, even on callback error.
+fn scored_decode<F: PrefixFamily<Placement = Placement>, T>(
+    family: &F, sequences: &mut [(&mut Placement, &[u32])], submitted: Vec<Submitted>,
+    pending: &RefCell<Option<Vec<Submitted>>>, has_draft: bool,
+    run: impl FnOnce(&[ServingRequest<'_>]) -> Result<T>,
+    accept: impl FnOnce(usize, usize, &[crate::shared::speculation::dflash::ContextRow], &mut T) -> Result<usize>,
+    complete: impl FnOnce(Result<T>) -> Result<T>,
+) -> Result<T> {
+    ensure!(pending.borrow().is_none(), "MiniMax scoring overlaps an unaccepted round");
+    let ([(placement, tokens)], [sent]) = (sequences, submitted.as_slice()) else {
+        anyhow::bail!("MiniMax scoring requires one submitted sequence");
+    };
+    sent.validate(sent.identity, placement, placement.len, tokens)?;
+    ensure!(!tokens.is_empty(), "MiniMax empty score step");
+    let mut candidate = (**placement).clone();
+    let result = decode_step(family, &mut [(&mut candidate, tokens)], submitted, pending,
+        false, has_draft, run, accept);
+    let logits = complete(result)?;
+    **placement = candidate;
+    Ok(logits)
+}
+
 /// No allocations or placement choices here: startup passes its admitted context
 /// and host-prefix config, and the Owners borrow pins every native backing.
 pub struct MiniMaxBackend<'e, 'a> {
@@ -266,26 +331,48 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
         retain_receipt: bool, captured: bool) -> Result<Option<DeviceLogits>> {
         ensure!(self.pending.borrow().is_none(), "MiniMax decode overlaps an unaccepted round");
         let submitted = self.validate(sequences, pool)?;
-        let queries = submitted.iter().enumerate().flat_map(|(sequence, request)|
-            (0..request.tokens.len()).map(move |row| (sequence, row))).collect::<Vec<_>>();
-        ensure!(queries.len() <= self.geometry().decode_rows, "MiniMax verify queries exceed admission");
-        let mut placements = queries.iter().map(|&(sequence, row)| Placement {
-            len: submitted[sequence].placement.len + row, ..submitted[sequence].placement.clone()
-        }).collect::<Vec<_>>();
-        let requests = placements.iter_mut().zip(&queries).map(|(placement, &(sequence, row))| {
-            let request = &submitted[sequence];
-            ServingRequest { identity: request.identity, kind: ExpertV2SourceKind::Decode,
-                start: placement.len, heads: placement.len..placement.len + 1,
-                tokens: &request.tokens[row..row + 1], placement }
-        }).collect::<Vec<_>>();
+        let draft = self.owners.storage.draft_prefix.as_ref();
+        ensure!(submitted.iter().map(|sent| sent.tokens.len()).sum::<usize>() <= self.geometry().decode_rows,
+            "MiniMax verify queries exceed admission");
+        if retain_receipt {
+            let result = decode_step(&self.owners.storage.prefix, sequences, submitted, &self.pending,
+                true, draft.is_some(), |requests| self.native_decode(requests, captured),
+                |_, _, _, _| unreachable!("live drafts wait for scheduler accept"));
+            return if draft.is_some() { self.queued(result).map(Some) }
+                else { self.completed(result).map(Some) };
+        }
+        ensure!(!captured, "MiniMax scored decode must be eager");
+        scored_decode(&self.owners.storage.prefix, sequences, submitted, &self.pending, draft.is_some(),
+            |requests| self.native_decode(requests, false),
+            |slot, start, rows, logits| {
+                let draft = draft.context("MiniMax scoring draft missing")?;
+                ensure!(draft.frontier(slot)? == start, "MiniMax score draft frontier differs");
+                let retained = self.owners.storage.verify_logits.as_ref().context("MiniMax retained logits missing")?;
+                retain_logit_tile(self.library(), retained.buffer, 0, self.cfg.vocab_size, *logits)?;
+                logits.ptr = retained.buffer.ptr;
+                self.accept_taps(draft, slot, start, 0, rows, logits.stream)
+            }, |result| self.completed(result)).map(Some)
+    }
+
+    fn accept_taps(&self, draft: &super::prefix::DraftPrefix<'a>, slot: usize, start: usize, first: usize,
+        rows: &[crate::shared::speculation::dflash::ContextRow], stream: *mut std::ffi::c_void) -> Result<usize> {
+        let taps = self.owners.storage.verify_taps.as_ref().context("MiniMax retained verify taps missing")?;
+        // SAFETY: native_decode retained the accepted rows on this head/drafter
+        // stream. The tap owner outlives completion on success and failure.
+        unsafe { draft.drafter.capture_concatenated(taps.buffer, first, rows.len(), 0, stream)?; }
+        draft.drafter.update(rows)?;
+        draft.advance(slot, start, rows.len())?;
+        draft.frontier(slot)
+    }
+
+    fn native_decode(&self, requests: &[ServingRequest<'_>], captured: bool) -> Result<DeviceLogits> {
         let mut graphs = self.owners.graphs.borrow_mut();
         // SAFETY: graphs retain their persistent storage through retirement.
         unsafe { self.graph_cycles.borrow_mut().begin_persistent(|visit| {
             for graph in graphs.iter_mut() { graph.visit(visit)?; } Ok(())
         })?; }
-        let result = self.execution.borrow_mut().decode(&self.owners.storage, self.cfg, &self.schedule,
-            &requests, &mut graphs, captured);
-        let logits = self.queued(result)?;
+        let logits = self.execution.borrow_mut().decode(&self.owners.storage, self.cfg, &self.schedule,
+            requests, &mut graphs, captured)?;
         let paired = self.owners.storage.ranks.len() > 1;
         if paired { self.completed_health()?; } // The paired executor drained its rank tails.
         for graph in graphs.iter_mut() { graph.tick(); }
@@ -306,26 +393,13 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
         }
         drop(graphs);
         if let Some(draft) = draft {
-            let staged = (|| {
-                let owner = self.owners.storage.ranks.last().context("MiniMax tap rank missing")?.decode.borrow();
-                let source = owner.target_taps().context("MiniMax admitted decode taps missing")?.output();
-                let target = self.owners.storage.verify_taps.as_ref().context("MiniMax retained verify taps missing")?;
-                retain_decode_taps(self.library(), source, target.buffer, queries.len(),
-                    draft.drafter.cfg.taps.len() * self.cfg.hidden * 2, owner.stream.raw)
-            })();
-            self.queued(staged)?;
-            // Keep native target writes and taps staged just like eager verify:
-            // accept advances target and draft frontiers together after selection.
-            *self.pending.borrow_mut() = Some(submitted);
-            return Ok(Some(logits));
+            let owner = self.owners.storage.ranks.last().context("MiniMax tap rank missing")?.decode.borrow();
+            let source = owner.target_taps().context("MiniMax admitted decode taps missing")?.output();
+            let target = self.owners.storage.verify_taps.as_ref().context("MiniMax retained verify taps missing")?;
+            retain_decode_taps(self.library(), source, target.buffer, requests.len(),
+                draft.drafter.cfg.taps.len() * self.cfg.hidden * 2, owner.stream.raw)?;
         }
-        // Non-speculative input is committed even if selection later cancels.
-        // A retained receipt validates the scheduler's optional accept callback;
-        // publication itself never depends on that callback or the scoring path.
-        let published = publish(&self.owners.storage.prefix, sequences, &submitted);
-        self.completed(published)?;
-        *self.pending.borrow_mut() = retain_receipt.then_some(submitted);
-        Ok(Some(logits))
+        Ok(logits)
     }
 }
 impl crate::shared::bms_seal::BmsPageSealer for MiniMaxBackend<'_, '_> {
@@ -367,8 +441,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         let state = self.owners.storage.requests.borrow();
         scheduler::Geometry { family: "minimax_m3", vocab_size: self.cfg.vocab_size, max_context: self.context,
             slots: state.capacity.requests as usize, prefill_rows: state.capacity.prefill.rows as usize,
-            decode_rows: self.owners.storage.verify_logits.as_ref().map_or(state.capacity.decode.rows as usize,
-                |owner| owner.buffer.bytes / (self.cfg.vocab_size * 4)), }
+            decode_rows: state.capacity.decode.rows as usize, }
     }
     fn message_starts(&self) -> &[&str] { MESSAGE_STARTS }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.owners.storage.ranks[0].decode.borrow().stream.device.library }
@@ -529,30 +602,9 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         let total: usize = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
         ensure!(sequences.len() == 1 && total <= self.geometry().decode_rows,
             "MiniMax diagnostic scoring requires one bounded sequence");
-        let start = sequences[0].0.len;
-        if self.owners.storage.bms.is_some() {
-            // The scheduler seals a BMS window's pages after this commit: its rows are native
-            // decode queries (the decode reader, every row staged), never a prefill unit.
-            ensure!(self.owners.storage.draft_prefix.is_none(), "MiniMax BMS diagnostic scoring runs without a drafter");
-            return self.decode(sequences, pool, false, false);
-        }
-        if let Some(retained)=&self.owners.storage.verify_logits {
-            let mut stream=None;
-            self.prefill(sequences,&[start..start + total],pool,|_,span,logits| {
-                retain_logit_tile(self.library(),retained.buffer,span.start - start,self.cfg.vocab_size,logits)?;
-                stream=Some(logits.stream);
-                Ok(())
-            })?;
-            return Ok(Some(DeviceLogits { ptr:retained.buffer.ptr,rows:total,vocab:self.cfg.vocab_size,
-                stride:self.cfg.vocab_size,stream:stream.context("MiniMax diagnostic scoring produced no rows")?,greedy:None }));
-        }
-        if total == 1 { return self.decode(sequences, pool, false, false); }
-        let mut result = None;
-        self.prefill(sequences, &[start..start + total], pool, |_, _, logits| {
-            ensure!(result.is_none(), "MiniMax bounded diagnostic head split unexpectedly");
-            result = Some(logits); Ok(())
-        })?;
-        Ok(result)
+        // Teacher forcing has no accept callback. Use eager native queries
+        // for every KV layout. The scheduler seals BMS pages after commit.
+        self.decode(sequences, pool, false, false)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
@@ -611,17 +663,13 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
                         "MiniMax staged accept identity/frontier/rows differ");
                     first+=sequence.rows.len();
                 }
-                let taps=self.owners.storage.verify_taps.as_ref().context("MiniMax retained verify taps missing")?;
                 let stream=self.owners.storage.ranks.last().context("MiniMax head rank")?.decode.borrow().stream.raw;
                 for sequence in verified.iter_mut() {
                     let keep=if speculative { sequence.kept.map_or(0,|(rows,_)| rows) } else { sequence.rows.len() };
                     if keep > 0 {
-                        // SAFETY: retained verify taps are initialized and owned until this accept drains.
-                        unsafe { draft.drafter.capture_concatenated(taps.buffer,sequence.first_row,keep,0,stream)?; }
                         let rows=(0..keep).map(|tap_row| crate::shared::speculation::dflash::ContextRow {
                             tap_row,slot:sequence.placement.slot,position:sequence.start + tap_row }).collect::<Vec<_>>();
-                        draft.drafter.update(&rows)?;
-                        draft.advance(sequence.placement.slot,sequence.start,keep)?;
+                        self.accept_taps(draft, sequence.placement.slot, sequence.start, sequence.first_row, &rows, stream)?;
                     }
                     let mut next=Placement { len:sequence.start + keep,..sequence.placement.clone() };
                     self.owners.storage.prefix.bind(&mut next).map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -1050,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_proposal_rounds_use_native_decode_and_stage_before_publication() {
+    fn live_and_scored_decode_use_native_taps() {
         let source = include_str!("backend.rs");
         let verify = source.split_once("    fn verify_device(").unwrap().1
             .split_once("    fn score_device(").unwrap().0;
@@ -1059,12 +1107,9 @@ mod tests {
         assert!(!verify.contains("draft_prefix.is_some()"));
         let decode = source.split_once("    fn decode(").unwrap().1
             .split_once("impl Drop").unwrap().0;
-        let staged = decode.split_once("if let Some(draft) = draft").unwrap().1
-            .split_once("// Non-speculative input").unwrap().0;
-        assert!(staged.contains("retain_decode_taps("));
-        assert!(staged.contains("Some(submitted)"));
-        assert!(staged.contains("return Ok(Some(logits))"));
-        assert!(!staged.contains("publish("));
+        assert!(decode.contains("retain_decode_taps("));
+        assert!(decode.contains("draft.drafter.update(rows)?"));
+        assert!(decode.contains("draft.advance(slot, start, rows.len())"));
     }
 
     #[test]
@@ -1129,13 +1174,21 @@ mod tests {
     }
 
     fn family(library: &NativeLibrary) -> Result<(Rc<super::super::cache::PageBank<'_>>, MiniMaxPrefix<'_>)> {
+        score_family(library, false)
+    }
+    fn score_family(library: &NativeLibrary, bms: bool)
+        -> Result<(Rc<super::super::cache::PageBank<'_>>, MiniMaxPrefix<'_>)> {
+        let (context, pages) = (257, 24);
         let mut cfg = MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?)?;
         cfg.layers = 2;
         let stream = Rc::new(Stream::new(Device { library, id: 1 })?);
         let scratch = Rc::new(Allocation::new(stream.device, 256, Tag::workspace("minimax/test/prefix"))?);
+        let layout = if bms {
+            MsaCache::with_layout(2, pages, 4, context, cuteafd_ffi::minimax_m3::KvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I4m))?
+        } else { MsaCache::new(2, pages, 4, context)? };
         let bank = Rc::new(super::super::cache::PageBank::new(vec![stream], &cfg,
-            RequestCapacity::new(4, 64)?, MsaCache::new(2, 24, 4, 257)?, MsaRope::new(&cfg, 257)?, 0..2)?);
+            RequestCapacity::new(4, 64)?, layout, MsaRope::new(&cfg, context)?, 0..2)?);
         let family = MiniMaxPrefix::new(vec![bank.clone()], scratch)?;
         Ok((bank, family))
     }
@@ -1195,6 +1248,80 @@ mod tests {
         publish(family, &mut [(placement, tokens)], &[receipt])?;
         family.drain().map_err(|error| anyhow::anyhow!(error.to_string()))?;
         binding(bank, placement)
+    }
+
+    #[test]
+    fn teacher_forced_decode_commits_each_step_without_accept() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let capacity = RequestCapacity::new(4, 64)?;
+        // Exercise query construction, metadata and prefix binding on the CPU.
+        // Record the context rows at the dSpark device update boundary.
+        for bms in [false, true] {
+            let (bank, family) = score_family(&library, bms)?;
+            let schedule = Requests::new(capacity, 257, 2, 3)?.with_bms(bms);
+            let mut metadata = super::super::cache::Metadata::with_bms(bank.stream.clone(), capacity, false, bms)?;
+            for has_draft in [false, true] {
+                let pending = RefCell::new(None);
+                let mut placement = Placement { media_spans: Vec::new(), units: vec![7, 3], slot: 2, len: 60 };
+                let mut draft_end = 60;
+                for (start, tokens) in [(60, &[13, 17, 19, 23][..]), (64, &[29, 31]), (66, &[37])] {
+                    let sent = Submitted { identity: 17, placement: placement.clone(), tokens: tokens.to_vec() };
+                    let count = scored_decode(&family, &mut [(&mut placement, tokens)], vec![sent], &pending,
+                        has_draft, |queries| {
+                            let count = super::super::engine::validate_native_queries(&schedule, queries)?;
+                            for (row, query) in queries.iter().enumerate() {
+                                assert_eq!(query.kind, ExpertV2SourceKind::Decode);
+                                assert_eq!(query.tokens, &tokens[row..row+1]);
+                                assert_eq!(query.heads, start+row..start+row+1);
+                            }
+                            bank.prepare_decode(&mut metadata, &queries.iter().map(|q| &*q.placement).collect::<Vec<_>>())?;
+                            let request = bank.decode_request(&metadata, 0)?;
+                            assert_eq!(request.batch, count);
+                            assert_eq!(request.request.bms.is_some(), bms);
+                            if let Some(writer) = request.request.bms {
+                                assert_eq!(read(&bank, writer.staging_slots)?[..4*count], 2i32.to_le_bytes().repeat(count));
+                            }
+                            Ok(count)
+                        }, |slot, position, rows, count| {
+                            assert!(has_draft);
+                            assert_eq!((slot, position, rows.len()), (2, draft_end, *count));
+                            for (index, row) in rows.iter().enumerate() {
+                                assert_eq!((row.slot, row.tap_row, row.position), (2, index, draft_end + index));
+                            }
+                            draft_end += rows.len();
+                            Ok(draft_end)
+                        }, |result| result)?;
+                    assert_eq!(count, tokens.len());
+                    assert!(pending.borrow().is_none());
+                    assert_eq!(placement.len, start + count);
+                    assert_eq!(draft_end, if has_draft { placement.len } else { 60 });
+                    binding(&bank, &placement)?;
+                }
+                // Neither an incomplete draft update nor a completion error can publish the target.
+                for stale in [false, true] {
+                    if stale && !has_draft { continue; }
+                    let sent = Submitted { identity: 17, placement: placement.clone(), tokens: vec![41] };
+                    let failed = scored_decode(&family, &mut [(&mut placement, &[41])], vec![sent], &pending,
+                        has_draft, |_| Ok(()), |_, start, rows, _| Ok(if stale { start } else { start + rows.len() }),
+                        |result| { result?; anyhow::bail!("completion failed") });
+                    assert_eq!(failed.unwrap_err().to_string(), if stale {
+                        "MiniMax scored draft commit incomplete"
+                    } else { "completion failed" });
+                    assert_eq!(placement.len, 67);
+                    assert!(pending.borrow().is_none());
+                }
+                // A subsequent live round still issues a receipt and defers dSpark publication.
+                let sent = Submitted { identity: 17, placement: placement.clone(), tokens: vec![41] };
+                decode_step(&family, &mut [(&mut placement, &[41])], vec![sent], &pending, true, has_draft,
+                    |_| Ok(()), |_, _, _, _| panic!("live rounds must wait for accept"))?;
+                assert!(pending.borrow().is_some());
+                assert_eq!(placement.len, if has_draft { 67 } else { 68 });
+                binding(&bank, &placement)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

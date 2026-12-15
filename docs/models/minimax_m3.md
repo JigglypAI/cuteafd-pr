@@ -1,5 +1,10 @@
 # MiniMax M3.1 Flash
 
+> **Fidelity correction (#844).** Historical non-BMS Quick and Standard scores
+> used prefill-shaped waves for the rows labeled decode with dSpark enabled.
+> This includes both 2026-12-05 cards (min and max). Native decode fidelity
+> remains pending a Standard-v2 hardware run with the corrected scorer.
+
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
 the pool then grows into remaining admitted memory, within native encoding
@@ -252,12 +257,13 @@ maximum temperatures 55 / 60 C and minimum T.Limit headroom 39 / 33 C at
 host page reclaim at C8/C16/8K remains in the report; it does not trigger a
 repeat session. Readiness is 26.55 s.
 
-Standard generated-aggregate fidelity passes decode (12,679 rows, KL 0.0370610,
-top-1 94.3844%) and prefill (12,080 rows, KL 0.0212633, top-1 94.5281%), with
-zero missing/non-finite rows on both paths. Bars remain KL <= 0.05 and
-top-1 >= 93%; context and per-window scores are informational. The basic card
-also passes quick generated fidelity (KL 0.0229594, top-1 95.9056%) and
-lossless speculation. No launch defaults change.
+The Standard run scored 12,679 generated rows labeled decode in prefill-shaped
+waves (KL 0.0370610, top-1 94.3844%). Its prefill section passed on 12,080
+generated rows (KL 0.0212633, top-1 94.5281%). Both sections had zero missing
+or non-finite rows. The thresholds are KL <= 0.05 and top-1 >= 93%. Context
+and per-window scores are informational. The basic card recorded Quick
+generated fidelity (KL 0.0229594, top-1 95.9056%) with the same scoring
+limitation and passed lossless speculation. No launch defaults change.
 
 ## Changelog
 
@@ -266,7 +272,7 @@ lossless speculation. No launch defaults change.
 | v6 | 2026-11-19 | v6 reference cards for native MXFP8/NVFP4 serving with DSpark. | [1 RTX + 3 Sparks](../../benchmarks/minimax_m3/2026-11-19-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg), [2 RTX + 6 Sparks](../../benchmarks/minimax_m3/2026-11-19-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg) |
 | v8 | 2026-12-05 | Published benchmarks | <a href="../../benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg"><img src="../../benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg" width="360" alt="MiniMax-M3.1-Flash (nvfp4-g16-divisor) (1× RTX)"></a> <a href="../../benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg"><img src="../../benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg" width="360" alt="MiniMax-M3.1-Flash (nvfp4-g16-divisor) (2× RTX)"></a> |
 | v7 | 2026-11-28 | Published benchmarks | <a href="../../benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg"><img src="../../benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg" width="360" alt="MiniMax-M3.1-Flash (nvfp4-g16-divisor) (1× RTX)"></a> <a href="../../benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg"><img src="../../benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg" width="360" alt="MiniMax-M3.1-Flash (nvfp4-g16-divisor) (2× RTX)"></a> |
-| v5.1 WIP | 2026-11-16 | Select six Sparks for the two-RTX Heads max card; retain dSpark, auto pool and zero onboarded layers. | One warmed Release smoke at `234a3be51`: C1/C16 70.57/213.99 tok/s, 1.183x/1.322x the same-day published four-Spark card; zero power-cap/thermal slowdown. Standard generated decode/prefill fidelity passes; #1856. |
+| v5.1 WIP | 2026-11-16 | Select six Sparks for the two-RTX Heads max card; retain dSpark, auto pool and zero onboarded layers. | One warmed Release smoke at `234a3be51`: C1/C16 70.57/213.99 tok/s, 1.183x/1.322x the same-day published four-Spark card; zero power-cap/thermal slowdown. Standard prefill passed. Decode scores were prefill-shaped (#844, #1856). |
 | v5.1 WIP | 2026-11-14 | Qualify public one-RTX native serving, exact prefix restores, tool grammar and named baseline/graph memory owners. | Basic card at `3a70a3768`, generated aggregate fidelity pass; two-RTX and narrow heads remain gated by #1856. |
 | v5.1 WIP | 2026-11-14 | Qualify public two-RTX contiguous attention and FP32 split FFNs; eager split sections, native TP2 experts and exact shared prefix state. | Golden and mixed card at `60831478b`; narrow heads/media/drafts remain pending #1856. |
 | v5.1 WIP | 2026-11-15 | Replay bounded TP2 router, split FFN and fold/publication sections with per-rank measured graph owners. | Same-build C1/C16/8K A/B is throughput-neutral; generated graph/eager and real-row padding oracles are byte-exact; #2112. |

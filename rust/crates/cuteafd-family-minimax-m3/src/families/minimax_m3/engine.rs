@@ -889,7 +889,7 @@ impl<'t, 'a, A: SlotArithmetic> PrefillHooks for ServingHooks<'_, '_, 't, 'a, A>
     }
 }
 
-fn validate_native_queries(schedule: &Requests, requests: &[ServingRequest<'_>]) -> Result<usize> {
+pub(super) fn validate_native_queries(schedule: &Requests, requests: &[ServingRequest<'_>]) -> Result<usize> {
     let rows = schedule.decode_rows(&requests.iter().map(|request| RequestRows {
         slot: request.placement.slot, start: request.start, rows: request.tokens.len(),
     }).collect::<Vec<_>>())?;
@@ -897,6 +897,9 @@ fn validate_native_queries(schedule: &Requests, requests: &[ServingRequest<'_>])
     for request in requests {
         let previous = identities.insert(request.placement.slot,
             (request.identity, request.start, &request.placement.units));
+        ensure!(request.kind == ExpertV2SourceKind::Decode
+            && request.heads == (request.start..request.start + 1),
+            "MiniMax native query requires a decode source and its causal head");
         ensure!(request.identity != 0 && request.start == request.placement.len
             && previous.is_none_or(|(identity, start, pages)| identity == request.identity
                 && start + 1 == request.start && pages == &request.placement.units),
@@ -1773,6 +1776,12 @@ mod tests {
             heads: placement.len..placement.len + 1, tokens: &token, placement }).collect::<Vec<_>>();
         assert_eq!(validate_native_queries(&schedule, &requests)?, 4);
         assert_eq!(query_cycle(&requests), crate::shared::decode_graph::device::Cycle::Verify);
+        requests[2].kind = ExpertV2SourceKind::Prefill;
+        assert!(validate_native_queries(&schedule, &requests).is_err());
+        requests[2].kind = ExpertV2SourceKind::Decode;
+        requests[2].heads = 64..65;
+        assert!(validate_native_queries(&schedule, &requests).is_err());
+        requests[2].heads = 65..66;
         requests[2].identity = 92;
         assert!(validate_native_queries(&schedule, &requests).is_err());
         requests[2].identity = 91;
