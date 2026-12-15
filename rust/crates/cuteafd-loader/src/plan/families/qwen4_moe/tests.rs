@@ -442,7 +442,8 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             }
 
             // Default auto onboarding on 96 GiB RTX PRO 6000 fits all 40 layers on RTX,
-            // so solved `solver_placement` retires unused Spark expert ranks.
+            // so solved `solver_placement` retires unused Spark expert ranks and re-admits
+            // the local single-wave prefill shape (Plan == Engine).
             let mut auto_opts = make_options(rtx_gpus, true, Some(spark_manifest_path.clone()), MediaMode::Off);
             auto_opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
             auto_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
@@ -451,11 +452,42 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             assert!(auto_report.fits && auto_report.placement_supported && auto_report.wip_launchable(), "{label} auto");
             assert_eq!(auto_report.onboard_layers, Some(40), "{label} auto onboards all 40 layers");
             assert!(auto_report.spark_expert_layers().is_empty(), "{label} auto retires Spark layers");
+            assert_eq!(
+                (auto_report.prefill_unit_rows, auto_report.prefill_waves, auto_report.prefill_span_rows, auto_report.prefill_transports),
+                (Some(2048), Some(1), Some(2048), Some(0)),
+                "{label} auto must re-admit 1-wave local prefill"
+            );
             let auto_deploy_opts = crate::plan::deployment::DeploymentOptions { rtx_gpus,
                 peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
             let auto_deploy = crate::plan::deployment::DeploymentSpec::from_report(&auto_report, &auto_deploy_opts).unwrap();
             assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (0, 0), "{label} auto");
+            assert_eq!((auto_deploy.prefill_unit_rows, auto_deploy.prefill_waves, auto_deploy.prefill_span_rows), (2048, 1, 2048), "{label} auto");
             assert!(auto_deploy.spark_roles.is_empty(), "{label} auto");
+
+            // Explicit PREFILL_WAVES=3 when auto or explicit all-onboard lands all 40 layers on RTX must refuse by name.
+            for onboard in [None, Some(crate::placement::OnboardSetting::All)] {
+                let mut bad_waves = auto_opts.clone();
+                bad_waves.layout.as_mut().unwrap().onboard = onboard;
+                bad_waves.layout.as_mut().unwrap().prefill_lanes = 3;
+                bad_waves.layout.as_mut().unwrap().prefill_waves = 3;
+                let refused = input.plan(&bad_waves).unwrap();
+                assert!(!refused.placement_supported && !refused.wip_launchable(), "{label} {onboard:?}: {:?}", refused.hints);
+                assert!(
+                    refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                        && h.what.contains("executor supports at most 1 waves")),
+                    "{label} {onboard:?}: {:?}", refused.hints
+                );
+            }
+
+            // Control: RTX_EXPERT_LAYERS=0 with unset PREFILL_WAVES still resolves 3 waves with 4 Spark ranks.
+            let mut remote_auto_waves = auto_opts.clone();
+            remote_auto_waves.layout.as_mut().unwrap().prefill_rows = 0;
+            remote_auto_waves.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+            let remote_auto = input.plan(&remote_auto_waves).unwrap();
+            assert!(remote_auto.fits && remote_auto.placement_supported && remote_auto.wip_launchable(), "{label} remote 3w: {:?}", remote_auto.hints);
+            assert_eq!(remote_auto.spark_expert_world(), 4, "{label} remote 3w");
+            assert_eq!((remote_auto.prefill_unit_rows, remote_auto.prefill_waves, remote_auto.prefill_span_rows),
+                (Some(2752), Some(3), Some(8256)), "{label} remote 3w");
         }
     });
 
@@ -510,6 +542,8 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
         let auto_report = input.plan(&auto_all).unwrap();
         assert!(auto_report.native_serving_admitted, "{:?}", auto_report.hints);
         assert_eq!(auto_report.onboard_layers, Some(40));
+        assert_eq!(auto_report.prefill_waves, Some(1));
+        assert_eq!(auto_report.prefill_unit_rows, Some(2048));
         assert_eq!(auto_report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
     });
 

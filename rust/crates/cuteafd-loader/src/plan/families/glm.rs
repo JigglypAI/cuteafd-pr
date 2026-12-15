@@ -40,6 +40,14 @@ pub static GLM5_FLASH: Glm =
         decode_lanes: crate::plan::decode_lanes::LaneSupport::One {
             reason: "the second lane is not wired yet: only the Spark-bound min card (1 RTX + 2 Sparks) can hide a round trip, and it is the OneOrTwo candidate awaiting its A/B; the 0-Spark layout has no exchange to hide (#744)" } };
 
+/// Shared GLM 5.3 Flash prefill capacity limits consumed identically by planner and engine.
+pub fn flash_prefill_limits(expert_world: usize) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+    crate::serving_capacity::prefill_waves::PrefillLimits {
+        max_waves: if expert_world == 0 { 1 } else { crate::serving_capacity::prefill_waves::MAX_WAVES },
+        ..crate::plan::Family::prefill_limits(&GLM5_FLASH)
+    }
+}
+
 fn str_list(config: &Value, key: &str) -> Vec<String> {
     config
         .get(key)

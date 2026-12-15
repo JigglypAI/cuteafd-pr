@@ -65,15 +65,13 @@ fn bms_flash_gap(args: &EngineArgs) -> Option<&'static str> {
 }
 
 pub fn resolve_prefill(args: &mut EngineArgs, complete: bool) -> Result<()> {
-    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillLimits, PrefillOverrides, MAX_WAVES};
+    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
     resolve_bms(args);
     let ranks = args.peers.as_deref().map_or(0, |peers| peers.split(',').count());
     cuteafd_loader::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?;
-    let shape = prefill_shape(if complete { ranks } else { 0 }, PrefillLimits {
-        max_waves: if !complete || ranks == 0 { 1 } else { MAX_WAVES },
-        ..cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::glm::GLM5_FLASH)
-    }, PrefillOverrides {
+    let expert_world = if complete { ranks } else { 0 };
+    let shape = prefill_shape(expert_world, cuteafd_loader::plan::families::glm::flash_prefill_limits(expert_world), PrefillOverrides {
         unit_rows: (args.prefill_rows > 0).then_some(args.prefill_rows as u64),
         waves: (args.prefill_waves > 0).then_some(args.prefill_waves as u64),
         span_rows: (args.prefill_span_rows > 0).then_some(args.prefill_span_rows as u64),
@@ -1403,6 +1401,170 @@ mod draft_cli_tests {
         let mut args = Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
             "--prefill-span-rows", "16384"]).unwrap().engine;
         assert!(resolve_prefill(&mut args, true).is_err());
+    }
+
+    /// Item #840 Plan == Engine contract: pass the exact deployment shape planned by
+    /// `cuteafd_loader::plan::plan` into GLM Flash's `resolve_prefill` across:
+    /// 1. 2 RTX + 2 Sparks + VISION=auto + RTX_EXPERT_LAYERS unset (all 42 layers onboard,
+    ///    1 Vision-only Spark, `spark_expert_world == 0`) -> `1 x 4096` accepted by engine.
+    /// 2. Explicit `PREFILL_WAVES=3` when `spark_expert_world == 0` -> refused by name in
+    ///    both planner and engine (`PrefillError::ExecutorCapacity { max_waves: 1, .. }`).
+    /// 3. Controls `RTX_EXPERT_LAYERS=0` and `RTX_EXPERT_LAYERS=21` (`spark_expert_world == 2`)
+    ///    -> `3 x 2752` accepted by engine.
+    #[test]
+    fn planned_840_local_and_control_layouts_match_engine_resolve_prefill() {
+        use cuteafd_loader::{
+            placement::OnboardSetting,
+            plan::{
+                deployment::{DeploymentOptions, DeploymentSpec},
+                encoder::EncoderKind,
+                layout::LayoutOptions,
+                testing, ExpertPlacement, MediaMode, PlanOptions,
+            },
+            serving_capacity::prefill_waves::PrefillError,
+        };
+        use serde_json::json;
+
+        let mut cfg = testing::glm5_flash_config(45);
+        cfg["text_config"]["layer_types"] = json!((0..45).map(|l|
+            if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
+        cfg["text_config"]["mlp_layer_types"] = json!((0..45).map(|l| if l < 3 { "dense" } else { "sparse" }).collect::<Vec<_>>());
+        cfg["quantization_config"] = json!({"quant_method":"exl3","format":"exl3","checkpoint_format":"exl3","bits":4.0});
+        cfg["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
+            "num_heads":16,"out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,
+            "spatial_merge_size":2,"projection_intermediate_size":10240,"in_channels":3,
+            "attention_bias":true,"hidden_act":"silu","rms_norm_eps":1e-5,"swiglu_limit":10.0});
+        let mut tensors: Vec<_> = testing::glm5_flash_tensors(&cfg).into_iter()
+            .filter(|(name, ..)| !name.contains(".mlp.experts.")).collect();
+        for layer in 3..45 {
+            for expert in 0..288 {
+                let stem = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
+                tensors.extend(testing::exl3(&format!("{stem}.gate_proj"), 2048, 4096, 4));
+                tensors.extend(testing::exl3(&format!("{stem}.up_proj"), 2048, 4096, 4));
+                tensors.extend(testing::exl3(&format!("{stem}.down_proj"), 4096, 2048, 4));
+            }
+        }
+        tensors.extend(testing::glm5_flash_vision_tensors());
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_snapshot(dir.path(), &cfg, &tensors, None);
+        let manifest = testing::write_glm5_flash_workspaces(dir.path());
+        let mut manifest_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let programs = manifest_json["programs"].as_array_mut().unwrap();
+        for name in [
+            "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
+            "glmf_lse_combine2", "glmf_paged_staging_gather_kv",
+            "glmf_paged_staging_gather_index", "glmf_index_expand_owned",
+            "glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096",
+            "glmf_sparse_mla_partial_h0_s1_m64", "glmf_sparse_mla_partial_h32_s1_m64",
+        ] {
+            programs.push(json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 4096}}));
+        }
+        std::fs::write(&manifest, manifest_json.to_string()).unwrap();
+        for tp in [1usize, 2] {
+            for capacity in cuteafd_loader::placement::inventory::exl3_capacities(4096) {
+                let pkg = dir.path().join(format!("share/exl3/exl3-glmf-k34/rtx-tp{tp}/m{capacity}"));
+                std::fs::create_dir_all(&pkg).unwrap();
+                std::fs::write(pkg.join("v41_exl3.json"), json!({
+                    "hidden": 4096, "intermediate": 2048 / tp, "experts": 288, "capacity": capacity,
+                    "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
+                    "buffers": {
+                        "scratch": {"bytes": capacity * 64, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
+                        "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}
+                    }
+                }).to_string()).unwrap();
+            }
+        }
+
+        let base = PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Auto,
+            audio: MediaMode::Auto,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+                head_split: true,
+                host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+                workspace_manifest: Some(manifest),
+                drafter_bytes: 256 << 20,
+                pool_tokens: None,
+                onboard: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peers = vec!["127.0.0.1:19441".to_string(), "127.0.0.1:19442".to_string()];
+        let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers: peers.clone(), ..Default::default() };
+
+        let run_engine_prefill = |deployment: &DeploymentSpec<'_>| -> Result<EngineArgs> {
+            let mut argv = vec![
+                "test".to_string(),
+                "--snapshot".into(), "/checkpoint".into(),
+                "--native-lib".into(), "/native".into(),
+                "--split-device".into(), "1".into(),
+                "--prefill-rows".into(), deployment.prefill_unit_rows.to_string(),
+                "--prefill-waves".into(), deployment.prefill_waves.to_string(),
+                "--prefill-span-rows".into(), deployment.prefill_span_rows.to_string(),
+            ];
+            if !deployment.peers.is_empty() {
+                argv.push("--peers".into());
+                argv.push(deployment.peers.join(","));
+            }
+            let mut args = Parse::try_parse_from(argv).unwrap().engine;
+            resolve_prefill(&mut args, true)?;
+            Ok(args)
+        };
+
+        // 1. Exact #840: all 42 layers onboard, 1 Vision-only Spark, 0 expert peers -> 1 x 4096.
+        let report = cuteafd_loader::plan::plan(dir.path(), &base).unwrap();
+        assert!(report.executable(), "{}", cuteafd_loader::plan::render(&report));
+        assert_eq!(report.onboard_layers, Some(42));
+        assert_eq!(report.spark_expert_world(), 0);
+        assert_eq!(report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+        let deployment = DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+        assert_eq!((deployment.spark_expert_world, deployment.spark_ranks), (0, 1));
+        assert!(deployment.peers.is_empty());
+        assert_eq!((deployment.prefill_unit_rows, deployment.prefill_waves, deployment.prefill_span_rows), (4096, 1, 4096));
+        let engine_args = run_engine_prefill(&deployment).expect("engine must accept planned #840 shape");
+        assert_eq!((engine_args.prefill_rows, engine_args.prefill_waves, engine_args.prefill_span_rows), (4096, 1, 4096));
+
+        // 2. Explicit infeasible override: PREFILL_WAVES=3 when spark_expert_world == 0 -> refused in both.
+        for onboard in [None, Some(OnboardSetting::Layers(42))] {
+            let mut bad = base.clone();
+            bad.layout.as_mut().unwrap().onboard = onboard;
+            bad.layout.as_mut().unwrap().prefill_lanes = 3;
+            bad.layout.as_mut().unwrap().prefill_waves = 3;
+            let refused = cuteafd_loader::plan::plan(dir.path(), &bad).unwrap();
+            assert!(!refused.placement_supported && !refused.executable(), "{onboard:?}: {:?}", refused.hints);
+            assert!(
+                refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                    && h.what.contains("executor supports at most 1 waves x 4096 rows")),
+                "{onboard:?}: {:?}", refused.hints
+            );
+        }
+        let mut engine_bad = Parse::try_parse_from([
+            "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--split-device", "1", "--prefill-rows", "2752", "--prefill-waves", "3",
+        ]).unwrap().engine;
+        let err = resolve_prefill(&mut engine_bad, true).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PrefillError>(),
+            Some(&PrefillError::ExecutorCapacity { unit_rows: 2752, waves: 3, max_unit_rows: 4096, max_waves: 1 })
+        );
+
+        // 3. Controls: RTX_EXPERT_LAYERS=0 and RTX_EXPERT_LAYERS=21 -> 2 expert peers, 3 x 2752 accepted.
+        for layers in [0usize, 21] {
+            let mut control = base.clone();
+            control.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(layers));
+            let control_report = cuteafd_loader::plan::plan(dir.path(), &control).unwrap();
+            assert!(control_report.executable(), "layers={layers}: {}", cuteafd_loader::plan::render(&control_report));
+            assert_eq!((control_report.onboard_layers, control_report.spark_expert_world()), (Some(layers), 2));
+            let control_deploy = DeploymentSpec::from_report(&control_report, &deploy_opts).unwrap();
+            assert_eq!((control_deploy.spark_expert_world, control_deploy.peers.len()), (2, 2));
+            assert_eq!((control_deploy.prefill_unit_rows, control_deploy.prefill_waves, control_deploy.prefill_span_rows),
+                (2752, 3, 8256));
+            let engine_control = run_engine_prefill(&control_deploy).expect("engine must accept planned control shape");
+            assert_eq!((engine_control.prefill_rows, engine_control.prefill_waves, engine_control.prefill_span_rows),
+                (2752, 3, 8256));
+        }
     }
 
     #[test]

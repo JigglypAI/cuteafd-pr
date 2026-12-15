@@ -1444,6 +1444,15 @@ impl<'a> QwenMoe<'a> {
         self
     }
 
+    /// Restrict a remote-geometry solve to candidates that leave at least one
+    /// routed layer on Sparks (used only if local re-admission cannot fit).
+    pub fn require_remote_experts(mut self) -> Result<Self> {
+        let layers = self.model.geometry().layers;
+        self.counts.retain(|&count| count < layers);
+        ensure!(!self.counts.is_empty(), "Qwen4 MoE remote-expert fallback has no partial onboarding candidate");
+        Ok(self)
+    }
+
     /// Charge an external DFlash2 drafter beside the target's embedding and head on the
     /// first RTX coordinator (one RTX, or the head owner of a whole-layer 2 RTX split).
     pub fn with_drafter(mut self, drafter: MoeDrafter) -> Result<Self> {

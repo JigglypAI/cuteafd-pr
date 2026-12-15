@@ -6207,6 +6207,7 @@ fn memory_constrained_spark_refuses_by_typed_owner_charge_not_waves() {
     use cuteafd_core::memory_layout::DeviceKind;
     let dir = qwen_snapshot(4);
     let plan_at = |spark_bytes: u64, waves: u64| plan(dir.path(), &PlanOptions { layout: Some(layout::LayoutOptions {
+        onboard: Some(crate::placement::OnboardSetting::Layers(0)),
         rtx_bytes: vec![32 << 30], pool_tokens: Some(262_144), context_tokens: 262_144, spark_bytes,
         prefill_lanes: waves, prefill_waves: waves,
         host_cache_bytes: Some(0), host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default()
@@ -7663,6 +7664,105 @@ fn mimo_and_qwen_all_onboarded_preserve_media_only_spark_and_refuse_unavailable_
     assert!(!qwen35_unavail.executable(), "{}", render(&qwen35_unavail));
     assert!(qwen35_unavail.hints.iter().any(|h| h.what.contains("vision-only Spark workers are not supported")),
         "{:?}", qwen35_unavail.hints);
+}
+
+#[test]
+fn qwen4_auto_all_onboarded_re_admits_local_prefill_waves_and_preserves_vision_spark() {
+    use super::encoder::EncoderKind;
+    let mut cfg = qwen4_config(1);
+    cfg["vision_config"] = json!({"depth":27,"hidden_size":1152,"intermediate_size":4304,
+        "num_heads":16,"num_position_embeddings":2304,"out_hidden_size":2560,
+        "patch_size":16,"temporal_patch_size":2,"spatial_merge_size":2,
+        "hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[]});
+    let (mut tensors, manifest) = qwen4_exl3(1, 4);
+    tensors.extend(qwen4_coordinator(&cfg, false));
+    tensors.extend([
+        t("model.visual.patch_embed.proj.weight", "BF16", &[1152, 3, 2, 16, 16]),
+        t("model.visual.patch_embed.proj.bias", "BF16", &[1152]),
+        t("model.visual.blocks.0.norm1.weight", "BF16", &[1152]),
+        t("model.visual.blocks.0.norm1.bias", "BF16", &[1152]),
+    ]);
+    let dir = snapshot(cfg, &tensors);
+    write_quantize_config(dir.path(), &manifest);
+    let base = PlanOptions {
+        vision: MediaMode::Spark(Some(0)),
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            host_cache_bytes: Some(0),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES],
+            pool_tokens: Some(32768),
+            target_pool_tokens: Some(32768),
+            onboard: None,
+            ..Default::default()
+        }),
+        ..sparks(2)
+    };
+
+    // Auto onboarding places the sole routed layer on RTX while keeping Spark 0 for Vision:
+    // planner must re-admit 1 x 4096 local prefill (not 3 x 2752).
+    let auto_report = plan(dir.path(), &base).unwrap();
+    assert!(auto_report.executable(), "{}", render(&auto_report));
+    assert_eq!(auto_report.onboard_layers, Some(1));
+    assert_eq!(auto_report.spark_expert_world(), 0);
+    assert_eq!(auto_report.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+    assert_eq!(
+        (auto_report.prefill_unit_rows, auto_report.prefill_waves, auto_report.prefill_span_rows, auto_report.prefill_transports),
+        (Some(4096), Some(1), Some(4096), Some(0)),
+        "{}", render(&auto_report)
+    );
+    let deploy_opts = super::deployment::DeploymentOptions {
+        rtx_gpus: 1,
+        peers: vec!["spark0:19441".into(), "spark1:19441".into()],
+        ..Default::default()
+    };
+    let auto_deploy = super::deployment::DeploymentSpec::from_report(&auto_report, &deploy_opts).unwrap();
+    assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (1, 0));
+    assert_eq!((auto_deploy.prefill_unit_rows, auto_deploy.prefill_waves, auto_deploy.prefill_span_rows), (4096, 1, 4096));
+    assert!(auto_deploy.peers.is_empty());
+
+    // Explicit PREFILL_WAVES=3 when spark_expert_world == 0 is forced (explicit all-onboard or
+    // 0 Sparks) is refused by name; under Auto with Sparks available it retains remote Spark
+    // ownership so Plan == Engine never pairs spark_expert_world == 0 with waves > 1.
+    for (label, placement, onboard) in [
+        ("explicit-all-onboard", ExpertPlacement::Sparks { ranks: 2 }, Some(crate::placement::OnboardSetting::Layers(1))),
+        ("zero-sparks", ExpertPlacement::Local, None),
+    ] {
+        let mut bad = base.clone();
+        bad.placement = placement;
+        bad.vision = if placement == ExpertPlacement::Local { MediaMode::Off } else { MediaMode::Spark(Some(0)) };
+        bad.layout.as_mut().unwrap().onboard = onboard;
+        bad.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused = plan(dir.path(), &bad).unwrap();
+        assert!(!refused.placement_supported && !refused.executable(), "{label}: {}", render(&refused));
+        assert!(
+            refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves")),
+            "{label}: {:?}", refused.hints
+        );
+    }
+    let mut auto_3w = base.clone();
+    auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+    auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+    let auto_3w_report = plan(dir.path(), &auto_3w).unwrap();
+    assert!(auto_3w_report.executable(), "{}", render(&auto_3w_report));
+    assert_eq!(auto_3w_report.onboard_layers, Some(0));
+    assert_eq!(auto_3w_report.spark_expert_world(), 2);
+    assert_eq!(
+        (auto_3w_report.prefill_unit_rows, auto_3w_report.prefill_waves, auto_3w_report.prefill_span_rows),
+        (Some(2752), Some(3), Some(8256))
+    );
+
+    // Control: RTX_EXPERT_LAYERS=0 retains Spark experts and 3 prefill waves.
+    let mut remote = base;
+    remote.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    let remote_report = plan(dir.path(), &remote).unwrap();
+    assert!(remote_report.executable(), "{}", render(&remote_report));
+    assert_eq!(remote_report.spark_expert_world(), 2);
+    assert_eq!(
+        (remote_report.prefill_unit_rows, remote_report.prefill_waves, remote_report.prefill_span_rows, remote_report.prefill_transports),
+        (Some(2752), Some(3), Some(8256), Some(1))
+    );
 }
 
 #[test]

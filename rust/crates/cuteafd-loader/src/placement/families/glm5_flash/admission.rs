@@ -25,6 +25,9 @@ pub struct ProcessOwners {
     pub links: Vec<PreparedSparkLink>,
     /// Physical media ranks remain available when their expert package is absent.
     pub remote_experts: bool,
+    /// When set, restrict the remote-geometry solver to candidates that leave at
+    /// least one routed layer on Sparks (used only if local re-admission cannot fit).
+    pub require_remote_experts: bool,
     /// EXLR8 weights plus all execution owners per onboarding count and rank.
     pub spark_candidates: Vec<Vec<u64>>,
     pub spark_rank_caps: Vec<u64>,
@@ -187,7 +190,7 @@ impl NativeLoad {
 
 impl ProcessOwners {
     pub fn new(host: (u64, u64), host_headroom: u64) -> Self {
-        Self { host, host_headroom, allocations: vec![], links: vec![], remote_experts: true, spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, native_load: None, mount_load: None,
+        Self { host, host_headroom, allocations: vec![], links: vec![], remote_experts: true, require_remote_experts: false, spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, native_load: None, mount_load: None,
             encoders: vec![], media_cache_bytes: 0, alternate_resident: None,
             target_arenas: vec![], alternate_target_arenas: vec![], shared_arenas: vec![], draft_arenas: vec![], push_required: false, retained_expert_metadata: vec![],
             draft_push: None, draft_tp2: vec![] }
@@ -635,7 +638,10 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     let counts = if i.spark_ranks == 0 { vec![routed.len()] }
         else if let Some(n) = i.onboard.layers(routed.len()) { vec![n] }
         else if rtx_experts { (0..=routed.len()).collect() } else { vec![0] };
-    let counts = counts.into_iter().filter(|&count| process.remote_experts || count == routed.len()).collect::<Vec<_>>();
+    let counts = counts.into_iter()
+        .filter(|&count| process.remote_experts || count == routed.len())
+        .filter(|&count| !process.require_remote_experts || count < routed.len())
+        .collect::<Vec<_>>();
     if i.shared_replay && counts.iter().all(|&count| count == routed.len()) {
         return Err(invalid("--replay-records shared needs one coordinator GPU with Spark experts"));
     }
@@ -1040,7 +1046,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         let working = GlmfWorkingSet::candidate(i, count).map_err(invalid)?;
         let workspace = if working.spark_ranks == 0 { &i.local_workspace } else { &i.workspace };
         for (index, row) in working.demands(workspace).enumerate() {
-            add_demand(&mut contract, &row.demand, &row.requests, format!("glmf.steps.{option}.{index}"), activation.clone())?;
+            add_demand(&mut contract, &row.demand, &row.requests, format!("glmf.steps.{count}.{index}"), activation.clone())?;
         }
         let mut peak = vec![0; gpus];
         for gpu in 0..gpus {
@@ -1057,7 +1063,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                     .ok_or(p::Refusal::Overflow("GLM Flash expert load peak"))?);
             }
             add_demand(&mut contract, &Demand::new(gpu as u8, Category::Experts, "RTX expert arena", peak[gpu], Basis::Exact)
-                .with_resident_weights(ResidentWeights(weights)), &[], format!("glmf.experts.{option}.{gpu}"), activation.clone())?;
+                .with_resident_weights(ResidentWeights(weights)), &[], format!("glmf.experts.{count}.{gpu}"), activation.clone())?;
         }
         arena.push(peak);
     }
