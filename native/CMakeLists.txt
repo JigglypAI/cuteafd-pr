@@ -939,6 +939,12 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_router_fold_select_selftest PRIVATE cuteafd_native CUDA::cudart)
   add_test(NAME cuteafd_router_fold_select_selftest COMMAND cuteafd_router_fold_select_selftest)
   set_tests_properties(cuteafd_router_fold_select_selftest PROPERTIES SKIP_RETURN_CODE 77)
+  if(CUTEAFD_ENABLE_RDMA)
+    add_executable(cuteafd_cuda_dmabuf_context_selftest tests/cuda_dmabuf_context_selftest.cc)
+    target_link_libraries(cuteafd_cuda_dmabuf_context_selftest PRIVATE cuteafd_native CUDA::cudart CUDA::cuda_driver)
+    add_test(NAME cuteafd_cuda_dmabuf_context_selftest COMMAND cuteafd_cuda_dmabuf_context_selftest)
+    set_tests_properties(cuteafd_cuda_dmabuf_context_selftest PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 # Host-ISA variants (CUTEAFD_HOST_ISA beyond its first entry): the base library

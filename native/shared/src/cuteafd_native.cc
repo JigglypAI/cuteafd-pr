@@ -4699,34 +4699,86 @@ namespace {
 // Registers device memory with the NIC through a dma-buf export of its whole
 // allocation (no nvidia-peermem needed); the MR keeps the export alive.
 cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, int access,
-                                                ibv_mr** out);
+                                                int ordinal, ibv_mr** out);
 
-// The export needs the owning device's context current; sessions may connect
-// on a thread (a prefill lane) that never selected it.
+struct ScopedDriverContext {
+  CUcontext pushed = nullptr;
+  CUdevice retained_device = 0;
+  bool has_retained_primary = false;
+
+  ScopedDriverContext() = default;
+  ScopedDriverContext(const ScopedDriverContext&) = delete;
+  ScopedDriverContext& operator=(const ScopedDriverContext&) = delete;
+
+  ~ScopedDriverContext() {
+    if (pushed != nullptr) {
+      CUcontext popped = nullptr;
+      (void)cuCtxPopCurrent(&popped);
+    }
+    if (has_retained_primary) {
+      (void)cuDevicePrimaryCtxRelease(retained_device);
+    }
+  }
+};
+
+// The export invokes CUDA Driver API calls that require a bound CUcontext on
+// the owning device. Fresh transport threads (and threads whose CUDA runtime
+// device selection is still lazy) have cuCtxGetCurrent() == nullptr even when
+// cudaGetDevice() reports ordinal 0, so bind the pointer's driver context
+// explicitly and restore the caller's exact driver context stack on return.
 cuteafd_status_t register_device_dmabuf(ibv_pd* pd, void* ptr, size_t bytes, int access,
                                         ibv_mr** out) {
+  const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
+  unsigned int memory_type = 0;
   int ordinal = -1;
-  if (cuPointerGetAttribute(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
-                            reinterpret_cast<CUdeviceptr>(ptr)) != CUDA_SUCCESS || ordinal < 0) {
+  if (cuPointerGetAttribute(&memory_type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, dptr) != CUDA_SUCCESS ||
+      memory_type != CU_MEMORYTYPE_DEVICE ||
+      cuPointerGetAttribute(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, dptr) != CUDA_SUCCESS ||
+      ordinal < 0) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "GPU landing range is not device memory");
   }
-  int previous = -1;
-  if (cudaGetDevice(&previous) != cudaSuccess) {
-    previous = -1;
+  CUcontext target_ctx = nullptr;
+  if (cuPointerGetAttribute(&target_ctx, CU_POINTER_ATTRIBUTE_CONTEXT, dptr) != CUDA_SUCCESS) {
+    target_ctx = nullptr;
   }
-  if (ordinal != previous && cudaSetDevice(ordinal) != cudaSuccess) {
-    return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cannot select the GPU landing range's device");
+  ScopedDriverContext guard;
+  if (target_ctx == nullptr) {
+    // VMM (cuMemMap) ranges have no owning CUcontext; retain the device's
+    // primary context for the duration of the driver calls.
+    CUdevice dev = 0;
+    const CUresult dev_res = cuDeviceGet(&dev, ordinal);
+    if (dev_res != CUDA_SUCCESS) {
+      return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE,
+                  "cannot resolve CUDA device " + std::to_string(ordinal) +
+                      " for the GPU landing range (" + std::to_string(static_cast<int>(dev_res)) +
+                      ")");
+    }
+    const CUresult retain_res = cuDevicePrimaryCtxRetain(&target_ctx, dev);
+    if (retain_res != CUDA_SUCCESS || target_ctx == nullptr) {
+      return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE,
+                  "cannot retain primary CUDA context for device " + std::to_string(ordinal) +
+                      " (" + std::to_string(static_cast<int>(retain_res)) + ")");
+    }
+    guard.retained_device = dev;
+    guard.has_retained_primary = true;
   }
-  const cuteafd_status_t status = register_device_dmabuf_current(pd, ptr, bytes, access, out);
-  const std::string message = g_last_error;
-  if (ordinal != previous && previous >= 0) {
-    cudaSetDevice(previous);
+  CUcontext current = nullptr;
+  const bool already_current =
+      cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == target_ctx;
+  if (!already_current) {
+    const CUresult push_res = cuCtxPushCurrent(target_ctx);
+    if (push_res != CUDA_SUCCESS) {
+      return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE,
+                  "cannot bind CUDA context for device " + std::to_string(ordinal) + " (" +
+                      std::to_string(static_cast<int>(push_res)) + ")");
+    }
+    guard.pushed = target_ctx;
   }
-  return status == CUTEAFD_STATUS_OK ? ok() : fail(status, message);
+  return register_device_dmabuf_current(pd, ptr, bytes, access, ordinal, out);
 }
 
 cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t bytes, int access,
-                                                ibv_mr** out) {
+                                                int ordinal, ibv_mr** out) {
   CUdeviceptr base = 0;
   size_t size = 0;
   CUresult result = cuMemGetAddressRange(&base, &size, reinterpret_cast<CUdeviceptr>(ptr));
@@ -4753,12 +4805,10 @@ cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t by
   if (result != CUDA_SUCCESS || fd < 0) {
     const char* name = "unknown";
     cuGetErrorName(result, &name);
-    int device = -1;
-    cudaGetDevice(&device);
     return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
                 "cuMemGetHandleForAddressRange(DMA_BUF_FD) failed (CUDA " +
                     std::to_string(static_cast<int>(result)) + " " + (name ? name : "unknown") +
-                    "); device=" + std::to_string(device) + " allocation base=" + std::to_string(base) +
+                    "); device=" + std::to_string(ordinal) + " allocation base=" + std::to_string(base) +
                     " bytes=" + std::to_string(size) + " requested ptr=" +
                     std::to_string(reinterpret_cast<uint64_t>(ptr)) + " bytes=" + std::to_string(bytes));
   }
