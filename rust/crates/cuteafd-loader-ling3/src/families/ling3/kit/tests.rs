@@ -45,9 +45,7 @@ impl Fixture {
     }
 
     fn write_kit(&self) {
-        let path = LingKit::path(&self.manifest, self.role).unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes(&self.kit)).unwrap();
+        fixture::write_document(&self.manifest, self.role, self.kit.clone());
     }
 
     fn banks(&self, rank: usize) -> &LingRankBanks {
@@ -337,4 +335,76 @@ fn golden_kit_digest_is_independent_of_writer_key_order() {
     assert_ne!(serde_json::to_string(&kit).unwrap(), serde_json::to_string(&reordered).unwrap());
     assert_eq!(canonical_sha256(&kit).unwrap(), canonical_sha256(&reordered).unwrap());
     assert_eq!(canonical_sha256(&kit).unwrap(), GOLDEN_KIT_SHA256, "{}", serde_json::to_string(&kit).unwrap());
+}
+
+#[test]
+fn spark_union_resolves_every_rank_and_activation_class() {
+    use cuteafd_loader_placement::plan::experts_core::{SparkPackageRecipe, spark_package_recipe};
+    use crate::plan::families::ling3::{PACKAGE_EXL3, PACKAGE_FP8};
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("PROGRAMS.json");
+    let cfg = cfg();
+    let layers = cfg.routed_layers();
+    let mut keys = BTreeSet::new();
+    let mut recipes = Vec::new();
+    for world in [2, 3, 4, 6] {
+        let recipe = ling_bank_recipe(&cfg, Exl3K45Mul1, LingHome { world: 0, layers: &[] },
+            LingHome { world, layers: &layers }).unwrap();
+        let ranks = recipe.ranks(Spark);
+        let widest = ranks.iter().flat_map(|r| r.required()).map(|key| key.width()).max().unwrap();
+        assert_eq!(spark_package_recipe(PACKAGE_EXL3, 1280, world), Ok(SparkPackageRecipe::LingBanks { widest }));
+        for rank in ranks { keys.extend(rank.required()); }
+        recipes.push(recipe);
+    }
+    assert_eq!(keys.len(), 14);
+    fixture::write_role_kit(&manifest, Spark, &keys, &|_, _| None);
+    for recipe in recipes {
+        for rank in recipe.ranks(Spark) {
+            let kit = LingKit::open(&manifest, Spark, rank).unwrap();
+            for &key in rank.required() { assert_eq!(kit.bank(key).unwrap().key(), key); }
+        }
+    }
+    assert!(spark_package_recipe(PACKAGE_FP8, 1280, 4).is_err());
+    assert!(spark_package_recipe(PACKAGE_EXL3, 512, 4).is_err());
+    assert!(spark_package_recipe(PACKAGE_EXL3, 1280, 9).is_err());
+    fs::write(&manifest, bytes(&json!({"schema": 1, "programs": []}))).unwrap();
+    assert!(LingKit::open(&manifest, Spark, &Fixture::new(Exl3K45Mul1, Spark, 2).recipe.ranks(Spark)[0]).is_err());
+}
+
+#[test]
+fn spark_class_programs_are_authenticated_and_ordered_by_capacity() -> Result<()> {
+    let mut f = Fixture::new(Exl3K45Mul1, Spark, 4);
+    let key = f.key(0);
+    let (fork, tree) = pinned_fork()?;
+    let mut entries = f.kit["banks"].as_array().unwrap().clone();
+    {
+        let capacity = SPARK_PREFILL_CAPACITY;
+        let identity = Identity::program(key, capacity)?;
+        let files = fixture::install_program(&f.ling, key, identity.clone(), &fork, &tree, &|_, _| None);
+        entries.push(fixture::program_entry(key, identity, &files));
+    }
+    f.kit = kit_document(Spark, &fork, &tree, entries.clone());
+    f.write_kit();
+    let kit = f.open(0)?;
+    assert_eq!(kit.bank(key)?.capacity(), 80);
+    let programs = kit.programs(key)?;
+    assert_eq!(programs.keys().copied().collect::<Vec<_>>(), [80, 2752]);
+    for (&capacity, program) in programs {
+        assert!(program.directory().ends_with(format!("m{capacity}")));
+        assert_eq!(&program.native_words()[6..], &[u32::from(capacity == 80), capacity]);
+    }
+    let mut missing = entries.clone();
+    missing.retain(|entry| entry["directory"] != key.artifact_directory());
+    let mut duplicate = entries.clone();
+    duplicate.push(entries.last().unwrap().clone());
+    let mut alias = entries.clone();
+    alias.last_mut().unwrap()["identity"]["capacity"] = json!(80);
+    for invalid in [missing, duplicate, alias] {
+        fixture::write_document(&f.manifest, Spark, kit_document(Spark, &fork, &tree, invalid));
+        assert!(f.open(0).is_err());
+    }
+    f.write_kit();
+    fs::write(programs[&2752].directory().join(TRELLIS_LUT), b"substituted")?;
+    assert!(f.open(0).is_err());
+    Ok(())
 }

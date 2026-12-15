@@ -14,9 +14,33 @@ pub fn write_role_kit(manifest: &Path, role: LingRoutedRole, keys: &BTreeSet<Lin
     let ling = manifest.parent().expect("manifest directory").join(KIT_DIRECTORY);
     let (fork, tree) = pinned_fork().unwrap();
     let banks = keys.iter().map(|&key| bank_entry(key, &install_bank(&ling, key, &fork, &tree, content))).collect();
+    write_document(manifest, role, kit_document(role, &fork, &tree, banks));
+}
+
+/// [`write_role_kit`] for Spark EXL3 banks holding both programs; `content` also takes the capacity.
+pub fn write_spark_programs(manifest: &Path, keys: &BTreeSet<LingBankKey>,
+    content: &dyn Fn(LingBankKey, u32, &str) -> Option<Vec<u8>>) {
+    let ling = manifest.parent().expect("manifest directory").join(KIT_DIRECTORY);
+    let (fork, tree) = pinned_fork().unwrap();
+    let mut banks = Vec::new();
+    for &key in keys {
+        for identity in [Identity::from_key(key).unwrap(), Identity::program(key, SPARK_PREFILL_CAPACITY).unwrap()] {
+            let files = install_program(&ling, key, identity.clone(), &fork, &tree,
+                &|key, name| content(key, identity.capacity, name));
+            banks.push(program_entry(key, identity, &files));
+        }
+    }
+    write_document(manifest, LingRoutedRole::Spark, kit_document(LingRoutedRole::Spark, &fork, &tree, banks));
+}
+
+pub(super) fn write_document(manifest: &Path, role: LingRoutedRole, kit: Value) {
     let path = LingKit::path(manifest, role).unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, bytes(&kit_document(role, &fork, &tree, banks))).unwrap();
+    let document = match role {
+        LingRoutedRole::Spark => json!({"schema": 1, "programs": [], "ling3_spark": kit}),
+        LingRoutedRole::Rtx => kit,
+    };
+    fs::write(path, bytes(&document)).unwrap();
 }
 
 pub(super) fn bytes(value: &Value) -> Vec<u8> {
@@ -27,9 +51,13 @@ pub(super) fn bytes(value: &Value) -> Vec<u8> {
 /// return its full files table. `content` may supply a file's bytes (for
 /// example a parseable export manifest); others get a tagged placeholder.
 pub(super) fn install_bank(ling: &Path, key: LingBankKey, fork: &str, tree: &str, content: Content) -> BTreeMap<String, String> {
-    let identity = Identity::from_key(key).unwrap();
-    let dir = ling.join(key.artifact_directory());
-    let tag = key.artifact_directory();
+    install_program(ling, key, Identity::from_key(key).unwrap(), fork, tree, content)
+}
+
+pub(super) fn install_program(ling: &Path, key: LingBankKey, identity: Identity, fork: &str, tree: &str,
+    content: Content) -> BTreeMap<String, String> {
+    let tag = identity.directory(key);
+    let dir = ling.join(&tag);
     let mut installed = BTreeMap::new();
     for name in identity.files() {
         if name.starts_with("LING-LINK-RECEIPT/") { continue; }
@@ -81,10 +109,13 @@ pub(super) fn install_bank(ling: &Path, key: LingBankKey, fork: &str, tree: &str
 
 /// One kit bank entry, as the Python publisher emits it.
 pub(super) fn bank_entry(key: LingBankKey, files: &BTreeMap<String, String>) -> Value {
-    let identity = Identity::from_key(key).unwrap();
+    program_entry(key, Identity::from_key(key).unwrap(), files)
+}
+
+pub(super) fn program_entry(key: LingBankKey, identity: Identity, files: &BTreeMap<String, String>) -> Value {
     json!({"key": {"format": key.format().tag(), "role": key.role().tag(), "world": key.world(),
             "width": key.width(), "activation_class": key.class().tag()},
-        "directory": key.artifact_directory(), "identity": identity,
+        "directory": identity.directory(key), "identity": identity,
         "native_words": identity.native_words().unwrap(), "files": files})
 }
 

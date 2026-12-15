@@ -433,6 +433,14 @@ impl Fp8ExpertTensors {
         Self::read_with_checkpoint(shape, &checkpoint)
     }
 
+    /// One layer's FP8 experts, read beside any backbone format (a Ling NextN layer).
+    pub fn read_layer_with_checkpoint(checkpoint: &crate::plan::checkpoint::Checkpoint, shape: RoutedExpertShape,
+        layer: usize) -> Result<Self> {
+        let tensors = Self::read_selected_with_checkpoint(&checkpoint.snapshot, shape,
+            Some(&std::collections::BTreeSet::from([layer])), checkpoint.weight_map.clone(), checkpoint)?;
+        tensors.for_layer(layer)
+    }
+
     fn read_selected(snapshot: &Path, shape: RoutedExpertShape, layers: Option<&std::collections::BTreeSet<usize>>) -> Result<Self> {
         let index = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("model.safetensors.index.json"), 64 * 1024 * 1024)?;
         let weight_map: BTreeMap<String, String> = serde_json::from_value(

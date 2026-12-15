@@ -14,7 +14,7 @@ const STRIPE: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
 
 #[test]
 #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_LING_K4_SNAPSHOT (Ling-3.2-flash-EXL3-K4), \
-    CUTEAFD_LING_PROGRAMS (PROGRAMS.json beside ling3/spark/kit.json), CUTEAFD_LING_ORACLE \
+    CUTEAFD_LING_PROGRAMS (PROGRAMS.json with ling3_spark banks), CUTEAFD_LING_ORACLE \
     (scripts/dev/ling505_owner_oracle.py), CUTEAFD_LING_WORLD and CUTEAFD_LING_RANK; CUTEAFD_LING_REPORT collects JSON"]
 fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> Result<()> {
     let snapshot = ling_hw::env_path("CUTEAFD_LING_K4_SNAPSHOT")?;
@@ -40,8 +40,15 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
     {
         let weights = Rc::new(ling_hw::LAYERS.iter().map(|&layer| Exl3Weights::load(&library, &catalog,
             ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)).collect::<Result<Vec<_>>>()?);
+        let modules = Exl3Worker::warm_banks(&library, banks, &store)?;
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, budget, None)?;
+        let prefill = Exl3Worker::with_banks(&library, weights.clone(), banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
+        let budget = library.cuda_allocatable_memory_info()?.0;
+        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
+        assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 3));
+        drop(prefill);
+        assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 2));
+        drop(modules); // The remaining worker must keep both banks live through the oracle run.
         ensure!(worker.capacity == STRIPE, "Ling bank worker capacity {}", worker.capacity);
         let mut exchange = HostExpertExchange::new(STRIPE as u32)?;
         let poison = vec![0xffu8; STRIPE * ROW_BYTES];

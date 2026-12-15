@@ -1158,9 +1158,9 @@ fn ling_banks_keep_each_rotated_window_and_refuse_unchecked_slices() -> Result<(
 }
 
 #[test]
-fn ling_banks_select_by_layer_at_fixed_m80_and_refuse_wider_sends() -> Result<()> {
+fn ling_banks_select_the_layers_bank_and_the_smallest_covering_program() -> Result<()> {
     // Layers 60..=67 on one rank: once0 below 64, post10 from it.
-    let banks = Exl3Banks::new(80, 8, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]])?;
+    let banks = Exl3Banks::new(vec![80], 8, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]])?;
     let selection = Exl3Selection::Banks(banks);
     for rows in [1, 16, 64, 65, 80] {
         assert_eq!(selection.select(3, rows, std::iter::empty())?, (0, 3), "{rows}");
@@ -1172,12 +1172,21 @@ fn ling_banks_select_by_layer_at_fixed_m80_and_refuse_wider_sends() -> Result<()
         assert!(matches!(error.downcast_ref(), Some(Exl3BankError::Rows { .. })), "{rows}: {error:#}");
     }
     assert!(selection.select(8, 1, std::iter::empty()).is_err());
+    // A wide prefill owner keeps m80 for units it covers; its executions are capacity-major.
+    let wide = Exl3Banks::new(vec![80, 2752], 8, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]])?;
+    for (rows, once, post) in [(1, 0, 1), (80, 0, 1), (81, 2, 3), (1024, 2, 3), (2752, 2, 3)] {
+        assert_eq!((wide.select(3, rows)?, wide.select(4, rows)?), ((once, 3), (post, 0)), "{rows}");
+    }
+    assert!(wide.select(3, 2753).is_err() && wide.select(3, 0).is_err());
+    for capacities in [vec![], vec![0], vec![2752, 80], vec![80, 80]] {
+        assert!(Exl3Banks::new(capacities.clone(), 1, &[vec![0]]).is_err(), "{capacities:?}");
+    }
     // Interleaved rotated banks keep absolute order and local positions.
-    let interleaved = Exl3Banks::new(80, 5, &[vec![0, 2, 4], vec![1, 3]])?;
+    let interleaved = Exl3Banks::new(vec![80], 5, &[vec![0, 2, 4], vec![1, 3]])?;
     assert_eq!(interleaved.bindings, [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2)]);
     for groups in [vec![vec![0, 1], vec![1, 2]], vec![vec![0, 1]], vec![vec![0, 1, 2], vec![]],
         vec![vec![1, 0], vec![2]], vec![vec![0, 1], vec![2, 3]]] {
-        assert!(Exl3Banks::new(80, 3, &groups).is_err(), "{groups:?}");
+        assert!(Exl3Banks::new(vec![80], 3, &groups).is_err(), "{groups:?}");
     }
     Ok(())
 }
@@ -1198,10 +1207,20 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
     assert_eq!(shared["buffers"], banks[2]["buffers"]);
     // The arena counts once at the widest width; every bank keeps its zeroed counters and LUT.
     let plan = |banks: &[serde_json::Value]| -> Result<usize> {
-        Exl3Workspace::plan_banks(&Exl3Worker::bank_workspace(banks)?, banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)
+        Exl3Workspace::plan_banks(&[Exl3Worker::bank_workspace(banks)?], banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)
     };
     let (arena, private) = (655360 + 640 * 384 * 4, 776 + 1024);
     assert_eq!(plan(&banks)?, arena + 4 * private);
+    let wide = banks.iter().map(|bank| {
+        let mut program = bank.clone();
+        program["capacity"] = 2752.into();
+        program["buffers"]["output"]["bytes"] = (2752 * 4096 * 2).into();
+        program
+    }).collect::<Vec<_>>();
+    let shared = [shared, Exl3Worker::bank_workspace(&wide)?];
+    let programs = [&banks[..], &wide[..]].concat();
+    assert_eq!(Exl3Workspace::plan_banks(&shared, &programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+        2752 * 4096 * 2 + 640 * 384 * 4 + 8 * private);
     let reversed: Vec<_> = banks.iter().rev().cloned().collect();
     assert_eq!(plan(&reversed)?, plan(&banks)?);
     let changed = |name: &str, key: &str, value: serde_json::Value| {
@@ -1219,6 +1238,42 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
         assert!(Exl3Worker::bank_workspace(&[banks[0].clone(), other]).is_err());
     }
     assert!(Exl3Worker::bank_workspace(&[]).is_err());
+    Ok(())
+}
+
+/// The worker's own sizing of both owners, on the exporter's buffer tables (#755 job 15359, every
+/// 2-, 3- and 4-Spark width), equals the coordinator's charge. Boot refuses any difference.
+#[test]
+fn ling_owner_plans_match_the_coordinator_charge() -> Result<()> {
+    use crate::shared::experts::ling_banks::{tests as fixtures, LingBankStore};
+    use cuteafd_loader_ling3::{families::ling3::{routed::{LingRoutedFormat, LingRoutedRole}, workspace},
+        plan::families::ling3::spark_executions};
+    const CHILD: &str = "CUTEAFD_TEST_LING_OWNER_PLANS";
+    if std::env::var_os(CHILD).is_none() {
+        // The plan reads the process expert geometry, so it runs in its own process.
+        let output = std::process::Command::new(std::env::current_exe()?).env(CHILD, "1")
+            .args(["--exact", "shared::experts::exl3::worker::tests::ling_owner_plans_match_the_coordinator_charge"])
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&output.stderr));
+        return Ok(());
+    }
+    let geometry = cuteafd_core::ExpertGeometry::ling3("once0-v1").map_err(anyhow::Error::msg)?;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|previous| anyhow::anyhow!("geometry {previous:?}"))?;
+    let buffers = serde_json::from_str(include_str!("ling_bank_buffers.json"))?;
+    for (world, decode, wide) in [(2, 20_585_252, 340_857_876), (3, 20_103_476, 323_969_076),
+        (4, 19_611_956, 307_060_788)] {
+        let banks = fixtures::all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, world);
+        let kit = fixtures::write_spark_programs(&banks, &buffers);
+        let store = LingBankStore::open(&kit.manifest, LingRoutedRole::Spark, &banks)?;
+        let plan = |compiled| Ok::<_, anyhow::Error>(Exl3Worker::plan_banks(&banks, &store, world, compiled)?.budget);
+        assert_eq!((plan(80)?, plan(2752)?), (decode, wide), "TP{world}");
+        assert!(plan(1024).is_err(), "no such program");
+        for (unit, prefill) in [(64, decode), (1024, wide), (2752, wide)] {
+            let charged = workspace::spark_k4_workspace(&banks, &spark_executions(64, unit, 3)?)?;
+            assert_eq!(charged.device_bytes, (decode + prefill) as u64, "TP{world} unit {unit}");
+        }
+    }
     Ok(())
 }
 
@@ -1247,12 +1302,49 @@ fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
                 Exl3Execution::validate_planned_residency(&dir, &layout, key.class().expert_geometry())?;
                 manifests.push(serde_json::from_slice(&std::fs::read(dir.join("v41_exl3.json"))?)?);
             }
-            let bytes = Exl3Workspace::plan_banks(&Exl3Worker::bank_workspace(&manifests)?, &manifests,
+            let bytes = Exl3Workspace::plan_banks(&[Exl3Worker::bank_workspace(&manifests)?], &manifests,
                 Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
             let charged = workspace::spark_k4_workspace(banks, &executions)?;
             assert_eq!(charged.device_bytes, 2 * (bytes as u64 + 80 * (4096 * 2 + 8 * 8)));
             assert_eq!(charged.pinned_bytes, 4 * 64 * 8 * 8);
         }
     }
+    Ok(())
+}
+
+/// Exporter-only gate: Ling's m80 and m2752 raw A16 manifest inventories.
+/// No dynamic libraries, CUDA context or checkpoint required.
+#[test]
+#[ignore = "needs CUTEAFD_LING3_TP4_MANIFESTS containing #755 exported manifests"]
+fn ling_tp4_prefill_and_decode_manifest_owners_match() -> Result<()> {
+    use crate::shared::experts::ling_banks;
+    use cuteafd_loader_ling3::families::ling3::{routed::{LingRoutedFormat, LingRoutedRole}, workspace};
+    let root = std::env::var("CUTEAFD_LING3_TP4_MANIFESTS")?;
+    let banks = ling_banks::tests::all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, 4);
+    let mut shared = Vec::new();
+    let mut programs = Vec::new();
+    let mut total = 0;
+    for rows in [80, 2752] {
+        let start = programs.len();
+        for &key in banks.required() {
+            let class = key.class().tag();
+            let width = key.width();
+            let name = if rows == 80 { format!("tp4-w{width}-{class}-m80.json") }
+                else { format!("w{width}-{}-m2752.json", class.trim_end_matches("-v1")) };
+            let meta = serde_json::from_slice(&std::fs::read(Path::new(&root).join(name))?)?;
+            assert_eq!(ling_banks::exl3_bank_key(&meta, 4, rows)?, key);
+            programs.push(meta);
+        }
+        shared.push(Exl3Worker::bank_workspace(&programs[start..])?);
+        let scratch = Exl3Workspace::plan_banks(&shared, &programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+        let device = scratch + rows * (4096 * 2 + 8 * 8);
+        assert_eq!(device, if rows == 80 { 19_611_956 } else { 307_060_788 });
+        total += device as u64;
+    }
+    let mut owners = cuteafd_loader_ling3::plan::families::ling3::spark_executions(64, 64, 3)?;
+    owners.prefill.compiled_capacity = 2752;
+    owners.prefill.capacity = 2752;
+    owners.prefill.unit_rows = 2752;
+    assert_eq!(workspace::spark_k4_workspace(&banks, &owners)?.device_bytes, total);
     Ok(())
 }

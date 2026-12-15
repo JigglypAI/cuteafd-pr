@@ -51,7 +51,7 @@ pub struct Args {
     pub max_context: Option<usize>,
     #[arg(long, value_enum, default_value_t = RopeScaling::None)]
     pub rope_scaling: RopeScaling,
-    /// Prefill unit rows: 64 with Spark experts (their fixed m80 export), else at most 4096;
+    /// Prefill unit rows: at most 2752 with Spark experts (their widest program), else 4096;
     /// unset follows the shared wave policy.
     #[arg(long)]
     pub prefill_rows: Option<usize>,
@@ -64,6 +64,11 @@ pub struct Args {
     /// Zero-waste `*_live` bucketed decode/verify graphs (`auto`, `on`, or `off`).
     #[arg(long, value_enum, default_value = "auto")]
     pub decode_graph_buckets: DecodeGraphBuckets,
+    /// Native NextN (MTP) drafts per round; 0 serves without a speculator.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=super::mtp::DRAFTS as i64))]
+    pub mtp: u8,
+    #[command(flatten)]
+    pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
     pub prefix: PrefixArgs,
 }
@@ -119,6 +124,8 @@ pub struct Resolved {
     pub prefill: PrefillPlan,
     pub decode_graphs: bool,
     pub buckets: DecodeGraphBuckets,
+    /// Native NextN drafts per round (0: no drafter).
+    pub mtp: usize,
 }
 
 impl Resolved {
@@ -132,6 +139,7 @@ impl Resolved {
             .value("max-sequences", self.concurrency)
             .value("mla-kv-cache", self.record.label())
             .value("decode-graphs", self.decode_graphs)
+            .value("mtp", self.mtp)
             .publish();
     }
 
@@ -194,6 +202,7 @@ pub fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Result<Res
         prefill,
         decode_graphs: args.decode_graphs,
         buckets: args.decode_graph_buckets,
+        mtp: usize::from(args.mtp),
     })
 }
 
@@ -299,13 +308,13 @@ pub(super) mod tests {
 
     #[test]
     fn prefill_shape_follows_the_shared_policy_with_three_waves_at_most() {
-        // Spark sends run the fixed m80 class banks: one 64-row page a unit.
         let r = resolve(&args(&[]), &config(), 6).unwrap();
-        assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 64, 192));
+        assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 2752, 8256));
         let pinned = resolve(&args(&["--prefill-rows", "64", "--prefill-waves", "2"]), &config(), 6).unwrap();
         assert_eq!((pinned.prefill.waves, pinned.prefill.unit_rows, pinned.prefill.span_rows), (2, 64, 128));
-        for rows in ["128", "1024", "1000"] {
-            assert!(matches!(resolve(&args(&["--prefill-rows", rows]), &config(), 6), Err(OptionError::Prefill(_))), "{rows}");
+        for rows in ["2816", "4096", "1000"] {
+            assert!(matches!(resolve(&args(&["--prefill-rows", rows, "--prefill-waves", "1"]), &config(), 6),
+                Err(OptionError::Prefill(_))), "{rows}");
         }
         let local = resolved(&["--prefill-rows", "1024", "--prefill-waves", "2"]).unwrap();
         assert_eq!((local.prefill.waves, local.prefill.unit_rows), (2, 1024));

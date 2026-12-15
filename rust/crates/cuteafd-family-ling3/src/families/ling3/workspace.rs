@@ -12,7 +12,7 @@ use super::state::owner;
 use crate::shared::memory::{device::{Allocation, Device}, Tag};
 use anyhow::{Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_ling3::{families::ling3::cache::align, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::workspace::mtp_bytes, families::ling3::workspace::Phase, families::ling3::workspace::RankStep, families::ling3::Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache::align, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::workspace::mtp_bytes, families::ling3::workspace::Phase, families::ling3::workspace::RankStep, families::ling3::workspace::MTP_UPLOADS, families::ling3::Ling3Config};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +88,9 @@ impl<'a> Workspace<'a> {
         Ok(Self { owner, phase: Phase::Decode, rows, allocation, planes })
     }
 
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize { self.allocation.buffer.bytes }
+
     pub fn plane(&self, plane: &'static str) -> Result<Buffer> {
         Ok(*self.planes.get(plane).ok_or(WorkspaceError::Plane { owner: self.owner, plane })?)
     }
@@ -101,6 +104,18 @@ impl<'a> Workspace<'a> {
         for plane in UPLOADS.iter().filter_map(|plane| self.planes.get(plane)) {
             // SAFETY: the plane is this allocation's; nothing is queued on it yet.
             unsafe { library.reserve_h2d_ordered(*plane, stream)? };
+        }
+        Ok(())
+    }
+
+    /// As [`Self::reserve_uploads`], for the planes the host writes in a NextN step.
+    ///
+    /// # Safety
+    /// As [`Self::reserve_uploads`].
+    pub(crate) unsafe fn reserve_mtp_uploads(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        for plane in MTP_UPLOADS {
+            // SAFETY: the plane is this allocation's; nothing is queued on it yet.
+            unsafe { library.reserve_h2d_ordered(self.plane(plane)?, stream)? };
         }
         Ok(())
     }

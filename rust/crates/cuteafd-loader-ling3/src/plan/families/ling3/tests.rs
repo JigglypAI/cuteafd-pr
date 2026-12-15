@@ -51,7 +51,9 @@ fn tiny_tensors(mtp: bool, exl3: bool) -> Vec<testing::Tensor> {
             out.extend(fp8(&format!("{a}.kv_a_proj_with_mqa"), 576, h, None));
             out.extend(fp8(&format!("{a}.kv_b_proj"), heads * 256, 512, None));
             out.extend(fp8(&format!("{a}.dense"), h, heads * 128, None));
-            out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h]));
+            // The release keeps the target's head gates BF16 and the NextN layer's FP8.
+            if layer < 8 { out.push(t(format!("{a}.g_proj.weight"), "BF16", &[heads, h])); }
+            else { out.extend(fp8(&format!("{a}.g_proj"), heads, h, None)); }
             out.push(t(format!("{a}.q_a_layernorm.weight"), "BF16", &[128]));
             out.push(t(format!("{a}.kv_a_layernorm.weight"), "BF16", &[512]));
         }
@@ -524,13 +526,13 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
         peers: (0..4).map(|rank| format!("worker-{rank}:19441")).collect(), ..Default::default() };
     let spec = serde_json::to_value(cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()).unwrap();
     assert_eq!(spec["spark_expert_world"], 4);
-    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(64), &json!(3)));
+    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(2752), &json!(3)));
     assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
     // Layouts serve binds no owners for stay sizing-only.
     use cuteafd_loader_plan::{plan::MediaMode::Auto, plan::MediaMode::Off};
-    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (2, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
         options.vision = vision;
         let layout = options.layout.as_mut().unwrap();
@@ -565,7 +567,8 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     // The official FP8 experts have no Spark backend.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
     let refusal = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
-    assert!(refusal.to_string().contains("EXL3 K4 class banks only"), "{refusal}");
+    assert_eq!(refusal.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>(),
+        Some(&cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal::UnknownPackage(super::PACKAGE_FP8.into())));
 }
 
 // Review #1483 R1 findings, one named test each.
@@ -729,6 +732,29 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
         let plan = solve(gpus, 2, &off, 110 * GIB).unwrap();
         assert!(plan.facts.allocations.iter().all(|a| !a.id.starts_with("ling3.mtp.")));
     }
+}
+
+/// The drafter pins one buffer per plane the host writes, each mapped once on the GPU, and pins
+/// nothing without the drafter.
+#[test]
+fn the_drafter_charges_each_pinned_upload_and_its_mapping() {
+    let mut s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+    let charged = |s: &recipe::Settings| solve(1, 2, s, 110 * GIB).unwrap().facts.allocations.into_iter()
+        .filter(|a| a.id.starts_with("ling3.mtp.uploads.")).collect::<Vec<_>>();
+    let plan = solve(1, 2, &s, 110 * GIB).unwrap();
+    let uploads = charged(&s);
+    let pages = s.context.maximum / 64;
+    assert_eq!(uploads.iter().map(|a| (a.id.trim_start_matches("ling3.mtp.uploads."), a.bytes)).collect::<std::collections::BTreeMap<_, _>>(),
+        [("tokens", 64 * 4), ("mla.slots", 64 * 8), ("positions", 64 * 24), ("page_table", 64 * pages * 4),
+            ("seqlens", 64 * 4), ("cu_seqlens", 65 * 4)].into());
+    for upload in &uploads {
+        assert_eq!((upload.location, upload.lifetime.first), (p::Location::PINNED, p::Phase::DraftLoad), "{}", upload.id);
+        let mapped = plan.facts.driver_page_tables.iter().filter(|m| m.backing == upload.id)
+            .map(|m| (m.location, m.mapped_bytes)).collect::<Vec<_>>();
+        assert_eq!(mapped, [(p::Location::coordinator(0), upload.bytes)], "{}", upload.id);
+    }
+    s.mtp = false;
+    assert!(charged(&s).is_empty());
 }
 
 fn placement_head(gpus: usize) -> u8 { crate::families::ling3::weights::head_rank(gpus) as u8 }
@@ -918,5 +944,33 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
             .filter(|a| a.source.starts_with(p::SUB_MIB_POOL_GROUP)).cloned().collect();
         assert_eq!(actual_pooled, expected_pooled, "pooled rounding must persist under GPU_RESERVE={reserve}");
         assert_eq!(plan.budgets[0].headroom, reserve);
+    }
+}
+
+#[test]
+fn worker_transport_matches_admission_once_per_rank() {
+    let release = Ling3Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap();
+    let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
+        slot_bytes: 8 << 20, alignment: 4096 };
+    for ranks in [2, 3, 4] {
+        let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: release.routed_layers(),
+            spark_ranks: ranks, prefill_lanes: 1 };
+        for (capacity, expected) in [(64, [134_217_728, 528_384, 256, 384]),
+            (2752, [363_823_104, 22_720_512, 11_008, 11_136])] {
+            let endpoint = cuteafd_core::SparkEndpoint { capacity, ring_depth: None,
+                ingress: cuteafd_core::SparkIngress::Bf16, partial_reply_bytes: None };
+            for rank in 0..ranks {
+                let owners = recipe::worker_transport(&working, rank, recipe::geometry(&release), &[endpoint], rings).unwrap();
+                assert_eq!(owners.map(|(_, bytes)| bytes), expected);
+            }
+            let mut s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+            s.prefill.rows = u64::from(capacity);
+            let plan = solve(1, ranks, &s, 110 * GIB).unwrap();
+            for rank in 0..ranks {
+                let prefix = format!("ling3.spark{rank}.io.");
+                assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.starts_with(&prefix)).count(), 4);
+            }
+        }
     }
 }

@@ -24,7 +24,7 @@ use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::BTreeMap;
 
 const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::weights("ling3/target");
-const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::drafter_weights("ling3/mtp");
+pub(super) const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::drafter_weights("ling3/mtp");
 
 /// Header `(name, shape, bytes)` of every checkpoint tensor, in checkpoint order.
 pub fn headers(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>, u64)> {
@@ -37,6 +37,15 @@ pub fn arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], rank: usi
     let regions = weights::target_regions(cfg, headers, rank, ranks)?;
     let layout = WeightArenaLayout::new(format!("ling3.r{rank}.weights"),
         regions.iter().map(|region| (region.name.clone(), region.bytes)))?;
+    Ok((regions, layout))
+}
+
+/// The NextN layer's regions and the arena layout the placement charged for them.
+pub(crate) fn mtp_arena(cfg: &Ling3Config, headers: &[(String, Vec<usize>, u64)], ranks: usize)
+    -> Result<(Vec<Region>, WeightArenaLayout)> {
+    let regions = weights::mtp_regions(cfg, headers, ranks)?;
+    ensure!(!regions.is_empty(), super::mtp::MtpError::Absent(cfg.mtp_layer()));
+    let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
     Ok((regions, layout))
 }
 
@@ -61,6 +70,14 @@ pub struct KdaWeights {
     pub norm: Buffer,
 }
 
+/// `g_proj` `[heads, hidden]` as stored: BF16 in the target's MLA layers, native FP8 in the
+/// NextN layer.
+#[derive(Debug, Clone, Copy)]
+pub enum GateWeights {
+    Bf16(Buffer),
+    Fp8(Fp8),
+}
+
 /// One whole-owned MLA layer's operands.
 #[derive(Debug, Clone, Copy)]
 pub struct MlaWeights {
@@ -70,8 +87,7 @@ pub struct MlaWeights {
     pub q_b: Fp8,
     pub uk: Fp8,
     pub uv: Fp8,
-    /// BF16 `g_proj` `[heads, hidden]`.
-    pub gate: Buffer,
+    pub gate: GateWeights,
     pub dense: Fp8,
 }
 
@@ -123,9 +139,7 @@ impl<'a> RankWeights<'a> {
     /// source dtypes, fused like a target MLA layer, its own retired scope (`DraftLoad`).
     pub fn load_mtp(device: Device<'a>, checkpoint: &Checkpoint, cfg: &Ling3Config, ranks: usize)
         -> Result<Self> {
-        let regions = weights::mtp_regions(cfg, &headers(checkpoint), ranks)?;
-        ensure!(!regions.is_empty(), "Ling checkpoint has no NextN layer {}", cfg.mtp_layer());
-        let layout = WeightArenaLayout::new("ling3.mtp.weights", regions.iter().map(|r| (r.name.clone(), r.bytes)))?;
+        let (regions, layout) = mtp_arena(cfg, &headers(checkpoint), ranks)?;
         Self::mount(device, checkpoint, cfg, weights::head_rank(ranks), regions, layout, MTP_TAG)
     }
 
@@ -210,7 +224,9 @@ impl<'a> RankWeights<'a> {
             q_b: self.fp8(&format!("{a}.q_b_proj"))?,
             uk: Fp8 { values: uk, scales: s_uk },
             uv: Fp8 { values: uv, scales: s_uv },
-            gate: self.get(&format!("{a}.g_proj.weight"))?,
+            gate: if self.views.contains_key(&format!("{a}.g_proj.weight_scale_inv")) {
+                GateWeights::Fp8(self.fp8(&format!("{a}.g_proj"))?)
+            } else { GateWeights::Bf16(self.get(&format!("{a}.g_proj.weight"))?) },
             dense: self.fp8(&format!("{a}.dense"))?,
         })
     }

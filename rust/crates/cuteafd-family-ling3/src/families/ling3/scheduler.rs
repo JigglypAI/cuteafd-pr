@@ -554,6 +554,7 @@ pub fn schedule<'a, E: Execution<'a>>(
     receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>,
     max_sequences: usize,
+    draft_length: crate::shared::draft::length::DraftLength,
     eos: Vec<u32>,
     prefix: &PrefixArgs,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
@@ -568,10 +569,12 @@ pub fn schedule<'a, E: Execution<'a>>(
         0 => common::Drafts::None,
         depth => common::Drafts::Neural { depth },
     };
-    common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts,
-        crate::shared::draft::length::DraftLength::default(), eos, decode_share, prefix, loop_abort, select,
+    common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts, draft_length, eos, decode_share, prefix, loop_abort, select,
         &mut media, None, initialized)
 }
+
+#[cfg(test)]
+mod parity;
 
 #[cfg(test)]
 mod tests {
@@ -806,7 +809,7 @@ mod tests {
         let resolved = super::super::options::resolve(&clap_args(&[]), &super::super::options::tests::config(), 6)?;
         let shape = Shape::new(&resolved, 7)?;
         assert_eq!((shape.unit_rows, shape.waves, shape.decode_rows, shape.slots, shape.context),
-            (64, 3, 64, 16, 262_144), "Spark class banks take 64-row prefill units");
+            (2752, 3, 64, 16, 262_144), "Spark class banks take the wide prefill unit");
         for bad in [Shape { decode_rows: 96, ..SHAPE }, Shape { waves: 4, ..SHAPE }, Shape { unit_rows: 1000, ..SHAPE },
             Shape { slots: 65, decode_rows: 64, ..SHAPE }, Shape { unit_rows: 8192, ..SHAPE }] {
             assert!(bad.validate().is_err(), "{bad:?}");

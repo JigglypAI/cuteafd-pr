@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Result};
 use cuteafd_core::FfnActivation;
 
-use crate::{families::ling3::cache, families::ling3::weights, families::ling3::Ling3Attention, families::ling3::Ling3Config};
+use crate::{families::ling3::cache, families::ling3::kit::SPARK_PREFILL_CAPACITY, families::ling3::weights, families::ling3::Ling3Attention, families::ling3::Ling3Config};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::format, plan::format::QuantOperand};
 use cuteafd_loader_plan::{plan::family::*, plan::spec::*};
@@ -25,7 +25,7 @@ pub struct Ling3;
 pub static LING3: Ling3 = Ling3;
 
 pub const PACKAGE_FP8: &str = "ling3:fp8";
-pub const PACKAGE_EXL3: &str = "ling3:exl3-k4";
+pub const PACKAGE_EXL3: &str = cuteafd_loader_placement::placement::shared_helpers::LING3_EXL3_PACKAGE;
 
 /// How one logical weight is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,12 +229,21 @@ pub fn routed_catalog_contract(checkpoint: &Checkpoint)
                 "Ling NextN {name} must retain its BF16 shape {dims:?}");
         }
     }
-    // This is the gated transport shape only. No family-wide activation bank
-    // is selected here, and the native NextN owner remains separate.
-    let shape = cuteafd_loader_io::RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
+    Ok((routed_shape(cfg), backbone, model.mtp))
+}
+
+/// The NextN layer's FP8 experts, which a Ling checkpoint keeps beside any backbone format.
+pub fn read_nextn_experts(checkpoint: &Checkpoint) -> Result<cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors> {
+    let shape = routed_shape(&Ling3Config::from_hf(&checkpoint.config)?);
+    cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors::read_layer_with_checkpoint(checkpoint, shape, shape.layers)
+}
+
+/// The gated transport shape only. No family-wide activation bank is selected
+/// here, and the native NextN owner remains separate.
+pub fn routed_shape(cfg: &Ling3Config) -> cuteafd_loader_io::RoutedExpertShape {
+    cuteafd_loader_io::RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
         experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
-        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-    Ok((shape, backbone, model.mtp))
+        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped }
 }
 
 /// The shared EXL3 manifest reader also sees the retained native core. Ling
@@ -331,20 +340,23 @@ fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> 
 /// Prefill units the Ling executor keeps in flight (the shared depth; four is refused).
 pub const MAX_PREFILL_WAVES: u64 = 3;
 
-/// The executor's prefill capacities with `spark_ranks` expert ranks. The Spark class banks are the
-/// fixed m80 decode export with no prefill ladder, so every unit sent to a Spark is one 64-row page;
-/// without Sparks the family's shared limits apply.
+/// The executor's prefill capacities with `spark_ranks` expert ranks: the Spark class banks' one wide
+/// program bounds the unit (its time follows the live rows, so no narrower one exists, #755); without
+/// Sparks the family's shared limits apply.
 pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
     let shared = PrefillLimits { max_waves: MAX_PREFILL_WAVES, ..Family::prefill_limits(&LING3) };
     if spark_ranks == 0 { return shared; }
-    PrefillLimits { max_unit_rows: cache::PAGE_ROWS, capacities: &[cache::PAGE_ROWS as u32], ..shared }
+    PrefillLimits { max_unit_rows: SPARK_PREFILL_CAPACITY.into(), capacities: &[SPARK_PREFILL_CAPACITY], ..shared }
 }
 
-/// The Spark workers' typed executions: decode and every prefill unit run the one m80 export.
+/// The Spark workers' typed executions: decode runs the fixed m80 export, prefill units the m80 or
+/// wide export that covers them.
 pub fn spark_executions(decode_rows: u32, unit_rows: u64, waves: u64)
     -> Result<cuteafd_core::spark_executions::SparkExecutions> {
-    let export = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
-    cuteafd_loader_plan::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows), unit_rows, waves)
+    let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
+    ensure!(decode_rows <= decode, "Ling Spark banks decode at most {decode} rows, not {decode_rows}");
+    cuteafd_loader_plan::plan::spark_executions::admit_family("ling3", &[decode, SPARK_PREFILL_CAPACITY], Some(decode_rows),
+        unit_rows, waves)
 }
 
 impl Family for Ling3 {
