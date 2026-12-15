@@ -287,7 +287,7 @@ impl<'a> Hy4Graphs<'a> {
         &mut self,
         library: &'a cuteafd_ffi::NativeLibrary,
         device: i32,
-        policy: cuteafd_loader::placement::graph_reserve::Resolved,
+        policy: cuteafd_loader_placement::placement::graph_reserve::Resolved,
     ) -> Result<()> {
         self.bank.get_mut().attach_device(
             library,
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn untraced_zero_reserve_runs_every_section_eagerly_without_capture() {
         let policy =
-            cuteafd_loader::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
+            cuteafd_loader_placement::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
         assert_eq!(policy.bytes, 0);
         let mut bank: GraphBank<Key, ()> = GraphBank::with_family("hy4");
         bank.attach_device_for_test(
@@ -815,8 +815,8 @@ mod tests {
 
     #[test]
     fn decode_graphs_off_resolves_zero_reserve_and_selects_eager_route() {
-        use cuteafd_loader::families::hy4::graph_reserve::{reserve_policy, Layout};
-        use cuteafd_loader::placement::{graph_reserve::disabled, AttentionPlacement};
+        use cuteafd_loader_hy4::{families::hy4::graph_reserve::reserve_policy, families::hy4::graph_reserve::Layout};
+        use cuteafd_loader_placement::{placement::graph_reserve::disabled, placement::AttentionPlacement};
         for (gpus, sparks, attention) in [(1, 4, AttentionPlacement::Heads), (2, 6, AttentionPlacement::Context)] {
             let layout = Layout::resolve(gpus, sparks, attention);
             let policies: Vec<_> = (0..gpus)
@@ -1033,7 +1033,7 @@ mod tests {
         use crate::shared::decode_graph::decode_page_stride;
         use crate::shared::memory::device::Device;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::hy4::graph_reserve::{reserve_policy, Layout};
+        use cuteafd_loader_hy4::{families::hy4::graph_reserve::reserve_policy, families::hy4::graph_reserve::Layout};
 
         // Exact boundary math for TP1 Spark full-indexer DsaSpark prewarm scope:
         // base bucket is MIN_PAGE_STRIDE = 64 pages (4,096 tokens) on standard pools,

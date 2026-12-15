@@ -241,7 +241,7 @@ pub struct CorePrograms<'a> {
     /// Diagnostic only: false forces the four standalone launches (bitwise A/B).
     grouped_enabled:std::cell::Cell<bool>,
     pub layouts:Vec<Option<ProjectionLayout>>,
-    pub native_inventory:cuteafd_loader::families::kimi_k3::core::CoreInventory,
+    pub native_inventory:cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory,
     native_bf16:[cuteafd_ffi::draft_projection::DraftProjections<'a>;2],
     native_fp8:[cuteafd_ffi::native_attention::Fp8Projections<'a>;2],
     pub native_scratch:usize,
@@ -254,24 +254,24 @@ pub struct CorePrograms<'a> {
     pub narrow:F32Bf16Narrow<'a>,
 }
 impl<'a> CorePrograms<'a> {
-    pub fn load(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
-        inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
+    pub fn load(programs:&'a Programs<'a>,cfg:&cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config,
+        inventory:&cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory,rows:usize,
         cache_format:cuteafd_core::MlaKvLayout)->Result<Option<Self>> {
         Self::load_for_ranks(programs, cfg, inventory, rows, cache_format, 2)
     }
 
-    pub fn load_for_ranks(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
-        inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
+    pub fn load_for_ranks(programs:&'a Programs<'a>,cfg:&cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config,
+        inventory:&cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory,rows:usize,
         cache_format:cuteafd_core::MlaKvLayout,ranks:usize)->Result<Option<Self>> {
         Self::load_for_ranks_rows(programs, cfg, inventory, rows, cache_format, ranks, 64)
     }
 
-    pub fn load_for_ranks_rows(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
-        inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
+    pub fn load_for_ranks_rows(programs:&'a Programs<'a>,cfg:&cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config,
+        inventory:&cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory,rows:usize,
         cache_format:cuteafd_core::MlaKvLayout,ranks:usize,decode_rows:usize)->Result<Option<Self>> {
-        use cuteafd_loader::placement::{LayerMode,FfnMode};
+        use cuteafd_loader_placement::{placement::LayerMode, placement::FfnMode};
         ensure!(matches!(ranks,1|2),"Kimi K6 physical rank count");
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
         inventory.validate_runtime_groups(cfg)?;
         if !inventory.has_split_core() {return Ok(None);}
         let mut projections=BTreeMap::new();
@@ -279,7 +279,7 @@ impl<'a> CorePrograms<'a> {
         let mut layout:Option<ProjectionLayout>=None;
         for layer in 0..cfg.layers {
             let modes=if ranks==1 {vec![LayerMode::Whole{gpu:0,ffn:FfnMode::Owner}]}
-            else if cfg.attention[layer]==cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla {
+            else if cfg.attention[layer]==cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla {
                 vec![LayerMode::HeadSplit,LayerMode::Whole{gpu:0,ffn:FfnMode::Split}]
             } else {vec![LayerMode::HeadSplit]};
             for mode in modes {
@@ -293,7 +293,7 @@ impl<'a> CorePrograms<'a> {
                         let mut required=ProjectionLayout::new(&projection.program,rows)?;
                         if let Some(policy)=GroupedPolicy::from_package_geometry_bits(programs,key.0,key.1,key.2,key.4,&key.3)? {
                             let program=GroupedTrellis::load(programs,projection.program.policy(),&policy)?;
-                            required.merge(&ProjectionLayout{rows,extents:cuteafd_loader::families::kimi_k3::core::
+                            required.merge(&ProjectionLayout{rows,extents:cuteafd_loader_kimi_k3::families::kimi_k3::core::
                                 ProjectionScratchLayout::grouped(key.0,key.1,rows,policy.groups)?.extents})?;
                             grouped.insert(key.clone(),program);
                         }
@@ -307,7 +307,7 @@ impl<'a> CorePrograms<'a> {
         let head_rank=ranks-1;
         if let Some(head)=inventory.get_weight("language_model.lm_head") {
             let weight=CoreWeightLayout::new(head,
-                cuteafd_loader::formats::dense_trellis::TrellisSide::Output,0,1)?;
+                cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,0,1)?;
             let key=projection_key(weight.shape,weight.side,weight.codebook,weight.bits);
             let projection=Projection::load_geometry_bits(programs,key.0,key.1,key.2,key.4,&key.3,rows.min(64),TrellisDType::F32)?;
             ensure!(weight.bits==projection.program.policy().bits,
@@ -321,7 +321,7 @@ impl<'a> CorePrograms<'a> {
             projections.insert(key,projection);
         }
         let planned = if inventory.projections.is_empty() { vec![None; ranks] }
-            else { cuteafd_loader::families::kimi_k3::core::projection_scratch_for_ranks(cfg, inventory, rows,
+            else { cuteafd_loader_kimi_k3::families::kimi_k3::core::projection_scratch_for_ranks(cfg, inventory, rows,
                 programs.family_metadata("dense_trellis_k6")?, ranks)? };
         for rank in 0..ranks {
             ensure!(layouts[rank].as_ref().map(|p|(&p.extents,p.rows))
@@ -362,7 +362,7 @@ impl<'a> CorePrograms<'a> {
     }
     pub fn native_projection(&self, weight:&crate::shared::native_attention::NativeAttentionWeights<'_>,
         rows:usize, input:Buffer, output:Buffer, scratch:Option<Buffer>, stream:*mut c_void)->Result<()> {
-        use cuteafd_loader::families::kimi_k3::core::CoreSplit;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreSplit;
         let layout = &weight.layout;
         let [n,k] = layout.shape;
         let partial = layout.ranks == 2 && layout.split == CoreSplit::Input;
@@ -397,7 +397,7 @@ impl<'a> CorePrograms<'a> {
         if live_rows_ptr.is_null() {
             return self.native_projection(weight, rows, input, output, scratch, stream);
         }
-        use cuteafd_loader::families::kimi_k3::core::CoreSplit;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreSplit;
         let layout = &weight.layout;
         let [n,k] = layout.shape;
         let partial = layout.ranks == 2 && layout.split == CoreSplit::Input;
@@ -441,7 +441,7 @@ impl<'a> CorePrograms<'a> {
         use cuteafd_ffi::dense_trellis::TrellisRoute;
         let mut ineligible = Vec::new();
         let mut missing = Vec::new();
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
 
         for registry in &self.native_bf16 {
             missing.extend(registry.missing_live());
@@ -759,10 +759,10 @@ fn probe_grouped_trellis_live_buckets(
     }
 }
 
-fn projection_key(shape:[usize;2],side:cuteafd_loader::formats::dense_trellis::TrellisSide,
-    book:cuteafd_loader::formats::exl3_storage::Exl3Codebook,bits:usize)->(usize,usize,usize,String,usize) {
-    (shape[1],shape[0],match side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-        cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2},
+fn projection_key(shape:[usize;2],side:cuteafd_loader_io::formats::dense_trellis::TrellisSide,
+    book:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,bits:usize)->(usize,usize,usize,String,usize) {
+    (shape[1],shape[0],match side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+        cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2},
         book.marker().into(),bits)
 }
 
@@ -773,7 +773,7 @@ mod runtime_layout_tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR; CPU-only fake DSO"]
     fn route_views_share_one_owner_and_admission_matches_allocated_bytes()->Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::kimi_k3::core::ProjectionScratchLayout;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::ProjectionScratchLayout;
         let fixture=Fixture::build()?;
         let library=fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -797,16 +797,17 @@ mod runtime_layout_tests {
     }
     #[test]
     fn planner_and_runtime_native_core_bytes_agree_on_and_off()->Result<()> {
-        use cuteafd_loader::{families::kimi_k3::{config::{KimiK3Config,KimiAttention},core::{self,CoreCharges,CoreInventory}},
-            plan::{testing,Checkpoint},placement::{LayerMode,FfnMode}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiK3Config, families::kimi_k3::config::KimiAttention, families::kimi_k3::core, families::kimi_k3::core::CoreCharges, families::kimi_k3::core::CoreInventory};
+        use cuteafd_loader_placement::{plan::Checkpoint, placement::LayerMode, placement::FfnMode};
         use cuteafd_ffi::dense_trellis::{DenseTrellisGeometry,TrellisDType};
         use super::super::weights::LayerLayout;
-        use cuteafd_loader::formats::dense_trellis::TrellisSide;
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         let dir=tempfile::tempdir()?;
         testing::write_kimi_core_snapshot(dir.path(),false);
         let checkpoint=Checkpoint::open(dir.path())?;
         let cfg=KimiK3Config::from_hf(&checkpoint.config)?;
-        let inventory=cuteafd_loader::plan::families::kimi::core_inventory(&checkpoint)?;
+        let inventory=cuteafd_loader_kimi_k3::plan::families::kimi::core_inventory(&checkpoint)?;
         for ranks in [1, 2] {
         let mut geometries=BTreeMap::new();
         for layer in 0..cfg.layers {
@@ -883,8 +884,8 @@ mod runtime_layout_tests {
                         +charged.stage_bytes as u64+charged.receive as u64);
                 }
                 if on {
-                    let base = cuteafd_loader::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(&cfg, rows, unit,
-                        1_048_576, cuteafd_loader::families::kimi_k3::allocation::NativeScratch::from_manifest_for_ranks(&manifest,ranks)?,ranks)?;
+                    let base = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(&cfg, rows, unit,
+                        1_048_576, cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeScratch::from_manifest_for_ranks(&manifest,ranks)?,ranks)?;
                     assert_eq!(charged.stage_bytes, base.clone().with_core_stages(expected_stages)?.bytes()? - base.bytes()?);
                 }
             }
@@ -1023,7 +1024,7 @@ mod runtime_layout_tests {
     fn whole_ffn_down_routes_both_arms_through_fused_local_on_k8_and_unfused_on_k6() -> Result<()> {
         use crate::shared::memory::device::{Allocation, Device};
         use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, TrellisDType, TrellisRoute};
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -1274,7 +1275,7 @@ mod runtime_layout_tests {
     fn live_kda_projected_dispatches_g4_live_uniformly_across_all_buckets_1_to_64_for_k6_and_k8() -> Result<()> {
         use crate::shared::memory::device::{Allocation, Device};
         use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, GROUPS, TrellisDType};
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;

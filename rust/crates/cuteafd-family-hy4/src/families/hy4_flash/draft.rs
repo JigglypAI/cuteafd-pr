@@ -27,12 +27,12 @@ use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
-use cuteafd_loader::families::hy4_flash::{draft::{attention_scratch_bytes, matrix_split, trellis_id, Admission, RankAdmission, MAX_BATCH, MLP_WIDTH, PREFIX}, Hy4DflyConfig, Hy4FlashConfig};
+use cuteafd_loader_hy4::{families::hy4_flash::draft::attention_scratch_bytes, families::hy4_flash::draft::matrix_split, families::hy4_flash::draft::trellis_id, families::hy4_flash::draft::Admission, families::hy4_flash::draft::RankAdmission, families::hy4_flash::draft::MAX_BATCH, families::hy4_flash::draft::MLP_WIDTH, families::hy4_flash::draft::PREFIX, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::families::hy4_flash::records::draft_record_programs;
-use cuteafd_loader::formats::dense_trellis::TrellisSide;
-use cuteafd_loader::formats::trellis_core::CoreSplit;
-use cuteafd_loader::plan::Checkpoint;
+use cuteafd_loader_hy4::families::hy4_flash::records::draft_record_programs;
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+use cuteafd_loader_placement::plan::Checkpoint;
 use std::{cell::Cell, collections::BTreeMap};
 
 pub(super) const H: usize = 3072;

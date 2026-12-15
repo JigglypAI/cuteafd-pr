@@ -15,7 +15,7 @@ use crate::shared::peer_split::RankDevice;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{TargetSamplingError, TargetSamplingParams};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdV41SamplerRow, NativeLibrary};
-use cuteafd_loader::SafetensorsTensorMetadata;
+use cuteafd_loader_io::SafetensorsTensorMetadata;
 use std::ffi::c_void;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -106,22 +106,22 @@ impl EmbedSource {
         self.vocab * self.hidden * 2
     }
 
-    pub fn allocation_request(&self, id: &str, home: cuteafd_loader::placement::planner::EmbeddingHome)
-        -> Result<cuteafd_loader::placement::planner::Allocation> {
+    pub fn allocation_request(&self, id: &str, home: cuteafd_loader_placement::placement::planner::EmbeddingHome)
+        -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
         let bytes = self.vocab.checked_mul(self.hidden).and_then(|n| n.checked_mul(2))
             .context("embedding allocation extent overflow")?;
         Self::request(id, home, bytes)
     }
 
     pub fn placeholder_request(id: &str, rank: u8)
-        -> Result<cuteafd_loader::placement::planner::Allocation> {
-        Self::request(id, cuteafd_loader::placement::planner::EmbeddingHome::Device(rank),
-            cuteafd_loader::shared::token_table::native_embedding_owner_bytes(0))
+        -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
+        Self::request(id, cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(rank),
+            cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes(0))
     }
 
-    fn request(id: &str, home: cuteafd_loader::placement::planner::EmbeddingHome, bytes: usize)
-        -> Result<cuteafd_loader::placement::planner::Allocation> {
-        use cuteafd_loader::placement::planner::{Allocation, EmbeddingHome, Lifetime, Location};
+    fn request(id: &str, home: cuteafd_loader_placement::placement::planner::EmbeddingHome, bytes: usize)
+        -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::EmbeddingHome, placement::planner::Lifetime, placement::planner::Location};
         ensure!(bytes > 0, "empty embedding allocation");
         let location = match home {
             EmbeddingHome::Device(rank) => Location::coordinator(rank),
@@ -148,10 +148,10 @@ pub struct TokenEmbedding<'a> {
 }
 
 impl<'a> TokenEmbedding<'a> {
-    pub fn allocation_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>, prefix: &str)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    pub fn allocation_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>, prefix: &str)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::Lifetime;
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, prefix,
             Lifetime::RESIDENT, Category::Weights, "embedding owners");
         self.inventory(&mut inventory, "", Lifetime::RESIDENT)?;
@@ -160,7 +160,7 @@ impl<'a> TokenEmbedding<'a> {
 
     /// Arena-backed tables join the caller's inventory as views of its existing owner.
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
-        name: &str, lifetime: cuteafd_loader::placement::planner::Lifetime) -> Result<()> {
+        name: &str, lifetime: cuteafd_loader_placement::placement::planner::Lifetime) -> Result<()> {
         ensure!(inventory.lifetime() == lifetime, "embedding lifetime differs from receiving inventory");
         let field = |suffix: &str| if name.is_empty() { suffix.to_owned() } else { format!("{name}.{suffix}") };
         match &self.table {
@@ -173,9 +173,9 @@ impl<'a> TokenEmbedding<'a> {
         Ok(())
     }
 
-    pub fn table_receipt(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>,
-        prefix: &str, name: &str) -> Result<cuteafd_loader::placement::planner::Receipt> {
-        use cuteafd_loader::placement::planner::Lifetime;
+    pub fn table_receipt(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
+        prefix: &str, name: &str) -> Result<cuteafd_loader_placement::placement::planner::Receipt> {
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, prefix,
             Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Embedding, "token embedding");
         if let ResidentWeight::Device(owner) = &self.table {
@@ -190,7 +190,7 @@ impl<'a> TokenEmbedding<'a> {
     }
 
     pub fn allocation_aliases(&self, census: &mut crate::shared::memory::receipts::Census,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>, prefix: &str) -> Result<()> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>, prefix: &str) -> Result<()> {
         if let ResidentWeight::Host { alias, .. } = &self.table {
             census.mapped(format!("{prefix}.table.mapped"), format!("{prefix}.table"), *alias, devices)?;
         }
@@ -222,13 +222,13 @@ impl<'a> TokenEmbedding<'a> {
         let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
         if placement == EmbedPlacement::Host {
             if let Some(snapshot) = &source.snapshot {
-                cuteafd_loader::plan::checkpoint::Checkpoint::open(snapshot)?
+                cuteafd_loader_placement::plan::checkpoint::Checkpoint::open(snapshot)?
                     .require_untied_embedding(&source.tensor_name)?;
             }
         }
         let home = if placement == EmbedPlacement::Host {
-            cuteafd_loader::placement::planner::EmbeddingHome::HostPinned
-        } else { cuteafd_loader::placement::planner::EmbeddingHome::Device(0) };
+            cuteafd_loader_placement::placement::planner::EmbeddingHome::HostPinned
+        } else { cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0) };
         let request = source.allocation_request("embedding.table", home)?;
         let mut table = if placement == EmbedPlacement::Host {
             ResidentWeight::new(library, usize::try_from(request.bytes)?, true, ArenaTag::embedding("shared/embedding"))?
@@ -334,7 +334,7 @@ impl<'a> TokenEmbedding<'a> {
     /// All owned device allocations, including the native table placeholder.
     pub fn device_owner_bytes(&self) -> usize {
         self.row_fp8.as_ref().map_or_else(|| self.table.device_bytes(),
-            |owner| cuteafd_loader::shared::token_table::native_embedding_owner_bytes(
+            |owner| cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes(
                 owner.embedding.residency().bytes))
     }
 
@@ -347,7 +347,7 @@ impl<'a> TokenEmbedding<'a> {
     /// This must run after a recorded push has committed, not when recording.
     pub fn verify_pinned_table(&self, ranks: &[crate::shared::memory::device::Device<'a>],
         admitted_bytes: u64, receipt_prefix: &str, receipt_name: &str) -> Result<()> {
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location, PhaseOrder};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Location, placement::planner::PhaseOrder};
         let ResidentWeight::Host { storage, alias } = &self.table else {
             anyhow::bail!("admitted host token embedding has no pinned allocation");
         };
@@ -1405,7 +1405,7 @@ mod tests {
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, serving::SelectorOwners};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::serving::SelectorOwners};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 1, 1 << 30)?;
@@ -1537,7 +1537,7 @@ mod tests {
         let layout = dense::RankLayout::new(Vec::new(), Vec::new(), 0)?.with_hosts(records.host_operands.clone())?;
         assert_eq!(layout.host_staging, dense::HostStaging::default(), "resident landing needs no second staging charge");
         let physical = [0];
-        let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
         let receipts = embedding.allocation_receipts(devices, "embedding")?;
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].allocation.bytes, payload.len() as u64);
@@ -1642,7 +1642,7 @@ mod tests {
         assert_eq!(read(&mounted)?, payload);
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(
             crate::shared::memory::device::Device { library: &library, id: 0 },
-            cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/embedding",
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/embedding",
                 [("embedding.table".into(), payload.len())])?, crate::shared::memory::TEST_ARENA)?;
         let (packed, ()) = TokenEmbedding::load_with(&library, source.clone(), EmbedPlacement::Gpu,
             || Ok(()), |name, bytes| arena.view(name, bytes))?;
@@ -1656,14 +1656,14 @@ mod tests {
         assert_eq!(read(&recorded)?, payload);
         let physical = [0];
         let receipts = packed.allocation_receipts(
-            cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?, "embedding")?;
+            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?, "embedding")?;
         assert_eq!(receipts.len(), 2);
         assert!(receipts.iter().all(|receipt| receipt.allocation.lifetime
-            == cuteafd_loader::placement::planner::Lifetime::RESIDENT));
+            == cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT));
         assert_eq!(receipts[0].allocation.id, "test/embedding");
         assert_eq!(receipts[1].allocation.view.as_ref().context("embedding view")?.backing, "test/embedding");
         let error = packed.table_receipt(
-            cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?, "embedding", "table")
+            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?, "embedding", "table")
             .err().context("singular receipt must reject arena views")?;
         assert!(error.to_string().contains("allocation_receipts"));
         // Mapped-host embeddings are recorded in the same group without a second owner.

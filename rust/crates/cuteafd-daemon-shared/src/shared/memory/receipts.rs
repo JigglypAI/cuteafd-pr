@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
-use cuteafd_loader::placement::planner::{Allocation, CoordinatorDevices, Lifetime, Location, PhaseOrder, Receipt, View};
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::PhaseOrder, placement::planner::Receipt, placement::planner::View};
 use std::collections::BTreeMap;
 
 /// Cross-domain aliases are observations, never another physical allocation.
@@ -172,7 +172,7 @@ impl Census {
             if let Some(id) = canonical.get(&alias.backing) { alias.backing = id.clone(); }
             let owner = &self.receipts[*ids.get(&alias.backing).context("missing mapped backing")?];
             ensure!(owner.allocation.location == Location::PINNED && owner.allocation.view.is_none()
-                && alias.location.domain == cuteafd_loader::placement::planner::Domain::Device
+                && alias.location.domain == cuteafd_loader_placement::placement::planner::Domain::Device
                 && alias.address != 0 && alias.bytes == owner.allocation.bytes,
                 "invalid mapped alias {}", alias.owner);
             alias.address.checked_add(alias.bytes).context("mapped alias address overflow")?;
@@ -270,7 +270,7 @@ impl<'a> Inventory<'a> {
     /// reserves staging or waits for a copy. Actual aliases keep their own keys.
     pub fn ordered_uploads(&mut self, library: &cuteafd_ffi::NativeLibrary,
         stream: *mut std::ffi::c_void) -> Result<()> {
-        use cuteafd_loader::placement::planner::{Device, Domain};
+        use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Domain};
         let mut uploads = Vec::new();
         let mut observed = std::collections::BTreeSet::new();
         let backings = self.receipts.iter().filter_map(|receipt|
@@ -357,12 +357,12 @@ mod tests {
     #[test]
     fn drafter_arena_plan_and_runtime_receipts_share_category_and_one_backing() -> Result<()> {
         use cuteafd_core::memory_layout::{ArenaTag, MemoryKind};
-        use cuteafd_loader::placement::planner::{weight_arena_components, ComponentKind};
+        use cuteafd_loader_placement::{placement::planner::weight_arena_components, placement::planner::ComponentKind};
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 20)?;
         let device = super::super::device::Device { library: &library, id: 0 };
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("glm/draft/0",
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("glm/draft/0",
             [("tensor".into(), 1024)])?;
         let components = weight_arena_components(&layout, Location::coordinator(0),
             Lifetime::RESIDENT, 1, MemoryKind::DrafterWeights)?;
@@ -385,8 +385,8 @@ mod tests {
     #[test]
     fn census_combines_independent_inventories_without_double_charge() -> Result<()> {
         let mut census = Census::default();
-        let late = Lifetime { first: cuteafd_loader::placement::planner::Phase::Warmup,
-            last: cuteafd_loader::placement::planner::Phase::Growth };
+        let late = Lifetime { first: cuteafd_loader_placement::placement::planner::Phase::Warmup,
+            last: cuteafd_loader_placement::placement::planner::Phase::Growth };
         census.owners(vec![receipt("prefix.pool", Location::coordinator(0), 0x1000, 1024, late),
             receipt("host.capacity", Location::HOST, 0x8000, 128, late)]);
         census.owners(vec![receipt("target.pool", Location::coordinator(0), 0x1000, 1024, Lifetime::TARGET)]);

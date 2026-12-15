@@ -3,7 +3,7 @@ use super::*;
 use crate::shared::experts::rtx::pair::SubmissionScope;
 use crate::shared::peer_split::{attention::{self, AttentionStateOwners, LaneOrder, LayerKernels, PipelineKernels},
     hop::HopLink, RankDevice};
-use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode};
+use cuteafd_loader_placement::{placement::FfnMode, placement::Hop, placement::HopPoint, placement::LayerExecutionPlan, placement::LayerMode};
 
 pub(super) struct Execution<'a> {
     pub(super) plan: LayerExecutionPlan,
@@ -39,9 +39,9 @@ impl attention::LayerProtocol for RecordedExchange<'_, '_> {
     fn send(&self, index: usize, lane: usize, source: *const c_void, rows: usize) -> Result<Self::Ticket> {
         let hop = self.execution.plan.hops()[index];
         let per_lane = self.execution.plan.hops().iter().filter(|h| h.charged() && h.to == hop.to)
-            .count().min(cuteafd_loader::placement::HOP_SLOTS as usize);
+            .count().min(cuteafd_loader_placement::placement::HOP_SLOTS as usize);
         let ordinal = self.execution.plan.hops()[..index].iter().filter(|h| h.charged() && h.to == hop.to).count();
-        let slot = lane * cuteafd_loader::placement::HOP_SLOTS as usize + ordinal % per_lane;
+        let slot = lane * cuteafd_loader_placement::placement::HOP_SLOTS as usize + ordinal % per_lane;
         self.engine.record_exchange(hop.from as usize, "hop", slot, true);
         let destination = match hop.at {
             HopPoint::AfterAttention(_) | HopPoint::BeforeLayer(0) => {
@@ -93,14 +93,14 @@ impl<'a> GlmfEngine<'a> {
             && self.peer()?.graphs.borrow().len() == 0, "layer execution must bind once before capture");
         self.validate_attention_homes(&plan)?;
         ensure!(plan.spec().entry_gpu == 0 && plan.spec().head_gpu == 0
-            && plan.spec().terminal == cuteafd_loader::placement::TerminalHome::Replicated,
+            && plan.spec().terminal == cuteafd_loader_placement::placement::TerminalHome::Replicated,
             "GLM layer executor requires rank-0 embedding/head and replicated terminal storage");
         // Context tables currently describe one global unit partition, not per-layer geometry.
         ensure!(self.context.is_none() && !plan.modes().contains(&LayerMode::ContextSplit),
             "GLM mixed context execution requires per-layer paging tables");
         ensure!(plan.spec().lanes == self.prefill_waves as u64,
             "GLM Flash hop slots must match admitted unit slots");
-        cuteafd_loader::placement::validate_layer_pipeline_lanes(plan.spec().lanes, self.prefill_waves)?;
+        cuteafd_loader_placement::placement::validate_layer_pipeline_lanes(plan.spec().lanes, self.prefill_waves)?;
         ensure!(plan.modes().iter().all(|mode| !matches!(mode,
             LayerMode::Whole { ffn: FfnMode::Owner, .. })), "GLM layer executor requires split FFNs");
         let exchange = self.exchange()?;
@@ -443,8 +443,7 @@ mod tests {
     use std::cell::Cell;
     use crate::shared::{experts::rtx::pair::{self, SubmissionOwners, TestSubmission},
         peer_split::{attention::LayerProtocol, order::{self, host::{check_host, HostOp, HostSchedule}}, DIRECT}};
-    use cuteafd_loader::placement::{plan_hops, residual_homes, AttentionPlacement, ExpertHome,
-        HopSpec, LayerAssignment, Placement, TerminalHome};
+    use cuteafd_loader_placement::{placement::plan_hops, placement::residual_homes, placement::AttentionPlacement, placement::ExpertHome, placement::HopSpec, placement::LayerAssignment, placement::Placement, placement::TerminalHome};
 
     #[derive(Clone, Copy, Debug)]
     enum Backend { Dense, Local, Tp2, Spark }
@@ -467,10 +466,10 @@ mod tests {
     struct Lane<'a> { trace: &'a Trace, lane: usize }
 
     fn plan(modes: &[LayerMode], lanes: usize) -> LayerExecutionPlan {
-        let spec = HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
+        let spec = HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
             row_bytes: 32, rows: 8, lanes: lanes as u64, entry_gpu: 0,
             head_gpu: 0, terminal: TerminalHome::Replicated };
-        let placement = Placement { pool_tokens: 0, pool_limits: cuteafd_loader::placement::PoolLimits(vec![]), attention_placement: AttentionPlacement::Layers,
+        let placement = Placement { pool_tokens: 0, pool_limits: cuteafd_loader_placement::placement::PoolLimits(vec![]), attention_placement: AttentionPlacement::Layers,
             attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
             layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
             movables: vec![], expert_ranges: vec![], residual: residual_homes(modes, &spec).unwrap(),

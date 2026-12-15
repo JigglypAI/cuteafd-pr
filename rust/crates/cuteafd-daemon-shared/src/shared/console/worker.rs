@@ -33,7 +33,7 @@ struct Request {
     generated: u32,
     /// Prompt rows prefilled or restored so far (while prefilling).
     done: u64,
-    decoder: Option<cuteafd_loader::StreamingTokenDecoder>,
+    decoder: Option<cuteafd_loader_io::StreamingTokenDecoder>,
 }
 
 pub(super) struct Worker {
@@ -125,7 +125,7 @@ impl Worker {
     fn gauges(&self) -> Value {
         let mut object = self.gauges.clone();
         object.insert("totals".into(), totals::snapshot());
-        let tables = cuteafd_loader::mapped_table_stats();
+        let tables = cuteafd_loader_io::mapped_table_stats();
         if !tables.is_empty() { object.insert("mapped_tables".into(), json!(tables)); }
         let mut thermal = cuteafd_core::thermal::current();
         // Spark GPUs from the cached fabric observation (the page's fabric poll keeps it leased).
@@ -290,7 +290,7 @@ impl Worker {
     fn step(layout: &Layout, request: &mut Request, token: u32, finish: bool) -> String {
         let mut out = String::new();
         if request.decoder.is_none() {
-            request.decoder = cuteafd_loader::streaming_token_decoder(&layout.snapshot, false).ok();
+            request.decoder = cuteafd_loader_io::streaming_token_decoder(&layout.snapshot, false).ok();
         }
         let Some(decoder) = request.decoder.as_mut() else { return out };
         let eos = layout.eos.contains(&token);
@@ -309,7 +309,7 @@ impl Worker {
     /// One draft token decoded on its own; partial UTF-8 shows as U+FFFD.
     fn piece(layout: &Layout, pieces: &mut HashMap<u32, String>, token: u32) -> String {
         if let Some(piece) = pieces.get(&token) { return piece.clone(); }
-        let piece = cuteafd_loader::streaming_token_decoder(&layout.snapshot, false).ok()
+        let piece = cuteafd_loader_io::streaming_token_decoder(&layout.snapshot, false).ok()
             .map(|mut decoder| {
                 let first = decoder.step(token).ok().flatten().unwrap_or_default();
                 let rest = decoder.finish().ok().flatten().unwrap_or_default();

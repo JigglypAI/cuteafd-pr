@@ -5,7 +5,7 @@ use crate::shared::{
     memory::{device::Device, push_exl3::CoordinatorRanks},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{plan::checkpoint::CheckpointView, OfficialV41Catalog};
+use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, OfficialV41Catalog};
 
 pub type Membership = (Vec<std::net::TcpStream>, CoordinatorRanks);
 
@@ -63,7 +63,7 @@ impl<'a, T> Prepared<'a, T> {
 /// A published independently retired expert set, in logical coordinator order.
 /// Backing identity comes from admission, never from the network's rank numbers.
 pub struct ServingExpertSet<'a> {
-    pub backings: Vec<cuteafd_loader::placement::families::minimax_m3::ExpertBacking>,
+    pub backings: Vec<cuteafd_loader_minimax_m3::placement::families::minimax_m3::ExpertBacking>,
     pub ranks: Vec<PushedExperts<'a>>,
 }
 
@@ -89,9 +89,9 @@ pub enum ServingRefusal {
 }
 
 struct ServingContract {
-    targets: Vec<cuteafd_loader::families::minimax_m3::weight_layout::CoordinatorWeights>,
-    backings: Vec<cuteafd_loader::placement::families::minimax_m3::ExpertBacking>,
-    facts: cuteafd_loader::placement::planner::Facts,
+    targets: Vec<cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::CoordinatorWeights>,
+    backings: Vec<cuteafd_loader_minimax_m3::placement::families::minimax_m3::ExpertBacking>,
+    facts: cuteafd_loader_placement::placement::planner::Facts,
     devices: Vec<i32>,
     embedding_bytes: u64,
 }
@@ -101,15 +101,15 @@ struct ServingContract {
 /// in finish.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_serving<'a>(view: &CheckpointView, catalog: &OfficialV41Catalog,
-    checkpoint: &cuteafd_loader::plan::Checkpoint, devices: &[Device<'a>],
-    inputs: &cuteafd_loader::placement::families::minimax_m3::MiniMaxInputs,
-    admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax)
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint, devices: &[Device<'a>],
+    inputs: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::MiniMaxInputs,
+    admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax)
     -> Result<(PendingServing<'a>, Option<Membership>)> {
     use crate::shared::token_io::EmbedPlacement;
-    use cuteafd_loader::{families::minimax_m3::weight_layout::{CoordinatorWeights, HeadsWeights, SplitFfnWeights},
-        placement::{families::minimax_m3::ExpertStorage, planner::EmbeddingHome}};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::weight_layout::CoordinatorWeights, families::minimax_m3::weight_layout::HeadsWeights, families::minimax_m3::weight_layout::SplitFfnWeights, placement::families::minimax_m3::ExpertStorage};
+    use cuteafd_loader_placement::placement::planner::EmbeddingHome;
     if inputs.split() && inputs.split_wire.is_none() {
-        return Err(cuteafd_loader::placement::families::minimax_m3::ServingRefusal::SplitWireNotQualified.into());
+        return Err(cuteafd_loader_minimax_m3::placement::families::minimax_m3::ServingRefusal::SplitWireNotQualified.into());
     }
     if PushPolicy::for_snapshot(view.snapshot())? != PushPolicy::Required {
         return Err(ServingRefusal::PushRequired.into());
@@ -156,7 +156,7 @@ pub fn prepare_serving<'a>(view: &CheckpointView, catalog: &OfficialV41Catalog,
     Ok((PendingServing { prepared, expected }, membership))
 }
 
-fn serving_expert_plan(backings: &[cuteafd_loader::placement::families::minimax_m3::ExpertBacking],
+fn serving_expert_plan(backings: &[cuteafd_loader_minimax_m3::placement::families::minimax_m3::ExpertBacking],
     gpus: usize) -> Result<Option<CoordinatorExperts>> {
     use crate::shared::experts::{layer::ExpertLayer, rtx::push::WholeOwner};
     if backings.is_empty() { return Ok(None); }
@@ -206,7 +206,7 @@ impl<'a> PendingServing<'a> {
 }
 
 fn collect_serving_sets<'a>(ranks: Vec<Vec<PushedExperts<'a>>>,
-    backings: &[cuteafd_loader::placement::families::minimax_m3::ExpertBacking])
+    backings: &[cuteafd_loader_minimax_m3::placement::families::minimax_m3::ExpertBacking])
     -> Result<Vec<ServingExpertSet<'a>>> {
     if backings.is_empty() {
         ensure!(ranks.iter().all(Vec::is_empty), ServingRefusal::Contract("unexpected coordinator experts".into()));
@@ -227,11 +227,11 @@ fn collect_serving_sets<'a>(ranks: Vec<Vec<PushedExperts<'a>>>,
 }
 
 impl ServingContract {
-    fn new(checkpoint: &cuteafd_loader::plan::Checkpoint, devices: &[Device<'_>],
-        inputs: &cuteafd_loader::placement::families::minimax_m3::MiniMaxInputs,
-        admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax) -> Result<Self> {
-        use cuteafd_loader::{families::minimax_m3::MiniMaxM3Config,
-            placement::planner::CoordinatorDevices};
+    fn new(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, devices: &[Device<'_>],
+        inputs: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::MiniMaxInputs,
+        admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax) -> Result<Self> {
+        use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
+        use cuteafd_loader_placement::placement::planner::CoordinatorDevices;
         ensure!(matches!(devices.len(), 1 | 2) && devices.len() == inputs.gpus
             && inputs.targets.len() == devices.len() && admitted.onboard <= inputs.routed.len()
             && MiniMaxM3Config::from_hf(&checkpoint.config)? == inputs.cfg,
@@ -259,7 +259,7 @@ impl ServingContract {
         Ok(contract)
     }
 
-    fn layouts(&self) -> Vec<(usize, &cuteafd_loader::serving_capacity::WeightArenaLayout,
+    fn layouts(&self) -> Vec<(usize, &cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
         cuteafd_core::memory_layout::Category)> {
         use cuteafd_core::memory_layout::Category;
         self.targets.iter().map(|target| (target.rank, &target.arena, Category::Weights))
@@ -267,7 +267,7 @@ impl ServingContract {
     }
 
     fn validate_admitted_roots(&self) -> Result<()> {
-        use cuteafd_loader::placement::planner::{GranularityBacking, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::GranularityBacking, placement::planner::Lifetime, placement::planner::Location};
         let mut ids = std::collections::BTreeSet::new();
         for (gpu, layout, category) in self.layouts() {
             ensure!(gpu < self.devices.len() && ids.insert(layout.id()),
@@ -290,7 +290,7 @@ impl ServingContract {
 
     fn reconcile(&self, weights: &ServingWeights<'_>) -> Result<()> {
         use crate::shared::memory::receipts::{Census, Inventory};
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
         use cuteafd_core::memory_layout::Category;
         ensure!(weights.targets.len() == self.targets.len(),
             ServingRefusal::Contract("loaded target rank count changed".into()));
@@ -359,10 +359,8 @@ mod serving_tests {
         memory::push_coordinator::CoordinatorExpertPlan, token_io::EmbedPlacement};
     use cuteafd_core::memory_layout::MemoryKind;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::{families::minimax_m3::weight_layout::CoordinatorWeights,
-        placement::{families::minimax_m3::ExpertBacking,
-            planner::{weight_arena_components, ComponentKind, Facts, Lifetime, Location, PhaseOrder}},
-        serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::weight_layout::CoordinatorWeights, placement::families::minimax_m3::ExpertBacking};
+    use cuteafd_loader_placement::{placement::planner::weight_arena_components, placement::planner::ComponentKind, placement::planner::Facts, placement::planner::Lifetime, placement::planner::Location, placement::planner::PhaseOrder, serving_capacity::WeightArenaLayout};
 
     #[test]
     fn remote_tower_adds_no_coordinator_push_plans() -> Result<()> {
@@ -409,11 +407,11 @@ mod serving_tests {
         Ok(facts)
     }
 
-    fn target_snapshot(root: &std::path::Path, gpus: usize) -> Result<(cuteafd_loader::plan::Checkpoint, Vec<CoordinatorWeights>)> {
+    fn target_snapshot(root: &std::path::Path, gpus: usize) -> Result<(cuteafd_loader_placement::plan::Checkpoint, Vec<CoordinatorWeights>)> {
         let tensors = vec![(super::super::EMBEDDING.into(), "BF16", vec![4, 128]),
             ("norm.weight".into(), "BF16", vec![128])];
-        cuteafd_loader::plan::testing::write_snapshot(root, &serde_json::json!({"model_type":"fixture"}), &tensors, None);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(root)?;
+        cuteafd_loader_placement::plan::testing::write_snapshot(root, &serde_json::json!({"model_type":"fixture"}), &tensors, None);
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root)?;
         let layouts = (0..gpus).map(|rank| Ok(CoordinatorWeights { rank, layers: vec![rank], projections: vec![],
             arena: WeightArenaLayout::new(format!("minimax/target/{rank}"),
                 tensors.iter().filter(|(name, _, _)| rank == 0 || name != super::super::EMBEDDING)
@@ -424,7 +422,7 @@ mod serving_tests {
 
     #[test]
     fn serving_native_targets_and_expert_sets_reconcile_exactly_and_retire() -> Result<()> {
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         for gpus in [1, 2] {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;

@@ -10,13 +10,8 @@ use cuteafd_daemon_shared::shared::speculation::dflash::physical_tests::{
     with_mla_arena_fixture_precision,
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{
-    families::glm5::{
-        draft_physical::GlmDflashPhysicalLayout,
-        draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
-    },
-    placement::planner::{CoordinatorDevices, Location},
-};
+use cuteafd_loader_plan::{draft_physical::GlmDflashPhysicalLayout, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Location};
 use std::{collections::BTreeMap, ffi::c_void, path::PathBuf, rc::Rc};
 
 fn installed_snapshot(repo: &str) -> Result<PathBuf> {
@@ -30,9 +25,9 @@ fn installed_snapshot(repo: &str) -> Result<PathBuf> {
     Ok(snapshot)
 }
 
-fn assert_glm_draft_lifetimes(common: &[cuteafd_loader::placement::planner::Receipt],
-    family: &[cuteafd_loader::placement::planner::Receipt]) {
-    use cuteafd_loader::placement::planner::Lifetime;
+fn assert_glm_draft_lifetimes(common: &[cuteafd_loader_placement::placement::planner::Receipt],
+    family: &[cuteafd_loader_placement::placement::planner::Receipt]) {
+    use cuteafd_loader_placement::placement::planner::Lifetime;
     assert_eq!(common.len(), family.len());
     let mut immutable = 0;
     let mut unchanged = 0;
@@ -54,7 +49,7 @@ fn assert_glm_draft_lifetimes(common: &[cuteafd_loader::placement::planner::Rece
 #[test]
 fn arena_ordered_upload_receipt_uses_the_offset_zero_alias() -> Result<()> {
     use crate::shared::memory::{device::{Device, Stream}, weight_arena::DeviceWeightArena};
-    use cuteafd_loader::{plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.extent_only(&library)?;
@@ -272,7 +267,7 @@ fn installed_tp2_dflash_physical_layout_equals_both_rank_receipts() -> Result<()
             for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
                 for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                     let capacity = GlmDraftCapacity::new(20, 16, cfg.block)?;
-                    let layouts = cuteafd_loader::placement::families::glm5_flash::drafter_tp2_inventory(
+                    let layouts = cuteafd_loader_glm5_flash::placement::families::glm5_flash::drafter_tp2_inventory(
                         &snapshot, capacity, &[library.sm_count()? as u64; 2], representation,
                         fp8_linear::Fp8Rows::Wide.code() as u8, kv)?;
                     let planned = DflashDrafter::arena_requests(&snapshot, representation, &[0, 1], lead)?;
@@ -424,7 +419,7 @@ fn native_tp2_gqa_cross_owner_restore_is_byte_exact() -> Result<()> {
 
 #[test]
 fn installed_kimi_mla_projection_recipe_matches_native_manifest() -> Result<()> {
-    let cfg = cuteafd_loader::formats::dflash::MlaDflashConfig::read(
+    let cfg = cuteafd_loader_plan::formats::dflash::MlaDflashConfig::read(
         &installed_snapshot("lightseekorg/kimi-k3-dflash2")?)?;
     let path = cuteafd_core::paths::placement_inputs_manifest()
         .context("CuteAFD builds root unavailable")?;
@@ -515,9 +510,9 @@ fn complete_mla_fp8_arena_covers_actual_loader_scale_views_and_bounded_steps() -
 
 #[test]
 fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
-    use cuteafd_loader::{formats::dflash::MlaDflashConfig,
-        families::mistral_large4::{Ml4Config, dspark::Ml4DsparkConfig},
-        plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_glm5::{families::mistral_large4::Ml4Config, families::mistral_large4::dspark::Ml4DsparkConfig};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -530,7 +525,7 @@ fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
         "../../../../../cuteafd-loader/src/families/mistral_large4/official-config.json"))?)?;
     target.vocab_size = 256;
     target.dense_intermediate = 128;
-    let native = MlaDflashConfig::ml4(&Ml4DsparkConfig { layers: 3, depth: 3,
+    let native = cuteafd_loader_glm5::families::mistral_large4::dspark::ml4_dflash(&Ml4DsparkConfig { layers: 3, depth: 3,
         taps: vec![1, 18, 36, 54, 71], window: 2048, markov_rank: 512 }, &target)?;
     let path = root.path().join("model.safetensors");
     write_safetensors(&path, &native.tensor_shapes().iter()
@@ -617,10 +612,10 @@ fn mla_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
     with_mla_arena_fixture(|drafter, _, planned| {
         let mut census = crate::shared::memory::receipts::Census::default();
         census.owners(drafter.allocation_receipts(CoordinatorDevices::new(&[1])?, "draft")?);
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         let root = census.receipts.iter().find(|receipt| receipt.allocation.id == planned.id()).context("draft root")?;
         assert_eq!(root.allocation.bytes, planned.bytes() as u64);
-        assert_eq!(root.allocation.lifetime.first, cuteafd_loader::placement::planner::Phase::DraftLoad);
+        assert_eq!(root.allocation.lifetime.first, cuteafd_loader_placement::placement::planner::Phase::DraftLoad);
         let aliases = census.receipts.iter().filter(|receipt| receipt.allocation.view.as_ref()
             .is_some_and(|view| view.backing == planned.id())).collect::<Vec<_>>();
         assert_eq!(aliases.len(), planned.views().len());
@@ -653,8 +648,8 @@ fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return(
     }
     use cuteafd_core::memory_layout::MemoryKind;
     use cuteafd_ffi::memory_ledger::{AllocationAudit, AllocationEvent, Space};
-    use cuteafd_loader::{formats::dflash::MlaDflashConfig, plan::testing::{t, write_safetensors},
-        serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::{experts::rtx::dense::{self, STEP_BYTES},
         memory::{device::Stream, weight_arena::DeviceWeightArena}};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -778,7 +773,7 @@ fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return(
         let history = audit.finish();
         let expected_dev = if representation == GlmDraftRepresentation::Fp8Only { STEP_BYTES } else { 0 };
         let (dev_peak, dev_allocs) = peak_staging(&history.events, Space::Device,
-            cuteafd_loader::shared::dense_read::DEVICE_STAGING_OWNER);
+            cuteafd_loader_placement::shared::dense_read::DEVICE_STAGING_OWNER);
         let (full_src_peak, _) = peak_staging(&history.events, Space::Device, "shared/drafter-source");
         let (pinned_peak, _) = peak_staging(&history.events, Space::Pinned, "staging/coordinator-dense");
         assert_eq!(full_src_peak, 0, "{label} mount must never allocate full source matrix on device");
@@ -802,7 +797,7 @@ fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return(
         let history = audit.finish();
         assert!(records.steps.iter().all(|step| step.bytes() <= STEP_BYTES), "{label} push step exceeds STEP_BYTES");
         assert_eq!(peak_staging(&history.events, Space::Device,
-            cuteafd_loader::shared::dense_read::DEVICE_STAGING_OWNER).0, 0, "{label} push recording allocates 0 device staging");
+            cuteafd_loader_placement::shared::dense_read::DEVICE_STAGING_OWNER).0, 0, "{label} push recording allocates 0 device staging");
         assert_eq!(peak_staging(&history.events, Space::Device, "shared/drafter-source").0, 0);
         if representation == GlmDraftRepresentation::Fp8Only {
             assert!(records.steps.iter().any(|step| step.jobs.iter().any(|j| matches!(j, dense::Job::W8a16Pack { .. }))));
@@ -823,7 +818,8 @@ fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return(
 fn mla_drafter_load_peak_and_weight_hash_on_gpu() -> Result<()> {
     use cuteafd_core::memory_layout::MemoryKind;
     use cuteafd_ffi::memory_ledger::{AllocationAudit, AllocationEvent, Space};
-    use cuteafd_loader::{formats::dflash::MlaDflashConfig, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::{experts::rtx::dense::{self, STEP_BYTES},
         memory::{device::Stream, weight_arena::DeviceWeightArena}};
     use sha2::{Digest, Sha256};
@@ -910,7 +906,7 @@ fn mla_drafter_load_peak_and_weight_hash_on_gpu() -> Result<()> {
         (
             peak_dev,
             peak_of(Space::Device, "shared/drafter-source"),
-            peak_of(Space::Device, cuteafd_loader::shared::dense_read::DEVICE_STAGING_OWNER),
+            peak_of(Space::Device, cuteafd_loader_placement::shared::dense_read::DEVICE_STAGING_OWNER),
             peak_of(Space::Pinned, "staging/coordinator-dense"),
         )
     };
@@ -956,7 +952,7 @@ fn mla_drafter_load_peak_and_weight_hash_on_gpu() -> Result<()> {
                 let load = crate::shared::speculation::weights::Load::with_prefetched(&library, &snapshot, file)?
                     .with_allocator(&mut alloc);
                 use crate::shared::speculation::weights::MlaMatrix;
-                let w = cuteafd_loader::families::glm5::draft_physical::mla_weight_recipe_with_attention(&native,
+                let w = cuteafd_loader_plan::draft_physical::mla_weight_recipe_with_attention(&native,
                     |parts| load.tensor_parts(parts),
                     |parts, cols| load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only,
                         fp8_linear::Fp8Scales::Amax, stream.raw),
@@ -1019,7 +1015,7 @@ fn mla_drafter_load_peak_and_weight_hash_on_gpu() -> Result<()> {
                     layout.clone(), representation, fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16, None,
                     |_, name, bytes| arena.view(name, bytes))))?;
             let rank_layout = dense::RankLayout::new(records.operands, records.steps, device.id)?;
-            let (push_root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+            let (push_root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
             dense::testing::replay(device, rank_layout, &push_root, 1, 0)?;
             stream.drain()?;
             let elapsed = t0.elapsed().as_secs_f64();

@@ -5,7 +5,7 @@ use crate::shared::{memory::{device::{Allocation, Stream}, receipts::Inventory},
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::inkling2::execution::CacheLayout;
+use cuteafd_loader_inkling2::families::inkling2::execution::CacheLayout;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub fn view(buffer: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
@@ -68,8 +68,8 @@ impl<'a> CacheBank<'a> {
     /// Private candidate allocation only; ordinary startup/layout resolution
     /// continues to refuse BMS until pin, placement and G8-11 qualification.
     pub fn new_bms_candidate(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2::Inkling2Config,
-        candidate:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+        stream:Rc<Stream<'a>>,cfg:&cuteafd_loader_inkling2::families::inkling2::Inkling2Config,
+        candidate:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         // Verify the exact selected AOT role before even the private
         // candidate's page/mark allocation. Production still refuses.
         candidate.require_linked_programs(programs)?;
@@ -192,7 +192,7 @@ impl<'a> CacheBank<'a> {
     }
     pub fn copy_page_rows(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from != to && (1..=64).contains(&rows), "Inkling page tail copy aliases or exceeds page");
-        let spans = cuteafd_loader::families::inkling2::bms::copy_page_spans(
+        let spans = cuteafd_loader_inkling2::families::inkling2::bms::copy_page_spans(
             self.layout.kv_format, 8 / self.layout.head_parts, 128, self.layout.page_bytes, rows)?;
         let mut copies = Vec::new();
         for &layer in &self.layout.global_layers {
@@ -210,7 +210,7 @@ impl<'a> CacheBank<'a> {
     pub fn drain(&self) -> Result<()> { self.copies.drain() }
     pub fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         let location = inventory.location(self.readers[0].device.id)?;
-        let cuteafd_loader::placement::planner::Device::Coordinator(gpu) = location.device
+        let cuteafd_loader_placement::placement::planner::Device::Coordinator(gpu) = location.device
             else { anyhow::bail!("Inkling cache is not coordinator-owned"); };
         self.active.inventory(inventory, &format!("inkling2.cache.{gpu}.active"))?;
         self.conv.inventory(inventory, &format!("inkling2.cache.{gpu}.conv"))?;
@@ -408,7 +408,7 @@ mod tests {
     use super::*;
     use crate::shared::memory::device::Device;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::inkling2::{execution::UnitLayout, Inkling2Config};
+    use cuteafd_loader_inkling2::{families::inkling2::execution::UnitLayout, families::inkling2::Inkling2Config};
 
     #[test]
     fn shared_cache_restores_prompt_and_turn_marks_without_reconstruction() -> Result<()> {
@@ -567,7 +567,7 @@ mod tests {
     #[test]
     fn target_and_draft_banks_share_combined_budget_and_last_slot_bounds() -> Result<()> {
         use crate::shared::speculation::block_dspark::WindowSnapshots;
-        use cuteafd_loader::families::inkling2::draft::prefix_mark_slots;
+        use cuteafd_loader_inkling2::families::inkling2::draft::prefix_mark_slots;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;

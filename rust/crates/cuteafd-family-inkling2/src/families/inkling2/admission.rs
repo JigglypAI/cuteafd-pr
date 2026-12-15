@@ -2,8 +2,8 @@
 use super::weights::execution_arena;
 use anyhow::{Context as _, Result};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
-use cuteafd_loader::{families::inkling2::{execution::UnitLayout, weight_layout::CoordinatorWeights, Inkling2Config},
-    placement::planner::*, plan::Checkpoint};
+use cuteafd_loader_inkling2::{families::inkling2::execution::UnitLayout, families::inkling2::weight_layout::CoordinatorWeights, families::inkling2::Inkling2Config};
+use cuteafd_loader_placement::{placement::planner::*, plan::Checkpoint};
 
 fn cold_contract(facts: Facts, rows: usize) -> Contract {
     let mut contract = Contract::fixed(64, 1, 1, facts);
@@ -13,8 +13,8 @@ fn cold_contract(facts: Facts, rows: usize) -> Contract {
 }
 
 pub fn admit(checkpoint: &Checkpoint, cfg: &Inkling2Config, target: &CoordinatorWeights,
-    expert_arena: &cuteafd_loader::serving_capacity::WeightArenaLayout, expert_scratch: &[(String, usize)],
-    expert_mount: cuteafd_loader::shared::dense_read::MountLoad, unit: &UnitLayout, head_rows: usize, fp8_bytes: usize,
+    expert_arena: &cuteafd_loader_placement::serving_capacity::WeightArenaLayout, expert_scratch: &[(String, usize)],
+    expert_mount: cuteafd_loader_placement::shared::dense_read::MountLoad, unit: &UnitLayout, head_rows: usize, fp8_bytes: usize,
     free: u64, total: u64, host: (u64, u64)) -> Result<ResolvedPlan> {
     let empty = Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT, resident_weights: vec![], allocations: vec![],
         deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
@@ -42,7 +42,7 @@ pub fn admit(checkpoint: &Checkpoint, cfg: &Inkling2Config, target: &Coordinator
         if bytes > 0 { buffers.push((name.into(), Location::coordinator(0), bytes as u64, Lifetime::TARGET, Category::Workspace)); }
     }
     if !target.core.is_empty() {
-        contract.components.push(cuteafd_loader::shared::dense_read::trellis_device_staging(0, 1));
+        contract.components.push(cuteafd_loader_placement::shared::dense_read::trellis_device_staging(0, 1));
     }
     let mut mount = target.mount_load(checkpoint)?;
     mount.merge(expert_mount);
@@ -77,7 +77,7 @@ pub fn admit(checkpoint: &Checkpoint, cfg: &Inkling2Config, target: &Coordinator
     fixed_request_tails(&mut contract.components, 1, &[])?;
     contract.add_driver_page_tables();
     let facts = contract.facts(&[0, 0], 1)?;
-    let host = cuteafd_loader::placement::families::qwen4::host::HostMemory { total: host.0, available: host.1 };
+    let host = cuteafd_loader_qwen4::placement::families::qwen4::host::HostMemory { total: host.0, available: host.1 };
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let budgets = vec![Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)], physical_bytes: total,
         logical_bytes: policy.gpu_cap_bytes(total), baseline: Baseline::Sampled { free, phase: Phase::Load,
@@ -144,15 +144,15 @@ pub fn reconcile_native(plan: &ResolvedPlan, devices: CoordinatorDevices<'_>,
     }
     projected.budgets.retain(|budget| budget.locations.contains(&Location::coordinator(0)));
     projected.phases = evaluate(&projected.facts, &projected.budgets)?;
-    cuteafd_loader::placement::planner::reconcile(&projected, Phase::PostTargetKv, &actual)?;
+    cuteafd_loader_placement::placement::planner::reconcile(&projected, Phase::PostTargetKv, &actual)?;
     Ok(())
 }
 
 /// Compare retained mutable serving requests against the solved recipe's raw
 /// physical payloads. Rounded KV curves already charge their allocation tail;
 /// that tail must not be mistaken for bytes requested from cudaMalloc.
-pub fn reconcile_requests(plan: &ResolvedPlan, inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-    receipts: &[Receipt], bms: Option<&cuteafd_loader::families::inkling2::bms_plan::SolvedSmall>) -> Result<()> {
+pub fn reconcile_requests(plan: &ResolvedPlan, inputs: &cuteafd_loader_inkling2::placement::families::inkling2::InklingInputs,
+    receipts: &[Receipt], bms: Option<&cuteafd_loader_inkling2::families::inkling2::bms_plan::SolvedSmall>) -> Result<()> {
     use std::collections::BTreeMap;
     let contract = if let Some(solved) = bms {
         solved.request_contract(plan, receipts)?
@@ -218,7 +218,7 @@ mod tests {
         let mut plan = fixture();
         let receipt = Receipt { allocation: plan.facts.allocations[0].clone(), address: 0x1000 };
         let mut contract = cold_contract(plan.facts.clone(), 64);
-        contract.components.push(cuteafd_loader::shared::dense_read::trellis_device_staging(0, 1));
+        contract.components.push(cuteafd_loader_placement::shared::dense_read::trellis_device_staging(0, 1));
         fixed_request_tails(&mut contract.components, 1, &[]).unwrap();
         plan.facts = contract.facts(&[0, 0], 1).unwrap();
         // The aligned request still gets a tail record, which must follow its backing.

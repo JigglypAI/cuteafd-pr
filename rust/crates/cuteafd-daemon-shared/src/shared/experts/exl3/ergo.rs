@@ -17,7 +17,7 @@ use cuteafd_ffi::{
     },
     programs::Programs,
 };
-use cuteafd_loader::families::ergo::replies::ErgoPhases;
+use cuteafd_loader_ergo::families::ergo::replies::ErgoPhases;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::{ffi::c_void, ops::Range};
 
@@ -313,14 +313,14 @@ struct ExpertPlanes<T = Buffer> {
 /// The caller supplies views backed by its arena; CPU tests exercise this same
 /// path with logical byte ranges, never a fabricated device allocation.
 fn bind_plane_geometry<T>(
-    layout: &cuteafd_loader::V41Exl3Residency,
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
     mode: ErgoSparkExl3Mode,
     mut view: impl FnMut(usize, usize, usize) -> Result<T>,
 ) -> Result<Vec<ExpertPlanes<T>>> {
     let grouped = mode == ErgoSparkExl3Mode::Grouped;
     ensure!(
         layout.ergo_spark_grouped == grouped && layout.ergo_unit_major != grouped
-            && layout.codebook == cuteafd_loader::Exl3Codebook::Mul1
+            && layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
             && layout.experts == EXPERTS && layout.loads.len() == EXPERTS * 6
             && layout.buffers.iter().all(|b| b.name != "gate_suh"),
         "Ergo needs native K4 MUL1 two-projection planes in the selected layout"
@@ -338,7 +338,7 @@ fn bind_plane_geometry<T>(
         "Ergo rank unit map differs from the expert inventory"
     );
     layout.packing_jobs()?;
-    let mut plane = |load: &cuteafd_loader::V41Exl3Load, owner: &str, suffix: &str, bytes: usize| {
+    let mut plane = |load: &cuteafd_loader_placement::V41Exl3Load, owner: &str, suffix: &str, bytes: usize| {
         // The balanced loader retains fixed maximum-width intermediate
         // rotation slots (zero-filled tail); the rank kernel sees only the
         // actual H128-unit width. Trellis and hidden rotations are exact.
@@ -487,7 +487,7 @@ impl<'a> ErgoRank<'a> {
         capacity: usize,
         formats: &[(PartialFormat, bool)],
     ) -> Result<()> {
-        let native = cuteafd_loader::families::ergo::NativeSparkFormat::Exl3;
+        let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3;
         ensure!(native.supports(world), "{}", native.refusal(world));
         let exported = |name: &str| -> Result<usize> {
             let rows = programs.spec(name)?.capacity_rows as usize;
@@ -851,7 +851,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
         weights: &'w [Exl3Weights<'a>],
-        phases: cuteafd_loader::families::ergo::replies::ErgoPhases,
+        phases: cuteafd_loader_ergo::families::ergo::replies::ErgoPhases,
         table: Option<&'w super::reply_ref::DirectionTable<'a>>,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
@@ -981,7 +981,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         }
         let expected = self.layers[self.layer].weights.layout.layer;
         ensure!(
-            matches!(expected, cuteafd_loader::V41Exl3Layer::Backbone(layer)
+            matches!(expected, cuteafd_loader_placement::V41Exl3Layer::Backbone(layer)
             if layer == request.layer() as usize),
             "Ergo request layer/weight mismatch"
         );
@@ -1052,10 +1052,9 @@ mod tests {
     use super::*;
     #[test]
     fn single_tier_ergo_exl3_binds_exact_ungated_planes_and_rejects_mismatches() -> Result<()> {
-        use cuteafd_loader::{
-            plan::testing::write_ergo_mc_snapshot, Exl3Codebook, V41Exl3Layer,
-            V41Exl3ResidentBuffer,
-        };
+        use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3ResidentBuffer};
         let dir = tempfile::tempdir()?;
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
@@ -1104,7 +1103,7 @@ mod tests {
 
         for rank in 0..6 {
             let mut layout = manifest.balanced_residency_with_mode(layer, 6, rank, ErgoSparkExl3Mode::Grouped)?;
-            let bind = |layout: &cuteafd_loader::V41Exl3Residency| {
+            let bind = |layout: &cuteafd_loader_placement::V41Exl3Residency| {
                 bind_plane_geometry(layout, ErgoSparkExl3Mode::Grouped, |_, at, bytes| Ok((at, bytes)))
             };
             assert!(bind_plane_geometry(&layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err());
@@ -1129,7 +1128,7 @@ mod tests {
             0,
             cuteafd_core::ErgoSparkExl3Mode::Rank,
         )?;
-        let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
+        let rejected = |layout: &cuteafd_loader_placement::V41Exl3Residency| {
             bind_plane_geometry(layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err()
         };
         layout.ergo_unit_major = false;

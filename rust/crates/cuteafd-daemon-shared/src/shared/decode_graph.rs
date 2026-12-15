@@ -1,8 +1,6 @@
 //! Canonical serving decode shapes and exact-key graph ownership.
 
-pub use cuteafd_loader::serving_capacity::decode_graph_key::{
-    GraphGeometry, MIN_PAGE_STRIDE, decode_page_stride, decode_strides,
-};
+pub use cuteafd_loader_placement::{serving_capacity::decode_graph_key::GraphGeometry, serving_capacity::decode_graph_key::MIN_PAGE_STRIDE, serving_capacity::decode_graph_key::decode_page_stride, serving_capacity::decode_graph_key::decode_strides};
 
 #[derive(Clone, Copy, Default)]
 struct Options { no_prewarm: bool, donor_always: bool, donor_cold_lag: u64 }
@@ -177,9 +175,7 @@ pub fn row_bucket(rows: usize) -> usize {
 /// Zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299 / #300),
 /// imported directly from `cuteafd-loader` so loader admission and daemon
 /// capture share a single source of truth.
-pub use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-    effective_zero_waste_row_buckets, zero_waste_row_bucket, zero_waste_row_buckets,
-};
+pub use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets, serving_capacity::decode_graph_buckets::zero_waste_row_bucket, serving_capacity::decode_graph_buckets::zero_waste_row_buckets};
 
 /// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -197,7 +193,7 @@ pub enum DecodeGraphBuckets {
     On,
 }
 
-impl From<DecodeGraphBuckets> for cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode {
+impl From<DecodeGraphBuckets> for cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode {
     fn from(mode: DecodeGraphBuckets) -> Self {
         match mode {
             DecodeGraphBuckets::Off => Self::Off,
@@ -291,7 +287,7 @@ impl DecodeGraphState {
     /// The effective state from the engine flag and the per-rank resolved
     /// reserve policy the graph caches attach with.
     pub fn effective(decode_graphs: bool,
-        reserve: impl IntoIterator<Item = cuteafd_loader::placement::graph_reserve::Resolved>) -> Self {
+        reserve: impl IntoIterator<Item = cuteafd_loader_placement::placement::graph_reserve::Resolved>) -> Self {
         if !decode_graphs { Self::Off }
         else if reserve.into_iter().all(|policy| policy.bytes == 0) { Self::NoReserve }
         else { Self::Captured }
@@ -303,7 +299,7 @@ impl From<bool> for DecodeGraphState {
     fn from(decode_graphs: bool) -> Self { if decode_graphs { Self::Captured } else { Self::Off } }
 }
 
-pub use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketReason;
+pub use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason;
 
 /// A startup decision, independent of the request-time graph-cache counters.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -745,9 +741,7 @@ mod tests {
             ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
             ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: 64 },
         ];
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-            WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS,
-        };
+        use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::WIDE_ZERO_WASTE_ROW_BUCKETS, serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS};
         check_bucket_thresholds(&ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
         check_bucket_thresholds(&WIDE_ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
     }
@@ -917,7 +911,7 @@ mod tests {
         assert!(err.to_string().contains("test_family") && err.to_string().contains("--decode-graphs true"), "{err:#}");
 
         // A zero reserve on every rank: Auto -> false before requirements; On -> fail closed.
-        use cuteafd_loader::placement::graph_reserve::disabled;
+        use cuteafd_loader_placement::placement::graph_reserve::disabled;
         let zero = DecodeGraphState::effective(true, [disabled(0), disabled(1)]);
         assert_eq!(zero, DecodeGraphState::NoReserve);
         assert_eq!(DecodeGraphState::effective(false, [disabled(0)]), DecodeGraphState::Off);

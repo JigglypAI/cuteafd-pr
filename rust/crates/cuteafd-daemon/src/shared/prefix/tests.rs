@@ -10,14 +10,14 @@ struct Cli {
 
     #[test]
     fn every_media_cache_capability_matches_admitted_plan_and_runtime() -> Result<()> {
-        use cuteafd_loader::plan::{self, encoder::EncoderKind, family, layout::LayoutOptions,
-            testing, ExpertPlacement, Family, MediaMode, PlanOptions};
+        use cuteafd_loader::plan::{family_registry, testing};
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::Family, plan::MediaMode, plan::PlanOptions};
         use anyhow::Context;
         use serde_json::json;
         let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "0"]).prefix;
         let memory = budget::HostMemory { total: 256 << 30, available: 256 << 30 };
         let mut covered = std::collections::BTreeSet::new();
-        for adapter in family::registry().iter().filter(|family| family.media_cache_headroom()) {
+        for adapter in family_registry::registry().iter().filter(|family| family.media_cache_headroom()) {
             let dir = tempfile::tempdir()?;
             let mut options = LayoutOptions { host_memory: Some((memory.total, memory.available)),
                 host_cache_bytes: Some(0), pool_tokens: Some(32768), target_pool_tokens: Some(32768),
@@ -86,14 +86,14 @@ struct Cli {
                         .map(|name| json!({"name":name,"capacity_rows":4096})).collect::<Vec<_>>();
                     std::fs::write(&path, serde_json::to_vec(&json!({"schema":1,"programs":programs}))?)?;
                     options.workspace_manifest = Some(path);
-                    options.rtx_bytes = vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2];
+                    options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2];
                     options.head_split = true;
                     placement = ExpertPlacement::from_spark_ranks(6);
                 }
                 id => panic!("add an admitted media fixture for capability-enabled family {id}"),
             }
             let input = testing::BudgetedPlanInput::open(dir.path())?;
-            assert_eq!(family::detect(input.checkpoint()).unwrap().id(), adapter.id());
+            assert_eq!(family_registry::detect(input.checkpoint()).unwrap().id(), adapter.id());
             // Every capable family still reconciles a nonzero cache with
             // actual admission. Exercise the automatic and disabled cases
             // on representative families instead of multiplying full plans.
@@ -115,7 +115,7 @@ struct Cli {
                     bytes as u64
                 };
                 let planned = if matches!(adapter.id(), "glm5_flash" | "qwen4_moe") {
-                    use cuteafd_loader::placement::planner::{Location, Phase};
+                    use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
                     let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                     let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
                         .context("physical host budget")?;
@@ -155,6 +155,6 @@ struct Cli {
             covered.insert(adapter.id());
         }
         assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_spark", "qwen4", "qwen4_moe"]));
-        assert!(!plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
+        assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }

@@ -6,7 +6,7 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use cuteafd_loader::formats::exl3_storage::{fitq_q, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
+use cuteafd_loader_io::formats::exl3_storage::{fitq_q, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
     FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -183,7 +183,7 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
 
 /// Read the same rows as the native FC2 pointer. An empty Q tier retains a
 /// 16-byte addressable pad, which contains no scales and need not be initialized.
-pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader::V41Exl3ResidentBuffer,
+pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader_placement::V41Exl3ResidentBuffer,
     raw: &'a [u8], rows: usize, hidden: usize) -> Result<(&'a [u8], Option<f32>)> {
     super::execution::fitq_q_unit_header(bits, spec)?;
     ensure!(raw.len() == spec.bytes, "FITQ WS A8 row-scale read differs from residency");
@@ -323,7 +323,8 @@ mod tests {
 
     #[test]
     fn mixed_q_fc2_rows_use_each_tiers_own_unit_and_keep_the_last_columns() -> Result<()> {
-        use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
+        use cuteafd_loader_io::formats::exl3_storage::fitq_q_unit_factors;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         let factors = fitq_q_unit_factors("codes.json", include_bytes!("../../../../tests/fixtures/fitq_q3_codes.json"))?;
         // Layer 0 FITQp K2/K3 MC, K6 view. Each H128 block holds F16 down_proj
         // fitq_srow then svh. These blocks are identical in both snapshots.
@@ -359,7 +360,8 @@ mod tests {
 
     #[test]
     fn q_code_bounds_use_the_resident_package_unit_and_exclude_padding() -> Result<()> {
-        use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
+        use cuteafd_loader_io::formats::exl3_storage::fitq_q_unit_factors;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         for bad in [[1022, 1033], [1032, 1023], [2, 1023], [1032, 1032]] {
             assert!(check_tiers(&bad).is_err());
         }
@@ -409,7 +411,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed plain FITQp K2 and K3 and PerExpertGU K2 snapshots"]
     fn installed_fitqp_scales_bound_fc2_and_refuse_per_expert_gu() -> Result<()> {
-        use cuteafd_loader::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
+        use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
         let halves = |bytes: &[u8]| bytes.chunks_exact(2)
             .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
         for (var, active) in [("FITQP_K2", 0), ("FITQP_K3", 1), ("FITQP_PER_EXPERT_GU", 0)] {

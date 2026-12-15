@@ -99,7 +99,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             .max()
             .context("Kimi Spark has no resident weights")?;
         let budget =
-            cuteafd_loader::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit)?;
+            cuteafd_loader_kimi_k3::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit)?;
         ensure!(
             budget
                 .scratch
@@ -169,7 +169,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             extent == self.extent && self.staged_plane.is_none(),
             "invalid Kimi Spark wave allocation"
         );
-        let layout = cuteafd_loader::serving_capacity::spark_waves::staging_for_input(
+        let layout = cuteafd_loader_placement::serving_capacity::spark_waves::staging_for_input(
             extent,
             GEOMETRY,
             INPUT_BYTES as u32,
@@ -204,7 +204,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         loaded: WorkerSelection,
         rank: usize,
     ) -> Result<InstalledExpertGrouping> {
-        use cuteafd_loader::plan::exlr8::pmul1x::UNIT_BYTES;
+        use cuteafd_loader_placement::plan::exlr8::pmul1x::UNIT_BYTES;
         let units = self
             .weights
             .iter()

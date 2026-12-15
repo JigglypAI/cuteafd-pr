@@ -3,7 +3,7 @@
 use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, peer_split::{context::ContextExchange, RankDevice}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::kimi_k3::context::ContextLayout;
+use cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout;
 use std::{collections::BTreeMap, rc::Rc};
 
 #[cfg(test)]
@@ -12,7 +12,7 @@ pub(super) mod multirow_oracle;
 
 pub struct Programs<'a> {
     partial: Option<([[cuteafd_ffi::KimiMlaPartial<'a>; 2]; 2],
-        cuteafd_loader::families::kimi_k3::context::TilePolicy)>,
+        cuteafd_loader_kimi_k3::families::kimi_k3::context::TilePolicy)>,
     pub combine: cuteafd_ffi::programs::BoundProgram<'a>,
     pub combine_live: Option<cuteafd_ffi::programs::BoundProgram<'a>>,
     combine_live_name: &'static str,
@@ -77,13 +77,13 @@ impl<'a> Programs<'a> {
 
     pub fn load_for_config(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout,
-        cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config) -> Result<Self> {
+        cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config) -> Result<Self> {
         Self::load_for_config_rows(programs, format, cfg, 64, 64)
     }
 
     pub fn load_for_config_rows(programs: &'a cuteafd_ffi::programs::Programs<'a>,
         format: cuteafd_core::MlaKvLayout,
-        cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config,
+        cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config,
         decode_rows: usize,
         max_bucket_rows: usize) -> Result<Self> {
         Self::load_variant(programs, format, cfg.dsa.is_some(), decode_rows, max_bucket_rows)
@@ -110,7 +110,7 @@ impl<'a> Programs<'a> {
                 gather: Some(programs.bound(&name, &["pool", "table", "staging"] )?),
                 sms: programs.library().sm_count()? });
         }
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
         let tag = format.program_suffix();
         let combine = programs.spec("kimik3_lse_combine2")?;
         ensure!(combine.scalar_kinds == b"i" && combine.geometry["heads"] == 48
@@ -125,10 +125,10 @@ impl<'a> Programs<'a> {
                 let name = format!("kimik3_mla_partial{tag}_h{begin}_t{tile}_m{decode_cap}");
                 let geometry = &programs.spec(&name)?.geometry;
                 ensure!(geometry["heads_per_tile"] == tile, "Kimi context partial tile differs");
-                let policy = cuteafd_loader::families::kimi_k3::context::TilePolicy::from_geometry_rows(geometry, decode_cap)?;
+                let policy = cuteafd_loader_kimi_k3::families::kimi_k3::context::TilePolicy::from_geometry_rows(geometry, decode_cap)?;
                 if let Some(live) = programs.spec_optional(&format!("{name}_live"))? {
                     ensure!(live.geometry["heads_per_tile"] == tile
-                        && cuteafd_loader::families::kimi_k3::context::TilePolicy::from_geometry_rows(&live.geometry, decode_cap)? == policy,
+                        && cuteafd_loader_kimi_k3::families::kimi_k3::context::TilePolicy::from_geometry_rows(&live.geometry, decode_cap)? == policy,
                         "Kimi Context live partial tile policy differs");
                 }
                 ensure!(tiles.as_ref().is_none_or(|expected| *expected == policy),
@@ -179,15 +179,15 @@ impl<'a> Programs<'a> {
 
     pub fn layout(programs: &cuteafd_ffi::programs::Programs<'_>,
         format: cuteafd_core::MlaKvLayout, extent: usize, rows: usize, banks: usize,
-        cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config) -> Result<ContextLayout> {
+        cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config) -> Result<ContextLayout> {
         Self::layout_rows(programs, format, extent, rows, banks, cfg, 64)
     }
 
     pub fn layout_rows(programs: &cuteafd_ffi::programs::Programs<'_>,
         format: cuteafd_core::MlaKvLayout, extent: usize, rows: usize, banks: usize,
-        cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config, decode_rows: usize) -> Result<ContextLayout> {
-        let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
-        let mut names = cuteafd_loader::families::kimi_k3::context::program_names_for_config_rows(format, cfg, decode_rows);
+        cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config, decode_rows: usize) -> Result<ContextLayout> {
+        let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
+        let mut names = cuteafd_loader_kimi_k3::families::kimi_k3::context::program_names_for_config_rows(format, cfg, decode_rows);
         if cfg.dsa.is_some() {
             names.extend([format!("kimik31_index_producer_m{decode_cap}"), "kimik31_index_producer_m4096".into()]);
         }
@@ -286,7 +286,7 @@ impl<'a> Rank<'a> {
         })
     }
 
-    pub fn decode(&self) -> &cuteafd_loader::families::kimi_k3::context::DecodeBuckets { self.layout.decode() }
+    pub fn decode(&self) -> &cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets { self.layout.decode() }
 
     pub fn extent(&self) -> usize { self.layout.buffers().compiled_extent as usize }
 
@@ -390,7 +390,7 @@ impl<'a> ContextOwner<'a> {
 }
 
 /// Bounded runtime splits; live history updates metadata, not graph selection.
-pub use cuteafd_loader::families::kimi_k3::context::SPLIT_BUCKETS;
+pub use cuteafd_loader_kimi_k3::families::kimi_k3::context::SPLIT_BUCKETS;
 
 pub fn split_bucket(owned_pages: usize, rows: usize, sms: usize) -> Result<usize> {
     ensure!((1..=128).contains(&rows) && sms > 0, "invalid Kimi split work geometry");
@@ -771,7 +771,7 @@ mod tests {
         use super::super::device::SequenceRows;
         let mut pool = cuteafd_engine::prefix::RefPagePool::parity(4, 64, 0);
         pool.alloc_for(0..4)?;
-        let decode = cuteafd_loader::families::kimi_k3::context::DecodeBuckets::from_manifest(
+        let decode = cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets::from_manifest(
             &serde_json::json!({"programs":[{"name":"dense_trellis_k6_trellis_mla_q_a_mcg",
                 "geometry":{"bits":6,"decode_route_thresholds":[8,16,32,48]}}]}))?;
         for rank in 0..2 { for rows in 1..=64 {
@@ -838,8 +838,8 @@ mod tests {
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
             .map_err(|_| anyhow::anyhow!("Kimi cache oracle requires an isolated process"))?;
         let snapshot = PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)?;
-        let full = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_kimi_k3::FAMILIES, &snapshot, false, false)?;
+        let full = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
         ensure!(full.dsa.is_some(), "K3.1 checkpoint required");
         let cfg = super::super::admission::prefix(&full, 8)?;
         assert_eq!(cfg.mla_layers(), 2);
@@ -854,10 +854,10 @@ mod tests {
                 super::super::startup::Options { media: None,
                     role: super::super::startup::Role::Golden { skip_routed_experts: true },
                     expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
-                    devices: [0, 1], attention: Some(cuteafd_loader::placement::AttentionPlacement::Context),
-                    native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Auto,
+                    devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
+                    native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Auto,
                     rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: 2, max_context: 8192,
-                    context: cuteafd_loader::placement::planner::Context::pinned(8192), pool_tokens: Some(8192),
+                    context: cuteafd_loader_placement::placement::planner::Context::pinned(8192), pool_tokens: Some(8192),
                     graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
                     prove_serve_admission: false,
                 })?;
@@ -938,7 +938,7 @@ mod tests {
         let [s0, s1] = streams;
         let streams = [s0?, s1?];
         let ranks = streams.each_ref().map(|stream| RankDevice { device: stream.device.id, stream: stream.raw });
-        let buffers = cuteafd_loader::placement::ContextBuffers {
+        let buffers = cuteafd_loader_placement::placement::ContextBuffers {
             query_row_bytes: 48 * 576 * 2, partial_row_bytes: 48 * (512 * 2 + 4),
             candidate_row_bytes: 2048 * 8, decode_rows: 64, lanes: 1, ..Default::default() };
         let exchange = ContextExchange::new(&library, ranks, &buffers, None)?;
@@ -1051,7 +1051,7 @@ mod tests {
         let streams = [s0?, s1?];
         let ranks = streams.each_ref().map(|stream| RankDevice { device: stream.device.id, stream: stream.raw });
         let peer = PeerExchange::new_abortable(&library, ranks, 2, 256, 256)?;
-        let buffers = cuteafd_loader::placement::ContextBuffers {
+        let buffers = cuteafd_loader_placement::placement::ContextBuffers {
             query_row_bytes: 48 * 576 * 2, partial_row_bytes: 48 * (512 * 2 + 4),
             candidate_row_bytes: 2048 * 8, decode_rows: 64, lanes: 1, ..Default::default() };
         let exchange = ContextExchange::new(&library, ranks, &buffers,
@@ -1139,14 +1139,14 @@ mod tests {
                 let charged: u64 = layout.buffers().demands()?.iter().map(|d| d.bytes).sum();
                 assert_eq!((fixture.mapped_bytes(&library)? - before) as u64, charged,
                     "native allocator extents include exactly both rank charges");
-                let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(
-                    &cuteafd_loader::plan::testing::kimi_k3_config())?;
+                let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
+                    &cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
                 let mut placement = super::super::admission::admit(
                     super::super::admission::tests::inputs(&cfg))?.placement;
                 placement.pool_tokens = 256;
                 for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
-                    if *kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla {
-                        layer.mode = cuteafd_loader::placement::LayerMode::ContextSplit;
+                    if *kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla {
+                        layer.mode = cuteafd_loader_placement::placement::LayerMode::ContextSplit;
                     }
                 }
                 let caches = [0, 1].map(|rank| -> Result<_> {
@@ -1160,7 +1160,7 @@ mod tests {
                 owner.retain_caches(caches.clone())?;
                 assert!(owner.retain_caches(caches.clone()).is_err());
                 let mla_layer = cfg.attention.iter().position(|kind|
-                    *kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).unwrap();
+                    *kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).unwrap();
                 for rank in 0..2 {
                     assert_eq!(owner.cache(rank, mla_layer)?.ptr, caches[rank].layer(mla_layer)?.ptr);
                 }
@@ -1334,8 +1334,8 @@ mod tests {
             out
         };
 
-        let k3_raw = cuteafd_loader::plan::testing::kimi_k3_config();
-        let k3_cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&k3_raw)?;
+        let k3_raw = cuteafd_loader_placement::plan::testing::kimi_k3_config();
+        let k3_cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&k3_raw)?;
         let mut k31_raw = k3_raw.clone();
         k31_raw["model_type"] = serde_json::json!("kimi_k31");
         k31_raw["text_config"]["dsa_config"] = serde_json::json!({
@@ -1344,7 +1344,7 @@ mod tests {
             "index_rope_dim": 0, "index_k_norm_type": "layernorm",
             "index_topk_freq": 1, "index_skip_topk_offset": 1,
         });
-        let k31_cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&k31_raw)?;
+        let k31_cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&k31_raw)?;
 
         for (dsa, cfg, combine_name, combine_live_name, gather_name) in [
             (true, &k31_cfg, "kimik31_lse_combine2", "kimik31_lse_combine2_live", format!("kimik31_paged_staging_gather{tag}")),
@@ -1401,7 +1401,7 @@ mod tests {
                 ("scratch-nonzero", 64usize, 64usize, 4096u32, serde_json::json!({"work": 1024})),
                 ("scratch-zero", 64usize, 64usize, 4096u32, serde_json::json!({"work": 0})),
             ] {
-                let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+                let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
                 let entries = build_manifest(decode_cap, cap, scratch);
                 fixture.register_programs(&library, &entries)?;
                 let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;
@@ -1431,7 +1431,7 @@ mod tests {
             // the clamped max bucket even when raw `decode_rows > unit`.
             for (raw_decode_rows, unit, export_cap) in [(128usize, 64usize, 64u32), (128, 48, 48)] {
                 let clamped = raw_decode_rows.min(unit);
-                let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(raw_decode_rows);
+                let decode_cap = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(raw_decode_rows);
                 let entries = build_manifest(decode_cap, export_cap, serde_json::json!({}));
                 fixture.register_programs(&library, &entries)?;
                 let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;

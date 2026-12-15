@@ -324,7 +324,7 @@ mod allocation_lifetime_tests {
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
         use cuteafd_core::remote_arena::{dmabuf_aligned_export_bytes, dmabuf_overalloc_bytes};
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
 
         let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;

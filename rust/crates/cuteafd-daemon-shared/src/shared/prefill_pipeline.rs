@@ -338,7 +338,7 @@ pub fn prefill_units(span: usize, unit_rows: usize, waves: usize, min_rows: usiz
         return Ok((0..span).step_by(unit_rows).map(|first| first..span.min(first + unit_rows)).collect());
     }
     let floor = min_rows.max(MIN_SPLIT_ROWS);
-    let used = cuteafd_loader::serving_capacity::prefill_waves::waves_used(
+    let used = cuteafd_loader_placement::serving_capacity::prefill_waves::waves_used(
         span as u64, waves as u64, unit_rows as u64) as usize;
     let count = (1..=used).rev().find(|&n| n == 1 || span / n >= floor).unwrap_or(1);
     // ceil(span / count) <= unit_rows, and unit_rows is page aligned.
@@ -908,7 +908,7 @@ mod tests {
     /// MIN_SPLIT_ROWS, onto the fewest waves that keep units half full (#762).
     #[test]
     fn spans_within_one_unit_split_for_overlap_only_when_worth_it() -> anyhow::Result<()> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{unit_rows, waves_used, MAX_WAVES};
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::unit_rows, serving_capacity::prefill_waves::waves_used, serving_capacity::prefill_waves::MAX_WAVES};
         assert_eq!(prefill_units(300, 2048, 2, 256)?, [0..300]);
         for span in [512, 1033, 1354, 2047] {
             for waves in 1..=4 {

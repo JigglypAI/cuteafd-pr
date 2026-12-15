@@ -1,7 +1,8 @@
 //! Inkling HTTP/request lifecycle over the shared scheduler.
 use crate::shared::{prefix::PrefixArgs, token_io::TokenIoArgs};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{families::inkling2::Inkling2Config, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
+use cuteafd_loader_placement::{placement::planner::PrefillShape, plan::Checkpoint};
 use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -33,10 +34,10 @@ pub struct ServeArgs {
     #[arg(long,default_value="fp8",value_parser=cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)] pub draft_kv_cache:cuteafd_core::GqaPlaneKvLayout,
     #[arg(long="max-context-tokens", value_parser=crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
-    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     #[arg(long, default_value_t=16)] pub max_sequences: usize,
-    #[arg(long, default_value_t = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long, default_value_t = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO)]
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, default_value="0.0.0.0:8000")] pub listen: String,
     #[arg(long)] pub model_id: Option<String>,
     #[arg(long)] pub prefill_rows: Option<usize>,
@@ -51,10 +52,10 @@ pub struct ServeArgs {
     #[command(flatten)] pub api: crate::shared::api::ApiArgs,
 }
 impl ServeArgs {
-    fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        Ok(prefill_shape(self.peers.len(), cuteafd_loader::plan::Family::prefill_limits(
-            &cuteafd_loader::plan::families::inkling2::INKLING2), PrefillOverrides {
+    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        Ok(prefill_shape(self.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(
+            &cuteafd_loader_inkling2::plan::families::inkling2::INKLING2), PrefillOverrides {
             unit_rows: self.prefill_rows.map(|rows| rows as u64), waves: self.prefill_waves.map(u64::from),
             span_rows: None, reserve_rows: None })?)
     }
@@ -65,9 +66,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     use cuteafd_api::openai::{ModelEncoding, ModelProfile, NativeRequest, chat::inkling2::InklingEncoding};
     cuteafd_core::concurrency::validate("inkling2", args.max_sequences as u64)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
-    let decode_rows = cuteafd_loader::plan::decode_rows::resolve(
-        &cuteafd_loader::plan::families::inkling2::INKLING2,
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+    let decode_rows = cuteafd_loader_plan::plan::decode_rows::resolve(
+        &cuteafd_loader_inkling2::plan::families::inkling2::INKLING2,
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: args.max_sequences as u64,
             decode_lanes: 1,
@@ -131,7 +132,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let drafts = execution.draft.as_ref().map_or(scheduler::Drafts::None, |draft|
                 scheduler::Drafts::Neural { depth: draft.layout.config.transformer.block - 1 });
             let binding = crate::shared::vision::perception::Binding::new(&worker_args.snapshot,
-                cuteafd_loader::media::ImageFamily::Inkling2, media.preparer.is_some(), cfg.unpadded_vocab_size as u32)?;
+                cuteafd_loader_io::media::ImageFamily::Inkling2, media.preparer.is_some(), cfg.unpadded_vocab_size as u32)?;
             let backend = super::backend::InklingBackend::new(execution, context, host, &admitted.solved)?.with_vision(binding);
             let mut media_admission = cuteafd_engine::media::MediaAdmission::new(
                 cuteafd_engine::media::EmbeddingCache::new(media.cache_bytes), media.encoder, worker_args.max_sequences);
@@ -246,7 +247,7 @@ mod tests {
         assert!(source.contains("scheduler::schedule(&backend"));
         assert!(source.contains("Checkpoint::open_view(&view)?"));
         assert!(source.contains("context::set_family(\"inkling2\")"));
-        assert!(!source.contains("Checkpoint::coordinator_view("));
+        assert!(!source.contains("cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_inkling2::FAMILIES, "));
         assert!(source.contains("forward_initialization("));
         assert!(source.contains("finish_scheduler(&mut worker"));
         assert!(source.find("InklingEncoding::from_snapshot").unwrap() < source.find("NativeLibrary::load").unwrap());

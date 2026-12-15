@@ -24,7 +24,7 @@ use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{EncodeJob, EmbeddingCache, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, SealSite};
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
@@ -204,7 +204,7 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         let decode_rows = ranks[0].decode_rows;
         ensure!(decode_rows > 0 && ranks.iter().all(|rank| rank.decode_rows == decode_rows),
             "Muse backend rank decode_rows differ");
-        let ring_rows = usize::try_from(cuteafd_loader::placement::families::muse_spark::ring_rows(cfg)?)?;
+        let ring_rows = usize::try_from(cuteafd_loader_muse_spark::placement::families::muse_spark::ring_rows(cfg)?)?;
         let (packed_row_cap, packed_fallback_reason) = if packing == crate::shared::prefill_packing::PackingMode::Exact {
             let mut cap = unit_rows;
             for rank in ranks { cap = cap.min(rank.programs.packed_cap()).min(rank.core.packed_cap()); }
@@ -243,7 +243,7 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         charged: bool, onboard_layers: usize) -> Result<()> {
         let ranks = self.ranks.len();
         let policies = (0..ranks).map(|rank|
-            cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, enabled, charged))
+            cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, enabled, charged))
             .collect::<Result<Vec<_>, _>>()?;
         let state = crate::shared::decode_graph::DecodeGraphState::effective(enabled, policies);
         let mut probe = super::live_rows::Probe::default();
@@ -275,11 +275,11 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         // first-use capture (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(
             super::graph_sites::spans("muse_spark.segment", false)) else { return Ok(()) };
-        let layout = cuteafd_loader::serving_capacity::muse_graphs::layout(ranks, onboard_layers);
+        let layout = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::layout(ranks, onboard_layers);
         let bases = (0..ranks).map(|rank|
-            cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, true, charged)
+            cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, true, charged)
                 .map(|policy| policy.base_bytes)).collect::<Result<Vec<_>, _>>()?;
-        let traced = layout.map(|layout| cuteafd_loader::serving_capacity::muse_graphs::selected(layout, &bases)
+        let traced = layout.map(|layout| cuteafd_loader_muse_spark::serving_capacity::muse_graphs::selected(layout, &bases)
             .into_iter().map(|entry| (entry.rows, entry.pin)).collect::<Vec<_>>());
         // Bucketed banks warm every ladder rung once (pinned where a traced width reaching
         // it is), plus the traced exact widths: the head (ExactRowOutsideGraph) and any
@@ -709,7 +709,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
 }
 
 fn scoring_verify_capacity(decode_rows: usize) -> usize {
-    decode_rows.min(cuteafd_loader::families::muse_spark::cache::SWA_RING_STEP as usize)
+    decode_rows.min(cuteafd_loader_muse_spark::families::muse_spark::cache::SWA_RING_STEP as usize)
 }
 
 #[cfg(test)]
@@ -725,7 +725,7 @@ mod tests {
         let decode_steps: Vec<_> = steps.iter().filter(|step| step.path == ScorePath::Decode).collect();
         assert!(!decode_steps.is_empty());
         let pages: Vec<u32> = (0..16).collect();
-        let ring_rows = 2048 + cuteafd_loader::families::muse_spark::cache::SWA_RING_STEP as usize;
+        let ring_rows = 2048 + cuteafd_loader_muse_spark::families::muse_spark::cache::SWA_RING_STEP as usize;
         for step in decode_steps {
             assert!(step.tokens.len() <= 64, "Muse scoring chunk {} exceeds SWA_RING_STEP", step.tokens.len());
             super::StepMetadata::build(

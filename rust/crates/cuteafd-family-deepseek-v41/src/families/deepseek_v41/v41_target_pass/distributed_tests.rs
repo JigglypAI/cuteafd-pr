@@ -36,7 +36,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("four test peers required"))?;
     let lib = unsafe { NativeLibrary::load(path)? };
-    let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model),
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
     )?;
     let start = Instant::now();
     let weights = BackboneLaneWeights::load(
@@ -86,11 +86,11 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         80,
         BackboneExecution::workspace_bytes(&lib, 80)?,
     )?;
-    let map = cuteafd_loader::EngramTokenMap::from_file(
+    let map = cuteafd_loader_io::EngramTokenMap::from_file(
         &std::path::Path::new(&model).join("tokenizer.json"),
     )?;
     let pipeline =
-        unsafe { cuteafd_loader::EngramPipeline::new(&lib, &catalog, map, cuteafd_loader::EngramStagingShape::new(80, 2, 1)?, 0)? };
+        unsafe { cuteafd_loader_placement::EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(80, 2, 1)?, 0)? };
     let mut requests = Requests::new(
         &lib,
         pipeline,

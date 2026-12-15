@@ -20,7 +20,7 @@ use cuteafd_ffi::{
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::plan::rope::{Recipe, Tables};
+use cuteafd_loader_plan::{plan::rope::Recipe, plan::rope::Tables};
 use std::rc::Rc;
 use crate::shared::memory::Tag;
 
@@ -157,7 +157,7 @@ mod tests {
     fn rotary_requests_and_retained_table_inventory_use_the_same_planes() -> Result<()> {
         use crate::shared::memory::{receipts::Inventory, weight_arena::DeviceWeightArena};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::{serving_capacity::WeightArenaLayout, placement::planner::{CoordinatorDevices,Lifetime,Phase}};
+        use cuteafd_loader_placement::{serving_capacity::WeightArenaLayout, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
         let fixture=cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library=fixture.load()?;
         fixture.configure_memory(&library,1,1<<30)?;

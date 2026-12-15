@@ -2,7 +2,7 @@
 use super::{EncodeJob as NativeJob, EncoderService};
 use cuteafd_core::{AudioKey, ImageKey};
 use cuteafd_engine::media::{EncodeJob, EncodeOutput, EncoderClient, EncoderTicket, MediaError};
-use cuteafd_loader::media::EncoderId;
+use cuteafd_loader_io::media::EncoderId;
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -199,7 +199,7 @@ impl Handshake {
         match self {
             Self::Image(value) => value.validate(),
             Self::Audio(value) => {
-                cuteafd_loader::media::audio::AudioGeometry::for_policy(
+                cuteafd_loader_io::media::audio::AudioGeometry::for_policy(
                     value.max_samples as usize,
                     value.geometry,
                 )
@@ -314,7 +314,7 @@ impl Handshake {
                 let cuteafd_engine::media::EncodeInput::Audio { pcm, .. } = &job.input else {
                     return Err(error("audio peer refuses image"));
                 };
-                let geometry = cuteafd_loader::media::audio::AudioGeometry::for_policy(
+                let geometry = cuteafd_loader_io::media::audio::AudioGeometry::for_policy(
                     pcm.len(),
                     value.geometry,
                 )
@@ -964,7 +964,7 @@ where
                 let samples = get_u32(s)? as usize;
                 let tokens = get_u64(s)?;
                 let len = get_u64(s)?;
-                let geometry = cuteafd_loader::media::audio::AudioGeometry::for_policy(
+                let geometry = cuteafd_loader_io::media::audio::AudioGeometry::for_policy(
                     samples,
                     handshake.geometry,
                 )
@@ -1039,7 +1039,7 @@ mod tests {
     const IO: Duration = Duration::from_secs(30);
     #[test]
     fn exact_declared_kimi_padding_capacity_roundtrips_without_wire_change() {
-        use cuteafd_loader::families::kimi_k3::vision::{MAX_IMAGE_PATCHES,MAX_IMAGE_TOKENS,MAX_IMAGE_CANVAS_PIXELS};
+        use cuteafd_loader_io::media::vision_contracts::kimi::{MAX_IMAGE_PATCHES,MAX_IMAGE_TOKENS,MAX_IMAGE_CANVAS_PIXELS};
         assert_eq!(MAGIC,b"CAFDVI03");
         assert_eq!(MAX_PATCHES,MAX_IMAGE_PATCHES);assert_eq!(MAX_OUTPUT_ROWS,MAX_IMAGE_TOKENS);
         let mut declared=handshake();declared.max_patches=MAX_IMAGE_PATCHES;

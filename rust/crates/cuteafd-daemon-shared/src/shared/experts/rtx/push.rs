@@ -11,7 +11,7 @@ pub use policy::{PushPolicy, PushStartupError};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{push_consumer::PushDestination, push_coordinator::CoordinatorExpertPlan};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{push_load::builder::CheckedPlan, OfficialV41Catalog, V41Exl3Layer};
+use cuteafd_loader_placement::{push_load::builder::CheckedPlan, OfficialV41Catalog, V41Exl3Layer};
 
 /// Load admitted dense owners through a standalone coordinator group, or the
 /// ordinary mount outside a push namespace. Owners stay live until group commit.
@@ -187,8 +187,8 @@ pub struct DenseRank<D> {
 #[allow(clippy::too_many_arguments)]
 pub fn receive_tp2<'a>(
     device: crate::shared::memory::device::Device<'a>, catalog: &OfficialV41Catalog, plan: CoordinatorExpertPlan,
-    checked: &CheckedPlan, rank: usize, client: &cuteafd_loader::push_load::PushClient,
-    stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials, slots: usize, slot_bytes: usize,
+    checked: &CheckedPlan, rank: usize, client: &cuteafd_loader_placement::push_load::PushClient,
+    stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials, slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
     receive_rank::<NoDense>(device, Some((catalog, plan, checked)), None, rank, client, stream, credentials,
         slots, slot_bytes)
@@ -245,7 +245,7 @@ fn join_stage<T>(group: u64, rank: usize, device: i32, stage: &'static str, byte
 pub fn receive_rank<'a, D: PushDestination<Delivered = ()>>(
     device: crate::shared::memory::device::Device<'a>,
     tp2: Option<(&OfficialV41Catalog, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
-    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    client: &cuteafd_loader_placement::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
     receive_sets_rank(device, tp2.into_iter().map(|(catalog, plan, checked)| (Some(catalog), plan, checked)).collect(),
@@ -261,7 +261,7 @@ fn single_set(mut sets: Vec<PushedExperts<'_>>) -> Result<PushedExperts<'_>> {
 fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     device: crate::shared::memory::device::Device<'a>,
     tp2: Vec<(Option<&OfficialV41Catalog>, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
-    client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    client: &cuteafd_loader_placement::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<Vec<PushedExperts<'a>>>> {
     use crate::shared::memory::{push_consumer, push_initialize, weight_arena::ExpectedCoverage};
@@ -271,7 +271,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     ensure!(!tp2.is_empty() || dense.is_some(), "coordinator rank receives nothing");
     let reads = crate::shared::memory::load_timing::Split::start();
     let library = device.library;
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     tracing::info!(group, rank, device = device.id, expert_sets = tp2.len(), dense = dense.is_some(),
         "coordinator push rank joining load group");
     let joined = device.run(|| -> Result<_> {
@@ -297,7 +297,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                 .map_err(|source| PushStartupError::StagingAllocation { device: device.id,
                     bytes: ring_bytes, owner: "receive ring", source: source.into() }.into()))?;
         let joined = join_stage(group, rank, device.id, "SparkNest client.join", ring_bytes, || {
-            Ok(client.join(cuteafd_loader::push_load::JoinArgs { group, token,
+            Ok(client.join(cuteafd_loader_placement::push_load::JoinArgs { group, token,
                 rank: member, ring_fd: ring.fd().as_raw_fd(),
                 slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?)
         })?;
@@ -414,7 +414,7 @@ pub struct DensePlan {
     pub host_bytes: u64,
     pub host_staging: super::dense::HostStaging,
     pub peer_copies: Vec<super::dense::PeerCopy>,
-    pub append: Box<dyn Fn(&mut cuteafd_loader::push_load::builder::Builder, u32, u64) -> Result<()> + Send>,
+    pub append: Box<dyn Fn(&mut cuteafd_loader_placement::push_load::builder::Builder, u32, u64) -> Result<()> + Send>,
 }
 
 /// A rank's logical bytes: dense device `[0, base)`, the TP2 arena, then
@@ -448,8 +448,8 @@ pub enum CoordinatorExperts {
     Sets(Vec<CoordinatorExperts>),
     /// Qwen4 MoE rank sets of every active coordinator push GPU: admitted per-rank
     /// target and (on rank 0 only) Whole MTP arenas, read from the checkpoint's own sources.
-    Qwen4Moe { sources: std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>,
-        ranks: Vec<Vec<cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena>> },
+    Qwen4Moe { sources: std::sync::Arc<cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources>,
+        ranks: Vec<Vec<cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::ExpertArena>> },
 }
 
 impl CoordinatorExperts {
@@ -606,17 +606,17 @@ impl Drop for AloneDriver {
 }
 
 /// The push client on `socket`, or the configured endpoint.
-fn client(socket: Option<String>) -> Result<cuteafd_loader::push_load::PushClient> {
+fn client(socket: Option<String>) -> Result<cuteafd_loader_placement::push_load::PushClient> {
     Ok(match socket {
-        Some(socket) => cuteafd_loader::push_load::PushClient::at(socket, cuteafd_loader::push_load::PUSH_IDLE_TIMEOUT)?,
-        None => cuteafd_loader::push_load::PushClient::default(),
+        Some(socket) => cuteafd_loader_placement::push_load::PushClient::at(socket, cuteafd_loader_placement::push_load::PUSH_IDLE_TIMEOUT)?,
+        None => cuteafd_loader_placement::push_load::PushClient::default(),
     })
 }
 
 /// Group rank of coordinator GPU `gpu` after `sparks` Spark ranks.
 fn group_rank(sparks: usize, gpu: usize) -> usize { sparks + gpu }
 
-fn validate_selected_catalog(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+fn validate_selected_catalog(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     catalog: Option<&OfficialV41Catalog>) -> Result<()> {
     if let Some(catalog) = catalog {
         let selected = catalog.selected_view().context("selected-view push requires a selected-view expert catalog")?;
@@ -633,7 +633,7 @@ impl CoordinatorPush {
         experts: Option<CoordinatorExperts>)
         -> Result<(Self, Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks)> {
         ensure!((1..=2).contains(&gpus), "one or two coordinator GPUs");
-        let (_, host) = cuteafd_loader::push_load::namespace(snapshot)?;
+        let (_, host) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
         let plans = match &experts {
             Some(experts) => {
                 experts.validate_ranks(gpus)?;
@@ -654,7 +654,7 @@ impl CoordinatorPush {
         // offers are sent) carry no device state either.
         let append_experts = experts;
         let append_dense = dense.clone();
-        let append = Box::new(move |builder: &mut cuteafd_loader::push_load::builder::Builder,
+        let append = Box::new(move |builder: &mut cuteafd_loader_placement::push_load::builder::Builder,
             catalog: Option<&OfficialV41Catalog>, offers: &[cuteafd_transport::worker_selection::push::Offer]| -> Result<()> {
             ensure!(offers.len() == gpus, "coordinator push offer count differs");
             let dense = append_dense.lock().map_err(|_| anyhow::anyhow!("coordinator dense plan poisoned"))?;
@@ -681,7 +681,7 @@ impl CoordinatorPush {
     }
 
     /// Bind the group to the selected checkpoint catalog without reopening the default view.
-    pub fn prepare_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn prepare_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         catalog: Option<&OfficialV41Catalog>, gpus: usize, experts: Option<CoordinatorExperts>)
         -> Result<(Self, Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks)> {
         validate_selected_catalog(view, catalog)?;
@@ -704,7 +704,7 @@ impl CoordinatorPush {
         Self::prepare_alone_group(snapshot, catalog, gpus, experts, socket, None)
     }
 
-    pub fn prepare_alone_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn prepare_alone_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         catalog: Option<&OfficialV41Catalog>, gpus: usize, experts: Option<CoordinatorExperts>) -> Result<Self> {
         validate_selected_catalog(view, catalog)?;
         Self::prepare_alone_group(view.snapshot(), catalog, gpus, experts, None, Some(view.clone()))
@@ -712,7 +712,7 @@ impl CoordinatorPush {
 
     fn prepare_alone_group(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
         experts: Option<CoordinatorExperts>, socket: Option<String>,
-        view: Option<cuteafd_loader::plan::checkpoint::CheckpointView>) -> Result<Self> {
+        view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>) -> Result<Self> {
         let needs_catalog = experts.as_ref().is_some_and(CoordinatorExperts::needs_catalog);
         let (mut push, streams, ranks) = Self::prepare(snapshot, catalog, gpus, experts)?;
         push.socket = socket.clone();
@@ -805,10 +805,10 @@ impl CoordinatorPush {
             let (base, host) = bases[gpu];
             let planned = (|| -> Result<_> {
                 ensure!(!declined, "coordinator dense operands were not planned");
-                let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+                let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
                 tp2.iter().map(|plan| {
                     let checked = plan.checked(catalog, &root, world, rank)?;
-                    ensure!(checked.plan.files.iter().all(|f| cuteafd_loader::push_load::is_push_shard(&root.join(f))),
+                    ensure!(checked.plan.files.iter().all(|f| cuteafd_loader_placement::push_load::is_push_shard(&root.join(f))),
                         "coordinator push source is not a SparkNest shard");
                     Ok(checked)
                 }).collect::<Result<Vec<_>>>()
@@ -865,7 +865,7 @@ impl CoordinatorPush {
 /// Planning failures must participate in Begin/decline before being returned.
 fn planned_offer<T>(stream: &mut std::net::TcpStream, planned: Result<T>,
     offer: std::result::Result<cuteafd_transport::worker_selection::push::Offer, String>)
-    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
+    -> Result<Option<(T, cuteafd_loader_placement::push_load::Credentials)>> {
     use cuteafd_transport::worker_selection::push::Begin;
     let begin = cuteafd_transport::worker_selection::push::offer_with(stream, offer)?;
     let planned = planned.map_err(PushStartupError::Planning)?;

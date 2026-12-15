@@ -18,7 +18,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, live_twins, Inkling2MiniConfig, LoopVisit};
+use cuteafd_loader_inkling2::{families::inkling2_mini::execution::residual_site, families::inkling2_mini::execution::DECODE_TILE_ROWS, families::inkling2_mini::execution::PREFILL_TILE_ROWS, families::inkling2_mini::live_twins, families::inkling2_mini::Inkling2MiniConfig, families::inkling2_mini::LoopVisit};
 use cuteafd_core::GqaRowServingLayout;
 use std::collections::BTreeMap;
 
@@ -62,7 +62,7 @@ pub struct MiniKernels<'a> {
 
 /// Deterministic export capacity for runtime decode/verify kernels (`<= 64 -> m64`, `> 64 -> m128`).
 pub fn select_decode_capacity(rows: usize) -> usize {
-    cuteafd_loader::families::inkling2_mini::execution::replay_capacity(rows)
+    cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(rows)
 }
 
 impl<'a> MiniKernels<'a> {
@@ -71,7 +71,7 @@ impl<'a> MiniKernels<'a> {
     }
 
     pub fn bind_rows(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
-        Self::bind_formats(programs, kv_format, cuteafd_loader::families::inkling2::execution::RING_LAYOUT, decode_rows)
+        Self::bind_formats(programs, kv_format, cuteafd_loader_inkling2::families::inkling2::execution::RING_LAYOUT, decode_rows)
     }
     pub fn bind_formats(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout,
         swa_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
@@ -79,14 +79,14 @@ impl<'a> MiniKernels<'a> {
         Self::bind_formats_inner(programs,kv_format,swa_format,decode_rows)
     }
 
-    pub fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+    pub fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         ensure!(rank.mini && rank.parts==1 && rank.shape.decode_rows<=64 && rank.shape.prefill_waves==1,"Mini BMS candidate geometry");
         rank.require_linked_programs(programs)?;
         Self::bind_formats_inner(programs,rank.serving_format()?,rank.swa_format,rank.shape.decode_rows)
     }
     fn bind_formats_inner(programs:&'a Programs<'a>,kv_format:GqaRowServingLayout,
         swa_format:GqaRowServingLayout,decode_rows:usize)->Result<Self> {
-        cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
+        cuteafd_loader_inkling2::families::inkling2::execution::validate_swa_format(swa_format)?;
         let load_128 = select_decode_capacity(decode_rows) == 128;
         let fir = [(HIDDEN, false), (KV_WIDTH, false), (KV_WIDTH, true)];
         let mut ops = Vec::new();

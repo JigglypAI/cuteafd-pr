@@ -15,7 +15,7 @@ use crate::shared::memory::device::Device;
 use crate::shared::speculation::{block_dspark::DsparkDrafter, dflash::{DflashConfig, DflashDrafter}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::{glm5::draft_representation::{flash_draft_capacity, GlmDraftRepresentation}};
+use cuteafd_loader_plan::{draft_representation::flash_draft_capacity, draft_representation::GlmDraftRepresentation};
 use cuteafd_core::GqaPlaneKvLayout;
 use std::path::PathBuf;
 
@@ -40,10 +40,10 @@ impl Loaded<'_> {
         Ok(match self {
             Self::Dflash(draft) => {
                 let ids = [draft.taps.buffer.device_id];
-                let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&ids)?;
+                let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&ids)?;
                 draft.allocation_receipts(devices, "draft")?.into_iter().filter(|r| {
                     let id = &r.allocation.id;
-                    r.allocation.location != cuteafd_loader::placement::planner::Location::HOST
+                    r.allocation.location != cuteafd_loader_placement::placement::planner::Location::HOST
                         && !["ring", "taps", "fused", "context", "workspace", "fp8_workspace"].iter()
                             .any(|skip| id.contains(skip))
                 }).map(|r| (r.allocation.id.clone(), CuteafdDeviceBuffer { ptr: r.address as *mut _,
@@ -90,7 +90,7 @@ fn installed_flash_drafters_push_byte_identical_to_mount_within_admitted_staging
     let (mut arms, mut skipped) = (0, 0);
     for repo in ["incoai/GLM-5.3-Flash-DFlash2", "RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"] {
         let snapshot = installed(repo)?;
-        let (root, _) = cuteafd_loader::push_load::namespace(&snapshot).context("drafter outside SparkNest")?;
+        let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot).context("drafter outside SparkNest")?;
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         let dspark = crate::shared::speculation::block_dspark::is_dspark(&snapshot)?;
         let capacity = flash_draft_capacity(&config, Some(4), 4)?;

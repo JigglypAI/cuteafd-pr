@@ -12,10 +12,10 @@ use std::{ffi::c_void, ops::Range, os::unix::fs::FileExt, path::PathBuf};
 use crate::shared::memory::Tag;
 
 /// The most bytes one step stages (one or more whole scale units).
-pub use cuteafd_loader::shared::dense_read::STEP_BYTES;
+pub use cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
 /// Preferred transform window; indivisible scale units still fit STEP_BYTES.
 pub const TRANSFORM_BYTES: usize = cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES;
-use cuteafd_loader::shared::dense_read::{MountLoad, ReadBatch, DEVICE_STAGING_OWNER, PINNED_FLOOR_BYTES};
+use cuteafd_loader_placement::{shared::dense_read::MountLoad, shared::dense_read::ReadBatch, shared::dense_read::DEVICE_STAGING_OWNER, shared::dense_read::PINNED_FLOOR_BYTES};
 
 /// Rows `rows` of a checkpoint tensor (rows of `row_bytes` at `base` in `path`),
 /// bytes `cols` of each, packed row by row.
@@ -31,7 +31,7 @@ pub struct Rect {
 
 impl Rect {
     /// Header-only source selection; never opens the tensor payload.
-    pub fn tensor(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &str,
+    pub fn tensor(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, name: &str,
         rows: Option<Range<usize>>, cols: Option<Range<usize>>) -> Result<Self> {
         let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name))
             .map_err(|_| anyhow::anyhow!("checkpoint lacks {name}"))?;
@@ -145,7 +145,7 @@ impl HostOperand {
 
     pub fn mount_with_checksums(
         &self,
-        checksums: Option<&cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>,
+        checksums: Option<&cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>,
     ) -> Result<()> {
         let cs = checksums
             .map(|idx| idx.lookup_required(&self.rect.path, self.rect.base))
@@ -591,7 +591,7 @@ impl Step {
                     let mut r = [0u8; 4096];
                     for (index, chunk) in staged[..bytes].chunks(b.len()).enumerate() {
                         for (j, word) in chunk.chunks_exact(4).enumerate() {
-                            let (bv, rv) = cuteafd_loader::families::ergo::residual_gate_factors(
+                            let (bv, rv) = cuteafd_loader_ergo::families::ergo::residual_gate_factors(
                                 f32::from_le_bytes(word.try_into()?));
                             b[j*4..j*4+4].copy_from_slice(&bv.to_le_bytes());
                             r[j*4..j*4+4].copy_from_slice(&rv.to_le_bytes());
@@ -778,7 +778,7 @@ impl Step {
                     })?;
                 }
                 Job::ALog { heads } => {
-                    cuteafd_loader::kda::narrow_a_log(&staged[..self.bytes()], heads)?;
+                    cuteafd_loader_placement::kda::narrow_a_log(&staged[..self.bytes()], heads)?;
                 }
                 Job::W8a16Pack { n, k, rule, packed, scale } => {
                     ensure!(n * k * 2 <= self.bytes() && packed.bytes >= n * k && scale.bytes >= n * k / 128 * 4,
@@ -815,7 +815,7 @@ impl Step {
                     let bytes = staged.get(at..at.checked_add(source.bytes()).context("scale-code source overflow")?)
                         .context("scale-code source outside staging")?;
                     let target = crate::shared::fp8_load_quant::ScaleCodeTarget {
-                        source: cuteafd_loader::formats::scale_codes::Rows { tensor: &source.name, bytes,
+                        source: cuteafd_loader_io::formats::scale_codes::Rows { tensor: &source.name, bytes,
                             rows: source.rows.len(), pitch: source.width(), columns: source.width(),
                             first_row: source.rows.start },
                         destination: dst, stored_rows, start_row,
@@ -867,7 +867,7 @@ pub fn residual_gate_bytes(bytes: &[u8], temperature: f32) -> Result<(Vec<u8>, V
         "invalid residual gate parameters");
     let gate = bytes.chunks_exact(2).map(|b|
         f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect::<Vec<_>>();
-    let coefficients = cuteafd_loader::families::muse_spark::reference::residual_gate_coefficients(&gate, temperature);
+    let coefficients = cuteafd_loader_muse_spark::families::muse_spark::reference::residual_gate_coefficients(&gate, temperature);
     Ok((coefficients.iter().flat_map(|(a, _)| a.to_le_bytes()).collect(),
         coefficients.iter().flat_map(|(_, b)| b.to_le_bytes()).collect()))
 }
@@ -1128,7 +1128,7 @@ pub struct DenseLoad<'a> {
     library: &'a NativeLibrary,
     mount: std::cell::RefCell<Option<Mount<'a>>>,
     admitted: std::cell::Cell<Option<MountLoad>>,
-    dense_checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+    dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
     pub sink: Option<DenseSink>,
 }
 
@@ -1141,13 +1141,13 @@ impl<'a> DenseLoad<'a> {
     }
     /// Bind native EXLR8 v4 `dense/` BF16 block `xxh64` checksums from `checkpoint`
     /// so every streamed `dense/` BF16 matrix is verified inline before upload/publication.
-    pub fn with_dense_checksums(mut self, checkpoint: &cuteafd_loader::plan::Checkpoint) -> Result<Self> {
+    pub fn with_dense_checksums(mut self, checkpoint: &cuteafd_loader_placement::plan::Checkpoint) -> Result<Self> {
         ensure!(self.mount.borrow().is_none(), "dense checksums must be bound before loading");
         self.dense_checksums = checkpoint.dense_checksum_index()?;
         Ok(self)
     }
     pub fn has_dense_checksums(&self) -> bool { self.dense_checksums.is_some() }
-    pub fn dense_checksums(&self) -> Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>> {
+    pub fn dense_checksums(&self) -> Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>> {
         self.dense_checksums.clone()
     }
     pub fn admit_mount(&self, receipt: MountLoad) -> Result<()> {
@@ -1266,7 +1266,7 @@ pub struct Mount<'a> {
     /// The whole rows of the last partial-width or enclosing-block read.
     rows: Option<(Rect, MountSource)>,
     /// Optional native EXLR8 v4 dense BF16 block `xxh64` checksum index.
-    checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+    checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
     /// Gathering scratch must retire on its owning GPU, even if the mount
     /// runner is released or unwound with another device current.
     scratch: std::collections::HashMap<i32, crate::shared::memory::device::DeviceOwner<'a, Option<crate::shared::memory::DeviceAllocation<'a>>>>,
@@ -1279,7 +1279,7 @@ impl<'a> Mount<'a> {
 
     pub fn new_with_checksums(
         library: &'a NativeLibrary,
-        checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+        checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
     ) -> Result<Self> {
         Ok(Self { library, kernels: None, staging: None, open_file: None, rows: None, checksums, scratch: Default::default() })
     }
@@ -1335,9 +1335,9 @@ impl<'a> Mount<'a> {
         buffer: CuteafdDeviceBuffer,
         rect: &Rect,
         at: usize,
-        cs: &cuteafd_loader::plan::exlr8::v4::DenseBlockChecksums,
+        cs: &cuteafd_loader_placement::plan::exlr8::v4::DenseBlockChecksums,
     ) -> Result<()> {
-        use cuteafd_loader::plan::exlr8::v4::DENSE_BLOCK_ROWS;
+        use cuteafd_loader_placement::plan::exlr8::v4::DENSE_BLOCK_ROWS;
         ensure!(
             rect.row_bytes == cs.row_bytes
                 && !rect.rows.is_empty()

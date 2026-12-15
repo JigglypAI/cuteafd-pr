@@ -1,9 +1,9 @@
 //! `cuteafd plan`: inspect a checkpoint and report what this build can serve.
 use anyhow::{Context, Result};
-use cuteafd_loader::plan::{budget_bytes, render, ExpertPlacement, PlanError, PlanOptions};
+use cuteafd_loader_plan::{plan::budget_bytes, plan::render, plan::ExpertPlacement, plan::PlanError, plan::PlanOptions};
 #[cfg(test)]
 use cuteafd_loader::plan::testing::plan;
-use cuteafd_loader::{default_hf_home, resolve_snapshot_at_revision};
+use cuteafd_loader_io::{default_hf_home, resolve_snapshot_at_revision};
 use std::path::PathBuf;
 
 use crate::cli::PlanArgs;
@@ -26,7 +26,7 @@ fn clamp_qwen4_moe_mtp_depth(depth: usize) -> usize {
 /// CUDA-reported total (`placement::inventory::PRO_TOTAL_BYTES`), what the
 /// runtime's own sample sees.
 fn coordinator_bytes(args: &PlanArgs) -> u64 {
-    args.memory.policy().gpu_cap.unwrap_or(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)
+    args.memory.policy().gpu_cap.unwrap_or(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)
 }
 
 /// The planning options `args` name, validated before any checkpoint is read.
@@ -38,7 +38,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
     let mapped_scale_preload_bytes =
-        cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
+        cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
     if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
         && args.engram_warm
     {
@@ -52,7 +52,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     {
         return Err(PlanError::InvalidOption {
             option: "--mapped-scale-preload-gib",
-            reason: cuteafd_loader::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
+            reason: cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
                 preload_cap_bytes: mapped_scale_preload_bytes,
             }
             .to_string(),
@@ -69,7 +69,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         mapped_scale_host_budget_bytes: None,
         draft_ownership: None,
         qwen_auto_mtp: false,
-        attention_placement: cuteafd_loader::placement::attention::parse(&args.attention_placement)
+        attention_placement: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
             .map_err(|reason| PlanError::InvalidOption { option: "--attention-placement", reason })?,
         vision: args.vision,
         audio: args.audio,
@@ -81,9 +81,9 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
             if !(1..=2).contains(&args.rtx) {
                 return Err(PlanError::InvalidOption { option: "--rtx", reason: "1 or 2 coordinator GPUs".into() });
             }
-            Ok(cuteafd_loader::plan::layout::LayoutOptions {
+            Ok(cuteafd_loader_plan::plan::layout::LayoutOptions {
                 #[cfg(test)]
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                 host_cache_bytes: match args.host_cache_bytes {
                     crate::shared::prefix::HostBudget::Auto => None,
                     crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
@@ -105,7 +105,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 ergo_kv: args.kv.ergo,
                 mla_kv: args.kv.mla,
                 ernie_mla_kv: args.kv.ernie_mla,
-                qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
+                qwen_representation: cuteafd_loader_qwen4::families::qwen4::resident::Qwen4Representation {
                     fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
                 qwen_attention_plan_rows: args.attention_plan_rows,
                 vision_replicas: args.vision_replicas as usize,
@@ -123,7 +123,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 exlr8_prefill_activations: args.exlr8_prefill_activations.unwrap_or_default(),
                 exlr8_prefill_pin: args.exlr8_prefill_activations,
                 prefill_span_rows: (args.prefill_span_rows > 0).then_some(args.prefill_span_rows),
-                glmf_representation: cuteafd_loader::families::glm5_flash::resident::GlmfRepresentation {
+                glmf_representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation {
                     kda_fp8: args.kda_fp8 != crate::families::glm5_flash::fp8::KdaFp8::Off,
                     head: args.head_format, ..Default::default() },
                 glmf_kda_state: args.kda_state.into(),
@@ -180,7 +180,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
-                glmf_draft_representation: cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::from_fp8_option(
+                glmf_draft_representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(
                     args.draft_fp8),
                 glmf_draft_fp8_mode: args.draft_linear.unwrap_or_default().code() as u8,
                 glm5_attention_plan_rows: args.attention_plan_rows,
@@ -196,7 +196,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         if args.memory.spark_memory_cap.is_none() {
             let invalid = |error: anyhow::Error| PlanError::InvalidOption {
                 option: "Spark memory inventory", reason: error.to_string() };
-            use cuteafd_loader::serving_capacity::spark_memory;
+            use cuteafd_loader_placement::serving_capacity::spark_memory;
             let expert_ranks = args.spark_ranks.unwrap_or(usize::MAX);
             let mut parts = if let Some(samples) = &args.spark_memory_samples {
                 // Ranks past the requested expert world host media only: no
@@ -256,13 +256,12 @@ fn setting<T: serde::Serialize>(value: cuteafd_core::launch_settings::Resolved<T
 /// Mini BMS pre-restart settings-only guard uses the same typed option
 /// and manifest checks as the full admission and actual serving startup.
 fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
-    use cuteafd_loader::families::{inkling2::{bms_admission::CandidateAdmission,bms_plan},
-        inkling2_mini::{admission::require_bms_options,Inkling2MiniConfig}};
-    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape,PrefillOverrides};
-    use cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI;
-    use cuteafd_loader::placement::planner::PrefillShape;
+    use cuteafd_loader_inkling2::{families::inkling2::bms_admission::CandidateAdmission, families::inkling2::bms_plan, families::inkling2_mini::admission::require_bms_options, families::inkling2_mini::Inkling2MiniConfig};
+    use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_inkling2::plan::families::inkling2_mini::INKLING2_MINI;
+    use cuteafd_loader_placement::placement::planner::PrefillShape;
     if args.kv.inkling.bms_layout().is_none() { return Ok(()); }
-    let prefill=prefill_shape(0,cuteafd_loader::plan::Family::prefill_limits(&INKLING2_MINI),
+    let prefill=prefill_shape(0,cuteafd_loader_plan::plan::Family::prefill_limits(&INKLING2_MINI),
         PrefillOverrides {unit_rows:(args.prefill_rows!=0).then_some(args.prefill_rows),
             waves:(args.prefill_waves!=0).then_some(args.prefill_waves), ..Default::default()})?;
     let prefill=PrefillShape {rows:prefill.unit_rows,waves:prefill.waves};
@@ -279,7 +278,7 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
         bms_plan::shape(args.concurrency.max(1),args.context_tokens.filter(|&v|v>0).unwrap_or(cfg.text.max_position as u64),
             rows,prefill,0,1)?)?;
     let path=args.workspace_manifest.as_deref().unwrap_or_else(||std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
-    let manifest:serde_json::Value=cuteafd_loader::read_json_file(path)
+    let manifest:serde_json::Value=cuteafd_loader_io::read_json_file(path)
         .with_context(||format!("Mini BMS requires the pinned role manifest {}",path.display()))?;
     bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
 }
@@ -301,7 +300,7 @@ fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft:
     let name = match family { "glm5_flash" => "GLM Flash", "mistral_large4" => "Mistral Large 4", _ => "GLM 5.3" };
     let draft = draft.filter(|&draft| draft != MlaKvLayout::Fp8);
     if record == MlaKvLayout::Fp8 && draft.is_none() { return Ok(()); }
-    anyhow::ensure!(record == MlaKvLayout::Fp8 || !cuteafd_loader::plan::exlr8::recognizes(snapshot)?,
+    anyhow::ensure!(record == MlaKvLayout::Fp8 || !cuteafd_loader_placement::plan::exlr8::recognizes(snapshot)?,
         "EXLR8 {name} stores fp8 latent records, not {record}");
     let path = manifest.unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let bytes = std::fs::read(path).with_context(|| format!("{name} {} records need their programs: reading {}",
@@ -323,7 +322,7 @@ fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft:
 
 /// What a Kimi launch with an integer target or active MLA drafter record needs before any service
 /// is stopped: actual drafter config/ring compatibility, a qualified setup (shared contract in
-/// `cuteafd_loader::families::kimi_k3::records`) and, when `check_manifest` is true, the complete
+/// `cuteafd_loader_kimi_k3::families::kimi_k3::records`) and, when `check_manifest` is true, the complete
 /// set of installed Kimi integer programs.
 ///
 /// When the final resolved drafter is `off`, any supported `DRAFT_KV_CACHE` (including `i8`) is
@@ -332,9 +331,7 @@ fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft:
 fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config: &serde_json::Value,
     check_manifest: bool) -> Result<()> {
     use cuteafd_core::{resolve_active_mla_draft_kv, ResolvedMlaDrafter};
-    use cuteafd_loader::families::kimi_k3::records::{
-        DraftKv, IntegerKvSetup, KvFormats, resolve_draft_kv_from_snapshot,
-    };
+    use cuteafd_loader_kimi_k3::{families::kimi_k3::records::DraftKv, families::kimi_k3::records::IntegerKvSetup, families::kimi_k3::records::KvFormats, families::kimi_k3::records::resolve_draft_kv_from_snapshot};
     let draft = if args.speculator == "off" {
         resolve_active_mla_draft_kv("Kimi", args.kv.kimi_mla_draft, ResolvedMlaDrafter::Absent)?;
         DraftKv::Absent
@@ -355,17 +352,17 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
     };
     let formats = KvFormats::new(args.kv.mla, draft)?;
     if !formats.is_integer() { return Ok(()); }
-    let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(family_config)?;
+    let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(family_config)?;
     let is_k31 = cfg.dsa.is_some();
-    let requested_attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    let requested_attention = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?;
-    let attention = cuteafd_loader::families::kimi_k3::resolve_attention(requested_attention, args.rtx);
+    let attention = cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(requested_attention, args.rtx);
     // Surface the named integer DECODE_ROWS cap before generic concurrency-demand checks.
     let decode_rows = match args.decode_rows.as_option() {
         Some(rows) if rows > 64 => usize::try_from(rows)?,
-        requested => usize::try_from(cuteafd_loader::plan::resolve_decode_rows(
+        requested => usize::try_from(cuteafd_loader_plan::plan::resolve_decode_rows(
             "kimi_k3",
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested,
                 concurrency: args.concurrency,
                 decode_lanes: 1,
@@ -378,7 +375,7 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
         true
     } else {
         let view = args.attention.select_with_manifest(snapshot, args.exlr8_manifest.as_deref())?;
-        cuteafd_loader::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?
+        cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?
     };
     formats.require_qualified_setup(IntegerKvSetup {
         is_k31,
@@ -418,29 +415,29 @@ fn check_hy4_flash_record(
         matches!(gpus, 1 | 2),
         "Hy4-flash needs one or two coordinator GPUs, not {gpus}"
     );
-    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
-    let attention = cuteafd_loader::placement::families::hy4_flash::HY4_FLASH
+    let attention = cuteafd_loader_hy4::placement::families::hy4_flash::HY4_FLASH
         .check_attention(requested, gpus, gpus == 2)
         .map_err(|error| anyhow::anyhow!("Hy4-flash attention placement refused: {error}"))?;
     let dfly2 = args.speculator == "dfly2";
     if dfly2 {
         anyhow::ensure!(
-            cuteafd_loader::families::hy4_flash::Hy4DflyConfig::bundled(checkpoint_config),
+            cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::bundled(checkpoint_config),
             "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config"
         );
-        let text = cuteafd_loader::families::hy4_flash::Hy4FlashConfig::from_hf(checkpoint_config)
+        let text = cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig::from_hf(checkpoint_config)
             .context("Hy4-flash SPECULATOR=dfly2 requires a valid target config in the selected view")?;
-        let dfly = cuteafd_loader::families::hy4_flash::Hy4DflyConfig::from_hf(
+        let dfly = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(
             checkpoint_config,
             &text,
         )?
         .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
         dfly.validate_serving(checkpoint_config, &text)?;
     }
-    cuteafd_loader::plan::resolve_decode_rows(
+    cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4_flash",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: args.concurrency,
             decode_lanes: 1,
@@ -465,7 +462,7 @@ fn check_hy4_flash_record(
         return Ok(());
     }
     formats.check_attention_placement(gpus, attention)?;
-    if gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Layers {
+    if gpus == 2 && attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers {
         use cuteafd_core::PhysicalKvLayout;
         anyhow::bail!(
             "hy4_flash 2-GPU integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) does not support \
@@ -475,19 +472,19 @@ fn check_hy4_flash_record(
         );
     }
     formats.check_tp2_dflash(gpus, dfly2, tp2_dflash)?;
-    let context_split = gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Context;
-    let scope = cuteafd_loader::families::hy4_records::RecordScope {
+    let context_split = gpus == 2 && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
+    let scope = cuteafd_loader_hy4::families::hy4_records::RecordScope {
         gpus,
         context_split,
         draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
     };
-    let programs = cuteafd_loader::families::hy4_flash::records::record_programs(formats, scope);
+    let programs = cuteafd_loader_hy4::families::hy4_flash::records::record_programs(formats, scope);
     let default_manifest = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
     let manifest = args
         .workspace_manifest
         .as_deref()
         .or_else(|| default_manifest.is_file().then_some(default_manifest));
-    cuteafd_loader::families::hy4_records::require_installed("Hy4-flash", manifest, &programs)
+    cuteafd_loader_hy4::families::hy4_records::require_installed("Hy4-flash", manifest, &programs)
         .with_context(|| format!("Hy4-flash {}/{} records need their programs", formats.dsa, formats.swa))?;
     Ok(())
 }
@@ -509,31 +506,31 @@ fn check_hy4_record(
         matches!(gpus, 1 | 2),
         "Hy4 needs one or two coordinator GPUs, not {gpus}"
     );
-    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
-    let attention = cuteafd_loader::placement::families::hy4::HY4
+    let attention = cuteafd_loader_hy4::placement::families::hy4::HY4
         .check_attention(requested, gpus, gpus == 2)
         .map_err(|error| anyhow::anyhow!("Hy4 attention placement refused: {error}"))?;
     let dfly2 = args.speculator == "dfly2";
     if dfly2 {
         anyhow::ensure!(
-            cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(checkpoint_config),
+            cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::bundled(checkpoint_config),
             "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config"
         );
-        let text = cuteafd_loader::families::hy4::Hy4Config::from_hf(checkpoint_config)
+        let text = cuteafd_loader_hy4::families::hy4::Hy4Config::from_hf(checkpoint_config)
             .context("Hy4 SPECULATOR=dfly2 requires a valid target config in the selected view")?;
-        let dfly = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
+        let dfly = cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::from_hf(
             checkpoint_config,
             "Hy4",
             text.layers,
             text.vocab_size,
         )?
         .context("Hy4 SPECULATOR=dfly2 requires a bundled DFly2 config")?;
-        cuteafd_loader::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
+        cuteafd_loader_hy4::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
     }
-    cuteafd_loader::plan::resolve_decode_rows(
+    cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: args.concurrency,
             decode_lanes: 1,
@@ -557,14 +554,14 @@ fn check_hy4_record(
     if record.int().is_none() {
         return Ok(());
     }
-    cuteafd_loader::families::hy4::admission::validate_kv_launch(
+    cuteafd_loader_hy4::families::hy4::admission::validate_kv_launch(
         record, gpus, attention, dfly2, tp2_dflash,
     )
     .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
-    let context_split = gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Context;
-    let records = cuteafd_loader::families::hy4::records::record_programs(
+    let context_split = gpus == 2 && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
+    let records = cuteafd_loader_hy4::families::hy4::records::record_programs(
         record,
-        cuteafd_loader::families::hy4_records::RecordScope {
+        cuteafd_loader_hy4::families::hy4_records::RecordScope {
             gpus,
             context_split,
             draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
@@ -575,7 +572,7 @@ fn check_hy4_record(
         .workspace_manifest
         .as_deref()
         .or_else(|| default_manifest.is_file().then_some(default_manifest));
-    cuteafd_loader::families::hy4_records::require_installed("Hy4", manifest, &records)
+    cuteafd_loader_hy4::families::hy4_records::require_installed("Hy4", manifest, &records)
         .with_context(|| format!("Hy4 {record} records need their programs"))?;
     Ok(())
 }
@@ -656,7 +653,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     }
     if family == "hy4_flash" {
         use cuteafd_core::PhysicalKvLayout as _;
-        let default = cuteafd_loader::families::hy4_flash::records::DEFAULT_KV;
+        let default = cuteafd_loader_hy4::families::hy4_flash::records::DEFAULT_KV;
         if args.kv.hy4_flash.dsa != default.dsa {
             resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.hy4_flash.dsa.label()), None, "", "")));
         }
@@ -755,7 +752,7 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
     } else { args.spark_memory_samples.as_deref()
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_else(|| serde_json::json!({"source": if configured_spark_hosts(cfg).is_empty() || configured_spark_hosts(cfg).iter().any(|host| host.starts_with("REPLACE-ME")) { "simulated canonical inventory" } else { "checked-in per-host idle MemAvailable inventory" },
-            "inventory": serde_json::from_str::<serde_json::Value>(cuteafd_loader::serving_capacity::spark_memory::INVENTORY).expect("inventory")})) };
+            "inventory": serde_json::from_str::<serde_json::Value>(cuteafd_loader_placement::serving_capacity::spark_memory::INVENTORY).expect("inventory")})) };
     if value.get("family").and_then(serde_json::Value::as_str) == Some("glm5_flash") {
         let report = value.get("report").unwrap_or(&value);
         let sparks = report.get("spark_expert_world").and_then(serde_json::Value::as_u64)
@@ -797,11 +794,11 @@ fn settings_only_output(
     output["default_drafter"] = serde_json::json!(match (family, args.kimi_k3_target) {
         ("kimi_k3", true) => cuteafd_core::launch_settings::KIMI_K3_DFLASH2,
         ("kimi_k3", false) => cuteafd_core::launch_settings::KIMI_K31_DSPARK,
-        ("qwen4_moe", _) => cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID,
+        ("qwen4_moe", _) => cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID,
         _ => GLMF_DEFAULT_DRAFTER });
     if family == "qwen4_moe" {
         output["default_drafter_revision"] = serde_json::json!(
-            cuteafd_loader::families::qwen4::draft_prefix::REVISION
+            cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION
         );
     }
     if family == "kimi_k3" {
@@ -949,7 +946,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 /// [`resolve_kv_config`] resolves the launch's KV cache keys for the detected family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanKv {
-    pub(crate) lfm3: cuteafd_loader::families::lfm3::cache::KvFormats,
+    pub(crate) lfm3: cuteafd_loader_lfm3::families::lfm3::cache::KvFormats,
     pub(crate) mla: cuteafd_core::MlaKvLayout,
     pub(crate) ernie_mla: cuteafd_core::MlaKvLayout,
     pub(crate) ernie_draft: cuteafd_core::DsparkRingKvLayout,
@@ -960,21 +957,21 @@ pub(crate) struct PlanKv {
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
-    pub(crate) hy4_flash: cuteafd_loader::families::hy4_flash::records::KvFormats,
-    pub(crate) step5: cuteafd_loader::serving_capacity::step5::Step5KvFormats,
+    pub(crate) hy4_flash: cuteafd_loader_hy4::families::hy4_flash::records::KvFormats,
+    pub(crate) step5: cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats,
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
-    pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
-    pub(crate) ergo: cuteafd_loader::families::ergo::cache::ErgoKvFormats,
+    pub(crate) muse: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats,
+    pub(crate) ergo: cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats,
     pub(crate) ergo_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo_draft: cuteafd_core::WindowedPlaneKvLayout,
-    pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
+    pub(crate) mimo: cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats,
 }
 
 impl Default for PlanKv {
     fn default() -> Self {
-        let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
+        let layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
         Self { lfm3: Default::default(), mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, ernie_draft: layout.ernie_draft_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
@@ -984,7 +981,7 @@ impl Default for PlanKv {
             ergo_draft: layout.ergo_draft_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo_draft: layout.mimo_draft_kv,
-            mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
+            mimo: cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
 }
 
@@ -1099,7 +1096,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
     let qwen4_moe_public_i4mr = family == "qwen4_moe"
-        && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+        && cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
             effective_rtx,
             effective_sparks,
             cuteafd_core::GqaRowServingLayout::I4mr,
@@ -1130,7 +1127,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         cfg.get("ATTENTION_PLACEMENT").filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| args.attention_placement.clone())
     };
     cuteafd_core::spark_reply::requested().require_family(family).map_err(anyhow::Error::msg)?;
-    cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+    cuteafd_core::spark_reply::requested_transform().unwrap_or_default().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     let kv = &mut args.kv;
     (|| -> Result<()> {
         match family {
@@ -1143,7 +1140,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve_with_bms))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
-            "ernie55_flash" => kv.ernie_mla = cuteafd_loader::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
+            "ernie55_flash" => kv.ernie_mla = cuteafd_loader_ernie55_flash::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
             // integer records (`i8`, `i8:i8`, `i4`, `i4:i8`) when their lane serving switch is on.
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
@@ -1158,24 +1155,24 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
                 } else {
-                    cuteafd_loader::families::hy4_flash::records::KvFormats {
+                    cuteafd_loader_hy4::families::hy4_flash::records::KvFormats {
                         dsa: cuteafd_core::MlaKvLayout::Fp8,
                         swa: cuteafd_core::MlaKvLayout::Fp8,
                     }
                 };
-                let formats = cuteafd_loader::families::hy4_flash::records::KvFormats::resolve(
+                let formats = cuteafd_loader_hy4::families::hy4_flash::records::KvFormats::resolve(
                     set.mla_with_bms(default_formats.dsa)?,
                     set.swa.unwrap_or(default_formats.swa.format().content),
                     set.swa.is_none(),
                     serving.hy4_flash,
                 )?;
-                if let Some(attention) = cuteafd_loader::placement::attention::parse(&effective_attention)
+                if let Some(attention) = cuteafd_loader_placement::placement::attention::parse(&effective_attention)
                     .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT={effective_attention}: {reason}"))? {
                     formats.check_attention_placement(effective_rtx, attention)?;
                 }
                 kv.hy4_flash = formats;
             }
-            "lfm3" => kv.lfm3 = cuteafd_loader::families::lfm3::cache::KvFormats::resolve(set.gqa, set.swa)?,
+            "lfm3" => kv.lfm3 = cuteafd_loader_lfm3::families::lfm3::cache::KvFormats::resolve(set.gqa, set.swa)?,
             "qwen4" | "qwen4_moe" => {
                 kv.qwen = if qwen4_moe_public_i4mr {
                     cuteafd_core::GqaRowServingLayout::I4mr
@@ -1192,15 +1189,15 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             "minimax_m3" => kv.minimax = set.gqa.map(cuteafd_ffi::minimax_m3::KvLayout::resolve).transpose()?.unwrap_or(kv.minimax),
             "step5" => {
-                kv.step5 = cuteafd_loader::serving_capacity::step5::Step5KvFormats::resolve(
+                kv.step5 = cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats::resolve(
                     kv.step5, set.gqa, set.swa)?;
             }
             "muse_spark" => {
-                kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
+                kv.muse = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
             }
             "ergo" => {
-                kv.ergo = cuteafd_loader::families::ergo::cache::ErgoKvFormats::resolve(
+                kv.ergo = cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats::resolve(
                     kv.ergo, set.gqa, set.swa)?;
             }
             "inkling2" | "inkling2_mini" => {
@@ -1208,12 +1205,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms(format)
                 } else { cuteafd_core::GqaRowServingLayout::resolve(format) }).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
-                    kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
+                    kv.inkling_swa = cuteafd_loader_inkling2::families::inkling2::execution::swa_layout(precision)?;
                 }
             }
             "mimo_v2" => {
                 let full = set.mimo_full(kv.mimo.full)?;
-                kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
+                kv.mimo = cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats {
                     full,
                     sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
                 };
@@ -1339,11 +1336,11 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         "private dSpark qualification bundle is valid only for ERNIE");
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
-        anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
-            && matches!(args.audio, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off),
+        anyhow::ensure!(matches!(args.vision, cuteafd_loader_plan::plan::MediaMode::Auto | cuteafd_loader_plan::plan::MediaMode::Off)
+            && matches!(args.audio, cuteafd_loader_plan::plan::MediaMode::Auto | cuteafd_loader_plan::plan::MediaMode::Off),
             "ERNIE has no media execution owner");
-        args.vision = cuteafd_loader::plan::MediaMode::Off;
-        args.audio = cuteafd_loader::plan::MediaMode::Off;
+        args.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        args.audio = cuteafd_loader_plan::plan::MediaMode::Off;
         anyhow::ensure!(args.drafter_snapshot.is_none() && get("SPECULATOR_MODEL_ID").is_none()
             && get("SPECULATOR_MODEL_REVISION").is_none(), "ERNIE uses only its bundled dSpark");
         if !args.explicit_settings.contains("prefill_span_rows") {
@@ -1404,11 +1401,11 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
 }
 
 fn resolve_v41_audio(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    use cuteafd_loader::plan::MediaMode;
+    use cuteafd_loader_plan::plan::MediaMode;
     let configured = cfg.get("AUDIO").is_some_and(|value| !value.is_empty());
     let requested = (configured || args.explicit_settings.contains("audio") || args.audio != MediaMode::Auto)
         .then_some(args.audio);
-    args.audio = cuteafd_loader::plan::v41_audio(requested)?;
+    args.audio = cuteafd_loader_plan::plan::v41_audio(requested)?;
     Ok(())
 }
 
@@ -1431,11 +1428,11 @@ fn resolve_expert_usage(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<St
     Ok(())
 }
 
-fn resolve_mimo_drafter(layout: &mut cuteafd_loader::plan::layout::LayoutOptions, speculator: &str) {
+fn resolve_mimo_drafter(layout: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, speculator: &str) {
     layout.mimo_drafter_disabled = speculator != "dflash2";
 }
 
-fn v41_layout(layout: &mut cuteafd_loader::plan::layout::LayoutOptions, args: &PlanArgs) {
+fn v41_layout(layout: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, args: &PlanArgs) {
     // Absent: the loader sizes the arena with serving's `MarkRule` once dSpark is resolved.
     layout.prefix_slots = args.prefix_slots;
     // Workers must cover both prefill and the 256-row replay bucket.
@@ -1484,7 +1481,7 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
     let enabled = if family == "kimi_k3" && args.speculator == "dflash2" {
         let requested = args.tp2_dflash.or_else(|| cfg.get("TP2_DFLASH").filter(|v| !v.is_empty()).map(|v| v == "on"));
         match &args.drafter_snapshot {
-            Some(snapshot) => cuteafd_loader::families::kimi_k3::draft::resolve_context_split(snapshot, requested, default_on)?,
+            Some(snapshot) => cuteafd_loader_kimi_k3::families::kimi_k3::draft::resolve_context_split(snapshot, requested, default_on)?,
             None => args.tp2_dflash.unwrap_or(configured),
         }
     } else { args.tp2_dflash.unwrap_or(configured) };
@@ -1519,7 +1516,7 @@ fn validate_glmf_precision(args: &PlanArgs, family: &str) -> Result<(), PlanErro
 
 #[cfg(test)]
 pub(crate) fn run_plan(mut args: PlanArgs) -> Result<()> {
-    args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
+    args.test_host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
     run_plan_with_host(args)
 }
 
@@ -1564,7 +1561,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             Ok(resolved) => resolved,
             // A stale main ref: describe the only snapshot present (serving still refuses it).
             Err(error) if args.revision.is_none() => {
-                let snapshots = cuteafd_loader::model_cache_dir(&hf_home, &args.model).join("snapshots");
+                let snapshots = cuteafd_loader_io::model_cache_dir(&hf_home, &args.model).join("snapshots");
                 let present: Vec<PathBuf> = std::fs::read_dir(&snapshots).map(|entries| {
                     entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()
                 }).unwrap_or_default();
@@ -1591,7 +1588,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let legacy_exlr8 = view.as_ref().map(|view| view.is_legacy_exlr8()).transpose()?.unwrap_or(false);
     let mut family_config = match &view {
         Some(view) => view.config()?,
-        None => cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
+        None => cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
     };
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {
@@ -1599,16 +1596,16 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     } else if args.resolve_settings_only && family_config["model_type"].as_str().is_some_and(|v| v.starts_with("mimo")) {
         "mimo_v2"
     } else if legacy_exlr8 {
-        cuteafd_loader::plan::exlr8::architecture(&family_config)?
+        cuteafd_loader_placement::plan::exlr8::architecture(&family_config)?
     } else {
-        let checkpoint = cuteafd_loader::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
             config: family_config.clone(), quantize_config: None, weight_map: Default::default(),
             tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
-        cuteafd_loader::plan::family::detect(&checkpoint).map_or("", |family| family.id())
+        cuteafd_loader::plan::family_registry::detect(&checkpoint).map_or("", |family| family.id())
     };
     resolve_family_config(&mut args, family, &cfg)?;
     if family == "qwen3_5" && args.kv.dense_qwen == cuteafd_core::GqaRowServingLayout::I4mr {
-        let qwen_cfg = cuteafd_loader::families::qwen3_5::Qwen35Config::from_hf(&family_config)?;
+        let qwen_cfg = cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config::from_hf(&family_config)?;
         let effective_rtx = if args.explicit_settings.contains("rtx") {
             args.rtx
         } else {
@@ -1617,9 +1614,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 .unwrap_or(args.rtx)
         };
         let has_sparks = args.spark_ranks.is_some_and(|n| n > 0)
-            || matches!(args.vision, cuteafd_loader::plan::MediaMode::Spark(_));
+            || matches!(args.vision, cuteafd_loader_plan::plan::MediaMode::Spark(_));
         if has_sparks
-            || !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+            || !cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(
                 &qwen_cfg, args.kv.dense_qwen, effective_rtx,
             )
         {
@@ -1635,7 +1632,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
         if args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
             let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
-            if !cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+            if !cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 effective_rtx, effective_sparks, args.kv.qwen,
             ) {
                 cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv.qwen, None)?;
@@ -1662,7 +1659,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         )?;
     }
     if args.resolve_settings_only && matches!(family, "hy4_flash" | "hy4") {
-        family_config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+        family_config = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(
             &snapshot,
             args.attention.core_view,
         )?;
@@ -1707,14 +1704,14 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                     (None, Some("on")) => true,
                     (None, Some(_)) => anyhow::bail!("TP2_DFLASH must be on or off"),
                 };
-                cuteafd_loader::placement::families::glm5::check_ml4_drafter(&snapshot, tp2, record)
+                cuteafd_loader_glm5::placement::families::glm5::check_ml4_drafter(&snapshot, tp2, record)
                     .with_context(|| format!("Mistral Large 4 {record} drafter records"))?;
             }
             if family == "glm5" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
                 // The launcher's early check passes the launch's core view.
                 let view = args.attention.select(&snapshot)?;
-                let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
-                cuteafd_loader::families::glm5::core::check_view_record_writer(&cfg.with_kv_cache(args.kv.mla), &view)?;
+                let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
+                cuteafd_loader_glm5::families::glm5::core::check_view_record_writer(&cfg.with_kv_cache(args.kv.mla), &view)?;
             }
         }
         if family == "kimi_k3" { check_kimi_record(&args, &snapshot, &family_config, true)?; }
@@ -1735,7 +1732,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
-    if view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original && legacy_exlr8 {
+    if view.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original && legacy_exlr8 {
         if args.spark_range {
             return Err(PlanError::InvalidOption { option: "--spark-range", reason:
                 "EXLR8 range geometry requires its native manifest planner".into() }.into());
@@ -1743,13 +1740,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         anyhow::ensure!(!(args.files || args.fetch || args.role.is_some()),
             "EXLR8 file manifests and fetching are not supported");
         if args.layout {
-            use cuteafd_loader::plan::deployment::{AdmissionArgs, DeploymentOptions, DeploymentSpec};
+            use cuteafd_loader_plan::{plan::deployment::AdmissionArgs, plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec};
             let cfg = launch_config(args.config.as_deref())?;
-            let family = cuteafd_loader::plan::exlr8::architecture(&view.config()?)?;
+            let family = cuteafd_loader_placement::plan::exlr8::architecture(&view.config()?)?;
             let mut native_options = options.clone();
             resolve_exlr8_draft(&mut args, &snapshot, family, &cfg, &mut native_options)?;
             native_options.placement = ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks));
-            let native = cuteafd_loader::plan::exlr8::native_plan(&snapshot,
+            let native = cuteafd_loader::plan::exlr8_dispatch::native_plan(&snapshot,
                 args.exlr8_manifest.as_deref().context("EXLR8 native layout requires --exlr8-manifest up1|bit325")?,
                 &native_options, &args.speculator)?;
             if args.deployment {
@@ -1764,7 +1761,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             }
             return Ok(());
         }
-        let report = cuteafd_loader::plan::exlr8::inspect(&snapshot,
+        let report = cuteafd_loader_placement::plan::exlr8::inspect(&snapshot,
             args.exlr8_manifest.as_deref().unwrap_or("bit325"),
             args.spark_ranks.unwrap_or(args.available_sparks), args.rtx,
             &options.spark_capacities(args.spark_ranks.unwrap_or(args.available_sparks)), options.coordinator_budget_bytes)?;
@@ -1778,18 +1775,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     anyhow::ensure!(args.exlr8_prefill_activations.is_none(),
         "--exlr8-prefill-activations requires an EXLR8 checkpoint");
     let role_inventory = args.files || args.fetch || args.role.is_some();
-    let input = if role_inventory { None } else { Some(cuteafd_loader::plan::PlanInput::open_view(&view)?) };
+    let input = if role_inventory { None } else { Some(cuteafd_loader::plan::open_view(&view)?) };
     let inventory;
     let checkpoint = if let Some(input) = &input { input.checkpoint() } else {
-        inventory = cuteafd_loader::plan::Checkpoint::inventory_view(&view)?;
+        inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&view)?;
         &inventory
     };
-    let family = cuteafd_loader::plan::family::detect(checkpoint).map_or("", |family| family.id());
+    let family = cuteafd_loader::plan::family_registry::detect(checkpoint).map_or("", |family| family.id());
     args.attention.validate_view(&view)?;
     let mut precision = args.clone();
     if family == "glm5_flash" {
-        let cfg = cuteafd_loader::families::glm5_flash::GlmNextConfig::from_hf(&checkpoint.config)?;
-        let core = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+        let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&checkpoint.config)?;
+        let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         precision.head_format = args.head_format.resolve(core.get_weight("lm_head").is_some(), args.rtx);
     }
     validate_glmf_precision(&precision, family)?;
@@ -1798,12 +1795,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     options.qwen_auto_mtp = family == "qwen4" && args.speculator == "auto";
     let tp2_dspark_experts = tp2_dspark_experts(&args, family, &cfg)?;
     let tp2_dflash = tp2_dflash(&args, family, &cfg)?;
-    options.draft_ownership = Some(cuteafd_loader::plan::spec::DraftOwnership::selected(family, &args.speculator));
+    options.draft_ownership = Some(cuteafd_loader_plan::plan::spec::DraftOwnership::selected(family, &args.speculator));
     if let Some(layout) = &mut options.layout {
         layout.tp2_dspark_experts = tp2_dspark_experts;
         layout.tp2_dflash = tp2_dflash;
         if family == "ernie55_flash" && !args.explicit_settings.contains("decode_graphs") && cfg.get("DECODE_GRAPHS").is_none() {
-            layout.decode_graphs = !args.spark_range && cuteafd_loader::families::ernie55_flash::fit::default_decode_graphs(
+            layout.decode_graphs = !args.spark_range && cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::default_decode_graphs(
                 args.rtx, args.spark_ranks.unwrap_or(args.available_sparks), args.speculator == "dspark", tp2_dflash);
         }
         if !options.qwen_auto_mtp && !options.draft_ownership.unwrap().uses_checkpoint() { layout.native_mtp_layers = 0; }
@@ -1860,25 +1857,26 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if v41 { v41_layout(layout, &args); }
     }
     if args.files || args.fetch || args.role.is_some() {
-        use cuteafd_loader::plan::files::{manifest_roles_view, ReadRole};
+        use cuteafd_loader::plan::files::manifest_roles_view;
+        use cuteafd_loader_plan::plan::files::ReadRole;
         let args = file_args(args, &snapshot)?;
         let placement = ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks));
         let parse = |name: &str| {
             anyhow::ensure!(!(args.no_speculator && name == "drafter"), "--no-speculator conflicts with drafter role");
             ReadRole::parse(name, placement,
-                cuteafd_loader::plan::spec::DraftOwnership::selected(family, &args.speculator).uses_checkpoint())
+                cuteafd_loader_plan::plan::spec::DraftOwnership::selected(family, &args.speculator).uses_checkpoint())
         };
         let complete_roles = |mut roles: Vec<ReadRole>| {
             if roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. })) {
-                if args.vision != cuteafd_loader::plan::MediaMode::Off { roles.push(ReadRole::Vision); }
-                if args.audio != cuteafd_loader::plan::MediaMode::Off { roles.push(ReadRole::Audio); }
+                if args.vision != cuteafd_loader_plan::plan::MediaMode::Off { roles.push(ReadRole::Vision); }
+                if args.audio != cuteafd_loader_plan::plan::MediaMode::Off { roles.push(ReadRole::Audio); }
             }
             roles
         };
         let roles = if let Some(layout) = &args.file_layout {
             anyhow::ensure!(args.role.is_none(), "--role and --file-layout are mutually exclusive");
             let hosts: std::collections::BTreeMap<String, Vec<String>> =
-                cuteafd_loader::read_json_file(layout)?;
+                cuteafd_loader_io::read_json_file(layout)?;
             if let Some(host) = &args.host {
                 hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?
                     .iter().map(|name| parse(name)).collect::<Result<Vec<_>>>()?
@@ -1939,7 +1937,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.spark_range {
         let columns = input.spark_ranges(&options)?;
         if args.json { println!("{}", serde_json::to_string_pretty(&columns)?); }
-        else { print!("{}", cuteafd_loader::plan::spark_range::render(&columns)); }
+        else { print!("{}", cuteafd_loader_plan::plan::spark_range::render(&columns)); }
         return Ok(());
     }
     let report = input.plan_spark_count(&options, args.available_sparks, args.spark_ranks)?;
@@ -1948,7 +1946,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if let Some(warning) = &report.spark_count_warning { eprintln!("warning: {warning}"); }
     }
     if args.deployment {
-        use cuteafd_loader::plan::deployment::{AdmissionArgs, DeploymentOptions, DeploymentSpec};
+        use cuteafd_loader_plan::{plan::deployment::AdmissionArgs, plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec};
         let deployment = DeploymentOptions {
             rtx_gpus: args.rtx, peers: args.deployment_peers.clone(),
             speculator: args.speculator.clone(),
@@ -1976,12 +1974,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
 /// text (`serve::auto_vision`), so no encoder is placed for a checkpoint whose own chat template
 /// cannot mark images; the note goes to stderr once. Chat files a plan cannot read leave the policy
 /// as given: a plan needs only the checkpoint's config and tensor headers.
-fn glm_flash_vision(args: &PlanArgs, family: &str, snapshot: &std::path::Path) -> cuteafd_loader::plan::MediaMode {
+fn glm_flash_vision(args: &PlanArgs, family: &str, snapshot: &std::path::Path) -> cuteafd_loader_plan::plan::MediaMode {
     args.attention.select(snapshot).map(|view| glm_flash_vision_view(args, family, &view)).unwrap_or(args.vision)
 }
 
 fn glm_flash_vision_view(args: &PlanArgs, family: &str,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> cuteafd_loader::plan::MediaMode {
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> cuteafd_loader_plan::plan::MediaMode {
     if family != "glm5_flash" { return args.vision; }
     match crate::families::glm5_flash::serve::auto_vision_view(args.vision, view, args.chat_template_from.as_deref()) {
         Ok((vision, note)) => {
@@ -2025,7 +2023,7 @@ fn checkpoint_model_id<'a>(args: &'a PlanArgs, cfg: &'a std::collections::BTreeM
 const GLMF_DEFAULT_DRAFTER: &str = "incoai/GLM-5.3-Flash-DFlash2";
 
 fn kimi_target_matches(snapshot: &std::path::Path) -> Result<bool> {
-    let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
     Ok(config["model_type"] == "kimi_k31" || config["architectures"].as_array()
         .is_some_and(|a| a.iter().any(|v| v == "KimiK31ForConditionalGeneration")))
 }
@@ -2039,8 +2037,8 @@ fn kimi_content_matches_manifest(
     draft: &std::path::Path,
     exlr8_manifest: Option<&str>,
 ) -> Result<bool> {
-    let target: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
-    let drafter: serde_json::Value = cuteafd_loader::read_json_file(&draft.join("config.json"))?;
+    let target: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+    let drafter: serde_json::Value = cuteafd_loader_io::read_json_file(&draft.join("config.json"))?;
     kimi_pair_metadata_manifest(&target, &drafter, snapshot, exlr8_manifest)?;
     Ok(true)
 }
@@ -2106,10 +2104,10 @@ fn kimi_pair_metadata_manifest(
         "drafter pairing mismatch: verifier.architectures differs from target architectures");
     let declared = verifier["name_or_path"].as_str().context("drafter pairing: verifier.name_or_path missing")?;
     let manifest = snapshot.join("cuteafd-mc.json");
-    let mc: serde_json::Value = if manifest.is_file() { cuteafd_loader::read_json_file(&manifest)? } else { serde_json::Value::Null };
+    let mc: serde_json::Value = if manifest.is_file() { cuteafd_loader_io::read_json_file(&manifest)? } else { serde_json::Value::Null };
     let v4_source = match exlr8_manifest {
-        Some(selected) if cuteafd_loader::plan::exlr8::v4::recognizes(snapshot)? => {
-            Some(cuteafd_loader::plan::exlr8::v4::manifest_source_repo(snapshot, selected)?)
+        Some(selected) if cuteafd_loader_placement::plan::exlr8::v4::recognizes(snapshot)? => {
+            Some(cuteafd_loader_placement::plan::exlr8::v4::manifest_source_repo(snapshot, selected)?)
         }
         _ => None,
     };
@@ -2180,7 +2178,7 @@ fn resolve_kimi_content(args: &PlanArgs, snapshot: &std::path::Path,
 
 fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeMap<String, String>)
     -> cuteafd_core::launch_settings::KimiDraftQualification<'a> {
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     cuteafd_core::launch_settings::KimiDraftQualification {
         content_qualified: args.kimi_content_qualified,
         k3_target: args.kimi_k3_target,
@@ -2235,8 +2233,9 @@ fn qwen4_moe_bms_dflash2_layout_qualified(
 /// Keep Gate A (#333) and add only the graph-off FP8 text layouts measured in #557.
 /// Spark capacity alone cannot tell us which width or onboard split will be admitted.
 fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::path::Path) -> Result<bool> {
-    use cuteafd_loader::families::qwen4::moe_fp8::{Publication, Qwen4MoeFp8};
-    use cuteafd_loader::{placement::OnboardSetting, plan::MediaMode};
+    use cuteafd_loader_qwen4::{families::qwen4::moe_fp8::Publication, families::qwen4::moe_fp8::Qwen4MoeFp8};
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::MediaMode;
     if args.spark_range || args.kv.qwen.bms_layout().is_some() { return Ok(false); }
     let local = args.spark_ranks.unwrap_or(args.available_sparks) == 0;
     let all_spark = matches!((args.spark_ranks, args.rtx_expert_layers),
@@ -2250,7 +2249,7 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::
     if !gate_a && !expanded { return Ok(false); }
     // A launcher-supplied model ID cannot attest the mounted publication. Geometry
     // includes the one-MTP-layer requirement. Other publications retain their defaults.
-    let config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(snapshot, args.attention.core_view)?;
+    let config = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(snapshot, args.attention.core_view)?;
     Ok(matches!(Qwen4MoeFp8::publication(&config), Ok(Publication::Fp8))
         && Qwen4MoeFp8::geometry(&config).is_ok())
 }
@@ -2278,15 +2277,15 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "inkling2_mini" => "dflash2",
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
-            && cuteafd_loader::families::hy4_flash::Hy4DflyConfig::bundled(
-                &cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+            && cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::bundled(
+                &cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(
                     snapshot,
                     args.attention.core_view,
                 )?) => "dfly2",
         "hy4" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
-            && cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(
-                &cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+            && cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::bundled(
+                &cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_config(
                     snapshot,
                     args.attention.core_view,
                 )?) => "dfly2",
@@ -2313,12 +2312,12 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
         "ernie55_flash" if args.native_mtp_layers > 0
-            && cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
-                &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
+            && cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
+                &cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
         _ => "off",
     };
     if family == "qwen4_moe" && !args.no_speculator && default == "dflash2" {
-        use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::MODEL_ID, families::qwen4::draft_prefix::REVISION};
         require_default_drafter(args, cfg, MODEL_ID, Some(REVISION))?;
     }
     if family == "glm5_flash" && !args.no_speculator {
@@ -2393,7 +2392,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         args.kv.dense_qwen_draft.qwen_mtp()?;
     }
     if family == "ernie55_flash" && args.speculator == "dspark" {
-        let config = cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?;
+        let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?;
         let depth = config["dspark_target_layer_ids"].as_array().map_or(0, Vec::len);
         anyhow::ensure!(depth > 0 && args.native_mtp_layers == depth,
             "ERNIE bundled dSpark requires all {depth} checkpoint stages");
@@ -2404,14 +2403,14 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
 /// Resolve the release defaults or the launcher's plain KEY=VALUE config.
 /// Never execute a shell configuration while constructing a file inventory.
 fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
-    use cuteafd_loader::plan::MediaMode;
+    use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
     let effective_exlr8_manifest = args.exlr8_manifest.as_deref().or_else(|| {
         cfg.get("EXLR8_MANIFEST").map(String::as_str).filter(|value| !value.is_empty())
     });
-    let inventory = cuteafd_loader::plan::checkpoint::Checkpoint::inventory_view(
+    let inventory = cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory_view(
         &args.attention.select_with_manifest(snapshot, effective_exlr8_manifest)?)?;
-    let family = cuteafd_loader::plan::family::detect(&inventory).context("unsupported checkpoint family")?.id();
+    let family = cuteafd_loader::plan::family_registry::detect(&inventory).context("unsupported checkpoint family")?.id();
     if let Some(model) = cfg.get("MODEL_ID") {
         if !PathBuf::from(&args.model).is_dir() {
             anyhow::ensure!(model == &args.model, "--config MODEL_ID={model} differs from {}", args.model);
@@ -2438,7 +2437,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
     }
     let needs_drafter = if let Some(layout) = &args.file_layout {
         let hosts: std::collections::BTreeMap<String, Vec<String>> =
-            cuteafd_loader::read_json_file(layout)?;
+            cuteafd_loader_io::read_json_file(layout)?;
         let roles = if let Some(host) = &args.host {
             hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?.clone()
         } else { hosts.into_values().flatten().collect() };
@@ -2453,11 +2452,11 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("kimi_k3", "dflash2") if args.kimi_k3_target => Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2),
                 ("glm5", "dflash2") => Some("incoai/GLM-5.3-DFlash2"),
                 ("muse_spark", "dflash2") => Some("nvidia/Muse-Spark-Open-816B-A42B-DFlash2"),
-                ("inkling2_mini", "dflash2") => Some(cuteafd_loader::families::inkling2_mini::dflash::MODEL),
+                ("inkling2_mini", "dflash2") => Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
-                ("qwen4_moe", "dflash2") => Some(cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID),
-                ("ergo", "dspark") => Some(cuteafd_loader::families::ergo::DSPARK_MODEL),
+                ("qwen4_moe", "dflash2") => Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID),
+                ("ergo", "dspark") => Some(cuteafd_loader_ergo::families::ergo::DSPARK_MODEL),
                 _ => None,
             });
         if let Some(model) = model {
@@ -2469,17 +2468,17 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     if family == "kimi_k3" && model == cuteafd_core::launch_settings::KIMI_K3_DFLASH2 {
                         return Some(cuteafd_core::launch_settings::KIMI_K3_DFLASH2_REVISION);
                     }
-                    if family == "inkling2_mini" && model == cuteafd_loader::families::inkling2_mini::dflash::MODEL {
-                        return Some(cuteafd_loader::families::inkling2_mini::dflash::REVISION);
+                    if family == "inkling2_mini" && model == cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL {
+                        return Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::REVISION);
                     }
                     if family == "muse_spark" && model == "nvidia/Muse-Spark-Open-816B-A42B-DFlash2" {
                         return Some("22e2669e4c60689f9bff0749a34d9d8e59ce7cd6");
                     }
-                    if family == "qwen4_moe" && model == cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID {
-                        return Some(cuteafd_loader::families::qwen4::draft_prefix::REVISION);
+                    if family == "qwen4_moe" && model == cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID {
+                        return Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION);
                     }
-                    if family == "ergo" && model == cuteafd_loader::families::ergo::DSPARK_MODEL {
-                        return Some(cuteafd_loader::families::ergo::DSPARK_REVISION);
+                    if family == "ergo" && model == cuteafd_loader_ergo::families::ergo::DSPARK_MODEL {
+                        return Some(cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);
                     }
                     (family == "qwen3_5" && args.speculator == "dspark"
                         && model == "RadixArk/Qwen3.8-27B-DSpark")
@@ -2495,19 +2494,19 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
         resolve_v41_audio(&mut args, &cfg)?;
     } else {
         if let Some(mode) = cfg.get("AUDIO") { args.audio = mode.parse().map_err(anyhow::Error::msg)?; }
-        args.audio = cuteafd_loader::plan::resolve_audio_config(args.audio, snapshot, &inventory.config)?;
+        args.audio = cuteafd_loader_plan::plan::resolve_audio_config(args.audio, snapshot, &inventory.config)?;
     }
     Ok(args)
 }
 
-fn attach_snapshots(manifest: &mut cuteafd_loader::plan::files::FileManifest,
-    roles: &[cuteafd_loader::plan::files::ReadRole], args: &PlanArgs) -> Result<()> {
-    use cuteafd_loader::plan::files::{manifest_standalone, ReadRole};
+fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifest,
+    roles: &[cuteafd_loader_plan::plan::files::ReadRole], args: &PlanArgs) -> Result<()> {
+    use cuteafd_loader_plan::{plan::files::manifest_standalone, plan::files::ReadRole};
     let coordinator = roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. }));
     if (coordinator || roles.contains(&ReadRole::Drafter) || roles.contains(&ReadRole::ExternalDrafter)) && args.speculator == "dflash2"
         && args.drafter_snapshot.is_none() {
         let root = PathBuf::from(&manifest.snapshot);
-        cuteafd_loader::plan::files::include_directory(manifest, &root, "dflash")?;
+        cuteafd_loader_plan::plan::files::include_directory(manifest, &root, "dflash")?;
     }
     let configured = [
         ("drafter", &args.drafter_snapshot, coordinator && args.speculator != "off"
@@ -2528,7 +2527,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 /// One SSH session for the entire file inventory, preserving input order.
-fn remote_sizes(host: &str, root: &std::path::Path, files: &[cuteafd_loader::plan::files::RequiredFile]) -> Result<Vec<Option<u64>>> {
+fn remote_sizes(host: &str, root: &std::path::Path, files: &[cuteafd_loader_plan::plan::files::RequiredFile]) -> Result<Vec<Option<u64>>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new("ssh").args([host,
@@ -2559,7 +2558,7 @@ fn source_location(value: Option<&str>, snapshot: &std::path::Path) -> Result<(O
     Ok((host, path))
 }
 
-fn transfer(snapshot: &std::path::Path, manifest: &cuteafd_loader::plan::files::FileManifest,
+fn transfer(snapshot: &std::path::Path, manifest: &cuteafd_loader_plan::plan::files::FileManifest,
     args: &PlanArgs) -> Result<()> {
     use anyhow::ensure;
     use std::io::Write;
@@ -2712,10 +2711,9 @@ mod tests {
         assert!(crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/unused",
             "--test-host-memory", "20GiB"]).is_err());
     }
-    use cuteafd_loader::plan::testing::{mimo_flash_config, mimo_flash_tensors, mimo_pro_config, mimo_pro_tensors,
-        write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::mimo_flash_config, plan::testing::mimo_flash_tensors, plan::testing::mimo_pro_config, plan::testing::mimo_pro_tensors, plan::testing::write_snapshot};
 
-    fn configured_context(flags: &[&str]) -> cuteafd_loader::placement::planner::Context {
+    fn configured_context(flags: &[&str]) -> cuteafd_loader_placement::placement::planner::Context {
         use clap::Parser;
         // The retired Muse Core-K6 min recipe's declared serving context (#637).
         let directory = tempfile::tempdir().unwrap();
@@ -2732,8 +2730,8 @@ mod tests {
         let crate::cli::Commands::ServeMuse(serve) = crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-muse", "--snapshot", "/model", "--native-lib", "/native.so",
             "--max-context-tokens", value]).unwrap().command else { panic!("serve-muse") };
-        let served = cuteafd_loader::placement::planner::Context::resolve(1048576, serve.max_context);
-        let planned = cuteafd_loader::placement::planner::Context::resolve(1048576,
+        let served = cuteafd_loader_placement::placement::planner::Context::resolve(1048576, serve.max_context);
+        let planned = cuteafd_loader_placement::placement::planner::Context::resolve(1048576,
             (layout.context_tokens > 0).then_some(layout.context_tokens));
         assert_eq!(planned, served);
         planned
@@ -2742,13 +2740,13 @@ mod tests {
     #[test]
     fn installed_kimi_min_auto_context_matches_serve_and_admitted_pool() -> Result<()> {
         use clap::Parser;
-        use cuteafd_loader::placement::planner::Context;
+        use cuteafd_loader_placement::placement::planner::Context;
         let config = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../examples/configs/kimi-k3-exl3-k6-min.config");
         let cfg = launch_config(Some(&config))?;
         let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
             .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
-        let snapshot = cuteafd_loader::model_cache_dir(&hf_home, &cfg["MODEL_ID"])
+        let snapshot = cuteafd_loader_io::model_cache_dir(&hf_home, &cfg["MODEL_ID"])
             .join("snapshots").join(&cfg["MODEL_REVISION"]);
         anyhow::ensure!(snapshot.is_dir(), "required installed Kimi checkpoint missing: {}", snapshot.display());
         let manifest = cuteafd_core::paths::placement_inputs_manifest()
@@ -2771,7 +2769,7 @@ mod tests {
         anyhow::ensure!(report.fits && report.placement_supported, "installed Kimi minimum refused: {:?}", report.hints);
         let memory = report.memory_layout.context("installed Kimi minimum memory layout")?;
         let checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-        let maximum = cuteafd_loader::serving_capacity::checkpoint_context_limit(&checkpoint)?.context("Kimi model maximum")?;
+        let maximum = cuteafd_loader_placement::serving_capacity::checkpoint_context_limit(&checkpoint)?.context("Kimi model maximum")?;
         let crate::cli::Commands::ServeKimi(serve) = crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-kimi", "--snapshot", snapshot.to_str().unwrap(), "--native-lib", "/native.so",
             "--max-context-tokens", cfg.get("MAX_CONTEXT_TOKENS").map(String::as_str).unwrap_or("auto")])?.command
@@ -2779,7 +2777,7 @@ mod tests {
         let served = crate::shared::context::pool_context("kimi_k3",
             Context::resolve(maximum, serve.max_context.map(|tokens| tokens as u64)), memory.pool_tokens as usize)?;
         assert_eq!(served as u64, maximum.min(memory.pool_tokens));
-        assert!(served <= cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT);
+        assert!(served <= cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT);
         assert!(memory.notes.iter().any(|note| note.starts_with(&format!("Kimi API max context: {served} tokens;"))),
             "{:?}", memory.notes);
         Ok(())
@@ -2794,7 +2792,7 @@ mod tests {
         use clap::Parser;
         let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
             .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
-        let snapshot = cuteafd_loader::model_cache_dir(&hf_home, "zai-org/GLM-5.3-Flash")
+        let snapshot = cuteafd_loader_io::model_cache_dir(&hf_home, "zai-org/GLM-5.3-Flash")
             .join("snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a");
         let manifest = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
         let config = std::collections::BTreeMap::new();
@@ -2818,20 +2816,20 @@ mod tests {
                         let view = request.attention.select(&snapshot)?;
                         let mut options = options(&request)?;
                         options.vision = glm_flash_vision_view(&request, "glm5_flash", &view);
-                        let ownership = cuteafd_loader::plan::spec::DraftOwnership::selected("glm5_flash", &request.speculator);
+                        let ownership = cuteafd_loader_plan::plan::spec::DraftOwnership::selected("glm5_flash", &request.speculator);
                         options.draft_ownership = Some(ownership);
                         let tp2_dflash = tp2_dflash(&request, "glm5_flash", &config)?;
                         let layout = options.layout.as_mut().unwrap();
                         layout.tp2_dflash = tp2_dflash;
                         if !ownership.uses_checkpoint() { layout.native_mtp_layers = 0; }
                         layout.rtx_bytes = totals.to_vec();
-                        let report = cuteafd_loader::plan::PlanInput::open_view(&view)?
+                        let report = cuteafd_loader::plan::open_view(&view)?
                             .plan_spark_count(&options, sparks, Some(sparks))?;
                         anyhow::ensure!(report.fits && report.placement_supported, "{label} refused: {:?}", report.hints);
                         let memory = report.memory_layout.as_ref().context("memory layout")?;
                         let placed = report.solver_placement.as_ref().context("placement")?;
                         let owner = placed.layers.iter().find_map(|layer| match layer.mode {
-                            cuteafd_loader::placement::LayerMode::Whole { gpu, .. } => Some(gpu), _ => None });
+                            cuteafd_loader_placement::placement::LayerMode::Whole { gpu, .. } => Some(gpu), _ => None });
                         assert_eq!(owner.is_some(), placement == "layers", "{label}");
                         eprintln!("plan: {label}: pool {} expert layers {} first owner {owner:?}",
                             memory.pool_tokens, placed.onboard_layers);
@@ -2844,13 +2842,13 @@ mod tests {
 
     #[test]
     fn plan_config_uses_configured_muse_context_pin() {
-        use cuteafd_loader::placement::planner::{Context, Pin};
+        use cuteafd_loader_placement::{placement::planner::Context, placement::planner::Pin};
         assert_eq!(configured_context(&[]), Context { maximum: 1048576, pin: Pin::Exact(634304) });
     }
 
     #[test]
     fn plan_context_cli_overrides_configured_muse_context() {
-        use cuteafd_loader::placement::planner::{Context, Pin};
+        use cuteafd_loader_placement::{placement::planner::Context, placement::planner::Pin};
         assert_eq!(configured_context(&["--max-context-tokens", "131072"]),
             Context { maximum: 1048576, pin: Pin::Exact(131072) });
         assert_eq!(configured_context(&["--max-context-tokens", "auto"]), Context::automatic(1048576));
@@ -2968,7 +2966,7 @@ mod tests {
                 let cfg = configured.map(|value| ("TP2_DFLASH".into(), value.into()))
                     .into_iter().collect();
                 let mut resolved = options(&request).unwrap();
-                let family = cuteafd_loader::plan::exlr8::architecture(
+                let family = cuteafd_loader_placement::plan::exlr8::architecture(
                     &serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap()).unwrap();
                 resolve_exlr8_draft(&mut request, dir.path(), family, &cfg, &mut resolved).unwrap();
                 let layout = resolved.layout.unwrap();
@@ -3008,7 +3006,7 @@ mod tests {
     #[test]
     fn glmf_plan_preserves_explicit_drafter_representation_and_rows() {
         use clap::Parser;
-        use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
+        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
         for (flags, representation, mode) in [
             (vec![], GlmDraftRepresentation::Fp8Only, 0),
             (vec!["--draft-fp8", "false", "--draft-linear", "wide"], GlmDraftRepresentation::Bf16Only, 1),
@@ -3025,7 +3023,7 @@ mod tests {
     #[test]
     fn exlr8_prefill_activations_flag_defaults_to_a16_and_takes_only_a16_or_a8() {
         use clap::Parser;
-        use cuteafd_loader::plan::exlr8::PrefillActivations;
+        use cuteafd_loader_placement::plan::exlr8::PrefillActivations;
         let parse = |extra: &[&str]| {
             let mut argv = vec!["cuteafd", "plan", "model", "--layout"];
             argv.extend_from_slice(extra);
@@ -3056,8 +3054,8 @@ mod tests {
     fn exlr8_prefill_activations_requires_an_exlr8_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), None);
-        for activations in [cuteafd_loader::plan::exlr8::PrefillActivations::A16,
-            cuteafd_loader::plan::exlr8::PrefillActivations::A8] {
+        for activations in [cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16,
+            cuteafd_loader_placement::plan::exlr8::PrefillActivations::A8] {
             let request = PlanArgs { exlr8_prefill_activations: Some(activations), ..args(dir.path(), 4, false) };
             let error = run_plan(request).unwrap_err().to_string();
             assert!(error.contains("--exlr8-prefill-activations requires an EXLR8 checkpoint"), "{activations}: {error}");
@@ -3342,7 +3340,7 @@ mod tests {
         let mut args = args(std::path::Path::new("/model"), 6, false);
         resolve_family_config(&mut args, "muse_spark", &Default::default()).unwrap();
         assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv,
-            cuteafd_loader::families::muse_spark::cache::MuseKvFormats {
+            cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats {
                 full: GqaRowServingLayout::I8,
                 sliding: GqaRowServingLayout::I8,
             });
@@ -3382,7 +3380,7 @@ mod tests {
 
     #[test]
     fn mini_bms_pre_restart_checks_real_option_tuple_before_manifest() -> Result<()> {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         let mut req = args(std::path::Path::new("/not-read"), 1, false);
         req.kv.inkling = cuteafd_core::GqaRowServingLayout::I4m;
         req.speculator = "off".into();
@@ -3406,7 +3404,7 @@ mod tests {
 
     #[test]
     fn inkling_bundled_speculator_is_explicit_and_preserves_draft_storage() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         use cuteafd_core::GqaPlaneKvLayout;
         let mut args = args(std::path::Path::new("/model"), 4, false);
         args.speculator = "auto".into();
@@ -3465,7 +3463,7 @@ mod tests {
 
     #[test]
     fn ernie55_flash_defaults_to_its_bundled_dspark_and_honors_off() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let snapshot = tempfile::tempdir().unwrap();
         std::fs::write(snapshot.path().join("config.json"),
             include_str!("../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")).unwrap();
@@ -3496,7 +3494,7 @@ mod tests {
 
     #[test]
     fn mini_speculator_defaults_to_dflash2_and_preserves_explicit_modes() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         for (requested, expected) in [("auto", "dflash2"), ("dflash2", "dflash2"), ("dspark", "dspark"), ("off", "off")] {
             let mut request = args(std::path::Path::new("/model"), 0, false);
             request.speculator = requested.into();
@@ -3602,9 +3600,9 @@ mod tests {
         let default = PlanKv::default();
         // Muse, Hy4-flash, dense Qwen and Inkling (Small and Mini) default to i8, MiMo to signed I8 (DFlash2 draft i8), dense Qwen external dSpark to i8, and MiniMax drafter to BF16.
         assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.mimo_draft, default.minimax_draft, default.ml4_draft),
-            (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::I8, cuteafd_core::WindowedPlaneKvLayout::I8, Plane::Bf16, Mla::Fp8));
+            (Mla::Fp8, cuteafd_loader_hy4::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::I8, cuteafd_core::WindowedPlaneKvLayout::I8, Plane::Bf16, Mla::Fp8));
         assert_eq!((default.step5, default.inkling, default.inkling_swa, default.muse, default.ergo, default.mimo.full, default.mimo.sliding),
-            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, cuteafd_loader::families::ergo::cache::ErgoKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
+            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats::DEFAULT, cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -3612,7 +3610,7 @@ mod tests {
             }
             assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", "fp8:bf16")]).unwrap().mla, Mla::Fp8, "{family}");
         }
-        assert_eq!(resolved_kv("hy4_flash", &[]).unwrap().hy4_flash, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV);
+        assert_eq!(resolved_kv("hy4_flash", &[]).unwrap().hy4_flash, cuteafd_loader_hy4::families::hy4_flash::records::DEFAULT_KV);
         assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().hy4_flash.dsa, Mla::Bf16);
         assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().hy4_flash.dsa, Mla::Fp8);
         assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "i8")]).unwrap().hy4_flash.dsa, Mla::I8);
@@ -3623,9 +3621,9 @@ mod tests {
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8.into());
         assert_eq!(resolved_kv("ergo", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "i8")]).unwrap().ergo,
-            cuteafd_loader::families::ergo::cache::ErgoKvFormats { full: ServingRow::Bf16, sliding: ServingRow::I8 });
+            cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats { full: ServingRow::Bf16, sliding: ServingRow::I8 });
         assert_eq!(resolved_kv("ergo", &[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().ergo,
-            cuteafd_loader::families::ergo::cache::ErgoKvFormats { full: ServingRow::I8, sliding: ServingRow::Bf16 });
+            cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats { full: ServingRow::I8, sliding: ServingRow::Bf16 });
         for family in ["inkling2", "inkling2_mini"] {
             assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
         }
@@ -3858,7 +3856,7 @@ mod tests {
         // Shipping defaults remain unchanged.
         assert_eq!(
             resolved_kv("mimo_v2", &[]).unwrap().mimo,
-            cuteafd_loader::families::mimo_v2::MimoKvFormats::legacy(MimoKvLayout::I8, MimoKvLayout::I8)
+            cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats::legacy(MimoKvLayout::I8, MimoKvLayout::I8)
         );
         assert_eq!(
             resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8")]).unwrap().mimo.full,
@@ -3870,7 +3868,7 @@ mod tests {
         );
         assert_eq!(
             resolved_kv("muse_spark", &[]).unwrap().muse,
-            cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT
+            cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats::DEFAULT
         );
         // Opt-in P3-C formats resolve cleanly.
         assert_eq!(
@@ -3891,14 +3889,14 @@ mod tests {
         );
         assert_eq!(
             resolved_kv("step5", &[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "i8")]).unwrap().step5,
-            cuteafd_loader::serving_capacity::step5::Step5KvFormats {
+            cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats {
                 full: GqaPlaneServingLayout::I8,
                 sliding: GqaPlaneServingLayout::I8,
             }
         );
         assert_eq!(
             resolved_kv("muse_spark", &[("GQA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i8")]).unwrap().muse,
-            cuteafd_loader::families::muse_spark::cache::MuseKvFormats {
+            cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats {
                 full: GqaRowServingLayout::I4,
                 sliding: GqaRowServingLayout::I8,
             }
@@ -4035,7 +4033,7 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::create_dir(&path).unwrap();
             std::fs::write(path.join("config.json"),
-                cuteafd_loader::plan::testing::mistral_large4_config().to_string()).unwrap();
+                cuteafd_loader_placement::plan::testing::mistral_large4_config().to_string()).unwrap();
             if let Some(params) = params { std::fs::write(path.join("params.json"), params).unwrap(); }
             path
         };
@@ -4096,7 +4094,7 @@ mod tests {
         let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
         let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
         std::fs::write(dir.path().join("experts/exlr8-layer-003.index.safetensors"), index).unwrap();
-        assert!(cuteafd_loader::plan::exlr8::recognizes(dir.path()).unwrap());
+        assert!(cuteafd_loader_placement::plan::exlr8::recognizes(dir.path()).unwrap());
         assert_eq!(check(Fp8), Ok(()));
         assert_eq!(check(I8), Err("EXLR8 GLM Flash stores fp8 latent records, not i8".into()));
     }
@@ -4253,10 +4251,10 @@ mod tests {
     #[test]
     fn check_kimi_record_refuses_all_four_untested_setups_and_missing_programs_before_stop() {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
-        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+        use cuteafd_loader_kimi_k3::{families::kimi_k3::records::DraftKv, families::kimi_k3::records::KvFormats};
 
         let make_k31 = |dir: &std::path::Path| {
-            let mut k31 = cuteafd_loader::plan::testing::kimi_k3_config();
+            let mut k31 = cuteafd_loader_placement::plan::testing::kimi_k3_config();
             k31["model_type"] = serde_json::json!("kimi_k31");
             k31["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
             let full_layers = k31["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
@@ -4293,7 +4291,7 @@ mod tests {
 
         let k3_bf16_dir = tempfile::tempdir().unwrap();
         std::fs::write(k3_bf16_dir.path().join("config.json"),
-            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap()).unwrap();
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap()).unwrap();
         std::fs::write(k3_bf16_dir.path().join("model.safetensors.index.json"),
             serde_json::to_vec(&serde_json::json!({
                 "weight_map": {"language_model.model.layers.0.self_attn.q_proj.weight": "model-00001.safetensors"}
@@ -4301,7 +4299,7 @@ mod tests {
 
         let k3_k6_dir = tempfile::tempdir().unwrap();
         std::fs::write(k3_k6_dir.path().join("config.json"),
-            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap()).unwrap();
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap()).unwrap();
         std::fs::write(k3_k6_dir.path().join("model.safetensors.index.json"),
             serde_json::to_vec(&serde_json::json!({
                 "weight_map": {"language_model.model.layers.0.self_attn.q_proj.trellis": "model-00001.safetensors"}
@@ -4676,8 +4674,8 @@ mod tests {
     #[test]
     fn the_early_check_refuses_hy4_integer_records_on_refused_regimes_or_missing_programs() {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
-        use cuteafd_loader::families::hy4::records::record_programs;
-        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader_hy4::families::hy4::records::record_programs;
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("PROGRAMS.json");
@@ -4776,7 +4774,7 @@ mod tests {
             wide.attention_placement = "context".into();
             wide.speculator = "off".into();
             wide.kv.mla = fmt;
-            wide.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(128);
+            wide.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(128);
             wide.workspace_manifest = Some(manifest.clone());
             let err_wide = check_hy4_record(&wide, &Default::default(), &with_dfly).unwrap_err().to_string();
             assert!(err_wide.contains("128") && err_wide.contains("64"), "{err_wide}");
@@ -4813,7 +4811,7 @@ mod tests {
             "mlp_layer_types": ["dense", "sparse"]});
         let hy4_lane = cuteafd_core::HY4_K2_MLA_KV_SERVING;
         for (config, launch, refused) in [
-            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
+            (cuteafd_loader_placement::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
             (hy4("hy_v4_vl"), "MLA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", false),
@@ -4828,7 +4826,7 @@ mod tests {
     #[test]
     fn a_hy4_flash_plan_names_its_records_unless_they_are_default_i8() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
-        use cuteafd_loader::families::hy4_flash::records::KvFormats;
+        use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
         for (dsa, swa, exp_mla, exp_swa) in [
             (I8, I8, None, None),
             (Fp8, Fp8, Some("fp8"), Some("fp8")),
@@ -4850,8 +4848,8 @@ mod tests {
     #[test]
     fn the_early_check_refuses_hy4_flash_integer_record_without_its_programs_or_on_2gpu_heads() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
-        use cuteafd_loader::families::hy4_flash::records::{record_programs, KvFormats};
-        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs, families::hy4_flash::records::KvFormats};
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("PROGRAMS.json");
@@ -4864,7 +4862,7 @@ mod tests {
             request.attention_placement = attention.into();
             request.speculator = spec.into();
             request.kv.hy4_flash = formats;
-            request.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting(decode_rows);
+            request.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting(decode_rows);
             request.workspace_manifest = m.map(std::path::Path::to_path_buf);
             let mut cfg = std::collections::BTreeMap::new();
             if let Some(v) = tp2 { cfg.insert("TP2_DFLASH".into(), v.into()); }
@@ -5009,11 +5007,7 @@ mod tests {
     #[test]
     fn hy4_and_hy4_flash_settings_only_reads_selected_view_config_fail_closed() {
         use cuteafd_core::MlaKvLayout;
-        use cuteafd_loader::families::{
-            hy4::records as hy4_records,
-            hy4_flash::records::{self as hy4f_records, KvFormats},
-            hy4_records::RecordScope,
-        };
+        use cuteafd_loader_hy4::{families::hy4::records as hy4_records, families::hy4_flash::records as hy4f_records, families::hy4_flash::records::KvFormats, families::hy4_records::RecordScope};
         use sha2::{Digest, Sha256};
 
         let write_mc_metadata_only = |dir: &std::path::Path, orig_cfg: &serde_json::Value, k8_cfg: Option<&serde_json::Value>| {
@@ -5160,7 +5154,7 @@ mod tests {
     #[test]
     fn hy4_flash_plan_and_serve_agree_on_kv_pairs_and_placements() {
         use clap::Parser;
-        use cuteafd_loader::families::hy4_flash::records::KvFormats;
+        use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
 
         let mla_values = ["fp8", "bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"];
         let swa_values = ["fp8", "bf16", "i8", "i4"];
@@ -5215,7 +5209,7 @@ mod tests {
         // End to end through --config, on the settings-only and storage-only paths too.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"),
-            serde_json::to_vec(&cuteafd_loader::plan::testing::qwen4_config(4)).unwrap()).unwrap();
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::qwen4_config(4)).unwrap()).unwrap();
         let config = dir.path().join("launch.config");
         std::fs::write(&config, "KV_CACHE=bf16\n").unwrap();
         for settings_only in [true, false] {
@@ -5243,7 +5237,7 @@ mod tests {
         // layout options are built, so the family configuration itself must refuse.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"),
-            serde_json::to_vec(&cuteafd_loader::plan::testing::qwen4_config(4)).unwrap()).unwrap();
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::qwen4_config(4)).unwrap()).unwrap();
         let config = dir.path().join("launch.config");
         for (value, refused) in [("i8", false), ("i8:i4", false), ("i4", false), ("bf16", false), ("fp8", false), ("i4:i8", true)] {
             std::fs::write(&config, format!("GQA_KV_CACHE={value}\n")).unwrap();
@@ -5460,7 +5454,7 @@ mod tests {
             let crate::cli::Commands::Plan(mut args) = crate::cli::Cli::from_arg_matches(&matches).unwrap().command
                 else { panic!("plan") };
             args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
-            args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
+            args.test_host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
             args
         };
         // ML4's drafter takes exactly the record the flag names. Its windowed rings have no i4.
@@ -5732,20 +5726,20 @@ mod tests {
             kimi_k3_target: false,
             explicit_settings: Default::default(),
 
-            test_host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
+            test_host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
             fp8_prefill: Default::default(),
             fitq_prefill: Default::default(),
             attention: Default::default(),
             requested_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             draft_context_window: 0,
-            expert_partial_bf16_max_rows: cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+            expert_partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             exlr8_manifest: None,
             exlr8_prefill_activations: None,
             mapped_scale_preload_gib: 0.0,
             vision_replicas: 1,
-            vision: cuteafd_loader::plan::MediaMode::Auto,
-            audio: cuteafd_loader::plan::MediaMode::Off,
+            vision: cuteafd_loader_plan::plan::MediaMode::Auto,
+            audio: cuteafd_loader_plan::plan::MediaMode::Off,
             chat_template_from: None,
             model: model.display().to_string(),
             embedding_placement: Some(crate::shared::token_io::EmbedPlacement::Gpu),
@@ -5786,7 +5780,7 @@ mod tests {
             context_tokens: Some(262144),
             prefill_rows: 0, expert_usage: Some(false),
             prefill_waves: 0, prefill_span_rows: 0, decode_lanes: None,
-            decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO, draft_length: None,
+            decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO, draft_length: None,
             index_cache: Some(crate::families::glm5_flash::engine::IndexCache::Keys),
             replay_records: Some(crate::cli::PlanReplayRecords::Own),
             concurrency: 8,
@@ -5824,12 +5818,13 @@ mod tests {
 
     #[test]
     fn standalone_repos_are_inventory_only_when_the_host_runs_that_role() {
-        use cuteafd_loader::plan::files::{manifest_roles, ReadRole};
+        use cuteafd_loader::plan::files::manifest_roles;
+        use cuteafd_loader_plan::plan::files::ReadRole;
         let main = tempfile::tempdir().unwrap();
         write_snapshot(main.path(), &mimo_flash_config(), &mimo_flash_tensors(), None);
         let draft = tempfile::tempdir().unwrap();
         write_snapshot(draft.path(), &serde_json::json!({"model_type":"external_drafter"}),
-            &[cuteafd_loader::plan::testing::t("draft.weight", "BF16", &[2])], None);
+            &[cuteafd_loader_placement::plan::testing::t("draft.weight", "BF16", &[2])], None);
         let mut args = args(main.path(), 4, false);
         args.drafter_snapshot = Some(draft.path().into());
         let spark = ReadRole::Spark { rank: 0, world: 4 };
@@ -5852,13 +5847,13 @@ mod tests {
         std::fs::write(snapshot.path().join("dflash/config.json"), "{}").unwrap();
         std::fs::write(snapshot.path().join("dflash/dflash_draft_model.safetensors"), "").unwrap();
         for speculator in ["off", "mtp", "dflash2"] {
-            let mut layout = cuteafd_loader::plan::layout::LayoutOptions {
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), native_mtp_layers: 0,
+            let mut layout = cuteafd_loader_plan::plan::layout::LayoutOptions {
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), native_mtp_layers: 0,
                 host_cache_bytes: Some(0), ..Default::default() };
             resolve_mimo_drafter(&mut layout, speculator);
             assert_eq!(layout.mimo_drafter_disabled, speculator != "dflash2");
-            let report = plan(snapshot.path(), &cuteafd_loader::plan::PlanOptions {
-                layout: Some(layout), placement: cuteafd_loader::plan::ExpertPlacement::Sparks { ranks: 4 },
+            let report = plan(snapshot.path(), &cuteafd_loader_plan::plan::PlanOptions {
+                layout: Some(layout), placement: cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 },
                 ..Default::default() }).unwrap();
             if speculator == "dflash2" {
                 assert!(!report.placement_supported, "the selected drafter's invalid geometry must refuse");
@@ -5888,7 +5883,7 @@ mod tests {
 
     #[test]
     fn minimax_speculator_defaults_on_for_every_placement_and_preserves_off() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let target = tempfile::tempdir().unwrap();
         for gpus in [1, 2] {
             for placement in ["auto", "heads", "layers"] {
@@ -5950,7 +5945,7 @@ mod tests {
             ("RadixArk/Muse-Spark-Open-DFlash2", "46c90f412549c472941a68382d91a99e5e6372a0"),
             ("nvidia/Muse-Spark-Open-816B-A42B-DFlash2", "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6"),
         ] {
-            let draft = cuteafd_loader::model_cache_dir(home.path(), model).join("snapshots").join(revision);
+            let draft = cuteafd_loader_io::model_cache_dir(home.path(), model).join("snapshots").join(revision);
             std::fs::create_dir_all(&draft).unwrap();
             std::fs::write(draft.join("config.json"), "{}").unwrap();
             let config = target.path().join("pair.config");
@@ -5972,7 +5967,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let model = "nvidia/Muse-Spark-Open-816B-A42B-DFlash2";
         let revision = "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6";
-        let cache = cuteafd_loader::model_cache_dir(home.path(), model);
+        let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
         for rev in [revision, "unqualified-main"] {
             let draft = cache.join("snapshots").join(rev);
             std::fs::create_dir_all(&draft).unwrap();
@@ -5996,10 +5991,10 @@ mod tests {
     #[test]
     fn ergo_default_resolves_the_pinned_dspark_revision_not_main() {
         let target = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(target.path());
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(target.path());
         let home = tempfile::tempdir().unwrap();
-        let (model, revision) = (cuteafd_loader::families::ergo::DSPARK_MODEL, cuteafd_loader::families::ergo::DSPARK_REVISION);
-        let cache = cuteafd_loader::model_cache_dir(home.path(), model);
+        let (model, revision) = (cuteafd_loader_ergo::families::ergo::DSPARK_MODEL, cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);
+        let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
         for rev in [revision, "unqualified-main"] {
             let draft = cache.join("snapshots").join(rev);
             std::fs::create_dir_all(&draft).unwrap();
@@ -6180,7 +6175,9 @@ mod tests {
 
     #[test]
     fn qwen4_moe_compact_multi_wave_prefill_keeps_mc_auto_off() -> Result<()> {
-        use cuteafd_loader::{placement::OnboardSetting, plan::{MediaMode, checkpoint::CoreView, testing}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::{placement::OnboardSetting, plan::checkpoint::CoreView};
+        use cuteafd_loader_plan::plan::MediaMode;
         let target = tempfile::tempdir()?;
         testing::write_qwen4_moe_mc_snapshot(target.path(), "mul1", 4);
         // The launch ID deliberately claims native FP8. Even the converted FP8
@@ -6240,7 +6237,8 @@ mod tests {
             assert_eq!(explicit.speculator, "mtp", "explicit SPECULATOR=mtp is not layout-scoped");
         }
 
-        use cuteafd_loader::{placement::OnboardSetting, plan::MediaMode};
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::MediaMode;
         let mut fp8 = args(target.path(), 0, false);
         fp8.speculator = "auto".into();
         fp8.checkpoint_model_id = Some("Qwen/Qwen4-35B-A3B-FP8".into());
@@ -6322,9 +6320,9 @@ mod tests {
         let seeded_hf = tempfile::tempdir().unwrap();
         let pinned_dir = seeded_hf.path()
             .join("hub")
-            .join(format!("models--{}", cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID.replace('/', "--")))
+            .join(format!("models--{}", cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID.replace('/', "--")))
             .join("snapshots")
-            .join(cuteafd_loader::families::qwen4::draft_prefix::REVISION);
+            .join(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION);
         std::fs::create_dir_all(&pinned_dir).unwrap();
         std::fs::write(
             pinned_dir.join("config.json"),
@@ -6367,8 +6365,8 @@ mod tests {
                     let err = resolve_speculator(&mut auto_without, target.path(), "qwen4_moe", &Default::default()).unwrap_err();
                     let msg = format!("{err:#}");
                     assert!(
-                        msg.contains(cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID)
-                            && msg.contains(cuteafd_loader::families::qwen4::draft_prefix::REVISION)
+                        msg.contains(cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID)
+                            && msg.contains(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION)
                             && msg.contains("nest hf download")
                             && msg.contains("SPECULATOR=off"),
                         "missing pinned drafter on qualified BMS layout must refuse clearly: kv={kv:?} rtx={rtx} err={msg}",
@@ -6418,7 +6416,7 @@ mod tests {
     #[test]
     fn qwen4_moe_bms_auto_dflash2_drafter_sources_and_file_args_resolution() {
         use cuteafd_core::GqaRowServingLayout;
-        use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::MODEL_ID, families::qwen4::draft_prefix::REVISION};
 
         let target = tempfile::tempdir().unwrap();
         let mut target_cfg = qwen4_moe_fp8_config();
@@ -6426,7 +6424,7 @@ mod tests {
         write_snapshot(
             target.path(),
             &target_cfg,
-            &[cuteafd_loader::plan::testing::t("model.language_model.embed_tokens.weight", "BF16", &[2, 2])],
+            &[cuteafd_loader_placement::plan::testing::t("model.language_model.embed_tokens.weight", "BF16", &[2, 2])],
             None,
         );
 
@@ -6619,7 +6617,7 @@ mod tests {
 
     #[test]
     fn hy4_flash_bundled_dfly2_auto_is_independent_of_spark_layout() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let target = tempfile::tempdir().unwrap();
         for bundled in [true, false] {
             let config = serde_json::json!({"dfly_num_hidden_layers": if bundled { 5 } else { 0 }});
@@ -6642,7 +6640,7 @@ mod tests {
 
     #[test]
     fn hy4_bundled_dfly2_auto_is_independent_of_spark_layout() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let target = tempfile::tempdir().unwrap();
         for bundled in [true, false] {
             let config = serde_json::json!({"dfly_num_hidden_layers": if bundled { 5 } else { 0 }});
@@ -6701,7 +6699,7 @@ mod tests {
         write_snapshot(target.path(), &glm5_flash_config(2), &[t("lm_head.weight", "BF16", &[2])], None);
         let mut input = args(target.path(), 4, false);
         input.speculator = "off".into();
-        let roles = [cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
+        let roles = [cuteafd_loader_plan::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
         let primary_bytes = manifest.total_bytes;
         attach_snapshots(&mut manifest, &roles, &input).unwrap();
@@ -6743,7 +6741,7 @@ mod tests {
         input.config = Some(config);
         let effective = file_args(input, target.path()).unwrap();
         assert_eq!(effective.spark_ranks, Some(0));
-        let role = cuteafd_loader::plan::files::ReadRole::parse("coordinator",
+        let role = cuteafd_loader_plan::plan::files::ReadRole::parse("coordinator",
             ExpertPlacement::from_spark_ranks(effective.spark_ranks.unwrap()), false).unwrap();
         let manifest = cuteafd_loader::plan::files::manifest(target.path(), role).unwrap();
         assert!(manifest.files.iter().any(|f| f.path.ends_with(".safetensors")));
@@ -6785,7 +6783,7 @@ mod tests {
         let mut official = args(target.path(), 4, false);
         official.checkpoint_model_id = Some("XiaomiMiMo/MiMo-V2.6-Flash-MOPD".into());
         let automatic = file_args(official, target.path()).unwrap();
-        let roles = [cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
+        let roles = [cuteafd_loader_plan::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
         attach_snapshots(&mut manifest, &roles, &automatic).unwrap();
         for entry in std::fs::read_dir(&draft).unwrap() {
@@ -6798,9 +6796,9 @@ mod tests {
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
         attach_snapshots(&mut manifest, &roles, &off).unwrap();
         assert!(!manifest.files.iter().any(|f| f.path.starts_with("dflash/")));
-        let external = cuteafd_loader::plan::files::ReadRole::parse("drafter", ExpertPlacement::Local, false).unwrap();
-        assert_eq!(external, cuteafd_loader::plan::files::ReadRole::ExternalDrafter);
-        let inventory = cuteafd_loader::plan::Checkpoint::inventory(target.path()).unwrap();
+        let external = cuteafd_loader_plan::plan::files::ReadRole::parse("drafter", ExpertPlacement::Local, false).unwrap();
+        assert_eq!(external, cuteafd_loader_plan::plan::files::ReadRole::ExternalDrafter);
+        let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory(target.path()).unwrap();
         assert!(cuteafd_loader::plan::files::required_tensors(&inventory, external).unwrap().is_empty());
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &[external]).unwrap();
         attach_snapshots(&mut manifest, &[external], &automatic).unwrap();
@@ -6830,9 +6828,9 @@ mod tests {
         let destination = tempfile::tempdir().unwrap();
         std::fs::write(source.path().join("config.json"), b"config").unwrap();
         std::fs::write(destination.path().join("keep.txt"), b"keep").unwrap();
-        let manifest = cuteafd_loader::plan::files::FileManifest {
+        let manifest = cuteafd_loader_plan::plan::files::FileManifest {
             role: "coordinator".into(), snapshot: source.path().display().to_string(),
-            repo_id: None, revision: None, files: vec![cuteafd_loader::plan::files::RequiredFile {
+            repo_id: None, revision: None, files: vec![cuteafd_loader_plan::plan::files::RequiredFile {
                 path: "config.json".into(), bytes: Some(6) }], total_bytes: Some(6), additional_snapshots: Vec::new() };
         let mut args = args(source.path(), 4, false);
         args.fetch = true;
@@ -6857,8 +6855,9 @@ mod tests {
     #[test]
     fn planner_and_serving_share_draft_head_capacity_and_charge() {
         use clap::Parser;
-        use cuteafd_loader::families::{glm5::draft_representation as glm, mimo_v2::draft_representation as mimo};
-        use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
+        use cuteafd_loader_plan::draft_representation as glm;
+        use cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation as mimo;
+        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
         let config = serde_json::json!({"hidden_size":4096, "intermediate_size":12288,
             "num_hidden_layers":5, "num_attention_heads":32, "num_key_value_heads":8,
             "head_dim":128, "vocab_size":154880,
@@ -6939,7 +6938,7 @@ mod tests {
                     assert_eq!(planned, started, "{command} {concurrency} {extra:?}");
                     let charge = |rows| if command == "serve-mimo" {
                         // MiMo borrows a BF16/FP8 head, not K6: F32 logits plus fixed GEMM workspace.
-                        cuteafd_loader::families::mimo_v2::admission::allocation_bytes("draft.workspace.logits",
+                        cuteafd_loader_mimo_v2::families::mimo_v2::admission::allocation_bytes("draft.workspace.logits",
                             &[rows, 154880, 4]).unwrap() as usize + (4 << 20)
                     } else { ProjectionScratchLayout::new(4096, 154880, rows).unwrap().bytes().unwrap() };
                     assert_eq!(charge(planned), charge(started), "{command} draft head charge");
@@ -7067,7 +7066,7 @@ mod tests {
     fn plan_resolves_decode_graph_buckets_from_flag_then_config() {
         use crate::shared::decode_graph::DecodeGraphBuckets;
         use clap::{CommandFactory, FromArgMatches};
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
         let parse = |args: &[&str]| {
             let matches = crate::cli::Cli::command().try_get_matches_from(
                 ["cuteafd", "plan", "/unused"].into_iter().chain(args.iter().copied())).unwrap();
@@ -7079,7 +7078,7 @@ mod tests {
         let mut default = parse(&[]);
         resolve_config(&mut default, &Default::default()).unwrap();
         assert_eq!(default.decode_graph_buckets, DecodeGraphBuckets::Auto);
-        assert_eq!(BucketsMode::from(default.decode_graph_buckets), cuteafd_loader::plan::layout::LayoutOptions::default().decode_graph_buckets);
+        assert_eq!(BucketsMode::from(default.decode_graph_buckets), cuteafd_loader_plan::plan::layout::LayoutOptions::default().decode_graph_buckets);
         for (value, mode, layout) in [("off", DecodeGraphBuckets::Off, BucketsMode::Off),
             ("auto", DecodeGraphBuckets::Auto, BucketsMode::Auto), ("on", DecodeGraphBuckets::On, BucketsMode::On)] {
             let cfg = [("DECODE_GRAPH_BUCKETS".to_string(), value.to_string())].into_iter().collect();
@@ -7098,7 +7097,7 @@ mod tests {
 
     #[test]
     fn v41_planner_audio_defaults_off_and_refuses_explicit_non_off_modes() {
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         let parse = |args: &[&str]| {
             use clap::{CommandFactory, FromArgMatches};
             let matches = crate::cli::Cli::command().try_get_matches_from(
@@ -7131,14 +7130,14 @@ mod tests {
     fn media_modes_parse_on_every_command_and_invalid_modes_fail() {
         use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--vision", "off", "--audio", "auto"]).unwrap();
-        assert_eq!(cli.vision, Some(cuteafd_loader::plan::MediaMode::Off));
-        assert_eq!(cli.audio, Some(cuteafd_loader::plan::MediaMode::Auto));
+        assert_eq!(cli.vision, Some(cuteafd_loader_plan::plan::MediaMode::Off));
+        assert_eq!(cli.audio, Some(cuteafd_loader_plan::plan::MediaMode::Auto));
         assert!(crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--vision", "bad"]).is_err());
     }
 
     #[test]
     fn resolved_checkpoint_ownership_matches_config_and_legacy_choices() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let dir = tempfile::tempdir().unwrap();
         for (family, key, value, expected) in [
             ("glm5_flash", "SPECULATOR", "dspark", DraftOwnership::None),
@@ -7192,9 +7191,9 @@ mod tests {
     #[test]
     fn mimo_default_drafter_tracks_checkpoint_contents_not_alias_or_core_view() {
         let dir = tempfile::tempdir().unwrap();
-        for view in [cuteafd_loader::plan::checkpoint::CoreView::Original,
-            cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
-            cuteafd_loader::plan::checkpoint::CoreView::K6Compact] {
+        for view in [cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact] {
             let mut request = args(dir.path(), 6, false);
             request.attention.core_view = view;
             request.checkpoint_model_id = Some("community/MiMo-MC".into());
@@ -7216,7 +7215,8 @@ mod tests {
 
     #[test]
     fn file_planning_preserves_auto_vision_for_bundled_towers_and_explicit_off() {
-        use cuteafd_loader::plan::{testing::*, MediaMode};
+        use cuteafd_loader::plan::testing::*;
+        use cuteafd_loader_plan::plan::MediaMode;
         for mut config in [serde_json::json!({"model_type":"inkling2"}),
             serde_json::json!({"model_type":"minimax_m3_vl", "vision_config":{}}),
             serde_json::json!({"model_type":"deepseek_v4", "architectures":["DeepseekV4ForCausalLM"]})] {
@@ -7240,7 +7240,7 @@ mod tests {
 
     #[test]
     fn step5_mtp_defaults_on_and_preserves_admitted_depth() {
-        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_loader_plan::plan::spec::DraftOwnership;
         let dir = tempfile::tempdir().unwrap();
         let mut automatic = args(dir.path(), 6, false);
         automatic.layout = true;
@@ -7282,7 +7282,7 @@ mod tests {
     #[test]
     fn planner_and_glm_flash_share_auto_default_and_explicit_off() {
         use clap::Parser;
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         for command in ["plan", "serve-glmf"] {
             for mode in [None, Some("off")] {
                 let mut argv = vec!["cuteafd", command, "--snapshot", "/not-read", "--native-lib", "/not-loaded"];
@@ -7370,7 +7370,7 @@ mod tests {
     #[test]
     fn v41_prefix_and_worker_layout_match_launch_arguments() {
         let mut args = args(std::path::Path::new("/not-read"), 4, false);
-        let mut layout = cuteafd_loader::plan::layout::LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
+        let mut layout = cuteafd_loader_plan::plan::layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
         for entries in [0, 1, 20, 128] {
             args.prefix_cache_entries = Some(entries);
             for (rows, capacity) in [(0, 4096), (80, 256), (256, 256), (1024, 1024), (2048, 4096)] {
@@ -7411,7 +7411,7 @@ mod tests {
             let crate::cli::Commands::Plan(mut args) = cli.command else { panic!("plan") };
             args.memory = cli.memory;
             let mut selected = options(&args).unwrap();
-            selected.layout.as_mut().unwrap().host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
+            selected.layout.as_mut().unwrap().host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
             selected
         };
         let expected = parse(false);
@@ -7438,7 +7438,7 @@ mod tests {
             args.coordinator_weight_budget_gib = cli.coordinator_weight_budget_gib;
             let options = options(&args).unwrap();
             assert_eq!(options.coordinator_budget_bytes, 10 << 30);
-            assert_eq!(options.layout.unwrap().rtx_bytes, vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES]);
+            assert_eq!(options.layout.unwrap().rtx_bytes, vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES]);
         }
     }
 
@@ -7452,8 +7452,8 @@ mod tests {
         request.deployment_peers = vec!["192.0.2.1:19441".into(), "192.0.2.2:19441".into()];
         std::fs::write(&config, "SPARK_0_HOST=rhea\nSPARK_1_HOST=ostrich\n").unwrap();
         let layout = options(&request).unwrap().layout.unwrap();
-        assert_eq!(layout.spark_capacity(0), cuteafd_loader::serving_capacity::spark_memory::measured_bytes("rhea").unwrap());
-        assert_eq!(layout.spark_capacity(1), cuteafd_loader::serving_capacity::spark_memory::measured_bytes("ostrich").unwrap());
+        assert_eq!(layout.spark_capacity(0), cuteafd_loader_placement::serving_capacity::spark_memory::measured_bytes("rhea").unwrap());
+        assert_eq!(layout.spark_capacity(1), cuteafd_loader_placement::serving_capacity::spark_memory::measured_bytes("ostrich").unwrap());
         std::fs::write(&config, "SPARK_0_HOST=unknown\n").unwrap();
         request.spark_ranks = Some(0);
         assert!(options(&request).unwrap().layout.unwrap().spark_rank_bytes.is_empty());
@@ -7462,7 +7462,7 @@ mod tests {
         assert!(error.contains("unknown") && error.contains("spark_memory.json"));
         std::fs::write(&config, "SPARK_0_HOST=REPLACE-ME-spark-0\n").unwrap();
         assert_eq!(options(&request).unwrap().layout.unwrap().spark_capacities(6),
-            cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(2));
+            cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(2));
     }
 
     #[test]
@@ -7472,8 +7472,8 @@ mod tests {
         request.deployment_peers = vec!["10.55.0.5:19441".into(), "10.55.0.1:19441".into()];
         let layout = options(&request).unwrap().layout.unwrap();
         assert_eq!(layout.spark_capacities(2), vec![
-            cuteafd_loader::serving_capacity::spark_memory::measured_bytes("rhea").unwrap(),
-            cuteafd_loader::serving_capacity::spark_memory::measured_bytes("ostrich").unwrap()]);
+            cuteafd_loader_placement::serving_capacity::spark_memory::measured_bytes("rhea").unwrap(),
+            cuteafd_loader_placement::serving_capacity::spark_memory::measured_bytes("ostrich").unwrap()]);
         request.deployment_peers[0] = "unknown:19441".into();
         assert!(options(&request).is_err());
         request.memory.spark_memory_cap = Some(82 << 30);
@@ -7497,10 +7497,10 @@ mod tests {
         request.memory.spark_memory_cap = None;
         let options = options(&request).unwrap();
         assert_eq!(options.spark_budget_bytes, None);
-        assert_eq!(options.maximum_spark_capacity(), cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(4).into_iter().max().unwrap());
+        assert_eq!(options.maximum_spark_capacity(), cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(4).into_iter().max().unwrap());
         let layout = options.layout.unwrap();
         assert_eq!(layout.spark_allocation_budget_bytes, None);
-        assert_eq!(layout.spark_capacities(6), cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(4));
+        assert_eq!(layout.spark_capacities(6), cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(4));
     }
 
     #[test]
@@ -7703,7 +7703,7 @@ mod tests {
     #[test]
     fn glm_flash_index_cache_reaches_the_layout() {
         use clap::Parser;
-        use cuteafd_loader::serving_capacity::GlmfIndexCache;
+        use cuteafd_loader_placement::serving_capacity::GlmfIndexCache;
         let parse = |extra: &[&str]| crate::cli::Cli::try_parse_from(
             ["cuteafd", "plan", "/not-read", "--layout"].into_iter().chain(extra.iter().copied()));
         for (extra, index) in [(&[][..], GlmfIndexCache::Keys),
@@ -7737,16 +7737,16 @@ mod tests {
     #[test]
     fn glm_flash_serving_knobs_reach_the_layout() {
         use clap::Parser;
-        let mut config = cuteafd_loader::plan::testing::glm5_flash_config(45);
+        let mut config = cuteafd_loader_placement::plan::testing::glm5_flash_config(45);
         config["text_config"]["layer_types"] = serde_json::json!((0..45)
             .map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
-        let cfg = cuteafd_loader::families::glm5_flash::GlmNextConfig::from_hf(&config).unwrap();
-        let rank = cuteafd_loader::serving_capacity::glm_flash_cache_geometry(&cfg, 45).unwrap().ranks[0];
+        let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&config).unwrap();
+        let rank = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_cache_geometry(&cfg, 45).unwrap().ranks[0];
         // The standard 45-layer FP32-state geometry: a mark and a sequence's state are 147,619,840 B.
         let (mark, per_sequence) = (rank.retained_mark_bytes, rank.active_state_per_sequence_bytes);
         assert_eq!((mark, per_sequence), (147_619_840, 147_619_840));
         let snapshot = tempfile::tempdir().unwrap();
-        write_snapshot(snapshot.path(), &config, &cuteafd_loader::plan::testing::glm5_flash_tensors(&config), None);
+        write_snapshot(snapshot.path(), &config, &cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&config), None);
         let model = snapshot.path().display().to_string();
         let layout = |extra: &[&str]| {
             let argv = ["cuteafd", "plan", model.as_str(), "--layout", "--spark-ranks", "4", "--rtx", "1",
@@ -7850,12 +7850,11 @@ mod tests {
             assert_eq!(selected.coordinator_gpu_budget_bytes, (95 << 30) + (1 << 29));
             let refused = plan(snapshot.path(), &selected).unwrap();
             assert!(!refused.fits && !refused.executable());
-            use cuteafd_loader::families::mimo_v2::{MimoV2Config, resident::{MimoResidentLayout, MimoResidentOptions},
-                projection::MimoProjectionRepresentation as R};
-            let checkpoint = cuteafd_loader::plan::Checkpoint::open(snapshot.path()).unwrap();
+            use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoV2Config, families::mimo_v2::resident::MimoResidentLayout, families::mimo_v2::resident::MimoResidentOptions, families::mimo_v2::projection::MimoProjectionRepresentation as R};
+            let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(snapshot.path()).unwrap();
             let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
             let ranks = selected.layout.as_ref().map_or(1, |options| options.rtx_bytes.len());
-            use cuteafd_loader::families::mimo_v2::weight_policy::{default_policy, MimoDefaultPolicy};
+            use cuteafd_loader_mimo_v2::{families::mimo_v2::weight_policy::default_policy, families::mimo_v2::weight_policy::MimoDefaultPolicy};
             let qualified_fp8 = default_policy(&checkpoint, &cfg) == MimoDefaultPolicy::Fp8;
             let representation = |name: &str| {
                 let tensor = checkpoint.tensors.iter().find(|tensor| tensor.meta.name == name).unwrap();
@@ -7885,7 +7884,7 @@ mod tests {
     fn glm_flash_auto_vision_plans_text_when_the_template_cannot_mark_images() {
         use clap::Parser;
         use crate::families::glm5_flash::serve::auto_vision_tests::{chat_files, MARKS_IMAGES, TEXT_ONLY};
-        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader_plan::plan::MediaMode;
         let snapshot = tempfile::tempdir().unwrap();
         let model = snapshot.path().display().to_string();
         let planned = |family: &str, extra: &[&str]| {
@@ -7947,8 +7946,8 @@ mod tests {
     fn ergo_cli_layout_plan_resolves_gqa_and_swa_kv_caches_and_refuses_i4_or_foreign_keys() {
         use clap::{CommandFactory, FromArgMatches};
         let snapshot = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(snapshot.path());
-        let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(snapshot.path());
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(snapshot.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_ergo_installed_inventory(snapshot.path());
         let model = snapshot.path().display().to_string();
         let manifest_str = manifest.display().to_string();
         // An empty HF home: the default drafter is never found on the test host.
@@ -7967,7 +7966,7 @@ mod tests {
                 panic!("plan")
             };
             args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
-            args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
+            args.test_host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
             run_plan(args)
         };
         run_cli(&["--speculator", "off", "--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
@@ -8080,8 +8079,8 @@ mod tests {
         assert_eq!(auto_req.native_mtp_layers, 2);
         assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(2));
         assert_eq!(
-            cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &auto_req.speculator),
-            cuteafd_loader::plan::spec::DraftOwnership::NativeMtp
+            cuteafd_loader_plan::plan::spec::DraftOwnership::selected("qwen4_moe", &auto_req.speculator),
+            cuteafd_loader_plan::plan::spec::DraftOwnership::NativeMtp
         );
 
         // 2. Explicit SPECULATOR=mtp + depth 0 (via config or CLI) turns MTP off coherently.
@@ -8119,8 +8118,8 @@ mod tests {
             assert_eq!(req.native_mtp_layers, expected, "input depth {input}");
             assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(expected));
             assert_eq!(
-                cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &req.speculator),
-                cuteafd_loader::plan::spec::DraftOwnership::NativeMtp
+                cuteafd_loader_plan::plan::spec::DraftOwnership::selected("qwen4_moe", &req.speculator),
+                cuteafd_loader_plan::plan::spec::DraftOwnership::NativeMtp
             );
         }
 
@@ -8384,9 +8383,9 @@ mod tests {
         let seeded_hf = tempfile::tempdir().unwrap();
         let pinned_dir = seeded_hf.path()
             .join("hub")
-            .join(format!("models--{}", cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID.replace('/', "--")))
+            .join(format!("models--{}", cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID.replace('/', "--")))
             .join("snapshots")
-            .join(cuteafd_loader::families::qwen4::draft_prefix::REVISION);
+            .join(cuteafd_loader_qwen4::families::qwen4::draft_prefix::REVISION);
         std::fs::create_dir_all(&pinned_dir).unwrap();
         std::fs::write(
             pinned_dir.join("config.json"),

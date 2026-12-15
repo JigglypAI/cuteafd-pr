@@ -133,7 +133,7 @@ fn installed_snapshot_tokenizer_and_literal_shield_match_native_contract() -> an
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_ERGO_API_SNAPSHOT")?);
     let encoding = Arc::new(ErgoEncoding::from_snapshot(&path)?);
     assert_eq!(encoding.tokens(), fixtures::encoding().tokens());
-    let tokenizer = cuteafd_loader::cached_tokenizer(&path)?;
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&path)?;
     for case in goldens()["cases"].as_array().unwrap() {
         let body = &case["body"];
         let prompt = encoding.render(body, case["thinking"].as_bool().unwrap(), &names(body)).unwrap();
@@ -278,7 +278,7 @@ fn stream_args_handles_undeclared_names_and_truncated_calls_safely() {
 fn multiline_tool_descriptions_and_whitespace_added_tokens_keep_valid_json() {
     let encoding = Arc::new(encoding());
     let mut profile = ModelProfile::new("ergo-test", ModelEncoding::Ergo(encoding.clone()));
-    profile.literal_tokens = Arc::new(cuteafd_loader::LiteralTokens::new(
+    profile.literal_tokens = Arc::new(cuteafd_loader_io::LiteralTokens::new(
         ["\n", "\n\n", "\t", "\t\t", TURN, THINK, THINK_CLOSE, CALL, CALL_CLOSE, END, EOS]
             .into_iter()
             .map(str::to_owned),

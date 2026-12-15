@@ -18,12 +18,9 @@ use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ling3::{
-    weights::{self, Cut, Fill, Region},
-    Ling3Attention, Ling3Config,
-};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_ling3::{families::ling3::weights, families::ling3::weights::Cut, families::ling3::weights::Fill, families::ling3::weights::Region, families::ling3::Ling3Attention, families::ling3::Ling3Config};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::BTreeMap;
 
 const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> = ArenaTag::weights("ling3/target");
@@ -425,7 +422,7 @@ mod tests {
                             assert!(!has(&format!("{a}.q_conv1d.weight")));
                         }
                         Ling3Attention::Mla => {
-                            let owner = cuteafd_loader::families::ling3::cache::mla_owner(&cfg, layer, ranks) == Some(rank);
+                            let owner = cuteafd_loader_ling3::families::ling3::cache::mla_owner(&cfg, layer, ranks) == Some(rank);
                             assert_eq!(has(&weights::qkv_a_name(&a)), owner, "layer {layer}");
                             assert_eq!(has(&weights::kv_b_name(&a)), owner);
                         }

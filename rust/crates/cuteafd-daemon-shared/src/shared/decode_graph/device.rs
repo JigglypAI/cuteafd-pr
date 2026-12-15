@@ -184,7 +184,7 @@ pub struct Snapshot {
     pub device: i32,
     pub reserve: u64,
     pub physical_floor: u64,
-    pub reserve_policy: Option<cuteafd_loader::placement::graph_reserve::Resolved>,
+    pub reserve_policy: Option<cuteafd_loader_placement::placement::graph_reserve::Resolved>,
     pub charged: u64,
     /// Measured growth shares held by live executables, excluding estimates and
     /// ghosts. A lower bound after allocator reuse, not physical arena residency.
@@ -534,7 +534,7 @@ pub struct NativePools {
     pub unknown_execs: u64,
 }
 
-use cuteafd_loader::placement::graph_reserve::{GRAPH_CHUNK, capture_growth_headroom};
+use cuteafd_loader_placement::{placement::graph_reserve::GRAPH_CHUNK, placement::graph_reserve::capture_growth_headroom};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct SoftState {
@@ -625,7 +625,7 @@ thread_local! {
 }
 
 pub fn set_physical_floor(text: Option<String>) -> anyhow::Result<()> {
-    cuteafd_loader::placement::graph_reserve::physical_floor(text.as_deref(), 0, 0)?;
+    cuteafd_loader_placement::placement::graph_reserve::physical_floor(text.as_deref(), 0, 0)?;
     install_physical_floor(&PHYSICAL_FLOOR, text)
 }
 
@@ -687,7 +687,7 @@ pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
     if device >= 0 {
         let padding = cuteafd_core::memory_policy::MemoryPolicy::current().memory_padding
             .unwrap_or(cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING);
-        controller.physical_floor = cuteafd_loader::placement::graph_reserve::physical_floor(
+        controller.physical_floor = cuteafd_loader_placement::placement::graph_reserve::physical_floor(
             PHYSICAL_FLOOR.get().and_then(|text| text.as_deref()), device as usize, padding)?;
     }
     controller.basis = basis;
@@ -704,7 +704,7 @@ pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
 }
 
 /// Attach the admitted charge's provenance after a family has bound its banks.
-pub fn set_reserve_policy(device: i32, policy: cuteafd_loader::placement::graph_reserve::Resolved) -> anyhow::Result<()> {
+pub fn set_reserve_policy(device: i32, policy: cuteafd_loader_placement::placement::graph_reserve::Resolved) -> anyhow::Result<()> {
     let devices = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
     let cache = devices.get(&device).and_then(std::sync::Weak::upgrade)
         .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
@@ -1898,7 +1898,7 @@ impl Drop for PrefillScope<'_> {
 pub struct DeviceCache {
     device: i32,
     reserve: u64,
-    reserve_policy: Option<cuteafd_loader::placement::graph_reserve::Resolved>,
+    reserve_policy: Option<cuteafd_loader_placement::placement::graph_reserve::Resolved>,
     charged: u64,
     live_bytes: u64,
     inventory: Inventory,
@@ -3255,7 +3255,7 @@ impl DeviceCache {
         SoftRoom::Queued
     }
 
-    fn apply_reserve_policy(&mut self, policy: cuteafd_loader::placement::graph_reserve::Resolved) {
+    fn apply_reserve_policy(&mut self, policy: cuteafd_loader_placement::placement::graph_reserve::Resolved) {
         if let Some(headroom) = policy.growth_headroom {
             self.soft.margin = self.soft.margin.max(headroom);
             self.soft.limit = self.reserve - self.soft.margin;
@@ -4245,7 +4245,7 @@ mod tests {
 
     #[test]
     fn working_set_reserve_seeds_adaptive_headroom() {
-        use cuteafd_loader::placement::graph_reserve::{WorkingSet, resolve_working_set};
+        use cuteafd_loader_placement::{placement::graph_reserve::WorkingSet, placement::graph_reserve::resolve_working_set};
         let policy = resolve_working_set(None, None, None, 0, WorkingSet {
             w1: 94 << 20, step_growth: 10 << 20, capture_growth: 4 << 20,
         }).unwrap();
@@ -5632,7 +5632,7 @@ mod tests {
 
     #[test]
     fn reserve_policy_snapshot_distinguishes_admission_from_live_arena() {
-        let policy = cuteafd_loader::placement::graph_reserve::resolve_with_extra(
+        let policy = cuteafd_loader_placement::placement::graph_reserve::resolve_with_extra(
             None, Some("50%"), Some("20MB"), 0, false, 100_000_000, 0).unwrap();
         let mut cache = test_cache(-901, policy.bytes);
         cache.reserve_policy = Some(policy);

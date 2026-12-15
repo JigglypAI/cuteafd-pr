@@ -29,16 +29,9 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::{Category, Tag};
 use cuteafd_ffi::{peer_exchange::PeerPlane, programs::Programs, CuteafdDeviceBuffer as B};
-use cuteafd_loader::{
-    families::lfm3::{
-        bms_admission::{CandidateAdmission, RequestShape},
-        cache::KvFormats,
-        Config,
-    },
-    placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
-    plan::Checkpoint,
-};
-use cuteafd_loader::families::lfm3::REDUCE_SLOTS;
+use cuteafd_loader_lfm3::{families::lfm3::bms_admission::CandidateAdmission, families::lfm3::bms_admission::RequestShape, families::lfm3::cache::KvFormats, families::lfm3::Config};
+use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::PhaseOrder, plan::Checkpoint};
+use cuteafd_loader_lfm3::families::lfm3::REDUCE_SLOTS;
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 pub struct Capacity {
@@ -60,7 +53,7 @@ struct ReduceSlots(Cell<usize>);
 impl ReduceSlots {
     fn next(&self) -> usize {
         let slot = self.0.get();
-        self.0.set((slot + 1) % cuteafd_loader::families::lfm3::REDUCE_SLOTS);
+        self.0.set((slot + 1) % cuteafd_loader_lfm3::families::lfm3::REDUCE_SLOTS);
         slot
     }
     /// The slot the next reduction uses: a full decode step's starting parity.
@@ -120,7 +113,7 @@ fn reductions(phases: &[Phase]) -> usize {
 /// lead's `GATHER_PLANES` x `head_rows` arena (`gathered_logit_bytes`).
 fn gather_plane_range(head_rows: usize, plane: usize, rows: usize) -> Result<Range<usize>> {
     ensure!(
-        plane < cuteafd_loader::families::lfm3::GATHER_PLANES && rows > 0 && rows <= head_rows,
+        plane < cuteafd_loader_lfm3::families::lfm3::GATHER_PLANES && rows > 0 && rows <= head_rows,
         "LFM3 gathered plane {plane} of {rows} rows is outside the admitted planes"
     );
     let row = 128000 * 2;
@@ -247,7 +240,7 @@ impl<'a> BmsCandidateRoles<'a> {
                 device.run(|| {
                     library.peer_exchange_initialize()?;
                     library.peer_abort_initialize()?;
-                    if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+                    if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                         library.peer_diagnostic_initialize()?;
                     }
                     Ok(())
@@ -357,7 +350,7 @@ impl<'a> Engine<'a> {
         cap: &Capacity,
         shape: RequestShape,
         admission: &CandidateAdmission,
-        plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+        plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
     ) -> Result<(Self, Vec<SealPrograms<'a>>)> {
         let BmsCandidateRoles { ranks: bound, formats, rows, context, scratch } = roles;
         let world = bound.len();
@@ -542,7 +535,7 @@ impl<'a> Engine<'a> {
                 PeerExchange::new_abortable_sized(
                     library,
                     [rank(0), rank(1)],
-                    &cuteafd_loader::families::lfm3::reduce_receive_sizes(cap.rows),
+                    &cuteafd_loader_lfm3::families::lfm3::reduce_receive_sizes(cap.rows),
                     decode_lane_bytes,
                 )
             })?)
@@ -555,7 +548,7 @@ impl<'a> Engine<'a> {
             .context("LFM3 logit capacity overflow")?;
         let gathered = (world == 2)
             .then(|| -> Result<_> {
-                let bytes = cuteafd_loader::families::lfm3::gathered_logit_bytes(cap.head_rows, 128000)
+                let bytes = cuteafd_loader_lfm3::families::lfm3::gathered_logit_bytes(cap.head_rows, 128000)
                     .context("LFM3 gathered logit extent overflow")?;
                 Allocation::new(device, bytes, Tag::workspace("lfm3/gathered-logits"))
             })
@@ -707,7 +700,7 @@ impl<'a> Engine<'a> {
 
     pub fn enable_graphs(
         &mut self,
-        policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
+        policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     ) -> Result<()> {
         ensure!(
             self.ranks.iter().all(|r| r.programs.bms_full.is_none()),
@@ -1522,7 +1515,7 @@ mod tests {
         decode_lane_bytes, full_step_rows, retire, Phase, ReduceSlots, Tables, TerminalOwner,
         TerminalState,
     };
-    use cuteafd_loader::families::lfm3::{GATHER_PLANES, REDUCE_SLOTS};
+    use cuteafd_loader_lfm3::{families::lfm3::GATHER_PLANES, families::lfm3::REDUCE_SLOTS};
     use anyhow::Result;
     use std::cell::{Cell, RefCell};
 
@@ -2171,7 +2164,7 @@ mod tests {
     fn gathered_planes_are_equal_disjoint_slices_of_the_admitted_arena() -> Result<()> {
         use super::gather_plane_range;
         for head_rows in [1, 4, 64] {
-            let total = cuteafd_loader::families::lfm3::gathered_logit_bytes(head_rows, 128000).unwrap();
+            let total = cuteafd_loader_lfm3::families::lfm3::gathered_logit_bytes(head_rows, 128000).unwrap();
             let zero = gather_plane_range(head_rows, 0, head_rows)?;
             let one = gather_plane_range(head_rows, 1, head_rows)?;
             assert_eq!((zero.start, zero.end, one.start, one.end), (0, total / 2, total / 2, total));

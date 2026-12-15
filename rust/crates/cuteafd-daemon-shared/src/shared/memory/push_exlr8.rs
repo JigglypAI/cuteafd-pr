@@ -4,8 +4,7 @@
 pub mod tests;
 use super::weight_arena::ArenaLayout;
 use anyhow::{ensure, Result};
-use cuteafd_loader::{plan::exlr8::residency::{ExpertSet, Residency},
-    push_load::{builder::{Builder, CheckedPlan, Destination}, PushClient, PushGroup}};
+use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -62,8 +61,8 @@ impl RankPlan {
     }
 }
 
-fn checked_plan(root: &Path, snapshot: &Path, catalog: &cuteafd_loader::OfficialV41Catalog,
-    manifest: &str, layers: &[usize], assignments: &[cuteafd_loader::placement::SparkAssignment],
+fn checked_plan(root: &Path, snapshot: &Path, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    manifest: &str, layers: &[usize], assignments: &[cuteafd_loader_placement::placement::SparkAssignment],
     offers: &[Offer], coordinator: Option<&super::push_exl3::CoordinatorRanks>) -> Result<CheckedPlan> {
     let started = std::time::Instant::now();
     let sparks = assignments.len();
@@ -97,16 +96,16 @@ fn checked_plan(root: &Path, snapshot: &Path, catalog: &cuteafd_loader::Official
     Ok(checked)
 }
 
-pub fn prepare(snapshot: &Path, catalog: &cuteafd_loader::OfficialV41Catalog,
-    manifest: &str, layers: &[usize], assignments: &[cuteafd_loader::placement::SparkAssignment],
+pub fn prepare(snapshot: &Path, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    manifest: &str, layers: &[usize], assignments: &[cuteafd_loader_placement::placement::SparkAssignment],
     offers: &[Offer], coordinator: Option<&super::push_exl3::CoordinatorRanks>) -> Result<PushGroup> {
     let started = std::time::Instant::now();
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let checked = checked_plan(&root, snapshot, catalog, manifest, layers, assignments, offers, coordinator)?;
     let checked_at = started.elapsed();
     ensure!(checked.plan.files.iter().all(|file|
-        cuteafd_loader::push_load::is_push_shard(&root.join(file))), "EXLR8 push source is not a SparkNest shard");
-    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
+        cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))), "EXLR8 push source is not a SparkNest shard");
+    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let source_checked = started.elapsed();

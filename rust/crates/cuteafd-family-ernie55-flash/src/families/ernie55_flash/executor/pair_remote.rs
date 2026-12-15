@@ -28,7 +28,7 @@ impl<'a> PairRemote<'a> {
         Ok(Self { link, add, cancellation, layers, sequence: 0, released: false })
     }
 
-    pub(super) fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+    pub(super) fn selected_admission(&self) -> Option<(cuteafd_loader_placement::placement::SparkIntakeMode, bool)> {
         self.link.selected_admission()
     }
 

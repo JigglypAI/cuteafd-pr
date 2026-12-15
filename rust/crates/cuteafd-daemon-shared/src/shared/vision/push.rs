@@ -164,7 +164,7 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
 
 /// One BF16 media vector's widen windows (one staged step each), shared by the
 /// recorded contribution and the header-only host admission of its staging.
-pub fn transform_windows(path: &std::path::Path, metadata: &cuteafd_loader::SafetensorsTensorMetadata,
+pub fn transform_windows(path: &std::path::Path, metadata: &cuteafd_loader_io::SafetensorsTensorMetadata,
     transform:ReadTransform) -> Vec<Rect> {
     let bytes = metadata.byte_length as usize;
     let window = crate::shared::experts::rtx::dense::TRANSFORM_BYTES & !(transform.source_alignment()-1);
@@ -176,7 +176,7 @@ pub fn transform_windows(path: &std::path::Path, metadata: &cuteafd_loader::Safe
 }
 
 fn append(records: &mut Records, device: i32, address: usize, arena_bytes: usize,
-    path: &std::path::Path, metadata: &cuteafd_loader::SafetensorsTensorMetadata,
+    path: &std::path::Path, metadata: &cuteafd_loader_io::SafetensorsTensorMetadata,
     destination: usize, transform:ReadTransform) -> Result<()> {
     let bytes = usize::try_from(metadata.byte_length)?;
     let resident = transform.resident_bytes(metadata)?;
@@ -243,7 +243,7 @@ pub mod tests {
         assert_eq!(checked.totals.rank_bytes, vec![source]);
         assert_eq!(checked.totals.file_bytes.iter().sum::<u64>(), source);
     }
-    fn seed_payloads<'a>(reads: impl IntoIterator<Item = (&'a std::path::Path, &'a cuteafd_loader::SafetensorsTensorMetadata)>) {
+    fn seed_payloads<'a>(reads: impl IntoIterator<Item = (&'a std::path::Path, &'a cuteafd_loader_io::SafetensorsTensorMetadata)>) {
         use std::os::unix::fs::FileExt;
         // Signed zero, infinities, NaN payloads and finite BF16 values must survive bitwise.
         let pattern: Vec<u8> = [0u16, 0x8000, 0x3f80, 0xbf80, 0x7f80, 0xff80, 0x7fc1, 0x0001]
@@ -290,7 +290,7 @@ pub mod tests {
     #[test]
     fn muse_vision_pcm_share_a_checked_group_without_changing_resident_bytes() {
         let root = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_muse_media_snapshot(root.path(), &[0]);
+        cuteafd_loader_placement::plan::testing::write_muse_media_snapshot(root.path(), &[0]);
         let vision = TowerSpec::muse(root.path(), 4096).unwrap();
         super::super::constants::assert_original_table(&vision);
         assert_vision_plan(root.path(), &vision);
@@ -308,11 +308,11 @@ pub mod tests {
     fn pushed_vision_and_pcm_arenas_match_mounted_bytes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let shard = root.path().join("tower.safetensors");
-        cuteafd_loader::plan::testing::write_safetensors(&shard, &[
-            cuteafd_loader::plan::testing::t("matrix", "BF16", &[8, 16]),
-            cuteafd_loader::plan::testing::t("vector", "BF16", &[8]),
+        cuteafd_loader_placement::plan::testing::write_safetensors(&shard, &[
+            cuteafd_loader_placement::plan::testing::t("matrix", "BF16", &[8, 16]),
+            cuteafd_loader_placement::plan::testing::t("vector", "BF16", &[8]),
         ]);
-        let headers = cuteafd_loader::read_safetensors_metadata(&shard)?;
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&shard)?;
         let reads = headers.into_iter().enumerate().map(|(index, metadata)| super::super::TensorRead {
             path: shard.clone(), metadata, destination: index * 256, transform: if index == 1 {ReadTransform::Bf16ToF32}else{ReadTransform::Direct},
         }).collect::<Vec<_>>();
@@ -346,7 +346,7 @@ pub mod tests {
     #[test]
     fn vision_push_rejects_native_constant_and_record_overlaps() {
         let root = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_muse_media_snapshot(root.path(), &[0]);
+        cuteafd_loader_placement::plan::testing::write_muse_media_snapshot(root.path(), &[0]);
         let spec = TowerSpec::muse(root.path(), 4096).unwrap();
         let prepare = |spec: &TowerSpec| Contribution::prepare(0, Some((spec, 4096)), None, None, None);
         assert!(prepare(&spec).is_ok());
@@ -372,7 +372,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn mimo_fp32_audio_plan_pushes_codebooks_and_widens_bounded_matrices() {
-        use cuteafd_loader::plan::testing::{write_safetensors, Tensor};
+        use cuteafd_loader_placement::{plan::testing::write_safetensors, plan::testing::Tensor};
         use serde_json::json;
         let root = tempfile::tempdir().unwrap();
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/mimo-qualified-pro.json")).unwrap();
@@ -451,7 +451,7 @@ pub mod tests {
         let path = root.path().join("weights");
         let bytes = crate::shared::experts::rtx::dense::TRANSFORM_BYTES * 2 + 2;
         std::fs::File::create(&path).unwrap().set_len(bytes as u64).unwrap();
-        let mut metadata = cuteafd_loader::SafetensorsTensorMetadata {
+        let mut metadata = cuteafd_loader_io::SafetensorsTensorMetadata {
             name: "audio.matrix".into(), dtype: cuteafd_core::DType::Bf16,
             shape: vec![bytes / 2], byte_offset: 0, byte_length: bytes as u64,
         };
@@ -503,7 +503,7 @@ mod narrow_tests {
     #[cfg(test)]
     #[test]
     fn narrowing_is_a_bounded_transient_step_not_a_second_resident_operand() -> Result<()> {
-        let metadata=cuteafd_loader::SafetensorsTensorMetadata {name:"patch".into(),dtype:DType::F32,
+        let metadata=cuteafd_loader_io::SafetensorsTensorMetadata {name:"patch".into(),dtype:DType::F32,
             shape:vec![8],byte_offset:16,byte_length:32};
         let mut records=Records::default();
         append(&mut records,0,4096,256,std::path::Path::new("not-read.safetensors"),&metadata,0,ReadTransform::F32ToBf16)?;

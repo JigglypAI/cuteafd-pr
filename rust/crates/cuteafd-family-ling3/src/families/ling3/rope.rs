@@ -15,7 +15,7 @@
 //! rope program (`rank_norm_pack` for k, `q_absorb` for q) takes from the one
 //! [`Rope`] ([`Rope::mscale`]), so q and k never differ.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::ling3::Ling3Config;
+use cuteafd_loader_ling3::families::ling3::Ling3Config;
 
 /// Frequency slots of the 64 RoPE dims (one per interleaved pair).
 pub const PAIRS: usize = cuteafd_ffi::ling3::QK_ROPE_DIM / 2;

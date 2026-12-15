@@ -20,11 +20,11 @@ fn values(bytes: &[u8]) -> Vec<f32> {
 #[test]
 #[ignore = "requires native AOT, checkpoint and two CUDA GPUs; metadata only"]
 fn cuda_dspark_tp2_planner_matches_serving_inventory() -> Result<()> {
-    use cuteafd_loader::placement::families::deepseek_v41::{owners, resident};
+    use cuteafd_loader_deepseek::{placement::families::deepseek_v41::owners, placement::families::deepseek_v41::resident};
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: the explicitly supplied WIP native library is trusted.
     let lib = unsafe { NativeLibrary::load(&path)? };
-    let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
         &std::env::var("CUTEAFD_SNAPSHOT")?))?;
     let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
     let fp8 = owners::native_manifest(&path, "V41_FP8_AOT.json")?;
@@ -55,7 +55,7 @@ fn cuda_dspark_tp2_planner_matches_serving_inventory() -> Result<()> {
             assert_eq!((actual.resident, actual.peer_half), (home, half));
             assert_eq!(actual.loading_experts, [half; 2]);
             for (index, rank) in [1, 0].into_iter().enumerate() {
-                let stage = catalog.expert_staging(cuteafd_loader::V41ExpertSelection::DsparkTp2 {
+                let stage = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::DsparkTp2 {
                     stage: 0, expert: 0, rank })?.staging_bytes() as u64;
                 assert!(actual.staging[index] >= stage);
                 assert_eq!(actual.loader_peak[index], (half + actual.staging[index])
@@ -81,7 +81,7 @@ fn cuda_dspark_tp2_checkpoint_experts_and_graph() -> Result<()> {
         },
     ];
     let owner = devices[1];
-    let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
     )?;
     let weights = Weights::load_pair(devices, &catalog, [16usize << 30; 2], super::LAYOUT)?;
     eprintln!(

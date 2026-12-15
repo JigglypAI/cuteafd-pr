@@ -1,5 +1,5 @@
 use super::*;
-use cuteafd_loader::media::{EncoderId, ImageFamily, ImageProcessor, ProcessorConfig, RgbImage};
+use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ImageProcessor, media::ProcessorConfig, media::RgbImage};
 
 #[test]
 fn fixture_input_is_exact_across_encoder_architectures_for_mistral_qwen_and_mimo() {
@@ -34,9 +34,9 @@ fn fixture_input_is_exact_across_encoder_architectures_for_mistral_qwen_and_mimo
 
 #[test]
 fn padded_kimi_identity_rebinds_encoder_without_losing_content_geometry() {
-    use cuteafd_loader::media::{ImageGrid, PreparedImage, PreprocessId};
+    use cuteafd_loader_io::{media::ImageGrid, media::PreparedImage, media::PreprocessId};
     let pixels = cuteafd_core::media::ImagePixels { source:[17,13], canvas:[28,28], content:[0,0,17,13] };
-    let mut image = PreparedImage { key:cuteafd_loader::media::ImageKey([0;32]), encoder:EncoderId([120;32]),
+    let mut image = PreparedImage { key:cuteafd_loader_io::media::ImageKey([0;32]), encoder:EncoderId([120;32]),
         processor:PreprocessId([1;32]), grid:ImageGrid {t:1,h:2,w:2}, rgb8:vec![0;28*28*3].into(), pixels,tokens:1 };
     image.key=PreparedImage::key_for_pixels(image.encoder,image.processor,image.grid,&image.rgb8,pixels).unwrap();
     let span=ProbeMedia {start:1,len:1,kind:"image".into(),key:hex(&image.key.0),grid:[1,2,2],

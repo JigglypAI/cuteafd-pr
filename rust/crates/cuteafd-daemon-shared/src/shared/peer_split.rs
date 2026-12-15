@@ -436,8 +436,8 @@ impl<'a> PeerExchange<'a> {
         validate_decode_extent(decode_lane_bytes)?;
         let slots = sizes.len();
         validate_slot_sizes(ranks.map(|rank| rank.device), sizes)?;
-        let diagnostics = cuteafd_loader::serving_capacity::peer_wait_diagnostics();
-        let storage = cuteafd_loader::serving_capacity::PeerStorageLayout::new(slots, *sizes.iter().max().context("empty peer slots")?, diagnostics)?;
+        let diagnostics = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
+        let storage = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(slots, *sizes.iter().max().context("empty peer slots")?, diagnostics)?;
         let end = |rank: usize| -> Result<(End<'a>, Option<PartialOps<'a>>)> {
             on_device(library, ranks[rank].device, || {
                 library.cuda_enable_peer(ranks[1 - rank].device)?;

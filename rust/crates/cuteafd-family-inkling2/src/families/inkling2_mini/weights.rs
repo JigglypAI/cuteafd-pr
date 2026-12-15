@@ -14,12 +14,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::{
-    families::inkling2_mini::weight_layout::MiniTargetWeights as TargetLayout,
-    placement::families::inkling2_mini::{AdmittedMini, LocalPackage, MiniInputs},
-    plan::Checkpoint,
-    serving_capacity::WeightArenaLayout,
-};
+use cuteafd_loader_inkling2::{families::inkling2_mini::weight_layout::MiniTargetWeights as TargetLayout, placement::families::inkling2_mini::AdmittedMini, placement::families::inkling2_mini::LocalPackage, placement::families::inkling2_mini::MiniInputs};
+use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
 use std::collections::BTreeMap;
 
 pub struct MiniTargetWeights<'a> {
@@ -113,9 +109,9 @@ impl<'a> MiniTargetWeights<'a> {
 /// SparkNest push namespace) or via GPU-streaming mount outside push namespaces.
 pub fn deliver_alone<'a>(
     device: Device<'a>,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     checkpoint: &Checkpoint,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     inputs: &MiniInputs,
     admitted: &AdmittedMini,
     media: crate::shared::vision::push::Contribution,
@@ -138,7 +134,7 @@ pub fn deliver_alone<'a>(
             .with_context(|| format!("Inkling 2 Mini weight arena absent from admission: {}", layout.id()))?;
         ensure!(
             planned.bytes == layout.bytes() as u64
-                && planned.location == cuteafd_loader::placement::planner::Location::coordinator(0),
+                && planned.location == cuteafd_loader_placement::placement::planner::Location::coordinator(0),
             "Inkling 2 Mini weight backing differs from solved admission: {}",
             layout.id()
         );
@@ -153,7 +149,7 @@ pub fn deliver_alone<'a>(
     if policy == PushPolicy::Mount {
         let target = MiniTargetWeights::stream(device, checkpoint, &inputs.target)?;
         let draft = if let Some(draft) = &inputs.drafter {
-            let source = cuteafd_loader::formats::block_dspark::recurrent::loading::RecurrentSource::open(view)?;
+            let source = cuteafd_loader_inkling2::families::inkling2::recurrent_draft::loading::RecurrentSource::open(view)?;
             Some(crate::shared::speculation::recurrent_weights::Weights::load(
                 device,
                 &source,
@@ -188,7 +184,7 @@ pub fn deliver_alone<'a>(
     let ((target, draft), mut records) = crate::shared::experts::rtx::dense::recording(|| {
         let target = MiniTargetWeights::stream(device, checkpoint, &inputs.target)?;
         let draft = if let Some(draft) = &inputs.drafter {
-            let source = cuteafd_loader::formats::block_dspark::recurrent::loading::RecurrentSource::open(view)?;
+            let source = cuteafd_loader_inkling2::families::inkling2::recurrent_draft::loading::RecurrentSource::open(view)?;
             Some(crate::shared::speculation::recurrent_weights::Weights::load(
                 device,
                 &source,

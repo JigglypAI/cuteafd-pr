@@ -5763,7 +5763,7 @@ impl NativeLibrary {
         Ok(region)
     }
 
-    /// Registers page-aligned CUDA device storage through dma-buf.
+    /// Registers CUDA device storage through dma-buf (the host pages that hold it).
     ///
     /// # Safety
     /// The allocation must remain live until endpoint destruction completes.

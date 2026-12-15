@@ -135,7 +135,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         Ok(Self { rank, local, link, add, sequence: 0, routes, cancellation, released: false, pending: None, speculative: None })
     }
 
-    pub(super) fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+    pub(super) fn selected_admission(&self) -> Option<(cuteafd_loader_placement::placement::SparkIntakeMode, bool)> {
         self.link.selected_admission()
     }
 

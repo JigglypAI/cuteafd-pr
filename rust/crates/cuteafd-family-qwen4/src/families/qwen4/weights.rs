@@ -10,17 +10,17 @@
 //! up_proj; shared_expert_gate; architecture-specific padding]`, PLE `w_kv = [key_proj;
 //! value_proj]` and FP32 `conv_w [10240, 4]`.
 use crate::shared::memory::device::{Allocation, Device};
-use cuteafd_loader::families::qwen4::weight_layout::rows_key;
+use cuteafd_loader_qwen4::families::qwen4::weight_layout::rows_key;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
-use cuteafd_loader::families::qwen4::resident::{self, fp8_operands, BF16_PROJECTION_OPERANDS};
-use cuteafd_loader::families::qwen4::{Qwen4Attention, Qwen4Config};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
+use cuteafd_loader_qwen4::{families::qwen4::resident, families::qwen4::resident::fp8_operands, families::qwen4::resident::BF16_PROJECTION_OPERANDS};
+use cuteafd_loader_qwen4::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use crate::shared::dense_trellis::CoreWeights;
-use cuteafd_loader::formats::trellis_core::CoreProjection;
+use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use crate::shared::qwen::weights::WeightReader;
 
 #[path = "weights_arena.rs"]
@@ -428,7 +428,7 @@ impl<'a> Qwen4Loader<'a> {
     /// The scale is a target-arena view. Initialize its entire native extent,
     /// including padding, before recording checkpoint conversion for push.
     fn ple_scale(&self, p: &str) -> Result<Allocation<'a>> {
-        let dtype = cuteafd_loader::families::qwen4::weight_layout::ple_scale_dtype(self.checkpoint, p)?;
+        let dtype = cuteafd_loader_qwen4::families::qwen4::weight_layout::ple_scale_dtype(self.checkpoint, p)?;
         let out = self.allocate(&format!("{p}.ple.scale"), 256)?;
         let mut initial = [0u8; 256];
         if dtype.is_none() { initial[..4].copy_from_slice(&1.0f32.to_le_bytes()); }
@@ -508,7 +508,7 @@ impl<'a> Qwen4Loader<'a> {
     /// loader's `FP8_RECIPE` (amax/448, round to nearest even). The BF16 rows are staged only.
     fn block_fp8_projection(&self, stem: &str, shape: [usize; 2]) -> Result<(Allocation<'a>, Allocation<'a>)> {
         use crate::shared::native_attention::{attention_records, AttentionRecord};
-        use cuteafd_loader::families::qwen4::weight_layout::{fp8_arena_names, fp8_weight};
+        use cuteafd_loader_qwen4::{families::qwen4::weight_layout::fp8_arena_names, families::qwen4::weight_layout::fp8_weight};
         let _memory_format = cuteafd_ffi::memory_ledger::format("fp8");
         let name = format!("{stem}.weight");
         ensure!(self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
@@ -518,8 +518,8 @@ impl<'a> Qwen4Loader<'a> {
         let values = self.allocate(&values_name, usize::try_from(extents[0])?)?;
         let scales = self.allocate(&scales_name, usize::try_from(extents[1])?)?;
         let records = attention_records(&self.checkpoint.snapshot, &self.checkpoint.projection(stem)?,
-            cuteafd_loader::plan::checkpoint::CoreView::Fp8Compact, &layout,
-            cuteafd_loader::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Fp8Compact, &layout,
+            cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
             crate::shared::fp8_linear::Fp8Scales::Amax, values.buffer, Some(scales.buffer))?;
         for record in records {
             match record {
@@ -534,7 +534,7 @@ impl<'a> Qwen4Loader<'a> {
     fn trellis(&self, core: &BTreeMap<String, CoreProjection>, stem: &str) -> Result<CoreWeights<'a>> {
         let projection = core.get(stem).with_context(|| format!("{stem}: not in the compact keep-list"))?;
         let layout = crate::shared::dense_trellis::CoreWeightLayout::from_shared(
-            cuteafd_loader::families::qwen4::weight_layout::compact_weight(projection)?);
+            cuteafd_loader_qwen4::families::qwen4::weight_layout::compact_weight(projection)?);
         layout.load_recorded_with(self.device()?, self.checkpoint, &self.dense, self.stream,
             |name, bytes| self.allocate(name, bytes))
     }
@@ -651,7 +651,7 @@ impl<'a> Qwen4Loader<'a> {
         let m = |name: &str| format!("{p}.mlp.{name}");
         ops.insert("gate", self.one(&m("gate.weight"))?);
         let shared = [m("shared_expert.gate_proj.weight"), m("shared_expert.up_proj.weight"), m("shared_expert_gate.weight")];
-        let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+        let layout = cuteafd_loader_qwen4::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
         ops.insert("shared.w_gate_up", self.rows(&shared, layout.padding_rows)?);
         ops.insert("shared.w_down", self.one(&m("shared_expert.down_proj.weight"))?);
         if ple { self.ple_operands(p, &mut ops)?; }
@@ -680,8 +680,8 @@ impl<'a> Qwen4Loader<'a> {
         }
         let _entry = ranks[0].0.enter()?;
         let core = SplitKeep {
-            trellis: cuteafd_loader::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?,
-            fp8: cuteafd_loader::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
+            trellis: cuteafd_loader_qwen4::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?,
+            fp8: cuteafd_loader_qwen4::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
         };
         let head = if core.contains("lm_head") {
             ensure!(!fp8_head, "a split view's LM head has no separate E4M3 copy");
@@ -780,10 +780,10 @@ mod tests {
     fn fp8_compact_keep_list_converts_into_its_admitted_arena_slots() -> Result<()> {
         use crate::shared::experts::rtx::dense::Job;
         use crate::shared::native_attention::{attention_records, AttentionRecord};
-        use cuteafd_loader::families::qwen4::weight_layout::{coordinator_arenas, fp8_arena_names, fp8_core, fp8_weight};
-        use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_qwen4::{families::qwen4::weight_layout::coordinator_arenas, families::qwen4::weight_layout::fp8_arena_names, families::qwen4::weight_layout::fp8_core, families::qwen4::weight_layout::fp8_weight};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
+        cuteafd_loader_qwen4::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
         let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
         let keep = fp8_core(&checkpoint, &cfg)?;
@@ -801,7 +801,7 @@ mod tests {
             let layout = fp8_weight(stem, [n, k]);
             let buffer = |ptr: usize, bytes| cuteafd_ffi::CuteafdDeviceBuffer { ptr: ptr as *mut _, bytes, device_id: 0, flags: 0 };
             let records = attention_records(dir.path(), &checkpoint.projection(stem)?, CoreView::Fp8Compact, &layout,
-                cuteafd_loader::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
+                cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("Qwen4 MoE keep-list projection", true),
                 crate::shared::fp8_linear::Fp8Scales::Amax, buffer(1 << 20, n * k), Some(buffer(1 << 40, n / 128 * (k / 128) * 4)))?;
             // Steps stage contiguous 128-row source windows in order; each window's job reads
             // staging-local rows 0..len and writes exactly that window's E4M3 rows and FP32
@@ -843,7 +843,7 @@ mod tests {
     fn gdn_small_owners_match_admission_and_replay_payloads() -> Result<()> {
         use crate::shared::experts::rtx::dense::{self, DenseLoad};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::testing::{qwen4_config, t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::t, plan::testing::write_snapshot};
         use std::os::unix::fs::FileExt;
         let fixture = Fixture::build()?;
         let library = fixture.load()?;
@@ -897,7 +897,7 @@ mod tests {
                 fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
                 dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None };
             let fp8_loader = Qwen4Loader { fp8_decode: true, ..loader.clone() };
-            let layouts = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(
+            let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(
                 &checkpoint, &cfg, &[0], 1, false,
                 resident::Qwen4Representation { fp8_projections: true, fp8_head: false }, 0)?;
             let payload = layouts.iter().map(|(_, layout)| layout.payload_bytes()).sum::<usize>();
@@ -923,7 +923,7 @@ mod tests {
             let _committed = crate::shared::experts::rtx::push::tests::receive_pushed(
                 Device { library: &library, id: 0 }, None, &checkpoint.snapshot, sockets.path(), &records, None, 0, 0)?;
             assert_eq!(pushed.bytes(), mounted.bytes());
-            let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&[0])?;
+            let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[0])?;
             for model in [&mounted, &pushed] {
                 let receipts = model.allocation_receipts(devices)?;
                 let backings = receipts.iter().filter(|r| r.allocation.view.is_none()).collect::<Vec<_>>();
@@ -962,7 +962,8 @@ mod tests {
     fn ple_scale_is_an_owner_arena_view_with_identical_mount_and_push_bytes() -> Result<()> {
         use crate::shared::experts::rtx::dense::DenseLoad;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_coordinator, t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::t, plan::testing::write_snapshot};
+        use cuteafd_loader_qwen4::plan::testing::qwen4_coordinator;
         use std::os::unix::fs::FileExt;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -1019,9 +1020,9 @@ mod tests {
                     let mut actual = vec![0; 256];
                     device.run(|| library.copy_d2h_quiescent(&mut actual, allocation.buffer))?;
                     assert_eq!(actual, expected, "table={table_dtype} scalar={scalar_dtype} gpu={gpu}");
-                    let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&[0, 1])?;
+                    let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[0, 1])?;
                     let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "ple-test",
-                        cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+                        cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
                         cuteafd_core::memory_layout::Category::Weights, "coordinator weights");
                     allocation.inventory(&mut inventory, "scale")?;
                     assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).count(), 1);

@@ -5,9 +5,9 @@
 //! [`cuteafd_transport::expert::SparkTopology`]: this module never
 //! re-derives executor ids or rank maps, so transport, worker shard selection
 //! and coordinator assembly cannot drift apart.
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Result};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_transport::expert::SparkWorld;
 
 /// The canonical world for the launched physical rank count (coordinator
@@ -63,11 +63,10 @@ pub fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<(
 /// other checkpoint. Only the EXL3 K4 quant has a Spark backend: official FP8
 /// Ling experts stay refused by the generic package recipe.
 pub fn ling_spark_banks(catalog: &OfficialV41Catalog, tp: usize, layers: &[usize])
-    -> Result<Option<Vec<cuteafd_loader::plan::experts::LingRankBanks>>> {
-    use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
-        plan::experts::{ling_bank_recipe, LingHome}};
+    -> Result<Option<Vec<cuteafd_loader_ling3::plan::experts::ling::LingRankBanks>>> {
+    use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::ling_bank_recipe_meta, plan::experts::ling::LingHome};
     let Some(cfg) = catalog.exl3().and_then(|manifest| manifest.ling3()) else { return Ok(None) };
-    let recipe = ling_bank_recipe(cfg, LingRoutedFormat::Exl3K45Mul1, LingHome::default(),
+    let recipe = ling_bank_recipe_meta(cfg, LingRoutedFormat::Exl3K45Mul1, LingHome::default(),
         LingHome { world: tp, layers })?;
     Ok(Some(recipe.ranks(LingRoutedRole::Spark).to_vec()))
 }
@@ -84,7 +83,7 @@ pub fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[
     let tp = world.topology().tp() as usize;
     if ling_spark_banks(catalog, tp, layers)?.is_some() { return Ok(()); }
     let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
-        cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
+        cuteafd_loader_plan::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
     cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, layers)?;
     Ok(())
 }
@@ -290,7 +289,9 @@ pub mod tests {
 
     pub fn write_inkling_release_text_snapshot(snapshot: &std::path::Path, format: &str,
         source: &std::path::Path) -> Result<()> {
-        use cuteafd_loader::{families::inkling2::Inkling2Config, plan::testing::{self, t, write_snapshot}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join(
             "rust/crates/cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         config.as_object_mut().unwrap().remove("vision_config");
@@ -360,7 +361,7 @@ pub mod tests {
     }
 
     pub fn write_minimax_release_text_snapshot(snapshot: &std::path::Path, source: &std::path::Path) -> Result<()> {
-        use cuteafd_loader::plan::testing::{t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join(
             "rust/crates/cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?)?;
         config.as_object_mut().unwrap().remove("vision_config");
@@ -418,9 +419,9 @@ pub mod tests {
     // 42 * 512 * 3 K4 MUL1 projections, 2,105,348 bytes each.
     pub const ERNIE_ROUTED_BYTES: u64 = 135_820_210_176;
 
-    pub fn check_ernie_native_layout(report: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) -> Result<()> {
+    pub fn check_ernie_native_layout(report: &cuteafd_loader_plan::plan::PlanReport, budgets: &[u64]) -> Result<()> {
         use cuteafd_core::memory_layout::{Category, DeviceKind};
-        use cuteafd_loader::plan::Component;
+        use cuteafd_loader_plan::plan::Component;
         let routed: u64 = report.components.iter().filter(|c| c.component == Component::RoutedExpert)
             .map(|c| c.bytes).sum();
         ensure!(routed == ERNIE_ROUTED_BYTES, "ERNIE published target header bytes: {routed}");
@@ -441,8 +442,8 @@ pub mod tests {
         Ok(())
     }
 
-    pub fn check_ernie_serving_report(report: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) -> Result<()> {
-        use cuteafd_loader::plan::RuntimeStatus;
+    pub fn check_ernie_serving_report(report: &cuteafd_loader_plan::plan::PlanReport, budgets: &[u64]) -> Result<()> {
+        use cuteafd_loader_plan::plan::RuntimeStatus;
         check_ernie_native_layout(report, budgets)?;
         ensure!(report.spark_range_refusal.is_none(), "ERNIE unexpected N{} range refusal", budgets.len());
         ensure!(report.runtime == Some(RuntimeStatus::Serving) && report.fits && report.placement_supported
@@ -453,12 +454,12 @@ pub mod tests {
 
     /// Fault controls on the two genuine planner results. With all packaged
     /// worlds enabled, refusing a packaged world is itself the regression.
-    pub fn check_ernie_topology_negative_controls(n8: &cuteafd_loader::plan::PlanReport,
-        n7: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) {
+    pub fn check_ernie_topology_negative_controls(n8: &cuteafd_loader_plan::plan::PlanReport,
+        n7: &cuteafd_loader_plan::plan::PlanReport, budgets: &[u64]) {
         use cuteafd_core::memory_layout::{Category, DeviceKind};
-        use cuteafd_loader::plan::{Hint, RuntimeStatus, spark_range::{BindingCap, RangeRefusal}};
+        use cuteafd_loader_plan::{plan::Hint, plan::RuntimeStatus, plan::spark_range::BindingCap, plan::spark_range::RangeRefusal};
         let size = |requested, maximum| RangeRefusal::Unsupported { requested, minimum: 0, maximum, binding: vec![BindingCap::Size] };
-        let reject = |name: &str, report: &cuteafd_loader::plan::PlanReport, ranks: &[u64], expected: &str| {
+        let reject = |name: &str, report: &cuteafd_loader_plan::plan::PlanReport, ranks: &[u64], expected: &str| {
             let error = check_ernie_serving_report(report, ranks).expect_err(name).to_string();
             assert!(error.starts_with(expected), "ERNIE control {name}: expected {expected}, got {error}");
         };
@@ -496,8 +497,8 @@ pub mod tests {
     }
 
     pub fn write_ernie55_exl3_snapshot(snapshot: &std::path::Path, source: &std::path::Path) -> Result<()> {
-        use cuteafd_loader::{families::ernie55_flash::{Ernie55FlashConfig, weights::{self, Storage}},
-            plan::testing::{t, write_snapshot}};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::weights, families::ernie55_flash::weights::Storage};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join(
             "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
         let cfg = Ernie55FlashConfig::from_hf(&config)?;
@@ -522,7 +523,7 @@ pub mod tests {
     }
 
     pub fn write_hy4_exl3_snapshot(snapshot: &std::path::Path) -> Result<()> {
-        use cuteafd_loader::plan::testing::{t, write_snapshot, Tensor};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot, plan::testing::Tensor};
         let indexer_types: Vec<&str> = (0..78)
             .map(|i| if i == 0 || (i >= 1 && (i - 1) % 4 == 0) { "full" } else { "shared" })
             .collect();
@@ -728,7 +729,7 @@ pub mod tests {
     /// shell validation and checkpoint recipes are checked by serve.
     fn launch_check() -> Result<()> {
         let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
-        let output = cuteafd_loader::plan::testing::process::test_process("bash")
+        let output = cuteafd_loader_placement::plan::testing::process::test_process("bash")
             .args(["-c", "source \"$1/scripts/lib/release-common.sh\"; for SPARK_COUNT in {1..8}; do release_validate_spark_count || exit; done", "launch-test"])
             .arg(source).output()?;
         assert!(output.status.success(), "launcher count qualification: {}", String::from_utf8_lossy(&output.stderr));
@@ -750,7 +751,7 @@ pub mod tests {
             };
             let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
             for ranks in 1..=cuteafd_core::MAX_SPARK_WORLD {
-                let expected = cuteafd_loader::plan::experts::spark_recipe(&format!("{family}:{format}"), intermediate, ranks).is_ok();
+                let expected = cuteafd_loader_placement::plan::experts_core::spark_recipe(&format!("{family}:{format}"), intermediate, ranks).is_ok();
                 let served = require_world(SparkWorld::canonical(ranks)?, &catalog);
                 assert_eq!(served.is_ok(), expected, "{family} TP{ranks}: {served:?}");
             }
@@ -761,7 +762,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn checkpoint_recipe_refuses_unqualified_generic_world() -> Result<()> {
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let (tensors, _) = qwen4_exl3(3, 4);
         write_snapshot(root.path(), &qwen4_config(3), &tensors, None);
@@ -769,7 +770,7 @@ pub mod tests {
         require_world(SparkWorld::canonical(1)?, &catalog)?;
         require_world(SparkWorld::canonical(3)?, &catalog)?;
         let error = require_world(SparkWorld::canonical(5)?, &catalog).unwrap_err();
-        assert!(error.downcast_ref::<cuteafd_loader::plan::experts::SparkRecipeRefusal>().is_some(),
+        assert!(error.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>().is_some(),
             "{error:#}");
         Ok(())
     }

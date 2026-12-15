@@ -126,18 +126,18 @@ impl<'a> Staging<'a> {
     pub(super) fn upload_live_rows(&self, width: Option<usize>) { self.live_width.set(width); }
 
     pub fn bytes(
-        layout: &cuteafd_loader::serving_capacity::step5::Step5CacheLayout,
+        layout: &cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout,
         rank: usize,
     ) -> Result<usize> {
         Self::bytes_for_sequences(layout, rank, 1)
     }
 
     pub(super) fn bytes_for_sequences(
-        layout: &cuteafd_loader::serving_capacity::step5::Step5CacheLayout,
+        layout: &cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout,
         rank: usize,
         sequences: usize,
     ) -> Result<usize> {
-        cuteafd_loader::plan::families::step5::admission::staging_bytes(layout, rank, sequences)
+        cuteafd_loader_step5::plan::families::step5::admission::staging_bytes(layout, rank, sequences)
     }
 
     pub fn new(
@@ -182,7 +182,7 @@ impl<'a> Staging<'a> {
         // writes are per unit (`ring.step`).
         let rows = usize::try_from(cache.layout().step_rows)?;
         let regions = (rows + 7) / 8;
-        let storage = cuteafd_loader::plan::families::step5::admission::staging_layout(
+        let storage = cuteafd_loader_step5::plan::families::step5::admission::staging_layout(
             cache.layout(), cache.rank(), sequences)?;
         ensure!(storage.bytes == bytes, "Step-5 staging backing differs from admission");
         let arena = Arena::new(device, bytes, Tag::staging("step5/transaction-producers"))?;
@@ -1751,7 +1751,7 @@ pub(super) mod tests {
         layout.geometry.ranks[1].persistent_unit_bytes = 0;
         // Positions, eager/graph request ids, eager/graph attention page tables and the live header.
         assert_eq!(Staging::bytes(&layout, 1)?, 64 * 8 + 2 * 256 + 4 * 256
-            + cuteafd_loader::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES);
+            + cuteafd_loader_step5::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES);
         assert!(Staging::bytes(&layout, 0)? > Staging::bytes(&layout, 1)?);
         Ok(())
     }
@@ -1804,7 +1804,7 @@ pub(super) mod tests {
                 assert_eq!(fp8.target_pack_planes(rank)?, [expected; 2]);
                 for sequences in [1, 4, 16] {
                     let before = Staging::bytes_for_sequences(&bf16, rank, sequences)?;
-                    let packed = cuteafd_loader::serving_capacity::PackedWeightRegions::new([before, expected, expected])?;
+                    let packed = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new([before, expected, expected])?;
                     assert_eq!(Staging::bytes_for_sequences(&fp8, rank, sequences)?, packed.bytes);
                 }
             }
@@ -1814,7 +1814,7 @@ pub(super) mod tests {
 
     #[test]
     fn packed_staging_views_share_one_retained_backing_for_every_format() -> Result<()> {
-        use cuteafd_loader::plan::families::step5::admission::staging_layout;
+        use cuteafd_loader_step5::plan::families::step5::admission::staging_layout;
         use cuteafd_core::GqaPlaneKvLayout;
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
@@ -1858,10 +1858,10 @@ pub(super) mod tests {
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
                 (step as usize * 4).max(256),
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
-                cuteafd_loader::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES,
+                cuteafd_loader_step5::plan::families::step5::admission::STAGING_LIVE_HEADER_BYTES,
                 (regions * 4).max(256), (regions * 4).max(256), (regions * 1024).max(256), 4096];
             sizes.extend(vec![(step as usize + 7) * 512; 2 * 23]);
-            let expected = cuteafd_loader::serving_capacity::PackedWeightRegions::new(sizes).unwrap().bytes;
+            let expected = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(sizes).unwrap().bytes;
             assert_eq!(Staging::bytes(&layout, 0).unwrap(), expected);
             assert_eq!(Staging::bytes(&layout, 1).unwrap(), expected);
             assert!(Staging::bytes(&layout, 2).is_err());

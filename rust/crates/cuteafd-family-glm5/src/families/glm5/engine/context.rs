@@ -35,8 +35,7 @@
 use super::*;
 use crate::shared::peer_split::context::{local_pages, page_owner, shard_rows, ContextExchange};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::placement::families::glm5::{context_buffers_rows, context_commit_pages, context_gather,
-    context_workspace_rows, record_page_bytes, GlmContext};
+use cuteafd_loader_glm5::{placement::families::glm5::context_buffers_rows, placement::families::glm5::context_commit_pages, placement::families::glm5::context_gather, placement::families::glm5::context_workspace_rows, placement::families::glm5::record_page_bytes, placement::families::glm5::GlmContext};
 
 /// Bytes of an index page (64 x 128 E4M3 keys, then 64 FP32 scales).
 const INDEX_KEYS: usize = PAGE_ROWS * 128;
@@ -164,10 +163,10 @@ impl<'a> GlmContextSplit<'a> {
     }
 
     pub(super) fn allocation_receipts(&self, engine: &GlmEngine<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use super::allocation::Census;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Allocation, CoordinatorDevices, Lifetime, Location, Receipt};
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Receipt};
         let mut out = Vec::new();
         let physical_devices = engine.census_physical_devices()?;
         let devices = CoordinatorDevices::new(&physical_devices)?;
@@ -713,11 +712,11 @@ mod tests {
     #[test]
     fn borrowers_gather_current_source_rows_after_intervening_formats_with_overlapping_units() -> Result<()> {
         use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units, FfnRoute, PrefillHooks, Unit};
-        let mut cfg = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config())?;
+        let mut cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::mistral_large4_config())?;
         assert_eq!((cfg.kv_source(39), cfg.record_bytes(35), cfg.record_bytes(37)), (35, 528, 656));
         // A different-parity borrower still selects its source's slot and pitch;
         // this mechanism must not depend on ML4's every-fourth-layer schedule.
-        if let cuteafd_loader::families::glm5::GlmVariant::MistralLarge4(ml4) = &mut cfg.variant {
+        if let cuteafd_loader_glm5::families::glm5::GlmVariant::MistralLarge4(ml4) = &mut cfg.variant {
             ml4.kv_sources[40] = 35;
         }
         assert_eq!(prefill_source(&cfg, 40, ContextUnit::default()),
@@ -919,7 +918,7 @@ mod tests {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
         let limit = context_commit_pages(512) as usize;
         let seq = ids(9, 1);
-        for config in [cuteafd_loader::plan::testing::glm5_full_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
+        for config in [cuteafd_loader_placement::plan::testing::glm5_full_config(), cuteafd_loader_placement::plan::testing::mistral_large4_config()] {
             for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
                 let cfg = GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
                 let contracts = record_contracts(&cfg);

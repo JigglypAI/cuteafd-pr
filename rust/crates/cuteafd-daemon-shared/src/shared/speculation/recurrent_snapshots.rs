@@ -3,7 +3,7 @@
 use super::{block_dspark::WindowSnapshots,recurrent_forward::Rank};
 use anyhow::{ensure,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
+use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy;
 
 pub struct Marks<'a> { local:WindowSnapshots<'a> }
 fn part(buffer:Buffer,offset:usize,bytes:usize)->Result<Buffer>{

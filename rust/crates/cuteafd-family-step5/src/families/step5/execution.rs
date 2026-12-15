@@ -11,8 +11,8 @@ use anyhow::{ensure, Context, Result};
 use crate::shared::memory::weight_arena::DeviceWeightArena;
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_hostcache::copy::CopyEngine;
-use cuteafd_loader::{placement::{Hop, HopPoint, LayerMode}, plan::{checkpoint::Checkpoint,
-    families::step5::{coordinator::{CoordinatorContract, RankWeightLayout}, ownership::ExecutionOwnership}}};
+use cuteafd_loader_placement::{placement::Hop, placement::HopPoint, placement::LayerMode, plan::checkpoint::Checkpoint};
+use cuteafd_loader_step5::{plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::ownership::ExecutionOwnership};
 use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RouteEntry,
     ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16};
@@ -29,12 +29,12 @@ fn decode_peer_bytes(capacity: usize) -> usize {
 pub(super) struct NativePlan {
     pub(super) contract: Rc<CoordinatorContract>,
     pub(super) layouts: Vec<RankWeightLayout>,
-    pub(super) native_selection: Option<Rc<cuteafd_loader::plan::families::step5::native::NativeSelection>>,
+    pub(super) native_selection: Option<Rc<cuteafd_loader_step5::plan::families::step5::native::NativeSelection>>,
 }
 impl NativePlan {
     pub(super) fn new(checkpoint: &Checkpoint, ownership: &ExecutionOwnership,
         contract: Rc<CoordinatorContract>) -> Result<Self> {
-        let cfg = cuteafd_loader::plan::families::step5::Config::parse(checkpoint)?;
+        let cfg = cuteafd_loader_step5::plan::families::step5::Config::parse(checkpoint)?;
         let layouts = (0..ownership.ranks()).map(|rank|
             RankWeightLayout::from_contract(&contract, &cfg, rank, ownership.ranks(), Some(ownership)))
             .collect::<Result<Vec<_>>>()?;
@@ -42,7 +42,7 @@ impl NativePlan {
     }
 
     pub(super) fn with_selection(mut self, checkpoint: &Checkpoint, depth: usize, rows: usize,
-        selection: Rc<cuteafd_loader::plan::families::step5::native::NativeSelection>) -> Result<Self> {
+        selection: Rc<cuteafd_loader_step5::plan::families::step5::native::NativeSelection>) -> Result<Self> {
         for layout in &self.layouts { selection.validate_layout(layout, rows)?; }
         let mtp = RankWeightLayout::mtp_from_contract(checkpoint, &self.contract, depth)?;
         selection.validate_layout(&mtp, rows)?;
@@ -81,7 +81,7 @@ impl RankAdmission {
         Ok(Self {
             immutable: self.immutable.checked_add(head.private_scratch_bytes()?)
                 .context("Step-5 native head weight overflow")?,
-            workspace: cuteafd_loader::plan::families::step5::native::with_arena_phase(
+            workspace: cuteafd_loader_step5::plan::families::step5::native::with_arena_phase(
                 self.workspace, projection_bytes, head.workspace_bytes())?,
         })
     }
@@ -159,14 +159,14 @@ impl<'a> NativeOwners<'a> {
             if rank == head_rank {
                 let projection = native_scratch_bytes(&plan.layouts[rank], rows, count)?;
                 if let Some(head) = &head_plan { *admitted = admitted.with_head(head, projection)?; }
-                admitted.workspace = cuteafd_loader::plan::families::step5::native::with_arena_phase(
+                admitted.workspace = cuteafd_loader_step5::plan::families::step5::native::with_arena_phase(
                     admitted.workspace, projection,
-                    cuteafd_loader::plan::families::step5::native::mtp_forecast_workspace(rows, depth, kv_format)?)?;
+                    cuteafd_loader_step5::plan::families::step5::native::mtp_forecast_workspace(rows, depth, kv_format)?)?;
             }
         }
         ensure!(weight_arenas.len() == devices.len(), "Step-5 target arena rank inventory");
-        let catalog = (count > 3).then(|| cuteafd_loader::read_expert_catalog_view(
-            checkpoint.view.as_ref().context("Step-5 execution requires its selected checkpoint view")?)).transpose()?;
+        let catalog = (count > 3).then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            checkpoint.view.as_ref().context("Step-5 execution requires its selected checkpoint view")?, cuteafd_loader_step5::FAMILIES)).transpose()?;
         admit_native(&admission, available, reservations, || {
             let contract = &plan.contract;
             let mut ranks: Vec<Vec<Option<Layer<'a>>>> = (0..ownership.ranks()).map(|_| Vec::new()).collect();
@@ -231,8 +231,8 @@ impl<'a> NativeOwners<'a> {
 
 /// The one serialized native projection scratch shared by a rank's layers.
 fn native_scratch_layout(layout: &RankWeightLayout, rows: usize, count: usize)
-    -> Result<Option<cuteafd_loader::formats::trellis_core::ProjectionScratchLayout>> {
-    cuteafd_loader::plan::families::step5::native::projection_scratch_layout(layout,rows,|name|
+    -> Result<Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>> {
+    cuteafd_loader_step5::plan::families::step5::native::projection_scratch_layout(layout,rows,|name|
         (0..count).any(|layer|name.starts_with(&format!("model.layers.{layer}."))))
 }
 
@@ -243,7 +243,7 @@ fn native_scratch_bytes(layout: &RankWeightLayout, rows: usize, count: usize) ->
 /// The rank's FFN region starts after its largest loaded attention region.
 fn ffn_offset(checkpoint: &Checkpoint, ownership: &ExecutionOwnership, rank: usize, rows: usize,
     count: usize) -> Result<u64> {
-    use cuteafd_loader::plan::families::step5::{native, Config};
+    use cuteafd_loader_step5::{plan::families::step5::native, plan::families::step5::Config};
     let cfg = Config::parse(checkpoint)?;
     if count == 92 { return native::rank_attention_bytes(&cfg, ownership, rank, rows); }
     ensure!(count == 1, "Step-5 native layer inventory");
@@ -359,7 +359,7 @@ impl<'e, 'a> Execution<'e, 'a> {
         let arena = super::weights::target_arena(&plan.layouts[rank], Some(&plan.contract.rope_tables),
             rank as i32, count, false)?;
         let bytes = arena.bytes() as u64;
-        let tail = cuteafd_loader::placement::planner::allocation_granularity_forecast(&[bytes])?;
+        let tail = cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(&[bytes])?;
         Self::rank_admission(programs, checkpoint, ownership, rank, rows, rows, count, &plan)?
             .bytes()?.checked_add(bytes).and_then(|n| n.checked_add(tail))
             .context("Step-5 diagnostic arena charge overflow")
@@ -376,7 +376,7 @@ impl<'e, 'a> Execution<'e, 'a> {
         let arena = super::weights::target_arena(&plan.layouts[rank], Some(&plan.contract.rope_tables),
             rank as i32, 92, false)?;
         let bytes = arena.bytes() as u64;
-        let tail = cuteafd_loader::placement::planner::allocation_granularity_forecast(&[bytes])?;
+        let tail = cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(&[bytes])?;
         admission.immutable = admission.immutable.checked_add(bytes).and_then(|n| n.checked_add(tail))
             .context("Step-5 standalone target backing overflow")?;
         Ok(admission)
@@ -417,12 +417,12 @@ impl<'e, 'a> Execution<'e, 'a> {
                     .with_span(span)?;
                 (plan.workspace_bytes(), "routed")
             };
-            ensure!(planes <= cuteafd_loader::plan::families::step5::native::ffn_region_bytes(rows, span)?,
+            ensure!(planes <= cuteafd_loader_step5::plan::families::step5::native::ffn_region_bytes(rows, span)?,
                 "Step-5 {ffn} FFN planes exceed the shared FFN region");
         }
         let workspace = if !owned { 0 } else {
             ffn_offset(checkpoint, ownership, rank, rows, count)?
-                .checked_add(cuteafd_loader::plan::families::step5::native::ffn_region_bytes(rows, span)?)
+                .checked_add(cuteafd_loader_step5::plan::families::step5::native::ffn_region_bytes(rows, span)?)
                 .and_then(|n| n.checked_add(native_scratch_bytes(&layout, rows, count).ok()?))
                 .context("Step-5 native rank workspace overflow")?
         };
@@ -574,7 +574,7 @@ impl<'a> LoadedNative<'a> {
 
     /// Loads the solver's onboarded routed layers whole on `device` (the entry
     /// GPU) from the installed `rtx-tp1` package, inside `budget` bytes.
-    pub(super) fn with_onboarded(mut self, device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+    pub(super) fn with_onboarded(mut self, device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &std::path::Path, layers: &[usize], rows: usize, budget: usize,
         pushed: Option<crate::shared::experts::rtx::push::PushedExperts<'a>>) -> Result<Self> {
         if layers.is_empty() { return Ok(self); }
@@ -593,7 +593,7 @@ impl<'a> LoadedNative<'a> {
     /// Loads the solver's onboarded routed layers as TP2 halves over both GPUs
     /// from the installed TP2 package (EXL3 `rtx-tp2`, or fp8moe `tp2`),
     /// inside each rank's TP2 arena peak.
-    pub(super) fn with_onboarded_tp2(mut self, devices: [Device<'a>; 2], catalog: &cuteafd_loader::OfficialV41Catalog,
+    pub(super) fn with_onboarded_tp2(mut self, devices: [Device<'a>; 2], catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &std::path::Path, layers: &[usize], rows: usize, budgets: [usize; 2],
         pushed: Option<[crate::shared::experts::rtx::push::PushedExperts<'a>; 2]>) -> Result<Self> {
         if layers.is_empty() { return Ok(self); }
@@ -758,7 +758,7 @@ impl<'e, 'a> MainExecution<'e, 'a> {
                 ensure!(ownership.ranks() == 2, "Step-5 TP2 onboarding needs two ranks");
                 let spec = ownership.execution().spec();
                 let (unit, lanes) = (usize::try_from(spec.rows)?, usize::try_from(spec.lanes)?);
-                use cuteafd_loader::plan::families::step5::admission::{tp2_exchange_requests, Tp2Exchange};
+                use cuteafd_loader_step5::{plan::families::step5::admission::tp2_exchange_requests, plan::families::step5::admission::Tp2Exchange};
                 let kind = match &weights {
                     crate::shared::experts::rtx::Tp2Weights::Exl3(_) => Tp2Exchange::Exl3,
                     crate::shared::experts::rtx::Tp2Weights::Fp8(_) => Tp2Exchange::Fp8,
@@ -791,8 +791,8 @@ impl<'e, 'a> MainExecution<'e, 'a> {
                 };
                 onboard.prime(&devices, unit, &scratch_layout(unit))?;
                 let mut expected = tp2_exchange_requests(unit, lanes, kind)?;
-                if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
-                    expected.push(cuteafd_loader::serving_capacity::PeerStorageLayout::new(
+                if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+                    expected.push(cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(
                         2 * lanes, scratch, true)?.progress_bytes as u64);
                 }
                 expected.sort_unstable();
@@ -978,7 +978,7 @@ impl<'e, 'a> Execution<'e, 'a> {
     /// Attaches the section banks and resolves `--decode-graph-buckets` through
     /// the shared switch; returns the bucketed decode width when active.
     pub(super) fn configure_graphs(&mut self, enabled: bool, buckets: crate::shared::decode_graph::DecodeGraphBuckets,
-        layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<Option<usize>> {
+        layout: Option<cuteafd_loader_step5::serving_capacity::step5_graphs::Step5GraphLayout>) -> Result<Option<usize>> {
         let width = super::live_rows::decode_rows(self.main.rows);
         let bucketed = self.resolve_buckets(buckets, enabled, width)?.then_some(width);
         if enabled {
@@ -1425,7 +1425,7 @@ fn request_identity(ordinal: u64) -> Result<u64> {
 /// Returns true when rank `rank`'s routed FFN finish at `layer` can fuse into
 /// the start of `layer + 1`'s `Projection` section without crossing a hop or
 /// rank handoff.
-fn plan_fuses_finish(plan: &cuteafd_loader::placement::LayerExecutionPlan,
+fn plan_fuses_finish(plan: &cuteafd_loader_placement::placement::LayerExecutionPlan,
     layers: usize, rank: usize, layer: usize) -> Result<bool> {
     let next = layer + 1;
     if next >= layers { return Ok(false); }
@@ -1823,7 +1823,7 @@ impl<E: CopyEngine> LayerKernels for Bindings<'_, '_, '_, '_, '_, E> {
         self.layer = layer;
         let fuse_ffn = self.graphing() && matches!(
             self.execution.ownership.execution().mode(layer)?,
-            LayerMode::Whole { gpu, ffn: cuteafd_loader::placement::FfnMode::Owner } if usize::from(gpu) == rank
+            LayerMode::Whole { gpu, ffn: cuteafd_loader_placement::placement::FfnMode::Owner } if usize::from(gpu) == rank
         );
         if fuse_ffn { self.select_ffn(layer)?; }
         self.attention_with_post(rank, layer, fuse_ffn)
@@ -2029,7 +2029,7 @@ mod tests {
     use super::*;
     use crate::shared::peer_split::{attention::{LayerProtocol, layer_pipeline_with},
         order::{check_submission_faults, host::{HostSchedule, check_host}}};
-    use cuteafd_loader::plan::families::step5::Config;
+    use cuteafd_loader_step5::plan::families::step5::Config;
     use std::cell::Cell;
 
     #[test]
@@ -2147,10 +2147,12 @@ mod tests {
     /// embedding only in that backing and private head scratch kept outside it.
     #[test]
     fn planned_arena_charges_equal_the_served_arenas_and_single_tails() -> Result<()> {
-        use cuteafd_loader::{placement::*, plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::placement::*;
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         let fixture = tempfile::tempdir()?;
         testing::write_step5_exl3_snapshot(fixture.path());
-        let checkpoint = Checkpoint::coordinator(fixture.path(), false, true)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, fixture.path(), false, true)?;
         let cfg = Config::parse(&checkpoint)?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let manifest = testing::step5_native_manifest(fixture.path());
@@ -2159,8 +2161,8 @@ mod tests {
             let report = testing::plan(fixture.path(), &PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(sparks),
                 draft_ownership: Some(plan::spec::DraftOwnership::NativeMtp),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                    rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks], workspace_manifest: Some(manifest.clone()),
+                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; ranks], workspace_manifest: Some(manifest.clone()),
                     context_tokens: 1 << 20, ..Default::default() }), ..Default::default()
             })?;
             let placement = report.solver_placement.as_ref().context("arena-test placement")?;
@@ -2187,19 +2189,19 @@ mod tests {
                 for (name, bytes) in &rope {
                     assert_eq!(served.view(name).map(|v| v.bytes()), Some(*bytes), "rank {rank} {name}");
                 }
-                let admitted = cuteafd_loader::plan::families::step5::native::rank_admission_for_layout(
+                let admitted = cuteafd_loader_step5::plan::families::step5::native::rank_admission_for_layout(
                     &contract, &cfg, layout, &ownership, rank, 64, 64, 1)?;
                 let head = rank == usize::from(ownership.execution().spec().head_gpu);
                 let head_scratch = if head { layout.core.get("lm_head.weight").map(|core|
-                    cuteafd_loader::formats::head::native_private_scratch_for_weight(core, 64)?.packed_bytes())
+                    cuteafd_loader_placement::formats::head::native_private_scratch_for_weight(core, 64)?.packed_bytes())
                     .transpose()?.unwrap_or(0) as u64 } else { 0 };
                 assert_eq!(admitted.immutable, head_scratch);
                 assert_eq!(admitted.weight_arenas[0].0, served);
-                let components = cuteafd_loader::placement::planner::weight_arena_components(
-                    &served, cuteafd_loader::placement::planner::Location::coordinator(rank as u8),
-                    cuteafd_loader::placement::planner::Lifetime::RESIDENT, 1, cuteafd_core::memory_layout::MemoryKind::Weights)?;
+                let components = cuteafd_loader_placement::placement::planner::weight_arena_components(
+                    &served, cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8),
+                    cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT, 1, cuteafd_core::memory_layout::MemoryKind::Weights)?;
                 let charge = components.iter().filter(|component| !matches!(component.kind,
-                    cuteafd_loader::placement::planner::ComponentKind::ResidentWeight(_)))
+                    cuteafd_loader_placement::placement::planner::ComponentKind::ResidentWeight(_)))
                     .map(|component| component.bytes.at(1)).collect::<Result<Vec<_>, _>>()?
                     .into_iter().sum::<u64>();
                 assert_eq!(charge, (served.bytes() as u64).div_ceil(2 << 20) * (2 << 20));
@@ -2220,7 +2222,9 @@ mod tests {
 
     #[test]
     fn exl3_draft_prices_cover_every_min_rank_and_actual_onboarding_home() -> Result<()> {
-        use cuteafd_loader::{placement::*, plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::placement::*;
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
         let fixture = tempfile::tempdir()?;
         testing::write_step5_exl3_snapshot(fixture.path());
         let manifest = testing::step5_native_manifest(fixture.path());
@@ -2233,8 +2237,8 @@ mod tests {
                 placement: ExpertPlacement::from_spark_ranks(sparks),
                 draft_ownership: Some(if native_mtp { plan::spec::DraftOwnership::NativeMtp }
                     else { plan::spec::DraftOwnership::None }),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                    rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; gpus], workspace_manifest: Some(manifest.clone()),
+                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus], workspace_manifest: Some(manifest.clone()),
                     pool_tokens: pool, context_tokens: pool.unwrap_or(1 << 20),
                     ..Default::default() }), ..Default::default()
             })?;
@@ -2263,7 +2267,7 @@ mod tests {
 
     #[test]
     fn exl3_draft_prices_filter_onboarded_layers_and_require_all_rank_reports() -> Result<()> {
-        use cuteafd_loader::placement::*;
+        use cuteafd_loader_placement::placement::*;
         let cfg = config();
         for (gpus, sparks, onboarded) in [(1, 3, vec![]), (1, 3, vec![3]), (2, 6, vec![3, 7])] {
             let modes = (0..cfg.layers).map(|layer| {
@@ -2342,9 +2346,9 @@ mod tests {
     #[test]
     fn bootstrap_matches_checkpoint_ingress_and_widest_wire() -> Result<()> {
         use super::super::experts::StepExperts;
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         for (format, dtype, row_bytes) in [
-            (StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), ExpertV2Dtype::Fp8E4m3Ue8m0K32, H + H / 32),
+            (StepExperts::Exl3(vec![4, 6], cuteafd_loader_io::Exl3Codebook::Mcg), ExpertV2Dtype::Fp8E4m3Ue8m0K32, H + H / 32),
             (StepExperts::Native(ExpertFormat::Fp8Block128), ExpertV2Dtype::Bf16, H * 2),
             (StepExperts::Native(ExpertFormat::Nvfp4), ExpertV2Dtype::Bf16, H * 2),
         ] {
@@ -2426,7 +2430,7 @@ mod tests {
 
     #[test]
     fn single_rank_target_uses_common_pipeline() -> Result<()> {
-        use cuteafd_loader::placement::*;
+        use cuteafd_loader_placement::placement::*;
         let cfg = config();
         let modes = vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
         let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
@@ -2495,10 +2499,10 @@ mod admission_tests {
         assert_eq!(RankAdmission { immutable: 0, workspace: u64::MAX }.with_head(&head, 0)?.workspace, u64::MAX);
         let projection = 257_851_656;
         let head = super::super::head::tests::admission_plan(3 * 2752);
-        let layer = cuteafd_loader::plan::families::step5::native::layer_workspace(2752, 3 * 2752, true, 64)?;
+        let layer = cuteafd_loader_step5::plan::families::step5::native::layer_workspace(2752, 3 * 2752, true, 64)?;
         let base = RankAdmission { immutable: 0, workspace: layer + projection };
         let runtime = base.with_head(&head, projection)?;
-        let offline = cuteafd_loader::plan::families::step5::native::with_arena_phase(
+        let offline = cuteafd_loader_step5::plan::families::step5::native::with_arena_phase(
             base.workspace, projection, head.workspace_bytes())?;
         assert_eq!(runtime.workspace, offline);
         assert_eq!(runtime.workspace - projection, layer.max(head.workspace_bytes()));
@@ -2599,7 +2603,7 @@ mod admission_tests {
 /// finish, and each layer's OUTPUT until its next attention.
 #[cfg(test)]
 mod unit_overwrite_tests {
-    use cuteafd_loader::plan::families::step5::native;
+    use cuteafd_loader_step5::plan::families::step5::native;
     use std::ops::Range;
 
     const CHUNK: usize = 2048;
@@ -2842,7 +2846,7 @@ mod unit_overwrite_tests {
 #[cfg(test)]
 mod executor_schedule_tests {
     use crate::shared::prefill_pipeline::{prefill_schedule, prefill_units, FfnRoute, Step, Unit};
-    use cuteafd_loader::plan::families::step5::native;
+    use cuteafd_loader_step5::plan::families::step5::native;
     use std::ops::Range;
 
     const LAYERS: usize = 92;
@@ -2968,7 +2972,7 @@ mod decode_extent_tests {
     #[test]
     fn declared_decode_extent_matches_native_residual_and_tp2_packets() {
         use crate::shared::experts::rtx::pair::PackedRoutes;
-        use cuteafd_loader::plan::families::step5::admission::Tp2Exchange;
+        use cuteafd_loader_step5::plan::families::step5::admission::Tp2Exchange;
         for capacity in [32usize, 64, 2048] {
             let rows = capacity.min(64);
             for kind in [Tp2Exchange::Exl3, Tp2Exchange::Fp8] {
@@ -2984,7 +2988,7 @@ mod decode_extent_tests {
 
     #[test]
     fn finish_fusion_and_coalesced_section_budget_match_1x_and_2x_step5_plans() -> Result<()> {
-        use cuteafd_loader::placement::*;
+        use cuteafd_loader_placement::placement::*;
         let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
             rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
         let build_plan = |modes: Vec<LayerMode>| -> Result<LayerExecutionPlan> {

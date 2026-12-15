@@ -8,7 +8,7 @@
 //! (`reference.rs`) checks the chain; the device backend binds the W4-W8
 //! exports to the same calls, so serving is integration, not a new chain.
 use anyhow::{ensure, Result};
-use cuteafd_loader::families::kimi_k3::config::{KimiAttention, KimiK3Config};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config};
 
 /// The mix sites of a layer: before attention and before the FFN; the
 /// model's output mix precedes the final norm.
@@ -145,7 +145,7 @@ mod tests {
     }
 
     fn cfg() -> KimiK3Config {
-        KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap()
+        KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap()
     }
 
     #[test]

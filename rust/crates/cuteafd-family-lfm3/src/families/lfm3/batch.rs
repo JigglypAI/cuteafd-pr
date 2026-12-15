@@ -2,7 +2,7 @@
 use crate::shared::prefill_pipeline::UnitSegment;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::prefix::AppendRing;
-use cuteafd_loader::families::lfm3::cache::PAGE_ROWS;
+use cuteafd_loader_lfm3::families::lfm3::cache::PAGE_ROWS;
 use std::{collections::HashSet, ops::Range};
 
 pub struct Placement<'a> {

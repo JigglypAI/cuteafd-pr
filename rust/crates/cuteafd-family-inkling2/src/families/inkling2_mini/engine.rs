@@ -11,7 +11,7 @@ use super::{
 };
 use crate::shared::{decode_graph::device::Cycle, prefill_pipeline::Unit, token_io::DeviceLogits};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::inkling2_mini::{Inkling2MiniConfig, LoopVisit};
+use cuteafd_loader_inkling2::{families::inkling2_mini::Inkling2MiniConfig, families::inkling2_mini::LoopVisit};
 
 pub struct Execution<'a> {
     pub(super) graphs: Option<DecodeGraphs<'a>>,
@@ -343,7 +343,7 @@ impl<'a> Execution<'a> {
         if keys.is_empty() {
             return Ok((0, 0));
         }
-        let max_decode = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
+        let max_decode = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
             max_sequences as u64,
             decode_rows,
             has_draft,

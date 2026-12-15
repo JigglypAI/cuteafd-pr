@@ -5,9 +5,8 @@ use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, prefix::{budg
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding};
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
-use cuteafd_loader::{families::inkling2::{admission::{gather_with_weights, Coordinator, FactsRequest, SelectedWeights}, Inkling2Config},
-    placement::{families::inkling2::{self, AdmittedInkling, InklingInputs}, planner::PrefillShape,
-        AttentionPlacement, Onboard, ResidentWeights}, plan::Checkpoint};
+use cuteafd_loader_inkling2::{families::inkling2::admission::gather_with_weights, families::inkling2::admission::Coordinator, families::inkling2::admission::FactsRequest, families::inkling2::admission::SelectedWeights, families::inkling2::Inkling2Config, placement::families::inkling2, placement::families::inkling2::AdmittedInkling, placement::families::inkling2::InklingInputs};
+use cuteafd_loader_placement::{placement::planner::PrefillShape, placement::AttentionPlacement, placement::Onboard, placement::ResidentWeights, plan::Checkpoint};
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -62,8 +61,8 @@ fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
     ensure!(options.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == options.peers.len(),
         "Inkling Spark endpoints must be distinct");
     cuteafd_core::concurrency::validate("inkling2", options.sequences)?;
-    let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)?.ring_rows;
-    cuteafd_loader::families::inkling2::verify::verify_ring(cfg.window, ring, inkling2::DECODE_ROWS as usize)?;
+    let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)?.ring_rows;
+    cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(cfg.window, ring, inkling2::DECODE_ROWS as usize)?;
     ensure!(options.context_tokens == 0 || options.context_tokens <= cfg.max_position as u64,
         "Inkling context exceeds checkpoint");
     ensure!(options.prefill.rows > 0 && options.prefill.rows <= 4096 && options.prefill.rows % 64 == 0
@@ -86,7 +85,7 @@ pub struct PreparedBms<'a> {
     prepared:Prepared<'a>,
     programs:&'a Programs<'a>,
     owners_started:bool,
-    solved:cuteafd_loader::families::inkling2::bms_plan::SolvedSmall,
+    solved:cuteafd_loader_inkling2::families::inkling2::bms_plan::SolvedSmall,
 }
 impl<'a> PreparedBms<'a> {
     pub fn request_owners(&mut self,streams:&[std::rc::Rc<crate::shared::memory::device::Stream<'a>>])
@@ -108,14 +107,14 @@ impl<'a> PreparedBms<'a> {
 }
 fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2Config,options:Options<'_>)->Result<PreparedBms<'a>> {
-    let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
+    let revision=cuteafd_loader_inkling2::families::inkling2::bms_plan::pinned_revision()?;
     let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
     Ok(PreparedBms {prepared,programs,owners_started:false,solved:solved.context("private BMS solve absent")?})
 }
 fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2Config,options:Options<'_>,bms_revision:Option<&str>)
-    ->Result<(Prepared<'a>,Option<cuteafd_loader::families::inkling2::bms_plan::SolvedSmall>)> {
-    use cuteafd_loader::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
+    ->Result<(Prepared<'a>,Option<cuteafd_loader_inkling2::families::inkling2::bms_plan::SolvedSmall>)> {
+    use cuteafd_loader_inkling2::{families::inkling2::bms_admission::CandidateAdmission, families::inkling2::bms_plan};
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
         options.drafter,options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
@@ -130,8 +129,8 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::INKLING2)
         .map_err(|geometry| anyhow::anyhow!("Inkling requires isolated process geometry, found {geometry:?}"))?;
     let catalog = match &checkpoint.view {
-        Some(view) => cuteafd_loader::read_expert_catalog_view(view)?,
-        None => cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?,
+        Some(view) => cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_inkling2::FAMILIES)?,
+        None => cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&checkpoint.snapshot, cuteafd_loader_inkling2::FAMILIES)?,
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
     let mut module_pins = Vec::new();
@@ -153,7 +152,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     // the sampled pre-weight code; `decide` publishes the decision once they bound.
     let mut live_facts = {
         // Graph state only reads whether a reserve is charged; the exact-row census decides it.
-        let policies = (0..gpus).map(|rank| cuteafd_loader::serving_capacity::inkling2_graphs::policy(
+        let policies = (0..gpus).map(|rank| cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(
             rank, gpus, options.decode_graphs, false)).collect::<std::result::Result<Vec<_>, _>>()?;
         super::live::facts(crate::shared::decode_graph::DecodeGraphState::effective(options.decode_graphs, policies),
             &manifest, &selected_weights.targets, options.kv_format, options.swa_format, options.decode_rows as usize)
@@ -163,7 +162,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
         (format, cfg.transformer.kv_heads / gpus));
     let body_rows = options.prefill.rows.max(u64::from(options.decode_rows)) as usize;
-    let replay_cap = cuteafd_loader::families::inkling2::execution::replay_capacity(options.decode_rows as usize);
+    let replay_cap = cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(options.decode_rows as usize);
     let fir_commit = if replay_cap == 64 { "fir_history_commit" } else { "fir_history_commit_m128" };
     let compact_programs = (0..gpus).map(|rank|
         selected_weights.compact_programs(&manifest, rank, body_rows))
@@ -177,7 +176,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         if let Some(prototype)=&bms_prototype {
             let plan=&prototype.ranks[rank];
             kernels.push(Kernels::bind_bms_candidate(programs,plan)?);
-            let names=cuteafd_loader::families::inkling2::bms_target_names(false,gpus,options.decode_rows as usize,plan.layout)?;
+            let names=cuteafd_loader_inkling2::families::inkling2::bms_target_names(false,gpus,options.decode_rows as usize,plan.layout)?;
             let (loaded,_)=programs.load_matching(|name|names.iter().any(|n|n==name))?;
             ensure!(loaded==names.len(),"Inkling private BMS selected code not fully loaded before sample");
         } else {
@@ -197,7 +196,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
             }
         }
         if options.drafter.is_some(){
-            programs.load_matching(|name|cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
+            programs.load_matching(|name|cuteafd_loader_inkling2::families::inkling2::selected_draft_program(name, recurrent)
                 || name.starts_with("draft_bf16_") || name == fir_commit)?;
         }
         if let Some(tensors) = catalog.fp8() {
@@ -225,16 +224,16 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let samples = runtime.gpus.iter().map(|sample| (sample.total_bytes,
         policy.gpu_cap_bytes(sample.total_bytes), sample.free_bytes)).collect();
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let host_cache_bytes = match options.prefix.host_cache_bytes {
         HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes),
     };
     let request = FactsRequest { target_pool_tokens: None, vision: options.vision.vision,
         vision_replicas: options.vision.vision_replicas,
-        media_cache_bytes: options.vision.media_cache_bytes, kv_format: options.kv_format, swa_format: options.swa_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader::families::inkling2::draft::Selection{
+        media_cache_bytes: options.vision.media_cache_bytes, kv_format: options.kv_format, swa_format: options.swa_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader_inkling2::families::inkling2::draft::Selection{
         kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest),
         coordinator: Coordinator::Measured { samples, loaded_code: vec![0; gpus] }, attention: AttentionPlacement::Heads,
-        spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
+        spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),
         prefill: options.prefill, decode_graphs: options.decode_graphs, decode_graph_buckets: bucketed, decode_rows: options.decode_rows, context_tokens: options.context_tokens, pool_tokens: options.pool_tokens,
         sequences: options.sequences, host, host_cache_bytes,
         prefix_entries: options.prefix.prefix_cache_entries as u64,
@@ -242,21 +241,21 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         replies: cuteafd_core::spark_reply::requested(),
         head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         expert_usage: options.expert_usage, resident_weight_limit: options.resident_weights };
-    let spark_bytes=cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
+    let spark_bytes=cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
         &options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     let (inputs,admitted,private)=if let Some(revision)=bms_revision {
-        let mut candidate=cuteafd_loader::families::inkling2::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
+        let mut candidate=cuteafd_loader_inkling2::families::inkling2::admission::gather_bms_with_weights(&request,selected_weights,revision)?;
         candidate.apply_spark_budgets(&spark_bytes)?;
         let req=inkling2::request(candidate.inputs().context,options.pool_tokens,options.onboard,
-            options.prefill,cuteafd_loader::placement::planner::Operation::Serving,
+            options.prefill,cuteafd_loader_placement::placement::planner::Operation::Serving,
             candidate.inputs().resident_weight_limit,request.replies);
         let solved=candidate.admit(req)?;
         (solved.inputs().clone(),solved.admitted().clone(),Some(solved))
     } else {
         let mut inputs = gather_with_weights(&request, selected_weights)?;
-        cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
+        cuteafd_loader_placement::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets,&spark_bytes)?;
         let admitted = inputs.admit(inkling2::request(inputs.context, options.pool_tokens, options.onboard,
-            options.prefill, cuteafd_loader::placement::planner::Operation::Serving,
+            options.prefill, cuteafd_loader_placement::placement::planner::Operation::Serving,
             inputs.resident_weight_limit, request.replies))?;
         (inputs,admitted,None)
     };
@@ -265,8 +264,8 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
         // Both admissions charge the pre-weight sample (context plus every selected module)
         // once, as one named owner (`sampled_baseline::charge_once`, 8cc96a3c58): the budget is
         // `Forecast { occupied: 0 }`, never still `Sampled` (#671).
-        ensure!(inputs.code[rank]==0 && cuteafd_loader::placement::sampled_baseline::charged_once(&admitted.solved,
-            cuteafd_loader::placement::planner::Location::coordinator(rank as u8), sample.total_bytes, sample.free_bytes),
+        ensure!(inputs.code[rank]==0 && cuteafd_loader_placement::placement::sampled_baseline::charged_once(&admitted.solved,
+            cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8), sample.total_bytes, sample.free_bytes),
             "Inkling admission must charge rank {rank}'s pre-weight sample (preloaded code) exactly once");
         tracing::info!(rank, selected = compact_programs[rank].len(), sampled_free = sample.free_bytes,
             module_bytes = sample.module_bytes, "Inkling compact programs included in admitted pre-weight sample");
@@ -285,15 +284,15 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
 /// endpoint is selected before target allocation and native views remain private
 /// until both push participants and Spark workers commit their exact assignment.
 pub fn deliver<'a>(library: &'a NativeLibrary,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
     prepared: &Prepared<'a>, options: &Options<'_>, media: crate::shared::vision::push::Contribution)
     -> Result<(Vec<super::weights::TargetWeights<'a>>, Vec<Vec<crate::shared::experts::rtx::push::PushedExperts<'a>>>,
         Vec<crate::shared::speculation::recurrent_weights::Weights<'a>>)> {
     use crate::shared::{memory::device::Device, placement::{spark_rings, SparkAdmission}};
     use cuteafd_core::{ExpertGeometry, SparkEndpoint};
-    use cuteafd_loader::placement::SparkWorkingSet;
+    use cuteafd_loader_placement::placement::SparkWorkingSet;
     use cuteafd_transport::{worker_selection::ModelAdmission, TcpTransportConfig};
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_inkling2::FAMILIES)?;
     let inputs = &prepared.inputs;
     let admitted = &prepared.admitted;
     let working = SparkWorkingSet { rtx_layers: inputs.routed[..admitted.onboard].to_vec(),
@@ -319,7 +318,7 @@ pub fn deliver<'a>(library: &'a NativeLibrary,
 
 /// Construct the execution after exact shared admission and grouped delivery.
 pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, checkpoint: &Checkpoint,
     cfg: &Inkling2Config, options: Options<'_>) -> Result<(super::engine::Execution<'a>, InklingInputs, AdmittedInkling, ModelEncoding, crate::shared::vision::still::Ready)> {
     use crate::shared::{memory::device::{Device, Stream}, spark_intake::SparkLink};
     use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
@@ -327,7 +326,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     let phase = crate::shared::memory::load_timing::Split::start();
     let decode_graphs = options.decode_graphs;
     let candidate = if options.bms_oracle.is_some() {
-        ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+        ensure!(view.is_mc() && view.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
             "Small BMS commit verification requires the original MC view");
         Some(prepare_bms_candidate(library, programs, checkpoint, cfg, options)?)
     } else { None };
@@ -340,7 +339,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     // Use the allocating solve, including all Spark owners. The shared READY and
     // first-retirement captures index the pre-weight samples by coordinator rank.
     let solved = &prepared.admitted.solved;
-    cuteafd_loader::placement::reserve::log_plan(solved, "inkling2");
+    cuteafd_loader_placement::placement::reserve::log_plan(solved, "inkling2");
     let mut provenance = reconciliation_provenance(&prepared.runtime, prepared.inputs.spark_ranks,
         options.sequences, options.decode_rows, solved.pool_tokens);
     provenance["native_sha256"] = crate::shared::memory_report::ready::hash_file(library.loaded_path())?.into();
@@ -357,7 +356,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     let mut media = crate::shared::vision::still::Ready::load(options.vision, &checkpoint.snapshot,
         options.native_lib, library, &physical, prepared.inputs.vision.as_ref()
             .and_then(|vision| vision.admitted(&prepared.admitted.solved)),
-        cuteafd_loader::media::ImageFamily::Inkling2, prepared.inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
+        cuteafd_loader_io::media::ImageFamily::Inkling2, prepared.inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
     let (targets, pushed, draft_weights) = deliver(library, view, checkpoint, prepared, &options, std::mem::take(&mut media.push))?;
     phase.log("inkling2 grouped weight delivery");
     cuteafd_bench::context::phase("Inkling grouped weight delivery");
@@ -378,7 +377,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, bucketed, .. } = prepared;
     let layout = &inputs.targets[0];
 
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_inkling2::FAMILIES)?;
     let backings = match &inputs.local {
         inkling2::LocalPackage::Installed { backings } => backings[admitted.onboard].as_slice(),
         _ if admitted.onboard == 0 => &[],
@@ -411,7 +410,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     let mut lead_kernels = kernels.next().context("Inkling lead kernels absent")?;
     lead_kernels.bind_compact(programs, stream.clone(), layout, body_rows, decode_rows.min(64), inputs.target_fp8_scratch[0])?;
     if peer_stream.is_some() && !draft_weights.is_empty() && layout.stored_head().is_none() {
-        let width = cuteafd_loader::shared::vocabulary::shard(cfg.vocab_size,128,0)?.len();
+        let width = cuteafd_loader_io::shared::vocabulary::shard(cfg.vocab_size,128,0)?.len();
         lead_kernels.draft_head=Some(device.run(|| Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs,&[(cfg.hidden,width)],64)?))?);
     }
     let mut execution = super::engine::Execution::new(link, requests, head,
@@ -432,7 +431,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
         peer_kernels.bind_compact(programs, peer_stream.clone(), &inputs.targets[1],
             body_rows, decode_rows.min(64), inputs.target_fp8_scratch[1])?;
         if !draft_weights.is_empty() && inputs.targets[1].stored_head().is_none() {
-            let width = cuteafd_loader::shared::vocabulary::shard(cfg.vocab_size,128,1)?.len();
+            let width = cuteafd_loader_io::shared::vocabulary::shard(cfg.vocab_size,128,1)?.len();
             peer_kernels.draft_head=Some(peer_stream.device.run(|| Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs,&[(cfg.hidden,width)],64)?))?);
         }
         execution.peer = Some(super::engine::Peer { graphs: None, exchange, requests,
@@ -444,7 +443,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
         let mut layout=facts.layout.clone();
         for rank in &mut layout.runtime{
             let projection = rank.buffers.iter().filter(|(name, _)| matches!(name.as_str(), "projection.trellis" | "projection.fp8" | "step.partial_f32")).cloned().collect::<Vec<_>>();
-            *rank=cuteafd_loader::formats::block_dspark::recurrent::runtime::RecurrentRuntimeLayout::new(&layout.config,
+            *rank=cuteafd_loader_inkling2::families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout::new(&layout.config,
                 rank.slots,rank.sequences,rank.context_rows,usize::try_from(inputs.context.maximum)?,
                 usize::try_from(admitted.solved.pool_tokens)?,library.sm_count()? as usize,rank.kv_cache,
                 rank.rank.rank,rank.rank.ranks,rank.rank.lead)?;
@@ -458,9 +457,9 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
             &execution.head, &execution.kernels, execution.peer.as_ref().map(|peer| super::head::PeerHead { kernels: &peer.kernels, target: &peer.target }),
             usize::try_from(inputs.prefill.rows)?,usize::try_from(inputs.prefill.waves)?,decode_rows,inputs.prefix_mark_slots)?));
     }
-    let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+    let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
     let mut weights = crate::shared::memory::receipts::Inventory::new(devices, "inkling_target",
-        cuteafd_loader::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights, "Inkling target");
+        cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights, "Inkling target");
     execution.target.inventory(&mut weights, "lead")?;
     if let Some(peer) = &execution.peer { peer.target.inventory(&mut weights, "peer")?; }
     for receipt in weights.receipts.iter().filter(|receipt| receipt.allocation.view.is_none()) {
@@ -473,7 +472,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     ensure!(weights.receipts.iter().filter(|receipt| receipt.allocation.view.is_none()).count() == inputs.gpus,
         "Inkling one target arena per physical rank differs");
     let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "retained",
-        cuteafd_loader::placement::planner::Lifetime::TARGET, cuteafd_core::memory_layout::Category::Workspace, "Inkling requests");
+        cuteafd_loader_placement::placement::planner::Lifetime::TARGET, cuteafd_core::memory_layout::Category::Workspace, "Inkling requests");
     let mut census = crate::shared::memory::receipts::Census::default();
     execution.requests.allocation_receipts(&mut inventory, &mut census, devices)?;
     execution.head.inventory(&mut inventory, "inkling2.head")?;
@@ -489,7 +488,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     // Attach after every persistent target/draft owner is resident, so the
     // graph controller starts from the same non-graph allocation baseline.
     use super::graphs::DecodeGraphs;
-    use cuteafd_loader::serving_capacity::inkling2_graphs;
+    use cuteafd_loader_inkling2::serving_capacity::inkling2_graphs;
     let policies = (0..inputs.gpus).map(|rank| inkling2_graphs::policy(rank, inputs.gpus, decode_graphs, bucketed))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let attach = |rank: usize, stream: &crate::shared::memory::device::Stream<'a>| {
@@ -536,7 +535,7 @@ mod tests {
     }
 }
 
-fn drafter_report(ranks: usize, lead: usize, devices: &[i32], plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
+fn drafter_report(ranks: usize, lead: usize, devices: &[i32], plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let placement = if ranks == 1 { Placement::Whole } else { Placement::Split };
     report::admitted(Kind::Dspark, placement, u8::try_from(lead)?, devices, plan)
@@ -577,7 +576,7 @@ fn allocating_samples_reach_ready_and_first_retirement_in_rank_order() {
     let mut inputs = json!({"memory_reconciliation_provenance":
         reconciliation_provenance(&runtime, 1, 64, 128, 2194944)});
     for (name, kind) in [("rtx0", DeviceKind::Gpu), ("rtx1", DeviceKind::Gpu), ("spark0", DeviceKind::Spark)] {
-        inputs[format!("device.{name}")] = json!(cuteafd_loader::placement::reserve::breakdown(name, kind, 1000, 0, &[]));
+        inputs[format!("device.{name}")] = json!(cuteafd_loader_placement::placement::reserve::breakdown(name, kind, 1000, 0, &[]));
     }
     let mut out = json!({});
     for stage in ["ready", "first_request"] {

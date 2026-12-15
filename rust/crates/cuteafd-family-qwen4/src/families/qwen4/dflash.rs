@@ -22,7 +22,7 @@ use crate::shared::speculation::dflash::{self, ContextRow, DflashConfig, DflashD
     TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::families::qwen4::draft_prefix::{CommittedInterval, WarmAdmission, WarmDflashContext, WarmRingLayout};
+use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::CommittedInterval, families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmDflashContext, families::qwen4::draft_prefix::WarmRingLayout};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
@@ -75,14 +75,14 @@ impl SlotCommit {
 
 /// The drafter's own config against the target.
 pub(super) fn check_config(config: &DflashConfig, hidden: usize, vocab: usize, layers: usize) -> Result<()> {
-    cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::check_target(config, hidden, vocab, layers)
+    cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter::check_target(config, hidden, vocab, layers)
 }
 
 impl<'a> Qwen4Dflash<'a> {
     /// Loads `snapshot` on the engine's device and stream with one context ring
     /// per state slot; a draft step takes up to `sequences` blocks.
     pub(super) fn load(engine: &Qwen4Engine<'a>, snapshot: &Path, kv_cache: cuteafd_core::GqaPlaneKvLayout,
-        parsed: &cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter, sequences: usize,
+        parsed: &cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter, sequences: usize,
         warm: Option<WarmAdmission>) -> Result<Self> {
         parsed.require_snapshot(snapshot)?;
         let config = parsed.config();
@@ -90,7 +90,7 @@ impl<'a> Qwen4Dflash<'a> {
         if let Some(warm) = warm {
             ensure!(WarmRingLayout::new(config, kv_cache)? == warm.layout(),
                 "Qwen4 warm DFlash2 runtime layout differs from admitted identity");
-            ensure!(parsed.warm_identity(&cuteafd_loader::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
+            ensure!(parsed.warm_identity(&cuteafd_loader_io::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
                 "Qwen4 warm DFlash2 checkpoint changed after admission");
         }
         match &engine.weights.head {
@@ -102,10 +102,10 @@ impl<'a> Qwen4Dflash<'a> {
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
-        let requests = cuteafd_loader::families::glm5::draft_physical::gqa_checkpoint_arena_requests_with_config(
-            snapshot, config, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, 0, 1)?;
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
-            cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
+        let requests = cuteafd_loader_plan::draft_physical::gqa_checkpoint_arena_requests_with_config(
+            snapshot, config, cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, 0, 1)?;
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+            cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
         let arena = DeviceWeightArena::new(device, layout, tag())?;
         tracing::info!(arena = arena.layout().id(), bytes = arena.layout().bytes(), views = arena.layout().views().len(),
             "Qwen4 DFlash2 weight arena allocated");
@@ -115,7 +115,7 @@ impl<'a> Qwen4Dflash<'a> {
                 dflash::prefetch(snapshot).join().map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 read panicked"))??
             };
             DflashDrafter::load_with_config(library, engine.programs, TargetProjection::Bf16, snapshot, config, file, engine.stream,
-                engine.slots, sequences, mask, true, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
+                engine.slots, sequences, mask, true, cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
                 crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16, kv_cache,
                 |id, name, bytes| {
                     ensure!(id == device.id, "Qwen4 DFlash2 weight {name} requested on GPU {id}, not {}", device.id);

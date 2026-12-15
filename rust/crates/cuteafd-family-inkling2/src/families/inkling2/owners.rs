@@ -5,7 +5,7 @@ use crate::shared::memory::{device::{Allocation, Stream}, receipts::Inventory};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_core::memory_layout::Tag;
-use cuteafd_loader::families::inkling2::execution::UnitLayout;
+use cuteafd_loader_inkling2::families::inkling2::execution::UnitLayout;
 use std::{collections::BTreeMap, rc::Rc};
 
 /// Arithmetic borrows storage; request state never becomes unit scratch.
@@ -24,7 +24,7 @@ pub trait UnitBuffers<'a> {
 pub struct PackedMember {
     pub sequence: usize,
     pub rows: std::ops::Range<usize>,
-    pub metadata: cuteafd_loader::families::inkling2::execution::UnitMetadata,
+    pub metadata: cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata,
 }
 
 pub struct PackedLayerUnit<'u, 'a> {
@@ -40,7 +40,7 @@ impl<'a> UnitBuffers<'a> for PackedLayerUnit<'_, 'a> {
         let Some((backing, width)) = self.unit.replay.get() else { return Ok(None) };
         let (range, _) = self.cache.layout.conv.field(0, 0, field)?;
         let offset = range.start / 4;
-        let replay_rows = cuteafd_loader::families::inkling2::execution::replay_capacity(self.unit.layout.rows);
+        let replay_rows = cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(self.unit.layout.rows);
         let offset = (self.layer*replay_rows*width+offset)*4;
         Ok(Some((super::cache::view(backing, offset, backing.bytes-offset)?, width)))
     }
@@ -115,7 +115,7 @@ pub struct UnitOwner<'a> {
     buffers: BTreeMap<String, Allocation<'a>>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     decode_attention:bool,
-    bms_unit: Option<(cuteafd_loader::families::inkling2::bms_admission::UnitCandidate,usize)>,
+    bms_unit: Option<(cuteafd_loader_inkling2::families::inkling2::bms_admission::UnitCandidate,usize)>,
     bms_launch: std::cell::RefCell<Option<super::bms::PreparedLaunch>>,
     bms_ready: std::cell::Cell<bool>,
 }
@@ -124,7 +124,7 @@ impl<'a> UnitOwner<'a> {
 
     /// The caller retains replay storage through every queued convolution and commit.
     pub fn set_replay(&self, replay: Option<(Buffer, usize)>) -> Result<()> {
-        let replay_rows = cuteafd_loader::families::inkling2::execution::replay_capacity(self.layout.rows);
+        let replay_rows = cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(self.layout.rows);
         ensure!(replay.is_none_or(|(buffer,width)| width == 9216 + 2048 / self.layout.head_parts && buffer.device_id==self.stream.device.id
             && buffer.bytes>=48*replay_rows*width*4), "convolution replay backing differs from admitted geometry");
         self.replay.set(replay);
@@ -150,7 +150,7 @@ impl<'a> UnitOwner<'a> {
         Ok(unit)
     }
     pub fn segment_metadata(&self, cache: &super::cache::CacheBank<'a>, sequence: usize, layer: usize,
-        rows: std::ops::Range<usize>, metadata: &cuteafd_loader::families::inkling2::execution::UnitMetadata,
+        rows: std::ops::Range<usize>, metadata: &cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata,
         uploads: &mut crate::shared::token_table::RetainedUploads<'a>) -> Result<()> {
         ensure!(metadata.rows() == rows.len(), "Inkling segment metadata row count differs");
         let segment = self.segment(cache, sequence, layer, rows)?;
@@ -272,8 +272,8 @@ impl<'a> UnitOwner<'a> {
         owner.zero()?;
         Ok(owner)
     }
-    pub fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2::Inkling2Config,
-        rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
+    pub fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader_inkling2::families::inkling2::Inkling2Config,
+        rank:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
         let layout=rank.small_unit_layout(cfg,decode)?;
         let mut owner=Self::allocate(stream,layout)?;
         owner.decode_attention=decode;
@@ -337,7 +337,7 @@ impl<'a> UnitOwner<'a> {
             Ok(())
         })
     }
-    pub fn uploads(&self, cfg: &cuteafd_loader::families::inkling2::Inkling2Config, members: usize)
+    pub fn uploads(&self, cfg: &cuteafd_loader_inkling2::families::inkling2::Inkling2Config, members: usize)
         -> Result<crate::shared::token_table::RetainedUploads<'a>> {
         self.stream.device.run(|| crate::shared::token_table::RetainedUploads::new(
             self.stream.device, self.layout.upload_shape(cfg, members)?))
@@ -360,7 +360,7 @@ pub struct RequestOwners<'a> {
 impl<'a> RequestOwners<'a> {
     pub fn allocation_receipts(&self, inventory: &mut Inventory<'_>,
         census: &mut crate::shared::memory::receipts::Census,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>) -> Result<()> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>) -> Result<()> {
         self.cache.inventory(inventory)?;
         let decode = format!("inkling2.decode.{}", self.rank);
         self.decode.inventory(inventory, &decode)?;
@@ -374,7 +374,7 @@ impl<'a> RequestOwners<'a> {
             .chain(self.prefill_uploads.iter().enumerate().map(|(slot, uploads)| (format!("inkling2.unit.{}.{slot}.uploads", self.rank), uploads))) {
             let backing = inventory.receipts.iter().find(|receipt| receipt.allocation.id.ends_with(&format!(".{name}"))
                 && receipt.allocation.bytes == uploads.mapped_alias().bytes as u64
-                && receipt.allocation.location == cuteafd_loader::placement::planner::Location::PINNED)
+                && receipt.allocation.location == cuteafd_loader_placement::placement::planner::Location::PINNED)
                 .with_context(|| format!("Inkling upload alias has no pinned owner {name}"))?.allocation.id.clone();
             census.mapped(format!("{name}.mapped"), backing, uploads.mapped_alias(), devices)?;
         }
@@ -383,8 +383,8 @@ impl<'a> RequestOwners<'a> {
     /// Private startup only: all solved BMS payloads and every unchanged
     /// unit buffer/retained upload are checked before the first allocation.
     pub fn validate_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedSmall, rank:usize)->Result<()> {
-        use cuteafd_loader::placement::planner::Location;
+        solved:&cuteafd_loader_inkling2::families::inkling2::bms_plan::SolvedSmall, rank:usize)->Result<()> {
+        use cuteafd_loader_placement::placement::planner::Location;
         let cfg=&solved.inputs().cfg;
         let candidate=solved.candidate();
         candidate.validate_solved(solved.solved())?;
@@ -413,7 +413,7 @@ impl<'a> RequestOwners<'a> {
     }
 
     pub fn rank_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>,solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedSmall,rank:usize)->Result<Self> {
+        stream:Rc<Stream<'a>>,solved:&cuteafd_loader_inkling2::families::inkling2::bms_plan::SolvedSmall,rank:usize)->Result<Self> {
         Self::validate_bms(programs,solved,rank)?;
         let rank_plan=&solved.candidate().ranks[rank];
         let cfg=&solved.inputs().cfg;
@@ -425,9 +425,9 @@ impl<'a> RequestOwners<'a> {
         Ok(Self {cache,decode,prefill:vec![prefill],decode_uploads,prefill_uploads,rank})
     }
 
-    pub fn rank(stream: Rc<Stream<'a>>, inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-        admitted: &cuteafd_loader::placement::families::inkling2::AdmittedInkling, rank: usize) -> Result<Self> {
-        use cuteafd_loader::placement::{LayerMode, planner::Location};
+    pub fn rank(stream: Rc<Stream<'a>>, inputs: &cuteafd_loader_inkling2::placement::families::inkling2::InklingInputs,
+        admitted: &cuteafd_loader_inkling2::placement::families::inkling2::AdmittedInkling, rank: usize) -> Result<Self> {
+        use cuteafd_loader_placement::{placement::LayerMode, placement::planner::Location};
         ensure!(rank < inputs.gpus && admitted.placement.layers.iter().all(|layer| match inputs.gpus {
             1 => matches!(layer.mode, LayerMode::Whole { gpu: 0, .. }),
             2 => layer.mode == LayerMode::HeadSplit,
@@ -437,7 +437,7 @@ impl<'a> RequestOwners<'a> {
         let sequences = usize::try_from(inputs.sequences)?;
         let context = usize::try_from(inputs.context.maximum)?;
         let pages = usize::try_from(admitted.solved.pool_tokens.div_ceil(64))?;
-        let cache_layout = cuteafd_loader::families::inkling2::execution::CacheLayout::with_formats(cfg, sequences, pages, inputs.kv_format, inputs.swa_format, inputs.gpus)?;
+        let cache_layout = cuteafd_loader_inkling2::families::inkling2::execution::CacheLayout::with_formats(cfg, sequences, pages, inputs.kv_format, inputs.swa_format, inputs.gpus)?;
         let mark_slots = inputs.prefix_mark_slots;
         let decode_layout = UnitLayout::serving_decode_formats(cfg, inputs.decode_rows as usize, context, inputs.kv_format, inputs.swa_format, sequences, inputs.gpus)?;
         let prefill_layout = UnitLayout::serving_formats(cfg, usize::try_from(inputs.prefill.rows)?, context, inputs.kv_format, inputs.swa_format, sequences, inputs.gpus)?;
@@ -453,7 +453,7 @@ impl<'a> RequestOwners<'a> {
         owner(&format!("inkling2.cache.{rank}.conv"), cache_layout.conv.bytes()?, device)?;
         if mark_slots > 0 { owner(&format!("inkling2.cache.{rank}.marks"), cache_layout.retained_bytes(mark_slots)?, device)?; }
         for &layer in &cache_layout.global_layers {
-            let bytes = usize::try_from(cuteafd_loader::placement::planner::sm120_request_backing(cache_layout.layer_page_bytes()? as u64)?)?;
+            let bytes = usize::try_from(cuteafd_loader_placement::placement::planner::sm120_request_backing(cache_layout.layer_page_bytes()? as u64)?)?;
             owner(&format!("inkling2.kv.{layer}.{rank}.records"), bytes, device)?;
         }
         for (prefix, layout) in std::iter::once((format!("inkling2.decode.{rank}"), &decode_layout))
@@ -526,7 +526,7 @@ mod packed_tests {
         Ok(())
     }
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::inkling2::{execution::{CacheLayout, UnitMetadata}, Inkling2Config};
+    use cuteafd_loader_inkling2::{families::inkling2::execution::CacheLayout, families::inkling2::execution::UnitMetadata, families::inkling2::Inkling2Config};
 
     #[test]
     fn packed_metadata_keeps_sequence_frontiers_and_whole_row_offsets() -> Result<()> {
@@ -541,7 +541,7 @@ mod packed_tests {
         cfg.layers = 2;
         cfg.local = vec![true, false];
         let cache = super::super::cache::CacheBank::new(vec![stream.clone()], CacheLayout::new(&cfg, 2, 4)?, 0)?;
-        let mut unit = UnitOwner::new(stream.clone(), UnitLayout::serving_format(&cfg, 4, 128, cuteafd_loader::families::inkling2::DEFAULT_KV, 2)?)?;
+        let mut unit = UnitOwner::new(stream.clone(), UnitLayout::serving_format(&cfg, 4, 128, cuteafd_loader_inkling2::families::inkling2::DEFAULT_KV, 2)?)?;
         let mut uploads = unit.uploads(&cfg, 2)?;
         let members = vec![
             PackedMember { sequence: 1, rows: 0..1, metadata: UnitMetadata::new(&cfg, 63..64, &[2], 4)? },

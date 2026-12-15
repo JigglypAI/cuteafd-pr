@@ -1,5 +1,5 @@
 use super::*;
-use cuteafd_loader::plan::testing::{fp8, mimo_flash_config, mxfp4, nvfp4, write_snapshot};
+use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::mimo_flash_config, plan::testing::mxfp4, plan::testing::nvfp4, plan::testing::write_snapshot};
 use std::{fs::File, os::unix::fs::FileExt};
 
 pub fn fixture(
@@ -41,7 +41,7 @@ pub fn fixture(
         for (projection, rows, columns) in
             [("gate", 1024, 128), ("up", 1024, 128), ("down", 128, 1024)]
         {
-            tensors.push(cuteafd_loader::plan::testing::t(
+            tensors.push(cuteafd_loader_placement::plan::testing::t(
                 format!("model.layers.2.mlp.experts.{expert}.{projection}_proj.weight"),
                 "BF16",
                 &[rows, columns],
@@ -238,7 +238,7 @@ fn coordinator_whole_and_tp2_selected_planes_match_mount_after_spark_ranks() -> 
 #[test]
 fn qwen_absolute_draft_is_a_full_checkpoint_set_on_either_physical_gpu() -> Result<()> {
     use crate::shared::{experts::layer::ExpertLayer, memory::push_coordinator::CoordinatorExpertPlan};
-    use cuteafd_loader::plan::testing::{qwen4_config, t};
+    use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::t};
     let root = tempfile::tempdir()?;
     let mut config = qwen4_config(1);
     config["quantization_config"] = serde_json::json!({"quant_method": "fp8", "weight_block_size": [128, 128]});
@@ -271,7 +271,7 @@ fn qwen_absolute_draft_is_a_full_checkpoint_set_on_either_physical_gpu() -> Resu
         }}
     }
     // A role-filtered draft catalog has no backbone headers, but keeps absolute ID 1.
-    let draft = cuteafd_loader::read_qwen4_mtp_expert_catalog(root.path(), 1)?;
+    let draft = cuteafd_loader_qwen4::plan::families::qwen::read_qwen4_mtp_expert_catalog(root.path(), 1)?;
     for gpu in [0, 1] {
         let backbone = CoordinatorExpertPlan::native_selected(&catalog,
             &[ExpertLayer::BackboneTp2 { layer: 0, rank: gpu }], gpu, usize::MAX)?;
@@ -330,7 +330,7 @@ fn planar_rank_images_match_mount_at_tp4_tp6_with_native_scalar_tails() -> Resul
                         arena_bytes: admitted as u64,
                         placement: plan.placement.clone(),
                     };
-                    let assignment = cuteafd_loader::placement::SparkAssignment {
+                    let assignment = cuteafd_loader_placement::placement::SparkAssignment {
                         rank: rank as u32,
                         resident_bytes: admitted as u64,
                         slices: vec![plan.layers[0].slice.clone().into()],
@@ -490,7 +490,7 @@ fn installed_native_complete_rank_plans_fit_admission_and_control_frames() -> Re
         .fp8()
         .context("installed checkpoint has no native expert headers")?;
     let shape = catalog.routed_experts();
-    let root = cuteafd_loader::push_load::namespace(&snapshot)
+    let root = cuteafd_loader_placement::push_load::namespace(&snapshot)
         .map(|(root, _)| root)
         .unwrap_or_else(|_| snapshot.clone());
     for world in [4, 6] {
@@ -574,8 +574,8 @@ fn coordinator_suffix_preserves_fp8_and_nvfp4_spark_plans() -> Result<()> {
 #[ignore = "requires installed MiniMax headers, a CPU build slot and explicit NVMe fixture directory"]
 fn installed_minimax_nvfp4_push_and_mount_match_with_synthetic_payloads() -> Result<()> {
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::{RoutedExpertShape,
-        plan::{checkpoint::Checkpoint, testing::t}};
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::testing::t};
     use crate::shared::memory::{device::Device, weight_arena::{ExpectedCoverage, LoadingArena}};
     let snapshot = Path::new("/mnt/sparknest/hf-home/hub/models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e");
     let installed = Checkpoint::open(snapshot)?;
@@ -732,8 +732,8 @@ fn installed_native_scratch_matches_legacy() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn mixed_tp4_native_admission_equals_physical_arena_with_scalar_tails() -> Result<()> {
-    use cuteafd_loader::plan::testing::t;
-    use cuteafd_loader::serving_capacity::{fp8_expert_regions, WeightArenaLayout};
+    use cuteafd_loader_placement::plan::testing::t;
+    use cuteafd_loader_placement::{serving_capacity::fp8_expert_regions, serving_capacity::WeightArenaLayout};
     let root = tempfile::tempdir()?;
     let mut config: serde_json::Value = serde_json::from_str(include_str!("../../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?;
     config["text_config"]["num_hidden_layers"] = 4.into();
@@ -793,7 +793,7 @@ fn mixed_tp4_native_admission_equals_physical_arena_with_scalar_tails() -> Resul
 #[cfg(test)]
 #[test]
 fn ungated_ergo_mxfp4_planar_rank_images_cover_tp2_tp4_tp6() -> Result<()> {
-    use cuteafd_loader::plan::testing::{ergo_config, t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::ergo_config, plan::testing::t, plan::testing::write_snapshot};
     let root = tempfile::tempdir()?;
     let mut cfg = ergo_config();
     cfg["hidden_size"] = 128.into();

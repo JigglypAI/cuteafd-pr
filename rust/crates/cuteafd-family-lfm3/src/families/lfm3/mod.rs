@@ -10,7 +10,7 @@ pub mod graphs;
 pub mod live_rows;
 pub mod prefix;
 mod prefix_probe;
-pub use cuteafd_loader::families::lfm3::programs;
+pub use cuteafd_loader_lfm3::families::lfm3::programs;
 pub mod rank;
 pub mod serve;
 pub mod storage;

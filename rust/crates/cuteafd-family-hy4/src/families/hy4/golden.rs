@@ -13,10 +13,10 @@ use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::hy4::Hy4Config;
+use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointView};
-use cuteafd_loader::plan::families::hy4 as hy4_plan;
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
+use cuteafd_loader_hy4::plan::families::hy4 as hy4_plan;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,7 +69,7 @@ pub struct GoldenArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: u8,
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Serving-shaped N=1 decode parity: prefill `0..score_from-1`, then step 1 token at a time.
     #[arg(long)]
     pub decode: bool,
@@ -141,12 +141,12 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
     let cfg = Hy4Config::read(&args.snapshot)?;
     let model = hy4_plan::Model::open(&checkpoint)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
-    let modes = cuteafd_loader::placement::families::hy4::layer_modes(
+    let modes = cuteafd_loader_hy4::placement::families::hy4::layer_modes(
         &cfg,
         gpus,
-        cuteafd_loader::placement::AttentionPlacement::Context,
+        cuteafd_loader_placement::placement::AttentionPlacement::Context,
     );
-    let arenas = cuteafd_loader::families::hy4::weight_layout::target_arenas(
+    let arenas = cuteafd_loader_hy4::families::hy4::weight_layout::target_arenas(
         &checkpoint,
         &cfg,
         &model.core,
@@ -280,9 +280,9 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     for dev in &devices {
         dev.run(|| crate::shared::inventory::preload_native_modules(&library))?;
     }
-    let decode_rows = cuteafd_loader::plan::resolve_decode_rows(
+    let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1,
@@ -322,12 +322,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let onboarded: Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2<'_>>> =
         if !onboarded_layers.is_empty() {
             use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
-            let catalog = cuteafd_loader::read_expert_catalog_view(
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
                 checkpoint
                     .view
                     .as_ref()
-                    .context("Hy4 checkpoint view required for routed experts")?,
-            )?;
+                    .context("Hy4 checkpoint view required for routed experts")?, cuteafd_loader_hy4::FAMILIES)?;
             let pkg = super::serve::resolve_expert_package(
                 lib_path,
                 args.expert_package.as_deref(),
@@ -372,7 +371,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     }
     let (_, attention) =
         super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
-    let context_split = attention == cuteafd_loader::placement::AttentionPlacement::Context;
+    let context_split = attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     let local_pages = if context_split {
         max_pages.div_ceil(2).max(16)
     } else {
@@ -384,7 +383,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             !args.resume_at.is_empty(),
             "--resume-dfly2 requires --resume-at"
         );
-        let dfly_cfg = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
+        let dfly_cfg = cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::from_hf(
             &checkpoint.config,
             "hy4",
             cfg.layers,
@@ -397,7 +396,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             1
         };
         let model = hy4_plan::Model::open(&checkpoint)?;
-        let adm = cuteafd_loader::families::hy4::draft::Admission::new_tp_with_context(
+        let adm = cuteafd_loader_hy4::families::hy4::draft::Admission::new_tp_with_context(
             &checkpoint,
             &cfg,
             &dfly_cfg,
@@ -492,17 +491,17 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
 
     engine.dump_dir = args.dump_dir.clone();
     let mut policies = Vec::new();
-    let buckets_charged = cuteafd_loader::families::hy4_common::buckets_charged(
+    let buckets_charged = cuteafd_loader_hy4::families::hy4_common::buckets_charged(
         args.decode_graph_buckets.into(),
-        cuteafd_loader::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
+        cuteafd_loader_hy4::families::hy4::graph_reserve::BUCKETS_QUALIFIED,
         args.decode_graphs,
         decode_rows as u32,
         args.kv_cache.is_bms(),
-        cuteafd_loader::families::hy4_common::live_twins_proof(
+        cuteafd_loader_hy4::families::hy4_common::live_twins_proof(
             Some(&args.manifest), ["hy4", "hy42"][usize::from(devices.len() == 2)]).is_ok(),
     );
     if args.decode_graphs {
-        use cuteafd_loader::families::hy4::graph_reserve;
+        use cuteafd_loader_hy4::families::hy4::graph_reserve;
         let layout = graph_reserve::Layout::resolve(devices.len(), args.peers.len(), attention);
         policies = (0..devices.len())
             .map(|rank| graph_reserve::reserve_policy_for_rows(layout, devices.len(), rank, decode_rows as u32, true, buckets_charged))
@@ -616,7 +615,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 &mut p0_arr,
                 &[prefix_toks],
                 &units,
-                cuteafd_loader::formats::mapped_table::ReadPriority::Prefill,
+                cuteafd_loader_io::formats::mapped_table::ReadPriority::Prefill,
                 |u| {
                     if u.index == last_idx {
                         super::execution::HeadMode::LastPerSeq
@@ -688,7 +687,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                     &mut p_arr,
                     &[input],
                     &[u],
-                    cuteafd_loader::formats::mapped_table::ReadPriority::Decode,
+                    cuteafd_loader_io::formats::mapped_table::ReadPriority::Decode,
                     |_| super::execution::HeadMode::Suffix(0),
                     &mut |_, _, tile| {
                         out.extend_from_slice(&tile.to_host(lib)?);

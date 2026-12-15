@@ -8,22 +8,20 @@ use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::plan::families::step5::coordinator::{
-    RankWeightLayout, WeightOperand, WeightSlice,
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand, plan::families::step5::coordinator::WeightSlice};
 use std::collections::BTreeMap;
 use cuteafd_core::memory_layout::ArenaTag;
 
 const EMBEDDING: &str = "model.embed_tokens.weight";
 
 /// One rank's target arena, planned and served by the same loader function.
-pub(super) fn target_arena(layout: &RankWeightLayout, rope: Option<&cuteafd_loader::plan::rope::Tables>,
-    device: i32, count: usize, embedding: bool) -> Result<cuteafd_loader::serving_capacity::WeightArenaLayout> {
+pub(super) fn target_arena(layout: &RankWeightLayout, rope: Option<&cuteafd_loader_plan::plan::rope::Tables>,
+    device: i32, count: usize, embedding: bool) -> Result<cuteafd_loader_placement::serving_capacity::WeightArenaLayout> {
     layout.target_arena(rope, device, count, embedding)
 }
 
-pub(super) use cuteafd_loader::plan::families::step5::coordinator::ROPE_PREFIX;
+pub(super) use cuteafd_loader_step5::plan::families::step5::coordinator::ROPE_PREFIX;
 
 /// The host packing the dense records replaced (the unit tests' oracle).
 #[cfg(test)]
@@ -119,10 +117,10 @@ pub(super) fn load_operand<'a>(
         ensure!(native.bytes()? == operand.allocation_bytes, "Step-5 FP8 owner extent");
         let selected = checkpoint.projection(&native.stem)?;
         let (values, scales) = fp8_buffers(allocation.buffer, &operand.shape)?;
-        let records = attention_records(&checkpoint.snapshot, &selected, checkpoint.projection_view(&native.stem), &native, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true),
+        let records = attention_records(&checkpoint.snapshot, &selected, checkpoint.projection_view(&native.stem), &native, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true),
             crate::shared::fp8_linear::Fp8Scales::Amax, values, Some(scales))?;
         let dense = DenseLoad::mount(device.library);
-        dense.admit_mount(cuteafd_loader::shared::dense_read::MountLoad::from_headers(
+        dense.admit_mount(cuteafd_loader_placement::shared::dense_read::MountLoad::from_headers(
             selected.tensors.iter().map(|tensor| &tensor.meta), layout.ranks)?)?;
         for record in records {
             device.run(|| match record {
@@ -292,7 +290,8 @@ impl<'a> RankWeights<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{plan::checkpoint::CheckpointTensor, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
 
     fn source(name: &str, dtype: DType, shape: Vec<usize>) -> CheckpointTensor {
         let size = shape.iter().product::<usize>() * if dtype == DType::Bf16 { 2 } else { 4 };
@@ -339,7 +338,7 @@ mod tests {
     #[test]
     fn fp8_conversion_records_keep_selected_tp_and_mtp_source_rectangles() -> Result<()> {
         use crate::shared::{experts::rtx::dense::Job, native_attention::{attention_records, AttentionRecord}};
-        use cuteafd_loader::plan::checkpoint::{CoreView, ProjectionStorage, SelectedProjection};
+        use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
         for (layer, ranks, rank) in [(0, 1, 0), (0, 2, 0), (0, 2, 1), (92, 1, 0)] {
             let name = format!("model.layers.{layer}.self_attn.o_proj.weight");
             let src = source(&name, DType::Bf16, vec![4096, 12288]);
@@ -353,7 +352,7 @@ mod tests {
             let owner = CuteafdDeviceBuffer { bytes: layout.bytes()? as usize, ..Default::default() };
             let (q, scales) = fp8_buffers(owner, &operand.shape)?;
             let records = attention_records(std::path::Path::new("/selected"), &selected,
-                CoreView::Fp8Compact, &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, q, Some(scales))?;
+                CoreView::Fp8Compact, &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, q, Some(scales))?;
             let mut rows = 0;
             for record in records {
                 let AttentionRecord::Step(step) = record else { panic!("BF16 conversion must be staged, not resident"); };

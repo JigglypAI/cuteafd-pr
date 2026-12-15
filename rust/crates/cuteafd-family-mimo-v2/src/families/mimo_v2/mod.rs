@@ -25,11 +25,11 @@ mod coordinator_golden_tests;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::mimo_v2::{MimoPrefillOutput, MimoV2Config};
-use cuteafd_loader::families::mimo_v2::draft_representation::{MimoDraftCapacity, MimoDraftRepresentation};
-use cuteafd_loader::families::mimo_v2::projection::MimoProjectionRepresentation;
-use cuteafd_loader::families::mimo_v2::weight_policy::{self, MimoDefaultPolicy};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoPrefillOutput, families::mimo_v2::MimoV2Config};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
+use cuteafd_loader_mimo_v2::families::mimo_v2::projection::MimoProjectionRepresentation;
+use cuteafd_loader_mimo_v2::{families::mimo_v2::weight_policy, families::mimo_v2::weight_policy::MimoDefaultPolicy};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -54,7 +54,7 @@ pub struct EngineArgs {
     /// shared planner contract, whose MiMo cap stays 64 until the `mimo*_m128` exports are
     /// hardware qualified; the boot capacity ([`engine::MimoDecodeCapacity`]) is `_m64` or `_m128`.
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "i8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
@@ -69,7 +69,7 @@ pub struct EngineArgs {
     pub device: i32,
     /// Already-loaded local media checkpoint owners, keyed by physical CUDA ordinal.
     #[arg(skip)]
-    pub planner_media_weights: Option<(i32, cuteafd_loader::placement::ResidentWeights)>,
+    pub planner_media_weights: Option<(i32, cuteafd_loader_placement::placement::ResidentWeights)>,
     /// Split every layer's attention heads (and the dense MLP) over --device
     /// and this second GPU (MiMo V2.6 Pro: 64 query / 4 KV heads each, KV
     /// partitioned), one hidden all-reduce per layer over peer memory. Routed
@@ -120,7 +120,7 @@ pub struct EngineArgs {
     /// RTX expert prefix: auto reserves the KV pool first; all pins every
     /// routed-expert layer of the target model; N pins exactly N.
     #[arg(long, default_value = "auto")]
-    pub onboard: cuteafd_loader::placement::OnboardSetting,
+    pub onboard: cuteafd_loader_placement::placement::OnboardSetting,
     /// DFlash drafter: a directory with dflash_draft_model.safetensors, or a
     /// snapshot with one under dflash/ (MiMo V2.6 Pro); taps the target
     /// layers and drafts on this GPU.
@@ -135,7 +135,7 @@ pub struct EngineArgs {
     pub mtp: usize,
     /// Maximum number of sequences in one draft batch. Context ring slots
     /// can be larger through --draft-context-slots.
-    #[arg(long, default_value_t = cuteafd_loader::families::mimo_v2::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
     pub draft_sequences: usize,
     /// Drafter context ring slots (default: --draft-sequences; serving also
     /// covers every target ring slot). Does not widen a draft batch.
@@ -318,8 +318,8 @@ impl EngineArgs {
     /// verify step schedules. [`Self::decode_capacity`] rounds it up for dispatch and buffers.
     pub fn decode_budget(&self) -> Result<usize> {
         validate_bms_decode_rows(self.kv_cache, self.decode_rows.as_option())?;
-        let rows = cuteafd_loader::plan::resolve_decode_rows("mimo_v2",
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        let rows = cuteafd_loader_plan::plan::resolve_decode_rows("mimo_v2",
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: self.rings.max(1) as u64,
                 decode_lanes: self.decode_lanes,
@@ -552,8 +552,8 @@ mod draft_storage_tests {
             Ok(_) => panic!("second decode view was admitted without runtime owners"),
             Err(error) => error,
         };
-        assert!(matches!(error.downcast_ref::<cuteafd_loader::plan::PlanError>(),
-            Some(cuteafd_loader::plan::PlanError::UnsupportedOption { option: "--decode-lanes", value: 2, .. })));
+        assert!(matches!(error.downcast_ref::<cuteafd_loader_plan::plan::PlanError>(),
+            Some(cuteafd_loader_plan::plan::PlanError::UnsupportedOption { option: "--decode-lanes", value: 2, .. })));
     }
 
     #[test]
@@ -697,7 +697,7 @@ mod source_format_tests {
 
     #[test]
     fn push_expert_selection_uses_admitted_whole_and_tp2_bytes_without_fp8_headers() -> Result<()> {
-        use cuteafd_loader::placement::{ExpertRange, Tp2Range};
+        use cuteafd_loader_placement::{placement::ExpertRange, placement::Tp2Range};
         use crate::shared::experts::rtx::push::CoordinatorExperts;
         let range = ExpertRange { first: 1, layers: 2, peak_bytes: 8192 };
         let Some(CoordinatorExperts::Whole { owners }) = coordinator_push_experts(None,
@@ -722,7 +722,8 @@ mod source_format_tests {
     }
     use clap::Parser;
     use cuteafd_core::DType;
-    use cuteafd_loader::{SafetensorsTensorMetadata, plan::checkpoint::CheckpointTensor};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
 
     #[derive(Parser)]
     struct Command { #[command(flatten)] engine: EngineArgs }
@@ -748,9 +749,9 @@ mod source_format_tests {
             PathBuf::from(std::env::var_os("CUTEAFD_PUSH_MIMO").context("set CUTEAFD_PUSH_MIMO")?)
         } else {
             let snapshot = fixture.directory().join("snapshot");
-            cuteafd_loader::plan::testing::write_snapshot(&snapshot,
-                &cuteafd_loader::plan::testing::mimo_flash_mopd_config(),
-                &cuteafd_loader::plan::testing::mimo_flash_mopd_tensors(), Some(4));
+            cuteafd_loader_placement::plan::testing::write_snapshot(&snapshot,
+                &cuteafd_loader_placement::plan::testing::mimo_flash_mopd_config(),
+                &cuteafd_loader_placement::plan::testing::mimo_flash_mopd_tensors(), Some(4));
             snapshot
         };
         let mut args = Command::try_parse_from(["mimo", "--snapshot", "/missing",
@@ -942,7 +943,7 @@ mod source_format_tests {
 
     #[test]
     fn full_and_sliding_kv_select_independently_with_i8_swa_default() {
-        use cuteafd_loader::families::mimo_v2::MimoKvFormats;
+        use cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats;
         use cuteafd_core::MimoKvLayout;
         let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so"])
             .unwrap().engine;
@@ -1068,8 +1069,8 @@ mod source_format_tests {
 }
 
 impl EngineArgs {
-    fn kv_formats(&self) -> cuteafd_loader::families::mimo_v2::MimoKvFormats {
-        cuteafd_loader::families::mimo_v2::MimoKvFormats {
+    fn kv_formats(&self) -> cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats {
+        cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats {
             full: self.kv_cache, sliding: self.swa_kv_cache.into(),
         }
     }
@@ -1300,7 +1301,7 @@ fn resolve_weight_formats(args: &EngineArgs, checkpoint: &Checkpoint, cfg: &Mimo
 }
 
 pub struct Opened {
-    pub catalog: Option<cuteafd_loader::OfficialV41Catalog>,
+    pub catalog: Option<cuteafd_loader_placement::OfficialV41Catalog>,
     pub checkpoint: Checkpoint,
     pub cfg: MimoV2Config,
     pub library: std::sync::Arc<NativeLibrary>,
@@ -1312,14 +1313,14 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
 }
 
 fn open_checked(args: &EngineArgs, bf16_replay: bool) -> Result<Opened> {
-    cuteafd_loader::plan::resolve_decode_lanes("mimo_v2", Some(args.decode_lanes), args.rings as u64, 1)?;
+    cuteafd_loader_plan::plan::resolve_decode_lanes("mimo_v2", Some(args.decode_lanes), args.rings as u64, 1)?;
     validate_bms_decode_rows(args.kv_cache, args.decode_rows.as_option())?;
     // Validate immutable representation, capacity and kernel alignment before
     // the native module or any device allocation is admitted.
     args.draft_storage()?;
     let cfg = MimoV2Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());
-    let checkpoint = Checkpoint::coordinator(&args.snapshot,
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_mimo_v2::FAMILIES, &args.snapshot,
         args.local_experts && !args.skip_experts, args.mtp > 0)?;
     let weight_formats = resolve_weight_formats(args, &checkpoint, &cfg)?;
     validate_resolved_replay(&weight_formats, bf16_replay)?;
@@ -1336,14 +1337,14 @@ fn open_checked(args: &EngineArgs, bf16_replay: bool) -> Result<Opened> {
     // The expert geometry is process-wide and must be fixed before the native
     // library loads (its expert helpers size rows from it).
     let catalog = (!args.skip_experts).then(|| {
-        let mut catalog = cuteafd_loader::read_expert_catalog_view(checkpoint.view.as_ref()
-            .context("MiMo coordinator checkpoint has no selected view")?)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::selected("mimo_v2",
+        let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(checkpoint.view.as_ref()
+            .context("MiMo coordinator checkpoint has no selected view")?, cuteafd_loader_mimo_v2::FAMILIES)?;
+        cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_mimo_v2::plan::families::mimo::MIMO_V2, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("mimo_v2",
             if args.mtp > 0 { "mtp" } else { "off" }))?;
         Ok::<_, anyhow::Error>(catalog)
     }).transpose()?;
     let first_layer = cfg.dense.iter().position(|dense| !dense).unwrap_or(cfg.layers);
-    let shape = cuteafd_loader::RoutedExpertShape { layers: cfg.layers, first_layer,
+    let shape = cuteafd_loader_io::RoutedExpertShape { layers: cfg.layers, first_layer,
         experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
         draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
     cuteafd_core::set_expert_geometry(shape.geometry()?)
@@ -1386,7 +1387,7 @@ impl Opened {
         resolved.prefill_waves = depth;
         engine::prefill_span_rows(resolved.prefill_span_rows, resolved.prefill_rows)?;
         if resolved.max_context == 0 {
-            resolved.max_context = cuteafd_loader::serving_capacity::checkpoint_context_limit(&self.checkpoint.config)?
+            resolved.max_context = cuteafd_loader_placement::serving_capacity::checkpoint_context_limit(&self.checkpoint.config)?
                 .context("MiMo checkpoint lacks full-context capability")?.try_into()?;
         }
         if resolved.token_io.embed_placement.is_none() {
@@ -1450,7 +1451,7 @@ impl Opened {
         let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.mimo_prefix_draft);
         // Load only selected modules, then measure the admission baseline before tensors.
         // The configured bound remains a sanity cap, not a reserved GiB.
-        let module_bound = cuteafd_loader::families::mimo_v2::admission::tensor_bytes("MiMo module sanity bound", &[args.runtime_reserve_mib, 1 << 20])?;
+        let module_bound = cuteafd_loader_mimo_v2::families::mimo_v2::admission::tensor_bytes("MiMo module sanity bound", &[args.runtime_reserve_mib, 1 << 20])?;
         let bind_live = args.binds_live_twins(&self.cfg, 1 + usize::from(split_device.is_some()), &programs, &self.library)?;
         for device in std::iter::once(args.device).chain(split_device) {
             crate::shared::peer_split::on_device(&self.library, device, || {
@@ -1473,7 +1474,7 @@ impl Opened {
                 Ok(())
             })?;
         }
-        let preflight = admission::preflight(self, args, &programs, split_device, bind_live, serving, prefill_output, prefix_draft, cuteafd_loader::placement::planner::Context::resolve(resolved.max_context as u64, requested_context))?;
+        let preflight = admission::preflight(self, args, &programs, split_device, bind_live, serving, prefill_output, prefix_draft, cuteafd_loader_placement::placement::planner::Context::resolve(resolved.max_context as u64, requested_context))?;
         resolved.max_context = usize::try_from(preflight.capacity.effective_max_context_tokens)?;
         cuteafd_bench::context::set_rtx_expert_layers(preflight.placement.onboard_layers);
         resolved.prefill_rows = preflight.prefill_rows;
@@ -1511,7 +1512,7 @@ impl Opened {
         let started = Instant::now();
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
         let loader = weights::MimoLoader { library: &self.library, checkpoint: &self.checkpoint, stream,
-            checkpoint_tp: cuteafd_loader::families::mimo_v2::checkpoint_tp(&args.snapshot)?,
+            checkpoint_tp: cuteafd_loader_mimo_v2::families::mimo_v2::checkpoint_tp(&args.snapshot)?,
             fp8_head: self.weight_formats.head == MimoProjectionRepresentation::Fp8,
             output_formats: &self.weight_formats.output,
             fp8_scales: args.fp8_scales, device: args.device,
@@ -1556,11 +1557,11 @@ impl Opened {
             // Decode and prefill bind distinct endpoints on one owner.
             let catalog = self.catalog.as_ref().context("MiMo Spark admission requires routed expert headers")?;
             let lanes = preflight.working_set.prefill_lanes;
-            let executions = cuteafd_loader::plan::spark_executions::admit_family("mimo_v2",
-                &cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?.exports(), None,
+            let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("mimo_v2",
+                &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?.exports(), None,
                 u64::from(capacity), lanes)?;
             let model = cuteafd_transport::worker_selection::ModelAdmission::new(
-                cuteafd_loader::families::mimo_v2::admission::spark_endpoints(
+                cuteafd_loader_mimo_v2::families::mimo_v2::admission::spark_endpoints(
                     args.prefill_rows, args.expert_input.into(), args.decode_capacity()?)?.to_vec(),
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
             let admission = crate::shared::placement::SparkAdmission::plan_view(self.checkpoint.view.as_ref().context("MiMo Spark admission requires selected checkpoint view")?, geometry, self.catalog.as_ref(),
@@ -1595,11 +1596,11 @@ impl Opened {
         loader.release_transient();
         if crate::shared::inventory::startup_probe_enabled() {
             let physical = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d)).collect::<Vec<_>>();
-            let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+            let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
             let mut census = crate::shared::memory::receipts::Census::default();
             census.owners(model.allocation_receipts(&shares, &mtp_weights, devices)?);
             census.owners(embedding.allocation_receipts(devices, "mimo.embedding")?);
-            census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+            census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
             crate::shared::inventory::startup_probe(&self.library, &physical, "mimo_v2/weights-loaded",
                 crate::shared::inventory::StartupEvidence { census: Some(&census), ..Default::default() })?;
         }
@@ -1611,7 +1612,7 @@ impl Opened {
                 Ok(allocation)
             };
             let scratch = |bytes: usize| zeroed(bytes, crate::shared::memory::Tag::drafter_workspace("mimo/mtp-workspace"));
-            let (h, record) = (self.cfg.hidden, self.cfg.record_bytes(cuteafd_loader::families::mimo_v2::MimoAttention::Sliding,
+            let (h, record) = (self.cfg.hidden, self.cfg.record_bytes(cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding,
                 args.kv_formats()));
             let stages = mtp_weights.into_iter().map(|weights| -> Result<mtp::MtpStage<'_>> {
                 let [eh, enorm, hnorm, final_norm] = weights.extras;
@@ -1655,7 +1656,7 @@ impl Opened {
             engine.graph_layout = Some(preflight.graph_layout.clone());
             engine.decode_graphs = preflight.graph_layout.enabled;
             {
-                use cuteafd_loader::families::mimo_v2::MimoAttention;
+                use cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention;
                 let kv = args.kv_formats();
                 let per_token: usize = self.cfg.attention.iter().take(layers).filter(|a| **a == MimoAttention::Full)
                     .map(|_| self.cfg.record_bytes(MimoAttention::Full, kv)).sum();
@@ -1703,8 +1704,8 @@ impl Opened {
                     let physical = devices.iter().map(|device| device.id).collect::<Vec<_>>();
                     let mut census = crate::shared::memory::receipts::Census::default();
                     census.owners(engine.drafter.as_ref().context("DFlash drafter just loaded")?
-                        .allocation_receipts(cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?)?);
-                    census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+                        .allocation_receipts(cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?)?);
+                    census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
                     crate::shared::inventory::startup_probe(&self.library, &physical, "mimo_v2/drafter-loaded",
                         crate::shared::inventory::StartupEvidence { census: Some(&census), ..Default::default() })?;
                 }
@@ -1767,13 +1768,13 @@ impl Opened {
                 let draft_split = engine.drafter.as_ref().map(|draft| draft.is_split());
                 if let Some(mut layout) = drafter_report(draft_split, engine.mtp.is_some(), &physical, &preflight.solved)? {
                     if layout.kind == Kind::Mtp {
-                        use cuteafd_loader::serving_capacity::{mimo_cache_geometry_for, MIMO_RING_ROWS};
-                        use cuteafd_loader::placement::planner::independent_backing_slack;
+                        use cuteafd_loader_mimo_v2::{serving_capacity::mimo_cache_geometry_for, serving_capacity::MIMO_RING_ROWS};
+                        use cuteafd_loader_placement::placement::planner::independent_backing_slack;
                         let decode = args.decode_capacity()?;
                         let target = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), 0, decode)?.ranks[0];
                         let full = mimo_cache_geometry_for(&self.cfg, layers, physical.len(), args.kv_formats(), args.mtp, decode)?.ranks[0];
                         let stage = args.rings as u64 * MIMO_RING_ROWS
-                            * self.cfg.record_bytes(cuteafd_loader::families::mimo_v2::MimoAttention::Sliding, args.kv_formats()) as u64;
+                            * self.cfg.record_bytes(cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding, args.kv_formats()) as u64;
                         let history = args.rings as u64 * MIMO_RING_ROWS * self.cfg.hidden as u64 * 2;
                         let tail = independent_backing_slack(std::iter::repeat_n(stage, args.mtp).chain([history]))?;
                         layout.arena_bytes[0] += (full.active_state_per_sequence_bytes - target.active_state_per_sequence_bytes)
@@ -1899,7 +1900,7 @@ impl Opened {
             Ok(shape)
         };
         let decode = args.decode_capacity()?;
-        let endpoints = cuteafd_loader::families::mimo_v2::admission::spark_endpoints(
+        let endpoints = cuteafd_loader_mimo_v2::families::mimo_v2::admission::spark_endpoints(
             args.prefill_rows, args.expert_input.into(), decode)?;
         let decode_shape = shape(decode.rows(), args.expert_input.bf16(true))?;
         let prefill_shape = shape(engine::expert_capacity(args.prefill_rows, decode), args.expert_input.bf16(false))?;
@@ -1926,7 +1927,7 @@ impl Opened {
                 .get(label.as_str()).copied().unwrap_or(0);
             let format = if endpoint == 0 { cuteafd_core::SparkReplyFormat::Bf16 }
                 else { cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false) };
-            let planned = cuteafd_loader::serving_capacity::prefill_return_bytes_with_format(
+            let planned = cuteafd_loader_placement::serving_capacity::prefill_return_bytes_with_format(
                 waves as u64, capacity as u64, peers.len() as u64, self.cfg.hidden as u64, format)?;
             anyhow::ensure!(actual as u64 == planned,
                 "MiMo {label}: allocated {actual} device bytes != planned {planned}");
@@ -1958,8 +1959,8 @@ impl Opened {
     }
 }
 
-fn coordinator_push_experts(tp2: Option<cuteafd_loader::placement::Tp2Range>,
-    ranges: &[cuteafd_loader::placement::ExpertRange], layers: &[usize], resident: [usize; 2], ranks: usize)
+fn coordinator_push_experts(tp2: Option<cuteafd_loader_placement::placement::Tp2Range>,
+    ranges: &[cuteafd_loader_placement::placement::ExpertRange], layers: &[usize], resident: [usize; 2], ranks: usize)
     -> Result<Option<crate::shared::experts::rtx::push::CoordinatorExperts>> {
     use crate::shared::experts::rtx::push::{CoordinatorExperts, WholeOwner};
     ensure!((1..=2).contains(&ranks), "MiMo push coordinator rank count");
@@ -2565,8 +2566,8 @@ fn kv_rows(engine: &engine::MimoEngine<'_>, placement: &engine::MimoPlacement, f
             for layer in 0..engine.weights.layers.len() {
                 let (attention, buffer, record) = engine.kv_layer_on(rank, layer);
                 let (mut position, run_rows) = match attention {
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Full => (from, engine::PAGE_ROWS),
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding =>
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Full => (from, engine::PAGE_ROWS),
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding =>
                         (from.max(to.saturating_sub(engine.cfg.window)), engine::RING_ROWS),
                 };
                 while position < to {
@@ -2574,11 +2575,11 @@ fn kv_rows(engine: &engine::MimoEngine<'_>, placement: &engine::MimoPlacement, f
                     let rows = (to - position).min(run_rows - position % run_rows);
                     let offset = match attention {
                         // Records sit at `in_page * record` of their page (BMS headers follow them).
-                        cuteafd_loader::families::mimo_v2::MimoAttention::Full => {
+                        cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Full => {
                             let slot = placement.slot(position)? as usize;
                             slot / engine::PAGE_ROWS * engine.kv_page_bytes_on(rank, layer) + slot % engine::PAGE_ROWS * record
                         }
-                        cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => placement.ring_slot(position) as usize * record,
+                        cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding => placement.ring_slot(position) as usize * record,
                     };
                     let bytes = rows * record;
                     ensure!(offset + bytes <= buffer.bytes, "KV rows outside their buffer");
@@ -2637,7 +2638,7 @@ fn resume_mtp_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize,
     }
     ensure!(drafts[0] == drafts[1], "restored MTP draft IDs differ at {at}: {:?} vs {:?}", drafts[0], drafts[1]);
     let row = engine.cfg.record_bytes(
-        cuteafd_loader::families::mimo_v2::MimoAttention::Sliding, engine.kv_cache());
+        cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding, engine.kv_cache());
     let mut compared = 0;
     for (stage, state) in mtp.stages.iter().enumerate() {
         // Only true-token rows are committed; later rows contain speculative inputs.
@@ -2839,7 +2840,7 @@ fn greedy_digest(args: &GoldenArgs, opened: &Opened, engine: &engine::MimoEngine
     Ok(())
 }
 
-fn drafter_report(dflash_split: Option<bool>, mtp: bool, devices: &[i32], plan: &cuteafd_loader::placement::planner::ResolvedPlan)
+fn drafter_report(dflash_split: Option<bool>, mtp: bool, devices: &[i32], plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan)
     -> Result<Option<crate::shared::draft::report::DrafterLayout>> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let (kind, placement) = match dflash_split {

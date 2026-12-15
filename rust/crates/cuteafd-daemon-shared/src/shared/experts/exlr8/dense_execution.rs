@@ -1,11 +1,11 @@
 //! Native dense launches over validated checkpoint geometry and borrowed lane storage.
-use cuteafd_loader::plan::exlr8::dense::requests::NativeProjection;
+use cuteafd_loader_placement::plan::exlr8::dense::requests::NativeProjection;
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::native_dense::{DenseLinear, Encoding};
 use cuteafd_ffi::native_dense_glue::{Companion, Op};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::plan::exlr8::dense::{DenseEncoding, ShardSide};
+use cuteafd_loader_placement::{plan::exlr8::dense::DenseEncoding, plan::exlr8::dense::ShardSide};
 use std::{collections::BTreeSet, ffi::c_void};
 use crate::shared::memory::Tag;
 
@@ -148,7 +148,7 @@ pub struct ScratchOwner<'a> {
 
 impl<'a> ScratchOwner<'a> {
     pub fn new(device: crate::shared::memory::device::Device<'a>,
-        layout: &cuteafd_loader::plan::exlr8::dense::scratch::LinearScratchLayout) -> Result<Self> {
+        layout: &cuteafd_loader_placement::plan::exlr8::dense::scratch::LinearScratchLayout) -> Result<Self> {
         use crate::shared::memory::device::Allocation;
         layout.bytes()?;
         let a = |bytes| Allocation::new(device, bytes, Tag::workspace("experts/exlr8-dense-scratch"));

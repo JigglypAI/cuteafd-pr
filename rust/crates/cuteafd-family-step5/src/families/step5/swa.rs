@@ -16,10 +16,8 @@ use cuteafd_ffi::{
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::{Config, coordinator::{CoordinatorContract, LayerContract, RankWeightLayout}},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::LayerContract, plan::families::step5::coordinator::RankWeightLayout};
 
 const H: usize = 4096;
 const Q: usize = 64 * 192;
@@ -32,7 +30,7 @@ const VPAGES: usize = 4;
 const QUERY: usize = 5;
 const KPAGES: usize = 6;
 const LOGITS: usize = 7;
-const OUTPUT_SCRATCH: usize = cuteafd_loader::plan::families::step5::native::SWA_OUTPUT_SCRATCH;
+const OUTPUT_SCRATCH: usize = cuteafd_loader_step5::plan::families::step5::native::SWA_OUTPUT_SCRATCH;
 const ATTN: usize = 8;
 const GATED: usize = 9;
 const DELTA: usize = 10;
@@ -76,7 +74,7 @@ impl Admission {
             "SWA row capacity must be 1..=4096"
         );
         let pages = rows.div_ceil(64);
-        let planes = cuteafd_loader::plan::families::step5::native::swa_planes(rows, heads)?;
+        let planes = cuteafd_loader_step5::plan::families::step5::native::swa_planes(rows, heads)?;
         let bytes = planes
             .iter()
             .map(|&n| n as u64)
@@ -237,7 +235,7 @@ impl<'a> SwaLayer<'a> {
         reservations: &[u64],
         rank: usize,
         arena: &Arena<'a>,
-        ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
+        ownership: &cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership,
         kv_format: impl Into<GqaPlaneServingLayout>,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
@@ -453,7 +451,7 @@ impl<'a> SwaLayer<'a> {
             let output = if heads == 32 { cuteafd_ffi::draft_projection::ProjectionOutput::F32 }
                 else { cuteafd_ffi::draft_projection::ProjectionOutput::Bf16 };
             Some(device.run(|| super::native::OutputProjection::load(
-                programs, &layout, layer_id, rows, q, H, output, cuteafd_loader::plan::families::step5::native::OUTPUT_SCRATCH_BYTES))?)
+                programs, &layout, layer_id, rows, q, H, output, cuteafd_loader_step5::plan::families::step5::native::OUTPUT_SCRATCH_BYTES))?)
         } else { None };
         // All composed contracts and aggregate bytes are checked before the first allocation.
         let resolved = DEFS
@@ -477,7 +475,7 @@ impl<'a> SwaLayer<'a> {
         let ffn = dense
             .map(|plan| {
                 let attention_bytes = usize::try_from(
-                    cuteafd_loader::plan::families::step5::native::plane_bytes(&admission.planes)?)?;
+                    cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&admission.planes)?)?;
                 let ffn_arena = arena.map(|(arena, offset)| (arena, offset + attention_bytes));
                 DenseFfn::load_plan_shared(device, programs, checkpoint, plan, ffn_arena, None, weight_arena)
             })
@@ -1163,9 +1161,9 @@ mod tests {
             )?))?;
         let checkpoint =
             Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
-        let dense = cuteafd_loader::plan::families::step5::native::dense_planes(513)?;
+        let dense = cuteafd_loader_step5::plan::families::step5::native::dense_planes(513)?;
         let bytes = SwaLayer::workspace_bytes(513)?
-            + cuteafd_loader::plan::families::step5::native::plane_bytes(&dense)?;
+            + cuteafd_loader_step5::plan::families::step5::native::plane_bytes(&dense)?;
         let arena = Arena::new(device, usize::try_from(bytes)?, crate::shared::memory::TEST)?;
         for &layer in layers {
             native_swa_component(device, &programs, &checkpoint, &arena, layer)?;

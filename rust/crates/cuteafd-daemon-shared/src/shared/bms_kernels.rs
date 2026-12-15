@@ -1349,9 +1349,9 @@ mod tests {
     /// encoder together before changing the production owner/guard lifecycle.
     #[test]
     fn qwen4_moe_phase2b_whole_call_preflight_contract() -> Result<()> {
-        use cuteafd_loader::families::qwen4::{Qwen4Attention, Qwen4Config};
-        use cuteafd_loader::plan::families::qwen4_moe::{prefill_limits, CAPACITIES};
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+        use cuteafd_loader_qwen4::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
+        use cuteafd_loader_qwen4::{plan::families::qwen4_moe::prefill_limits, plan::families::qwen4_moe::CAPACITIES};
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
         use cuteafd_core::BmsPreparedSealBanks;
 
         let hf = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;

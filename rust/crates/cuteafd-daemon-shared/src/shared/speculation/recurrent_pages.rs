@@ -3,7 +3,7 @@ use super::recurrent::Drafter;
 use anyhow::{ensure,Result};
 use cuteafd_engine::prefix::{DraftPageAttachment,DraftPageId};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
+use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy;
 
 impl Drafter<'_>{
     pub fn golden_owners(&self) -> Vec<crate::shared::golden_kv::Owner> {

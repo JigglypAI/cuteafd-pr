@@ -13,14 +13,11 @@
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowServingLayout;
-use cuteafd_loader::families::qwen4::{config::{Qwen4Architecture, Qwen4Attention}, decode_graph_bucket, Qwen4Config};
-use cuteafd_loader::placement::families::qwen4::moe_plan::{MountMode, DECODE_ROWS};
-use cuteafd_loader::placement::Onboard;
-use cuteafd_loader::plan::checkpoint::CoreView;
-use cuteafd_loader::serving_capacity::qwen_graphs::{
-    qwen_graph_segments, QwenGraphShapeKey, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
-    QWEN_MIN_PAGE_STRIDE,
-};
+use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::config::Qwen4Attention, families::qwen4::decode_graph_bucket, families::qwen4::Qwen4Config};
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::MountMode, placement::families::qwen4::moe_plan::DECODE_ROWS};
+use cuteafd_loader_placement::placement::Onboard;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::qwen_graph_segments, serving_capacity::qwen_graphs::QwenGraphShapeKey, serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX, serving_capacity::qwen_graphs::QWEN_MIN_PAGE_STRIDE};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -678,7 +675,7 @@ pub fn build_plan(
 pub(super) struct CensusOwner {
     pub live_core: bool,
     pub source_commit: &'static str,
-    pub coordinator: cuteafd_loader::placement::families::qwen4::moe_plan::RoleIdentity,
+    pub coordinator: cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::RoleIdentity,
     pub core_receipt_sha256: String,
     pub checkpoint_config_sha256: String,
     pub selected_programs: Vec<String>,
@@ -1377,7 +1374,7 @@ mod tests {
     }
 
     fn flash_cfg() -> Qwen4Config {
-        Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48)).unwrap()
+        Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48)).unwrap()
     }
 
     fn parse_golden(extra: &[&str]) -> std::result::Result<super::super::GoldenArgs, clap::Error> {
@@ -2139,7 +2136,7 @@ mod tests {
                 name: "qwen4_moe.segment",
                 cycle: Cycle::Decode,
                 preference: Preference::Adaptive,
-                bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
+                bootstrap: cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
                 basis: Basis::Bytes,
                 spans_devices: false,
             }

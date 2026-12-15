@@ -56,7 +56,7 @@ pub struct Verify<'a> {
 }
 
 pub fn select_commit_capacity(total_rows: usize) -> usize {
-    cuteafd_loader::families::inkling2_mini::execution::replay_capacity(total_rows)
+    cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(total_rows)
 }
 
 impl<'a> Verify<'a> {
@@ -67,7 +67,7 @@ impl<'a> Verify<'a> {
         width: usize,
         decode_rows: usize,
     ) -> Result<Self> {
-        let replay_rows = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(decode_rows);
+        let replay_rows = cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(decode_rows);
         let layout = Layout::contiguous_rows(slots, width, replay_rows)?;
         let commit = Commit::load_capacity(programs, layout, 64)?;
         let commit_128 = if replay_rows == 128 {

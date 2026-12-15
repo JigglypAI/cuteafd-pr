@@ -31,8 +31,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout, StateAt, PAGE_ROWS},
-    MuseAttention, MuseSparkConfig};
+use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseCacheLayout, families::muse_spark::cache::MuseStateLayout, families::muse_spark::cache::StateAt, families::muse_spark::cache::PAGE_ROWS, families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
 use std::rc::Rc;
 
 /// A sequence's placement: its slot (rings), pages and committed length.
@@ -58,7 +57,7 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 
 /// Bytes of one mark summed over the coordinator ranks (each keeps its KV heads).
 pub fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> Result<usize> {
-    let default = cuteafd_loader::families::muse_spark::cache::DEFAULT_KV;
+    let default = cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV;
     mark_bytes_with_formats(cfg, ranks, default, default)
 }
 
@@ -348,9 +347,9 @@ mod tests {
     #[test]
     fn reservation_top_up_writes_full_and_sliding_layers_then_stalls_and_resumes() -> Result<()> {
         use super::super::step::{StepMetadata, StepSequence};
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         assert!(cfg.attention.contains(&MuseAttention::Full) && cfg.attention.contains(&MuseAttention::Sliding));
-        let ring = cuteafd_loader::families::muse_spark::cache::swa_ring(&cfg)?.rows as usize;
+        let ring = cuteafd_loader_muse_spark::families::muse_spark::cache::swa_ring(&cfg)?.rows as usize;
         let family = Paged;
         let mut cache = PrefixCache::<StubCopyEngine>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 64 }, None)?;
@@ -420,7 +419,7 @@ mod tests {
         assert_eq!(k1.tail(3, 17), [(3 * 64 * 1104, 17 * 1104)]);
         let bms = FullPool { rank: 0, buffer, record: 1104, page: 75_008 };
         assert_eq!(bms.tail(3, 17), [(3 * 75_008, 17 * 1104), (3 * 75_008 + 64 * 1104, 4 * 1088)]);
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1, 2] {
             for (k1, bms) in [(I4, I4m), (I8I4, I8I4m)] {
                 let (plain, paged) = (MuseCacheLayout::with_formats(&cfg, ranks, k1, I8)?, MuseCacheLayout::with_formats(&cfg, ranks, bms, I8)?);
@@ -447,10 +446,10 @@ mod tests {
     /// kernels).
     #[test]
     fn mark_arena_equals_the_charge() -> anyhow::Result<()> {
-        use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseKvFormats, MuseStateLayout}, MuseSparkConfig};
-        use cuteafd_loader::placement::families::muse_spark as muse_admission;
+        use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseCacheLayout, families::muse_spark::cache::MuseKvFormats, families::muse_spark::cache::MuseStateLayout, families::muse_spark::MuseSparkConfig};
+        use cuteafd_loader_muse_spark::placement::families::muse_spark as muse_admission;
         use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I4m, I8, I8I4m};
-        let mut cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let mut cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1, 2] {
             for full in [I4m, I8I4m] {
                 let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, I8)?;

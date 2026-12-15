@@ -1,5 +1,5 @@
 //! One coordinator rank's lane: the admitted activation planes
-//! (`cuteafd_loader::families::muse_spark::lane::LanePlanes`) as one device
+//! (`cuteafd_loader_muse_spark::families::muse_spark::lane::LanePlanes`) as one device
 //! allocation carved into named views, plus checked row-extent access. Every
 //! program launch takes its buffers from here, so a launch can never address
 //! past the plane the planner charged.
@@ -7,7 +7,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::lane::LanePlanes;
+use cuteafd_loader_muse_spark::families::muse_spark::lane::LanePlanes;
 use std::collections::BTreeMap;
 
 /// Named views of one lane allocation. Span planes (`LanePlanes::SPAN`) hold
@@ -83,8 +83,8 @@ mod tests {
 
     #[test]
     fn views_tile_the_admitted_allocation_without_overlap() -> Result<()> {
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-            &cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1, 2] {
             let planes = LanePlanes::new(&cfg, ranks, 2752)?;
             let base = Buffer { ptr: 0x1000_0000usize as *mut _, bytes: planes.bytes()?, device_id: 0, flags: 0 };

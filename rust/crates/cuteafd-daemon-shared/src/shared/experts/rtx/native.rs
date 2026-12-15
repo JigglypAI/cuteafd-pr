@@ -234,7 +234,7 @@ impl<'a> NativeTp2<'a> {
     /// plan; workspace is charged once per rank/lane, not once per layer.
     pub fn plan_layer(
         library: &NativeLibrary,
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layer: usize,
         rank: u8,
     ) -> Result<ExpertLoadBudget> {
@@ -340,7 +340,7 @@ impl<'a> NativeTp2<'a> {
 
     fn admit(
         device: Device<'a>,
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         rank: u8,
         layers: &[usize],
         max_rows: usize,
@@ -372,7 +372,7 @@ impl<'a> NativeTp2<'a> {
     /// on its owning GPU. Both rank budgets precede allocation and payload reads.
     pub fn load_pair(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layers: Vec<usize>,
         max_rows: usize,
         budgets: [usize; 2],
@@ -389,7 +389,7 @@ impl<'a> NativeTp2<'a> {
 
     pub fn load_pair_with_selection(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layers: Vec<usize>,
         max_rows: usize,
         budgets: [usize; 2],
@@ -412,7 +412,7 @@ impl<'a> NativeTp2<'a> {
 
     pub fn load_pair_with_output(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layers: Vec<usize>,
         max_rows: usize,
         budgets: [usize; 2],
@@ -433,7 +433,7 @@ impl<'a> NativeTp2<'a> {
 
     pub fn load_pair_weights(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layers: Vec<usize>,
         max_rows: usize,
         budgets: [usize; 2],
@@ -515,7 +515,7 @@ impl<'a> NativeTp2<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_pair_weights(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         layers: Vec<usize>,
         max_rows: usize,
         budgets: [usize; 2],
@@ -545,7 +545,7 @@ impl<'a> NativeTp2<'a> {
 
     pub fn load(
         device: Device<'a>,
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         rank: u8,
         layers: Vec<usize>,
         max_rows: usize,

@@ -14,7 +14,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::{families::inkling2::draft::DraftLayout, placement::planner::ResolvedPlan};
+use cuteafd_loader_inkling2::families::inkling2::draft::DraftLayout;
+use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use std::{cell::RefCell, rc::Rc};
 
 pub struct Binding<'a> {
@@ -47,7 +48,7 @@ impl crate::shared::prefix::cuda_copy::SnapshotOwner for Binding<'_> {
         }
         let drafter = self.drafter.as_ref().context("Mini recurrent body absent")?;
         for (layer, policy) in drafter.lead.config.context.iter().enumerate() {
-            if matches!(policy, cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full) {
+            if matches!(policy, cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full) {
                 for plane in ["k", "v"] {
                     output.push(
                         drafter.lead
@@ -66,7 +67,7 @@ impl crate::shared::prefix::cuda_copy::SnapshotOwner for Binding<'_> {
 /// Every completion-held Mini draft upload is a named separate pinned
 /// backing. Check actual allocation addresses and extents before Ready.
 fn reconcile_pins(admitted: &ResolvedPlan, receipts: Vec<(String, cuteafd_ffi::CuteafdHostBuffer)>) -> Result<()> {
-    use cuteafd_loader::placement::planner::{Lifetime, Location, Phase};
+    use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase};
     let prefix = "inkling2_mini.draft.pinned.";
     let expected = admitted.facts.allocations.iter().filter(|owner| owner.id.starts_with(prefix))
         .collect::<Vec<_>>();
@@ -116,7 +117,7 @@ impl<'a> Binding<'a> {
                 .with_context(|| format!("unadmitted Mini drafter owner {id}"))?;
             ensure!(
                 owner.bytes == bytes as u64
-                    && owner.location == cuteafd_loader::placement::planner::Location::coordinator(0),
+                    && owner.location == cuteafd_loader_placement::placement::planner::Location::coordinator(0),
                 "Mini drafter runtime owner differs from admission {id}"
             );
             Ok(())
@@ -186,11 +187,11 @@ impl<'a> Binding<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_dflash(programs: &'a Programs<'a>, stream: Rc<Stream<'a>>,
-        layout: &cuteafd_loader::families::inkling2_mini::dflash::Layout, admitted: &ResolvedPlan,
+        layout: &cuteafd_loader_inkling2::families::inkling2_mini::dflash::Layout, admitted: &ResolvedPlan,
         embed: Buffer, valid_vocab: usize, embed_eps: f32, prefill_rows: usize, waves: usize, decode_rows: usize, mark_slots: usize) -> Result<Self> {
         use crate::shared::{memory::weight_arena::DeviceWeightArena, fp8_linear::{Fp8Rows, Fp8Scales}};
         use cuteafd_core::memory_layout::ArenaTag;
-        use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
+        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
         let d = stream.device;
         let cfg = &layout.config;
         let slots = layout.capacity.context_slots;
@@ -226,7 +227,7 @@ impl<'a> Binding<'a> {
             Ok(body)
         })?;
         let physical_devices = [d.id];
-        let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical_devices)?;
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical_devices)?;
         let receipts = d.run(|| body.allocation_receipts(devices, "inkling2_mini.dflash"))?;
         let roots = receipts.iter().filter(|r| r.allocation.view.is_none()).collect::<Vec<_>>();
         ensure!(roots.iter().filter(|r| r.allocation.id == layout.arena.id()).count() == 1,
@@ -474,13 +475,13 @@ impl<'a> Binding<'a> {
                 .context
                 .iter()
                 .filter_map(|p| match p {
-                    cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::BlockAnchoredWindow(w) => Some(*w),
-                    cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full => None,
+                    cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::BlockAnchoredWindow(w) => Some(*w),
+                    cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full => None,
                 })
                 .min()
                 .unwrap_or(usize::MAX)
         } else {
-            cuteafd_loader::families::glm5::draft_physical::RING
+            cuteafd_loader_plan::draft_physical::RING
         };
         let flush = |batch: &[crate::shared::speculation::recurrent_cache::ContextSpan]| -> Result<()> {
             if batch.is_empty() {
@@ -548,7 +549,8 @@ mod gpu_tests {
         speculation::{dflash::DraftSeq, recurrent_cache::ContextSpan},
     };
     use cuteafd_core::memory_layout::Tag;
-    use cuteafd_loader::{formats::block_dspark::recurrent::{loading::RecurrentSource, runtime::RecurrentRuntimeLayout}, plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout};
     use cuteafd_core::GqaPlaneKvLayout;
     use crate::shared::{
         experts::rtx::dense::{DenseLoad, Operand, Rect},

@@ -6,37 +6,80 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-test-support = []
-dev-fault-hooks = []
+test-support = [
+    "cuteafd-loader-io/test-support",
+    "cuteafd-loader-placement/test-support",
+    "cuteafd-loader-plan/test-support",
+    "cuteafd-loader-deepseek/test-support",
+    "cuteafd-loader-ergo/test-support",
+    "cuteafd-loader-glm5/test-support",
+    "cuteafd-loader-glm5-flash/test-support",
+    "cuteafd-loader-inkling2/test-support",
+    "cuteafd-loader-kimi-k3/test-support",
+    "cuteafd-loader-lfm3/test-support",
+    "cuteafd-loader-ling3/test-support",
+    "cuteafd-loader-qwen4/test-support",
+]
+dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks"]
 # Private opt-in cross-crate RHT-128 (`i4mr`) candidate admission hooks for
 # daemon qualification (#493); disabled unless explicitly requested.
-bms-rht128-candidate = []
+bms-rht128-candidate = ["cuteafd-loader-qwen3-5/bms-rht128-candidate"]
 
 [dependencies]
 anyhow.workspace = true
-libc.workspace = true
-io-uring = "0.7"
-rayon.workspace = true
-image.workspace = true
-hound = "=3.5.1"
-claxon = "=0.4.3"
-nanomp3 = { version = "=0.2.0", default-features = false, features = ["alloc"] }
-turbojpeg.workspace = true
+base64 = "=0.22.1"
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4" }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek" }
+cuteafd-loader-hy4 = { path = "../cuteafd-loader-hy4" }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5" }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3" }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2" }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo" }
+cuteafd-loader-step5 = { path = "../cuteafd-loader-step5" }
+cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash" }
+cuteafd-loader-minimax-m3 = { path = "../cuteafd-loader-minimax-m3" }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash" }
+cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
+cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5" }
+cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3" }
+cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3" }
+libc.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
-daachorse.workspace = true
-tokenizers.workspace = true
-base64 = "=0.22.1"
 tracing.workspace = true
-nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
-rustix = { workspace = true, features = ["fs"] }
 xxhash-rust = { version = "=0.8.15", default-features = false, features = ["xxh64", "xxh3"] }
 
 [dev-dependencies]
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
-tempfile.workspace = true
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek", features = ["test-support"] }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo", features = ["test-support"] }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5", features = ["test-support"] }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash", features = ["test-support"] }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["test-support"] }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
+cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3", features = ["test-support"] }
+cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3", features = ["test-support"] }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-support"] }
+image.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 socket2 = { version = "0.6.4", features = ["all"] }
+cuteafd-loader-step5 = { path = "../cuteafd-loader-step5", features = ["test-support"] }
+cuteafd-loader-minimax-m3 = { path = "../cuteafd-loader-minimax-m3", features = ["test-support"] }
+cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5", features = ["test-support"] }
+cuteafd-loader-hy4 = { path = "../cuteafd-loader-hy4", features = ["test-support"] }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash", features = ["test-support"] }
+nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
+tempfile.workspace = true
+tokenizers.workspace = true

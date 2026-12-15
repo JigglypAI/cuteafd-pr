@@ -24,7 +24,7 @@ use cuteafd_ffi::{
     native_attention,
     projected_kda::{KdaError, ProjectedKda, ProjectedKdaCommit, StateDtype},
 };
-use cuteafd_loader::families::ling3::{cache::KdaState, Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache::KdaState, families::ling3::Ling3Config};
 
 /// TP1 / TP2 symbol prefixes of KDA, BF16 head projections and FFN pointwise programs.
 const FAMILIES: [&str; 2] = ["ling3", "ling32"];
@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use crate::shared::decode_graph::DecodeGraphBuckets;
     use cuteafd_core::MlaKvLayout;
-    use cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan;
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
 
     /// `FP8_ATTENTION_SHAPES_BY_TP` of `python/tools/aot/export_b12x_ling3_aot.py`, TP1 then TP2:
     /// (N, K, f32 output).

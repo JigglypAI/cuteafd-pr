@@ -13,7 +13,7 @@
 //!
 //! Rows of one sequence are consecutive with consecutive positions.
 //!
-//! [`MuseStateLayout`]: cuteafd_loader::families::muse_spark::cache::MuseStateLayout
+//! [`MuseStateLayout`]: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseStateLayout
 use anyhow::{ensure, Context, Result};
 
 pub const PAGE_ROWS: usize = 64;
@@ -117,7 +117,7 @@ impl StepMetadata {
             // so a prefill unit may be longer than the ring (`cache::SWA_RING_STEP`). A
             // rollback step (decode/verify, `!shared_table`) writes past the committed
             // frontier and must leave the visible window intact.
-            ensure!(shared_table || sequence.rows as u64 <= cuteafd_loader::families::muse_spark::cache::SWA_RING_STEP,
+            ensure!(shared_table || sequence.rows as u64 <= cuteafd_loader_muse_spark::families::muse_spark::cache::SWA_RING_STEP,
                 "Muse decode/verify step of {} rows exceeds the ring's rollback step", sequence.rows);
             let first = i32::try_from(out.positions.len())?;
             let base = (sequence.slot * ring_rows) as i64;
@@ -142,7 +142,7 @@ impl StepMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::muse_spark::cache::{MuseCacheLayout, MuseStateLayout};
+    use cuteafd_loader_muse_spark::{families::muse_spark::cache::MuseCacheLayout, families::muse_spark::cache::MuseStateLayout};
 
     /// The kernel's key resolution, on the host: where key `k` of `row` is read.
     fn key_source(meta: &StepMetadata, row: usize, k: i64, ring_rows: usize) -> (bool, i64) {
@@ -155,8 +155,8 @@ mod tests {
 
     #[test]
     fn ring_slots_agree_with_the_prefix_state_layout() -> Result<()> {
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-            &cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         let cache = MuseCacheLayout::new(&cfg, 1)?;
         let state = MuseStateLayout::new(&cfg, &cache, 16)?;
         let ring = state.ring.rows as usize;
@@ -220,9 +220,9 @@ mod tests {
     #[test]
     fn packed_members_rebase_swa_records_but_keep_private_tables_rings_and_marks() -> Result<()> {
         use crate::shared::prefill_packing::{plan, Limits};
-        use cuteafd_loader::families::muse_spark::cache::StateAt;
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-            &cuteafd_loader::plan::testing::muse_spark_config())?;
+        use cuteafd_loader_muse_spark::families::muse_spark::cache::StateAt;
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1, 2] {
             let cache = MuseCacheLayout::new(&cfg, ranks)?;
             let state = MuseStateLayout::new(&cfg, &cache, 4)?;

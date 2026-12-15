@@ -3,7 +3,8 @@
 //! each family × ranks envelope equals the maximum of that family's checked-in
 //! measured charges, so the fallback table cannot drift from its sources.
 use super::*;
-use crate::placement::AttentionPlacement;
+use cuteafd_loader_placement::placement::graph_reserve::*;
+use cuteafd_loader_placement::placement::AttentionPlacement;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -100,10 +101,7 @@ fn family_of_name(family: GraphFamily) -> &'static str {
 
 #[test]
 fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
-    use crate::serving_capacity::qwen_graphs::{
-        qwen4_moe_resolve_reserve, qwen4_moe_working_set, qwen_resolve_reserve, qwen_working_set,
-        GraphCensusError, QwenGraphShapeKey,
-    };
+    use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve, serving_capacity::qwen_graphs::qwen4_moe_working_set, serving_capacity::qwen_graphs::qwen_resolve_reserve, serving_capacity::qwen_graphs::qwen_working_set, serving_capacity::qwen_graphs::GraphCensusError, serving_capacity::qwen_graphs::QwenGraphShapeKey};
     assert!(matches!(
         model_family("Qwen/Qwen4-35B-A3B-FP8"),
         ExampleGraphFamily::ReceiptGated("qwen4_moe")
@@ -134,24 +132,24 @@ fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
         for (key, measured_cut, expected_per_rank) in [
             (
                 QwenGraphShapeKey::Dual0Spark,
-                crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
+                cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT,
                 [(104u64 << 20, 4u64 << 20, 108u64 << 20), (122u64 << 20, 8u64 << 20, 130u64 << 20)],
             ),
             (
                 QwenGraphShapeKey::DualSparks,
-                crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
+                cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT,
                 [(106u64 << 20, 8u64 << 20, 114u64 << 20), (122u64 << 20, 8u64 << 20, 130u64 << 20)],
             ),
         ] {
             for (rank, (expected_soft, expected_headroom, expected_hard)) in expected_per_rank.into_iter().enumerate() {
-                let cut12_ws = crate::serving_capacity::qwen_graphs::qwen4_moe_working_set_for_cut(
+                let cut12_ws = cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen4_moe_working_set_for_cut(
                     key,
                     rank,
                     Some(measured_cut),
                 )
                 .expect("dual cut=12 rank calibrated");
                 assert_ne!(cut12_ws, qwen_working_set(key, rank).unwrap(), "{key:?} rank {rank}");
-                let cut12_moe = crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+                let cut12_moe = cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
                     key,
                     rank,
                     Some(measured_cut),
@@ -179,17 +177,17 @@ fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
         }
         // DualSparks rank 0 (#6862: 106/8/114 MiB) stays distinct from Dual0Spark rank 0 (#6820: 104/4/108 MiB).
         assert_ne!(
-            crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+            cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
                 QwenGraphShapeKey::DualSparks,
                 0,
-                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT),
+                Some(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_SPARKS_MEASURED_CUT),
             )
             .unwrap()
             .bytes,
-            crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
+            cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(
                 QwenGraphShapeKey::Dual0Spark,
                 0,
-                Some(crate::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT),
+                Some(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QWEN4_MOE_DUAL_0SPARK_MEASURED_CUT),
             )
             .unwrap()
             .bytes,
@@ -284,45 +282,45 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
             push(V41, (0..ranks).map(|rank| working(v41_working_set(ranks, rank, lanes, rows, false).unwrap())).collect());
         }
         // GLM 5.3 / ML4: exact rows (the bucketed working set never exceeds them).
-        for family in [crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
-            crate::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
-            let name = if family == crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5 { Glm5 } else { Ml4 };
-            push(name, (0..ranks).map(|rank| working(glm_default(family, ranks, rank, false))).collect());
+        for family in [cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
+            cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
+            let name = if family == cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5 { Glm5 } else { Ml4 };
+            push(name, (0..ranks).map(|rank| working(cuteafd_loader_glm5::serving_capacity::glm_graphs::glm_default(family, ranks, rank, false))).collect());
         }
         for split in [false, true] {
-            push(GlmFlash, (0..ranks).map(|rank| working(crate::serving_capacity::glmf_graphs::working_set(ranks, split, rank))).collect());
+            push(GlmFlash, (0..ranks).map(|rank| working(cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::working_set(ranks, split, rank))).collect());
         }
-        let key = crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::resolve(ranks, false);
-        push(Qwen4, (0..ranks).map(|rank| working(crate::serving_capacity::qwen_graphs::qwen_working_set(key, rank).unwrap())).collect());
+        let key = cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QwenGraphShapeKey::resolve(ranks, false);
+        push(Qwen4, (0..ranks).map(|rank| working(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_working_set(key, rank).unwrap())).collect());
         for sparks in [0, 1, 4] {
-            let layout = crate::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(ranks, sparks);
-            let values = (0..ranks).map(|rank| crate::serving_capacity::hy4_graphs::reserve_policy(layout, ranks, rank, true).unwrap())
+            let layout = cuteafd_loader_hy4::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(ranks, sparks);
+            let values = (0..ranks).map(|rank| cuteafd_loader_hy4::serving_capacity::hy4_graphs::reserve_policy(layout, ranks, rank, true).unwrap())
                 .filter(|policy| policy.source == "working-set reserve").map(|policy| policy.bytes).collect::<Vec<_>>();
             if values.len() == ranks { push(Hy4Flash, values); }
         }
         let attention = if ranks == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Context };
-        let layout = crate::families::hy4::graph_reserve::Layout::resolve(ranks, if ranks == 1 { 4 } else { 6 }, attention);
-        push(Hy4, (0..ranks).map(|rank| crate::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes).collect());
+        let layout = cuteafd_loader_hy4::families::hy4::graph_reserve::Layout::resolve(ranks, if ranks == 1 { 4 } else { 6 }, attention);
+        push(Hy4, (0..ranks).map(|rank| cuteafd_loader_hy4::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes).collect());
         let sparks = if ranks == 1 { 2 } else { 0 };
-        let layout = crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks, AttentionPlacement::Layers);
-        let values = (0..ranks).map(|rank| crate::serving_capacity::ernie55_graphs::reserve_policy(layout, ranks, rank, true).unwrap())
+        let layout = cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks, AttentionPlacement::Layers);
+        let values = (0..ranks).map(|rank| cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::reserve_policy(layout, ranks, rank, true).unwrap())
             .filter(|policy| policy.source == "working-set reserve").map(|policy| policy.bytes).collect::<Vec<_>>();
         assert_eq!(values.len(), ranks);
         push(Ernie55Flash, values);
-        let ergo_values = (0..ranks).map(|rank| crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes)
+        let ergo_values = (0..ranks).map(|rank| cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes)
             .collect::<Vec<_>>();
         push(Ergo, ergo_values);
-        push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
+        push(Inkling2, (0..ranks).map(|rank| cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
-        (2, AttentionPlacement::Layers, Some(crate::families::minimax_m3::execution::WirePrecision::F32))] {
-        push(MiniMax, (0..gpus).map(|rank| crate::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, true)
+        (2, AttentionPlacement::Layers, Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::F32))] {
+        push(MiniMax, (0..gpus).map(|rank| cuteafd_loader_minimax_m3::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, true)
             .unwrap().bytes).collect());
     }
-    use crate::serving_capacity::inkling2_mini_graphs::{policy, KeySpace};
+    use cuteafd_loader_inkling2::{serving_capacity::inkling2_mini_graphs::policy, serving_capacity::inkling2_mini_graphs::KeySpace};
     push(Inkling2Mini, vec![policy(0, KeySpace::for_config(64, 64, true), true).unwrap().bytes]);
     for ranks in [1, 2] {
-        push(Lfm3, (0..ranks).map(|rank| crate::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes).collect());
+        push(Lfm3, (0..ranks).map(|rank| cuteafd_loader_lfm3::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes).collect());
     }
     let mut maxima: Vec<(GraphFamily, usize, Vec<u64>)> = Vec::new();
     for (family, ranks, values) in points {
@@ -351,16 +349,17 @@ fn envelopes_equal_measured_maxima() {
 
 #[test]
 fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
-    use crate::serving_capacity::{hy4_graphs::Hy4GraphLayout, inkling2_mini_graphs::{policy, KeySpace}};
+    use cuteafd_loader_hy4::serving_capacity::hy4_graphs::Hy4GraphLayout;
+    use cuteafd_loader_inkling2::{serving_capacity::inkling2_mini_graphs::policy, serving_capacity::inkling2_mini_graphs::KeySpace};
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
         for ranks in [1, 2] {
             for rank in 0..ranks {
                 // Muse: every onboarding count.
                 for onboard in 0..=62 {
-                    assert!(crate::serving_capacity::muse_graphs::policy(ranks, onboard, rank, true, false).unwrap().bytes > 0);
+                    assert!(cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy(ranks, onboard, rank, true, false).unwrap().bytes > 0);
                 }
                 // Step-5: traced and untraced (MC views, FP8, NVFP4) layouts.
-                use crate::serving_capacity::step5_graphs::{policy as step5, Step5GraphLayout::*};
+                use cuteafd_loader_step5::{serving_capacity::step5_graphs::policy as step5, serving_capacity::step5_graphs::Step5GraphLayout::*};
                 for layout in [None, Some(Fp8Max), Some(Nvfp4Min), Some(Exl3Min), Some(Exl3Max), Some(Exl3McMin), Some(Exl3McMax)] {
                     assert!(step5(layout, ranks, rank).unwrap().bytes > 0, "Step-5 {layout:?} {ranks}x");
                 }
@@ -375,72 +374,72 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 // Hy4: every Spark count and attention placement.
                 for sparks in 0..=8 {
                     for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
-                        let layout = crate::families::hy4::graph_reserve::Layout::resolve(ranks, sparks, attention);
-                        assert!(crate::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes > 0);
+                        let layout = cuteafd_loader_hy4::families::hy4::graph_reserve::Layout::resolve(ranks, sparks, attention);
+                        assert!(cuteafd_loader_hy4::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes > 0);
                     }
                     let layout = Hy4GraphLayout::resolve(ranks, sparks);
-                    assert!(crate::serving_capacity::hy4_graphs::reserve_policy(layout, ranks, rank, true).unwrap().bytes > 0,
+                    assert!(cuteafd_loader_hy4::serving_capacity::hy4_graphs::reserve_policy(layout, ranks, rank, true).unwrap().bytes > 0,
                         "Hy4-flash {ranks}x + {sparks} Sparks");
-                    let ernie = crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks, AttentionPlacement::Layers);
-                    assert!(crate::serving_capacity::ernie55_graphs::reserve_policy(ernie, ranks, rank, true).unwrap().bytes > 0,
+                    let ernie = cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks, AttentionPlacement::Layers);
+                    assert!(cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::reserve_policy(ernie, ranks, rank, true).unwrap().bytes > 0,
                         "ERNIE 5.5 Flash {ranks}x + {sparks} Sparks");
-                    assert!(crate::serving_capacity::ernie55_graphs::reserve_policy(None, ranks, rank, true).unwrap().bytes > 0,
+                    assert!(cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::reserve_policy(None, ranks, rank, true).unwrap().bytes > 0,
                         "ERNIE 5.5 Flash envelope {ranks}x + {sparks} Sparks");
                 }
-                assert!(crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes > 0);
-                assert!(crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes > 0);
+                assert!(cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes > 0);
+                assert!(cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes > 0);
                 assert_eq!(
-                    crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
+                    cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
                     disabled(rank),
                 );
                 // V4: every shape, traced or provisional.
                 for sparks in [false, true] {
-                    assert!(crate::serving_capacity::v4_graphs::v4_reserves(ranks, sparks, true).unwrap()[rank] > 0);
+                    assert!(cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserves(ranks, sparks, true).unwrap()[rank] > 0);
                 }
                 // Kimi K3: every core view, traced or bootstrap.
-                use crate::serving_capacity::kimi_prewarm::KimiCoreFormat::*;
+                use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::*;
                 for core in [Bf16, K6, Trellis, McOriginal, McK6, McK8, McFp8] {
-                    let policies = crate::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, true).unwrap();
+                    let policies = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, true).unwrap();
                     assert!(policies[rank].bytes > 0, "Kimi {core:?} {ranks}x");
                 }
                 // MiniMax: 1x Heads, 2x Heads and 2x Layers.
-                assert!(crate::families::minimax_m3::admission::graph_policy(ranks, 16, rank, AttentionPlacement::Heads, None, true).unwrap().bytes > 0);
+                assert!(cuteafd_loader_minimax_m3::families::minimax_m3::admission::graph_policy(ranks, 16, rank, AttentionPlacement::Heads, None, true).unwrap().bytes > 0);
                 if ranks == 2 {
-                    assert!(crate::families::minimax_m3::admission::graph_policy(
+                    assert!(cuteafd_loader_minimax_m3::families::minimax_m3::admission::graph_policy(
                         2, 16, rank, AttentionPlacement::Layers,
-                        Some(crate::families::minimax_m3::execution::WirePrecision::F32), true
+                        Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::F32), true
                     ).unwrap().bytes > 0);
                 }
                 // MiMo: both checkpoints, with and without Sparks.
-                for config in [crate::plan::testing::mimo_flash_mopd_config(), crate::plan::testing::mimo_pro_config()] {
-                    let cfg = crate::families::mimo_v2::config::MimoV2Config::from_hf(&config).unwrap();
+                for config in [cuteafd_loader_placement::plan::testing::mimo_flash_mopd_config(), cuteafd_loader_placement::plan::testing::mimo_pro_config()] {
+                    let cfg = cuteafd_loader_mimo_v2::families::mimo_v2::config::MimoV2Config::from_hf(&config).unwrap();
                     for sparks in [false, true] {
-                        let layout = crate::families::mimo_v2::decode_graph::graph_layout(&cfg, ranks, sparks, true).unwrap();
+                        let layout = cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::graph_layout(&cfg, ranks, sparks, true).unwrap();
                         assert!(layout.reserves[rank] > 0, "MiMo {ranks}x sparks={sparks}");
                     }
                 }
                 // GLM 5.3 / ML4, GLM Flash and Qwen4 always resolve a measured working set.
-                for family in [crate::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
-                    crate::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
+                for family in [cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::Glm5,
+                    cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmPrewarmFamily::MistralLarge4] {
                     for buckets in [false, true] {
-                        assert!(glm_current(family, ranks, rank, true, buckets).unwrap().bytes > 0);
-                        assert_eq!(glm_current(family, ranks, rank, false, buckets).unwrap().bytes, 0);
+                        assert!(cuteafd_loader_glm5::serving_capacity::glm_graphs::glm_current(family, ranks, rank, true, buckets).unwrap().bytes > 0);
+                        assert_eq!(cuteafd_loader_glm5::serving_capacity::glm_graphs::glm_current(family, ranks, rank, false, buckets).unwrap().bytes, 0);
                     }
                 }
                 for split in [false, true] {
-                    assert!(current_working_set(rank, crate::serving_capacity::glmf_graphs::working_set(ranks, split, rank)).unwrap().bytes > 0);
+                    assert!(current_working_set(rank, cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::working_set(ranks, split, rank)).unwrap().bytes > 0);
                 }
                 for sparks in [false, true] {
-                    let key = crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::resolve(ranks, sparks);
-                    assert!(crate::serving_capacity::qwen_graphs::qwen_resolve_reserve(key, rank).unwrap().bytes > 0);
-                    assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve(key, rank).unwrap().bytes > 0);
+                    let key = cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QwenGraphShapeKey::resolve(ranks, sparks);
+                    assert!(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_resolve_reserve(key, rank).unwrap().bytes > 0);
+                    assert!(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve(key, rank).unwrap().bytes > 0);
                 }
                 // Qwen 3.5: traced variant, other checkpoints/KV, two-rank layouts.
                 let suffix = if ranks == 2 { format!("-layers-rtx2-rank{rank}") } else { String::new() };
                 for variant in ["h5120-l64-bf16-kvfp8-rtx1", "h5120-l64-fp8-kvfp8-rtx1", "h4096-l32-bf16-kvbf16-rtx1"] {
-                    assert!(crate::serving_capacity::qwen35_graphs::reserve(&format!("{variant}{suffix}")).unwrap().bytes > 0);
+                    assert!(cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::reserve(&format!("{variant}{suffix}")).unwrap().bytes > 0);
                 }
-                assert!(crate::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes > 0);
+                assert!(cuteafd_loader_lfm3::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes > 0);
             }
         }
         for sequences in 0..=128 {
@@ -455,7 +454,8 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
 
 #[test]
 fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero_off() {
-    use crate::serving_capacity::{hy4_graphs::Hy4GraphLayout, kimi_prewarm::KimiCoreFormat};
+    use cuteafd_loader_hy4::serving_capacity::hy4_graphs::Hy4GraphLayout;
+    use cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat;
     let matrix: Value = serde_json::from_slice(&std::fs::read(repo_root().join("benchmarks/current-matrix.json")).unwrap()).unwrap();
     let smoke: Value = serde_json::from_slice(&std::fs::read(repo_root().join("scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
     let targets = ["deepseek_v4", "deepseek_v41", "kimi_k3", "minimax_m3", "hy4", "hy4_flash"];
@@ -485,14 +485,14 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
         // 1. DeepSeek V4: shipping 2x + 6 Sparks (plus 1x/local coverage).
         assert!(smoke_cards.contains(&("deepseek_v4".into(), 2, 6)));
-        let v4_list = crate::serving_capacity::v4_graphs::v4_prewarm_list();
+        let v4_list = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_prewarm_list();
         for (gpus, sparks) in [(2, true), (1, true), (2, false)] {
-            let layout = crate::serving_capacity::v4_graphs::v4_layout(gpus, sparks).unwrap();
+            let layout = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_layout(gpus, sparks).unwrap();
             let entry = &v4_list.layouts[layout.key()];
-            let on = crate::serving_capacity::v4_graphs::v4_reserve_policies(gpus, sparks, true).unwrap();
-            let off = crate::serving_capacity::v4_graphs::v4_reserve_policies(gpus, sparks, false).unwrap();
-            let on_bytes = crate::serving_capacity::v4_graphs::v4_reserves(gpus, sparks, true).unwrap();
-            let off_bytes = crate::serving_capacity::v4_graphs::v4_reserves(gpus, sparks, false).unwrap();
+            let on = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserve_policies(gpus, sparks, true).unwrap();
+            let off = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserve_policies(gpus, sparks, false).unwrap();
+            let on_bytes = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserves(gpus, sparks, true).unwrap();
+            let off_bytes = cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserves(gpus, sparks, false).unwrap();
             for rank in 0..gpus {
                 let expected = resolve(None, rank, false, entry.reserve_base_bytes[rank], entry.reserve_extra_bytes[rank]).unwrap();
                 assert_eq!(on[rank], expected, "V4 {gpus}x sparks={sparks} rank {rank}");
@@ -516,10 +516,10 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
                     assert!(on.bytes > 0);
                     let off = v41_current(ranks, rank, lanes, rows, false, buckets).unwrap();
                     assert_eq!(off, disabled(rank));
-                    let mode = if buckets { crate::serving_capacity::decode_graph_buckets::BucketsMode::Auto }
-                        else { crate::serving_capacity::decode_graph_buckets::BucketsMode::Off };
-                    let owner_on = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, true, mode).unwrap();
-                    let owner_off = crate::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, false, mode).unwrap();
+                    let mode = if buckets { cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto }
+                        else { cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Off };
+                    let owner_on = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, true, mode).unwrap();
+                    let owner_off = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, rows, false, mode).unwrap();
                     assert_eq!(owner_on.bytes, expected.bytes);
                     assert_eq!(owner_off.bytes, 0);
                 }
@@ -530,11 +530,11 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         assert!(smoke_cards.contains(&("kimi_k3".into(), 1, 6)));
         assert!(smoke_cards.contains(&("kimi_k3".into(), 2, 6)));
         for (core, ranks) in [(KimiCoreFormat::K6, 2), (KimiCoreFormat::McK8, 1), (KimiCoreFormat::McK8, 2), (KimiCoreFormat::McOriginal, 2)] {
-            let on = crate::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, true).unwrap();
-            let off = crate::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, false).unwrap();
-            let demands_off = crate::families::kimi_k3::allocation::graph_reserve_demands(core, ranks, false).unwrap();
+            let on = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, true).unwrap();
+            let off = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_policies(core, ranks, false).unwrap();
+            let demands_off = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_demands(core, ranks, false).unwrap();
             for rank in 0..ranks {
-                let (base, tail) = kimi_default(core, ranks, rank);
+                let (base, tail) = cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::kimi_default(core, ranks, rank);
                 let expected = resolve(None, rank, false, base, tail).unwrap();
                 assert_eq!(on[rank], expected, "Kimi {core:?} {ranks}x rank {rank}");
                 assert!(on[rank].bytes > 0);
@@ -549,13 +549,13 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         for (gpus, attention, wire, expected) in [
             (1, AttentionPlacement::Heads, None, &[88_080_384u64][..]),
             (2, AttentionPlacement::Heads, None, &[168u64 << 20, 132u64 << 20][..]),
-            (2, AttentionPlacement::Layers, Some(crate::families::minimax_m3::execution::WirePrecision::F32), &[128u64 << 20, 88u64 << 20][..]),
+            (2, AttentionPlacement::Layers, Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::F32), &[128u64 << 20, 88u64 << 20][..]),
         ] {
             for rank in 0..gpus {
-                let on = crate::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, true).unwrap();
+                let on = cuteafd_loader_minimax_m3::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, true).unwrap();
                 assert_eq!(on.bytes, expected[rank], "MiniMax {gpus}x {attention:?} rank {rank}");
                 assert!(on.bytes > 0 && on.bytes <= envelope_bytes(GraphFamily::MiniMax, gpus, rank));
-                let off = crate::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, false).unwrap();
+                let off = cuteafd_loader_minimax_m3::families::minimax_m3::admission::graph_policy(gpus, 16, rank, attention, wire, false).unwrap();
                 assert_eq!(off, disabled(rank));
             }
         }
@@ -564,12 +564,12 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         assert!(smoke_cards.contains(&("hy4".into(), 1, 4)));
         assert!(smoke_cards.contains(&("hy4".into(), 2, 6)));
         for (gpus, sparks, attention) in [(1, 4, AttentionPlacement::Heads), (2, 6, AttentionPlacement::Context)] {
-            let layout = crate::families::hy4::graph_reserve::Layout::resolve(gpus, sparks, attention);
+            let layout = cuteafd_loader_hy4::families::hy4::graph_reserve::Layout::resolve(gpus, sparks, attention);
             for rank in 0..gpus {
-                let on = crate::families::hy4::graph_reserve::reserve_policy(layout, gpus, rank, true).unwrap();
+                let on = cuteafd_loader_hy4::families::hy4::graph_reserve::reserve_policy(layout, gpus, rank, true).unwrap();
                 assert!(on.bytes > 0);
                 assert_eq!(on.bytes, envelope_bytes(GraphFamily::Hy4, gpus, rank));
-                let off = crate::families::hy4::graph_reserve::reserve_policy(layout, gpus, rank, false).unwrap();
+                let off = cuteafd_loader_hy4::families::hy4::graph_reserve::reserve_policy(layout, gpus, rank, false).unwrap();
                 assert_eq!(off, disabled(rank));
             }
         }
@@ -580,9 +580,9 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         for (gpus, sparks, tp2_dfly2) in [(1, 0, false), (2, 0, false), (2, 0, true), (1, 1, false), (1, 4, false)] {
             let layout = Hy4GraphLayout::resolve(gpus, sparks);
             for rank in 0..gpus {
-                let on = crate::serving_capacity::hy4_graphs::reserve_policy_for(layout, gpus, rank, tp2_dfly2, true).unwrap();
+                let on = cuteafd_loader_hy4::serving_capacity::hy4_graphs::reserve_policy_for(layout, gpus, rank, tp2_dfly2, true).unwrap();
                 assert!(on.bytes > 0, "Hy4-flash {gpus}x+{sparks} tp2_dfly2={tp2_dfly2} rank {rank}");
-                let off = crate::serving_capacity::hy4_graphs::reserve_policy_for(layout, gpus, rank, tp2_dfly2, false).unwrap();
+                let off = cuteafd_loader_hy4::serving_capacity::hy4_graphs::reserve_policy_for(layout, gpus, rank, tp2_dfly2, false).unwrap();
                 assert_eq!(off, disabled(rank));
             }
         }

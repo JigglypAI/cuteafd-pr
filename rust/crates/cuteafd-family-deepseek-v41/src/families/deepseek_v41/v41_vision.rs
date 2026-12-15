@@ -4,7 +4,8 @@ use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary, V41VisionOps};
-use cuteafd_loader::{OfficialV41Catalog, V41Image, V41ImageGrid};
+use cuteafd_loader_io::{V41Image, V41ImageGrid};
+use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_core::memory_layout::ArenaTag;
 
 #[derive(Clone, Copy)]
@@ -42,7 +43,7 @@ pub struct VisionRuntime<'a> {
 }
 impl<'a> VisionRuntime<'a> {
     pub(super) fn names() -> Vec<String> {
-        cuteafd_loader::placement::families::deepseek_v41::weight_layout::vision_names()
+        cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_names()
     }
     fn buffer_sizes(capacity: usize) -> Result<Vec<usize>> {
         ensure!(
@@ -80,9 +81,9 @@ impl<'a> VisionRuntime<'a> {
         }
         Ok(Self::weight_layout(catalog)?.bytes())
     }
-    fn weight_layout(catalog: &OfficialV41Catalog) -> Result<cuteafd_loader::serving_capacity::WeightArenaLayout> {
+    fn weight_layout(catalog: &OfficialV41Catalog) -> Result<cuteafd_loader_placement::serving_capacity::WeightArenaLayout> {
         // One header recipe for the tower's arena and for admission.
-        cuteafd_loader::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
+        cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
             catalog.tensors().iter().map(|tensor| &tensor.metadata))
     }
     pub fn device_bytes(catalog: &OfficialV41Catalog, capacity: usize) -> Result<usize> {
@@ -421,8 +422,8 @@ mod push_tests {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         lib.cuda_set_device(0)?;
         let names: std::collections::HashSet<String> = VisionRuntime::names().into_iter().collect();
-        let catalog = cuteafd_loader::read_official_v41_role_catalog(&snapshot, "vision", |name| names.contains(name))?;
-        let (root, _) = cuteafd_loader::push_load::namespace(&snapshot).context("V4.1 outside SparkNest")?;
+        let catalog = cuteafd_loader_placement::read_official_v41_role_catalog(&snapshot, "vision", |name| names.contains(name))?;
+        let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot).context("V4.1 outside SparkNest")?;
         let capacity = 1024;
         let bytes = VisionRuntime::device_bytes(&catalog, capacity)?;
         let mounted = VisionRuntime::new(&lib, &catalog, capacity, bytes)?;

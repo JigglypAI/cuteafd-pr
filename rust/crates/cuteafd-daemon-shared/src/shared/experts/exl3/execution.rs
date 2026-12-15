@@ -3,7 +3,7 @@
 use super::Exl3Weights;
 use crate::shared::memory::DeviceAllocation;
 use crate::shared::memory::Tag;
-pub use cuteafd_loader::serving_capacity::Exl3Epilogue;
+pub use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
@@ -170,12 +170,12 @@ pub enum Exl3Prefill {
 
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
-    pub const DECODE_ROWS: u32 = cuteafd_loader::plan::fitq_prefill::ROUTED_DECODE_ROWS;
+    pub const DECODE_ROWS: u32 = cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;
 
     /// `int8` selects A8 for FITQ checkpoints; other codebooks have no A8 export.
-    pub fn for_checkpoint(policy: cuteafd_loader::plan::fitq_prefill::Policy,
-        codebook: cuteafd_loader::Exl3Codebook) -> Self {
-        if policy.routed() && codebook == cuteafd_loader::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
+    pub fn for_checkpoint(policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        codebook: cuteafd_loader_io::Exl3Codebook) -> Self {
+        if policy.routed() && codebook == cuteafd_loader_io::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
     }
 
     pub fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
@@ -187,7 +187,7 @@ impl Exl3Prefill {
 
     /// The export at `directory` carries this capacity's activations.
     pub fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
-        let a8 = cuteafd_loader::plan::fitq_prefill::manifest_a8(manifest)?;
+        let a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(manifest)?;
         ensure!(a8 == self.a8(capacity),
             "EXL3 m{capacity} export activations ({}) differ from FITQ routed prefill {:?}",
             if a8 { "a8" } else { "a16" }, self);
@@ -411,7 +411,7 @@ impl Manifest {
         // Three shipped contracts: FP8 K32 wire rows in, BF16 sums out (MCG/MUL1);
         // BF16 rows decoded per member in, BF16 sums out (FITQ, #659); or BF16 rows
         // in, native FP32 sums out (FP32-reply families, #662).
-        let fitq = self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq;
+        let fitq = self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
         let wire = self.wire_input()?;
         ensure!(self.row_addresses && !self.direct
             && ((self.output_dtype == "bf16" && wire != fitq)
@@ -449,11 +449,11 @@ impl Manifest {
             Some(other) => anyhow::bail!("unknown EXL3 input format {other}"),
         }
     }
-    fn codebook(&self) -> Result<cuteafd_loader::Exl3Codebook> {
+    fn codebook(&self) -> Result<cuteafd_loader_io::Exl3Codebook> {
         match self.codebook.as_deref() {
-            None => Ok(cuteafd_loader::Exl3Codebook::Mcg),
-            Some("mul1") => Ok(cuteafd_loader::Exl3Codebook::Mul1),
-            Some("fitq") => Ok(cuteafd_loader::Exl3Codebook::Fitq),
+            None => Ok(cuteafd_loader_io::Exl3Codebook::Mcg),
+            Some("mul1") => Ok(cuteafd_loader_io::Exl3Codebook::Mul1),
+            Some("fitq") => Ok(cuteafd_loader_io::Exl3Codebook::Fitq),
             Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
             Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
         }
@@ -469,7 +469,7 @@ impl Manifest {
                     !self.is_gated()
                         && matches!(
                             self.codebook()?,
-                            cuteafd_loader::Exl3Codebook::Mcg | cuteafd_loader::Exl3Codebook::Mul1
+                            cuteafd_loader_io::Exl3Codebook::Mcg | cuteafd_loader_io::Exl3Codebook::Mul1
                         )
                         && !self.direct
                         && !self.row_addresses
@@ -531,7 +531,7 @@ impl Manifest {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), Some(contract)) => {
-                ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && !self.direct
+                ensure!(self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
                     && (!self.row_addresses || self.bits.iter().all(|bits| matches!(bits, 4 | 6)))
                     && !self.wire_input()?
@@ -540,7 +540,7 @@ impl Manifest {
                 // The tiers are the export's own (bound against the checkpoint's residency
                 // tiers); only tiers the pinned kernel cannot certify are refused (#680).
                 super::fitq_ws_a8::check_tiers(&self.bits)?;
-                if cuteafd_loader::formats::exl3_storage::fitq_q(self.bits[0]) {
+                if cuteafd_loader_io::formats::exl3_storage::fitq_q(self.bits[0]) {
                     // mixed_trellis selects the SyAv core for shared_fc1_rotation,
                     // even when the export advertises Q tiers. Require the Q path.
                     ensure!(self.warp_specialized && contract.broadcast_suh && !contract.shared_fc1_rotation,
@@ -565,7 +565,7 @@ impl Manifest {
     fn fused_sum(&self) -> Result<bool> {
         let Some(contract) = &self.fitq_ws_a16_fused_sum else { return Ok(false) };
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
-        ensure!(self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq && self.fitq_ws_a8()?.is_none()
+        ensure!(self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq && self.fitq_ws_a8()?.is_none()
             && self.warp_specialized && !self.direct && !self.row_addresses && !self.wire_input()?
             && self.fc2_dtype()? == PartialFc2Dtype::Fp16 && self.is_gated(),
             "EXL3 fused top-k sum must be a packed-route BF16-input gated FITQ WS A16 program");
@@ -601,7 +601,7 @@ impl Manifest {
         }
         let core_has_svh = self.objects[0].pointer_slots.iter().any(|name| name == "down_svh_ptr");
         let core_has_out = self.objects[0].pointer_slots.iter().any(|name| name == "output_ptr");
-        if a8 && cuteafd_loader::formats::exl3_storage::fitq_q(self.bits[0]) {
+        if a8 && cuteafd_loader_io::formats::exl3_storage::fitq_q(self.bits[0]) {
             ensure!(core_has_svh && self.objects[0].scalar_slots.iter().any(|name| name == "accum_shift"),
                 "FITQ Q WS A8 core lacks its down_svh_ptr or certified accum_shift");
         }
@@ -612,7 +612,7 @@ impl Manifest {
             ensure!(
                 core_has_svh
                     && core_has_out
-                    && self.codebook()? == cuteafd_loader::Exl3Codebook::Fitq
+                    && self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq
                     && bits == [2, 3]
                     && self.warp_specialized
                     && !self.direct
@@ -646,14 +646,14 @@ impl Manifest {
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
             && self.bits.len() == 2 && self.wire_input()? == self.row_addresses;
         if compact && self.row_addresses {
-            ensure!(self.is_gated() && self.codebook()? != cuteafd_loader::Exl3Codebook::Fitq,
+            ensure!(self.is_gated() && self.codebook()? != cuteafd_loader_io::Exl3Codebook::Fitq,
                 "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
         }
         ensure!(legacy || compact, "EXL3 descriptor/version mismatch");
         Ok(())
     }
-    fn tier_binding(&self, layout: &cuteafd_loader::V41Exl3Residency, tier: usize)
+    fn tier_binding(&self, layout: &cuteafd_loader_placement::V41Exl3Residency, tier: usize)
         -> Result<(usize, usize, [usize; 3])> {
         if layout.ling_slice.is_some() && tier == 1 {
             return Ok((0, 0, [0; 3]));
@@ -661,7 +661,7 @@ impl Manifest {
         Ok((tier, self.experts, *layout.projection_counts.get(tier).context("missing EXL3 projection counts")?))
     }
 
-    fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
+    fn validate_residency(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         self.validate_native_contract()?;
@@ -669,7 +669,7 @@ impl Manifest {
         if geometry.family() == Some("ergo") {
             ensure!(
                 layout.ergo_spark_grouped
-                    && layout.codebook == cuteafd_loader::Exl3Codebook::Mul1
+                    && layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                     && layout.tiers == [4, 5]
                     && layout.projection_counts == vec![[0, layout.experts, layout.experts], [0, 0, 0]]
                     && fc2_dtype == PartialFc2Dtype::Bf16
@@ -703,7 +703,7 @@ impl Manifest {
         ensure!(codebook == layout.codebook,
             "EXL3 export codebook ({}) differs from checkpoint ({})",
             codebook.marker(), layout.codebook.marker());
-        if codebook == cuteafd_loader::Exl3Codebook::Fitq {
+        if codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
             for (tier, &bits) in layout.tiers.iter().enumerate() {
                 for (_, source) in &tier_weight_sources(codebook, tier)[4..] {
                     let table = layout.buffers.iter().find(|buffer| &buffer.name == source)
@@ -718,7 +718,7 @@ impl Manifest {
         let descriptor = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map")
             .context("EXL3 residency lacks descriptor map")?;
         if layout.ling_slice.is_some() {
-            ensure!(self.bits == [4, 5] && codebook == cuteafd_loader::Exl3Codebook::Mul1
+            ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
                 "Ling K45 banks require exactly one resident K4 MUL1 tier");
         } else {
@@ -742,7 +742,7 @@ impl Manifest {
                 "ungated EXL3 residency may not carry gate_suh or gate experts"
             );
         }
-        let topk = if matches!(layout.layer, cuteafd_loader::V41Exl3Layer::Dspark(_))
+        let topk = if matches!(layout.layer, cuteafd_loader_placement::V41Exl3Layer::Dspark(_))
             && geometry.family() == Some("v41") { 3 } else { geometry.topk as usize };
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
         Ok(())
@@ -796,7 +796,7 @@ impl<'a> Exl3Workspace<'a> {
         }).collect()
     }
     fn layout(manifests: &[serde_json::Value], epilogue: Exl3Epilogue) -> Result<BTreeMap<String, (usize, String)>> {
-        let physical = cuteafd_loader::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+        let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
             manifests, false, epilogue)?;
         let layout = physical.owners.into_iter().filter_map(|owner| {
             owner.name.strip_prefix("shared.").map(|name| {
@@ -814,7 +814,7 @@ impl<'a> Exl3Workspace<'a> {
     /// [`Self::plan`] over manifests already read (authenticated bank bytes).
     pub fn plan_manifests(manifests: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        Ok(usize::try_from(cuteafd_loader::serving_capacity::exl3_workspace_bytes(manifests,
+        Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(manifests,
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
@@ -888,10 +888,10 @@ impl<'a> Exl3Workspace<'a> {
 /// The resident buffers behind one tier's weight pointer fields. The
 /// `w13_global`/`w2_global` slots take FP32 unit scales for MCG/MUL1 and the
 /// tier's raw F16 `fitq_srow` tables for FITQ (the kernel applies srow * unit/2).
-fn tier_weight_sources(codebook: cuteafd_loader::Exl3Codebook, tier: usize) -> [(&'static str, String); 6] {
+fn tier_weight_sources(codebook: cuteafd_loader_io::Exl3Codebook, tier: usize) -> [(&'static str, String); 6] {
     let (w13_global, w2_global) = match codebook {
-        cuteafd_loader::Exl3Codebook::Fitq => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
-        cuteafd_loader::Exl3Codebook::Mcg | cuteafd_loader::Exl3Codebook::Mul1 => ("unit_scales".into(), "unit_scales".into()),
+        cuteafd_loader_io::Exl3Codebook::Fitq => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
+        cuteafd_loader_io::Exl3Codebook::Mcg | cuteafd_loader_io::Exl3Codebook::Mul1 => ("unit_scales".into(), "unit_scales".into()),
     };
     [
         ("w13", format!("tier{tier}_w13")),
@@ -907,8 +907,8 @@ fn tier_weight_sources(codebook: cuteafd_loader::Exl3Codebook, tier: usize) -> [
 /// code's `fp32(unit) / 2` from the package's codes.json (positive and finite); other codes carry none.
 /// The residency holds the only copy of that word, so its value is proven where the loader writes it
 /// (`fitq_q_tiers_take_the_unit_of_their_own_code`).
-pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader::V41Exl3ResidentBuffer) -> Result<()> {
-    let header = cuteafd_loader::formats::exl3_storage::fitq_srow_header_bytes(bits);
+pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader_placement::V41Exl3ResidentBuffer) -> Result<()> {
+    let header = cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(bits);
     if header == 0 {
         ensure!(table.initial_words.is_empty(), "FITQ row-scale table {} carries initial words", table.name);
         return Ok(());
@@ -924,7 +924,7 @@ pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader::V41Exl3Res
 /// A FITQ tier's row-scale table as its kernels bind it: the first row, past a Q tier's unit header
 /// (the kernels read `fp32(unit) / 2` from the 4 bytes before it).
 fn fitq_row_scale_rows(bits: usize, table: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
-    let header = cuteafd_loader::formats::exl3_storage::fitq_srow_header_bytes(bits);
+    let header = cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(bits);
     let bytes = table.bytes.checked_sub(header).context("FITQ row-scale table is shorter than its unit header")?;
     Ok(CuteafdDeviceBuffer { ptr: table.ptr.cast::<u8>().wrapping_add(header).cast(), bytes, ..table })
 }
@@ -1362,7 +1362,7 @@ impl<'a> Exl3Execution<'a> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         meta.fitq_ws_a8()?;
         let geometry = meta.segment_geometry()?;
-        let fitq = meta.codebook()? == cuteafd_loader::Exl3Codebook::Fitq;
+        let fitq = meta.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
         let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
         Ok((geometry, ingress, fitq))
     }
@@ -1382,7 +1382,7 @@ impl<'a> Exl3Execution<'a> {
 
     /// Compare the installed code with header-derived storage before any weight allocation.
     pub fn validate_planned_residency(directory: &Path,
-        layout: &cuteafd_loader::V41Exl3Residency,
+        layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, Some(layout.codebook))?)?;
         meta.validate_residency(layout, geometry)
@@ -1697,7 +1697,7 @@ impl<'a> Exl3Execution<'a> {
                 let source_bits = *weight.layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
                 for (field, source) in tier_weight_sources(weight.layout.codebook, source_tier) {
                     let mut buffer = weight.buffer(&source)?;
-                    if field.ends_with("_global") && weight.layout.codebook == cuteafd_loader::Exl3Codebook::Fitq {
+                    if field.ends_with("_global") && weight.layout.codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
                         buffer = fitq_row_scale_rows(source_bits, buffer)?;
                     }
                     pointers.insert(format!("t{tier}_{field}_ptr"), buffer);
@@ -2209,7 +2209,7 @@ mod tests {
     /// is `fp32(unit) / 2`; a table without a valid header never binds, and other codes' carry none.
     #[test]
     fn fitq_q_row_scales_bind_past_their_unit_header() {
-        use cuteafd_loader::V41Exl3ResidentBuffer;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         let mut host = [0u8; 48];
         let buffer = CuteafdDeviceBuffer { ptr: host.as_mut_ptr().cast(), bytes: 48, ..Default::default() };
         for (bits, offset) in [(1022, 16), (1023, 16), (1032, 16), (1033, 16), (2, 0), (3, 0), (4, 0), (6, 0), (25, 0)] {
@@ -2245,7 +2245,7 @@ mod tests {
     #[test]
     fn fp32_reply_segments_read_bf16_rows_and_write_fp32_sums() -> Result<()> {
         use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
-        use cuteafd_loader::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
         let residency = |experts: usize, codebook| V41Exl3Residency {
             layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
@@ -2255,7 +2255,7 @@ mod tests {
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
                 initial_words: vec![0; 3 * experts * 2] }],
         };
-        let layout = residency(geometry.experts as usize, cuteafd_loader::Exl3Codebook::Mul1);
+        let layout = residency(geometry.experts as usize, cuteafd_loader_io::Exl3Codebook::Mul1);
         let spec = Exl3SegmentGeometry::for_spark(geometry.hidden, 1024, geometry.topk, geometry.experts);
         let (offsets, _) = spec.layout(spec.maximum).unwrap();
         let regions: Vec<_> = EXL3_SEGMENT_REGIONS.into_iter().zip(offsets).zip(spec.regions(spec.maximum).unwrap())
@@ -2294,7 +2294,7 @@ mod tests {
             other[key] = value;
         }
         other.as_object_mut().unwrap().remove("codebook");
-        let glm_layout = residency(glm.experts as usize, cuteafd_loader::Exl3Codebook::Mcg);
+        let glm_layout = residency(glm.experts as usize, cuteafd_loader_io::Exl3Codebook::Mcg);
         let error = manifest(other)?.validate_residency(&glm_layout, glm).unwrap_err();
         assert!(error.to_string().contains("FP32-reply families"), "{error}");
         Ok(())
@@ -2302,7 +2302,7 @@ mod tests {
 
     #[test]
     fn planned_residency_refuses_mismatched_code_before_allocation() -> Result<()> {
-        use cuteafd_loader::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         use cuteafd_core::tp_units::{RankUnits, UnitRule};
         let geometry = cuteafd_core::ExpertGeometry::GLM5;
         let root = tempfile::tempdir()?;
@@ -2310,7 +2310,7 @@ mod tests {
             let rows = if compact { 7 } else { 3 };
             let mut layout = V41Exl3Residency {
                 layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
-                codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
@@ -2368,20 +2368,20 @@ mod tests {
                 }
             }
             // Codebook mismatch between export manifest and resident checkpoint layout fails closed.
-            layout.codebook = cuteafd_loader::Exl3Codebook::Mul1;
+            layout.codebook = cuteafd_loader_io::Exl3Codebook::Mul1;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
             let mut mul1_meta = metadata.clone();
             mul1_meta["codebook"] = serde_json::json!("mul1");
             std::fs::write(&path, serde_json::to_vec(&mul1_meta)?)?;
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
-            layout.codebook = cuteafd_loader::Exl3Codebook::Mcg;
+            layout.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
             // A FITQ export binds only a FITQ residency that carries every tier's row scales.
             let mut fitq_meta = metadata.clone();
             fitq_meta["codebook"] = serde_json::json!("fitq");
             std::fs::write(&path, serde_json::to_vec(&fitq_meta)?)?;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
-            layout.codebook = cuteafd_loader::Exl3Codebook::Fitq;
+            layout.codebook = cuteafd_loader_io::Exl3Codebook::Fitq;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
             for tier in 0..2 {
                 for plane in ["w13", "w2"] {
@@ -2390,7 +2390,7 @@ mod tests {
             }
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
             layout.buffers.truncate(1);
-            layout.codebook = cuteafd_loader::Exl3Codebook::Mcg;
+            layout.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
             // Exercise the worker's full capacity preflight with only metadata:
             // no native library, weight files, or device arenas exist here.
@@ -2432,7 +2432,7 @@ mod tests {
 
     #[test]
     fn mul1_checkpoint_with_only_installed_mcg_programs_fails_closed_with_actionable_error() -> Result<()> {
-        use cuteafd_loader::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let root = tempfile::tempdir()?;
         let lib_dir = root.path().join("lib");
         let native_lib = lib_dir.join("libcuteafd_native.so");
@@ -2442,8 +2442,8 @@ mod tests {
         let geometry = cuteafd_core::expert_geometry();
         let family = geometry.family().unwrap();
         let tiers = [4usize, 5usize];
-        let mcg_pkg = super::super::package_name_for(family, &tiers, cuteafd_loader::Exl3Codebook::Mcg);
-        let mul1_pkg = super::super::package_name_for(family, &tiers, cuteafd_loader::Exl3Codebook::Mul1);
+        let mcg_pkg = super::super::package_name_for(family, &tiers, cuteafd_loader_io::Exl3Codebook::Mcg);
+        let mul1_pkg = super::super::package_name_for(family, &tiers, cuteafd_loader_io::Exl3Codebook::Mul1);
         assert_eq!(mul1_pkg, format!("{mcg_pkg}-mul1"));
 
         // Install a complete MCG package tree on disk (both Spark TP6 and RTX TP1),
@@ -2480,7 +2480,7 @@ mod tests {
         }
 
         let mul1_spark_dir = super::super::aot_layout_directory_for(
-            &native_lib, &tiers, cuteafd_loader::Exl3Codebook::Mul1, "tp6-rank0");
+            &native_lib, &tiers, cuteafd_loader_io::Exl3Codebook::Mul1, "tp6-rank0");
         assert!(mul1_spark_dir.to_string_lossy().contains(&mul1_pkg));
         assert!(!mul1_spark_dir.exists(), "MUL1 package must not exist");
 
@@ -2488,7 +2488,7 @@ mod tests {
             layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
-            codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false,
+            codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false,
             ling_slice: None, intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
@@ -2520,7 +2520,7 @@ mod tests {
         assert!(plan_msg.contains("refusing fallback to MCG"), "{plan_msg}");
 
         let mul1_rtx_dir = super::super::aot_layout_directory_for(
-            &native_lib, &tiers, cuteafd_loader::Exl3Codebook::Mul1, "rtx-tp1");
+            &native_lib, &tiers, cuteafd_loader_io::Exl3Codebook::Mul1, "rtx-tp1");
         let rtx_err = crate::shared::experts::rtx::exl3::Exl3Tp2::whole_workspace_bytes(
             &mul1_rtx_dir, 80, geometry, crate::shared::experts::rtx::RtxSelectionPolicy::CanonicalDecode,
         ).unwrap_err();
@@ -2655,7 +2655,7 @@ mod tests {
     #[test]
     fn local_and_tp2_exl3_freeze_all_decode_rows_before_module_load() -> Result<()> {
         use crate::shared::experts::rtx::RtxSelectionPolicy;
-        use cuteafd_loader::placement::families::deepseek_v41::expert_capacities;
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_capacities;
         for (local, tile) in [(true, [64, 256, 64, 256]), (false, [64, 128, 64, 128])] {
             let root = tempfile::tempdir()?;
             for capacity in [1, 16, 64, 256] {
@@ -2763,7 +2763,7 @@ mod tests {
     #[test]
     #[ignore = "requires offline Q2/Q3 SM120 exports and rejected shared-FC1 controls"]
     fn installed_fitq_q_exl3_exports() -> Result<()> {
-        use cuteafd_loader::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
+        use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
         let exports = PathBuf::from(std::env::var("FITQ_Q_EXPORTS")?);
         let controls = PathBuf::from(std::env::var("FITQ_Q_REJECTED")?);
         for (q, key, codes) in [
@@ -2779,7 +2779,8 @@ mod tests {
             let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
             for world in [1, 2] {
                 let path = format!("exl3-qwen4moe-k23q{q}-fitq/rtx-tp{world}");
-                use cuteafd_loader::{placement::rtx_onboard::exl3_routed_prefill, plan::fitq_prefill::Policy};
+                use cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill;
+                use cuteafd_loader_placement::plan::fitq_prefill::Policy;
                 // First stage only the standard package's exact programs. Then
                 // add the private siblings and exercise both arms on that image.
                 let image = tempfile::tempdir()?;
@@ -2941,19 +2942,19 @@ mod tests {
 
     #[test]
     fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
-        use cuteafd_loader::families::ling3::routed::LingLayerSlice;
+        use cuteafd_loader_ling3::families::ling3::routed::LingLayerSlice;
         let cfg = crate::shared::experts::ling_banks::tests::official();
         let once0 = cuteafd_core::ExpertGeometry::ling3("once0-v1").unwrap();
         let post10 = cuteafd_core::ExpertGeometry::ling3("post10-v1").unwrap();
         // The pre-SiLU clamp-10 contract a process-global geometry could carry.
         let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
         let layout = |layer: usize| {
-            let slice = LingLayerSlice::new(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader::V41Exl3Residency { layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
-                codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+            let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
+            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
                 tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
-                buffers: vec![cuteafd_loader::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
+                buffers: vec![cuteafd_loader_placement::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
                     bytes: 3 * 512 * 4, initial_words: vec![0; 3 * 512] }] }
         };
         let manifest = |activation: &str, limit: Option<f32>| -> Result<Manifest> {
@@ -2986,7 +2987,8 @@ mod tests {
 
     #[test]
     fn ungated_relu2_exl3_residency_and_execution_bind_without_gate_suh() -> Result<()> {
-        use cuteafd_loader::{plan::testing::write_ergo_mc_snapshot, V41Exl3Layer};
+        use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
+        use cuteafd_loader_placement::V41Exl3Layer;
         let dir = tempfile::tempdir()?;
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
@@ -3068,7 +3070,8 @@ mod tests {
 
     #[test]
     fn ergo_spark_grouped_manifest_validates_fc2_dtype_alias_and_reduction_signature() -> Result<()> {
-        use cuteafd_loader::{plan::testing::write_ergo_mc_snapshot, V41Exl3Layer};
+        use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
+        use cuteafd_loader_placement::V41Exl3Layer;
         let dir = tempfile::tempdir()?;
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;

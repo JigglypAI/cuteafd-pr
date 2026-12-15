@@ -2,9 +2,9 @@
 //! byte identity for cold and warm pool calls, plus timings.
 //! Usage: SNAPSHOT [TOKENS].
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::qwen4::{NgramHasher, Qwen4Config};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::{GatherPool, MappedTable};
+use cuteafd_loader_qwen4::{families::qwen4::NgramHasher, families::qwen4::Qwen4Config};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_io::{GatherPool, MappedTable};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 

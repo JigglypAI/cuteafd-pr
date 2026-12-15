@@ -5,7 +5,7 @@ use super::cache::{HcaBatch, Placement};
 use crate::shared::{prefill_pipeline::Unit, qwen::scheduler::Verified};
 use anyhow::{Context, Result, ensure};
 use cuteafd_engine::prefix::RefPagePool;
-use cuteafd_loader::families::ernie55_flash::kv::HCA_SOURCE_PAGE;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::HCA_SOURCE_PAGE;
 use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Clone, Copy)]
@@ -495,7 +495,7 @@ impl SpecVerify {
     /// decode budget, also the maximum physical sequence slot count).
     pub const MAX_ROWS: usize = 64;
     /// Maximum explicit verify rows across all sequences (`DECODE_ROWS=128`).
-    pub const WIDE_MAX_ROWS: usize = cuteafd_loader::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize;
+    pub const WIDE_MAX_ROWS: usize = cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize;
 
     pub fn new(sequences: &mut [(&mut Placement, &[u32])], limits: BatchLimits, pool: &RefPagePool) -> Result<Self> {
         let max_rows = limits.head_rows;
@@ -663,7 +663,7 @@ mod tests {
             .expect("ERNIE overrides max_verify_rows_per_sequence");
         assert!(hook.split('}').next().unwrap().trim() == "Some(super::super::request::SpecVerify::MAX_ROWS_PER_SEQ)");
         // The round total equals the planned decode budget the scheduler fits to.
-        assert_eq!(SpecVerify::MAX_ROWS, cuteafd_loader::plan::families::ernie55_flash::DECODE_ROWS as usize);
+        assert_eq!(SpecVerify::MAX_ROWS, cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::DECODE_ROWS as usize);
         assert_eq!(SpecVerify::MAX_ROWS_PER_SEQ, SpecVerify::MAX_ROWS);
     }
 

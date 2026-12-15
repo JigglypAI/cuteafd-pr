@@ -1,7 +1,8 @@
 //! Inkling 2 Mini HTTP/request lifecycle (`serve-inkling2-mini`) over the shared scheduler.
 use crate::shared::{prefix::PrefixArgs, token_io::TokenIoArgs};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig;
+use cuteafd_loader_placement::{placement::planner::PrefillShape, plan::Checkpoint};
 use cuteafd_core::GqaRowServingLayout;
 use std::{
     path::PathBuf,
@@ -49,8 +50,8 @@ pub struct ServeArgs {
     pub max_context: Option<usize>,
     #[arg(long, default_value_t = 16)]
     pub max_sequences: usize,
-    #[arg(long, default_value_t = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long, default_value_t = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO)]
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long, default_value = "0.0.0.0:8000")]
     pub listen: String,
     #[arg(long)]
@@ -76,12 +77,12 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
-    fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
         Ok(prefill_shape(
             0,
-            cuteafd_loader::plan::Family::prefill_limits(
-                &cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI,
+            cuteafd_loader_plan::plan::Family::prefill_limits(
+                &cuteafd_loader_inkling2::plan::families::inkling2_mini::INKLING2_MINI,
             ),
             PrefillOverrides {
                 unit_rows: self.prefill_rows.map(|rows| rows as u64),
@@ -101,9 +102,9 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding, ModelProfile, NativeRequest};
 
     cuteafd_core::concurrency::validate("inkling2_mini", args.max_sequences as u64)?;
-    let decode_rows = cuteafd_loader::plan::decode_rows::resolve(
-        &cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI,
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+    let decode_rows = cuteafd_loader_plan::plan::decode_rows::resolve(
+        &cuteafd_loader_inkling2::plan::families::inkling2_mini::INKLING2_MINI,
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: args.max_sequences as u64,
             decode_lanes: 1,
@@ -119,7 +120,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     );
     args.prefix.resolve_entries(args.max_sequences);
     let prefill = args.prefill()?;
-    cuteafd_loader::families::inkling2_mini::admission::require_bms_options(
+    cuteafd_loader_inkling2::families::inkling2_mini::admission::require_bms_options(
         args.kv_format, args.swa_format, args.decode_graphs, args.vision.vision,
         (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
         args.draft.is_some(), match args.prefix.host_cache_bytes {
@@ -211,7 +212,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             });
             let binding = crate::shared::vision::perception::Binding::new(
                 &worker_args.snapshot,
-                cuteafd_loader::media::ImageFamily::Inkling2,
+                cuteafd_loader_io::media::ImageFamily::Inkling2,
                 media.preparer.is_some(),
                 cfg.text.unpadded_vocab_size as u32,
             )?;

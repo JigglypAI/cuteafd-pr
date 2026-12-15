@@ -2,7 +2,8 @@
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{media::{ImageFamily, ProcessorConfig, SpanExpander}, plan::MediaMode};
+use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig, media::SpanExpander};
+use cuteafd_loader_plan::plan::MediaMode;
 use std::sync::Arc;
 
 fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<serde_json::Value>> {
@@ -67,8 +68,8 @@ impl RemoteAudio {
 }
 
 fn checkpoint_weights(vision: Option<cuteafd_ffi::vision::VisionLedger>,
-    audio: Option<cuteafd_ffi::audio::AudioLedger>) -> Result<cuteafd_loader::placement::ResidentWeights> {
-    use cuteafd_loader::placement::ResidentWeights;
+    audio: Option<cuteafd_ffi::audio::AudioLedger>) -> Result<cuteafd_loader_placement::placement::ResidentWeights> {
+    use cuteafd_loader_placement::placement::ResidentWeights;
     Ok(ResidentWeights(vision.map_or(0, |ledger| ledger.weights))
         .checked_add(ResidentWeights(audio.map_or(0, |ledger| ledger.weights)))?)
 }
@@ -79,7 +80,7 @@ pub(super) struct ReadyVision {
     pub preparer: Option<Arc<MediaPreparer>>,
     pub audio_preparer: Option<Arc<cuteafd_api::openai::media::audio::AudioPreparer>>,
     pub cache_bytes: usize,
-    pub weights: Option<(i32, cuteafd_loader::placement::ResidentWeights)>,
+    pub weights: Option<(i32, cuteafd_loader_placement::placement::ResidentWeights)>,
 }
 impl ReadyVision {
     pub fn load(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary, mode: MediaMode,
@@ -96,7 +97,7 @@ impl ReadyVision {
         let width = model_config["hidden_size"].as_u64().context("MiMo hidden_size")? as usize;
         let mut spec = config.as_ref().map(|_| crate::shared::vision::TowerSpec::mimo(&args.snapshot, 4096)).transpose()?;
         let mut audio_spec = audio_on.then(|| crate::shared::vision::audio::AudioTowerSpec::from_snapshot(&args.snapshot,
-            cuteafd_loader::media::audio::MAX_CLIP_SAMPLES)).transpose()?;
+            cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES)).transpose()?;
         if let Some(spec) = &audio_spec {
             anyhow::ensure!(spec.plan().output_width() == width, "MiMo audio tower/LM output width mismatch");
         }
@@ -185,7 +186,7 @@ impl ReadyVision {
                     cuteafd_core::serving_capacity::DeviceMemory { device: gpu as u32,
                         total_bytes: total as u64, baseline_free_bytes: free as u64 },
                     &[cuteafd_core::serving_capacity::MemoryReservation { name: "vision.resident_weights_scratch".into(), bytes: vision_bytes },
-                      cuteafd_core::serving_capacity::MemoryReservation { name: "audio.resident_weights_scratch".into(), bytes: audio_bytes }], cuteafd_loader::placement::reserve::gpu("mimo_v2"))?;
+                      cuteafd_core::serving_capacity::MemoryReservation { name: "audio.resident_weights_scratch".into(), bytes: audio_bytes }], cuteafd_loader_placement::placement::reserve::gpu("mimo_v2"))?;
                 let (service, contribution) = crate::shared::vision::EncoderService::start_coordinator(&args.snapshot,
                     spec.map(|spec| (spec, vision_bytes)), args.native_lib.clone(), gpu, audio, crate::shared::gpu_turn::paired_turn(args.split_device.is_some()))?;
                 push.extend(contribution);
@@ -249,14 +250,14 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
                 anyhow::ensure!(span.start > 0 && end < tokens.len() && tokens[span.start - 1] == start
                     && tokens[end] == finish && tokens[span.start..end].iter().all(|&id| id == pad),
                     "probe audio rows/marker boundaries differ");
-                spans.push(cuteafd_loader::media::MediaSpan { start: span.start, len: span.len, key: clip.key.into() });
+                spans.push(cuteafd_loader_io::media::MediaSpan { start: span.start, len: span.len, key: clip.key.into() });
             }
             anyhow::ensure!(tokens.iter().filter(|&&id| id == pad).count() == spans.iter().map(|s| s.len).sum::<usize>(),
                 "unbound probe audio placeholders");
             (tokens, spans)
         } else if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() && !images.is_empty()) {
             let probe = job.probe.as_ref().unwrap();
-            probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Mimo.token_geometry())?;
+            probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Mimo.token_geometry())?;
             anyhow::ensure!(probe.spec.media.len() == images.len() && tokens.len() <= max_context,
                 "expanded probe media count/context differs");
             anyhow::ensure!(tokens.iter().all(|&id| id < expander.vocabulary), "probe token outside vocabulary");
@@ -267,7 +268,7 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
                 anyhow::ensure!(span.start > 0 && end < tokens.len() && tokens[span.start - 1] == expander.start
                     && tokens[end] == expander.end && tokens[span.start..end].iter().all(|&id| id == expander.placeholder),
                     "probe image rows/marker boundaries differ");
-                spans.push(cuteafd_loader::media::MediaSpan { start: span.start, len: span.len, key: image.key.into() });
+                spans.push(cuteafd_loader_io::media::MediaSpan { start: span.start, len: span.len, key: image.key.into() });
             }
             anyhow::ensure!(tokens.iter().filter(|&&id| id == expander.placeholder).count()
                 == spans.iter().map(|span| span.len).sum::<usize>(), "unbound probe image placeholders");
@@ -376,7 +377,7 @@ pub(super) fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
     let variable = if audio { "CUTEAFD_AUDIO_FEATURES_DIR" } else { "CUTEAFD_MEDIA_FEATURES_DIR" };
     let Some(root) = std::env::var_os(variable) else { return Ok(()); };
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation, "feature probes require explicit cold/no_speculation");
-    probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Mimo.token_geometry())?;
+    probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Mimo.token_geometry())?;
     let root = std::path::PathBuf::from(root);
     let identity = snapshot_identity(snapshot)?;
     if audio { apply_audio_probe_features(prompt, media, cache, &root, &identity) }
@@ -408,7 +409,7 @@ fn apply_probe_features(prompt: &Prompt, media: &mut RequestMedia,
         let bytes = span.len.checked_mul(media.row_bytes()).context("feature byte extent")?;
         let mut hash = Sha256::new();
         hash.update(b"cuteafd.probe.feature_override/1\0"); hash.update(span.key.as_bytes()); hash.update(&raw);
-        let override_key = cuteafd_loader::media::ImageKey(hash.finalize().into());
+        let override_key = cuteafd_loader_io::media::ImageKey(hash.finalize().into());
         let image = prompt.job.media.iter().find(|i| key_hex(i.key) == span.key).context("feature span has no prepared image")?;
         // Admission precedes payload allocation, including on a warm override-cache hit.
         let pin = cache.reserve(override_key, bytes)?;
@@ -498,11 +499,11 @@ fn key_hex(key: impl Into<cuteafd_core::MediaKey>) -> String {
 mod tests {
     use super::*;
     use cuteafd_core::TargetSamplingParams;
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
 
     #[test]
     fn local_media_checkpoint_resources_exclude_scratch_and_remote_towers() {
-        use cuteafd_loader::placement::ResidentWeights;
+        use cuteafd_loader_placement::placement::ResidentWeights;
         let vision = cuteafd_ffi::vision::VisionLedger { weights: 123, scratch: u64::MAX,
             blas_workspace: u64::MAX, ..Default::default() };
         let audio = cuteafd_ffi::audio::AudioLedger { weights: 456, scratch: u64::MAX,
@@ -524,7 +525,7 @@ mod tests {
         let mut encoder = Encoder::split(Encoder::Fixture(FakeEncoder::default(), image_health.clone()),
             Encoder::Fixture(FakeEncoder::default(), audio_health.clone()));
         let image = EncodeJob::image(ImageKey([7;32]), [1,4,4], Arc::from(vec![0;16*768]), 4, 4096);
-        let clip = cuteafd_loader::media::audio::prepare_pcm(vec![0.;24000], cuteafd_loader::media::EncoderId([2;32])).unwrap();
+        let clip = cuteafd_loader_io::media::audio::prepare_pcm(vec![0.;24000], cuteafd_loader_io::media::EncoderId([2;32])).unwrap();
         let audio = EncodeJob::audio(clip.key, clip.pcm, clip.geometry.tokens, 4096);
         let a = encoder.submit(audio.clone()).unwrap();
         let i = encoder.submit(image.clone()).unwrap();
@@ -600,15 +601,15 @@ mod tests {
             "vision_start_token_id": 4, "vision_end_token_id": 6})
     }
     fn image() -> Arc<PreparedImage> {
-        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
+        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
             rgb8: Arc::from(vec![0; 4 * 4 * 768]), pixels:cuteafd_core::media::ImagePixels::full(64,64), tokens: 4 })
     }
     #[test]
     fn mixed_image_audio_jobs_and_span_identities_remain_in_prompt_order() {
         let mut cfg = config();
         cfg["audio_start_token_id"] = 7.into(); cfg["audio_token_id"] = 8.into(); cfg["audio_end_token_id"] = 9.into();
-        let clip = Arc::new(cuteafd_loader::media::audio::prepare_pcm(vec![0.;24000],
-            cuteafd_loader::media::EncoderId([2;32])).unwrap());
+        let clip = Arc::new(cuteafd_loader_io::media::audio::prepare_pcm(vec![0.;24000],
+            cuteafd_loader_io::media::EncoderId([2;32])).unwrap());
         let mut job = request(vec![image()]); job.audio = vec![clip.clone()];
         let (prompt, media, jobs) = prepare(job, vec![1,7,8,9,4,5,6,2], &cfg, 32, 4096, 100).unwrap();
         assert_eq!(prompt.tokens, [1,7,8,8,8,8,8,8,8,9,4,5,5,5,5,6,2]);
@@ -621,8 +622,8 @@ mod tests {
     }
     fn audio_feature_request() -> (Prompt, RequestMedia, serde_json::Value) {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec, ProbeAudio};
-        let clip = Arc::new(cuteafd_loader::media::audio::prepare_pcm(vec![0.; 24000],
-            cuteafd_loader::media::EncoderId([2;32])).unwrap());
+        let clip = Arc::new(cuteafd_loader_io::media::audio::prepare_pcm(vec![0.; 24000],
+            cuteafd_loader_io::media::EncoderId([2;32])).unwrap());
         let tokens = vec![1,7,8,8,8,8,8,8,8,9,2];
         let spec = ProbeSpec { prompt_ids: Some(tokens.clone()), cold: true, no_speculation: true, score_from: Some(10),
             audio: vec![ProbeAudio { start: 2, len: 7, key: key_hex(clip.key), samples: 24000, pcm_sha256: pcm_hash(&clip.pcm) }],

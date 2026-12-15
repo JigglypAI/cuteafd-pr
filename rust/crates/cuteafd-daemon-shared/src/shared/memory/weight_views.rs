@@ -2,11 +2,7 @@
 //! These aliases borrow the ready rank owner; none owns or frees device memory.
 use super::weight_arena::WeightView;
 use anyhow::{ensure, Result};
-use cuteafd_loader::{
-    formats::fp8_experts::{Fp8ExpertTensors, Fp8Projection, Slicing},
-    plan::exlr8::residency::Residency,
-    V41Exl3Residency,
-};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, plan::exlr8::residency::Residency, V41Exl3Residency};
 
 pub struct RegionLayout {
     regions: Vec<(usize, usize)>,
@@ -15,7 +11,7 @@ pub struct RegionLayout {
 }
 impl RegionLayout {
     fn packed(sizes: impl IntoIterator<Item = usize>) -> Result<Self> {
-        let layout = cuteafd_loader::serving_capacity::PackedWeightRegions::new(sizes)?;
+        let layout = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(sizes)?;
         let admitted = layout.regions.iter().try_fold(0usize, |sum, region|
             sum.checked_add(region.len()).ok_or_else(|| anyhow::anyhow!("resident plane admission overflow")))?;
         let cursor = layout.bytes;
@@ -61,7 +57,7 @@ impl RegionLayout {
         Self::packed(sizes)
     }
     pub fn native(hidden: usize, intermediate: usize, experts: usize, nvfp4: bool) -> Result<Self> {
-        let planes = cuteafd_loader::placement::families::deepseek_v41::resident_planes(
+        let planes = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_planes(
             hidden as u64,
             intermediate as u64,
             nvfp4,
@@ -172,7 +168,7 @@ mod tests {
             for world in [4, 6] {
                 for rank in 0..world {
                     let residency = catalog.exl3().unwrap().balanced_residency(
-                        cuteafd_loader::V41Exl3Layer::Backbone(
+                        cuteafd_loader_placement::V41Exl3Layer::Backbone(
                             catalog.routed_experts().first_layer,
                         ),
                         world,
@@ -203,7 +199,7 @@ mod tests {
                         3,
                         world,
                         rank,
-                        cuteafd_loader::plan::exlr8::residency::ExpertSet::Routed,
+                        cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed,
                     )?;
                     let (mount_pointers, mount_bits) = residency.descriptors(0x10000000)?;
                     let push = Exlr8Descriptors::relocate(&residency, 0x10000000)?;
@@ -217,7 +213,7 @@ mod tests {
     }
     #[test]
     fn fp8_nvfp4_mxfp4_header_fixture_views_match_mount_layout() -> Result<()> {
-        use cuteafd_loader::plan::testing::{fp8, mxfp4, nvfp4, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::mxfp4, plan::testing::nvfp4, plan::testing::write_snapshot};
         for format in 0..3 {
             let dir = tempfile::tempdir()?;
             let mut headers = Vec::new();
@@ -236,7 +232,7 @@ mod tests {
                 }
             }
             write_snapshot(dir.path(), &serde_json::json!({}), &headers, None);
-            let shape = cuteafd_loader::RoutedExpertShape {
+            let shape = cuteafd_loader_io::RoutedExpertShape {
                 layers: 1,
                 first_layer: 0,
                 experts: 2,
@@ -291,7 +287,7 @@ mod tests {
             let config = config.get("text_config").unwrap_or(&config);
             let get =
                 |names: &[&str]| names.iter().find_map(|n| config[n].as_u64()).unwrap() as usize;
-            let shape = cuteafd_loader::RoutedExpertShape {
+            let shape = cuteafd_loader_io::RoutedExpertShape {
                 layers: get(&["num_hidden_layers"]),
                 first_layer: config["first_k_dense_replace"]
                     .as_u64()
@@ -340,7 +336,7 @@ mod tests {
     #[test]
     fn native_mount_plane_order_is_unchanged_for_mxfp4_and_nvfp4() -> Result<()> {
         for nvfp4 in [false, true] {
-            let sizes = cuteafd_loader::placement::families::deepseek_v41::resident_planes(
+            let sizes = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_planes(
                 5120, 512, nvfp4,
             )?;
             let layout = RegionLayout::native(5120, 512, 256, nvfp4)?;
@@ -360,7 +356,7 @@ mod tests {
     #[test]
     fn ungated_ergo_mxfp4_views_produce_four_regions_matching_storage() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         let tensors = catalog.fp8().unwrap().for_layer_metadata(1)?;
         assert!(!tensors.is_gated());
@@ -370,7 +366,7 @@ mod tests {
                 let slicing = tensors.exact_slicing(world);
                 let layout = RegionLayout::fp8(&tensors, world, rank, slicing)?;
                 assert_eq!(layout.regions.len(), 4);
-                let expected = cuteafd_loader::serving_capacity::fp8_expert_regions(
+                let expected = cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
                     &tensors, &[1], world, rank, slicing,
                 )?;
                 assert_eq!(expected.len(), 4);

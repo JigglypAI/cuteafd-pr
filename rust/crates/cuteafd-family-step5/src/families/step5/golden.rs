@@ -16,10 +16,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use cuteafd_hostcache::copy::StubCopyEngine;
-use cuteafd_loader::{
-    plan::{checkpoint::Checkpoint, families::step5::Config},
-    serving_capacity::step5::Step5CacheLayout,
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::Config, serving_capacity::step5::Step5CacheLayout};
 use cuteafd_transport::{
     expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     worker_selection::ModelAdmission,
@@ -150,7 +148,7 @@ fn write_f32(path: PathBuf, values: &[f32], rows: usize, width: usize) -> Result
 
 #[allow(clippy::too_many_arguments)]
 fn save_diagnostics(
-    args: &GoldenArgs, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    args: &GoldenArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     tokens: &[u32], positions: &[usize], vocab: usize,
     logits: Option<&[f32]>, normalized: Option<&[f32]>,
     mut residual: impl FnMut(usize) -> Result<Vec<f32>>,
@@ -394,8 +392,8 @@ fn reference(args: &GoldenArgs, vocab: usize) -> Result<Reference> {
         .collect();
     let rows = args.prefill.unwrap_or(tokens.len());
     let capacity = if let Some(unit) = args.prefill_units {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        prefill_shape(args.peers.len(), cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::step5::STEP5), PrefillOverrides {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        prefill_shape(args.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_step5::plan::families::step5::STEP5), PrefillOverrides {
             unit_rows: Some(unit as u64), waves: Some(u64::from(args.prefill_waves)), span_rows: None, reserve_rows: None,
         })?.span_rows as usize
     } else { 4096 };
@@ -511,12 +509,12 @@ pub(super) fn request(
     Ok(request)
 }
 
-fn expert_admission(args: &GoldenArgs, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+fn expert_admission(args: &GoldenArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     rows: usize, layers: &[usize])
     -> Result<(SparkAdmission, SparkWorld, TcpTransportConfig, super::experts::StepExperts)> {
     let world = SparkWorld::canonical(args.peers.len())?;
     let packages = PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SPARK_PACKAGES")?);
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_step5::FAMILIES)?;
     let format = super::experts::StepExperts::from_catalog(&catalog)?;
     let metadata: Value = serde_json::from_slice(&std::fs::read(
         format.package_manifest(&packages.join("lib"))?)?)?;
@@ -542,7 +540,7 @@ fn expert_admission(args: &GoldenArgs, view: &cuteafd_loader::plan::checkpoint::
         view,
         ExpertGeometry::STEP5,
         Some(&catalog),
-        &cuteafd_loader::placement::SparkWorkingSet {
+        &cuteafd_loader_placement::placement::SparkWorkingSet {
             rtx_layers: vec![],
             spark_layers: layers.to_vec(),
             spark_ranks: args.peers.len(),
@@ -566,13 +564,13 @@ fn load_with_experts<'a, T>(args: &GoldenArgs, checkpoint: &Checkpoint,
     let view = checkpoint.view.as_ref().context("Step-5 golden selected view")?;
     let (admission, world, config, format) = expert_admission(args, view, rows, layers)?;
     let policy = PushPolicy::for_snapshot(view.snapshot())?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_step5::FAMILIES)?;
     let mut load = Some(load);
     let planned = policy.plan(|| -> Result<_> {
         ensure!(admission.coordinator_pushes(), "Step-5 golden requires admitted coordinator push");
         let (owners, records) = dense::recording(load.take().context("golden load closure")?)?;
         let dense = dense::plan_records(view.snapshot(), records, devices, args.peers.len())?;
-        let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?;
+        let contract = cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?;
         let cfg = Config::parse(checkpoint)?;
         let (push, streams, ranks) = CoordinatorPush::prepare_view(view, Some(&catalog), devices.len(), None)?;
         Ok((owners, dense, push, (streams, ranks)))
@@ -730,25 +728,25 @@ fn check_prefix_state<'a>(
     Ok(())
 }
 
-pub(super) fn split_ownership(cfg: &Config, rows: usize) -> Result<cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership> {
+pub(super) fn split_ownership(cfg: &Config, rows: usize) -> Result<cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership> {
     split_ownership_lanes(cfg, rows, 1)
 }
 
 /// `rows` per hop (a unit) and one hop lane per unit in flight.
 pub(super) fn split_ownership_lanes(cfg: &Config, rows: usize, lanes: u64)
-    -> Result<cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership> {
-    use cuteafd_loader::placement::*;
+    -> Result<cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership> {
+    use cuteafd_loader_placement::placement::*;
     let modes = (0..cfg.layers).map(|layer| if cfg.full[layer] {
         LayerMode::Whole { gpu: ((layer / 4) % 2) as u8, ffn: FfnMode::Owner }
     } else { LayerMode::HeadSplit }).collect::<Vec<_>>();
     let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
         rows: rows as u64, lanes, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
-    let placement = cuteafd_loader::placement::Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
+    let placement = cuteafd_loader_placement::placement::Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
         attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0,
         onboard_layers: 0, max_pool_tokens_no_onboard: None, layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Spark }).collect(),
         movables: vec![], expert_ranges: vec![], residual: residual_homes(&modes, &spec)?,
         hops: plan_hops(&modes, &spec)?, tp2: None, draft_experts: None, items: vec![] };
-    cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership::new(cfg, 2, LayerExecutionPlan::new(&placement, spec)?)
+    cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership::new(cfg, 2, LayerExecutionPlan::new(&placement, spec)?)
 }
 
 fn shared_diagnostic_verdict(nll: f64, reference_nll: f64, kl: f64, max_kl: f64) -> Result<()> {
@@ -818,7 +816,7 @@ fn layer0_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config, referenc
             })?.0 as u64;
             cache_bytes[rank] = layout.ranks[rank].bytes + layout.geometry.ranks[rank].persistent_unit_bytes * pages;
             stage_bytes[rank] = Staging::bytes(&layout, rank)? as u64;
-            let hops = cuteafd_loader::placement::hop_buffer_bytes(ownership.execution().hops(), &ownership.execution().spec(), 2)
+            let hops = cuteafd_loader_placement::placement::hop_buffer_bytes(ownership.execution().hops(), &ownership.execution().spec(), 2)
                 .context("layer-zero hop admission")?;
             reservations[rank] = cache_bytes[rank] + stage_bytes[rank] + hops[rank]
                 + (9 * rows * H * 4) as u64 + (4u64 << 30);
@@ -885,19 +883,19 @@ fn layer0_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config, referenc
 }
 
 fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint: &Checkpoint,
-    cfg: &Config, ranks: usize, rows: usize, ownership: Option<&cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership>,
-    formats: cuteafd_loader::serving_capacity::step5::Step5KvFormats)
-    -> Result<(cuteafd_loader::placement::ProgramSet, cuteafd_loader::plan::families::step5::native::NativeSelection)> {
-    use cuteafd_loader::plan::families::step5::{coordinator::{CoordinatorContract, RankWeightLayout}, native};
+    cfg: &Config, ranks: usize, rows: usize, ownership: Option<&cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership>,
+    formats: cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats)
+    -> Result<(cuteafd_loader_placement::placement::ProgramSet, cuteafd_loader_step5::plan::families::step5::native::NativeSelection)> {
+    use cuteafd_loader_step5::{plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::native};
     let contract = CoordinatorContract::from_checkpoint(checkpoint)?;
     let specs = programs.names().map(|name| programs.spec(name)).collect::<Result<Vec<_>>>()?;
-    let manifest = cuteafd_loader::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
+    let manifest = cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
     let selection = native::NativeSelection::resolve(&contract, cfg, ranks, 0, rows, Some(&manifest))?;
     for rank in 0..ranks {
         let layout = RankWeightLayout::from_contract(&contract, cfg, rank, ranks, ownership)?;
         selection.validate_layout(&layout, rows)?;
     }
-    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(
+    let mut selected = cuteafd_loader_placement::placement::ProgramSet::from_names(
         native::program_prefixes(ranks == 2),
         programs.names().filter(|name| formats.program_enabled(name)),
     );
@@ -906,21 +904,21 @@ fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint:
 }
 
 fn graph_oracle_policies(
-    layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>,
+    layout: Option<cuteafd_loader_step5::serving_capacity::step5_graphs::Step5GraphLayout>,
     ranks: usize,
-) -> Result<Vec<cuteafd_loader::placement::graph_reserve::Resolved>> {
+) -> Result<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>> {
     graph_oracle_policies_with(ranks, |rank| {
-        cuteafd_loader::serving_capacity::step5_graphs::policy(layout, ranks, rank)
+        cuteafd_loader_step5::serving_capacity::step5_graphs::policy(layout, ranks, rank)
     })
 }
 
 fn graph_oracle_policies_with(
     ranks: usize,
     mut resolve: impl FnMut(usize) -> std::result::Result<
-        cuteafd_loader::placement::graph_reserve::Resolved,
-        cuteafd_loader::placement::graph_reserve::Error,
+        cuteafd_loader_placement::placement::graph_reserve::Resolved,
+        cuteafd_loader_placement::placement::graph_reserve::Error,
     >,
-) -> Result<Vec<cuteafd_loader::placement::graph_reserve::Resolved>> {
+) -> Result<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>> {
     let mut policies = Vec::with_capacity(ranks);
     for rank in 0..ranks {
         let policy = resolve(rank)?;
@@ -935,7 +933,7 @@ fn graph_oracle_policies_with(
 }
 
 fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
-    catalog: &cuteafd_loader::OfficialV41Catalog, reference: Reference, layers: &[usize],
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog, reference: Reference, layers: &[usize],
     format: &super::experts::StepExperts) -> Result<()> {
     use super::execution::Execution;
     use crate::shared::spark_intake::SparkLink;
@@ -952,8 +950,8 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     };
     ensure!(unit > 0 && unit <= rows && (unit == rows || unit % 64 == 0), "Step-5 golden prefill units");
     if args.prefill_units.is_some() {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        let shape = prefill_shape(args.peers.len(), cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::step5::STEP5), PrefillOverrides {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        let shape = prefill_shape(args.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_step5::plan::families::step5::STEP5), PrefillOverrides {
             unit_rows: Some(unit as u64), waves: Some(waves as u64), span_rows: None, reserve_rows: None,
         })?;
         ensure!(rows as u64 <= shape.span_rows, "Step-5 golden rows exceed the admitted unit span");
@@ -967,8 +965,8 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     let context = if args.graph_oracle { cfg.max_context } else { rows as u64 };
     let slots = u64::from(args.graph_oracle);
     let layout = Step5CacheLayout::for_execution(cfg, &ownership, context, 0, rows as u64, rows as u64, args.kv_cache)?;
-    let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?;
-    let graph_layout = cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
+    let contract = cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?;
+    let graph_layout = cuteafd_loader_step5::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
         catalog, &contract, 2, args.peers.len());
     let graph_policies = args.graph_oracle
         .then(|| graph_oracle_policies(graph_layout, 2))
@@ -1025,7 +1023,7 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
         let graph_reserve_source = graph_policies.as_ref().map_or("disabled", |policies| policies[rank].source);
         staging_bytes[rank] = Staging::bytes(&layout, rank)? as u64;
         let pending = crate::shared::inventory::pending_code(&library, devices[rank].id, rank, true, "step5", &format.package_name(), &selected)?;
-        let hops = cuteafd_loader::placement::hop_buffer_bytes(ownership.execution().hops(), &ownership.execution().spec(), 2)
+        let hops = cuteafd_loader_placement::placement::hop_buffer_bytes(ownership.execution().hops(), &ownership.execution().spec(), 2)
             .context("Step-5 shared hop charge")?;
         // Eight peer receive slots, hop buffers/control, intake construction,
         // native code and independent headroom are charged before allocations.
@@ -1325,7 +1323,7 @@ fn graph_oracle_rows(bucketed: Option<usize>, max_rows: usize)
 }
 
 fn checkpoint_identity(
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     format: &super::experts::StepExperts,
     fp8_diagnostic: bool,
 ) -> Result<()> {
@@ -1345,14 +1343,14 @@ fn checkpoint_identity(
 
 fn checkpoint_identity_parts(
     revision: Option<&str>,
-    mode: cuteafd_loader::plan::checkpoint::CoreView,
+    mode: cuteafd_loader_placement::plan::checkpoint::CoreView,
     mc_manifest_sha256: Option<&str>,
     format: &super::experts::StepExperts,
     fp8_diagnostic: bool,
 ) -> Result<()> {
     use super::experts::StepExperts;
-    use cuteafd_loader::formats::fp8_experts::ExpertFormat;
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     let canonical_mc_view = matches!(mode, CoreView::Original | CoreView::K8Compact | CoreView::K6Compact);
     let pinned = match format {
         StepExperts::Native(ExpertFormat::Fp8Block128) => {
@@ -1363,7 +1361,7 @@ fn checkpoint_identity_parts(
         }
         StepExperts::Exl3(tiers, codebook) => {
             tiers == &[4, 6]
-                && *codebook == cuteafd_loader::Exl3Codebook::Mcg
+                && *codebook == cuteafd_loader_io::Exl3Codebook::Mcg
                 && revision == Some(MC_REVISION)
                 && canonical_mc_view
                 && mc_manifest_sha256 == Some(MC_MANIFEST_SHA256)
@@ -1399,14 +1397,14 @@ fn run(args: GoldenArgs) -> Result<()> {
     if args.dump_layer0.is_none() {
         selection(args.last_layer, args.peers.len(), &layers, args.nll)?;
         // The world comes from the planner's fit for this checkpoint, not a fixed list.
-        cuteafd_loader::plan::families::step5::spark_world_admitted_view(&view, &args.manifest, args.peers.len())?;
+        cuteafd_loader_step5::plan::families::step5::spark_world_admitted_view(&view, &args.manifest, args.peers.len())?;
     }
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_step5::FAMILIES)?;
     let format = super::experts::StepExperts::from_catalog(&catalog)?;
     if !token_only(&args)? {
         checkpoint_identity(&view, &format, args.fp8_diagnostic_reference)?;
     }
-    let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_step5::FAMILIES, &view, false, false)?;
     let cfg = Config::parse(&checkpoint)?;
     let reference = if args.graph_oracle {
         ensure!(cfg.vocab > 0, "Step-5 graph oracle empty vocabulary");
@@ -1421,7 +1419,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     ensure!(!args.prefix_state || (args.nll && args.last_layer == 91),
         "Step-5 prefix state check requires the complete target");
     let layout = Step5CacheLayout::new(&cfg, 1, rows as u64, 0, rows as u64, rows as u64, args.kv_cache)?;
-    let intake = cuteafd_loader::placement::SparkIntakeCandidates::from_setting(
+    let intake = cuteafd_loader_placement::placement::SparkIntakeCandidates::from_setting(
         &std::env::var("CUTEAFD_SPARK_INTAKE").unwrap_or_else(|_| "auto".into()),
     )?;
     if args.check_headers {
@@ -1469,8 +1467,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         args.last_layer + 1, rows, args.nll)?;
     let head_plan = args.nll.then(|| HeadPlan::prepare(&programs, &checkpoint, rows)).transpose()?;
     let head_bytes = head_plan.as_ref().map(HeadPlan::cold_workspace_bytes).transpose()?.unwrap_or(0);
-    use cuteafd_loader::placement::{PreparedSparkLink, SparkEndpointOwners,
-        planner::{Lifetime, Location}};
+    use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::planner::Lifetime, placement::planner::Location};
     let config = TcpTransportConfig::default();
     let link_layout = PreparedSparkLink::endpoint("step5.golden.spark", 0,
         SparkEndpointOwners { ranks: args.peers.len(), geometry: ExpertGeometry::STEP5,
@@ -1489,9 +1486,9 @@ fn run(args: GoldenArgs) -> Result<()> {
     }).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
     // Recorded trellis transforms retain one bounded device scratch until
     // the dense receiver drops; BF16 cores do not allocate this owner.
-    let rank_weights = cuteafd_loader::plan::families::step5::coordinator::RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
+    let rank_weights = cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
     let transform_bytes = if rank_weights.core.is_empty() { 0 } else {
-        cuteafd_loader::shared::dense_read::trellis_device_staging(0, 1).bytes.at(1)?
+        cuteafd_loader_placement::shared::dense_read::trellis_device_staging(0, 1).bytes.at(1)?
     };
     let reserve = pending.checked_add(transport).and_then(|n| n.checked_add(transform_bytes))
         .context("golden reserve")?;
@@ -1736,12 +1733,12 @@ mod tests {
     #[test]
     fn golden_retains_selected_view_through_fit_and_spark_admission() {
         let source = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(source.contains("Checkpoint::coordinator_view(&view"));
+        assert!(source.contains("cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_step5::FAMILIES, &view"));
         assert!(source.contains("spark_world_admitted_view(&view"));
-        assert!(source.contains("read_expert_catalog_view(&view)"));
+        assert!(source.contains("read_expert_catalog_view_with_families(&view, cuteafd_loader_step5::FAMILIES)"));
         assert!(source.contains("SparkAdmission::plan_view("));
-        assert!(!source.contains("Checkpoint::coordinator(&args.snapshot"));
-        assert!(!source.contains("read_expert_catalog(&args.snapshot"));
+        assert!(!source.contains("cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &args.snapshot"));
+        assert!(!source.contains("read_expert_catalog_with_families_snapshot(&args.snapshot"));
         assert!(!source.contains("spark_world_admitted(&args.snapshot"));
     }
 
@@ -1831,16 +1828,16 @@ mod tests {
         Ok(())
     }
 
-    fn diagnostic_view(root: &std::path::Path, mode: cuteafd_loader::plan::checkpoint::CoreView)
-        -> Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
-        cuteafd_loader::plan::testing::write_mc_snapshot(root, &serde_json::json!({}), &[],
+    fn diagnostic_view(root: &std::path::Path, mode: cuteafd_loader_placement::plan::checkpoint::CoreView)
+        -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+        cuteafd_loader_placement::plan::testing::write_mc_snapshot(root, &serde_json::json!({}), &[],
             &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128,128])]));
-        cuteafd_loader::plan::checkpoint::CheckpointView::select(root, mode)
+        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(root, mode)
     }
 
     #[test]
     fn diagnostic_files_preserve_full_rows_bits_positions_and_head_input() -> Result<()> {
-        use cuteafd_loader::plan::checkpoint::CoreView;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
         for (mode, format) in [CoreView::Original, CoreView::K6Compact].into_iter().flat_map(|mode|
             [cuteafd_core::GqaPlaneKvLayout::Bf16,
              cuteafd_core::GqaPlaneKvLayout::Fp8].map(|format| (mode, format))) {
@@ -1910,7 +1907,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut args = diagnostic_args(&["--nll", "--dump-residuals", "/unused", "--dump-layers", "0"])?;
         args.dump_residuals = Some(root.path().into());
-        let view = diagnostic_view(root.path(), cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+        let view = diagnostic_view(root.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
         let norm = vec![1f32; 2 * H];
         for bad in [vec![1.; H], vec![f32::NAN; 2 * H], vec![f32::INFINITY; 2 * H]] {
             std::fs::write(root.path().join("meta.json"), b"stale")?;
@@ -2193,10 +2190,10 @@ mod tests {
     #[test]
     fn golden_checkpoint_revision_and_native_format_must_agree() -> Result<()> {
         use super::super::experts::StepExperts;
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
-        use cuteafd_loader::plan::checkpoint::CoreView;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
         let native = |format| StepExperts::Native(format);
-        let exl3_k46 = || StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg);
+        let exl3_k46 = || StepExperts::Exl3(vec![4, 6], cuteafd_loader_io::Exl3Codebook::Mcg);
         checkpoint_identity_parts(Some(FP8_REVISION), CoreView::Original, None, &native(ExpertFormat::Fp8Block128), false)?;
         checkpoint_identity_parts(Some(FP8_REVISION), CoreView::Original, None, &native(ExpertFormat::Fp8Block128), true)?;
         checkpoint_identity_parts(Some(NVFP4_REVISION), CoreView::Original, None, &native(ExpertFormat::Nvfp4), false)?;
@@ -2223,8 +2220,8 @@ mod tests {
             (Some(MC_REVISION), CoreView::K8Compact, Some(tampered_manifest), exl3_k46(), false),
             (Some("0123456789abcdef0123456789abcdef01234567"), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), false),
             (Some(MC_REVISION), CoreView::Fp8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), false),
-            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4], cuteafd_loader::Exl3Codebook::Mcg), false),
-            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4], cuteafd_loader_io::Exl3Codebook::Mcg), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4, 6], cuteafd_loader_io::Exl3Codebook::Mul1), false),
             (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), true),
         ] {
             assert!(
@@ -2237,8 +2234,8 @@ mod tests {
 
     #[test]
     fn graph_oracle_policies_derive_real_admission_reserves_and_fail_closed_on_zero() -> Result<()> {
-        use cuteafd_loader::placement::graph_reserve::{self, WorkingSet};
-        use cuteafd_loader::serving_capacity::step5_graphs::{self, Step5GraphLayout};
+        use cuteafd_loader_placement::{placement::graph_reserve, placement::graph_reserve::WorkingSet};
+        use cuteafd_loader_step5::{serving_capacity::step5_graphs, serving_capacity::step5_graphs::Step5GraphLayout};
 
         // K8-compact / original 2xRTX+6Sparks (Exl3McMax): exact measured working-set reserves.
         let mc = graph_oracle_policies(Some(Step5GraphLayout::Exl3McMax), 2)?;
@@ -2356,7 +2353,7 @@ mod tests {
 
     #[test]
     fn split_graph_oracle_validates_nonzero_graph_reserve_before_check_headers() -> Result<()> {
-        use cuteafd_loader::placement::graph_reserve;
+        use cuteafd_loader_placement::placement::graph_reserve;
 
         // Without a layout-derived reserve or explicit override, rank 0 fails closed.
         let err = graph_oracle_policies_with(2, |rank| {

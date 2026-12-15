@@ -39,9 +39,9 @@ fn clear(engine: &MimoEngine<'_>, placement: &MimoPlacement) -> Result<()> {
                 // Whole pages (a BMS page's headers included) or the whole ring, in bytes.
                 let page = engine.kv_page_bytes_on(rank, layer);
                 let ranges = match attention {
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
                         .map(|&index| (index as usize * page, page)).collect::<Vec<_>>(),
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => {
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding => {
                         let ring = super::engine::RING_ROWS * record;
                         vec![(placement.ring as usize * ring, ring)]
                     }
@@ -73,9 +73,9 @@ fn observe(engine: &MimoEngine<'_>, placement: &MimoPlacement, logits: Vec<f32>)
                 // Whole pages (a BMS page's headers included) or the whole ring, in bytes.
                 let page = engine.kv_page_bytes_on(rank, layer);
                 let ranges = match attention {
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Full => placement.pages.iter()
                         .map(|&index| (index as usize * page, page)).collect::<Vec<_>>(),
-                    cuteafd_loader::families::mimo_v2::MimoAttention::Sliding => {
+                    cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding => {
                         let ring = super::engine::RING_ROWS * record;
                         vec![(placement.ring as usize * ring, ring)]
                     }

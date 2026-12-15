@@ -2,7 +2,7 @@
 //! These checks prove Rust ownership and module unload behavior, not CUDA completion.
 use super::*;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::SafetensorsTensorMetadata;
+use cuteafd_loader_io::SafetensorsTensorMetadata;
 
 fn checkpoint(fixture: &Fixture, tensors: &[(&str, DType, &[usize])]) -> Result<Checkpoint> {
     let mut payload = Vec::new();
@@ -255,7 +255,7 @@ fn bf16_output_projection_records_column_shares_and_replays_mount_bytes() -> Res
         let planning = MimoLoader { dense: load.clone(), ..loader(&library, &checkpoint, &formats) };
         let (pushed, mut records) = dense::recording(|| planning.o_proj("weight", ranks))?;
         records.extend(load.sink.as_ref().unwrap().take_all());
-        let per = cuteafd_loader::shared::dense_read::ReadBatch::new(
+        let per = cuteafd_loader_placement::shared::dense_read::ReadBatch::new(
             shape[0], shape[1] * 2, shape[1] * 2 / ranks, dense::STEP_BYTES)?.rows;
         assert_eq!(records.operands.len(), ranks * shape[0].div_ceil(per));
         assert!(records.steps.is_empty() && records.finishes.is_empty());

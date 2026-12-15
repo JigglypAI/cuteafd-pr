@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn admitted_depth_check_requires_real_slot_reuse() -> Result<()> {
         for depth in [2, 3, 4] {
-            let rows = cuteafd_loader::serving_capacity::prefill_waves::unit_rows(depth as u64) as usize;
+            let rows = cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(depth as u64) as usize;
             let available = (depth + 1) * rows;
             let n = unit_check_rows(available, rows, depth, 1 << 20)?;
             let cuts = crate::shared::prefill_pipeline::prefill_units(n, rows, depth, 256)?;

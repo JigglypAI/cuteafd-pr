@@ -17,10 +17,10 @@ use cuteafd_engine::{
     media::{EncodeJob, EmbeddingCache, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
 };
-use cuteafd_loader::families::hy4_flash::execution::PAGE_ROWS;
-use cuteafd_loader::formats::mapped_table::lookahead::LookaheadHandle;
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::TableUnitPlan;
+use cuteafd_loader_hy4::families::hy4_flash::execution::PAGE_ROWS;
+use cuteafd_loader_io::formats::mapped_table::lookahead::LookaheadHandle;
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_io::TableUnitPlan;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -137,7 +137,7 @@ pub struct Hy4Backend<'a> {
     pending: RefCell<Option<Vec<(usize, usize, Vec<u32>)>>>,
     request_id: Cell<u64>,
     /// Bundled ViT contract when vision is enabled (None: VISION=off).
-    vision: Option<cuteafd_loader::families::hy4_flash::vision::VisionContract>,
+    vision: Option<cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract>,
     config: serde_json::Value,
     /// The engine's BMS seal launch (`MLA_KV_CACHE=i4m`, `i4m:i8`); the scheduler seals each
     /// page a host commit completes through it.
@@ -153,8 +153,8 @@ impl<'a> Hy4Backend<'a> {
         snapshot: &Path,
         vision: bool,
     ) -> Result<Self> {
-        let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
-        let vision = vision.then(|| cuteafd_loader::families::hy4_flash::vision::VisionContract::from_config(&config))
+        let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+        let vision = vision.then(|| cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract::from_config(&config))
             .transpose()?;
         let library = engine.library();
         let family = engine.prefix()?;
@@ -300,7 +300,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
     type Placement = Hy4Placement;
     type Draft = Draft;
     type History = usize;
-    type Coordinates = std::sync::Arc<cuteafd_loader::families::hy4_flash::vision::RopePositions>;
+    type Coordinates = std::sync::Arc<cuteafd_loader_io::media::vision_contracts::hy4_flash::RopePositions>;
     type Encoder = crate::shared::qwen::Encoder;
     type Meta = ();
     type Prefix = Hy4Prefix<'a>;
@@ -383,7 +383,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         // tower is qualified, so the native arm and ordinary requests encode natively.
         if prompt.job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) && !media.spans().is_empty()
             && std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR").is_some() {
-            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader::media::ImageFamily::Hy4Flash)?;
+            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader_io::media::ImageFamily::Hy4Flash)?;
         }
         Ok(())
     }
@@ -730,7 +730,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
                     "Hy4 provisional acceptance moved outside the committed prefix");
                 engine.commit_provisional_keys(request.history, request.start, request.first_row, kept)?;
                 let placement = &mut request.placement;
-                placement.engram_tail = cuteafd_loader::families::hy4_flash::advance_tail(
+                placement.engram_tail = cuteafd_loader_hy4::families::hy4_flash::advance_tail(
                     placement.engram_tail, request.rows, kept);
                 placement.state_len = placement.len;
             }
@@ -814,8 +814,8 @@ mod tests {
     /// three serial calls of [1408, 1344], [1408, 1344], [2688] (#2550).
     #[test]
     fn scheduler_geometry_hands_prefill_the_full_wave_span() -> Result<()> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan};
-        let shape = prefill_shape(4, cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::hy4_flash::HY4_FLASH),
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
+        let shape = prefill_shape(4, cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_hy4::plan::families::hy4_flash::HY4_FLASH),
             PrefillOverrides::default())?;
         assert_eq!(shape, PrefillPlan { unit_rows: 2752, waves: 3, span_rows: 8256 });
         let (unit_rows, waves) = (shape.unit_rows as usize, shape.waves as usize);
@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn decode_verify_retains_complete_multi_tile_logits_for_65_and_128() -> Result<()> {
         use crate::families::hy4_common::{head_tile_plan, ContiguousLogits};
-        use cuteafd_loader::families::hy4_flash::execution::{head_logits_rows, HEAD_TILE_ROWS};
+        use cuteafd_loader_hy4::{families::hy4_flash::execution::head_logits_rows, families::hy4_flash::execution::HEAD_TILE_ROWS};
 
         let vocab = 32usize;
         for total_rows in [65usize, 128] {

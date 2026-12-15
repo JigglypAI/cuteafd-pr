@@ -2016,8 +2016,9 @@ struct LandingGuard<'a, L: ReplyRefLanding + ?Sized> {
 impl<L: ReplyRefLanding + ?Sized> Drop for LandingGuard<'_, L> {
     fn drop(&mut self) {
         if !self.quiescent {
-            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
+            // First, so that a panicking log subscriber cannot skip it.
             self.landing.quarantine();
+            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
         }
     }
 }
@@ -4172,10 +4173,9 @@ mod tests {
     use cuteafd_ffi::memory_ledger;
     use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
     use cuteafd_ffi::thp_arena::unregistered_thp_bytes;
-    use cuteafd_loader::formats::mapped_table::{
-        row_cache::RowCache, ReadPriority, TableStats,
-    };
-    use cuteafd_loader::{EngramTable, MappedTable, RowFormat, SparkEngramReader};
+    use cuteafd_loader_io::{formats::mapped_table::row_cache::RowCache, formats::mapped_table::ReadPriority, formats::mapped_table::TableStats};
+    use cuteafd_loader_io::{MappedTable, RowFormat};
+    use cuteafd_loader_placement::{EngramTable, SparkEngramReader};
 
     #[test]
     fn blocking_control_socket_classifies_timeout_without_retrying_io() {
@@ -4476,26 +4476,30 @@ mod tests {
         }
     }
 
+    // These faults deliberately trip the production process-wide health latch.
+    // Run the entire test (including its teardown) in a fresh process.
+    fn in_health_fault_child(test: &str) -> bool {
+        const CHILD: &str = "CUTEAFD_TEST_REMOTE_ARENA_FAULT_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            assert!(crate::health::failure_reason().is_none());
+            return true;
+        }
+        let before = crate::health::failure_reason();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("remote_arena::control::tests::{test}"), "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .expect("run isolated RemoteArena fault");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated {test} failed: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(crate::health::failure_reason(), before);
+        false
+    }
+
     #[test]
     fn engram_prepopulated_serving_full_lifecycle() {
-        // The deliberately refused write trips the real process-wide transport
-        // health latch. Keep the fault in a child, as in the quiesced-cap test.
-        const CHILD: &str = "CUTEAFD_TEST_ENGRAM_LIFECYCLE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let before = crate::health::failure_reason();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "remote_arena::control::tests::engram_prepopulated_serving_full_lifecycle",
-                    "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .expect("run isolated Engram lifecycle");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && stdout.contains("1 passed; 0 failed"),
-                "isolated Engram lifecycle failed: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(crate::health::failure_reason(), before);
-            return;
-        }
-        assert!(crate::health::failure_reason().is_none());
+        if !in_health_fault_child("engram_prepopulated_serving_full_lifecycle") { return; }
         let _guard = thp_lifecycle_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         // 2 layers * 2,500 FP8 rows (264 B/row) across 2 ranks -> fits comfortably inside 2 MiB/rank.
@@ -6460,6 +6464,7 @@ mod tests {
     /// proved that the NIC is done with it.
     #[test]
     fn reply_ref_landing_is_quarantined_unless_every_read_is_proven_quiescent() {
+        if !in_health_fault_child("reply_ref_landing_is_quarantined_unless_every_read_is_proven_quiescent") { return; }
         let _guard = thp_lifecycle_test_guard();
         for (fault, freed) in [
             (ReadFault::Hang, true),
@@ -6481,6 +6486,8 @@ mod tests {
             // A quarantined landing never deregisters, so its MR, and the memory behind it, stay.
             assert_eq!(cluster.fabric.live_local_mr_count(), usize::from(!freed), "{fault:?}");
         }
+
+        assert!(crate::health::failure_reason().is_some_and(|reason| reason.contains("reply-ref RDMA_READ timed out")));
 
         // Review #3028: the same when the coordinator itself unwinds with READs outstanding.
         let cluster = ReplyRefCluster::spawn(3, 1, None);

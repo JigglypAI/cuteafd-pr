@@ -7,7 +7,7 @@ use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41ExpertInputQuantizer, V41Router};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use crate::shared::memory::row_window::RowWindow;
@@ -218,7 +218,7 @@ impl RouterOutput<'_> {
 #[cfg(test)]
 mod reuse_tests {
     use super::*;
-    use cuteafd_loader::read_official_v41_catalog;
+    use cuteafd_loader_placement::read_official_v41_catalog;
 
     #[test]
     fn expert_request_wire_format_tracks_nvfp4_checkpoint() {
@@ -1284,7 +1284,7 @@ mod expert_usage_tests {
         // SAFETY: the matching native library outlives every fixture allocation and graph.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let reader = Reader::default();
         reader.configure(true, false).map_err(anyhow::Error::msg)?;
@@ -1380,7 +1380,7 @@ mod shared_storage_tests {
     fn run(ordered: bool) -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         lib.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let weights = BackboneRouterWeights::load(&lib, &catalog, 2, usize::MAX, 1 << 20)?;
         let (rows, unit, reserve) = (13usize, 16u32, 48u32);
         let inputs = [0, 1].map(|seed| -> Result<_> {

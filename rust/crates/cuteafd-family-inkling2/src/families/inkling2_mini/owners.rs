@@ -6,10 +6,8 @@ use crate::shared::memory::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::inkling2::execution::UnitMetadata;
-use cuteafd_loader::families::inkling2_mini::execution::{
-    MiniCacheLayout, MiniUnitLayout, DECODE_TILE_ROWS, PREFILL_TILE_ROWS,
-};
+use cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata;
+use cuteafd_loader_inkling2::{families::inkling2_mini::execution::MiniCacheLayout, families::inkling2_mini::execution::MiniUnitLayout, families::inkling2_mini::execution::DECODE_TILE_ROWS, families::inkling2_mini::execution::PREFILL_TILE_ROWS};
 use std::{collections::BTreeMap, rc::Rc};
 
 pub trait UnitBuffers<'a> {
@@ -55,7 +53,7 @@ impl<'a> UnitBuffers<'a> for PackedVisitUnit<'_, 'a> {
             return Ok(None);
         };
         let (range, _) = self.cache.layout.conv.field(0, 0, field)?;
-        let replay_rows = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(self.unit.layout.rows);
+        let replay_rows = cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(self.unit.layout.rows);
         let offset = (self.cache_slot * replay_rows * width + range.start / 4) * 4;
         Ok(Some((super::cache::view(backing, offset, backing.bytes - offset)?, width)))
     }
@@ -164,7 +162,7 @@ pub struct UnitOwner<'a> {
     buffers: BTreeMap<String, Allocation<'a>>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     pub decode_attention: bool,
-    bms_unit: Option<(cuteafd_loader::families::inkling2::bms_admission::UnitCandidate,usize)>,
+    bms_unit: Option<(cuteafd_loader_inkling2::families::inkling2::bms_admission::UnitCandidate,usize)>,
     bms_launch: std::cell::RefCell<Option<super::super::inkling2::bms::PreparedLaunch>>,
     bms_ready: std::cell::Cell<bool>,
 }
@@ -175,7 +173,7 @@ impl<'a> UnitOwner<'a> {
     }
 
     pub fn set_replay(&self, replay: Option<(Buffer, usize)>) -> Result<()> {
-        let replay_rows = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(self.layout.rows);
+        let replay_rows = cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(self.layout.rows);
         ensure!(
             replay.is_none_or(|(buffer, width)| {
                 width == 6656 && buffer.device_id == self.stream.device.id && buffer.bytes >= 48 * replay_rows * width * 4
@@ -400,8 +398,8 @@ impl<'a> UnitOwner<'a> {
         Ok(owner)
     }
 
-    pub fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig,
-        rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
+    pub fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig,
+        rank:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
         let layout=rank.mini_unit_layout(cfg,decode)?;
         let mut owner=Self::allocate(stream,layout)?;
         owner.decode_attention=decode;
@@ -479,7 +477,7 @@ impl<'a> UnitOwner<'a> {
 
     pub fn uploads(
         &self,
-        cfg: &cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig,
+        cfg: &cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig,
         members: usize,
     ) -> Result<crate::shared::token_table::RetainedUploads<'a>> {
         self.stream.device.run(|| {
@@ -526,7 +524,7 @@ impl<'a> RequestOwners<'a> {
         &self,
         inventory: &mut Inventory<'_>,
         census: &mut crate::shared::memory::receipts::Census,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>,
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
     ) -> Result<()> {
         self.cache.inventory(inventory)?;
         let decode = "inkling2_mini.decode.0";
@@ -550,7 +548,7 @@ impl<'a> RequestOwners<'a> {
                 .find(|receipt| {
                     receipt.allocation.id.ends_with(&format!(".{name}"))
                         && receipt.allocation.bytes == uploads.mapped_alias().bytes as u64
-                        && receipt.allocation.location == cuteafd_loader::placement::planner::Location::PINNED
+                        && receipt.allocation.location == cuteafd_loader_placement::placement::planner::Location::PINNED
                 })
                 .with_context(|| format!("Mini upload alias has no pinned owner {name}"))?
                 .allocation
@@ -564,9 +562,9 @@ impl<'a> RequestOwners<'a> {
     /// All solved BMS payloads and every unchanged
     /// unit buffer/retained upload are checked before the first allocation.
     pub fn validate_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        inputs:&cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
-        admitted:&cuteafd_loader::placement::families::inkling2_mini::AdmittedMini)->Result<()> {
-        use cuteafd_loader::placement::planner::Location;
+        inputs:&cuteafd_loader_inkling2::placement::families::inkling2_mini::MiniInputs,
+        admitted:&cuteafd_loader_inkling2::placement::families::inkling2_mini::AdmittedMini)->Result<()> {
+        use cuteafd_loader_placement::placement::planner::Location;
         let cfg=&inputs.cfg;
         let candidate=admitted.bms_candidate().context("missing Mini BMS solved witness")?;
         candidate.validate_solved(&admitted.solved)?;
@@ -595,8 +593,8 @@ impl<'a> RequestOwners<'a> {
     }
 
     pub fn new_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>,inputs:&cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
-        admitted:&cuteafd_loader::placement::families::inkling2_mini::AdmittedMini)->Result<Self> {
+        stream:Rc<Stream<'a>>,inputs:&cuteafd_loader_inkling2::placement::families::inkling2_mini::MiniInputs,
+        admitted:&cuteafd_loader_inkling2::placement::families::inkling2_mini::AdmittedMini)->Result<Self> {
         Self::validate_bms(programs,inputs,admitted)?;
         let rank_plan=&admitted.bms_candidate().context("missing Mini BMS solved witness")?.ranks[0];
         let cfg=&inputs.cfg;
@@ -611,14 +609,14 @@ impl<'a> RequestOwners<'a> {
     pub fn new(
         programs: &cuteafd_ffi::programs::Programs<'a>,
         stream: Rc<Stream<'a>>,
-        inputs: &cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
-        admitted: &cuteafd_loader::placement::families::inkling2_mini::AdmittedMini,
+        inputs: &cuteafd_loader_inkling2::placement::families::inkling2_mini::MiniInputs,
+        admitted: &cuteafd_loader_inkling2::placement::families::inkling2_mini::AdmittedMini,
     ) -> Result<Self> {
         if admitted.bms_candidate().is_some() {
             ensure!(std::ptr::eq(stream.device.library,programs.library()),"Mini BMS stream differs from admitted role");
             return Self::new_bms(programs,stream,inputs,admitted);
         }
-        use cuteafd_loader::placement::planner::Location;
+        use cuteafd_loader_placement::placement::planner::Location;
         let cfg = &inputs.cfg;
         let sequences = usize::try_from(inputs.sequences)?;
         let context = usize::try_from(inputs.context.maximum)?;
@@ -651,7 +649,7 @@ impl<'a> RequestOwners<'a> {
             owner("inkling2_mini.cache.0.marks", cache_layout.retained_bytes(mark_slots)?, device)?;
         }
         for &slot in &cache_layout.global_slots {
-            let bytes = usize::try_from(cuteafd_loader::placement::planner::sm120_request_backing(
+            let bytes = usize::try_from(cuteafd_loader_placement::placement::planner::sm120_request_backing(
                 cache_layout.layer_page_bytes()? as u64,
             )?)?;
             owner(&format!("inkling2_mini.kv.{slot}.0.records"), bytes, device)?;
@@ -716,7 +714,7 @@ fn pad_bucket(rows: usize, bucket: usize) -> Result<Vec<PaddedRow>> {
 mod packed_tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::{inkling2::execution::UnitMetadata, inkling2_mini::Inkling2MiniConfig};
+    use cuteafd_loader_inkling2::{families::inkling2::execution::UnitMetadata, families::inkling2_mini::Inkling2MiniConfig};
     use cuteafd_core::GqaRowServingLayout;
 
     fn test_mini_config() -> Result<Inkling2MiniConfig> {
@@ -826,7 +824,7 @@ mod packed_tests {
     #[test]
     fn bms_metadata_uploads_the_full_admitted_backing_for_one_and_all_members() -> Result<()> {
         use cuteafd_core::GqaBmsKvLayout;
-        use cuteafd_loader::families::inkling2::bms_admission::{CandidateAdmission, RequestShape};
+        use cuteafd_loader_inkling2::{families::inkling2::bms_admission::CandidateAdmission, families::inkling2::bms_admission::RequestShape};
         use super::super::super::inkling2::bms::{LaunchMember, PreparedLaunch};
 
         let fixture = Fixture::build_for_tests()?;

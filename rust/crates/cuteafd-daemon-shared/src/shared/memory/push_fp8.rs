@@ -6,14 +6,7 @@ pub mod tests;
 use super::{push_initialize, weight_arena::ArenaLayout, weight_views::RegionLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, SparkSlice};
-use cuteafd_loader::{
-    formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Fp8Projection, Slicing},
-    push_load::{
-        builder::{Builder, CheckedPlan, Destination},
-        PushClient, PushGroup,
-    },
-    OfficialV41Catalog,
-};
+use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::{ops::Range, path::Path};
@@ -173,7 +166,7 @@ impl RankPlan {
         let host_scratch = plans.iter().try_fold(0, |peak: usize, plan| -> Result<usize> {
             let scratch = match &plan.initialize {
                 push_initialize::Layer::Fp8 { widen, scalars, inputs, expand, .. } =>
-                    cuteafd_loader::push_load::fp8_host_scratch(
+                    cuteafd_loader_placement::push_load::fp8_host_scratch(
                         widen.iter().map(|range| range.len()), scalars.iter().map(|range| range.len()),
                         inputs.as_ref().map(|(gate, up, _)| [gate.len(), up.len()]),
                         expand.iter().map(|(_, _, width, pitch)| (*width, *pitch)))?,
@@ -329,7 +322,7 @@ fn source_names(
 }
 /// A scale grid whose execution rows pad to a wider pitch (MXFP4 down
 /// projections pad K/32 scale bytes to 4): pushed packed, spread after Done.
-fn packed_rows(image: &cuteafd_loader::formats::fp8_experts::Fp8MatrixSlice) -> bool {
+fn packed_rows(image: &cuteafd_loader_placement::formats::fp8_experts::Fp8MatrixSlice) -> bool {
     image.width > 0 && image.width < image.destination_pitch
 }
 
@@ -392,7 +385,7 @@ fn initialize(
 fn checked_plan(
     root: &Path,
     catalog: &OfficialV41Catalog,
-    assignments: &[cuteafd_loader::placement::SparkAssignment],
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment],
     offers: &[Offer],
     coordinator: Option<&super::push_exl3::CoordinatorRanks>,
 ) -> Result<CheckedPlan> {
@@ -451,24 +444,24 @@ fn checked_plan(
 pub fn prepare(
     snapshot: &Path,
     catalog: &OfficialV41Catalog,
-    assignments: &[cuteafd_loader::placement::SparkAssignment],
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment],
     offers: &[Offer],
     coordinator: Option<&super::push_exl3::CoordinatorRanks>,
 ) -> Result<PushGroup> {
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let checked = checked_plan(&root, catalog, assignments, offers, coordinator)?;
     ensure!(
         checked
             .plan
             .files
             .iter()
-            .all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+            .all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "native push source is not a SparkNest shard"
     );
     let ranks = offers
         .iter()
         .map(|offer| {
-            Ok(cuteafd_loader::push_load::proto::RankSpec {
+            Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
                 rank: u32::try_from(offer.rank)?,
                 host: offer.host.clone(),
                 arena_bytes: offer.arena_bytes,

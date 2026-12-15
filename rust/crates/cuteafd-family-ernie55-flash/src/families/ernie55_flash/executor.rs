@@ -22,14 +22,8 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_engine::prefix::RefPagePool;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs};
-use cuteafd_loader::{
-    families::ernie55_flash::{
-        Ernie55FlashConfig,
-        execution::{self, PairTransportAdmission, TargetCacheGeometry, WorkspaceAdmission},
-        projections::WeightPlan,
-    },
-    plan::checkpoint::Checkpoint,
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::execution, families::ernie55_flash::execution::PairTransportAdmission, families::ernie55_flash::execution::TargetCacheGeometry, families::ernie55_flash::execution::WorkspaceAdmission, families::ernie55_flash::projections::WeightPlan};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use std::rc::Rc;
 
 /// Separate static owner: borrowed by the executor for its entire lifetime,
@@ -55,13 +49,13 @@ impl<'a> RankWeights<'a> {
         decode_rows: usize,
         context: usize,
         admitted: usize,
-        attention: cuteafd_loader::placement::AttentionPlacement,
+        attention: cuteafd_loader_placement::placement::AttentionPlacement,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2)
                 && rank < ranks
                 && (1..=4096).contains(&rows)
-                && (1..=cuteafd_loader::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize).contains(&decode_rows)
+                && (1..=cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::WIDE_DECODE_ROWS as usize).contains(&decode_rows)
                 && decode_rows <= rows
                 && context > 0
                 && context as u64 <= cfg.max_position,
@@ -230,7 +224,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         );
         ensure!(
             geometry.kv
-                == cuteafd_loader::families::ernie55_flash::KvAdmission::for_rank(
+                == cuteafd_loader_ernie55_flash::families::ernie55_flash::KvAdmission::for_rank(
                     cfg,
                     rank,
                     ranks,
@@ -370,7 +364,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let thresholds = lane
             .weights
             .projections
-            .decode_route_thresholds(cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS)?;
+            .decode_route_thresholds(cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS)?;
         let buckets = super::graphs::dspark_row_buckets(&thresholds)?;
         self.graphs.set_draft_buckets(buckets)
     }
@@ -1220,9 +1214,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             "ERNIE TP2 rank devices"
         );
         let required = PairTransportAdmission::new(
-            if b.draft.is_some() { a.rows.max(cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS) } else { a.rows },
+            if b.draft.is_some() { a.rows.max(cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS) } else { a.rows },
             decode_rows,
-            cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
+            cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
         )?;
         ensure!(
             required == admitted,
@@ -2438,7 +2432,7 @@ mod tests {
     #[test]
     fn graphed_step_uploads_the_bms_writer_slots() -> Result<()> {
         use super::super::cache::{HcaBatch, MlaBatch, Placement};
-        use cuteafd_loader::families::ernie55_flash::{execution::BMS_H2D_PLANES, kv::HCA_SOURCE_PAGE};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::execution::BMS_H2D_PLANES, families::ernie55_flash::kv::HCA_SOURCE_PAGE};
         let mut pool = cuteafd_engine::prefix::RefPagePool::new(4, HCA_SOURCE_PAGE);
         let units = pool.alloc(1)?;
         let mut placement = Placement { units: units.clone(), slot: 2, len: 60, state_len: 60, pending: false };

@@ -5,7 +5,7 @@ use base64::{
     Engine,
 };
 use deepseek_recipe_core::multimodal::ImageSource;
-use cuteafd_loader::{V41Image, V41_MAX_IMAGES};
+use cuteafd_loader_io::{V41Image, V41_MAX_IMAGES};
 use std::{
     io::Read,
     sync::Arc,
@@ -372,7 +372,7 @@ mod tests {
             queue,
             limits: NativeLimits::default(),
             images: ImageDecoder::new(1),
-            tables: cuteafd_loader::MappedTableStatsReader::default(),
+            tables: cuteafd_loader_io::MappedTableStatsReader::default(),
             admission: crate::openai::admission::Admission::new(1, Duration::from_millis(1)),
             recorded_health: Default::default(),
             stats: std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),

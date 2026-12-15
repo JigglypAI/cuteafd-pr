@@ -21,7 +21,7 @@ use cuteafd_ffi::{
     programs::Programs,
     NativeLibrary,
 };
-use cuteafd_loader::families::ergo::reply_ref::{LayerMeans, Sidecar};
+use cuteafd_loader_ergo::families::ergo::reply_ref::{LayerMeans, Sidecar};
 use sha2::{Digest, Sha256};
 
 /// H128 units: one EXL3 rotation block per unit (`UnitRule::Rotated`).
@@ -137,7 +137,7 @@ pub fn derive<'a>(
     let mut outputs = vec![0f32; EXPERTS * HIDDEN];
     let mut table = vec![0u16; EXPERTS * HIDDEN];
     for (index, resident) in weights.iter().enumerate() {
-        let cuteafd_loader::V41Exl3Layer::Backbone(layer) = resident.layout.layer else {
+        let cuteafd_loader_placement::V41Exl3Layer::Backbone(layer) = resident.layout.layer else {
             anyhow::bail!("reply-ref derivation covers routed backbone layers only");
         };
         let planes = down_planes(resident, mode)?;
@@ -151,7 +151,7 @@ pub fn derive<'a>(
                     "reply-ref contiguous slice is not H128-aligned");
                 let first = layout.intermediate_start / UNIT_COLUMNS;
                 contiguous = vec![(first..first + layout.intermediate / UNIT_COLUMNS).collect::<Vec<_>>(); EXPERTS];
-                (contiguous.as_slice(), cuteafd_loader::families::ergo::reply_ref::contiguous_fingerprint(
+                (contiguous.as_slice(), cuteafd_loader_ergo::families::ergo::reply_ref::contiguous_fingerprint(
                     layout.intermediate_start, layout.intermediate))
             }
         };

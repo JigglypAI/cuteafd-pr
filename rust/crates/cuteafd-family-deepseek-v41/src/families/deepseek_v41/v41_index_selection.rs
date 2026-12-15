@@ -251,11 +251,11 @@ impl<'a> IndexSelectionWave<'a> {
         Ok(Self::sizes(capacity)?.iter().sum())
     }
     pub fn storage_bytes(rows: usize, unit: usize) -> Result<usize> {
-        Ok(cuteafd_loader::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
+        Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
             rows as u64, unit as u64)?[0] as usize)
     }
     pub fn follower_storage_bytes(rows: usize, unit: usize) -> Result<usize> {
-        Ok(cuteafd_loader::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
+        Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
             rows as u64, unit as u64)?[1] as usize)
     }
     pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32]) -> Result<Rc<IndexSelectionStorage<'a>>> {
@@ -1077,7 +1077,7 @@ mod graph_tests {
 
     #[test]
     fn planner_selection_bytes_match_runtime_allocations() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::owners::index_selection_storage_bytes;
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::index_selection_storage_bytes;
         for (rows, unit) in [(1, 1), (80, 80), (6144, 2048), (8192, 2048), (8256, 2752), (8256, 4096)] {
             let planned = index_selection_storage_bytes(rows as u64, unit as u64)?;
             // Independently sum the actual allocation sizes, including FFI top-k

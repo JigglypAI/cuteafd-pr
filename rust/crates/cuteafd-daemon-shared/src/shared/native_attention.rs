@@ -5,7 +5,7 @@ use cuteafd_core::DType;
 use cuteafd_ffi::CuteafdDeviceBuffer;
 
 pub struct NativeAttentionWeights<'a> {
-    pub layout: cuteafd_loader::formats::native_attention::NativeLayout,
+    pub layout: cuteafd_loader_placement::formats::native_attention::NativeLayout,
     pub values: DeviceAllocation<'a>,
     pub scales: Option<DeviceAllocation<'a>>,
 }
@@ -18,10 +18,10 @@ pub enum AttentionRecord {
 }
 
 pub fn attention_records(snapshot: &std::path::Path,
-    selected: &cuteafd_loader::plan::checkpoint::SelectedProjection,
-    mode: cuteafd_loader::plan::checkpoint::CoreView,
-    layout: &cuteafd_loader::formats::native_attention::NativeLayout,
-    role: cuteafd_loader::formats::native_attention::Fp8Role,
+    selected: &cuteafd_loader_placement::plan::checkpoint::SelectedProjection,
+    mode: cuteafd_loader_placement::plan::checkpoint::CoreView,
+    layout: &cuteafd_loader_placement::formats::native_attention::NativeLayout,
+    role: cuteafd_loader_placement::formats::native_attention::Fp8Role,
     rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
     scales: Option<CuteafdDeviceBuffer>) -> Result<Vec<AttentionRecord>> {
     attention_records_named(snapshot, selected, mode, layout, role, rule, values, scales,
@@ -31,10 +31,10 @@ pub fn attention_records(snapshot: &std::path::Path,
 /// Some checkpoints store a bare matrix rather than a `.weight` member.
 /// The explicit name preserves the published source identity in load receipts.
 pub fn attention_records_named(snapshot: &std::path::Path,
-    selected: &cuteafd_loader::plan::checkpoint::SelectedProjection,
-    mode: cuteafd_loader::plan::checkpoint::CoreView,
-    layout: &cuteafd_loader::formats::native_attention::NativeLayout,
-    role: cuteafd_loader::formats::native_attention::Fp8Role,
+    selected: &cuteafd_loader_placement::plan::checkpoint::SelectedProjection,
+    mode: cuteafd_loader_placement::plan::checkpoint::CoreView,
+    layout: &cuteafd_loader_placement::formats::native_attention::NativeLayout,
+    role: cuteafd_loader_placement::formats::native_attention::Fp8Role,
     rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
     scales: Option<CuteafdDeviceBuffer>, weight: &str) -> Result<Vec<AttentionRecord>> {
     attention_records_rows(snapshot, selected, mode, layout, role, rule, values, scales, weight, None)
@@ -43,22 +43,21 @@ pub fn attention_records_named(snapshot: &std::path::Path,
 /// A fused projection can place disjoint complete output bands into rank-local
 /// [Q,K,V] order. Each call binds one band to its exact values/scale view.
 pub fn attention_records_rows(snapshot: &std::path::Path,
-    selected: &cuteafd_loader::plan::checkpoint::SelectedProjection,
-    mode: cuteafd_loader::plan::checkpoint::CoreView,
-    layout: &cuteafd_loader::formats::native_attention::NativeLayout,
-    role: cuteafd_loader::formats::native_attention::Fp8Role,
+    selected: &cuteafd_loader_placement::plan::checkpoint::SelectedProjection,
+    mode: cuteafd_loader_placement::plan::checkpoint::CoreView,
+    layout: &cuteafd_loader_placement::formats::native_attention::NativeLayout,
+    role: cuteafd_loader_placement::formats::native_attention::Fp8Role,
     rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
     scales: Option<CuteafdDeviceBuffer>, weight: &str,
     output_rows: Option<std::ops::Range<usize>>) -> Result<Vec<AttentionRecord>> {
-    use cuteafd_loader::{formats::trellis_core::CoreSplit,
-        plan::checkpoint::{CoreView, ProjectionStorage}};
+    use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, plan::checkpoint::CoreView, plan::checkpoint::ProjectionStorage};
     use crate::shared::experts::rtx::dense::{Operand, Step, windows, windows_with_tail};
     let ProjectionStorage::Native { dtype, shape } = &selected.storage else {
         anyhow::bail!("{}: native recipe received trellis", layout.stem);
     };
     ensure!(shape.len() == 2 && matches!(dtype, DType::Bf16 | DType::F8E4M3), "native attention source geometry");
     if *dtype == DType::F8E4M3 && mode == CoreView::Fp8Compact {
-        return Err(cuteafd_loader::formats::native_attention::UnsupportedFp8Conversion {
+        return Err(cuteafd_loader_placement::formats::native_attention::UnsupportedFp8Conversion {
             tensor: format!("{}.weight", layout.stem), found: "E4M3".into(),
         }.into());
     }
@@ -74,7 +73,7 @@ pub fn attention_records_rows(snapshot: &std::path::Path,
     } else if padded && layout.split == CoreSplit::Output {
         ensure!(layout.ranks == 2, "padded output partition needs two ranks");
         let stored = role.stored_shape([shape[0], shape[1]])?;
-        let span = cuteafd_loader::shared::vocabulary::shard(stored[0], 128, layout.rank)?;
+        let span = cuteafd_loader_io::shared::vocabulary::shard(stored[0], 128, layout.rank)?;
         ensure!(n == span.len() && k == stored[1], "padded output shard differs from admission");
         span.start..span.end.min(shape[0])
     } else {
@@ -111,7 +110,7 @@ pub fn attention_records_rows(snapshot: &std::path::Path,
     let grid = scales.context("native attention FP8 scale allocation missing")?;
     ensure!(grid.device_id == device && grid.bytes >= n/128*(k/128)*4, "native attention scale extent");
     if *dtype == DType::F8E4M3 {
-        let scale = cuteafd_loader::formats::native_attention::fp8_scale(selected, &layout.stem)?;
+        let scale = cuteafd_loader_placement::formats::native_attention::fp8_scale(selected, &layout.stem)?;
         return Ok(vec![AttentionRecord::Operand(Operand { device, buffer: values,
             lands: vec![(source(weight, rows.clone(), cols.clone(), 1)?, 0)], bytes: n*k }),
             AttentionRecord::Operand(Operand { device, buffer: grid, lands: vec![(source(&scale.meta.name,
@@ -150,8 +149,8 @@ pub fn attention_records_rows(snapshot: &std::path::Path,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{formats::{native_attention::NativeLayout, trellis_core::CoreSplit},
-        plan::checkpoint::{CoreView, CheckpointTensor, ProjectionStorage, SelectedProjection}, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit, plan::checkpoint::CoreView, plan::checkpoint::CheckpointTensor, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
 
     #[test]
     fn fp8_compact_records_refuse_already_fp8_before_allocations_or_sources() {
@@ -160,9 +159,9 @@ mod tests {
         let layout = NativeLayout { stem: "layers.0.attention.wq".into(), shape: [256, 256],
             fp8: true, rank: 0, ranks: 1, split: CoreSplit::Whole };
         let error = attention_records(std::path::Path::new("/unreadable"), &selected,
-            CoreView::Fp8Compact, &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax,
+            CoreView::Fp8Compact, &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax,
             CuteafdDeviceBuffer::default(), None).err().expect("already-FP8 must refuse");
-        let refusal = error.downcast_ref::<cuteafd_loader::formats::native_attention::UnsupportedFp8Conversion>()
+        let refusal = error.downcast_ref::<cuteafd_loader_placement::formats::native_attention::UnsupportedFp8Conversion>()
             .expect("conversion refusal must retain its typed error");
         assert_eq!(refusal.tensor, "layers.0.attention.wq.weight");
         assert_eq!(refusal.found, "E4M3");
@@ -183,15 +182,15 @@ mod tests {
             let values = CuteafdDeviceBuffer { device_id: 0, bytes: 65536, ..Default::default() };
             let scales = CuteafdDeviceBuffer { device_id: 0, bytes: 256, ..Default::default() };
             let records = attention_records(std::path::Path::new("/selected"), &selected, CoreView::Original,
-                &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, Some(scales))?;
+                &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, Some(scales))?;
             let AttentionRecord::Operand(scale) = &records[1] else { panic!("native scale must land verbatim"); };
             assert_eq!(scale.lands[0].0.name, format!("{stem}.{suffix}"));
             assert_eq!(scale.lands[0].0.rows, 2..4);
             assert_eq!(scale.lands[0].0.cols, 0..8);
             selected.tensors.pop();
             let error = attention_records(std::path::Path::new("/selected"), &selected, CoreView::Original,
-                &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, Some(scales)).err().unwrap();
-            assert!(error.is::<cuteafd_loader::formats::native_attention::InvalidFp8Scale>());
+                &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), crate::shared::fp8_linear::Fp8Scales::Amax, values, Some(scales)).err().unwrap();
+            assert!(error.is::<cuteafd_loader_placement::formats::native_attention::InvalidFp8Scale>());
         }
         Ok(())
     }
@@ -201,8 +200,8 @@ mod tests {
 #[cfg(test)]
 mod padding_tests {
     use super::*;
-    use cuteafd_loader::{formats::{native_attention::{Fp8Role, NativeLayout}, trellis_core::CoreSplit},
-        plan::checkpoint::{CoreView, CheckpointTensor, ProjectionStorage, SelectedProjection}, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::{formats::native_attention::Fp8Role, formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit, plan::checkpoint::CoreView, plan::checkpoint::CheckpointTensor, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
     use crate::shared::experts::rtx::dense::Job;
 
     #[test]
@@ -249,8 +248,8 @@ mod padding_tests {
 #[cfg(test)]
 mod padding_numeric_tests {
     use super::*;
-    use cuteafd_loader::{formats::{native_attention::{Fp8Role, NativeLayout}, trellis_core::CoreSplit},
-        plan::checkpoint::{CoreView, CheckpointTensor, ProjectionStorage, SelectedProjection}, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::{formats::native_attention::Fp8Role, formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit, plan::checkpoint::CoreView, plan::checkpoint::CheckpointTensor, plan::checkpoint::ProjectionStorage, plan::checkpoint::SelectedProjection};
     use crate::shared::{memory::{DeviceAllocation, TEST}, experts::rtx::dense::DenseLoad};
 
     #[test]

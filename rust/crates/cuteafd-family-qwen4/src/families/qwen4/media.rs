@@ -2,7 +2,8 @@
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{media::{ImageFamily, ProcessorConfig, SpanExpander}, plan::MediaMode};
+use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig, media::SpanExpander};
+use cuteafd_loader_plan::plan::MediaMode;
 use std::sync::Arc;
 use crate::shared::qwen::scheduler::Prompt;
 
@@ -10,7 +11,7 @@ use crate::shared::qwen::Encoder;
 
 fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<serde_json::Value>> {
     if mode == MediaMode::Off { return Ok(None); }
-    let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
     Ok(config.get("vision_config").is_some().then_some(config))
 }
 
@@ -19,7 +20,7 @@ pub(super) fn local_vision_gpu(mode: MediaMode, device: i32, split_device: Optio
     if let MediaMode::Rtx(Some(gpu)) = mode {
         return Ok(i32::try_from(gpu)?);
     }
-    let rank = cuteafd_loader::plan::encoder::rtx_encoder_gpu(mode, false, 1 + usize::from(split_device.is_some()));
+    let rank = cuteafd_loader_plan::plan::encoder::rtx_encoder_gpu(mode, false, 1 + usize::from(split_device.is_some()));
     Ok(if rank == 0 { device } else { split_device.context("Qwen vision peer GPU")? })
 }
 
@@ -72,8 +73,8 @@ impl RemoteVision {
         Ok(Some(Self { addresses, plan_hash, revision, physical_ranks }))
     }
 
-    pub(super) fn placement(&self, mode: MediaMode) -> Result<(cuteafd_loader::plan::encoder::EncoderKind, Vec<usize>)> {
-        use cuteafd_loader::plan::encoder::EncoderKind;
+    pub(super) fn placement(&self, mode: MediaMode) -> Result<(cuteafd_loader_plan::plan::encoder::EncoderKind, Vec<usize>)> {
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         if let Some(ranks) = &self.physical_ranks {
             return Ok((EncoderKind::Spark { rank: ranks[0] }, ranks[1..].to_vec()));
         }
@@ -102,14 +103,14 @@ fn warn_cache_capacity(cache_bytes: usize, max_tokens: usize, width: usize) -> R
 
 fn validated_tower_spec(
     snapshot: &std::path::Path,
-    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+    arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture,
     mode: MediaMode,
 ) -> Result<Option<(crate::shared::vision::TowerSpec, usize)>> {
-    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
     let Some(config) = vision_config(mode, snapshot)? else {
         return Ok(None);
     };
-    let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
+    let max_tokens = cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS;
     // Header-only on the coordinator: remote tower payload stays on its Spark.
     let spec = crate::shared::vision::TowerSpec::qwen_from_config(snapshot, &config, max_tokens)?;
     let width = config["text_config"]["hidden_size"]
@@ -117,10 +118,10 @@ fn validated_tower_spec(
         .context("Qwen hidden_size")? as usize;
     let expected_width = match arch {
         Qwen4Architecture::Moe => {
-            cuteafd_loader::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH
+            cuteafd_loader_qwen4::placement::families::qwen4::encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH
         }
         Qwen4Architecture::FlashNext => {
-            cuteafd_loader::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH
+            cuteafd_loader_qwen4::placement::families::qwen4::encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH
         }
     };
     anyhow::ensure!(
@@ -135,7 +136,7 @@ fn validated_tower_spec(
 /// Reconcile the header-derived packed arena and native workspace with
 /// the planner before accepting a local or remote encoder placement.
 fn tower_bytes(spec: &cuteafd_ffi::vision::VisionSpec, ledger: cuteafd_ffi::vision::VisionLedger) -> Result<(u64, u64)> {
-    use cuteafd_loader::placement::families::qwen4::encoder;
+    use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
     let width = spec.output_width as usize;
     let weights = encoder::qwen_vision_weight_bytes(width);
     let scratch = encoder::qwen_vision_scratch_bytes(u64::from(spec.max_tokens), width);
@@ -157,11 +158,11 @@ impl ReadyVision {
     /// home and exact native ledger bytes before pre-weight CUDA sampling and admission.
     pub fn plan(
         args: &super::EngineArgs,
-        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+        arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture,
         mode: MediaMode,
         remote: Option<&RemoteVision>,
-    ) -> Result<Option<cuteafd_loader::plan::encoder::EncoderPlacement>> {
-        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+    ) -> Result<Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>> {
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
         let Some((spec, _width)) = validated_tower_spec(&args.snapshot, arch, mode)? else {
             return Ok(None);
         };
@@ -196,19 +197,19 @@ impl ReadyVision {
     pub fn load(
         args: &super::EngineArgs,
         library: &cuteafd_ffi::NativeLibrary,
-        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+        arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture,
         mode: MediaMode,
         cache_bytes: usize,
         remote: Option<RemoteVision>,
     ) -> Result<Option<Self>> {
-        use cuteafd_loader::plan::encoder::EncoderKind;
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         let Some((spec, width)) = validated_tower_spec(&args.snapshot, arch, mode)? else {
             return Ok(None);
         };
         let admitted = args.serving_encoder.as_ref()
             .context("Qwen vision lacks admitted physical owners from ReadyVision::plan")?;
         let processor = ProcessorConfig::from_snapshot(&args.snapshot, ImageFamily::Qwen)?;
-        let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;
+        let max_tokens = cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS;
         if let Some(remote) = remote {
             anyhow::ensure!(matches!(mode, MediaMode::Auto | MediaMode::Spark(_)),
                 "--vision-peers requires Spark/auto vision placement");
@@ -277,7 +278,7 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
         let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
         if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() && !images.is_empty()) {
             let probe = job.probe.as_ref().unwrap();
-            probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Qwen.token_geometry())?;
+            probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Qwen.token_geometry())?;
             anyhow::ensure!(probe.spec.media.len() == images.len() && tokens.len() <= max_context,
                 "expanded probe media count/context differs");
             anyhow::ensure!(tokens.iter().all(|&id| id < expander.vocabulary), "probe token outside vocabulary");
@@ -288,7 +289,7 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
                 anyhow::ensure!(span.start > 0 && end < tokens.len() && tokens[span.start - 1] == expander.start
                     && tokens[end] == expander.end && tokens[span.start..end].iter().all(|&id| id == expander.placeholder),
                     "probe image rows/marker boundaries differ");
-                spans.push(cuteafd_loader::media::MediaSpan { start: span.start, len: span.len, key: image.key.into() });
+                spans.push(cuteafd_loader_io::media::MediaSpan { start: span.start, len: span.len, key: image.key.into() });
             }
             anyhow::ensure!(tokens.iter().filter(|&&id| id == expander.placeholder).count()
                 == spans.iter().map(|span| span.len).sum::<usize>(), "unbound probe image placeholders");
@@ -319,8 +320,8 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
 }
 
 pub(super) fn rope_positions(tokens: &[u32], job: &NativeRequest, media: &RequestMedia,
-    config: &serde_json::Value) -> Result<cuteafd_loader::families::qwen4::RopePositions> {
-    use cuteafd_loader::families::qwen4::{ImageSpan, RopePositions};
+    config: &serde_json::Value) -> Result<cuteafd_loader_qwen4::families::qwen4::RopePositions> {
+    use cuteafd_loader_qwen4::{families::qwen4::ImageSpan, families::qwen4::RopePositions};
     anyhow::ensure!(media.spans().len() == job.media.len(), "Qwen rotary span count differs");
     let images = media.spans().iter().zip(&job.media).map(|(span, image)| ImageSpan {
         start: span.start, grid: [image.grid.t as usize, image.grid.h as usize, image.grid.w as usize],
@@ -357,9 +358,9 @@ fn sha256_file(path: &std::path::Path) -> Result<String> {
 
 fn snapshot_identity_for_arch(
     snapshot: &std::path::Path,
-    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture,
+    arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture,
 ) -> Result<serde_json::Value> {
-    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
     use sha2::{Digest, Sha256};
     let revision = snapshot.file_name().and_then(|s| s.to_str()).context("snapshot revision")?;
     match arch {
@@ -412,7 +413,7 @@ fn snapshot_identity_for_arch(
 
 #[cfg(test)]
 fn snapshot_identity(snapshot: &std::path::Path) -> Result<serde_json::Value> {
-    snapshot_identity_for_arch(snapshot, cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext)
+    snapshot_identity_for_arch(snapshot, cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext)
 }
 
 fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
@@ -453,13 +454,13 @@ fn feature_payload(path: &std::path::Path, bytes: usize, sha256: &str, cached: O
 /// generation remains native. Separate cache identities cannot warm native images.
 pub(super) fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
     cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &std::path::Path,
-    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture) -> Result<()> {
+    arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture) -> Result<()> {
     let Some(probe) = prompt.job.probe.as_ref().filter(|p| p.spec.score_from.is_some() && !p.spec.media.is_empty()) else {
         return Ok(());
     };
     let Some(root) = std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR") else { return Ok(()); };
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation, "feature probes require explicit cold/no_speculation");
-    probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Qwen.token_geometry())?;
+    probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Qwen.token_geometry())?;
     apply_probe_features_for_arch(
         prompt, media, cache, &std::path::PathBuf::from(root),
         &snapshot_identity_for_arch(snapshot, arch)?, arch,
@@ -471,14 +472,14 @@ fn apply_probe_features(prompt: &Prompt, media: &mut RequestMedia,
     cache: &mut cuteafd_engine::media::EmbeddingCache, root: &std::path::Path, identity: &serde_json::Value) -> Result<()> {
     apply_probe_features_for_arch(
         prompt, media, cache, root, identity,
-        cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext,
+        cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext,
     )
 }
 
 fn apply_probe_features_for_arch(prompt: &Prompt, media: &mut RequestMedia,
     cache: &mut cuteafd_engine::media::EmbeddingCache, root: &std::path::Path, identity: &serde_json::Value,
-    arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture) -> Result<()> {
-    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture) -> Result<()> {
+    use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
     use sha2::{Digest, Sha256};
     let probe = prompt.job.probe.as_ref().context("features require a probe")?;
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation && probe.spec.score_from.is_some()
@@ -506,7 +507,7 @@ fn apply_probe_features_for_arch(prompt: &Prompt, media: &mut RequestMedia,
         let bytes = span.len.checked_mul(media.row_bytes()).context("feature byte extent")?;
         let mut hash = Sha256::new();
         hash.update(b"cuteafd.probe.feature_override/1\0"); hash.update(span.key.as_bytes()); hash.update(&raw);
-        let override_key = cuteafd_loader::media::ImageKey(hash.finalize().into());
+        let override_key = cuteafd_loader_io::media::ImageKey(hash.finalize().into());
         let image = prompt.job.media.iter().find(|i| key_hex(i.key) == span.key).context("feature span has no prepared image")?;
         // Admission precedes payload allocation, including on a warm override-cache hit.
         let pin = cache.reserve(override_key, bytes)?;
@@ -528,7 +529,7 @@ fn key_hex(key: impl Into<cuteafd_core::MediaKey>) -> String {
 mod tests {
     use super::*;
     use cuteafd_core::TargetSamplingParams;
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
 
     #[test]
     fn cache_capacity_warns_without_rejecting_tiny_g7_quota() {
@@ -596,7 +597,7 @@ mod tests {
             "vision_start_token_id": 4, "vision_end_token_id": 6})
     }
     fn image() -> Arc<PreparedImage> {
-        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
+        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
             rgb8: Arc::from(vec![0; 4 * 4 * 768]), pixels:cuteafd_core::media::ImagePixels::full(64,64), tokens: 4 })
     }
     fn feature_request() -> (Prompt, RequestMedia, serde_json::Value) {
@@ -746,7 +747,7 @@ mod tests {
     fn ordinary_and_generation_requests_never_consult_feature_files() {
         let (mut prompt, mut media, _) = feature_request(); prompt.job.probe = None;
         let mut cache = cuteafd_engine::media::EmbeddingCache::new(16);
-        let arch = cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext;
+        let arch = cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext;
         probe_features(&prompt, &mut media, &mut cache, std::path::Path::new("/does/not/exist"), arch).unwrap();
         let (mut prompt, mut media, _) = feature_request();
         let mut spec = prompt.job.probe.as_ref().unwrap().spec.clone(); spec.score_from = None;
@@ -757,7 +758,7 @@ mod tests {
 
     #[test]
     fn moe_snapshot_identity_uses_native_tiktoken_and_processor_files_not_tokenizer_json() {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
         use sha2::{Digest, Sha256};
         let root = tempfile::tempdir().unwrap();
         let files = [
@@ -817,7 +818,7 @@ mod tests {
     #[test]
     fn remote_peer_ranks_and_local_rtx_gpu_match_planner_policy() {
         use clap::Parser;
-        use cuteafd_loader::plan::encoder::EncoderKind;
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         assert_eq!(cuda_arch_sm(cuteafd_core::NodeRole::Expert.expected_cuda_arch()).unwrap(), 121);
         assert_eq!(local_vision_gpu(MediaMode::Auto, 0, None).unwrap(), 0);
         assert_eq!(local_vision_gpu(MediaMode::Auto, 0, Some(1)).unwrap(), 1);
@@ -851,7 +852,7 @@ mod tests {
     }
     #[test]
     fn off_vision_never_opens_config_or_tower_payloads() {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
         assert!(vision_config(MediaMode::Off, std::path::Path::new("/does/not/exist")).unwrap().is_none());
         assert!(vision_config(MediaMode::Rtx(None), std::path::Path::new("/does/not/exist")).is_err());
         assert!(
@@ -863,7 +864,7 @@ mod tests {
 
     #[test]
     fn validated_tower_spec_checks_arch_width_and_reports_expected_width() {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+        use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
         use std::io::Write;
 
         let dir = tempfile::tempdir().unwrap();
@@ -939,7 +940,7 @@ mod tests {
     #[test]
     #[ignore = "CPU only, requires both Qwen FP8 snapshots and a vision-enabled native library"]
     fn installed_qwen_towers_match_planner_and_native_ledger() -> Result<()> {
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
+        use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture::FlashNext, families::qwen4::config::Qwen4Architecture::Moe};
         let library = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
         for (arch, key) in [(FlashNext, "CUTEAFD_QWEN4_FLASH_TEST_SNAPSHOT"), (Moe, "CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")] {
             let root = std::path::PathBuf::from(std::env::var(key)?);

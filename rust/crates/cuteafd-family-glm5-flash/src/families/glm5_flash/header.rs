@@ -1,7 +1,7 @@
 //! Header-only admission for the KDA programs' checkpoint weight inputs.
 use cuteafd_core::DType;
-use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
 #[derive(Debug, thiserror::Error)]
 pub enum KdaInputError {
@@ -62,7 +62,7 @@ pub fn check_kda_inputs(
         cfg.kda_heads * cfg.kda_head_dim,
         cfg.kda_head_dim,
     );
-    let core = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, checkpoint)
+    let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, checkpoint)
         .map_err(|e| KdaInputError::Native(format!("{e:#}")))?;
     for layer in active {
         for (suffix, shape) in [
@@ -118,7 +118,8 @@ pub fn check_kda_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{plan::checkpoint::CheckpointTensor, SafetensorsTensorMetadata};
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
 
     fn fixture() -> (Checkpoint, GlmNextConfig) {
         let cfg = GlmNextConfig {
@@ -226,11 +227,11 @@ mod tests {
     fn mixed_kda_accepts_stored_native_fp8_and_checks_scale_bytes() {
         let (mut checkpoint, cfg) = fixture();
         let root = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_mc_snapshot(root.path(),
-            &cuteafd_loader::plan::testing::glm5_flash_config(2), &[],
+        cuteafd_loader_placement::plan::testing::write_mc_snapshot(root.path(),
+            &cuteafd_loader_placement::plan::testing::glm5_flash_config(2), &[],
             &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]));
-        checkpoint.view = Some(cuteafd_loader::plan::checkpoint::CheckpointView::select(root.path(),
-            cuteafd_loader::plan::checkpoint::CoreView::K6Compact).unwrap());
+        checkpoint.view = Some(cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(root.path(),
+            cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact).unwrap());
         for leaf in ["q_proj", "k_proj", "v_proj"] {
             let stem = format!("model.language_model.layers.0.self_attn.{leaf}");
             let at = checkpoint.tensors.iter().position(|t| t.meta.name == format!("{stem}.weight")).unwrap();

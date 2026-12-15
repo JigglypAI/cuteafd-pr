@@ -233,7 +233,7 @@ pub(super) fn event(event: &AllocationEvent) -> Value {
 
 pub(super) fn census(census: &crate::shared::memory::receipts::Census,
     records: &[AllocationRecord], devices: &[i32]) -> Result<Value> {
-    use cuteafd_loader::placement::planner::{Device, Domain};
+    use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Domain};
     let mut owners = BTreeMap::new();
     for receipt in census.receipts.iter().filter(|r| r.allocation.view.is_none()) {
         let a = &receipt.allocation;
@@ -327,7 +327,7 @@ mod tests {
     fn exact_native_coverage_rejects_equal_total_with_wrong_identity() -> Result<()> {
         use crate::shared::memory::receipts::Census;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Allocation, Lifetime, Location, Receipt};
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location, placement::planner::Receipt};
         let native = AllocationRecord { address: 0x123000, bytes: 512, endpoint: None,
             key: cuteafd_ffi::memory_ledger::Key { tag: crate::shared::memory::TEST, space: Space::Device, device: 7, scope: "test",
                 owner: None, tensor: None, format: None } };
@@ -349,16 +349,14 @@ mod tests {
         use crate::shared::{memory::{device::Device, receipts::{Census, Inventory},
             weight_arena::DeviceWeightArena}, token_io::{EmbedPlacement, EmbedSource, TokenEmbedding}};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::{placement::{Baseline, GpuBudget, Inventory as PlacementInventory,
-            planner::{Context as ServingContext, CoordinatorDevices, Lifetime}},
-            plan::{checkpoint::Checkpoint, families::step5::admission::{self, HostInputs, MarkRule, RuntimeInputs}},
-            serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_placement::{placement::Baseline, placement::GpuBudget, placement::Inventory as PlacementInventory, placement::planner::Context as ServingContext, placement::planner::CoordinatorDevices, placement::planner::Lifetime, plan::checkpoint::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_step5::{plan::families::step5::admission, plan::families::step5::admission::HostInputs, plan::families::step5::admission::MarkRule, plan::families::step5::admission::RuntimeInputs};
         let root = tempfile::tempdir()?;
         let snapshot = root.path().join("snapshot");
-        cuteafd_loader::plan::testing::write_step5_exl3_snapshot(&snapshot);
+        cuteafd_loader_placement::plan::testing::write_step5_exl3_snapshot(&snapshot);
         let checkpoint = Checkpoint::open(&snapshot)?;
-        let inputs = RuntimeInputs { decode: cuteafd_loader::plan::families::step5::decode::DecodeShape::for_rows(64)?, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false,
-            bf16_target_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
+        let inputs = RuntimeInputs { decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape::for_rows(64)?, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false,
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             host: HostInputs::default(), resident_weight_limit: None,
             spark_reply_formats: Default::default(),
             full_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(), kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),

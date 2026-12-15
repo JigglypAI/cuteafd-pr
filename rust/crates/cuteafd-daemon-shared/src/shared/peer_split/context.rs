@@ -48,7 +48,7 @@ use crate::shared::memory::DeviceAllocation;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::peer_exchange::PeerPlane;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::placement::{ContextBuffers, ContextExchangeLayout, CONTEXT_EXCHANGES};
+use cuteafd_loader_placement::{placement::ContextBuffers, placement::ContextExchangeLayout, placement::CONTEXT_EXCHANGES};
 use std::ffi::c_void;
 use crate::shared::memory::Tag;
 

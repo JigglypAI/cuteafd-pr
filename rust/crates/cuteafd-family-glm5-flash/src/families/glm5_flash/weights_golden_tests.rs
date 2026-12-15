@@ -8,7 +8,7 @@ use super::*;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use sha2::{Digest, Sha256};
 
-fn arenas<'a>(library: &'a NativeLibrary, layouts: Vec<cuteafd_loader::serving_capacity::WeightArenaLayout>)
+fn arenas<'a>(library: &'a NativeLibrary, layouts: Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>)
     -> Result<std::rc::Rc<std::collections::BTreeMap<i32, DeviceWeightArena<'a>>>> {
     Ok(std::rc::Rc::new(layouts.into_iter().enumerate().map(|(rank, layout)| {
         Ok((rank as i32, DeviceWeightArena::new(Device { library, id: rank as i32 }, layout, crate::shared::memory::TEST_ARENA)?))
@@ -18,11 +18,11 @@ fn arenas<'a>(library: &'a NativeLibrary, layouts: Vec<cuteafd_loader::serving_c
 fn target_arenas<'a>(loader: &GlmfLoader<'a>, cfg: &GlmNextConfig, selected: &[usize])
     -> Result<std::rc::Rc<std::collections::BTreeMap<i32, DeviceWeightArena<'a>>>> {
     let ranks = 1 + loader.peers.len();
-    let layouts = cuteafd_loader::families::glm5_flash::weight_layout::target(loader.checkpoint, cfg, &vec![LayerMode::HeadSplit; cfg.layers], ranks,
+    let layouts = cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout::target(loader.checkpoint, cfg, &vec![LayerMode::HeadSplit; cfg.layers], ranks,
         loader.kda_fp8 != crate::families::glm5_flash::fp8::KdaFp8::Off, loader.kda_output_shard, if loader.packed_head { crate::families::glm5_flash::head::GlmfHeadFormat::Packed } else if loader.fp8_head { crate::families::glm5_flash::head::GlmfHeadFormat::Fp8 } else { crate::families::glm5_flash::head::GlmfHeadFormat::Bf16 }, None)?;
     let prefixes = selected.iter().map(|layer| format!("{PREFIX}layers.{layer}.")).collect::<Vec<_>>();
     arenas(loader.library, layouts.into_iter().map(|layout| {
-        cuteafd_loader::serving_capacity::WeightArenaLayout::new(layout.id(), layout.views().iter()
+        cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(layout.id(), layout.views().iter()
             .filter(|(name, _)| !name.starts_with(&format!("{PREFIX}layers.")) || prefixes.iter().any(|p| name.starts_with(p)))
             .map(|(name, view)| (name.clone(), view.bytes())))
     }).collect::<Result<_>>()?)
@@ -30,7 +30,7 @@ fn target_arenas<'a>(loader: &GlmfLoader<'a>, cfg: &GlmNextConfig, selected: &[u
 
 #[test]
 fn packed_head_push_delivers_one_transient_source_before_arena_pack() -> Result<()> {
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -41,7 +41,7 @@ fn packed_head_push_delivers_one_transient_source_before_arena_pack() -> Result<
     let checkpoint = Checkpoint::open(root.path())?;
     let layout = cuteafd_core::packed_head::PackedHeadLayout::new(vocab, hidden)?;
     let arena = DeviceWeightArena::new(Device { library: &library, id: 0 },
-        cuteafd_loader::serving_capacity::WeightArenaLayout::new("push/head", [("packed12".into(), layout.total_bytes())])?,
+        cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("push/head", [("packed12".into(), layout.total_bytes())])?,
         ArenaTag::weights("glmf/target"))?;
     let load = std::rc::Rc::new(DenseLoad::push(&library));
     let loader = GlmfLoader { arenas: std::rc::Rc::new([(0, arena)].into_iter().collect()),
@@ -86,7 +86,7 @@ fn packed_head_push_delivers_one_transient_source_before_arena_pack() -> Result<
 
 #[test]
 fn mixed_fp8_push_matches_host_bytes_on_each_rank_and_split() -> Result<()> {
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -117,7 +117,7 @@ fn mixed_fp8_push_matches_host_bytes_on_each_rank_and_split() -> Result<()> {
         for split in [None, Some((Axis::Rows, 2))] {
             let rows = if split.is_some() { 256 } else { 512 };
             let make = |dense| -> Result<_> {
-                let layouts = (0..2).map(|rank| cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+                let layouts = (0..2).map(|rank| cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
                     format!("glmf/mixed/{rank}"), [(format!("{}.payload", joined(&names)), rows * 256),
                         (format!("{}.scales", joined(&names)), (rows / 128 * 2 * 4).max(256))])).collect::<Result<Vec<_>>>()?;
                 Ok(GlmfLoader { arenas: arenas(&library, layouts)?, library: &library, checkpoint: &checkpoint,
@@ -161,14 +161,14 @@ fn mixed_fp8_push_matches_host_bytes_on_each_rank_and_split() -> Result<()> {
 
 #[test]
 fn nvfp4_dense_push_matches_mount_operands_and_checks_fc1_scales() -> Result<()> {
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 1 << 30)?; }
     fixture.immediate_copies(&library)?;
     let root = tempfile::tempdir_in(fixture.directory())?;
-    let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(1))?;
+    let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(1))?;
     cfg.hidden = 128;
     cfg.dense_intermediate = 256;
     let mlp = "model.layers.0.mlp";
@@ -193,7 +193,7 @@ fn nvfp4_dense_push_matches_mount_operands_and_checks_fc1_scales() -> Result<()>
             .write_all_at(&bytes, tensor.meta.byte_offset)?;
     }
     let make = |dense| -> Result<_> {
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("glmf/nvfp4", views.clone())?;
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("glmf/nvfp4", views.clone())?;
         Ok(GlmfLoader { arenas: arenas(&library, vec![layout])?, library: &library,
             checkpoint: &checkpoint, stream: std::ptr::null_mut(),
             kda_fp8: crate::families::glm5_flash::fp8::KdaFp8::Off, kda_output_shard: false,
@@ -250,8 +250,8 @@ fn nvfp4_dense_push_matches_mount_operands_and_checks_fc1_scales() -> Result<()>
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
-    use cuteafd_loader::{formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook,
-        trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}}, plan::testing::{t, write_snapshot}};
+    use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+    use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::CoreWeightLayout, plan::testing::t, plan::testing::write_snapshot};
     use crate::shared::{checkpoint_read::read_tensor, dense_trellis,
         experts::rtx::dense::{Job, Records, STEP_BYTES}, memory::device::Device};
     use std::os::unix::fs::FileExt;
@@ -287,7 +287,7 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
             let load = std::rc::Rc::new(DenseLoad::push(&library));
             let layouts = (0..ranks).map(|rank| {
                 let layout = CoreWeightLayout::new(&projection, side, rank, ranks)?;
-                cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("fixture/{rank}"), layout.arena_tensors(&layout.stem)?)
+                cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("fixture/{rank}"), layout.arena_tensors(&layout.stem)?)
             }).collect::<Result<Vec<_>>>()?;
             let pushed_loader = GlmfLoader { arenas: arenas(&library, layouts)?, dense: load.clone(), ..loader.clone() };
             let mut actual = Vec::new();
@@ -342,7 +342,7 @@ fn installed_head_split_operands_match_the_host_quantize_golden() -> Result<()> 
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 256 << 30)?; }
-    let checkpoint = Checkpoint::coordinator(&snapshot, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_glm5_flash::FAMILIES, &snapshot, false, false)?;
     let cfg = GlmNextConfig::read(&snapshot)?;
     let kda = (0..cfg.layers).find(|&l| cfg.attention[l] == GlmNextAttention::Kda).context("no KDA layer")?;
     let mla = (0..cfg.layers).find(|&l| cfg.attention[l] == GlmNextAttention::Mla && !cfg.dense[l]).context("no MLA layer")?;
@@ -409,7 +409,7 @@ fn installed_pushed_operands_match_the_mount_golden() -> Result<()> {
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 256 << 30)?; }
-    let checkpoint = Checkpoint::coordinator(&snapshot, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_glm5_flash::FAMILIES, &snapshot, false, false)?;
     let cfg = GlmNextConfig::read(&snapshot)?;
     let kda = (0..cfg.layers).find(|&l| cfg.attention[l] == GlmNextAttention::Kda).context("no KDA layer")?;
     let mla = (0..cfg.layers).find(|&l| cfg.attention[l] == GlmNextAttention::Mla && !cfg.dense[l]).context("no MLA layer")?;
@@ -441,9 +441,9 @@ fn installed_pushed_operands_match_the_mount_golden() -> Result<()> {
         let head = (gpus == 2 && !oshard).then(|| loader.fp8(&["lm_head.weight".to_string()],
             crate::families::glm5_flash::fp8::Layout::Row128)).transpose()?;
         let physical = (0..gpus as i32).collect::<Vec<_>>();
-        let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "fixture",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Weights, "target weights");
         for (prefix, share) in &operands { share.inventory(&mut inventory, prefix)?; }
         if let Some((values, scales)) = &head {
@@ -452,7 +452,7 @@ fn installed_pushed_operands_match_the_mount_golden() -> Result<()> {
         }
         let mut census = crate::shared::memory::receipts::Census::default();
         census.owners(inventory.receipts);
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         let roots = census.receipts.iter().filter(|receipt| receipt.allocation.view.is_none()).collect::<Vec<_>>();
         assert_eq!(roots.len(), gpus);
         assert_eq!(roots.iter().map(|receipt| receipt.allocation.bytes).sum::<u64>(),

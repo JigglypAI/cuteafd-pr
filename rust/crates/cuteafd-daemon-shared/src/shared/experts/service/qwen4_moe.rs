@@ -7,15 +7,12 @@ use crate::shared::experts::execution::waves::{Arrival, Bypass, Wave, WaveStagin
 use crate::shared::experts::qwen4_moe::{ExpertSlot, Registry, ResidentExperts, SlotPlanes};
 use crate::shared::memory::{device::{Allocation, Device, Event}, receipts::Inventory, LoadStream, Tag};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer};
-use cuteafd_loader::placement::families::qwen4::moe_experts::{
-    mount::{ExpertSources, SOURCE_STAGING_BYTES, UNIT_STAGING_BYTES},
-    ExpertArena, ExpertHome,
-};
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::mount::ExpertSources, placement::families::qwen4::moe_experts::mount::SOURCE_STAGING_BYTES, placement::families::qwen4::moe_experts::mount::UNIT_STAGING_BYTES, placement::families::qwen4::moe_experts::ExpertArena, placement::families::qwen4::moe_experts::ExpertHome};
 use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2ResponseRef, ExpertV2Dtype,
     EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN};
 
 /// Rows one linked Qwen4 MoE program launch accepts at most.
-pub(super) const LAUNCH_ROWS: usize = cuteafd_loader::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
+pub(super) const LAUNCH_ROWS: usize = cuteafd_loader_placement::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
 // The worker and the arena reject any geometry outside this linked program.
 #[cfg(test)]
 const GEOMETRY: cuteafd_core::ExpertGeometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
@@ -26,19 +23,19 @@ const ROW_BYTES: usize = GEOMETRY.row_bytes() as usize;
 /// when `buffered_units > 1` and the merged segment fits in the bound program
 /// capacity; otherwise per-slot copy-stream staging across all `buffered_units`.
 pub(super) fn wave_max_units(extent: cuteafd_core::OwnerExtent) -> u32 {
-    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_max_units(extent)
+    cuteafd_loader_placement::serving_capacity::spark_waves::qwen4_moe_wave_max_units(extent)
 }
 
 /// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
 pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_core::ExpertGeometry)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
-    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_layout(extent, geometry)
+    cuteafd_loader_placement::serving_capacity::spark_waves::qwen4_moe_wave_layout(extent, geometry)
 }
 
 /// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`),
 /// allocated only when a merged wave fits inside the bound program launch capacity.
 pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent, geometry: cuteafd_core::ExpertGeometry) -> Result<usize> {
-    Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent, geometry)?)?)
+    Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent, geometry)?)?)
 }
 
 /// The program capacity one execution owner binds: its own compiled export, at most one
@@ -182,7 +179,7 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
     let Some(((pushed, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let pushed = RankPlan::new(&sources.inventory().geometry, layers, config.world, config.rank)?;
         let checked = pushed.checked(sources, root, config.world, config.rank)?;
-        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "Qwen4 MoE push source is not a SparkNest shard");
         let headroom = spark_runtime_headroom(config, plan.geometry(), pushed.layout.bytes())?;
         // Delivery validates nothing on the host: the lookups are generated, not received.
@@ -200,9 +197,9 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
 
 #[allow(clippy::too_many_arguments)]
 fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qwen4moe::RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: &[usize],
-    rank_id: usize, stream: &mut std::net::TcpStream, credentials: cuteafd_loader::push_load::Credentials) -> Result<Option<ResidentExperts<'a, 'a>>> {
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: &[usize],
+    rank_id: usize, stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials) -> Result<Option<ResidentExperts<'a, 'a>>> {
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     use crate::shared::memory::{push_consumer, weight_arena::{ExpectedCoverage, LoadingArena}, HostAllocation};
     use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     use cuteafd_transport::worker_selection::push;
@@ -215,7 +212,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
             cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-qwen4moe-push"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let window = device.run(|| HostAllocation::new(library, lookup_bytes(&plan.arena), Tag::staging("qwen4moe/push/first_unit")))?;
-        let rank = cuteafd_loader::push_load::PushClient::default().join(cuteafd_loader::push_load::JoinArgs {
+        let rank = cuteafd_loader_placement::push_load::PushClient::default().join(cuteafd_loader_placement::push_load::JoinArgs {
             group, token, rank: member, ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, window, rank))
@@ -273,8 +270,8 @@ impl<'a> Qwen4MoeWeights<'a> {
     pub(super) fn loaded_residency(&self, library: &NativeLibrary) -> Result<(u64, Vec<cuteafd_core::RoutedSparkSlice>)> {
         let physical = [library.cuda_get_device()?];
         let mut inventory = Inventory::new(
-            cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Experts, "expert weights");
         self.resident.inventory(&mut inventory)?;
         let bytes = crate::shared::experts::weight_layout::backing_bytes(&inventory.receipts)?;
@@ -763,7 +760,7 @@ mod tests {
             // `ExpertSlot::received(&[resident], 64)` allocates exactly these planes.
             let retained = SlotPlanes::received(scratch[&rows], rows)?.bytes()?;
             assert_eq!(admitted, retained);
-            assert_eq!(retained, 2_572_880 + cuteafd_loader::placement::families::qwen4::moe_experts::mount::wire_route_bytes(64)?);
+            assert_eq!(retained, 2_572_880 + cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::wire_route_bytes(64)?);
             let leaked = SlotPlanes::received(scratch[&(unit as usize)], unit as usize)?.bytes()? - retained;
             assert!(leaked > 70 << 20, "the prior binding retained {leaked} more bytes");
         }

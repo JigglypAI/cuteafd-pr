@@ -15,15 +15,9 @@ use cuteafd_api::openai::{chat::lfm3::Lfm3Encoding, ModelEncoding, ModelProfile,
 use cuteafd_core::{GqaKvFormat, KvPrecision};
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    families::lfm3::cache::KvFormats,
-    placement::{
-        families::lfm3 as lfm3_placement,
-        planner::{self as p, Context as ContextLimit},
-    },
-    plan::{families::lfm3::LFM3, Checkpoint, Family},
-    serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides, PrefillPlan},
-};
+use cuteafd_loader_lfm3::{families::lfm3::cache::KvFormats, placement::families::lfm3 as lfm3_placement, plan::families::lfm3::LFM3};
+use cuteafd_loader_placement::{placement::planner as p, placement::planner::Context as ContextLimit, plan::Checkpoint, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillError, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
+use cuteafd_loader_plan::plan::Family;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -65,8 +59,8 @@ pub struct Args {
     prefill_waves: Option<u8>,
     #[arg(long, value_enum, default_value = "unrestricted")]
     prefill_packing: crate::shared::prefill_packing::PackingMode,
-    #[arg(long, default_value_t = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)]
-    decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long, default_value_t = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO)]
+    decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Bounded rank-local decode/verify CUDA graph replay; false runs eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     decode_graphs: bool,
@@ -122,9 +116,9 @@ impl Args {
     }
 
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
-        Ok(cuteafd_loader::plan::decode_rows::resolve(
+        Ok(cuteafd_loader_plan::plan::decode_rows::resolve(
             &LFM3,
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: self.max_sequences as u64,
                 decode_lanes: 1,
@@ -158,7 +152,7 @@ impl Args {
             devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1]),
             "LFM3 needs distinct non-negative RTX ranks"
         );
-        let requested_attention = cuteafd_loader::placement::attention::parse(&self.attention_placement)
+        let requested_attention = cuteafd_loader_placement::placement::attention::parse(&self.attention_placement)
             .map_err(anyhow::Error::msg)?;
         let placement = lfm3_placement::EXECUTOR.check_attention(
             requested_attention,
@@ -166,7 +160,7 @@ impl Args {
             devices.len() == 2,
         )?;
         let attention_label = match placement {
-            cuteafd_loader::placement::AttentionPlacement::Heads => "heads",
+            cuteafd_loader_placement::placement::AttentionPlacement::Heads => "heads",
             other => anyhow::bail!("unexpected LFM3 attention placement: {other}"),
         };
         cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
@@ -199,7 +193,7 @@ fn publish_provenance(
     args: &Args,
     runtime: &RuntimeInventory,
     admitted: &admission::Admitted,
-    graph_policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     formats: KvFormats,
     prefill: PrefillPlan,
     decode_rows: usize,
@@ -384,7 +378,8 @@ pub async fn run(mut args: Args) -> Result<()> {
                 ceiling as u64,
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
-            use cuteafd_loader::serving_capacity::{lfm3_graphs, peer_graph_host_hooks};
+            use cuteafd_loader_lfm3::serving_capacity::lfm3_graphs;
+            use cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks;
             let launch = lfm3_graphs::Launch {
                 requested: boot.decode_graph_buckets.into(),
                 decode_graphs: boot.decode_graphs,
@@ -463,7 +458,7 @@ pub async fn run(mut args: Args) -> Result<()> {
                     if devices.len() == 2 {
                         library.peer_exchange_initialize()?;
                         library.peer_abort_initialize()?;
-                        if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+                        if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                             library.peer_diagnostic_initialize()?;
                         }
                     }
@@ -502,7 +497,7 @@ pub async fn run(mut args: Args) -> Result<()> {
             })?;
             let live = selected.live();
             let graph_policy = selected.reserves;
-            cuteafd_loader::placement::reserve::log_plan(&admitted.plan, "lfm3");
+            cuteafd_loader_placement::placement::reserve::log_plan(&admitted.plan, "lfm3");
             publish_provenance(
                 &boot,
                 &pre,
@@ -664,7 +659,7 @@ pub async fn run(mut args: Args) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use cuteafd_loader::plan::family::RuntimeStatus;
+    use cuteafd_loader_plan::plan::family::RuntimeStatus;
 
     #[test]
     fn serve_lfm3_defaults_resolve_cpu_settings_and_console_layout() -> Result<()> {
@@ -770,8 +765,8 @@ mod tests {
     fn runtime_inventory_reconciles_every_engine_owner_against_admission() -> Result<()> {
         use crate::shared::memory::{device::WeightArenaBacking, receipts::Inventory, MemoryKind};
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::families::lfm3::{reduce_receive_sizes, workspace::workspace_id};
-        use cuteafd_loader::placement::families::lfm3::full_kv_backing;
+        use cuteafd_loader_lfm3::{families::lfm3::reduce_receive_sizes, families::lfm3::workspace::workspace_id};
+        use cuteafd_loader_lfm3::placement::families::lfm3::full_kv_backing;
         let gpu = p::Location::coordinator;
         let owner = |id: &str, location, bytes| {
             p::Allocation::buffer(id, location, bytes, p::Lifetime::RESIDENT, Category::Workspace, "test")
@@ -802,7 +797,7 @@ mod tests {
         }
         planned.push(owner("lfm3.r0.f32-logits", gpu(0), 64 * 128_000 * 4));
         // Two gathered planes: a full TP2 step alternates them with its parity.
-        let gathered = cuteafd_loader::families::lfm3::gathered_logit_bytes(64, 128_000).unwrap() as u64;
+        let gathered = cuteafd_loader_lfm3::families::lfm3::gathered_logit_bytes(64, 128_000).unwrap() as u64;
         assert_eq!(gathered, 2 * 64 * 128_000 * 2);
         planned.push(owner("lfm3.r0.gathered-logits", gpu(0), gathered));
         planned.push(owner("selector.device", gpu(0), 4096));

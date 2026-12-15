@@ -19,12 +19,9 @@ use cuteafd_api::openai::NativeRequest;
 use cuteafd_core::{memory_policy::MemoryPolicy, prefix::{mark_slots_with_host, HostCacheGeometry}, spark_reply,
     ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    families::ling3::{cache::{self, KdaLayout}, Ling3Config},
-    placement::{self, families::ling3 as recipe, graph_reserve, planner as p, OnboardSetting, SparkWorkingSet},
-    plan::{families::ling3 as plan, PlanInput},
-    OfficialV41Catalog,
-};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::Ling3Config, placement::families::ling3 as recipe, plan::families::ling3 as plan};
+use cuteafd_loader_placement::{placement, placement::graph_reserve, placement::planner as p, placement::OnboardSetting, placement::SparkWorkingSet, OfficialV41Catalog};
+use cuteafd_loader_plan::plan::PlanInput;
 use cuteafd_transport::{expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     worker_selection::ModelAdmission, ExpertV2Dtype, SparkSessionShape, TcpTransportConfig};
 use std::{collections::BTreeSet, rc::Rc, sync::{Arc, Mutex}};
@@ -124,7 +121,7 @@ fn settings(args: &ServeArgs, resolved: &Resolved, prefix: PrefixOwners) -> reci
         prefill: p::PrefillShape { rows: resolved.prefill.unit_rows, waves: resolved.prefill.waves },
         record: resolved.record, state: resolved.kda_state, onboard: p::Pin::Exact(0), mtp: false, vision: false,
         graphs: resolved.decode_graphs, host_prefix: prefix.host, replies: spark_reply::requested(),
-        weight_limit: None, peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
+        weight_limit: None, peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     }
 }
 
@@ -234,9 +231,9 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         library.v41_compact_reducer()?.require_plane_reduction(u32::try_from(peers.len())?)
     })?;
 
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let settings = settings(args, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?);
-    let spark_bytes = cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
+    let spark_bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
         &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
     ensure!(spark_bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", spark_bytes.len(), peers.len());
     let (solved, placed) = place(cfg, input, &settings, peers.len(),
@@ -437,7 +434,7 @@ mod tests {
     fn installed_k4_ready_without_graph_headroom() -> Result<()> {
         use crate::shared::memory_report::ready::check_sample_bounds;
         let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").context("CUTEAFD_LING3_K4_SNAPSHOT")?;
-        let input = PlanInput::open(std::path::Path::new(&snapshot))?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(std::path::Path::new(&snapshot), cuteafd_loader_ling3::FAMILIES)?;
         let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
         let sample = cuteafd_core::RuntimeSample { total_bytes: 101_973_491_712, free_bytes: 101_298_995_200,
             context_bytes: 674_496_512, module_bytes: 88_080_384, ..rtx6000() };
@@ -471,7 +468,7 @@ mod tests {
     #[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT, the installed Ling-3.2-flash-EXL3-K4 package"]
     fn installed_k4_package_places_on_one_rtx_and_four_sparks() -> Result<()> {
         let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").context("CUTEAFD_LING3_K4_SNAPSHOT")?;
-        let input = PlanInput::open(std::path::Path::new(&snapshot))?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(std::path::Path::new(&snapshot), cuteafd_loader_ling3::FAMILIES)?;
         let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
         let catalog = input.expert_catalog()?;
         assert!(catalog.exl3().is_some_and(|manifest| manifest.ling3().is_some()));
@@ -490,7 +487,7 @@ mod tests {
         assert_eq!(admission.assignments_for_test().len(), 4);
         for assignment in admission.assignments_for_test() {
             let worker = layers.iter().map(|&layer| Ok(manifest.resident_arena_bytes(
-                cuteafd_loader::V41Exl3Layer::Backbone(layer), 4, assignment.rank as usize, true)?))
+                cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), 4, assignment.rank as usize, true)?))
                 .sum::<Result<u64>>()?;
             assert_eq!((assignment.slices.len(), assignment.resident_bytes), (68, worker), "rank {}", assignment.rank);
             assert!(worker < 100 * GIB, "rank {} holds {worker} bytes", assignment.rank);
@@ -507,7 +504,7 @@ mod tests {
             let id = format!("ling3.spark{}.experts.0", assignment.rank);
             let charged = solved.facts.allocations.iter().find(|a| a.id == id).context("missing expert arena")?;
             assert_eq!(charged.bytes, assignment.resident_bytes);
-            assert_eq!(*owner, cuteafd_loader::families::ling3::workspace::spark_k4_workspace(
+            assert_eq!(*owner, cuteafd_loader_ling3::families::ling3::workspace::spark_k4_workspace(
                 &banks[assignment.rank as usize], &admission.selection_for_test().model().unwrap().executions)?);
         }
         admission.with_execution_owners(owners)?;

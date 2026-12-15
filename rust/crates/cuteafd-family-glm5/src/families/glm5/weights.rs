@@ -18,27 +18,27 @@
 //! `w_ik` (`wk` FP8 dequantized on the GPU with its scales, `weights_proj` BF16).
 use crate::shared::memory::{DeviceAllocation, Tag, device::Device};
 use crate::shared::dense_trellis::{CoreWeightLayout, CoreWeights};
-use cuteafd_loader::families::glm5::core::CoreInventory;
-use cuteafd_loader::families::glm5::names::Operand as Op;
+use cuteafd_loader_glm5::families::glm5::core::CoreInventory;
+use cuteafd_loader_glm5::families::glm5::names::Operand as Op;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::glm5::{GlmDsaConfig, GlmIndexer};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_glm5::{families::glm5::GlmDsaConfig, families::glm5::GlmIndexer};
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::unix::fs::FileExt;
 use crate::shared::peer_split::{slice_2d, Axis};
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Step};
 use crate::shared::prefix::view;
-use cuteafd_loader::placement::families::glm5::weights::{dequant_window, kv_b_window};
+use cuteafd_loader_glm5::{placement::families::glm5::weights::dequant_window, placement::families::glm5::weights::kv_b_window};
 use super::landing::{self, Land};
 use cuteafd_core::memory_layout::ArenaTag;
 
 pub struct GlmLayer<'a> {
     pub dense: bool,
     pub full_indexer: bool,
-    pub mlp_numerics: cuteafd_loader::plan::checkpoint::ModuleNumerics,
+    pub mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics,
     /// Dense/shared FFNs cover this GPU's intermediate slice (`glm2` programs).
     pub split: bool,
     /// q_b, kv_b and o_proj cover this GPU's heads, producing a partial sum.
@@ -51,7 +51,7 @@ pub struct GlmLayer<'a> {
     /// The EXLR8 checkpoint's own dense operands (`requests::key`), when
     /// the layer runs natively; empty on the official path.
     pub native: HashMap<String, DeviceAllocation<'a>>,
-    pub native_projections: HashMap<&'static str, cuteafd_loader::plan::exlr8::dense::requests::NativeProjection>,
+    pub native_projections: HashMap<&'static str, cuteafd_loader_placement::plan::exlr8::dense::requests::NativeProjection>,
     /// Standard HF K6 payload/vector owners, separate from EXLR8 encodings.
     pub core: std::collections::BTreeMap<&'static str, CoreWeights<'a>>,
     pub attention_native: std::collections::BTreeMap<&'static str, crate::shared::memory::device::DeviceOwner<'a, crate::shared::native_attention::NativeAttentionWeights<'a>>>,
@@ -110,7 +110,7 @@ fn native_projection_ranges(name: &str, range: impl Fn(&str) -> Option<crate::sh
     // Input transform, payload, output transform; scaled native formats keep
     // their payload/scale order. Only this rank's resident components enter.
     ["suh", "trellis", "svh", "q4", "s4", "fp8", "e8m0", "scale", "bf16", "fp32"]
-        .into_iter().filter_map(|component| range(&cuteafd_loader::plan::exlr8::dense::requests::key(name, component))).collect()
+        .into_iter().filter_map(|component| range(&cuteafd_loader_placement::plan::exlr8::dense::requests::key(name, component))).collect()
 }
 
 impl GlmLayer<'_> {
@@ -334,8 +334,8 @@ impl<'a> GlmLoader<'a> {
     /// Replicate only admitted local routers into the peer's target arena.
     pub fn peer_routers(&self, cfg: &GlmDsaConfig, layers: &mut [GlmLayer<'a>], range: std::ops::Range<usize>) -> Result<()> {
         let peer = *self.peers.first().context("TP2 router replica needs peer")?;
-        let native = (self.catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8)
-            .then(|| cuteafd_loader::plan::exlr8::dense::DenseRecord::inventory(self.catalog.snapshot())).transpose()?;
+        let native = (self.catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8)
+            .then(|| cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(self.catalog.snapshot())).transpose()?;
         for index in range {
             for (operand, name) in peer_router_names(cfg, index) {
                 let allocation = crate::shared::peer_split::on_device(self.library, peer.device, || {
@@ -347,7 +347,7 @@ impl<'a> GlmLoader<'a> {
                         ensure!(record.components.len() == 1, "EXLR8 router must be one native tensor");
                         let load = crate::shared::experts::rtx::dense::DenseLoad::mount(self.library);
                         crate::shared::experts::exlr8::dense_weights::landed_with(self.library, &load,
-                            &name, &record.components[0], cuteafd_loader::plan::exlr8::dense::DenseTransform::Identity,
+                            &name, &record.components[0], cuteafd_loader_placement::plan::exlr8::dense::DenseTransform::Identity,
                             peer.stream, |_, bytes| scoped.allocate_owner(operand, bytes))
                     } else {
                         let (land, bytes) = landing::concat(self.catalog, &[name.clone()])?;
@@ -824,8 +824,8 @@ impl<'a> GlmLoader<'a> {
         Ok(out)
     }
 
-    fn core_weights(&self, layout: cuteafd_loader::formats::trellis_core::CoreWeightLayout,
-        checkpoint: &cuteafd_loader::plan::Checkpoint, rank: usize, prefix: &str) -> Result<CoreWeights<'a>> {
+    fn core_weights(&self, layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout,
+        checkpoint: &cuteafd_loader_placement::plan::Checkpoint, rank: usize, prefix: &str) -> Result<CoreWeights<'a>> {
         use crate::shared::experts::rtx::dense::DenseLoad;
         let layout = CoreWeightLayout::from_shared(layout);
         let dense = if self.push.is_some() { DenseLoad::push(self.library) }
@@ -884,7 +884,7 @@ impl<'a> GlmLoader<'a> {
     }
 
     fn layer(&self, dense: &DenseLoad<'a>, cfg: &GlmDsaConfig, layer: usize,
-        checkpoint: &cuteafd_loader::plan::Checkpoint, core: &CoreInventory, owner: Option<u8>,
+        checkpoint: &cuteafd_loader_placement::plan::Checkpoint, core: &CoreInventory, owner: Option<u8>,
         native_shared: bool) -> Result<Vec<GlmLayer<'a>>> {
         use routes::{Operation, layer_routes};
         let scoped = self.scoped(format!("layer.{layer}.operand."));
@@ -892,7 +892,7 @@ impl<'a> GlmLoader<'a> {
         let is_dense = layer < cfg.first_moe_layer;
         let gate = cfg.stem(layer, Op::Gate).context("FFN gate")?;
         let mlp_numerics = if native_shared && !is_dense {
-            cuteafd_loader::plan::checkpoint::ModuleNumerics::CheckpointPrecision
+            cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision
         } else { checkpoint.module_numerics(&gate)? };
         let mut layers = (0..ranks).map(|rank| GlmLayer {
             dense: is_dense, full_indexer: cfg.indexers[layer] == GlmIndexer::Full, mlp_numerics,
@@ -926,7 +926,7 @@ impl<'a> GlmLoader<'a> {
                     let selected = checkpoint.projection(&layout.stem)?;
                     let records = attention_records(self.catalog.snapshot(), &selected,
                         checkpoint.projection_view(&layout.stem), &layout,
-                        cuteafd_loader::families::glm5::core::fp8_role(cfg, &format!("{}.weight", layout.stem)),
+                        cuteafd_loader_glm5::families::glm5::core::fp8_role(cfg, &format!("{}.weight", layout.stem)),
                         crate::shared::fp8_linear::Fp8Scales::Amax,
                         values.buffer, scales.as_ref().map(|s| s.buffer))?;
                     for record in records {
@@ -1027,20 +1027,20 @@ impl<'a> GlmLoader<'a> {
             }
             Ok(())
         })?;
-        if mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8 {
+        if mlp_numerics == cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::W8A8 {
             ensure!(layers.iter().all(|layer| layer.operands.contains_key("w_gate_up_tscale")
                 && layer.operands.contains_key("w_down_tscale")), "declared W8A8 needs native activation scales");
         }
         Ok(layers)
     }
 
-    fn check_weight_requests(&self, requests: &[cuteafd_loader::placement::planner::Allocation],
+    fn check_weight_requests(&self, requests: &[cuteafd_loader_placement::placement::planner::Allocation],
         actual: &[(String, CuteafdDeviceBuffer)]) -> Result<()> {
         ensure!(requests.len() == actual.len(), "GLM weight request/owner count differs");
         for request in requests {
             let buffer = actual.iter().find(|(id, _)| id == &request.id)
                 .with_context(|| format!("missing loaded owner {}", request.id))?.1;
-            let cuteafd_loader::placement::planner::Device::Coordinator(rank) = request.location.device else {
+            let cuteafd_loader_placement::placement::planner::Device::Coordinator(rank) = request.location.device else {
                 anyhow::bail!("weight request is not coordinator-owned");
             };
             let device = if rank == 0 { self.device } else { self.peers[usize::from(rank)-1].device };
@@ -1056,15 +1056,15 @@ impl<'a> GlmLoader<'a> {
     /// other rank's layer shares.
     #[allow(clippy::type_complexity)]
     pub fn model(&self, cfg: &GlmDsaConfig, layers: usize, owners: Option<&[u8]>, native_shared: bool,
-        mount_receipt: cuteafd_loader::shared::dense_read::MountLoad)
+        mount_receipt: cuteafd_loader_placement::shared::dense_read::MountLoad)
         -> Result<(GlmWeights<'a>, Vec<Vec<GlmLayer<'a>>>)> {
         ensure!(self.arenas.is_some(), "GLM target model requires admitted coordinator arenas");
         ensure!(owners.is_none_or(|o| o.len() == layers && self.ranks() == 2 && o.iter().all(|&r| r < 2)),
             "whole attention needs one owner per layer and two ranks");
         let split = crate::shared::memory::load_timing::Split::start();
         let mut checkpoint = if let Some(view) = self.catalog.selected_view() {
-            cuteafd_loader::plan::Checkpoint::coordinator_view(view, false, false)?
-        } else { cuteafd_loader::plan::checkpoint::Checkpoint::inventory(self.catalog.snapshot())? };
+            cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5::FAMILIES, view, false, false)?
+        } else { cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory(self.catalog.snapshot())? };
         let core = CoreInventory::from_checkpoint(cfg, &checkpoint)?;
         // Inventory is header-light. Reuse only the native core headers already
         // opened by the catalog; recorded recipes need their exact rectangles.
@@ -1073,14 +1073,14 @@ impl<'a> GlmLoader<'a> {
                 let name = format!("{}.{suffix}", projection.stem);
                 if !checkpoint.tensors.iter().any(|tensor| tensor.meta.name == name) {
                     let tensor = self.catalog.tensor(&name)?;
-                    checkpoint.tensors.push(cuteafd_loader::plan::checkpoint::CheckpointTensor {
+                    checkpoint.tensors.push(cuteafd_loader_placement::plan::checkpoint::CheckpointTensor {
                         shard: tensor.shard.clone(), meta: tensor.metadata.clone() });
                 }
             }
         }
         if !core.native.is_empty() {
             let view = self.catalog.selected_view().context("GLM native attention selected view")?;
-            let native = cuteafd_loader::plan::Checkpoint::open_view_for_role(view,
+            let native = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view,
                 "GLM native attention load records", |name| name.rsplit_once('.')
                     .is_some_and(|(stem, _)| core.native.contains_key(stem)))?;
             for tensor in native.tensors {
@@ -1123,7 +1123,7 @@ impl<'a> GlmLoader<'a> {
                         let scales = self.allocate("native.head.scales",(layout.shape[0]/128*layout.shape[1]/128*4).max(256))?;
                         let selected = checkpoint.projection(&layout.stem)?;
                         for record in attention_records(self.catalog.snapshot(),&selected,checkpoint.projection_view(&layout.stem),
-                            &layout,cuteafd_loader::families::glm5::core::fp8_role(cfg,&format!("{}.weight",layout.stem)),
+                            &layout,cuteafd_loader_glm5::families::glm5::core::fp8_role(cfg,&format!("{}.weight",layout.stem)),
                             crate::shared::fp8_linear::Fp8Scales::Amax,values.buffer,Some(scales.buffer))? {
                             match (&self.push,record) {
                                 (Some(push),AttentionRecord::Operand(record)) => push.dense.operand(record)?,
@@ -1161,7 +1161,7 @@ impl<'a> GlmLoader<'a> {
         let name = name.strip_prefix(&prefix).context("native GLM allocation layer differs")?;
         let key = if name.starts_with("w_") {
             format!("operand.{name}")
-        } else if name == cuteafd_loader::plan::exlr8::dense::requests::key("router", "bf16") {
+        } else if name == cuteafd_loader_placement::plan::exlr8::dense::requests::key("router", "bf16") {
             "operand.gate".into()
         } else if let Some((key, _)) = cfg.plain_owners(layer).into_iter().find(|(_, tensor)| tensor == name) {
             format!("operand.{key}")
@@ -1179,7 +1179,7 @@ impl<'a> GlmLoader<'a> {
     /// Routed experts and the shared expert stay on their native owners.
     #[allow(clippy::type_complexity)]
     pub fn native_model(&self, cfg: &GlmDsaConfig, layers: usize,
-        records: &[cuteafd_loader::plan::exlr8::dense::requests::NativeDenseRecords], owners: Option<&[u8]>, load: &crate::shared::experts::rtx::dense::DenseLoad<'a>,
+        records: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords], owners: Option<&[u8]>, load: &crate::shared::experts::rtx::dense::DenseLoad<'a>,
         vocabulary: std::rc::Rc<crate::shared::token_io::native::NativeVocabulary<'a>>)
         -> Result<(GlmWeights<'a>, Vec<Vec<GlmLayer<'a>>>)> {
         ensure!(self.arenas.is_some(), "native GLM target model requires admitted coordinator arenas");
@@ -1213,7 +1213,7 @@ impl<'a> GlmLoader<'a> {
                         if let Some(allocation) = native.remove(&tensor) { operands.insert(key, allocation); }
                     }
                     // The router (BF16 record) on rank 0, as on the official path.
-                    if let Some(gate) = native.remove(&cuteafd_loader::plan::exlr8::dense::requests::key("router", "bf16")) {
+                    if let Some(gate) = native.remove(&cuteafd_loader_placement::plan::exlr8::dense::requests::key("router", "bf16")) {
                         operands.insert("gate", gate);
                     }
                     let dense = layer < cfg.first_moe_layer;
@@ -1221,7 +1221,7 @@ impl<'a> GlmLoader<'a> {
                         && (dense || rank != 0 || (operands.contains_key("gate") && operands.contains_key("gate.bias"))),
                         "{p}: native layer operands incomplete on rank {rank}");
                     Ok(GlmLayer { dense, full_indexer: cfg.indexers[layer] == GlmIndexer::Full,
-                        mlp_numerics: cuteafd_loader::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
+                        mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
                         split: ranks > 1, attention_split: ranks > 1 && owner.is_none(), attention_owner: owner,
                         attention_resident, operands, native,
                         native_projections: layer_records.projections.iter().map(|(&stem, (p, _))| (stem, p.clone())).collect(),
@@ -1233,7 +1233,7 @@ impl<'a> GlmLoader<'a> {
         let norm = self.on_rank(0, |stream| {
             crate::shared::experts::exlr8::dense_weights::landed_with(self.library, load,
                 cfg.final_norm(), &records[0].norm,
-                cuteafd_loader::plan::exlr8::dense::DenseTransform::Identity, stream,
+                cuteafd_loader_placement::plan::exlr8::dense::DenseTransform::Identity, stream,
                 |_, bytes| self.allocate_owner("norm", bytes))
         })?;
         let mut shares = shares.into_iter();

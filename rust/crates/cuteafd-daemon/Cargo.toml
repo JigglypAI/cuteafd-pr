@@ -16,11 +16,11 @@ path = "src/main.rs"
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "cuteafd-daemon-shared/jemalloc"]
 # Test-only request-local fault hooks (#1817, src/shared/fault.rs) for WIP
 # hardware checks via CUTEAFD_WIP_CARGO_FEATURES; release builds refuse dev-*.
-dev-fault-hooks = ["cuteafd-loader/dev-fault-hooks", "cuteafd-daemon-shared/dev-fault-hooks"]
+dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks", "cuteafd-daemon-shared/dev-fault-hooks"]
 # Private opt-in RHT-128 (`i4mr`) candidate engine constructors for hardware
 # qualification (#493); disabled unless explicitly requested via --features.
 bms-rht128-candidate = [
-  "cuteafd-loader/bms-rht128-candidate",
+  "cuteafd-loader-qwen3-5/bms-rht128-candidate",
   "cuteafd-family-qwen3-5/bms-rht128-candidate",
   "cuteafd-family-qwen4/bms-rht128-candidate",
 ]
@@ -57,6 +57,23 @@ cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-loader = { path = "../cuteafd-loader" }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek" }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo" }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash" }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5" }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash" }
+cuteafd-loader-hy4 = { path = "../cuteafd-loader-hy4" }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3" }
+cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3" }
+cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
+cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5" }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4" }
+cuteafd-loader-step5 = { path = "../cuteafd-loader-step5" }
 cuteafd-transport = { path = "../cuteafd-transport" }
 io-uring.workspace = true
 libc.workspace = true
@@ -77,6 +94,22 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
 cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
+cuteafd-loader-deepseek = { path = "../cuteafd-loader-deepseek", features = ["test-support"] }
+cuteafd-loader-ergo = { path = "../cuteafd-loader-ergo", features = ["test-support"] }
+cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash", features = ["test-support"] }
+cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5", features = ["test-support"] }
+cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash", features = ["test-support"] }
+cuteafd-loader-hy4 = { path = "../cuteafd-loader-hy4", features = ["test-support"] }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
+cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
+cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3", features = ["test-support"] }
+cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
+cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5", features = ["test-support"] }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-support"] }
+cuteafd-loader-step5 = { path = "../cuteafd-loader-step5", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
 tempfile.workspace = true

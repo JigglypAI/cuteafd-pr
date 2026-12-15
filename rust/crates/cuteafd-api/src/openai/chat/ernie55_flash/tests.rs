@@ -652,7 +652,7 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
         let built = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body)
             .map_err(|e| anyhow::anyhow!("{}: {:?}", case["name"], e))?;
         assert_eq!(built.prompt(), case["prompt"].as_str().unwrap(), "{}", case["name"]);
-        let ids = cuteafd_loader::encode_tokenizer_prompt(&snapshot, built.prompt(), &built.literal_spans)?;
+        let ids = cuteafd_loader_io::encode_tokenizer_prompt(&snapshot, built.prompt(), &built.literal_spans)?;
         assert_eq!(json!(ids), case["ids"], "{}", case["name"]);
         // No tools: EOS plus both tool-call markers, which end the turn.
         assert_eq!(built.stop_token_ids, encoding.stop_token_ids(false));
@@ -669,7 +669,7 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
         let built = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), tool_body(case))
             .map_err(|e| anyhow::anyhow!("{}: {:?}", case["name"], e))?;
         assert_eq!(built.prompt(), case["prompt"].as_str().unwrap(), "{}", case["name"]);
-        let ids = cuteafd_loader::encode_tokenizer_prompt(&snapshot, built.prompt(), &built.literal_spans)?;
+        let ids = cuteafd_loader_io::encode_tokenizer_prompt(&snapshot, built.prompt(), &built.literal_spans)?;
         let controls: usize = case["segments"].as_array().unwrap().iter().filter(|s| s["control"] == true)
             .map(|s| tool_goldens()["added_tokens"].as_array().unwrap().iter()
                 .map(|t| s["text"].as_str().unwrap().matches(t["content"].as_str().unwrap()).count()).sum::<usize>()).sum();

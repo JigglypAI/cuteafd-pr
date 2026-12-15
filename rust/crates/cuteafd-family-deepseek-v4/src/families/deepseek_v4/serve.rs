@@ -86,9 +86,9 @@ pub(super) fn resolve_decode_rows(
     engine_args: &mut super::EngineArgs,
     draft_length: Option<usize>,
 ) -> Result<u32> {
-    let verify_rows = cuteafd_loader::plan::resolve_decode_rows(
+    let verify_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         "deepseek_v4",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: engine_args.decode_rows.as_option(),
             concurrency: engine_args.max_sequences as u64,
             decode_lanes: 1,
@@ -100,7 +100,7 @@ pub(super) fn resolve_decode_rows(
             },
         },
     )?;
-    engine_args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
+    engine_args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(verify_rows);
     cuteafd_bench::context::set_resolved("decode-rows", &verify_rows.to_string());
     Ok(verify_rows)
 }
@@ -213,7 +213,7 @@ fn serve_loop(
             return Ok(());
         }
     };
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(&args.snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&args.snapshot)?;
     let eos = eos_token(&args.snapshot)?;
     let mut ready = Some(ready);
     // The mark arena is allocated before local experts fill the device.
@@ -294,7 +294,7 @@ struct Active<'a> {
     /// normally (EOS or max_tokens with the client still there): what follows
     /// its `Turn` snapshot.
     turn: Option<Vec<f32>>,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     generated: usize,
     draft_calls: usize,
     buffered: usize,
@@ -566,7 +566,7 @@ fn speculative_step(
 /// Host staging slots, or legacy retention when this layout cannot use the host tier.
 fn mark_slots(engine: &super::engine::Engine<'_>, args: &PrefixArgs, mark: usize) -> usize {
     let mut rule = args.mark_rule(engine.shape.sequences);
-    rule.host = cuteafd_loader::placement::families::deepseek_v4::host_marks_enabled(
+    rule.host = cuteafd_loader_deepseek::placement::families::deepseek_v4::host_marks_enabled(
         engine.ranks(), engine.context_kv(), rule.host);
     rule.slots(mark)
 }
@@ -582,7 +582,7 @@ fn prefix_cache<'e, 'a>(engine: &'e super::engine::Engine<'a>, args: &PrefixArgs
     // The pinned host tier copies through registered `Regions` (1 or 2 GPUs); a heads split keeps
     // its (replicated) state on both GPUs, so it keeps device-resident snapshots only. Under
     // context each unit's C4 pages come from their owner and the replicated bytes from GPU0.
-    let host = if !cuteafd_loader::placement::families::deepseek_v4::host_marks_enabled(
+    let host = if !cuteafd_loader_deepseek::placement::families::deepseek_v4::host_marks_enabled(
         engine.ranks(), engine.context_kv(), true) {
         if args.host_cache_bytes.enabled() && args.prefix_cache_entries > 0 {
             tracing::warn!("DeepSeek V4 head split: the prefix cache's host tier is off (device-resident snapshots only)");
@@ -709,7 +709,7 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
 fn schedule(
     engine: &super::engine::Engine<'_>,
     loaded: &super::Loaded,
-    tokenizer: &cuteafd_loader::LoadedTokenizer,
+    tokenizer: &cuteafd_loader_io::LoadedTokenizer,
     eos: u32,
     receive: &mut mpsc::Receiver<NativeRequest>,
     transports: &mut [crate::shared::spark_intake::SparkLink<'_>],
@@ -1004,7 +1004,7 @@ fn schedule(
                         }
                     }
                 };
-                let decoder = match cuteafd_loader::streaming_token_decoder(&loaded.snapshot, false) {
+                let decoder = match cuteafd_loader_io::streaming_token_decoder(&loaded.snapshot, false) {
                     Ok(decoder) => decoder,
                     Err(error) => {
                         tracing::warn!("admission failed: {error:#}");

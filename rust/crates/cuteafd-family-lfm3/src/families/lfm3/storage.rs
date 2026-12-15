@@ -15,11 +15,7 @@ use cuteafd_ffi::{
     memory_ledger::{self, AllocationRecord, Space},
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::lfm3::{
-    bms_admission::{CandidateAdmission, RequestShape},
-    cache::{KvFormats, PAGE_ROWS},
-    Config, Layer,
-};
+use cuteafd_loader_lfm3::{families::lfm3::bms_admission::CandidateAdmission, families::lfm3::bms_admission::RequestShape, families::lfm3::cache::KvFormats, families::lfm3::cache::PAGE_ROWS, families::lfm3::Config, families::lfm3::Layer};
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 pub enum Plane {
@@ -339,7 +335,7 @@ impl<'a> Cache<'a> {
         let alloc = |bytes, tag| Allocation::new(device, bytes, tag).map(Rc::new);
         // The admitted backing: the pages plus the 2 MiB tail the driver commits anyway.
         let paged = alloc(
-            cuteafd_loader::placement::families::lfm3::full_kv_backing(
+            cuteafd_loader_lfm3::placement::families::lfm3::full_kv_backing(
                 layout.page_bytes,
                 layout.pages,
             )?,
@@ -525,7 +521,7 @@ impl<'a> Cache<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::plan::Checkpoint;
+    use cuteafd_loader_placement::plan::Checkpoint;
     use std::{collections::HashSet, path::PathBuf};
 
     #[test]

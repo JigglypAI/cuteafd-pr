@@ -9,7 +9,7 @@ use super::device::PeerExchange as RankExchange;
 use crate::shared::peer_split::{PeerExchange, RankDevice};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{peer_exchange::PeerPlane, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader::families::muse_spark::tp2::{receive_slot, receive_slots, slot_bytes, Channel};
+use cuteafd_loader_muse_spark::{families::muse_spark::tp2::receive_slot, families::muse_spark::tp2::receive_slots, families::muse_spark::tp2::slot_bytes, families::muse_spark::tp2::Channel};
 use std::cell::Cell;
 
 /// First exchange slot of `channel`: channels in [`Channel::ALL`] order, each
@@ -41,7 +41,7 @@ pub fn decode_peer_bytes_for_rows(hidden: usize, expert: usize, topk: usize, row
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_peer_bytes(hidden: usize, expert: usize, topk: usize, onboarded: bool) -> Result<usize> {
     decode_peer_bytes_for_rows(hidden, expert, topk,
-        cuteafd_loader::families::muse_spark::lane::HEAD_ROWS, onboarded)
+        cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS, onboarded)
 }
 
 /// The pair's exchange (both ends); each rank uses it through [`RankEnd`].
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn declared_decode_extent_is_largest_single_transfer() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::lane::HEAD_ROWS;
+        use cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS;
         for (hidden, expert, topk) in [(8192, 4096, 8), (4096, 2048, 2)] {
             for onboarded in [false, true] {
                 let core = HEAD_ROWS * hidden * 4;
@@ -286,9 +286,9 @@ mod tests {
     /// "Muse TP2 exchange slots", `Partials` as the peer half of `tp2_workspace`.
     #[test]
     fn runtime_slots_equal_the_admitted_exchange() -> Result<()> {
-        use cuteafd_loader::placement::families::muse_spark::{tp2_exchange_bytes, tp2_partial_bytes};
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-            &cuteafd_loader::plan::testing::muse_spark_config())?;
+        use cuteafd_loader_muse_spark::{placement::families::muse_spark::tp2_exchange_bytes, placement::families::muse_spark::tp2_partial_bytes};
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for unit in [64, 2752, 4096] {
             let fixed = slot_sizes(cfg.hidden, cfg.expert_hidden, cfg.topk, unit, false)?;
             assert_eq!(fixed.iter().sum::<usize>() - 16, tp2_exchange_bytes(&cfg, unit)?);

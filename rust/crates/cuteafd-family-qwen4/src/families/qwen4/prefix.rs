@@ -29,7 +29,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy, Mark, RestoreContext, RestorePlan};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::qwen4::draft_prefix::{CombinedMarks, CommittedInterval, WarmDflashContext, WarmRingLayout};
+use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::CombinedMarks, families::qwen4::draft_prefix::CommittedInterval, families::qwen4::draft_prefix::WarmDflashContext, families::qwen4::draft_prefix::WarmRingLayout};
 
 /// Raw index-key bytes per row (BF16, 128 wide).
 const KEY_BYTES: usize = INDEX_DIM * 2;
@@ -109,8 +109,8 @@ type Copies = Vec<(usize, CuteafdDeviceBuffer, CuteafdDeviceBuffer)>;
 impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     fn label(engine: &Qwen4Engine<'_>) -> &'static str {
         match engine.cfg.architecture {
-            cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
-            cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
+            cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
+            cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
         }
     }
 
@@ -918,10 +918,10 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
 /// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the marks,
 /// owned by whole layers across `owners` attention owners; with `--mtp` the MTP layer's pages
 /// ride in the same rows.
-fn identity(architecture: cuteafd_loader::families::qwen4::config::Qwen4Architecture, kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
+fn identity(architecture: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture, kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
     -> cuteafd_core::PrefixIdentity {
     let records = cuteafd_core::KvRecords::gqa_serving_rows(kv, kv_heads, head_dim);
-    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
     let schema = match architecture {
         Qwen4Architecture::FlashNext => "qwen4_index_bf16_gdn_ple_v1",
         Qwen4Architecture::Moe => "qwen4_moe_index_bf16_gdn_ple_v1",
@@ -949,7 +949,7 @@ mod identity_tests {
     #[test]
     fn owner_split_mtp_and_layout_name_distinct_identities() {
         use cuteafd_core::{GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4}, KvSplit};
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
+        use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture::FlashNext, families::qwen4::config::Qwen4Architecture::Moe};
         let one = super::identity(FlashNext, Fp8, 2, 256, false, 1);
         assert_eq!(one, super::identity(FlashNext, Fp8, 2, 256, false, 1));
         assert_ne!(one, super::identity(Moe, Fp8, 2, 256, false, 1));
@@ -973,13 +973,12 @@ mod identity_tests {
 #[cfg(test)]
 mod tests {
     use super::super::engine::Qwen4Placement;
-    use cuteafd_loader::families::qwen4::NgramHistory;
+    use cuteafd_loader_qwen4::families::qwen4::NgramHistory;
 
     #[test]
     fn dflash2_runtime_mark_regions_follow_target_in_one_owner() -> anyhow::Result<()> {
         use super::{append_warm_regions, MarkLayout, WarmRingLayout, CuteafdDeviceBuffer};
-        use cuteafd_loader::{families::qwen4::{draft_prefix::ParsedDrafter, Qwen4Config},
-            placement::families::qwen4::host::prefix_geometry};
+        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::ParsedDrafter, families::qwen4::Qwen4Config, placement::families::qwen4::host::prefix_geometry};
         let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?)?;
         let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
@@ -1012,7 +1011,7 @@ mod tests {
     fn dflash2_ring_operations_preserve_raw_modulo_bytes_and_zero_only_invalid_mark_spans() -> anyhow::Result<()> {
         use super::{ring_ops, RingOp, WarmRingLayout, CommittedInterval, CuteafdDeviceBuffer};
         use cuteafd_core::GqaPlaneKvLayout::{Fp8, I8, Bf16};
-        use cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter;
+        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter;
         let parsed = ParsedDrafter::from_value(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
         for kv in [Fp8, I8, Bf16] {
@@ -1172,7 +1171,7 @@ mod rollback_tests {
     #[test]
     fn qwen4_prefix_identity_attaches_rht128_digest_non_destructively_and_keeps_unrotated_identical() {
         use cuteafd_core::GqaRowServingLayout;
-        use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, rht128_prefix_digest, Qwen4Config};
+        use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::rht128_prefix_digest, families::qwen4::Qwen4Config};
         let hf: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
         )).unwrap();

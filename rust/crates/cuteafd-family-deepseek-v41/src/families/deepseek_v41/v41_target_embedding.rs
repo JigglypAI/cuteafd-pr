@@ -235,7 +235,7 @@ impl<'w, 'a> TargetEmbeddingWave<'w, 'a> {
         images: &[(usize, &[u8])], destinations: Option<[CuteafdDeviceBuffer; 2]>) -> Result<TargetEmbedding<'_>> {
         self.invalidate();
         ensure!(images.iter().enumerate().all(|(i, (row, bytes))|
-            *row < tokens.len() && tokens[*row] == cuteafd_loader::V41_IMAGE_TOKEN_ID
+            *row < tokens.len() && tokens[*row] == cuteafd_loader_io::V41_IMAGE_TOKEN_ID
                 && bytes.len() == 10240 && (i == 0 || images[i-1].0 < *row)),
             "invalid target image rows or feature extent");
         self.execute_to(tokens, positions, destinations)?;

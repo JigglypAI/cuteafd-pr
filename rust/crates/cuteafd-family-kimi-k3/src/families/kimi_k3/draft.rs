@@ -6,8 +6,10 @@ use crate::shared::{draft::remote::{Prepared, RemoteBridge}, fp8_linear::{Fp8Row
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, ResolvedMlaDrafter, resolve_active_mla_draft_kv};
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
-use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
-    formats::dflash::{MlaDflashConfig, MlaDraftRuntimeLayout}, families::kimi_k3::{draft::DraftLayout, records::DraftKv}, placement::Demand};
+use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::draft::DraftLayout, families::kimi_k3::records::DraftKv};
+use cuteafd_loader_placement::placement::Demand;
+use cuteafd_loader_plan::{formats::dflash::MlaDflashConfig, formats::dflash::MlaDraftRuntimeLayout};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Debug)]
@@ -44,7 +46,7 @@ impl Options {
     /// The kind of drafter this checkpoint is, with the record its MLA rings store.
     pub fn kv(&self) -> Result<DraftKv> {
         let mla = MlaKvLayout::resolve(MlaKvFormat::content(self.draft_kv_cache))?;
-        let resolved = cuteafd_loader::families::kimi_k3::records::resolve_draft_kv_from_snapshot(&self.snapshot, mla)?;
+        let resolved = cuteafd_loader_kimi_k3::families::kimi_k3::records::resolve_draft_kv_from_snapshot(&self.snapshot, mla)?;
         if matches!(resolved, DraftKv::Mla(_)) {
             mla_record(self.draft_kv_cache)?;
         }
@@ -73,7 +75,7 @@ impl Options {
     /// Exact verify widths with startup graphs: anchor plus a full draft block.
     pub fn verify_rows(&self) -> Result<usize> {
         if crate::shared::speculation::block_dspark::is_dspark(&self.snapshot)? {
-            return Ok(cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(&self.snapshot)?.block + 1);
+            return Ok(cuteafd_loader_plan::formats::block_dspark::BlockDsparkConfig::read(&self.snapshot)?.block + 1);
         }
         Ok(MlaDflashConfig::read(&self.snapshot)?.block)
     }
@@ -82,12 +84,12 @@ impl Options {
         if crate::shared::speculation::block_dspark::is_dspark(&self.snapshot)? {
             ensure!(!self.tp2_dflash,"block dSpark uses physical GQA head splits, not TP2_DFLASH");
             let planes=self.planes()?;
-            if head_rank==1 && self.context_window==0 && cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(&self.snapshot)?.window.is_some() {
-                let rank=|rank|cuteafd_loader::formats::block_dspark::BlockDsparkRuntimeLayout::for_rank_representation(
+            if head_rank==1 && self.context_window==0 && cuteafd_loader_plan::formats::block_dspark::BlockDsparkConfig::read(&self.snapshot)?.window.is_some() {
+                let rank=|rank|cuteafd_loader_plan::formats::block_dspark::BlockDsparkRuntimeLayout::for_rank_representation(
                     &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{rank}"),planes,rank,2,head_rank,self.representation());
                 return Ok(DraftLayout::BlockTp2 { ranks:Box::new([rank(0)?,rank(1)?]),lead:head_rank });
             }
-            return Ok(DraftLayout::Block(cuteafd_loader::formats::block_dspark::BlockDsparkRuntimeLayout::with_context(
+            return Ok(DraftLayout::Block(cuteafd_loader_plan::formats::block_dspark::BlockDsparkRuntimeLayout::with_context(
                 &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{head_rank}"),planes,self.representation(),
                 context,slots.checked_mul(context).context("block draft pool overflow")?,self.context_window)?));
         }
@@ -102,7 +104,7 @@ impl Options {
 
 /// The target's tap staging holds one prefill call's `rows` (the lane rows).
 pub fn bridge_demands(layout: &DraftLayout, rows: usize) -> Result<Vec<Demand>> {
-    cuteafd_loader::families::kimi_k3::draft::bridge_demands(layout, rows, 2)
+    cuteafd_loader_kimi_k3::families::kimi_k3::draft::bridge_demands(layout, rows, 2)
 }
 
 /// Field order is intentional: the common executor drops before its borrowed
@@ -188,13 +190,13 @@ pub(super) struct HeadReplica<'a> {
 }
 impl<'a> HeadReplica<'a> {
     pub(super) fn allocate(device: crate::shared::memory::device::Device<'a>,
-        layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
-        core: &cuteafd_loader::families::kimi_k3::core::CoreInventory) -> Result<Self> {
+        layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+        core: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory) -> Result<Self> {
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout,
             cuteafd_core::memory_layout::ArenaTag::drafter_weights("kimi/draft-head"))?;
         if let Some(head) = core.get_weight("language_model.lm_head") {
-            let layout = cuteafd_loader::formats::trellis_core::CoreWeightLayout::new(head,
-                cuteafd_loader::formats::dense_trellis::TrellisSide::Output, 0, 1)?;
+            let layout = cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(head,
+                cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output, 0, 1)?;
             let mut planes = layout.arena_tensors("head")?.into_iter()
                 .map(|(name, bytes)| arena.view(&name, bytes)).collect::<Result<Vec<_>>>()?.into_iter();
             Ok(Self { bf16: None, fp8: None, core: Some(crate::shared::dense_trellis::CoreWeights {
@@ -239,7 +241,7 @@ impl<'a> HeadReplica<'a> {
 }
 
 pub struct NativeDraft<'a> {
-    hidden_stream: cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream,
+    hidden_stream: cuteafd_loader_kimi_k3::families::kimi_k3::draft::DraftHiddenStream,
     head_replica: Option<HeadReplica<'a>>,
     // Copy fences must retire before either rank's draft stream/planes drop.
     block_marks:Vec<crate::shared::speculation::block_dspark::WindowSnapshots<'a>>,
@@ -267,19 +269,19 @@ pub struct NativeDraft<'a> {
 // Kimi constructs this owner before loading target weights. Shared post-target
 // drafters retain their DraftLoad default instead of inheriting Kimi's chronology.
 pub(super) fn common_draft_receipts(draft: &DflashDrafter<'_>,
-    devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-    -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+    -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
     draft.allocation_receipts_with_lifetime(devices, "kimi.draft",
-        cuteafd_loader::placement::planner::Lifetime::RESIDENT)
+        cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT)
 }
 
 impl<'a> NativeDraft<'a> {
-    pub fn allocation_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    pub fn allocation_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         let mut receipts = self.owners.draft.device.run(|| self.owners.draft.allocation_receipts(devices))?;
         if let Some(replica) = &self.head_replica {
             let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "kimi.draft-head",
-                cuteafd_loader::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Drafter, "native draft head replica");
+                cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Drafter, "native draft head replica");
             if let Some(owner) = &replica.bf16 { owner.inventory(&mut inventory, "head")?; }
             if let Some(owner) = &replica.core {
                 for (name, plane) in [("trellis", &owner.payload), ("suh", &owner.suh), ("svh", &owner.svh)] {
@@ -305,7 +307,7 @@ impl<'a> NativeDraft<'a> {
         programs: &'a Programs<'a>, options: &Options, streams: Vec<Rc<Stream<'a>>>,
         layout: &DraftLayout,
         exchange: Option<([Rc<Stream<'a>>; 2], Rc<crate::shared::peer_split::PeerExchange<'a>>)>) -> Result<Self> {
-        let hidden_stream = cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream::read(&options.snapshot)?;
+        let hidden_stream = cuteafd_loader_kimi_k3::families::kimi_k3::draft::DraftHiddenStream::read(&options.snapshot)?;
         ensure!(hidden_stream == layout.hidden_stream(), "Kimi draft hidden stream differs from admitted checkpoint fact");
         ensure!(options.kv()? == layout.draft_kv(), "Kimi draft options/admission cache records differ");
         if let DraftLayout::Mla(layout) = layout {
@@ -315,7 +317,7 @@ impl<'a> NativeDraft<'a> {
         ensure!(matches!(streams.len(), 1 | 2)
             && (streams.len() == 1 || streams[0].device.id != streams[1].device.id),
             "Kimi draft requires one or two distinct physical owners");
-        let head = usize::from(cuteafd_loader::placement::draft::home(&admission.placement)
+        let head = usize::from(cuteafd_loader_plan::placement::draft::home(&admission.placement)
             .context("Kimi admitted draft home absent")?);
         ensure!(head < streams.len(), "Kimi admitted draft home outside physical ranks");
         let ranks = streams.iter().map(|s| RankDevice { device: s.device.id, stream: s.raw }).collect::<Vec<_>>();
@@ -343,7 +345,7 @@ impl<'a> NativeDraft<'a> {
                 &options.snapshot,bridge.stream().raw)?,
         };
         draft.bind_cooperative_producers(&ranks)?;
-        let demands = cuteafd_loader::families::kimi_k3::draft::bridge_demands(
+        let demands = cuteafd_loader_kimi_k3::families::kimi_k3::draft::bridge_demands(
             layout, admission.lane_rows(), streams.len())?;
         let device = streams[0].device;
         let allocate = |name| -> Result<Allocation<'a>> {
@@ -477,8 +479,8 @@ impl<'a> NativeDraft<'a> {
         ensure!(Rc::ptr_eq(local.stream(), &self.target_streams[0]),
             "Kimi draft taps exceed staging or use the wrong producer stream");
         let hidden = match self.hidden_stream {
-            cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream::PlainResidual => local.terminal_residual(rows)?,
-            cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream::AttnRes => local.draft_stream(layer, rows)?,
+            cuteafd_loader_kimi_k3::families::kimi_k3::draft::DraftHiddenStream::PlainResidual => local.terminal_residual(rows)?,
+            cuteafd_loader_kimi_k3::families::kimi_k3::draft::DraftHiddenStream::AttnRes => local.draft_stream(layer, rows)?,
         };
         local.stream().device.run(|| {
             // SAFETY: terminal_residual and this strided copy share the exact producer
@@ -777,7 +779,7 @@ mod tests {
 
     #[test]
     fn draft_arena_census_counts_load_and_matches_admitted_startup_without_double_charge() -> Result<()> {
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location, Phase, PhaseOrder};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Location, placement::planner::Phase, placement::planner::PhaseOrder};
         crate::shared::speculation::dflash::physical_tests::with_mla_arena_fixture(|draft, layout, planned| {
             let mut census = crate::shared::memory::receipts::Census::default();
             census.owners(common_draft_receipts(draft, CoordinatorDevices::new(&[1])?)?);
@@ -860,7 +862,7 @@ mod tests {
     #[test]
     fn each_drafter_kind_takes_only_its_own_kv_formats() -> Result<()> {
         use super::super::kv_programs::formats;
-        use cuteafd_loader::families::kimi_k3::records::KvFormats;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::records::KvFormats;
         let mla = serde_json::json!({"architectures":["DFlash2DraftModel"], "hidden_size":7168,
             "intermediate_size":14336, "num_hidden_layers":5, "num_attention_heads":64,
             "num_key_value_heads":64, "q_lora_rank":1536, "kv_lora_rank":512,
@@ -948,7 +950,8 @@ mod tests {
 
     #[test]
     fn lithos_tp1_and_tp2_keep_one_whole_lead_local_body_and_native_taps() -> Result<()> {
-        use cuteafd_loader::{formats::block_dspark::{BlockDsparkConfig, block_dspark_weight_recipe}, plan::testing::{t, write_safetensors}};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
+        use cuteafd_loader_plan::{formats::block_dspark::BlockDsparkConfig, formats::block_dspark::block_dspark_weight_recipe};
         let root=tempfile::tempdir()?;
         let raw=include_str!("../../../../cuteafd-loader/src/families/kimi_k3/fixtures/lithos-dspark-config.json");
         std::fs::write(root.path().join("config.json"),raw)?;
@@ -1006,8 +1009,8 @@ mod tests {
         ensure!(PushPolicy::for_snapshot(&snapshot)? == PushPolicy::Required
             && PushPolicy::for_snapshot(&drafter)? == PushPolicy::Required,
             "Kimi push regression requires target and drafter in a push namespace");
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)?;
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_kimi_k3::FAMILIES, &snapshot, false, false)?;
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
         cfg.release_geometry()?;
         let (local_layers, hosted_layers) = native_hosted_tail(&cfg.dense,
             &env("CUTEAFD_GOLDEN_EXPERT_LAYERS")?)?;
@@ -1021,9 +1024,9 @@ mod tests {
         let spark_cap = cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(110 << 30), ..Default::default() };
         let loaded = spark_cap.scoped(|| startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
             cache_format, attention: None, devices: [0], native_lib: &native, manifest: &manifest, peers,
-            rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Layers(local_layers),
+            rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Layers(local_layers),
             rows: 2048, waves: 2, prefill_rows: Some(1024),
-            context: cuteafd_loader::placement::planner::Context::pinned(8192), slots: 2, marks: 0, max_context: 8192, pool_tokens: Some(16384), graphs: false, decode_graphs: false, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto,
+            context: cuteafd_loader_placement::placement::planner::Context::pinned(8192), slots: 2, marks: 0, max_context: 8192, pool_tokens: Some(16384), graphs: false, decode_graphs: false, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto,
             ffn_mode: cuteafd_ffi::KimiFfnMode::default(), hosted_layers: Some(hosted_layers),
             draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash: false, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
             prove_serve_admission: false,
@@ -1097,8 +1100,8 @@ mod tests {
             .collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
         let cache_format = std::env::var("CUTEAFD_KIMI_KV_CACHE").unwrap_or_else(|_| "bf16".into()).parse().map_err(anyhow::Error::msg)?;
         let tp2_dflash = std::env::var("CUTEAFD_KIMI_TP2_DFLASH").unwrap_or_else(|_| "false".into()).parse::<bool>()?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)?;
-        let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_kimi_k3::FAMILIES, &snapshot, false, false)?;
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
         cfg.release_geometry()?;
         let (local_layers, hosted_layers) = native_hosted_tail(&cfg.dense,
             &env("CUTEAFD_GOLDEN_EXPERT_LAYERS")?)?;
@@ -1111,8 +1114,8 @@ mod tests {
         let loaded = startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
             cache_format,
             attention: None, devices: [0, 1], native_lib: &native, manifest: &manifest, peers,
-            rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Layers(local_layers),
-            rows: TARGET_TAP_ROWS, waves: 2, prefill_rows: None, context: cuteafd_loader::placement::planner::Context::pinned(524_288), slots: 1, marks: 1, max_context: 524_288,
+            rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Layers(local_layers),
+            rows: TARGET_TAP_ROWS, waves: 2, prefill_rows: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(524_288), slots: 1, marks: 1, max_context: 524_288,
             pool_tokens: Some(524_288), graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: cuteafd_ffi::KimiFfnMode::default(),
             hosted_layers: Some(hosted_layers),
             draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
@@ -1241,9 +1244,9 @@ mod tests {
     #[test]
     fn native_head_replica_peer_copy_is_byte_exact_and_one_backing_for_bf16_k4_k6_k8() -> Result<()> {
         use crate::shared::memory::{device::Device, receipts::Inventory};
-        use cuteafd_loader::{formats::{exl3_storage::Exl3Codebook, dense_trellis::TrellisSide,
-            trellis_core::{CoreProjection, CoreSplit}}, families::kimi_k3::core::CoreInventory,
-            placement::planner::{CoordinatorDevices, Lifetime}, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_io::{formats::exl3_storage::Exl3Codebook, formats::dense_trellis::TrellisSide};
+        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory;
+        use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, placement::planner::CoordinatorDevices, placement::planner::Lifetime, serving_capacity::WeightArenaLayout};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.peer_ordering_model(&library)?;
@@ -1255,7 +1258,7 @@ mod tests {
             if bits != 0 { core.projections.insert("language_model.lm_head".into(), CoreProjection {
                 stem: "language_model.lm_head".into(), bits, codebook: Exl3Codebook::Mcg,
                 shape: [128, 128], stored_outputs: 128, split: CoreSplit::Whole, source_bytes: 0 }); }
-            let layout = cuteafd_loader::placement::families::kimi::draft_head_replica(&core, 128, 128)?;
+            let layout = cuteafd_loader_kimi_k3::placement::families::kimi::draft_head_replica(&core, 128, 128)?;
             let replica = HeadReplica::allocate(devices[0], layout.clone(), &core)?;
             let source_arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(devices[1],
                 WeightArenaLayout::new("source", layout.views().iter().map(|(name,view)| (name.clone(),view.bytes())))?,
@@ -1287,7 +1290,7 @@ mod tests {
             }
             let mut census = crate::shared::memory::receipts::Census::default();
             census.owners(inventory.receipts);
-            census.normalize(cuteafd_loader::placement::planner::PhaseOrder::DRAFT_THEN_TARGET)?;
+            census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::DRAFT_THEN_TARGET)?;
             assert_eq!(census.receipts.iter().filter(|r|r.allocation.view.is_none()).count(),1);
             assert_eq!(census.receipts.iter().find(|r|r.allocation.view.is_none()).unwrap().allocation.bytes,layout.bytes() as u64);
         }

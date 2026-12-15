@@ -7,8 +7,10 @@ use crate::shared::memory::device::Device;
 use crate::shared::memory::{receipts::Inventory, weight_arena::{DeviceWeightArena, weight_allocation}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{dense_trellis::TrellisDType, programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::formats::{dense_trellis::TrellisSide, trellis_core::ProjectionScratchLayout};
-use cuteafd_loader::plan::{checkpoint::Checkpoint, families::step5::coordinator::RankWeightLayout};
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout;
 use std::{collections::BTreeMap, ffi::c_void, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -16,13 +18,13 @@ use cuteafd_core::memory_layout::ArenaTag;
 pub(super) enum NativeLinear<'a> {
     Trellis {weights:CoreWeights<'a>,projection:Projection<'a>},
     Fp8 {weights:crate::shared::memory::device::Allocation<'a>,
-        layout:cuteafd_loader::formats::native_attention::NativeLayout,
+        layout:cuteafd_loader_placement::formats::native_attention::NativeLayout,
         projection:cuteafd_ffi::native_attention::Fp8Projections<'a>,library:&'a cuteafd_ffi::NativeLibrary},
 }
 impl<'a> NativeLinear<'a> {
     pub(super) fn shape(&self)->[usize;2] {match self {Self::Trellis {weights,..}=>weights.shape,Self::Fp8 {layout,..}=>layout.shape}}
     pub(super) fn side(&self)->TrellisSide {match self {Self::Trellis {weights,..}=>weights.side,
-        Self::Fp8 {layout,..}=>if layout.ranks>1 && layout.split==cuteafd_loader::formats::trellis_core::CoreSplit::Input {
+        Self::Fp8 {layout,..}=>if layout.ranks>1 && layout.split==cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input {
             TrellisSide::Input } else {TrellisSide::Output}}}
     pub(super) fn inventory(&self,inventory:&mut Inventory<'_>,name:&str)->Result<()> {
         match self {
@@ -131,7 +133,7 @@ impl<'a> NativeLayer<'a> {
         }
         for operand in layout.operands.iter().filter(|operand|operand.fp8() && select(&operand.name)) {
             let native=operand.native_layout(layout.rank,layout.ranks)?;
-            let output=if native.ranks>1 && native.split==cuteafd_loader::formats::trellis_core::CoreSplit::Input {
+            let output=if native.ranks>1 && native.split==cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input {
                 cuteafd_ffi::draft_projection::ProjectionOutput::F32
             } else {cuteafd_ffi::draft_projection::ProjectionOutput::Bf16};
             let projection=device.run(||Ok(cuteafd_ffi::native_attention::Fp8Projections::load(programs,
@@ -317,8 +319,9 @@ mod push_tests {
     use super::*;
     use crate::shared::{checkpoint_read, experts::rtx::{dense,
         push::tests::receive_pushed}};
-    use cuteafd_loader::{formats::exl3_storage::Exl3Codebook,
-        plan::testing, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
     use std::{fs::File, os::unix::fs::FileExt};
 
     #[test]

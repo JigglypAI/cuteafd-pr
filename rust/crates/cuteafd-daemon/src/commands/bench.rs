@@ -210,7 +210,7 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
         }
         let formats = cuteafd_core::spark_reply::requested();
         let (prefill, decode) = reply_settings(&mut context, formats);
-        transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform());
+        transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform().unwrap_or_default());
         if replies_resolve_at_capture(&context.command) { log_reply_formats(&prefill, &decode, formats); }
         cuteafd_bench::context::set(context);
     }
@@ -474,20 +474,20 @@ mod tests {
 
     #[test]
     fn every_serve_family_command_has_a_placement_executor() {
-        use cuteafd_loader::plan::RuntimeStatus;
+        use cuteafd_loader_plan::plan::RuntimeStatus;
         let families = crate::commands::family::FAMILIES.iter()
             .map(|&(family, _, _)| family).collect::<std::collections::BTreeSet<_>>();
-        let executors = cuteafd_loader::placement::families::EXECUTORS.iter()
+        let executors = cuteafd_loader_placement::placement::executor_modes::EXECUTORS.iter()
             .map(|executor| executor.family).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(families.len(), crate::commands::family::FAMILIES.len(), "duplicate serve family");
-        assert_eq!(executors.len(), cuteafd_loader::placement::families::EXECUTORS.len(), "duplicate executor family");
+        assert_eq!(executors.len(), cuteafd_loader_placement::placement::executor_modes::EXECUTORS.len(), "duplicate executor family");
         let missing_executors = families.difference(&executors).copied().collect::<Vec<_>>();
         assert!(missing_executors.is_empty(),
             "serve families missing placement executor: {missing_executors:?}");
         // Planned families may register placement executors ahead of their serve command;
         // every serving executor (and any non-planned executor) must register in FAMILIES.
         for family in executors.difference(&families).copied() {
-            let entry = cuteafd_loader::plan::family::registry().iter().copied()
+            let entry = cuteafd_loader::plan::family_registry::registry().iter().copied()
                 .find(|entry| entry.id() == family)
                 .unwrap_or_else(|| panic!("placement executor {family} has no family registry entry"));
             assert_eq!(entry.runtime(), RuntimeStatus::Planned,
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_split_device_admits_two_gpu_attention_placements() {
-        use cuteafd_loader::placement::AttentionPlacement::{Context, Heads};
+        use cuteafd_loader_placement::{placement::AttentionPlacement::Context, placement::AttentionPlacement::Heads};
         let serve = |extra: &[&str]| {
             let argv = ["cuteafd", "serve-glm", "--snapshot", "/s", "--native-lib", "/l"].into_iter()
                 .chain(extra.iter().copied()).collect::<Vec<_>>();

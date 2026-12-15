@@ -8,12 +8,8 @@ use anyhow::{ensure, Result};
 #[cfg(test)]
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
-use cuteafd_loader::{
-    families::lfm3::{cache::KvFormats, Config},
-    placement::{self, families::lfm3 as shared, planner as p},
-    plan::Checkpoint,
-    serving_capacity::peer_wait_diagnostics,
-};
+use cuteafd_loader_lfm3::{families::lfm3::cache::KvFormats, families::lfm3::Config, placement::families::lfm3 as shared};
+use cuteafd_loader_placement::{placement, placement::planner as p, plan::Checkpoint, serving_capacity::peer_wait_diagnostics};
 
 pub struct Settings<'p> {
     pub formats: KvFormats,
@@ -97,7 +93,7 @@ pub fn solve(
         locations: vec![p::Location::HOST, p::Location::PINNED],
         physical_bytes: host.total,
         logical_bytes: host.total,
-        headroom: cuteafd_loader::placement::reserve::host(host.total, s.prefix.host_cache_headroom_bytes),
+        headroom: cuteafd_loader_placement::placement::reserve::host(host.total, s.prefix.host_cache_headroom_bytes),
         baseline: p::Baseline::Sampled {
             free: host.available,
             phase: p::Phase::Load,
@@ -253,9 +249,8 @@ mod parity {
     use super::*;
     use anyhow::Context;
     use clap::Parser;
-    use cuteafd_loader::plan::{
-        layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
-    };
+    use cuteafd_loader::plan::testing::BudgetedPlanInput;
+    use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
     #[derive(Parser)]
     struct Cli {
         #[command(flatten)]

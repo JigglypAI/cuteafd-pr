@@ -22,14 +22,9 @@ use cuteafd_ffi::{
     native_attention::Fp8Projections,
     programs::Programs,
 };
-use cuteafd_loader::{
-    families::ergo::{
-        ErgoConfig,
-        weight_layout::{GlobalLayout, ProjectionKey, ProjectionOutput, RankProjections},
-    },
-    formats::dense_trellis::TrellisSide,
-    placement::planner::native_attention::NativeResolution,
-};
+use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::weight_layout::GlobalLayout, families::ergo::weight_layout::ProjectionKey, families::ergo::weight_layout::ProjectionOutput, families::ergo::weight_layout::RankProjections};
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_placement::placement::planner::native_attention::NativeResolution;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -946,10 +941,8 @@ mod tests {
     #[test]
     #[ignore = "requires official Ergo checkpoint headers"]
     fn rank_chain_projected_operands_follow_installed_admission() -> Result<()> {
-        use cuteafd_loader::{
-            families::ergo::{core::CoreInventory, weight_layout::LayerLayout},
-            plan::Checkpoint,
-        };
+        use cuteafd_loader_ergo::{families::ergo::core::CoreInventory, families::ergo::weight_layout::LayerLayout};
+        use cuteafd_loader_placement::plan::Checkpoint;
         let snapshot = std::path::PathBuf::from(std::env::var("ERGO_MXFP4_SNAPSHOT")?);
         let cfg = ErgoConfig::read(&snapshot)?;
         let cp = Checkpoint::open(&snapshot)?;
@@ -973,7 +966,7 @@ mod tests {
                                 ProjectionOutput::F32 == id.dtype(ranks),
                                 ranks == 2
                                     && weight.split
-                                        == cuteafd_loader::families::ergo::core::CoreSplit::Input
+                                        == cuteafd_loader_ergo::families::ergo::core::CoreSplit::Input
                             );
                         }
                     }

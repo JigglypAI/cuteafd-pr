@@ -25,7 +25,7 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41LocalExpertReducer,
     V41_EXPERT_POINTER_COUNT,
 };
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{ffi::c_void, path::Path, rc::Rc};
 
 /// The exported capacities (rows per launch) a layer runs for at most
@@ -143,7 +143,7 @@ pub fn workspace_bytes(library: &NativeLibrary, native_lib: &Path, catalog: &Off
         }
         crate::shared::experts::ExpertReductionPlan::native(library, infos)?;
         let measured = scratch + max_rows * (shape.hidden * 2 + shape.topk * 8);
-        let planned = cuteafd_loader::serving_capacity::deepseek_v4_native_workspace(shape.hidden as u64,
+        let planned = cuteafd_loader_deepseek::serving_capacity::deepseek_v4_native_workspace(shape.hidden as u64,
             shape.intermediate as u64, shape.experts as u64, shape.topk as u64, max_rows as u64)?;
         ensure!(measured as u64 == planned,
             "V4 local expert scratch differs from the standard export: native {measured}, planned {planned}");

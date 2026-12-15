@@ -6,11 +6,9 @@ use crate::shared::{inventory::{InventoryPhase, RuntimeInventory},
     memory::device::Device};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    families::ernie55_flash::{Ernie55FlashConfig, fit},
-    placement::rtx_onboard::exl3_rank_package,
-    plan::PlanInput,
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit};
+use cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package;
+use cuteafd_loader_plan::plan::PlanInput;
 use std::path::Path;
 
 fn measured_request(request: &fit::FitRequest, inventory: &RuntimeInventory) -> Result<fit::FitRequest> {
@@ -98,7 +96,7 @@ fn artifact_hash(path: &Path, kind: &'static str) -> Option<String> {
 /// constructing resident arenas or admitting remote workers. Ready and First
 /// are sampled by the existing shared hooks, never by a family-local sampler.
 fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &RuntimeInventory,
-    view: cuteafd_loader::plan::checkpoint::CoreView, library: &NativeLibrary, manifest: &Path) {
+    view: cuteafd_loader_placement::plan::checkpoint::CoreView, library: &NativeLibrary, manifest: &Path) {
     use serde_json::json;
     use cuteafd_core::memory_policy::MemoryPolicy;
     let spark_world = fit.spark.as_ref().map_or(0, |spark| spark.working.spark_ranks);
@@ -172,7 +170,7 @@ pub unsafe fn with_resident_pair<T>(
         "ERNIE ordinary pair requires two distinct RTX devices and admitted Spark peers");
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
-    let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
+    let active = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
     let catalog = input.expert_catalog()?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let package = exl3_rank_package(catalog, Some(program_manifest), 2)?;
@@ -191,7 +189,7 @@ pub unsafe fn with_resident_pair<T>(
         let rank = usize::from(id == devices[1].id);
         let (loaded, skipped) = programs[rank].load_matching(|name| active.ranks[rank].names.iter().any(|n| n == name))?;
         ensure!(loaded == active.ranks[rank].names.len() && skipped == 0, "ERNIE active rank {rank} preload inventory differs");
-        if request.spark_bytes.is_empty() || request.onboard != cuteafd_loader::placement::Onboard::Layers(0) {
+        if request.spark_bytes.is_empty() || request.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0) {
             target_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, request.stage_rows, 2)?);
         }
         if rank < request.draft_world() {
@@ -249,7 +247,7 @@ pub unsafe fn with_resident_pair<T>(
         diagnostics.observe(&physical, Site::TargetExecution { rank: 1 }, ||
             RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &diagnostics))?,
     ];
-    let context_split = request.attention == cuteafd_loader::placement::AttentionPlacement::Context;
+    let context_split = request.attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     let resolved = [0, 1].map(|i| ranks[i].resolve_decode_buckets(&programs[i], bucket_mode,
         decode_graph_state(&request), context_split));
     let [left, right] = resolved;
@@ -296,10 +294,10 @@ pub unsafe fn with_resident_pair<T>(
 pub fn selector_ready(
     selector: &mut crate::shared::token_io::TokenSelector<'_>,
     physical: &[i32],
-    planned: &[cuteafd_loader::placement::planner::Allocation],
+    planned: &[cuteafd_loader_placement::placement::planner::Allocation],
 ) -> Result<()> {
     use crate::shared::memory::receipts::Inventory;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
     ensure!(!planned.is_empty(), "ERNIE serving requires selector admission");
     selector.reserve_sampler()?;
     let mut inventory = Inventory::new(CoordinatorDevices::new(physical)?, "selector",
@@ -329,10 +327,10 @@ pub fn selector_ready(
 /// owners are constructed but before graph growth. Independent tails here are
 /// calculated from the actual ledger requests, not measured driver deltas.
 pub fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
-    selected: Option<(cuteafd_loader::placement::SparkIntakeMode, bool)>,
+    selected: Option<(cuteafd_loader_placement::placement::SparkIntakeMode, bool)>,
     preweight: &cuteafd_ffi::memory_ledger::Snapshot) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Snapshot, Space};
-    use cuteafd_loader::placement::planner::independent_backing_slack;
+    use cuteafd_loader_placement::placement::planner::independent_backing_slack;
     let snapshot = memory_ledger::snapshot();
     let independent = |receipt: &Snapshot, device| -> u64 {
         receipt.granularity.get(&(Space::Device, device)).map_or(0, |g|
@@ -407,7 +405,8 @@ pub fn serving_cache<'a>(
     args: &crate::shared::prefix::PrefixArgs, concurrency: usize, slabs: Option<StagedChunks>,
 ) -> Result<cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::HostCopyEngine<'a>>> {
     use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily};
-    use cuteafd_loader::{families::ernie55_flash::execution::TargetCacheGeometry, placement::planner::Location};
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::TargetCacheGeometry;
+    use cuteafd_loader_placement::placement::planner::Location;
     use crate::shared::prefix::HostCopyEngine;
     let layout = family.layout();
     let admitted = fit.target_ranks.first().context("missing ERNIE cache rank")?.cache;
@@ -532,7 +531,7 @@ fn pair_live_buckets_go_live_only_together() {
 fn resident_selector_reconciles_exact_owners_and_detects_wrong_size() -> Result<()> {
     use crate::shared::token_io::{SelectPlacement, TokenSelector};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::placement::planner::{Lifetime, Location, serving::SelectorOwners};
+    use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Location, placement::planner::serving::SelectorOwners};
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.configure_memory(&library, 1, 1 << 30)?;
@@ -573,7 +572,7 @@ pub enum Topology<'p> { Pair([i32; 2], &'p [std::net::SocketAddr]), Spark { coor
 
 /// The actual scheduler startup uses the same eager contract as the CPU
 /// placement adapter; testable without loading the native library.
-pub fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_loader::plan::checkpoint::CoreView, request: fit::FitRequest,
+pub fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_loader_placement::plan::checkpoint::CoreView, request: fit::FitRequest,
     max_sequences: usize, prefix: &mut crate::shared::prefix::PrefixArgs,
     select: crate::shared::token_io::SelectPlacement, decode_graphs: bool) -> Result<fit::FitRequest> {
     use crate::shared::{prefix::Toggle, token_io::SelectPlacement};
@@ -662,7 +661,7 @@ pub unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
         && (1..=8).contains(&peers.len()), "ERNIE eager Spark target topology");
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
-    let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
+    let active = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library,
         cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });
@@ -679,7 +678,7 @@ pub unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
         // Auto onboarding needs the local producer's code before the solver can
         // charge its full physical footprint. Even if no layer is selected,
         // these measured modules stay retained for the session.
-        if request.onboard != cuteafd_loader::placement::Onboard::Layers(0) {
+        if request.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0) {
             target_modules = Some(experts::preload_local_modules(device, &package, request.stage_rows, 1)?);
         }
         if request.drafter {
@@ -709,7 +708,7 @@ pub unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
     rank.configure_decode_buckets(&programs, bucket_mode, decode_graph_state(&request),
-        request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
+        request.attention == cuteafd_loader_placement::placement::AttentionPlacement::Context)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
         let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };
@@ -861,12 +860,9 @@ fn ernie55_flash_measures_native_preload_before_admitting_workers() -> Result<()
 fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
     use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
     use clap::Parser;
-    use cuteafd_loader::{
-        families::ernie55_flash::kv::{KvFormats, UNIT_TOKENS},
-        placement::{Onboard, PoolFacts, planner::Context},
-        plan::testing::SimCluster,
-        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides},
-    };
+    use cuteafd_loader_ernie55_flash::{families::ernie55_flash::kv::KvFormats, families::ernie55_flash::kv::UNIT_TOKENS};
+    use cuteafd_loader_placement::{placement::Onboard, placement::PoolFacts, placement::planner::Context, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_plan::plan::testing::SimCluster;
     #[derive(Parser)]
     struct Args { #[command(flatten)] prefix: PrefixArgs }
     let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))? )?;
@@ -899,7 +895,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
         let draft_tp2 = drafter && gpus == 2 && !(sparks == 4 && waves == 1);
         layout.tp2_dflash = draft_tp2;
-        if gpus == 2 && sparks > 0 { layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(12)); }
+        if gpus == 2 && sparks > 0 { layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(12)); }
         layout.concurrency = 8;
         layout.mimo_prefix_entries = entries;
         layout.mimo_prefix_mark_bytes = mark_mib << 20;
@@ -911,39 +907,39 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         })?;
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
-        let raw = fit::FitRequest { attention: cuteafd_loader::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
-            resident_weight_limit: cuteafd_loader::placement::ResidentWeights(73 << 30),
+        let raw = fit::FitRequest { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+            resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights(73 << 30),
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
                 Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
                     host_total: if host == "auto" { 256 << 30 } else { 0 }, concurrency: 8 })
-            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), host_mapping: Default::default(),
+            }, reserve: cuteafd_loader_placement::placement::reserve::gpu_item("ernie55_flash"), host_mapping: Default::default(),
                 preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 9];
-        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
-        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Device, true).is_err());
-        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Host, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Device, true).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Host, false).is_err());
         let mut partial = prefix.clone();
         partial.prefix_partial = crate::shared::prefix::Toggle::On;
-        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut partial, SelectPlacement::Device, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut partial, SelectPlacement::Device, false).is_err());
         if gpus == 2 && sparks > 0 {
             let mut refused = raw.clone();
             refused.onboard = Onboard::Layers(42);
-            let error = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
+            let error = prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,
                 refused, 8, &mut prefix.clone(), SelectPlacement::Device, false).unwrap_err();
             assert!(error.to_string().contains("SPARK_COUNT=0"));
             let mut refused_layout = layout.clone();
-            refused_layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(42));
-            let error = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
-                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers).unwrap_err();
+            refused_layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(42));
+            let error = fit::eager_request_from_layout(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,
+                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader_placement::placement::AttentionPlacement::Layers).unwrap_err();
             assert!(error.to_string().contains("SPARK_COUNT=0"));
         }
         let measured = vec![fit::Preweight { total: 96 << 30, free: 95 << 30, modules: 64 << 20 }; gpus];
-        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?
+        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?
             .record_preweight(measured.clone())?;
-        let scheduler = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw, 8, &mut prefix, SelectPlacement::Device, false)?
+        let scheduler = prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, raw, 8, &mut prefix, SelectPlacement::Device, false)?
             .record_preweight(measured)?;
         // Both are independently constructed from the user-facing settings,
         // including non-default rows, marks and fixed CPU-only budget fixtures.

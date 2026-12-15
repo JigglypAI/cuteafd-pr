@@ -8,9 +8,9 @@
 use super::{admission, EngineArgs};
 use clap::Parser;
 use cuteafd_core::memory_layout::{Category, MemoryLayout};
-use cuteafd_loader::placement::{Baseline, Onboard, OnboardSetting, Placement};
-use cuteafd_loader::plan::{layout::LayoutOptions, ExpertPlacement, PlanInput, PlanOptions};
-use cuteafd_loader::serving_capacity::Exl3Epilogue;
+use cuteafd_loader_placement::{placement::Baseline, placement::Onboard, placement::OnboardSetting, placement::Placement};
+use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
+use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -37,13 +37,13 @@ struct Case<'a> {
     exchange_f32: bool,
     peer_budget: Option<u64>,
     /// `--attention-placement` on both sides (`None`: auto).
-    attention: Option<cuteafd_loader::placement::AttentionPlacement>,
+    attention: Option<cuteafd_loader_placement::placement::AttentionPlacement>,
 }
 
 impl Case<'_> {
     fn sms(&self, rank: usize) -> u32 {
         let budget = if rank == 1 { self.peer_budget.unwrap_or(self.budget) } else { self.budget };
-        self.physical_sms.unwrap_or_else(|| cuteafd_loader::placement::ArchContext::for_device("sm_120", budget).sms)
+        self.physical_sms.unwrap_or_else(|| cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", budget).sms)
     }
 }
 
@@ -55,12 +55,12 @@ impl Case<'_> {
 struct Shared {
     input: PlanInput,
     /// The runtime catalog of a launch that drops the bundled draft.
-    draft_off: OnceLock<anyhow::Result<cuteafd_loader::OfficialV41Catalog>>,
+    draft_off: OnceLock<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>>,
 }
 
 impl Shared {
     fn open(snapshot: &Path) -> anyhow::Result<Self> {
-        let input = PlanInput::open(snapshot)?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(snapshot, cuteafd_loader_deepseek::FAMILIES)?;
         anyhow::ensure!(input.checkpoint().missing_shards.is_empty(),
             "incomplete V4 checkpoint {}: unreadable shards {:?}", snapshot.display(), input.checkpoint().missing_shards);
         input.expert_catalog()?;
@@ -70,11 +70,11 @@ impl Shared {
     /// serve-dsv4's own catalog for this launch shape: the planner's, when the
     /// launch keeps the checkpoint's bundled draft (`select_draft` is then a
     /// no-op), else the stripped catalog, read and stripped once per snapshot.
-    fn catalog(&self, dspark: bool) -> anyhow::Result<&cuteafd_loader::OfficialV41Catalog> {
+    fn catalog(&self, dspark: bool) -> anyhow::Result<&cuteafd_loader_placement::OfficialV41Catalog> {
         if dspark { return self.input.expert_catalog(); }
         match self.draft_off.get_or_init(|| {
-            let mut catalog = cuteafd_loader::read_expert_catalog(&self.input.checkpoint().snapshot)?;
-            catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::selected("deepseek_v4", "off"))?;
+            let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&self.input.checkpoint().snapshot, cuteafd_loader_deepseek::FAMILIES)?;
+            cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V4, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v4", "off"))?;
             Ok(catalog)
         }) {
             Ok(catalog) => Ok(catalog),
@@ -89,7 +89,7 @@ fn planned(shared: &Shared, case: &Case<'_>) -> (MemoryLayout, bool, Vec<String>
 
 fn plan_options(case: &Case<'_>, host: bool) -> PlanOptions {
     PlanOptions { placement: ExpertPlacement::from_spark_ranks(case.sparks),
-        layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: (0..case.rtx).map(|g| if g == 1 { case.peer_budget.unwrap_or(case.budget) } else { case.budget }).collect(), context_tokens: case.context,
+        layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: (0..case.rtx).map(|g| if g == 1 { case.peer_budget.unwrap_or(case.budget) } else { case.budget }).collect(), context_tokens: case.context,
             // Retained measured fixtures and the direct EngineArgs default are C8.
             concurrency: 8, expert_usage: true, physical_sms: case.physical_sms, host_cache_bytes: if host { None } else { Some(0) }, workspace_manifest: Some(case.manifest.to_path_buf()), onboard: case.onboard, exchange_f32: case.exchange_f32,
             native_mtp_layers: if case.dspark { 3 } else { 0 }, tp2_dspark_experts: case.tp2_draft, ..Default::default() }),
@@ -124,17 +124,17 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
 }
 
 fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp1_available: bool,
-    check_upload: bool, host: bool, report: &cuteafd_loader::plan::PlanReport, launch_args: &[&str],
+    check_upload: bool, host: bool, report: &cuteafd_loader_plan::plan::PlanReport, launch_args: &[&str],
     expected_program_rows: Option<usize>) -> anyhow::Result<admission::Admission> {
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(case.manifest)?)?;
     cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.sms(0))?;
     let catalog = shared.catalog(case.dspark)?;
-    let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
+    let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
     let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
     // Match the launcher's boundary: inventory is an upper bound, while the
     // solved deployment supplies actual peers and exact prefill geometry.
     let world = if report.solver_placement.as_ref().is_some_and(|placement|
-        placement.layers.iter().all(|layer| layer.experts != cuteafd_loader::placement::ExpertHome::Spark)) {
+        placement.layers.iter().all(|layer| layer.experts != cuteafd_loader_placement::placement::ExpertHome::Spark)) {
         0
     } else { case.sparks };
     let peers = (0..world).map(|r| format!("10.0.0.{}:1970{r}", r + 1)).collect::<Vec<_>>().join(",");
@@ -183,15 +183,15 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
         pending_code, weights_resident: false, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: tp1_available.then_some(expert_workspace),
-        tp2_workspace: if case.rtx == 2 { cuteafd_loader::serving_capacity::deepseek_v4_tp2_workspace(
+        tp2_workspace: if case.rtx == 2 { cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tp2_workspace(
             &catalog, Some(case.manifest), max_rows).ok().map(|b| [b; 2]) } else { None },
-        exchange_f32: case.exchange_f32, physical: Vec::new(), host_memory: cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram };
+        exchange_f32: case.exchange_f32, physical: Vec::new(), host_memory: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram };
     let facts = admission::inputs(&cli.engine, &inputs)?;
     let admitted = admission::admit(&facts)?;
     assert_eq!(admitted.solved.pool_policy, report.phase_ledger.as_ref().unwrap().pool_policy);
     let placement = &admitted.placement;
     crate::shared::context::pool_context("deepseek_v4", facts.serving_context, usize::try_from(placement.pool_tokens)?)?;
-    assert_eq!(placement.residual.last(), Some(&cuteafd_loader::placement::ResidualHome::Owned(0)),
+    assert_eq!(placement.residual.last(), Some(&cuteafd_loader_placement::placement::ResidualHome::Owned(0)),
         "V4 final residual must live on the rank0 head, not on both ranks");
     assert!(placement.hops.iter().all(|hop| hop.row_bytes == 4 * cfg.dim as u64 * 2),
         "V4 hop plan: every point carries the admitted row geometry");
@@ -213,7 +213,7 @@ fn runtime_admission(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
 
 /// serve-dsv4's `local::workspace_bytes` without CUDA: the EXL3 package's
 /// capacity arenas plus BF16 output rows, or the native export's scratch.
-fn layout_expert_workspace(case: &Case<'_>, catalog: &cuteafd_loader::OfficialV41Catalog,
+fn layout_expert_workspace(case: &Case<'_>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     rows: u64) -> anyhow::Result<u64> {
     let shape = *catalog.routed_experts();
     match catalog.exl3() {
@@ -222,13 +222,13 @@ fn layout_expert_workspace(case: &Case<'_>, catalog: &cuteafd_loader::OfficialV4
             let family = if shape.hidden == 4096 { "dsv4f" } else { "dsv4p" };
             let root = case.manifest.parent().unwrap().join("exl3").join(format!("exl3-{family}-k{tiers}/rtx-tp1"));
             // As local::workspace_bytes: every capacity up to the first at or above the rows, once.
-            let manifests = cuteafd_loader::placement::inventory::exl3_capacities(rows).into_iter()
+            let manifests = cuteafd_loader_placement::placement::inventory::exl3_capacities(rows).into_iter()
                 .map(|n| -> anyhow::Result<serde_json::Value> {
                     Ok(serde_json::from_slice(&std::fs::read(root.join(format!("m{n}/v41_exl3.json")))?)?)
                 }).collect::<anyhow::Result<Vec<_>>>()?;
-            Ok(cuteafd_loader::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum)? + rows * shape.hidden as u64 * 2)
+            Ok(cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum)? + rows * shape.hidden as u64 * 2)
         }
-        None => Ok(cuteafd_loader::serving_capacity::deepseek_v4_native_workspace(shape.hidden as u64,
+        None => Ok(cuteafd_loader_deepseek::serving_capacity::deepseek_v4_native_workspace(shape.hidden as u64,
             shape.intermediate as u64, shape.experts as u64, shape.topk as u64, rows)?),
     }
 }
@@ -241,7 +241,7 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
     assert_eq!(layout.pool_tokens, runtime.pool_tokens, "{label}: pool");
     for (gpu, items) in runtime.items.iter().enumerate() {
         let device = &layout.devices[gpu];
-        let sampled_source = cuteafd_loader::placement::sampled_baseline::source("V4 context and selected modules");
+        let sampled_source = cuteafd_loader_placement::placement::sampled_baseline::source("V4 context and selected modules");
         let sampled = items.iter().filter(|item| item.group == sampled_source).collect::<Vec<_>>();
         assert_eq!(sampled.len(), 1, "{label}: rtx{gpu} has one measured context owner");
         let context = device.items.iter().filter(|item| item.group == "context+modules")
@@ -257,7 +257,7 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
         }
         let budget = if gpu == 1 { case.peer_budget.unwrap_or(case.budget) } else { case.budget };
         // No headroom floor: the cap less the V4 family reserve (0 by default).
-        assert_eq!(budget - device.capacity_bytes, cuteafd_loader::placement::reserve::gpu("deepseek_v4"),
+        assert_eq!(budget - device.capacity_bytes, cuteafd_loader_placement::placement::reserve::gpu("deepseek_v4"),
             "{label}: rtx{gpu} reserve");
     }
     let notes = runtime.expert_ranges.iter().enumerate().map(|(gpu, r)|
@@ -269,7 +269,7 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
     assert_eq!(runtime.residual.len(), runtime.layers.len() + 1, "{label}: residual homes");
     assert!(runtime.hops.iter().all(|h| !h.charged()), "{label}: V4 hops");
     assert!(runtime.items.iter().flatten().all(|i| i.group != "residual hops"), "{label}: hop buffers");
-    let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1).unwrap();
+    let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1).unwrap();
     super::check_modes(&runtime, case.rtx == 2, &cfg).unwrap_or_else(|e| panic!("{label}: {e:#}"));
     assert!(super::check_modes(&runtime, case.rtx != 2, &cfg).is_err(), "{label}: the other engine shape is refused");
     if let Some(t) = runtime.tp2 {
@@ -286,12 +286,12 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
 }
 
 fn synthetic(dir: &Path) -> PathBuf {
-    cuteafd_loader::plan::testing::write_v4_snapshot(dir);
+    cuteafd_loader_deepseek::plan::testing::write_v4_snapshot(dir);
     let mut manifest = serde_json::json!({"capacities": {"prefill_rows": 4096, "decode_rows": 64, "max_context": 1048576},
         "programs": [{"family": "dsv4f", "name": "dsv4f_sparse_mla_decode_c128_m64", "params": {"indexed_width": 8192}},
             {"name": "dsv4f_index_topk_decode_m64", "scratch_bytes_at_capacity": {"scratch": 8653824}},
             {"name": "dsv4f_index_topk_prefill_m4096", "scratch_bytes_at_capacity": {"scratch": 558007296}}]});
-    cuteafd_loader::plan::testing::append_native_segment_programs(&mut manifest);
+    cuteafd_loader_placement::plan::testing::append_native_segment_programs(&mut manifest);
     let path = dir.join("PROGRAMS.json");
     std::fs::write(&path, manifest.to_string()).unwrap();
     path
@@ -342,11 +342,12 @@ fn planner_equals_runtime_topology_selected_live_units() {
 
 #[test]
 fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
-    use cuteafd_loader::placement::{AttentionPlacement, families::deepseek_v4 as v4};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v4 as v4;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     let dir = tempfile::tempdir().unwrap();
     let manifest = synthetic_context(dir.path());
     let shared = Shared::open(dir.path()).unwrap();
-    let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(dir.path(), 0).unwrap();
+    let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(dir.path(), 0).unwrap();
     for host in [false, true] {
         for rtx in [1, 2] {
             for attention in [AttentionPlacement::Heads, AttentionPlacement::Context] {
@@ -357,7 +358,7 @@ fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
                 let (layout, supported, hints) = planned_with_host(&shared, &case, host);
                 assert!(supported, "{hints:?}");
                 let runtime = runtime_with_host(&shared, &case, &layout, true, false, host).unwrap();
-                let geometry = cuteafd_loader::serving_capacity::deepseek_v4_cache_geometry(&cfg, rtx, 4096, 0).unwrap();
+                let geometry = cuteafd_loader_deepseek::serving_capacity::deepseek_v4_cache_geometry(&cfg, rtx, 4096, 0).unwrap();
                 let mark = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).max().unwrap();
                 // Heads replicas cannot both be restored through the single-owner host copy path.
                 let effective = v4::host_marks_enabled(rtx, attention == AttentionPlacement::Context, host);
@@ -390,7 +391,7 @@ fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
 fn planner_equals_runtime_deepseek_v4_fixture_context() {
     // The C4 split halves only the records; keep a common pool to price it.
     let _guard = cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-        use cuteafd_loader::placement::{AttentionPlacement, LayerMode};
+        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::LayerMode};
         let dir = tempfile::tempdir().unwrap();
         let manifest = synthetic_context(dir.path());
         let shared = Shared::open(dir.path()).unwrap();
@@ -402,7 +403,7 @@ fn planner_equals_runtime_deepseek_v4_fixture_context() {
         assert_eq!(auto, context, "auto is context where the build carries the programs");
         assert_ne!(auto, heads);
         assert_eq!(context.attention_placement, AttentionPlacement::Context);
-        let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(dir.path(), 1).unwrap();
+        let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(dir.path(), 1).unwrap();
         for (layer, (a, &ratio)) in context.layers.iter().zip(&cfg.compress_ratios).enumerate() {
             assert_eq!(a.mode, if ratio == 4 { LayerMode::ContextSplit } else { LayerMode::HeadSplit }, "layer {layer}");
         }
@@ -420,7 +421,7 @@ fn planner_equals_runtime_deepseek_v4_fixture_context() {
             let units = heads.pool_tokens / 256;
             let delta = bytes(&heads, gpu, "KV arena").abs_diff(bytes(&context, gpu, "KV arena"));
             let exact = 45_888 * units - 2 * 45_888;
-            let rounding = cuteafd_loader::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
+            let rounding = cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
             assert!(delta.abs_diff(exact) < rounding,
                 "rtx{gpu} C4 records halve: {delta} vs {exact} ± {rounding}");
         }
@@ -435,11 +436,11 @@ fn planner_equals_runtime_deepseek_v4_fixture_context() {
 
 #[test]
 fn preload_equals_frozen_measured_admission_after_native_uploads() {
-    use cuteafd_loader::placement::AttentionPlacement;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     let dir = tempfile::tempdir().unwrap();
     let manifest = synthetic_context(dir.path());
     for dspark in [false, true] {
-        if dspark { cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3); }
+        if dspark { cuteafd_loader_deepseek::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3); }
         let shared = Shared::open(dir.path()).unwrap();
         for rtx in [1, 2] {
             for attention in [AttentionPlacement::Heads, AttentionPlacement::Context] {
@@ -480,7 +481,7 @@ fn planner_equals_runtime_deepseek_v4_fixture() {
                     // The default: pool first for Flash on one or two RTX (`default_onboard`).
                     let routed = shared.catalog(false).unwrap().routed_experts().routed_layers();
                     let effective = onboard.map(|setting| setting.resolve(routed))
-                        .unwrap_or_else(cuteafd_loader::placement::families::deepseek_v4::default_onboard);
+                        .unwrap_or_else(cuteafd_loader_deepseek::placement::families::deepseek_v4::default_onboard);
                     match effective {
                         Onboard::Auto => assert_eq!(placement.pool_tokens, 2 << 20, "the uniform 2M target fits these cards"),
                         Onboard::Layers(n) => {
@@ -510,7 +511,7 @@ fn planner_all_local_auto_pool_matches_forwarded_runtime_admission() {
     assert!(report.placement_supported, "{:?}", report.hints);
     assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(4096), Some(1)));
     assert!(report.solver_placement.as_ref().unwrap().layers.iter().all(|layer|
-        layer.experts != cuteafd_loader::placement::ExpertHome::Spark));
+        layer.experts != cuteafd_loader_placement::placement::ExpertHome::Spark));
     assert!(plan_options(&case, false).layout.unwrap().pool_tokens.is_none());
     let layout = report.memory_layout.unwrap();
     let runtime = runtime(&shared, &case, &layout).unwrap();
@@ -522,7 +523,7 @@ fn planner_all_local_auto_pool_matches_forwarded_runtime_admission() {
 fn planner_equals_runtime_deepseek_v4_fixture_tp2_asym_dspark_f32() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = synthetic_context(dir.path());
-    cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
+    cuteafd_loader_deepseek::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
     let shared = Shared::open(dir.path()).unwrap();
     for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(2)), Some(OnboardSetting::All)] {
         for exchange_f32 in [false, true] {
@@ -542,7 +543,7 @@ fn planner_equals_runtime_deepseek_v4_fixture_tp2_asym_dspark_f32() {
 fn planner_equals_runtime_v4_bundled_draft_off() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = synthetic_context(dir.path());
-    cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
+    cuteafd_loader_deepseek::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
     let shared = Shared::open(dir.path()).unwrap();
     for rtx in [1, 2] {
         let case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
@@ -582,10 +583,10 @@ fn removed_peer_expert_ranges_has_a_clear_error() {
 
 #[test]
 fn planner_equals_runtime_deepseek_v4_decode_rows_boundaries() {
-    use cuteafd_loader::placement::AttentionPlacement;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     let dir = tempfile::tempdir().unwrap();
     let manifest_path = synthetic_context(dir.path());
-    cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
+    cuteafd_loader_deepseek::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
     // Add the wide _m128 decode & context-split programs alongside _m64.
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let programs = manifest["programs"].as_array_mut().unwrap();
@@ -625,7 +626,7 @@ fn planner_equals_runtime_deepseek_v4_decode_rows_boundaries() {
             assert_eq!(runtime.placement.items.len(), rtx, "{label}: runtime ranks");
             assert_eq!(planned_placement.items.len(), rtx, "{label}: planned ranks");
             for rank in 0..rtx {
-                let sampled = cuteafd_loader::placement::sampled_baseline::source("V4 context and selected modules");
+                let sampled = cuteafd_loader_placement::placement::sampled_baseline::source("V4 context and selected modules");
                 let mut served = runtime.placement.items[rank].clone();
                 let mut planned = planned_placement.items[rank].clone();
                 // The baseline is opaque at runtime and estimated offline.
@@ -689,7 +690,7 @@ fn live_snapshot_selection_is_pinned_and_deterministic() {
 fn equality_input_refuses_missing_or_truncated_shards() {
     for truncated in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_v4_snapshot(dir.path());
+        cuteafd_loader_deepseek::plan::testing::write_v4_snapshot(dir.path());
         let shard = dir.path().join("model-00001-of-00001.safetensors");
         if truncated {
             std::fs::OpenOptions::new().write(true).open(&shard).unwrap().set_len(9).unwrap();
@@ -749,7 +750,7 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
-    let inputs = cuteafd_loader::plan::inputs::v4_placement_inputs().unwrap();
+    let inputs = cuteafd_loader_placement::plan::inputs::v4_placement_inputs().unwrap();
     let flash = snapshot("deepseek-ai/DeepSeek-V4-Flash-0731").expect("required Flash checkpoint missing");
     let pro = snapshot("wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1")
         .expect("required Pro EXL3 K2 checkpoint missing");
@@ -855,7 +856,7 @@ fn run_live_v4_equality(sms: u32, test_name: &str) {
 
 #[test]
 fn planner_equals_runtime_deepseek_v4_missing_tp2_package() {
-    let inputs = cuteafd_loader::plan::inputs::v4_placement_inputs().unwrap();
+    let inputs = cuteafd_loader_placement::plan::inputs::v4_placement_inputs().unwrap();
     let pro = snapshot("wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1")
         .expect("required Pro EXL3 K2 checkpoint missing");
     let dir = tempfile::tempdir().unwrap();
@@ -873,7 +874,7 @@ fn planner_equals_runtime_deepseek_v4_missing_tp2_package() {
         let p = assert_equal(&shared, &case, &format!("missing TP2 package {onboard:?}"));
         assert_eq!(p.onboard_layers, 0);
         assert!(p.tp2.is_none());
-        assert!(p.layers.iter().all(|l| l.experts == cuteafd_loader::placement::ExpertHome::Spark));
+        assert!(p.layers.iter().all(|l| l.experts == cuteafd_loader_placement::placement::ExpertHome::Spark));
         assert!(p.expert_ranges.iter().all(|r| r.layers == 0 && r.peak_bytes == 0));
     }
 }
@@ -917,7 +918,7 @@ struct FixtureGpu {
 
 impl FixtureGpu {
     fn context_bytes(&self) -> u64 {
-        cuteafd_loader::placement::inventory::ArchContext::for_device(
+        cuteafd_loader_placement::placement::inventory::ArchContext::for_device(
             "sm_120", self.total_bytes).context_bytes
     }
     fn free_with_current_code(&self, code: u64) -> u64 {
@@ -979,7 +980,7 @@ const MIB: u64 = 1 << 20;
 #[test]
 fn planner_equals_runtime_deepseek_v4_measured() {
     let dir = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon-shared").join("src/shared/placement_fixtures");
-    let inputs = cuteafd_loader::plan::inputs::v4_placement_inputs().unwrap();
+    let inputs = cuteafd_loader_placement::plan::inputs::v4_placement_inputs().unwrap();
     let mut checked = 0;
     let mut failures = Vec::new();
     let mut paths = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
@@ -1007,12 +1008,12 @@ fn planner_equals_runtime_deepseek_v4_measured() {
             let (layout, supported, hints) = planned(&shared, &case);
             assert!(supported, "{label}: planner refused: {:?} {:?}", layout.notes, hints);
             let catalog = shared.input.expert_catalog().unwrap();
-            let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(&snapshot, 1).unwrap();
-            let arch = cuteafd_loader::placement::inventory::ArchContext::for_device(
-                "sm_120", cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
+            let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(&snapshot, 1).unwrap();
+            let arch = cuteafd_loader_placement::placement::inventory::ArchContext::for_device(
+                "sm_120", cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES);
             let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
-            let code = (0..fixture.rtx).map(|rank| cuteafd_loader::placement::inventory::loaded_code_allowance(
-                family, cuteafd_loader::placement::families::deepseek_v4::code_experts(&catalog),
+            let code = (0..fixture.rtx).map(|rank| cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+                family, cuteafd_loader_deepseek::placement::families::deepseek_v4::code_experts(&catalog),
                 fixture.rtx == 2, rank as u8, arch, None).bytes).collect::<Vec<u64>>();
             // Replay pending-code reservation, retaining the raw launch sample.
             for (gpu, measured) in fixture.gpus.iter().enumerate() {
@@ -1100,7 +1101,7 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(case.manifest)?)?;
     cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, case.sms(0))?;
     let catalog = shared.catalog(case.dspark)?;
-    let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
+    let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(case.snapshot, 1)?;
     let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
     let peers = (0..case.sparks).map(|r| format!("10.0.0.{}:1970{r}", r + 1)).collect::<Vec<_>>().join(",");
     let mut argv = vec!["serve".to_string(), "--snapshot".into(), case.snapshot.display().to_string(),
@@ -1113,10 +1114,10 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     cli.prefix.resolve_entries(cli.engine.max_sequences);
     let stages = (0..).take_while(|stage| catalog.tensors().iter()
         .any(|t| t.metadata.name.starts_with(&format!("mtp.{stage}.")))).count();
-    let arch = cuteafd_loader::placement::inventory::ArchContext::for_device(
-        "sm_120", cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES);
-    let code = (0..fixture.rtx).map(|rank| cuteafd_loader::placement::inventory::loaded_code_allowance(
-        family, cuteafd_loader::placement::families::deepseek_v4::code_experts(&catalog),
+    let arch = cuteafd_loader_placement::placement::inventory::ArchContext::for_device(
+        "sm_120", cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES);
+    let code = (0..fixture.rtx).map(|rank| cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+        family, cuteafd_loader_deepseek::placement::families::deepseek_v4::code_experts(&catalog),
         fixture.rtx == 2, rank as u8, arch, None).bytes).collect::<Vec<u64>>();
     let mut pending_code = Vec::new();
     let gpus = fixture.gpus.iter().enumerate().map(|(gpu, g)| {
@@ -1133,9 +1134,9 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
         pending_code, weights_resident: true, cache_stages: stages, prefill_rows: prefill.unit_rows as usize,
         decode_rows,
         max_context: case.context as usize, prefix: Some(&cli.prefix), expert_workspace: Some(expert_workspace),
-        tp2_workspace: if case.rtx == 2 { cuteafd_loader::serving_capacity::deepseek_v4_tp2_workspace(
+        tp2_workspace: if case.rtx == 2 { cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tp2_workspace(
             &catalog, Some(case.manifest), max_rows).ok().map(|b| [b; 2]) } else { None },
-        exchange_f32: case.exchange_f32, physical: Vec::new(), host_memory: cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram };
+        exchange_f32: case.exchange_f32, physical: Vec::new(), host_memory: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram };
     let facts = admission::inputs(&cli.engine, &inputs)?;
     Ok(admission::admit(&facts)?.placement)
 }

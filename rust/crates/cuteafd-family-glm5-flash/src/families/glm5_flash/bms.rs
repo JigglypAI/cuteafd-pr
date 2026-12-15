@@ -35,8 +35,8 @@ use cuteafd_core::{BmsMarkSegment, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OW
     KV_BMS_STAGING_SLOTS_OWNER};
 use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-use cuteafd_loader::placement::families::glm5_flash::GlmfBmsCharges;
+use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfBmsCharges;
 use std::ffi::c_void;
 use std::ops::Range;
 
@@ -261,7 +261,7 @@ pub fn prefill_cuts(start: usize, span: usize, unit_rows: usize) -> Result<Vec<u
 /// this family's modules).
 #[cfg(test)]
 pub fn tests_config() -> GlmNextConfig {
-    let mut hf = cuteafd_loader::plan::testing::glm5_flash_config(45);
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(45);
     hf["text_config"]["layer_types"] = (0..45)
         .map(|l| if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect();
     GlmNextConfig::from_hf(&hf).unwrap().with_kv_cache(cuteafd_core::MlaKvLayout::I4m).unwrap()

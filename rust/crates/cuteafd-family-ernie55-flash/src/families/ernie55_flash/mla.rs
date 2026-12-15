@@ -9,12 +9,12 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
     programs::{BoundProgram, Programs, Scalar},
 };
-use cuteafd_loader::families::ernie55_flash::{execution::SELECTOR_SCRATCH, kv::mla_program_names};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::execution::SELECTOR_SCRATCH, families::ernie55_flash::kv::mla_program_names};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use cuteafd_ffi::programs::ProgramSpec;
 
-use cuteafd_loader::families::ernie55_flash::programs::mla_contracts as contracts;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::mla_contracts as contracts;
 
 #[cfg(test)]
 pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: usize, sms: usize) -> Result<()> {
@@ -72,10 +72,10 @@ impl<'a> MlaNative<'a> {
         );
         let mut loaded = BTreeMap::new();
         let [rank_pack, attention] = mla_program_names(format, stride);
-        let extra = context_split.then(|| cuteafd_loader::families::ernie55_flash::programs::context_contracts(format));
+        let extra = context_split.then(|| cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::context_contracts(format));
         // The shared MLA Option (a) programs are validated here like every contract and bound
         // once, through the shared binding (`CacheRank::bind_bms`).
-        let shared = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(format);
+        let shared = cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::mla_bms_programs(format);
         for c in contracts(format, stride).into_iter().chain(extra.into_iter().flatten()) {
             c.validate(programs.spec(&c.name)?, rows, context)?;
             if shared.as_ref().is_some_and(|names| names.contains(&c.name)) { continue; }
@@ -85,9 +85,9 @@ impl<'a> MlaNative<'a> {
         let wide = decode_rows > 64;
         let partial_name = format!("ernie55_context_partial_{}", format.program_tag());
         let (attention_decode, partial_decode_name) = if wide {
-            let wide_mla = cuteafd_loader::families::ernie55_flash::programs::wide_mla_contracts(format);
+            let wide_mla = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::wide_mla_contracts(format);
             let wide_ctx = context_split
-                .then(|| cuteafd_loader::families::ernie55_flash::programs::wide_context_contracts(format));
+                .then(|| cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::wide_context_contracts(format));
             for c in wide_mla.into_iter().chain(wide_ctx.into_iter().flatten()) {
                 c.validate(programs.spec(&c.name)?, decode_rows, context)?;
                 let program = programs.bound(&c.name, c.pointers)?;
@@ -188,7 +188,7 @@ impl<'a> MlaNative<'a> {
 
     /// The BMS pre-pass (`ernie55_mla_bms_latent*`): the rank pack's normalization and RoPE,
     /// leaving each row's BF16 latent `[rows, 512]` and RoPE key `[rows, 64]`
-    /// ([`cuteafd_loader::families::ernie55_flash::programs::BMS_LATENT_POINTERS`]).
+    /// ([`cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::BMS_LATENT_POINTERS`]).
     ///
     /// # Safety
     /// As [`Self::rank_pack`], with `latent` and `rope` in place of the slots and records.
@@ -266,7 +266,7 @@ impl<'a> MlaNative<'a> {
                 && (scratch.ptr as usize).is_multiple_of(16)
                 && scratch.bytes
                     >= rows
-                        * cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW,
+                        * cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW,
             "ERNIE MLA attention scratch extent"
         );
         let name = match (phase, &self.attention_decode) {
@@ -391,7 +391,7 @@ pub struct AttentionUnit<'a> {
         'a,
         cuteafd_core::memory_layout::arena_class::ReadWrite,
     >,
-    layout: cuteafd_loader::families::ernie55_flash::execution::SectionLayout,
+    layout: cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::SectionLayout,
     compute: Buffer,
     rows: usize,
     context: usize,
@@ -411,7 +411,7 @@ impl<'a> AttentionUnit<'a> {
     ) -> Result<Self> {
         let (rows, context) = (native.rows, native.context);
         let bms = native.format.is_bms();
-        let layout = cuteafd_loader::families::ernie55_flash::execution::SectionLayout::for_placement(
+        let layout = cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::SectionLayout::for_placement(
             rows, context, native.stride, ranks, state_slots, native.context_split.then_some((native.format, decode_rows)), bms,
         )?;
         ensure!(layout.backing.bytes() == admitted, "ERNIE section workspace admission");
@@ -435,7 +435,7 @@ impl<'a> AttentionUnit<'a> {
                 let slots: Vec<i32> = (0..i32::try_from(rows)?).collect();
                 out.stream.device.library.copy_h2d(out.buffer("pack_slots")?, word_bytes(&slots))?;
             }
-            for name in cuteafd_loader::families::ernie55_flash::execution::section_h2d_planes(bms)
+            for name in cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::section_h2d_planes(bms)
                 .chain(native.context_split.then_some("gather_pages")) {
                 // SAFETY: stable owned arena view on its exclusive stage stream.
                 unsafe {
@@ -580,7 +580,7 @@ impl<'a> AttentionUnit<'a> {
 
 /// The row slot planes an MLA launch uploads, by section view: each row's write slot (`slots`)
 /// and, on a BMS section, the open-page writer's `i64` physical slot and staging slot
-/// ([`cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES`]). The eager sections
+/// ([`cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::BMS_H2D_PLANES`]). The eager sections
 /// ([`AttentionUnit::upload`]) and the graphed steps (`upload_step_metadata`) both upload
 /// exactly these, so a writer never reads another launch's slots.
 ///
@@ -591,10 +591,10 @@ pub(super) fn slot_planes(slots: &[i32], staging: &[i32], bms: bool, split: bool
     let mut planes = vec![("slots", word_bytes(slots).to_vec())];
     if bms {
         ensure!(staging.len() == slots.len(), "ERNIE BMS staging slots cover {} of {} rows", staging.len(), slots.len());
-        let [physical, staged] = cuteafd_loader::families::ernie55_flash::execution::BMS_H2D_PLANES else {
+        let [physical, staged] = cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::BMS_H2D_PLANES else {
             anyhow::bail!("ERNIE BMS slot planes")
         };
-        let unit = cuteafd_loader::families::ernie55_flash::kv::HCA_SOURCE_PAGE as i64;
+        let unit = cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::HCA_SOURCE_PAGE as i64;
         let bank = |parity: i64| slots.iter().map(move |&slot| {
             let slot = i64::from(slot);
             match (split, slot) {
@@ -626,12 +626,12 @@ mod tests {
     fn bms_ranks_bind_the_landed_option_a_exports() {
         use crate::shared::bms_kernels::{check_mla, mla_fixture, mla_fixture_spec};
         use cuteafd_core::{MlaBmsProgram, MlaKvLayout};
-        use cuteafd_loader::families::ernie55_flash::kv::{mla_bms_owner, mla_bms_programs};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::kv::mla_bms_owner, families::ernie55_flash::kv::mla_bms_programs};
         let fixture = mla_fixture();
         let mut bound = 0;
         for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
             let (names, owner) = (mla_bms_programs(format).unwrap(), mla_bms_owner(format).unwrap());
-            let contracts = cuteafd_loader::families::ernie55_flash::programs::mla_contracts(format, 640);
+            let contracts = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::mla_contracts(format, 640);
             for (name, program) in names.iter().zip(MlaBmsProgram::ALL) {
                 let entry = fixture.iter().find(|entry| entry["name"] == name.as_str()).unwrap_or_else(|| panic!("{name} not exported"));
                 assert_eq!(entry["family"], "ernie55_flash", "{name}");
@@ -659,7 +659,7 @@ mod tests {
     fn bms_launches_bind_the_wave_e_exports() {
         use crate::shared::bms_wave_e;
         use cuteafd_core::MlaKvLayout;
-        use cuteafd_loader::families::ernie55_flash::programs::{context_contracts, mla_contracts};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::programs::context_contracts, families::ernie55_flash::programs::mla_contracts};
         let exported = bms_wave_e::names("ernie55_flash");
         let mut bound = std::collections::BTreeSet::new();
         for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
@@ -674,7 +674,7 @@ mod tests {
                     contract.validate(&spec, 4096, 1048576).unwrap_or_else(|error| panic!("{}: {error:#}", contract.name));
                     // Only the reader takes scratch, within the split-K bytes a row is admitted.
                     if contract.name == reader {
-                        let per_row = cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW;
+                        let per_row = cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW;
                         assert!(spec.scratch.get("scratch").is_some_and(|&bytes| bytes > 0
                             && bytes as usize <= per_row * spec.capacity_rows as usize), "{}: {:?}", contract.name, spec.scratch);
                     } else {
@@ -757,7 +757,7 @@ mod tests {
     #[ignore = "requires the native ERNIE Context AOT receipt"]
     fn exported_context_programs_match_runtime_and_fit() -> Result<()> {
         use cuteafd_core::PhysicalKvLayout;
-        use cuteafd_loader::families::ernie55_flash::programs::context_contracts;
+        use cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::context_contracts;
         let path = std::env::var("CUTEAFD_ERNIE_CONTEXT_RECEIPT")?;
         let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
         let rows = receipt["rows"].as_u64().context("ERNIE receipt row capacity")? as usize;

@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ffi::c_void};
 pub struct CorePrograms<'a> {
     projections: BTreeMap<(usize, usize, usize, &'static str, usize), Projection<'a>>,
     layouts: [Option<ProjectionLayout>; 2],
-    stages: [cuteafd_loader::families::glm5::core::CoreStageLayout; 2],
+    stages: [cuteafd_loader_glm5::families::glm5::core::CoreStageLayout; 2],
     native_bf16: [cuteafd_ffi::draft_projection::DraftProjections<'a>; 2],
     native_fp8: [[cuteafd_ffi::native_attention::Fp8Projections<'a>; 2]; 2],
     native_scratch: [usize; 2],
@@ -21,10 +21,10 @@ pub struct CorePrograms<'a> {
     pub copy: V41PeerCopy<'a>,
 }
 impl<'a> CorePrograms<'a> {
-    pub fn new(programs: &'a Programs<'a>, cfg: &cuteafd_loader::families::glm5::GlmDsaConfig,
+    pub fn new(programs: &'a Programs<'a>, cfg: &cuteafd_loader_glm5::families::glm5::GlmDsaConfig,
         layers: &[super::weights::GlmLayer<'_>], decode_rows: usize, unit: usize, ranks: usize,
-        admitted: Option<&cuteafd_loader::families::glm5::core::CoreRankLayout>) -> Result<Option<Self>> {
-        let decode_cap = cuteafd_loader::placement::families::glm5::decode_program_rows(decode_rows as u64) as usize;
+        admitted: Option<&cuteafd_loader_glm5::families::glm5::core::CoreRankLayout>) -> Result<Option<Self>> {
+        let decode_cap = cuteafd_loader_glm5::placement::families::glm5::decode_program_rows(decode_rows as u64) as usize;
         let rows = unit.max(decode_rows);
         let mut projections = BTreeMap::new();
         let mut layouts: [Option<ProjectionLayout>; 2] = [None, None];
@@ -36,7 +36,7 @@ impl<'a> CorePrograms<'a> {
             ProjectionLayout::new(&projection.program, rows)?;
             let fused = projection.program.has_fused();
             for (layout, rows) in layouts.iter_mut().zip([decode_rows, unit]) {
-                let required = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
+                let required = cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
                     key.0, key.1, rows, fused)?;
                 let required = ProjectionLayout { rows, extents: required.extents };
                 if let Some(layout) = layout { layout.merge(&required)?; } else { *layout = Some(required); }
@@ -56,8 +56,8 @@ impl<'a> CorePrograms<'a> {
         }
         use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput};
         use cuteafd_ffi::native_attention::Fp8Projections;
-        use cuteafd_loader::{families::glm5::core::native_output,
-            placement::planner::native_attention::{NativeProgram, NativePrograms}};
+        use cuteafd_loader_glm5::families::glm5::core::native_output;
+        use cuteafd_loader_placement::{placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms};
         let native_layouts = layers.iter().flat_map(|layer| layer.attention_native.values())
             .map(|weight| &weight.layout).collect::<Vec<_>>();
         let requests = native_layouts.iter().map(|&layout| NativeProgram { layout,
@@ -115,8 +115,8 @@ impl<'a> CorePrograms<'a> {
             } else { format!("{}_swiglu_i{inter}", cfg.program_family()) };
             programs.program(&name, &["gate", "up", "hidden"])?;
         }
-        let stages = [cuteafd_loader::families::glm5::core::CoreStageLayout::new(cfg, decode_rows, ranks, owned)?,
-            cuteafd_loader::families::glm5::core::CoreStageLayout::new(cfg, unit, ranks, owned)?];
+        let stages = [cuteafd_loader_glm5::families::glm5::core::CoreStageLayout::new(cfg, decode_rows, ranks, owned)?,
+            cuteafd_loader_glm5::families::glm5::core::CoreStageLayout::new(cfg, unit, ranks, owned)?];
         ensure!(admitted.stages.as_ref() == Some(&stages), "GLM K6 loaded BF16 stages differ from admission");
         Ok(Some(Self { projections, layouts, stages, native_bf16, native_fp8, native_scratch, native_programs,
             add: programs.library().bf16_f32_add()?, narrow: programs.library().f32_bf16_narrow()?, copy: programs.library().v41_peer_copy()? }))
@@ -158,7 +158,7 @@ impl<'a> CorePrograms<'a> {
     ) -> Result<Self> {
         use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput};
         use cuteafd_ffi::native_attention::Fp8Projections;
-        let stage = || cuteafd_loader::families::glm5::core::CoreStageLayout { extents: BTreeMap::new() };
+        let stage = || cuteafd_loader_glm5::families::glm5::core::CoreStageLayout { extents: BTreeMap::new() };
         Ok(Self {
             projections: BTreeMap::new(),
             layouts: [None, None],
@@ -188,7 +188,7 @@ impl<'a> CorePrograms<'a> {
     pub fn native(&self, weights: &crate::shared::native_attention::NativeAttentionWeights<'_>,
         scratch: &CoreScratch<'_>, input: Buffer, output: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
         let [n, k] = weights.layout.shape;
-        let f32 = usize::from(cuteafd_loader::families::glm5::core::native_output(&weights.layout)
+        let f32 = usize::from(cuteafd_loader_glm5::families::glm5::core::native_output(&weights.layout)
             == cuteafd_ffi::draft_projection::ProjectionOutput::F32);
         // SAFETY: rank-local admitted owners and scratch outlive the ordered stream;
         // typed projection wrappers validate output extents before launch.
@@ -212,7 +212,7 @@ impl<'a> CorePrograms<'a> {
         }
         ensure!(!scratch.prefill, "GLM live native projection requires decode scratch");
         let [n, k] = weights.layout.shape;
-        let f32 = usize::from(cuteafd_loader::families::glm5::core::native_output(&weights.layout)
+        let f32 = usize::from(cuteafd_loader_glm5::families::glm5::core::native_output(&weights.layout)
             == cuteafd_ffi::draft_projection::ProjectionOutput::F32);
         // SAFETY: rank-local admitted owners and scratch outlive the ordered stream;
         // `live_rows_ptr` points to this rank's persistent `DecodeStepHeader.live_rows`;
@@ -349,10 +349,10 @@ impl CoreScratch<'_> {
 }
 fn stage_program(name: &str, ranks: usize) -> bool {
     !name.ends_with("_live")
-        && cuteafd_loader::families::glm5::DensePrograms::Trellis.stage(name, ranks == 2)
+        && cuteafd_loader_glm5::families::glm5::DensePrograms::Trellis.stage(name, ranks == 2)
 }
 fn projection_key(weights: &CoreWeights<'_>) -> (usize, usize, usize, &'static str, usize) {
-    use cuteafd_loader::formats::dense_trellis::TrellisSide;
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     (weights.shape[1], weights.shape[0], if weights.side == TrellisSide::Input { 2 } else { 1 }, book(weights), weights.bits)
 }
 
@@ -367,7 +367,7 @@ pub enum CoreHead<'a> {
 }
 impl<'a> CoreHead<'a> {
     pub fn new(programs:&'a Programs<'a>,weights:&super::weights::GlmHead<'a>,rows:usize,
-        device:Device<'a>,stream:*mut c_void,admitted:&cuteafd_loader::families::glm5::core::CoreRankLayout,
+        device:Device<'a>,stream:*mut c_void,admitted:&cuteafd_loader_glm5::families::glm5::core::CoreRankLayout,
         draft:bool,tag:Tag) -> Result<Self> {
         match weights {
             super::weights::GlmHead::K6(weights) => {
@@ -474,7 +474,7 @@ mod tests {
             {"name": "kimi_stage_rank_pack_m64"}
         ]});
         for ranks in [1, 2] {
-            let admitted = cuteafd_loader::placement::ProgramSet::from_manifest(&manifest,
+            let admitted = cuteafd_loader_placement::placement::ProgramSet::from_manifest(&manifest,
                 if ranks == 2 { &["glm", "glm2", "glm_stage", "glm2_stage"] } else { &["glm", "glm_stage"] });
             let loaded = manifest["programs"].as_array().unwrap().iter()
                 .filter_map(|p| p["name"].as_str()).filter(|name| stage_program(name, ranks)).collect::<Vec<_>>();
@@ -1267,7 +1267,7 @@ mod tests {
             )]);
             // Exact planner/runtime scratch parity at wide 128 rows (zero unexplained bytes).
             let loaded_layout = ProjectionLayout::new(&projections.values().next().unwrap().program, wide_rows)?;
-            let planned_layout = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::for_exact_core(
+            let planned_layout = cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::for_exact_core(
                 k, n, wide_rows, false, codebook, bits,
             )?;
             assert_eq!(loaded_layout.extents, planned_layout.extents);

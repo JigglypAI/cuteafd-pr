@@ -3,8 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{OfficialV41Catalog, placement::PreparedSparkLink,
-    plan::checkpoint::CheckpointView};
+use cuteafd_loader_placement::{OfficialV41Catalog, placement::PreparedSparkLink, plan::checkpoint::CheckpointView};
 use cuteafd_transport::{TcpTransportConfig, ExpertV2Dtype, SparkSessionShape,
     expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     worker_selection::ModelAdmission};
@@ -15,7 +14,7 @@ use crate::shared::{experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy, RtxExpertL
     memory::device::{Device, Stream}};
 use super::forward::RouteViews;
 use crate::shared::experts::exl3::execution::Exl3Modules;
-use cuteafd_loader::families::ernie55_flash::fit::ResidentExpertRank;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::ResidentExpertRank;
 
 /// Compare every physical expert allocation after startup. Shared buffers
 /// observed through additional capacity bindings are views of the first owner.
@@ -29,8 +28,8 @@ pub(super) fn reconcile_arena(lane: &Exl3Tp2<'_>, admission: &ResidentExpertRank
     category: cuteafd_core::memory_layout::Category, arena_bytes: u64) -> Result<()> {
     use std::collections::BTreeMap;
     use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
-    use cuteafd_loader::serving_capacity::Exl3WorkspaceLayout;
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
+    use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
     let shard = match (admission.ranks, admission.rank) {
         (1, 0) => RtxShard::Whole,
         (2, rank @ 0..=1) => RtxShard::Tp2 { rank: rank as u8 },
@@ -220,7 +219,7 @@ pub unsafe fn enqueue_resident_pair(experts: &mut [Exl3Tp2<'_>; 2], layer: usize
 
 /// Prepare the same remote assignment and endpoint charged before KV sizing.
 pub fn admit(view: &CheckpointView, catalog: &OfficialV41Catalog,
-    fit: &cuteafd_loader::families::ernie55_flash::fit::Fit) -> Result<(SparkAdmission, PreparedSparkLink)> {
+    fit: &cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::Fit) -> Result<(SparkAdmission, PreparedSparkLink)> {
     let spark = fit.spark.as_ref().context("ERNIE fit has no Spark workers")?;
     let working = &spark.working;
     let geometry = ExpertGeometry::ERNIE55_FLASH;
@@ -253,7 +252,7 @@ pub fn admit(view: &CheckpointView, catalog: &OfficialV41Catalog,
 /// Select the admitted checkpoint view and layers before bootstrapping its
 /// endpoint on the coordinator device. Only a complete target fit can open it.
 pub fn open<'a>(library: &'a Arc<NativeLibrary>, device: i32, peers: &[SocketAddr],
-    input: &cuteafd_loader::plan::PlanInput, fit: &cuteafd_loader::families::ernie55_flash::fit::Fit,
+    input: &cuteafd_loader_plan::plan::PlanInput, fit: &cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::Fit,
 ) -> Result<crate::shared::memory::device::DeviceOwner<'a, SparkLink<'a>>> {
     let view = input.checkpoint().view.as_ref().context("ERNIE Spark startup requires a selected view")?;
     let (admission, geometry) = admit(view, input.expert_catalog()?, fit)?;
@@ -299,8 +298,9 @@ mod tests {
     #[ignore = "two RTX GPUs, all installed target expert shards and every linked TP2 capacity"]
     fn installed_pair_all_resident_experts_match_the_published_fit() -> Result<()> {
         use cuteafd_core::memory_layout::{Category, DeviceKind};
-        use cuteafd_loader::plan::{checkpoint::{Checkpoint, CoreView},
-            testing::{BudgetedPlanInput, SimCluster}};
+        use cuteafd_loader::plan::testing::BudgetedPlanInput;
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CoreView};
+        use cuteafd_loader_plan::plan::testing::SimCluster;
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT")?);
         let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
         let view = CheckpointView::select(&snapshot, CoreView::Original)?;
@@ -330,15 +330,15 @@ mod tests {
             }).collect();
             Ok(ResidentExpertRank { rank, ranks: 2, rows: 4096, layers: layers.clone(), weights: weight.bytes, workspace })
         };
-        let package = cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&manifest), 2)?;
+        let package = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(catalog, Some(&manifest), 2)?;
         check_installed_pair(catalog, &package, [rank_plan(0)?, rank_plan(1)?])
     }
 
     fn installed_pair(rows: usize, layer_count: usize) -> Result<()> {
-        use cuteafd_loader::serving_capacity::{exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceLayout};
+        use cuteafd_loader_placement::{serving_capacity::exl3_rtx_output_bytes, serving_capacity::Exl3Epilogue, serving_capacity::Exl3WorkspaceLayout};
         let snapshot = std::env::var("CUTEAFD_SNAPSHOT")?;
         let package = std::path::PathBuf::from(std::env::var("CUTEAFD_ERNIE_EXPERT_PACKAGE")?);
-        let catalog = cuteafd_loader::read_expert_catalog(Path::new(&snapshot))?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(Path::new(&snapshot), cuteafd_loader_ernie55_flash::FAMILIES)?;
         let geometry = ExpertGeometry::ERNIE55_FLASH;
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(rows)?;
         let manifests = capacities.iter().map(|capacity| -> Result<serde_json::Value> {
@@ -354,7 +354,7 @@ mod tests {
         let read = |rank| -> Result<ResidentExpertRank> {
             let mut weights = 0u64;
             for &layer in &layers {
-                let bytes = exl3.resident_arena_bytes(cuteafd_loader::V41Exl3Layer::Backbone(layer), 2, rank, false)?;
+                let bytes = exl3.resident_arena_bytes(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), 2, rank, false)?;
                 weights = weights.checked_add(bytes).context("ERNIE loaded rank byte sum")?;
             }
             Ok(ResidentExpertRank { rank, ranks: 2, rows, layers: layers.clone(), weights,
@@ -388,15 +388,15 @@ mod tests {
     #[test]
     fn ordinary_target_worker_admits_bf16_latent_without_wire_requantization() -> Result<()> {
         let exports = [1, 16, 80, 256, 1024, 2048, 2752, 4096];
-        let executions = cuteafd_loader::plan::spark_executions::admit_family("ernie55_flash", &exports, Some(64), 4096, 2)?;
-        let plan = cuteafd_loader::families::ernie55_flash::fit::TargetSpark {
-            working: cuteafd_loader::placement::SparkWorkingSet { spark_ranks: 2, prefill_lanes: 2,
+        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("ernie55_flash", &exports, Some(64), 4096, 2)?;
+        let plan = cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::TargetSpark {
+            working: cuteafd_loader_placement::placement::SparkWorkingSet { spark_ranks: 2, prefill_lanes: 2,
                 ..Default::default() }, executions: executions.clone(),
         };
         let link = plan.link()?;
         assert_eq!(link.geometry().endpoints.endpoint.capacity, executions.capacity());
         assert_eq!(link.geometry().intake.waves, usize::from(executions.prefill.buffered_units));
-        assert!(link.envelope()[&cuteafd_loader::placement::planner::Location::coordinator(0)] > 0);
+        assert!(link.envelope()[&cuteafd_loader_placement::placement::planner::Location::coordinator(0)] > 0);
         let endpoint = link.geometry().endpoints;
         let model = ModelAdmission::for_clients(ExpertGeometry::ERNIE55_FLASH, endpoint.endpoint,
             endpoint.rings, 1, executions)?;

@@ -1,5 +1,5 @@
 //! The GPU owner polls admitted QPs and sends results without work queues.
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use super::*;
 use cuteafd_transport::{LocalVerbsExpertConnection, ProtocolV2ExecutorResponseRef};
 use super::backend::{Execution, Weights};
@@ -38,7 +38,7 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
 pub(super) fn admit_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection, catalog: &OfficialV41Catalog) -> Result<()> {
     if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8V4 {
+        if catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8V4 {
             ensure!(config.exlr8_manifest.is_some(),
                 "native EXLR8 v4 Kimi PMUL1x-F16 worker requires --exlr8-manifest");
         } else {
@@ -241,7 +241,7 @@ mod selection_tests {
         };
         use cuteafd_core::memory_layout::ArenaTag;
         use cuteafd_ffi::{attic, memory_ledger, native_library_lifetime_fixture::Fixture};
-        use cuteafd_loader::serving_capacity::WeightArenaLayout;
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
         let make_lease = |bytes: u64| -> Result<attic::Lease> {
             let mut fds = [0i32; 2];
@@ -766,8 +766,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // The checkpoint fixes the process expert geometry before the native
     // library loads, so its helpers and every wire size agree with it.
     let view = config.attention.select_with_manifest(&config.snapshot, config.exlr8_manifest.as_deref())?;
-    let inventory = cuteafd_loader::plan::Checkpoint::inventory_view(&view)?;
-    let family = cuteafd_loader::plan::family::detect(&inventory).map_or("", |family| family.id());
+    let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&view)?;
+    let family = cuteafd_loader::plan::family_registry::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
     let mut experts = super::Experts::open(&config, &view, family)?;
     experts.require_wire(config.spark_world()?)?;
@@ -782,12 +782,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // view's sidecar entry; every other family takes the transform's family check.
     if family == "ergo" {
         let catalog = experts.catalog().context("Ergo Spark experts need their catalog")?;
-        let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
-        config.ergo_replies = Some(cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve(
-            cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some(),
-                config.world))?);
+        let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
+        config.ergo_replies = Some(cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::resolve(
+            cuteafd_loader_ergo::families::ergo::replies::ReplyInputs::requested(native,
+                cuteafd_loader_ergo::families::ergo::reply_ref::sidecar(&view), config.world))?);
     } else {
-        cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+        cuteafd_core::spark_reply::requested_transform().unwrap_or_default().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     }
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")
@@ -1142,7 +1142,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         if !phases.reference() {
             return Ok(None);
         }
-        let sidecar = cuteafd_loader::families::ergo::reply_ref::Sidecar::open_view(&view)?
+        let sidecar = cuteafd_loader_ergo::families::ergo::reply_ref::Sidecar::open_view(&view)?
             .context("SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar")?;
         let programs = programs.as_ref().context("reply-ref derivation needs the image's PROGRAMS.json")?;
         let started = std::time::Instant::now();
@@ -1158,7 +1158,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         tracing::info!(rank = config.rank, seconds = started.elapsed().as_secs_f64(), "reply-ref derivation");
         // The coordinator reads the same bytes from a REMOTE_READ arena once at startup.
         let codebook = view.exl3_codebook().map(|c| c.name.clone()).context("reply-ref needs the EXL3 codebook")?;
-        let mut digest = cuteafd_loader::families::ergo::reply_ref::predicted_digest(
+        let mut digest = cuteafd_loader_ergo::families::ergo::reply_ref::predicted_digest(
             &view, &codebook, config.rank, config.world, &table.layers)?;
         digest.rank_units_fingerprints = table.fingerprints.clone();
         digest.table_sha256 = table.sha256.clone();

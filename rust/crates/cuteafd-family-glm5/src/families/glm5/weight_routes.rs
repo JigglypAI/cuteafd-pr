@@ -2,8 +2,8 @@
 //! Requests precede execution; the real uploader must return exactly these owners.
 use super::*;
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader::formats::trellis_core::CoreWeightLayout as SharedCoreLayout;
-use cuteafd_loader::placement::planner::{Allocation, Lifetime, Location};
+use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout as SharedCoreLayout;
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location};
 
 pub(super) enum Operation {
     Tensor(String),
@@ -21,7 +21,7 @@ pub(super) enum Operation {
     },
     HeadVector(String),
     Core(SharedCoreLayout),
-    NativeAttention(cuteafd_loader::formats::native_attention::NativeLayout),
+    NativeAttention(cuteafd_loader_placement::formats::native_attention::NativeLayout),
     TensorScales(Vec<String>),
 }
 
@@ -54,7 +54,7 @@ impl Routes<'_> {
             .weight(self.layer, op)
             .context("missing variant weight operand")
     }
-    fn meta(&self, name: &str) -> Result<&cuteafd_loader::SafetensorsTensorMetadata> {
+    fn meta(&self, name: &str) -> Result<&cuteafd_loader_io::SafetensorsTensorMetadata> {
         Ok(&self.catalog.tensor(name)?.metadata)
     }
     fn native_bf16(&self, names: &[String], enabled: bool) -> Result<bool> {
@@ -316,7 +316,7 @@ pub(super) fn layer_routes(
     catalog: &OfficialV41Catalog,
     cfg: &GlmDsaConfig,
     layer: usize,
-    checkpoint: &cuteafd_loader::plan::Checkpoint,
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     core: &CoreInventory,
     ranks: usize,
     owner: Option<u8>,
@@ -344,13 +344,13 @@ pub(super) fn layer_routes(
     ] {
         r.push(false, key, Operation::Tensor(r.weight(op)?))?;
     }
-    let core_attention = cuteafd_loader::families::glm5::core::staged_attention(cfg, layer, core);
-    cuteafd_loader::families::glm5::core::validate_attention_format(cfg, layer, core)?;
+    let core_attention = cuteafd_loader_glm5::families::glm5::core::staged_attention(cfg, layer, core);
+    cuteafd_loader_glm5::families::glm5::core::validate_attention_format(cfg, layer, core)?;
     let attention = [Op::QA, Op::KvA, Op::QB, Op::KvB, Op::O]
         .into_iter()
         .filter_map(|op| cfg.weight(layer, op))
         .collect::<Vec<_>>();
-    let bf16 = core_attention || cuteafd_loader::families::glm5::core::fused_bf16(
+    let bf16 = core_attention || cuteafd_loader_glm5::families::glm5::core::fused_bf16(
         "attention", "glm_producer / glm_o", &attention, native_bf16,
         |name| Ok(r.meta(name)?.dtype.clone()))?;
     for (key, op) in [("q_a_norm", Op::QANorm), ("kv_a_norm", Op::KvANorm)] {
@@ -444,7 +444,7 @@ pub(super) fn layer_routes(
     if (dense || !native_shared) && core.get_weight(&gate).is_none() && !core.native.contains_key(&gate) {
         let names = vec![r.weight(Op::Gate)?, r.weight(Op::Up)?];
         let down = vec![r.weight(Op::Down)?];
-        let bf16 = cuteafd_loader::families::glm5::core::fused_bf16(
+        let bf16 = cuteafd_loader_glm5::families::glm5::core::fused_bf16(
             "FFN", "glm_ffn_i*", &[names.clone(), down.clone()].concat(), native_bf16,
             |name| Ok(r.meta(name)?.dtype.clone()))?;
         r.push(
@@ -557,15 +557,15 @@ pub(super) fn global_routes(
             "head",
             Operation::Core(SharedCoreLayout::new(
                 projection,
-                cuteafd_loader::formats::dense_trellis::TrellisSide::Output,
+                cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
                 0,
                 1,
             )?),
         )?;
     } else if let Some(head) = core.native.get(cfg.head()) {
-        r.push(false,"head",Operation::NativeAttention(cuteafd_loader::formats::native_attention::NativeLayout {
+        r.push(false,"head",Operation::NativeAttention(cuteafd_loader_placement::formats::native_attention::NativeLayout {
             stem:cfg.head().into(),shape:head.shape,fp8:true,rank:0,ranks:1,
-            split:cuteafd_loader::formats::trellis_core::CoreSplit::Whole }))?;
+            split:cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole }))?;
     } else {
         r.push(false,"head",Operation::Tensor(format!("{}.weight", cfg.head())))?;
     }

@@ -15,8 +15,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsStaging, GqaBmsKvLayout,
     KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::mimo_v2::bms::{prefill_span_rows, MimoBmsRank, MimoSealBanks};
-use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::bms::prefill_span_rows, families::mimo_v2::bms::MimoBmsRank, families::mimo_v2::bms::MimoSealBanks};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoAttention, families::mimo_v2::MimoKvFormats};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn bms_layers_are_the_full_attention_layers() {
         use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
-        let cfg = cuteafd_loader::families::mimo_v2::MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config())
+        let cfg = cuteafd_loader_mimo_v2::families::mimo_v2::MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config())
             .unwrap();
         let kv = MimoKvFormats { full: MimoServingKvLayout::Bms(GqaBmsKvLayout::I4m), sliding: MimoKvLayout::Fp8.into() };
         let rank = MimoBmsRank::new(&cfg, kv, cfg.layers).unwrap();

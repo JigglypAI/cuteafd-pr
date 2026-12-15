@@ -32,7 +32,7 @@ mod tp_reference;
 /// layer-indexed residency. Admission must finish before invoking this loader.
 fn load_in_rank_order<T>(layers: &[usize], rank: usize,
     mut load: impl FnMut(usize, usize) -> anyhow::Result<T>) -> anyhow::Result<Vec<T>> {
-    let order = cuteafd_loader::push_load::rank_load_order(layers.len(), rank);
+    let order = cuteafd_loader_placement::push_load::rank_load_order(layers.len(), rank);
     let mut weights: Vec<_> = (0..layers.len()).map(|_| None).collect();
     for index in order { weights[index] = Some(load(index, layers[index])?); }
     Ok(weights.into_iter().map(|weight| weight.expect("every layer loaded once")).collect())
@@ -43,8 +43,9 @@ mod load_order_tests {
     use super::load_in_rank_order;
     use anyhow::Result;
     use std::{collections::BTreeSet, fs::OpenOptions, os::unix::fs::FileExt};
-    use cuteafd_loader::{formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Fp8Projection, Slicing},
-        plan::testing as fixture, RoutedExpertShape};
+    use cuteafd_loader::plan::testing as fixture;
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing};
 
     #[test]
     fn rank_permutations_are_reproducible_and_preserve_sparse_layer_slots() -> Result<()> {
@@ -142,7 +143,7 @@ mod load_order_tests {
     #[test]
     fn shuffled_exlr8_native_bytes_budgets_and_failure_are_exact() -> Result<()> {
         use crate::shared::experts::exlr8::Exlr8Weights;
-        use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+        use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
         fn read(plan: Residency) -> Result<(usize, Vec<u8>, [usize;5])> {
             let budget = Exlr8Weights::plan(&plan)?;
             let mut arena = vec![0;plan.resident_bytes];
@@ -500,7 +501,7 @@ mod reduction_tests {
                 let (hidden, sm) = (5120usize, 121u32);
                 let exports = native_export_capacities("v41", role);
                 let compiled = cuteafd_core::covering_export(
-                    &cuteafd_loader::plan::spark_executions::SparkBackend::V41.exports_for_world(world, false, decode_rows).unwrap(), decode_rows).unwrap();
+                    &cuteafd_loader_plan::plan::spark_executions::SparkBackend::V41.exports_for_world(world, false, decode_rows).unwrap(), decode_rows).unwrap();
                 let grouped = exports.grouped_decode(compiled).unwrap();
                 let mut states = vec![compiled];
                 if compiled > 1 { states.push(1); }

@@ -2,8 +2,8 @@
 use super::*;
 use crate::shared::experts::rtx::pair::SubmissionScope;
 use crate::shared::peer_split::{attention::{self, AttentionStateOwners, LaneOrder, LayerKernels, PipelineKernels}, hop::HopLink};
-use cuteafd_loader::serving_capacity::glm_graphs::GlmOwnedPhase;
-use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode, Placement};
+use cuteafd_loader_glm5::serving_capacity::glm_graphs::GlmOwnedPhase;
+use cuteafd_loader_placement::{placement::FfnMode, placement::Hop, placement::HopPoint, placement::LayerExecutionPlan, placement::LayerMode, placement::Placement};
 
 pub(super) struct Execution<'a> {
     plan: LayerExecutionPlan,
@@ -87,10 +87,10 @@ impl<'a> GlmEngine<'a> {
 
     pub fn bind_layer_execution(&mut self, placement: &Placement) -> Result<()> {
         ensure!(self.layers_kv() && !self.context_kv() && self.layer_execution.is_none(), "whole attention binding");
-        let spec = cuteafd_loader::placement::HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: self.cfg.hidden as u64 * 2,
+        let spec = cuteafd_loader_placement::placement::HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots, row_bytes: self.cfg.hidden as u64 * 2,
             rows: self.prefill_rows.max(self.decode_rows) as u64, lanes: self.prefill_lanes as u64,
-            entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader::placement::TerminalHome::Replicated };
-        cuteafd_loader::placement::validate_layer_pipeline_lanes(spec.lanes, self.prefill_lanes)?;
+            entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader_placement::placement::TerminalHome::Replicated };
+        cuteafd_loader_placement::placement::validate_layer_pipeline_lanes(spec.lanes, self.prefill_lanes)?;
         let plan = LayerExecutionPlan::new(placement, spec)?;
         for (index, &mode) in plan.modes().iter().enumerate() {
             let LayerMode::Whole { gpu, ffn: FfnMode::Split } = mode else { anyhow::bail!("GLM layers needs whole attention and split FFNs"); };
@@ -643,8 +643,7 @@ mod tests {
     use super::*;
     use crate::shared::{experts::rtx::pair, peer_split::{attention::LayerProtocol,
         order::{self, host::{check_host, HostSchedule}}}};
-    use cuteafd_loader::placement::{plan_hops, residual_homes, AttentionPlacement, ExpertHome,
-        HopSpec, LayerAssignment, TerminalHome};
+    use cuteafd_loader_placement::{placement::plan_hops, placement::residual_homes, placement::AttentionPlacement, placement::ExpertHome, placement::HopSpec, placement::LayerAssignment, placement::TerminalHome};
 
     #[test]
     fn non_tp2_peer_ffn_dispatches_native_shared_once() -> Result<()> {
@@ -678,7 +677,7 @@ mod tests {
 
     #[test]
     fn ml4_binding_validates_local_kv_while_execution_reads_the_latent_source() -> Result<()> {
-        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config())?;
+        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::mistral_large4_config())?;
         let borrower = (0..cfg.layers).find(|&layer| !cfg.owns_kv(layer)).context("ML4 latent borrower")?;
         let source = cfg.kv_source(borrower);
         let pages = 3;
@@ -711,9 +710,9 @@ mod tests {
             // Each four-layer group reuses its full indexer's owner.
             let modes: Vec<_> = (0..12).map(|layer| LayerMode::Whole {
                 gpu: first ^ ((layer / 4) % 2) as u8, ffn: FfnMode::Split }).collect();
-            let spec = HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: lanes as u64,
+            let spec = HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: lanes as u64,
                 entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::Replicated };
-            let placement = Placement { pool_tokens: 0, pool_limits: cuteafd_loader::placement::PoolLimits(vec![]),
+            let placement = Placement { pool_tokens: 0, pool_limits: cuteafd_loader_placement::placement::PoolLimits(vec![]),
                 attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![],
                 peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
                 layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),

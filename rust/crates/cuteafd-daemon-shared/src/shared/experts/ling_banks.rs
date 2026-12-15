@@ -8,8 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::{fp8_moe::{Fp8MoeActivation, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, Fp8MoeWeights},
     SealedLibrary};
-use cuteafd_loader::{families::ling3::{kit::{LingBank, LingKit}, routed::{LingBankKey, LingRoutedClass,
-    LingRoutedFormat, LingRoutedRole}}, plan::experts::LingRankBanks};
+use cuteafd_loader_ling3::{families::ling3::kit::LingBank, families::ling3::kit::LingKit, families::ling3::routed::LingBankKey, families::ling3::routed::LingRoutedClass, families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
 use std::path::Path;
 
 /// The EXL3 export manifest every Ling bank installs.
@@ -203,8 +202,7 @@ pub fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize
 pub mod tests {
     use super::*;
     use cuteafd_ffi::fp8_moe::{Fp8MoeProjection, Fp8MoeScaleConvention};
-    use cuteafd_loader::{families::ling3::Ling3Config,
-        plan::experts::{ling_bank_recipe, LingHome, LingRankBanks}};
+    use cuteafd_loader_ling3::{families::ling3::Ling3Config, plan::experts::ling::ling_bank_recipe, plan::experts::ling::LingHome, plan::experts::ling::LingRankBanks};
 
     pub fn official() -> Ling3Config {
         Ling3Config::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap()
@@ -316,7 +314,7 @@ pub mod tests {
         let manifest = root.path().join("PROGRAMS.json");
         let content = |key: LingBankKey, name: &str| (name == EXL3_MANIFEST)
             .then(|| serde_json::to_vec(&export_manifest(key.class(), key.width())).unwrap());
-        cuteafd_loader::families::ling3::kit::fixture::write_role_kit(&manifest, role,
+        cuteafd_loader_ling3::families::ling3::kit::fixture::write_role_kit(&manifest, role,
             &banks.required().iter().copied().collect(), &content);
         Kit { _root: root, manifest }
     }

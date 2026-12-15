@@ -393,7 +393,7 @@ async fn valid_fallback_schemas_keep_strict_calls_validated() {
 #[test]
 fn qwen4_moe_api_gates_media_by_loaded_vision_and_renders_image_placeholders() {
     use base64::Engine;
-    use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+    use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
     let text_only = profile();
     let png = include_bytes!("../../fixtures/black.png");
     let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));

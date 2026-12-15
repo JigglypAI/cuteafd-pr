@@ -10,7 +10,7 @@ use anyhow::{ensure, Result};
 use cuteafd_ffi::NativeLibrary;
 #[cfg(test)]
 use cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES;
-use cuteafd_loader::{plan::exlr8::residency::Residency, push_load::PushClient};
+use cuteafd_loader_placement::{plan::exlr8::residency::Residency, push_load::PushClient};
 use cuteafd_transport::worker_selection::push::Offer;
 use std::{net::TcpStream, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -25,7 +25,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceC
         let plan = RankPlan::from_residencies(&config.snapshot, residencies.to_vec(), resident)?;
         let checked = plan.checked(&config.snapshot, &root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file|
-            cuteafd_loader::push_load::is_push_shard(&root.join(file))), "EXLR8 push source is not a SparkNest shard");
+            cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))), "EXLR8 push source is not a SparkNest shard");
         // Original plans stay alive until the group commits or drains.
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
         let extra = workspace.checked_add(retained_host.checked_mul(2).ok_or_else(||
@@ -46,8 +46,8 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceC
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
-    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
+    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
 ) -> Result<Option<Vec<Exlr8Weights<'a>>>> {
     super::push::receive_arena(library,plan.layout.clone(),checked,rank_id,client,stream,credentials,
         ArenaTag::experts("experts/spark-exlr8"), |delivered| {

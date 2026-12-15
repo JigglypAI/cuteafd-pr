@@ -6,7 +6,7 @@ use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard, MAX_RESERVE_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{EngramGatherLease, EngramGatherPoll, EngramGatherTicket, EngramGatherView, EngramPipeline, EngramWave};
+use cuteafd_loader_placement::{EngramGatherLease, EngramGatherPoll, EngramGatherTicket, EngramGatherView, EngramPipeline, EngramWave};
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -53,7 +53,7 @@ impl<'a> EngramDeviceRows<'a> {
     pub fn library(&self) -> &'a NativeLibrary { self.library }
     pub fn device_bytes(rows: usize) -> Result<usize> {
         ensure!((1..=MAX_RESERVE_ROWS).contains(&rows), "invalid Engram device rows");
-        Ok(rows * cuteafd_loader::ENGRAM_DEVICE_ROW_BYTES)
+        Ok(rows * cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES)
     }
     pub fn new(library: &'a NativeLibrary, capacity: usize, available_bytes: usize) -> Result<Self> {
         ensure!(Self::device_bytes(capacity)? <= available_bytes, "Engram rows exceed device budget");
@@ -135,7 +135,7 @@ impl<'a> EngramDeviceRows<'a> {
     fn gathered_buffers(&self, gathered: &EngramGatherView<'_>) -> (CuteafdDeviceBuffer, CuteafdDeviceBuffer) {
         let mut weights = self.plane(self.storage.weights.buffer, 24 * 256);
         let mut scales = self.plane(self.storage.scales.buffer, 24 * 8);
-        if gathered.encoding == cuteafd_loader::EngramEncoding::Nvfp4 {
+        if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Nvfp4 {
             scales = weights;
             scales.ptr = scales.ptr.cast::<u8>().wrapping_add(gathered.weights.len()).cast();
         }
@@ -156,7 +156,7 @@ impl<'a> EngramDeviceRows<'a> {
         let mask = self.plane(self.storage.text_mask.buffer, 1);
         let base = staging.bytes / (24 * (256 + 8) + 1);
         // Staging stores fixed-capacity FP8 planes. FP4 scales live in weights.
-        let scale_offset = if gathered.encoding == cuteafd_loader::EngramEncoding::Fp8 {
+        let scale_offset = if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Fp8 {
             base * 24 * 256
         } else { base * 24 * 128 };
         let planes = [(weights, 0, gathered.weights.len()),
@@ -172,8 +172,8 @@ impl<'a> EngramDeviceRows<'a> {
         let rows = i32::try_from(gathered.rows * 24)?;
         // SAFETY: all input copies precede this kernel on the unit's stream.
         unsafe { match gathered.encoding {
-            cuteafd_loader::EngramEncoding::Fp8 => self.library.cuda_engram_dequant_bf16_async(weights, scales, embeddings, rows, self.stream.raw),
-            cuteafd_loader::EngramEncoding::Nvfp4 => self.library.cuda_engram_nvfp4_dequant_bf16_async(weights, scales, gathered.global_scale, embeddings, rows, self.stream.raw),
+            cuteafd_loader_placement::EngramEncoding::Fp8 => self.library.cuda_engram_dequant_bf16_async(weights, scales, embeddings, rows, self.stream.raw),
+            cuteafd_loader_placement::EngramEncoding::Nvfp4 => self.library.cuda_engram_nvfp4_dequant_bf16_async(weights, scales, gathered.global_scale, embeddings, rows, self.stream.raw),
         } }
     }
     /// Early upload does not join/publish the unit chain. Only its matching
@@ -242,9 +242,9 @@ impl<'a> EngramDeviceRows<'a> {
     pub fn upload(&mut self, gathered: &EngramGatherView<'_>) -> Result<EngramDeviceView> {
         self.validate(gathered)?;
         if self.staging.is_none() { self.staging = Some(crate::shared::memory::LayerStaging::new(
-            self.library, cuteafd_loader::EngramBatchStaging::payload_bytes(self.capacity), 2, "v41/engram-upload")?); }
+            self.library, cuteafd_loader_placement::EngramBatchStaging::payload_bytes(self.capacity), 2, "v41/engram-upload")?); }
         let (host, bytes) = self.staging.as_mut().unwrap().region(gathered.layer_index);
-        let scale = if gathered.encoding == cuteafd_loader::EngramEncoding::Fp8 { self.capacity * 24 * 256 }
+        let scale = if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Fp8 { self.capacity * 24 * 256 }
             else { self.capacity * 24 * 128 };
         bytes[..gathered.weights.len()].copy_from_slice(gathered.weights);
         bytes[scale..scale + gathered.scales.len()].copy_from_slice(gathered.scales);
@@ -299,10 +299,10 @@ mod tests {
 
     fn gathered<'b>(weights: &'b [u8], scales: &'b [u8], layer: usize) -> EngramGatherView<'b> {
         EngramGatherView { weights, scales, text_mask: &[1], rows: 1,
-            layer_index: layer, encoding: cuteafd_loader::EngramEncoding::Fp8, global_scale: 1.0 }
+            layer_index: layer, encoding: cuteafd_loader_placement::EngramEncoding::Fp8, global_scale: 1.0 }
     }
     fn queue_layer(owner: &mut EngramDeviceRows<'_>, source: &mut cuteafd_ffi::PinnedBytes, layer: usize) -> Result<()> {
-        let rows = source.bytes().len() / cuteafd_loader::EngramBatchStaging::payload_bytes(1);
+        let rows = source.bytes().len() / cuteafd_loader_placement::EngramBatchStaging::payload_bytes(1);
         source.bytes_mut()[..rows * 24 * 256].fill(if layer == 0 { 0x38 } else { 0x40 });
         source.bytes_mut()[rows * 24 * 256..rows * 24 * (256 + 8)].fill(127);
         source.bytes_mut()[rows * 24 * (256 + 8)..].fill(1);
@@ -310,7 +310,7 @@ mod tests {
         let scales = vec![127; rows * 24 * 8];
         let text_mask = vec![1; rows];
         let view = EngramGatherView { weights: &weights, scales: &scales, text_mask: &text_mask, rows,
-            layer_index: layer, encoding: cuteafd_loader::EngramEncoding::Fp8, global_scale: 1.0 };
+            layer_index: layer, encoding: cuteafd_loader_placement::EngramEncoding::Fp8, global_scale: 1.0 };
         owner.validate(&view)?;
         // SAFETY: test owns source/streams/windows until every chain drains.
         unsafe {
@@ -335,7 +335,7 @@ mod tests {
     fn layer14_ordering(lib: &NativeLibrary, guarded: bool, held: bool) -> Result<()> {
         use crate::shared::memory::chain::StageChain;
         let mut owner = EngramDeviceRows::new(lib, 1, EngramDeviceRows::device_bytes(1)?)?;
-        let mut source = lib.pinned_bytes(cuteafd_loader::EngramBatchStaging::payload_bytes(1), crate::shared::memory::TEST)?;
+        let mut source = lib.pinned_bytes(cuteafd_loader_placement::EngramBatchStaging::payload_bytes(1), crate::shared::memory::TEST)?;
         queue_layer(&mut owner, &mut source, 0)?;
         owner.synchronize()?;
         assert!(source.copy_ready()?);
@@ -378,7 +378,7 @@ mod tests {
     fn consume_does_not_join_copy(lib: &NativeLibrary, wrong_stream: bool, held: bool) -> Result<()> {
         use crate::shared::memory::chain::StageChain;
         let mut owner = EngramDeviceRows::new(lib, 1, EngramDeviceRows::device_bytes(1)?)?;
-        let mut source = lib.pinned_bytes(cuteafd_loader::EngramBatchStaging::payload_bytes(1), crate::shared::memory::TEST)?;
+        let mut source = lib.pinned_bytes(cuteafd_loader_placement::EngramBatchStaging::payload_bytes(1), crate::shared::memory::TEST)?;
         queue_layer(&mut owner, &mut source, 0)?;
         owner.synchronize()?; assert!(source.copy_ready()?);
         let hold = LoadStream { library: lib, raw: lib.cuda_stream_create()? };
@@ -456,7 +456,7 @@ mod tests {
         let mut owners = (0..k + 1).map(|_| EngramDeviceRows::new(lib, rows,
             EngramDeviceRows::device_bytes(rows)?)).collect::<Result<Vec<_>>>()?;
         let mut sources = (0..k + 1).map(|_| lib.pinned_bytes(
-            cuteafd_loader::EngramBatchStaging::payload_bytes(rows), crate::shared::memory::TEST)).collect::<Result<Vec<_>>>()?;
+            cuteafd_loader_placement::EngramBatchStaging::payload_bytes(rows), crate::shared::memory::TEST)).collect::<Result<Vec<_>>>()?;
         let hold = LoadStream { library: lib, raw: lib.cuda_stream_create()? };
         let fence = lib.cuda_event_create_ordering()?;
         // The watchdog also covers a driver blocking inside cudaMemcpyAsync.
@@ -513,12 +513,12 @@ mod tests {
         }
         let map = |file: &tempfile::NamedTempFile, width| {
             // SAFETY: private immutable sparse fixture files outlive every gather.
-            unsafe { cuteafd_loader::MappedTable::single(file.path(), 0, count,
-                cuteafd_loader::RowFormat { dtype: cuteafd_core::DType::U8, width, row_bytes: width }) }
+            unsafe { cuteafd_loader_io::MappedTable::single(file.path(), 0, count,
+                cuteafd_loader_io::RowFormat { dtype: cuteafd_core::DType::U8, width, row_bytes: width }) }
         };
-        let table = std::sync::Arc::new(cuteafd_loader::EngramTable::new(map(&weights, 256)?, map(&scales, 8)?)?);
-        let gatherer = cuteafd_loader::EngramGatherer::new_pinned(lib,
-            cuteafd_loader::EngramStagingShape::new(rows, k, 1)?)?;
+        let table = std::sync::Arc::new(cuteafd_loader_placement::EngramTable::new(map(&weights, 256)?, map(&scales, 8)?)?);
+        let gatherer = cuteafd_loader_placement::EngramGatherer::new_pinned(lib,
+            cuteafd_loader_placement::EngramStagingShape::new(rows, k, 1)?)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let mut leases = Vec::new();
         for _ in 0..k {
@@ -530,7 +530,7 @@ mod tests {
         }
         let mut owners = (0..k + 1).map(|_| EngramDeviceRows::new(lib, rows,
             EngramDeviceRows::device_bytes(rows)?)).collect::<Result<Vec<_>>>()?;
-        let mut source = lib.pinned_bytes(cuteafd_loader::EngramBatchStaging::payload_bytes(rows), crate::shared::memory::TEST)?;
+        let mut source = lib.pinned_bytes(cuteafd_loader_placement::EngramBatchStaging::payload_bytes(rows), crate::shared::memory::TEST)?;
         let holds = (0..k).map(|_| Ok(LoadStream { library: lib, raw: lib.cuda_stream_create()? }))
             .collect::<Result<Vec<_>>>()?;
         let mut gates = Vec::new();
@@ -614,7 +614,7 @@ mod tests {
                         let gathered = EngramGatherView {
                             weights: &weights[..rows*24*128], scales: &scales[..rows*24*16],
                             text_mask: &mask[..rows], rows, layer_index: index,
-                            encoding: cuteafd_loader::EngramEncoding::Nvfp4,
+                            encoding: cuteafd_loader_placement::EngramEncoding::Nvfp4,
                             global_scale: fixture["global_scale"].as_f64().context("global scale")? as f32,
                         };
                         for cooperative in [false, true] {
@@ -635,7 +635,7 @@ mod tests {
                     let scales = vec![127; 24*8];
                     let gathered = EngramGatherView {
                         weights: &weights, scales: &scales, text_mask: &[1], rows: 1,
-                        layer_index: index, encoding: cuteafd_loader::EngramEncoding::Fp8,
+                        layer_index: index, encoding: cuteafd_loader_placement::EngramEncoding::Fp8,
                         global_scale: 1.0,
                     };
                     let view = runtime.block_on(owner.upload_cooperative(&gathered))?;

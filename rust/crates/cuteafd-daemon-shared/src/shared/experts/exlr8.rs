@@ -4,7 +4,7 @@ use super::rtx::dense::{self, DenseLoad, Operand, Rect};
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
-use cuteafd_loader::plan::exlr8::residency::Residency;
+use cuteafd_loader_placement::plan::exlr8::residency::Residency;
 
 mod execution;
 pub mod dense_execution;
@@ -13,7 +13,7 @@ mod shared;
 pub use execution::{grouped_decode_from_row, Exlr8Execution};
 pub use shared::{NativeExperts, NativePlan};
 
-pub use cuteafd_loader::plan::exlr8::PrefillActivations as Exlr8PrefillActivations;
+pub use cuteafd_loader_placement::plan::exlr8::PrefillActivations as Exlr8PrefillActivations;
 
 const BANKS: usize = Residency::LOAD_BANKS;
 const _: () = assert!(EXPERT_READ_LANES == Residency::LOAD_LANES);
@@ -122,7 +122,7 @@ impl<'a> Exlr8Weights<'a> {
         )
     }
     pub fn compact(&self) -> Result<[CuteafdDeviceBuffer; 2]> {
-        ensure!(self.layout.set == cuteafd_loader::plan::exlr8::residency::ExpertSet::Routed,
+        ensure!(self.layout.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed,
             "compact descriptors require routed weights");
         Ok([view(self.buffer, self.layout.compact_offsets[0], self.layout.experts * 4)?,
             view(self.buffer, self.layout.compact_offsets[1], self.layout.experts * self.layout.units * 4)?])
@@ -135,9 +135,9 @@ impl<'a> Exlr8Weights<'a> {
         )
     }
 
-    pub fn shared_request(layout: &Residency) -> Result<cuteafd_loader::placement::planner::Allocation> {
-        use cuteafd_loader::placement::planner::{Allocation, Lifetime, Location};
-        ensure!(layout.set == cuteafd_loader::plan::exlr8::residency::ExpertSet::Shared
+    pub fn shared_request(layout: &Residency) -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location};
+        ensure!(layout.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Shared
             && matches!(layout.world, 1 | 2) && layout.rank < layout.world && layout.resident_bytes > 0,
             "invalid native shared allocation request");
         Ok(Allocation::buffer(format!("glm.weights.gpu.{}.shared.layer.{}.backing", layout.rank, layout.layer),
@@ -161,7 +161,7 @@ impl<'a> Exlr8Weights<'a> {
         arena: DeviceAllocation<'a>) -> Result<Self> {
         let budget = Self::plan(&layout)?;
         layout.check_budget(available, &[])?;
-        let shared = if layout.set == cuteafd_loader::plan::exlr8::residency::ExpertSet::Shared {
+        let shared = if layout.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Shared {
             Some(Self::shared_request(&layout)?)
         } else { None };
         let device = library.cuda_get_device()?;
@@ -182,7 +182,7 @@ impl<'a> Exlr8Weights<'a> {
         )?;
         let bits: Vec<u8> = bits.iter().flat_map(|v| v.to_le_bytes()).collect();
         library.copy_h2d(view(arena.buffer, layout.bits_offset, bits.len())?, &bits)?;
-        if layout.set == cuteafd_loader::plan::exlr8::residency::ExpertSet::Routed {
+        if layout.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed {
             let (counts, mapping, _) = layout.compact_descriptors()?;
             for (offset, values) in layout.compact_offsets.into_iter().zip([counts, mapping]) {
                 let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -212,8 +212,8 @@ impl<'a> Exlr8Weights<'a> {
 
 /// Both routed codecs stage one checked unit in each bank lane. The unit type
 /// authenticates the bytes before the bank is enqueued to its nonblocking stream.
-pub(super) fn upload_units<F: cuteafd_loader::plan::exlr8::residency::UnitFormat + Sync>(library: &NativeLibrary, buffer: CuteafdDeviceBuffer,
-    units: &[cuteafd_loader::plan::exlr8::residency::Unit<F>], staging_bytes: usize) -> Result<()> {
+pub(super) fn upload_units<F: cuteafd_loader_placement::plan::exlr8::residency::UnitFormat + Sync>(library: &NativeLibrary, buffer: CuteafdDeviceBuffer,
+    units: &[cuteafd_loader_placement::plan::exlr8::residency::Unit<F>], staging_bytes: usize) -> Result<()> {
     let per_bank = staging_bytes.max(16);
     let mut hosts = (0..BANKS).map(|_| (0..EXPERT_READ_LANES)
         .map(|_| HostAllocation::new(library, per_bank, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Staging, "experts/load/exlr8")))
@@ -299,7 +299,7 @@ mod tests {
         let device = Device { library: &library, id: 1 };
         for padded in [false, true] {
             let root = tempfile::tempdir()?;
-            cuteafd_loader::plan::testing::exlr8::fixture(root.path(), padded);
+            cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), padded);
             for world in [1, 2, 6] {
                 for rank in 0..world {
                     let plan = Residency::plan(root.path(), "mixed", 3, world, rank, ExpertSet::Routed)?;
@@ -318,8 +318,8 @@ mod tests {
                     let layout = arena.layout().clone();
                     drop(arena);
                     let mut inventory = crate::shared::memory::receipts::Inventory::new(
-                        cuteafd_loader::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
-                        cuteafd_loader::placement::planner::Lifetime::TARGET,
+                        cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
+                        cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                         cuteafd_core::memory_layout::Category::Experts, "expert fixture");
                     for (index, weight) in weights.iter().enumerate() {
                         weight.allocation_receipts(&mut inventory, &format!("layer.{index}"))?;
@@ -360,12 +360,12 @@ mod tests {
     }
 
     use super::*;
-    use cuteafd_loader::plan::exlr8::residency::ExpertSet;
+    use cuteafd_loader_placement::plan::exlr8::residency::ExpertSet;
 
     #[test]
     fn exlr8_recorded_payload_matches_mount_units_without_descriptor_writes() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
         for set in [ExpertSet::Shared, ExpertSet::Routed] {
             for world in [1, 2, 3] {
                 let layout = Residency::plan(root.path(), "mixed", 3, world, 0, set)?;

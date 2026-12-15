@@ -1,7 +1,7 @@
 //! The official Qwen4 MoE text chat protocol has per-segment BPE boundaries.
 //! Only protocol segments recognize checkpoint control symbols.
 use anyhow::{Context, Result, bail, ensure};
-use cuteafd_loader::LoadedTokenizer;
+use cuteafd_loader_io::LoadedTokenizer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -292,7 +292,7 @@ impl Options {
 impl Qwen4MoeEncoding {
     /// Preserve every BPE boundary in the native request's (text, literal ranges)
     /// representation. Empty ranges split consecutive protocol segments.
-    pub(crate) fn render_chat(&self, messages: &[Value], options: &Options) -> Result<(String, cuteafd_loader::LiteralSpans)> {
+    pub(crate) fn render_chat(&self, messages: &[Value], options: &Options) -> Result<(String, cuteafd_loader_io::LiteralSpans)> {
         let mut text = String::new();
         let mut spans = Vec::new();
         for part in render(messages, options)? {
@@ -320,7 +320,7 @@ pub(crate) mod fixtures {
     /// Byte-tokenizer Qwen4 MoE fixture matching the contract tests.
     pub fn encoding() -> Qwen4MoeEncoding {
         let temp = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(temp.path());
+        cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(temp.path());
         let tokenizer = Arc::new(LoadedTokenizer::from_tiktoken_snapshot(temp.path()).unwrap());
         Qwen4MoeEncoding {
             tokenizer,

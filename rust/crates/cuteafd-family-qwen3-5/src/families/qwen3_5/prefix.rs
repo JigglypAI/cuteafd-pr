@@ -605,9 +605,9 @@ mod rollback_tests {
     #[test]
     fn dense_prefix_identity_attaches_rht128_digest_preserving_global_2rtx_layer_indices() {
         use cuteafd_core::GqaRowServingLayout;
-        use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
-        use cuteafd_loader::families::qwen3_5::Qwen35Config;
-        use cuteafd_loader::placement::families::qwen3_5::rht128_prefix_digest;
+        use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate, qwen::HybridAttention};
+        use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5::rht128_prefix_digest;
         let cfg = Qwen35Config {
             hidden: 5120, intermediate: 17408, vocab: 248320,
             attention: (0..64).map(|l| if l % 4 == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),

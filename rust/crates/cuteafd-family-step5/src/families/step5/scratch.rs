@@ -166,7 +166,7 @@ fn view_layout(capacity: usize, sizes: &[usize], offset: usize) -> Result<Vec<(u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::plan::families::step5::native;
+    use cuteafd_loader_step5::plan::families::step5::native;
 
     #[test]
     fn arena_components_share_one_lazy_standalone_stream() -> Result<()> {
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn bounded_head_arena_keeps_projection_backing_outside_phase_maximum() -> Result<()> {
-        use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
+        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
         let (unit, span) = (2752, 3 * 2752);
         let mut projection = ProjectionScratchLayout::new(13824, 4096, unit)?;
         for (k, n) in [(4096, 13824), (4096, 768), (12288, 4096), (4096, 12288)] {
@@ -229,7 +229,7 @@ mod tests {
         let device = Device { library: &library, id: 0 };
         let arena = Arena::new(device, 512, crate::shared::memory::Tag::workspace("step5/test-output-scratch"))?;
         let plane = arena.planes(device, &[256], 256)?.remove(0);
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         use cuteafd_core::memory_layout::Category;
         let ids = [0];
         let mut inventory = crate::shared::memory::receipts::Inventory::new(

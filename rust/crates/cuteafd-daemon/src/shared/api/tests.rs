@@ -32,7 +32,7 @@ use std::sync::Arc;
         use clap::Parser;
         use tower::ServiceExt;
         let snapshot = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(snapshot.path());
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(snapshot.path());
         assert!(!snapshot.path().join("tokenizer.json").exists());
         for (gateway, mounted) in [(None, true), (Some("off"), false)] {
             let mut argv = vec!["cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so"];

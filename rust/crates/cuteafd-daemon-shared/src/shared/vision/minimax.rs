@@ -2,7 +2,7 @@
 use super::*;
 use anyhow::{ensure, Context};
 use cuteafd_ffi::vision::{TowerExtension, TowerNorm, TowerProjector};
-use cuteafd_loader::families::minimax_m3::vision::{VisionContract, MAX_IMAGE_TOKENS};
+use cuteafd_loader_io::media::vision_contracts::minimax::{VisionContract, MAX_IMAGE_TOKENS};
 
 // Actual pinned vendor constructor under CUDA/BF16 defaults, identical on both
 // architectures. CPU pow differs at indices 3, 6 and 12; do not regenerate it.
@@ -17,7 +17,7 @@ impl TowerSpec {
             (1..=MAX_IMAGE_TOKENS).contains(&max_output_rows),
             "MiniMax vision output capacity must be 1..={MAX_IMAGE_TOKENS}"
         );
-        let cfg = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let contract = VisionContract::from_config(&cfg)?;
         let g = &contract.geometry;
         let mut catalog = tower_catalog(snapshot, "vision_tower.")?;
@@ -172,7 +172,7 @@ impl TowerSpec {
             native.k_norm[layer] = NO_VISION_OFFSET;
         }
         Self::from_parts_with_constants(native, reads, vec![constant])
-            .map(|spec| spec.with_family(cuteafd_loader::media::ImageFamily::MiniMax)).map_err(Into::into)
+            .map(|spec| spec.with_family(cuteafd_loader_io::media::ImageFamily::MiniMax)).map_err(Into::into)
     }
 }
 
@@ -236,8 +236,8 @@ mod tests {
         assert_eq!(spec.reads.len(), 523);
         assert_eq!(spec.native.depth, 32);
         assert_eq!(spec.native.weight_bytes, 1_731_134_516);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(directory.path()).unwrap();
-        let inventory = cuteafd_loader::media::still_tower::StillTowerInventory::from_checkpoint(
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(directory.path()).unwrap();
+        let inventory = cuteafd_loader_placement::media::still_tower::StillTowerInventory::from_checkpoint(
             &checkpoint, MAX_IMAGE_TOKENS as usize).unwrap();
         assert_eq!(inventory.arena.bytes() as u64, spec.native.weight_bytes);
         for read in &spec.reads {
@@ -315,10 +315,10 @@ mod tests {
         );
         let registered = TowerSpec::from_snapshot(directory.path(), MAX_IMAGE_TOKENS).unwrap();
         assert_eq!(registered.native.weight_bytes, spec.native.weight_bytes);
-        assert_eq!(registered.image_family(), cuteafd_loader::media::ImageFamily::MiniMax);
+        assert_eq!(registered.image_family(), cuteafd_loader_io::media::ImageFamily::MiniMax);
         let mut changed_geometry=registered.clone();
         changed_geometry.native.tower.as_mut().unwrap().temporal_patch=1;
-        assert_eq!(changed_geometry.image_family(),cuteafd_loader::media::ImageFamily::MiniMax);
+        assert_eq!(changed_geometry.image_family(),cuteafd_loader_io::media::ImageFamily::MiniMax);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! encodes one image at a time. The small CUDA-owner queue is never a history limit.
 use super::{normalization_lut, EncodeJob, EncoderService, EncoderTicket};
 use cuteafd_engine::media::{self, EncodeInput, EncodeOutput, EncoderClient, MediaError};
-use cuteafd_loader::media::ProcessorConfig;
+use cuteafd_loader_io::media::ProcessorConfig;
 use std::{collections::VecDeque, sync::Arc};
 
 struct Pending {
@@ -299,10 +299,10 @@ mod tests {
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             turn: None, batch: false,
         };
-        let config = ProcessorConfig::for_family(cuteafd_loader::media::ImageFamily::Qwen);
+        let config = ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Qwen);
         let encoder = LocalEncoder::with_limits(service, &config, 1, limits);
         let handshake = super::super::remote::EncoderHandshake {
-            encoder_id: cuteafd_loader::media::EncoderId([1; 32]),
+            encoder_id: cuteafd_loader_io::media::EncoderId([1; 32]),
             max_patches: limits.max_patches,
             max_output_rows: limits.max_output_rows,
             max_canvas_pixels: limits.max_canvas_pixels,
@@ -380,7 +380,7 @@ mod tests {
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             turn: None, batch: false,
         };
-        let config = ProcessorConfig::for_family(cuteafd_loader::media::ImageFamily::Mimo);
+        let config = ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Mimo);
         let mut encoder = LocalEncoder::new(service, &config, 8192, 256);
         let wrong =
             media::EncodeJob::audio(media::AudioKey([0; 32]), vec![0.0; 1921].into(), 1, 8192);
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn batch_capable_tower_encodes_queued_images_in_one_owner_turn() {
-        use cuteafd_loader::media::ImageFamily;
+        use cuteafd_loader_io::media::ImageFamily;
         let (queue, jobs) = mpsc::sync_channel::<super::super::Work>(2);
         let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = turns.clone();
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn rgb_extent_uses_the_processor_patch_size() {
-        use cuteafd_loader::media::ImageFamily;
+        use cuteafd_loader_io::media::ImageFamily;
         for family in [ImageFamily::Mimo, ImageFamily::Qwen, ImageFamily::GlmFlash] {
             let (queue, _jobs) = mpsc::sync_channel::<super::super::Work>(2);
             let service = EncoderService {
@@ -502,7 +502,7 @@ mod tests {
             healthy: health,
             turn: None, batch: false,
         };
-        let config = ProcessorConfig::for_family(cuteafd_loader::media::ImageFamily::Qwen);
+        let config = ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Qwen);
         let encoder = LocalEncoder::new(service, &config, 2, 256);
         assert!(!encoder.healthy());
         assert!(!encoder.health_handle().load(Ordering::Acquire));
@@ -533,7 +533,7 @@ mod tests {
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             turn: None, batch: false,
         };
-        let config = ProcessorConfig::for_family(cuteafd_loader::media::ImageFamily::Mimo);
+        let config = ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Mimo);
         let mut encoder = LocalEncoder::new(service, &config, 2, 256);
         for n in 0..2 {
             let id = encoder
@@ -595,7 +595,7 @@ mod tests {
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             turn: None, batch: false,
         };
-        let config = ProcessorConfig::for_family(cuteafd_loader::media::ImageFamily::Mimo);
+        let config = ProcessorConfig::for_family(cuteafd_loader_io::media::ImageFamily::Mimo);
         let mut encoder = LocalEncoder::new(service, &config, 2, 256);
         let mut ids = (0..64u8)
             .map(|i| {

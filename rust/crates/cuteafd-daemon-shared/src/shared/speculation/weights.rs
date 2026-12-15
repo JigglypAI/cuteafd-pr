@@ -4,11 +4,11 @@ use crate::shared::{experts::rtx::dense::{DenseLoad, Finish, Job, Operand, Rect,
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
 use std::{borrow::Cow, collections::HashMap, ffi::c_void, path::{Path, PathBuf}};
 use crate::shared::memory::Tag;
 
-pub use cuteafd_loader::families::glm5::draft_physical::{
+pub use cuteafd_loader_plan::draft_physical::{
     ShardAxis, gqa_weight_recipe, gqa_checkpoint_arena_requests as gqa_arena_requests,
     mla_weight_recipe, mla_checkpoint_arena_requests as mla_arena_requests, absorb_geometry,
 };
@@ -42,7 +42,7 @@ pub struct Source {
     path: PathBuf,
     tensors: HashMap<String, SafetensorsTensorMetadata>,
     file_bytes: u64,
-    indexed: Option<cuteafd_loader::plan::Checkpoint>,
+    indexed: Option<cuteafd_loader_placement::plan::Checkpoint>,
 }
 
 impl Source {
@@ -50,7 +50,7 @@ impl Source {
         if snapshot.join("model.safetensors").is_file() {
             return Self::open_file(&snapshot.join("model.safetensors"));
         }
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(snapshot)?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(snapshot)?;
         let tensors = checkpoint.tensors.iter().map(|t| (t.meta.name.clone(), t.meta.clone())).collect();
         Ok(Self { path: snapshot.to_owned(), tensors, file_bytes: 0, indexed: Some(checkpoint) })
     }
@@ -529,13 +529,13 @@ impl<'a, 'b> Load<'a, 'b> {
 /// are initialized separately and Uv shares its Uk source staging.
 pub fn mla_weights_into(
     dense: &DenseLoad<'_>,
-    weights: &[cuteafd_loader::formats::dflash::MlaDraftWeight],
-    geometry: &cuteafd_loader::formats::mla::MlaGeometry,
+    weights: &[cuteafd_loader_plan::formats::dflash::MlaDraftWeight],
+    geometry: &cuteafd_loader_io::formats::mla::MlaGeometry,
     destination: impl Fn(&str) -> Result<CuteafdDeviceBuffer>,
     source: &dyn Fn(&str, &[usize]) -> Result<Rect>,
     stream: *mut c_void,
 ) -> Result<()> {
-    use cuteafd_loader::formats::dflash::{MlaDraftPacking, MlaDraftShard, MlaDraftShardAxis};
+    use cuteafd_loader_plan::{formats::dflash::MlaDraftPacking, formats::dflash::MlaDraftShard, formats::dflash::MlaDraftShardAxis};
     for weight in weights {
         if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
         let buffer = destination(&weight.owner)?;
@@ -626,7 +626,7 @@ fn pack_steps(rects: Vec<Rect>, cols: usize, rule: Fp8Scales, packed: CuteafdDev
 mod tests {
     use super::*;
     use crate::shared::experts::rtx::dense::{self, RankLayout};
-    use cuteafd_loader::plan::testing::{t, write_safetensors};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
     use std::os::unix::fs::FileExt;
 
     #[test]
@@ -722,9 +722,8 @@ mod tests {
     #[test]
     fn gqa_final_arena_planes_match_standalone_mount_and_record_bytes() -> Result<()> {
         use crate::shared::memory::{weight_arena::{DeviceWeightArena, weight_allocation}, receipts::Inventory};
-        use cuteafd_loader::{serving_capacity::WeightArenaLayout,
-            families::glm5::draft_representation::GlmDraftRepresentation,
-            placement::planner::{CoordinatorDevices, Lifetime, Phase}};
+        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
+        use cuteafd_loader_placement::{serving_capacity::WeightArenaLayout, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
         use cuteafd_core::memory_layout::Category;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -757,9 +756,9 @@ mod tests {
         }
         for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
             for ranks in [1, 2] { for rank in 0..ranks {
-                let expected = cuteafd_loader::families::glm5::draft_physical::gqa_checkpoint_arena_requests(
+                let expected = cuteafd_loader_plan::draft_physical::gqa_checkpoint_arena_requests(
                     &snapshot, representation, rank, ranks)?;
-                assert_eq!(expected, cuteafd_loader::families::glm5::draft_physical::gqa_arena_requests(
+                assert_eq!(expected, cuteafd_loader_plan::draft_physical::gqa_arena_requests(
                     &cfg, representation, rank, ranks)?);
                 #[allow(clippy::too_many_arguments)]
                 fn run<'a>(device: Device<'a>, snapshot: &Path, cfg: &super::super::dflash::DflashConfig,
@@ -885,8 +884,8 @@ mod tests {
 
     #[test]
     fn kimi_mla_drafter_joins_target_namespace_at_one_and_two_coordinator_ranks() -> Result<()> {
-        use cuteafd_loader::formats::{dflash::MlaDflashConfig, mla::MlaGeometry,
-            block_dspark::DsparkRotaryPlan};
+        use cuteafd_loader_io::formats::mla::MlaGeometry;
+        use cuteafd_loader_plan::{formats::dflash::MlaDflashConfig, formats::block_dspark::DsparkRotaryPlan};
         let cfg = MlaDflashConfig { hidden_stream: Default::default(), mla: MlaGeometry { hidden: 128, heads: 2,
             q_rank: 128, kv_rank: 128, nope: 64, rope: 64, value: 64 },
             intermediate: 128, eps: 1e-5, block: 8, group: 16, selector_rank: 256,
@@ -1094,9 +1093,9 @@ mod tests {
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
     fn ml4_recipe_joins_target_rank_and_matches_mount_after_commit() -> Result<()> {
         use crate::shared::memory::device::Device;
-        use cuteafd_loader::{formats::{dflash::MlaDflashConfig, mla::MlaGeometry,
-            block_dspark::DsparkRotaryPlan}, families::glm5::draft_representation::{GlmDraftCapacity,
-            GlmDraftRepresentation::Bf16Only}};
+        use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation::Bf16Only};
+        use cuteafd_loader_io::formats::mla::MlaGeometry;
+        use cuteafd_loader_plan::{formats::dflash::MlaDflashConfig, formats::block_dspark::DsparkRotaryPlan};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 1, 1 << 30)?;
@@ -1132,7 +1131,7 @@ mod tests {
             let mut owners = std::collections::BTreeMap::new();
             for weight in layout.weight_destinations() {
                 let owner = DeviceAllocation::new(&library, (weight.shape.iter().product::<usize>() * 2).max(256), crate::shared::memory::TEST)?;
-                if weight.packing == cuteafd_loader::formats::dflash::MlaDraftPacking::UnitScale {
+                if weight.packing == cuteafd_loader_plan::formats::dflash::MlaDraftPacking::UnitScale {
                     library.copy_h2d(owner.buffer, &weight.pack(&mut |_, _| unreachable!())?)?;
                 }
                 owners.insert(weight.owner.clone(), owner);

@@ -280,7 +280,7 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     startup = (root / "mod.rs").read_text().split("fn with_moe_engine_media<T>", 1)[1]
     assert startup.index("recipe.admit()?") < startup.index("self.load_moe_owners(")
     assert "moe_measurement" not in startup and "qwen4_moe_preweight_observation" not in startup
-    admission = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/qwen_graphs.rs").read_text()
+    admission = (ROOT / "rust/crates/cuteafd-loader-qwen4/src/serving_capacity/qwen_graphs.rs").read_text()
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
     assert '(Category::Workspace, "prefill MTP step", workspace("prefill MTP step"))' in admission
     # The separate MTP workspace is one single-wave prefill step at the unit rows

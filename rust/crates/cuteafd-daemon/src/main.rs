@@ -32,25 +32,25 @@ pub(crate) struct Probe {
 }
 
 fn resolve_vision(
-    family: Option<cuteafd_loader::plan::MediaMode>,
-    initial: Option<cuteafd_loader::plan::MediaMode>,
-) -> cuteafd_loader::plan::MediaMode {
-    family.or(initial).unwrap_or(cuteafd_loader::plan::MediaMode::Auto)
+    family: Option<cuteafd_loader_plan::plan::MediaMode>,
+    initial: Option<cuteafd_loader_plan::plan::MediaMode>,
+) -> cuteafd_loader_plan::plan::MediaMode {
+    family.or(initial).unwrap_or(cuteafd_loader_plan::plan::MediaMode::Auto)
 }
 
 fn resolve_qwen_vision(
-    family: Option<cuteafd_loader::plan::MediaMode>,
-    initial: Option<cuteafd_loader::plan::MediaMode>,
-) -> cuteafd_loader::plan::MediaMode {
-    family.or(initial).unwrap_or(cuteafd_loader::plan::MediaMode::Auto)
+    family: Option<cuteafd_loader_plan::plan::MediaMode>,
+    initial: Option<cuteafd_loader_plan::plan::MediaMode>,
+) -> cuteafd_loader_plan::plan::MediaMode {
+    family.or(initial).unwrap_or(cuteafd_loader_plan::plan::MediaMode::Auto)
 }
 
 /// Borrow each media-capable command's options once; resolution and assignment
 /// must not diverge between the global API policy and the serving owner.
 struct ServeMedia<'a> {
     snapshot: &'a std::path::Path,
-    vision: &'a mut cuteafd_loader::plan::MediaMode,
-    audio: Option<&'a mut cuteafd_loader::plan::MediaMode>,
+    vision: &'a mut cuteafd_loader_plan::plan::MediaMode,
+    audio: Option<&'a mut cuteafd_loader_plan::plan::MediaMode>,
 }
 
 fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
@@ -112,7 +112,7 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
 }
 
 fn select_command_attention(command: &mut Commands,
-    selected: Option<cuteafd_loader::plan::checkpoint::CheckpointView>) -> Result<()> {
+    selected: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>) -> Result<()> {
     if let Some((snapshot, attention, exlr8_manifest)) = command_attention(command) {
         let view = match selected {
             Some(view) => {
@@ -179,9 +179,9 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::ServeHy4(args) => ("hy4", &mut args.attention.attention_precision),
         _ => return Ok(()),
     };
-    let family = cuteafd_loader::plan::family::registry().iter().copied()
+    let family = cuteafd_loader::plan::family_registry::registry().iter().copied()
         .find(|family| family.id() == id).context("missing attention family descriptor")?;
-    let resolved = cuteafd_loader::plan::attention_precision::resolve(family, *requested)?;
+    let resolved = cuteafd_loader_plan::plan::attention_precision::resolve(family, *requested)?;
     tracing::info!(family = id, requested = %requested, effective = %resolved.mode,
         reason = %resolved.reason, "resolved attention precision");
     *requested = resolved.mode;
@@ -256,9 +256,9 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
     Ok(())
 }
 
-fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::MediaMode,
-    audio: cuteafd_loader::plan::MediaMode) -> Result<(cuteafd_loader::plan::MediaMode, cuteafd_loader::plan::MediaMode)> {
-    use cuteafd_loader::plan::MediaMode;
+fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan::MediaMode,
+    audio: cuteafd_loader_plan::plan::MediaMode) -> Result<(cuteafd_loader_plan::plan::MediaMode, cuteafd_loader_plan::plan::MediaMode)> {
+    use cuteafd_loader_plan::plan::MediaMode;
     if let Commands::ServeQwen4(args) = command {
         // Direct daemon invocations can also resolve Auto to Off on a text-only
         // checkpoint. Save intent before resolving the checkpoint media policy.
@@ -288,7 +288,7 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::Med
     let config = match selected {
         Some(config) => config,
         None if vision != MediaMode::Off || audio != MediaMode::Off =>
-            cuteafd_loader::read_json_file(&options.snapshot.join("config.json"))?,
+            cuteafd_loader_io::read_json_file(&options.snapshot.join("config.json"))?,
         None => serde_json::Value::Null,
     };
     let vision = if vision == MediaMode::Off { vision } else {
@@ -301,7 +301,7 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::Med
             None => anyhow::bail!("checkpoint has no bundled vision tower"),
         }
     };
-    let audio = cuteafd_loader::plan::resolve_audio_config(audio, options.snapshot, &config)?;
+    let audio = cuteafd_loader_plan::plan::resolve_audio_config(audio, options.snapshot, &config)?;
     anyhow::ensure!(options.audio.is_some() || audio == MediaMode::Off,
         "this serve command has no bundled audio execution owner");
     *options.vision = vision;
@@ -312,7 +312,7 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::Med
 #[cfg(test)]
 mod media_defaults_tests {
     use super::{resolve_qwen_vision, resolve_vision};
-    use cuteafd_loader::plan::MediaMode;
+    use cuteafd_loader_plan::plan::MediaMode;
 
     #[test]
     fn glm_golden_help_lists_logit_dump_for_sealed_runner() {
@@ -337,7 +337,7 @@ mod media_defaults_tests {
     fn native_flash_serving_cli_accepts_a16_and_refuses_a8() {
         use clap::Parser;
         use super::cli::{Cli, Commands};
-        use cuteafd_loader::plan::exlr8::PrefillActivations;
+        use cuteafd_loader_placement::plan::exlr8::PrefillActivations;
         let base = ["cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
             "--exlr8-manifest", "k4"];
         for extra in [vec![], vec!["--exlr8-prefill-activations", "a16"]] {
@@ -356,7 +356,7 @@ mod media_defaults_tests {
     #[test]
     fn absent_daemon_image_cap_keeps_native_family_defaults() {
         use clap::Parser;
-        use cuteafd_loader::media::{ImageFamily,ProcessorConfig};
+        use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig};
         let cli=super::cli::Cli::try_parse_from(["cuteafd","plan","/model"]).unwrap();
         assert_eq!(cli.max_image_tokens,None);
         for (family,expected) in [(ImageFamily::Kimi,16698),(ImageFamily::MiniMax,576)] {
@@ -435,7 +435,8 @@ mod media_defaults_tests {
 
     #[test]
     fn checkpoint_media_resolution_is_uniform_for_mimo_muse_and_text_only_qwen() -> anyhow::Result<()> {
-        use cuteafd_loader::plan::{testing, resolve_audio};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::plan::resolve_audio;
         let bundled = tempfile::tempdir()?;
         testing::write_muse_media_snapshot(bundled.path(), &[]);
         let text = tempfile::tempdir()?;
@@ -498,7 +499,7 @@ mod media_defaults_tests {
                 serde_json::json!({"model_type":"mimo_v2", "hidden_size":4096,
                     "vision_config":{}, "audio_config":audio_config}).to_string())?;
             for mode in [MediaMode::Auto, MediaMode::Rtx(Some(0)), MediaMode::Spark(Some(0))] {
-                let expected = cuteafd_loader::plan::resolve_audio(mode, dir.path()).unwrap_err().to_string();
+                let expected = cuteafd_loader_plan::plan::resolve_audio(mode, dir.path()).unwrap_err().to_string();
                 for name in ["serve-mimo", "serve-muse"] {
                     let mut command = media_command(name, dir.path());
                     let actual = super::resolve_serve_media(&mut command, MediaMode::Off, mode).unwrap_err();
@@ -691,7 +692,7 @@ async fn run() -> Result<()> {
         match Cli::from_arg_matches(&matches) {
             Ok(mut cli) => {
                 if let Some(samples) = &cli.spark_memory_samples {
-                    if let Err(error) = cuteafd_loader::serving_capacity::spark_memory::install_samples(samples) {
+                    if let Err(error) = cuteafd_loader_placement::serving_capacity::spark_memory::install_samples(samples) {
                         clap::Error::raw(clap::error::ErrorKind::ValueValidation,
                             format!("invalid --spark-memory-samples: {error}")).exit();
                     }
@@ -775,12 +776,12 @@ async fn run() -> Result<()> {
     anyhow::ensure!(!reply.selects_ergo_format() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
         | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::ERGO_FORMATS);
     cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
-    // The planner refuses with its checkpoint's family, and serve-ergo and every Spark
+    // The planner refuses with its checkpoint's family, and serve-ergo, ergo-golden and every Spark
     // worker with their checkpoint's view (`ErgoPartialPolicy::resolve`, or the worker's
     // family); every other command here.
-    let transform = reply_transform(&matches).or(initial_transform).unwrap_or_default();
-    if !matches!(command, Commands::Plan(_) | Commands::ServeErgo(_) | Commands::Expertd(_)) {
-        transform.admit(None, reply)?;
+    let transform = reply_transform(&matches).or(initial_transform);
+    if !matches!(command, Commands::Plan(_) | Commands::ServeErgo(_) | Commands::ErgoGolden(_) | Commands::Expertd(_)) {
+        transform.unwrap_or_default().admit(None, reply)?;
     }
     cuteafd_core::spark_reply::set_requested_transform(transform).map_err(anyhow::Error::msg)?;
     // Read by the coordinator and every Spark worker from the same keys.
@@ -809,9 +810,9 @@ async fn run() -> Result<()> {
         _ => vision,
     };
     let audio_selection = family_audio.or(initial_audio);
-    let requested_audio = audio_selection.unwrap_or(cuteafd_loader::plan::MediaMode::Auto);
+    let requested_audio = audio_selection.unwrap_or(cuteafd_loader_plan::plan::MediaMode::Auto);
     let (vision, audio) = if matches!(command, Commands::ServeNative(_)) {
-        (vision, cuteafd_loader::plan::v41_audio(audio_selection)?)
+        (vision, cuteafd_loader_plan::plan::v41_audio(audio_selection)?)
     } else if let Commands::Plan(args) = &mut command {
         args.vision = vision;
         args.audio = requested_audio;
@@ -819,8 +820,8 @@ async fn run() -> Result<()> {
     } else {
         resolve_serve_media(&mut command, vision, requested_audio)?
     };
-    cuteafd_api::openai::set_media_input_policy(vision != cuteafd_loader::plan::MediaMode::Off,
-        audio != cuteafd_loader::plan::MediaMode::Off);
+    cuteafd_api::openai::set_media_input_policy(vision != cuteafd_loader_plan::plan::MediaMode::Off,
+        audio != cuteafd_loader_plan::plan::MediaMode::Off);
     cuteafd_api::openai::media::set_preparation_policy(
         family_image_cap.or(initial_image_cap).map(|cap| cap as usize),
         family_fetch.or(initial_fetch).unwrap_or(cuteafd_api::openai::media::ImageUrlFetch::Public))?;
@@ -828,8 +829,8 @@ async fn run() -> Result<()> {
     if let Commands::Plan(args) = &mut command {
         args.coordinator_weight_budget_gib = weight_budget_gib;
     } else if let Some(gib) = weight_budget_gib {
-        let bytes = cuteafd_loader::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
-        shared::memory::budget::set_resident_weight_limit(cuteafd_loader::placement::ResidentWeights(bytes))?;
+        let bytes = cuteafd_loader_plan::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
+        shared::memory::budget::set_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(bytes))?;
     }
     let memory = family_budget.or(initial_budget);
     let policy = memory.policy();
@@ -848,7 +849,7 @@ async fn run() -> Result<()> {
     policy.install().map_err(anyhow::Error::msg)?;
     let carveout = memory.spark_carveout != Some(cli::SparkCarveout::Off);
     cuteafd_ffi::attic::set_enabled(carveout);
-    cuteafd_loader::serving_capacity::spark_memory::set_carveout_enabled(carveout);
+    cuteafd_loader_placement::serving_capacity::spark_memory::set_carveout_enabled(carveout);
     // Resolve the environment only after generic serve/golden's family reparse:
     // an environment fallback must not overwrite an explicit outer CLI value.
     let graph_floor = family_graph_floor.or(initial_graph_floor).or(

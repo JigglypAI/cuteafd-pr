@@ -2,20 +2,21 @@
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{media::{ImageFamily, ProcessorConfig, SpanExpander}, plan::MediaMode};
+use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig, media::SpanExpander};
+use cuteafd_loader_plan::plan::MediaMode;
 use std::sync::Arc;
-use cuteafd_loader::plan::checkpoint::CheckpointView;
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 #[cfg(test)]
-use cuteafd_loader::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
 pub(super) fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<serde_json::Value>> {
     if mode == MediaMode::Off { return Ok(None); }
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
     vision_config_view(mode, &view)
 }
 
-pub(super) fn vision_config_view(mode: MediaMode, view: &cuteafd_loader::plan::checkpoint::CheckpointView)
+pub(super) fn vision_config_view(mode: MediaMode, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
     -> Result<Option<serde_json::Value>> {
     if mode == MediaMode::Off { return Ok(None); }
     let config = view.config()?;
@@ -41,10 +42,10 @@ pub(super) struct ReadyVision {
     pub cache_bytes: usize,
 }
 impl ReadyVision {
-    pub fn plan(args: &super::EngineArgs, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn plan(args: &super::EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         mode: MediaMode, remote: Option<&RemoteVision>)
-        -> Result<Option<cuteafd_loader::plan::encoder::EncoderPlacement>> {
-        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
+        -> Result<Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>> {
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
         if vision_config_view(mode, view)?.is_none() { return Ok(None); }
         let spec = crate::shared::vision::TowerSpec::glm_flash_view(view, 4096)?;
         let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
@@ -62,7 +63,7 @@ impl ReadyVision {
             replicas, reason: "launcher-resolved bundled encoder".into(), shortfall: 0 }))
     }
 
-    pub fn load(args: &super::EngineArgs, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub fn load(args: &super::EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         library: &cuteafd_ffi::NativeLibrary, mode: MediaMode,
         cache_bytes: usize, remote: Option<RemoteVision>,
         paired: bool) -> Result<Option<Self>> {
@@ -87,7 +88,7 @@ impl ReadyVision {
             let encoder = crate::shared::vision::remote::RemoteEncoder::connect(remote.addresses, expected,
                 std::time::Duration::from_secs(60))?;
             tracing::info!(cache_bytes, "GLM Flash remote vision encoder ready");
-            anyhow::ensure!(matches!(admitted.kind, cuteafd_loader::plan::encoder::EncoderKind::Spark { .. }),
+            anyhow::ensure!(matches!(admitted.kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { .. }),
                 "remote Flash vision differs from admitted home");
             return Ok(Some(Self { push: Default::default(), encoder: Encoder::Remote(encoder), preparer, cache_bytes }));
         }
@@ -109,7 +110,7 @@ impl ReadyVision {
         let ledger = cuteafd_ffi::vision::NativeVision::required(&args.native_lib, &spec.native)?;
         let rank = std::iter::once(args.device).chain(args.split_device).position(|device| device == gpu)
             .context("Flash vision GPU absent from target topology")?;
-        anyhow::ensure!(admitted.kind == cuteafd_loader::plan::encoder::EncoderKind::Rtx { gpu: rank }
+        anyhow::ensure!(admitted.kind == cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: rank }
             && ledger.weights == admitted.weights && ledger.total_bytes() == admitted.admitted_bytes(),
             "Flash vision allocation differs from admitted physical owners");
         library.cuda_set_device(gpu)?;
@@ -187,7 +188,7 @@ pub(super) fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
     };
     let Some(root) = std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR") else { return Ok(()); };
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation, "feature probes require explicit cold/no_speculation");
-    probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::GlmFlash.token_geometry())?;
+    probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::GlmFlash.token_geometry())?;
     apply_probe_features(prompt, media, cache, &std::path::PathBuf::from(root), &snapshot_identity(view)?)
 }
 
@@ -201,13 +202,13 @@ fn apply_probe_features(prompt: &Prompt, media: &mut RequestMedia,
 mod tests {
     use super::*;
     use cuteafd_core::TargetSamplingParams;
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
 
     #[test]
     fn local_encoder_defaults_match_planner_and_map_logical_ranks() {
         for mode in [MediaMode::Auto, MediaMode::Rtx(None)] {
             for (device, peer) in [(0, None), (3, None), (0, Some(1)), (1, Some(0)), (3, Some(5))] {
-                let rank = cuteafd_loader::plan::encoder::rtx_encoder_gpu(mode, false, 1 + usize::from(peer.is_some()));
+                let rank = cuteafd_loader_plan::plan::encoder::rtx_encoder_gpu(mode, false, 1 + usize::from(peer.is_some()));
                 assert_eq!(local_vision_gpu(mode, device, peer).unwrap(),
                     if rank == 0 { device } else { peer.unwrap() });
             }
@@ -250,7 +251,7 @@ mod tests {
     #[test]
     fn remote_encoder_uses_physical_media_roles_without_expert_peers() {
         use clap::Parser;
-        use cuteafd_loader::plan::encoder::EncoderKind;
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         let parse = |mode, ranks: Option<&str>, endpoints: &str| {
             let mut argv = vec!["cuteafd".to_owned(), "serve-glmf".into(), "--snapshot".into(), "/not-read".into(),
                 "--native-lib".into(), "/not-read.so".into(), "--local-experts".into(),
@@ -302,7 +303,7 @@ mod tests {
             "image_start_token_id": 4, "image_end_token_id": 6})
     }
     fn image() -> Arc<PreparedImage> {
-        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
+        Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
             rgb8: Arc::from(vec![0; 4 * 4 * 14 * 14 * 3]), pixels:cuteafd_core::media::ImagePixels::full(56,56), tokens: 4 })
     }
     fn feature_request() -> (Prompt, RequestMedia, serde_json::Value) {
@@ -439,8 +440,8 @@ mod tests {
         const COMPACT_CONFIG: &str = "config.k6.json";
         const COMPACT_INDEX: &str = "model.k6.safetensors.index.json";
         let root = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_mc_snapshot(root.path(),
-            &cuteafd_loader::plan::testing::glm5_flash_config(2), &[],
+        cuteafd_loader_placement::plan::testing::write_mc_snapshot(root.path(),
+            &cuteafd_loader_placement::plan::testing::glm5_flash_config(2), &[],
             &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]));
         for file in ["tokenizer.json", "processor_config.json"] {
             std::fs::write(root.path().join(file), file).unwrap();

@@ -21,5 +21,5 @@ fn args() -> ServeArgs {
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/m", "--decode-graphs", "off"]).unwrap();
         let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan dispatch") };
         assert_eq!(args.decode_graphs, "off");
-        assert!(cuteafd_loader::plan::layout::LayoutOptions::default().decode_graphs);
+        assert!(cuteafd_loader_plan::plan::layout::LayoutOptions::default().decode_graphs);
     }

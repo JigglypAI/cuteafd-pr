@@ -14,10 +14,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer};
 use cuteafd_hostcache::copy::CopyEngine;
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::coordinator::{CoordinatorContract, RankWeightLayout},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::coordinator::CoordinatorContract, plan::families::step5::coordinator::RankWeightLayout};
 use std::rc::Rc;
 
 enum Attention<'a> {
@@ -57,8 +55,8 @@ impl Layer<'_> {
     }
 }
 
-fn weight_layout(layout: &RankWeightLayout, rope: &cuteafd_loader::plan::rope::Tables,
-    device: i32, count: usize, head: bool) -> Result<cuteafd_loader::serving_capacity::WeightArenaLayout> {
+fn weight_layout(layout: &RankWeightLayout, rope: &cuteafd_loader_plan::plan::rope::Tables,
+    device: i32, count: usize, head: bool) -> Result<cuteafd_loader_placement::serving_capacity::WeightArenaLayout> {
     // The separately admitted vocabulary head is not part of the prefix owner.
     let mut prefix = layout.clone();
     let selected = |name: &str| name.strip_prefix("model.layers.")
@@ -71,9 +69,9 @@ fn weight_layout(layout: &RankWeightLayout, rope: &cuteafd_loader::plan::rope::T
 }
 
 fn workspace_requests(layout: &RankWeightLayout,
-    layer: &cuteafd_loader::plan::families::step5::coordinator::LayerContract,
+    layer: &cuteafd_loader_step5::plan::families::step5::coordinator::LayerContract,
     rows: usize) -> Result<Vec<u64>> {
-    use cuteafd_loader::plan::families::step5::native;
+    use cuteafd_loader_step5::plan::families::step5::native;
     let mut requests = if layer.sliding.is_some() {
         native::swa_planes(rows, layer.geometry.query_heads)?.to_vec()
     } else { native::csa_planes(rows)?.to_vec() };
@@ -95,7 +93,7 @@ fn workspace_requests(layout: &RankWeightLayout,
 pub(super) fn physical_bytes(requests: &[u64]) -> Result<u64> {
     let payload = requests.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
         .context("Step-5 cold allocation payload overflow")?;
-    payload.checked_add(cuteafd_loader::placement::planner::allocation_granularity_forecast(requests)?)
+    payload.checked_add(cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(requests)?)
         .context("Step-5 cold allocation tail overflow")
 }
 
@@ -121,11 +119,11 @@ impl<'a> TargetChain<'a> {
         let layout = RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?;
         let arena = weight_layout(&layout, &contract.rope_tables, 0, count, head)?;
         let weights = arena.bytes() as u64;
-        let tail = cuteafd_loader::placement::planner::allocation_granularity_forecast(&[weights])?;
+        let tail = cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(&[weights])?;
         let mut requests = vec![weights];
         tracing::info!(weights, tail, count, "Step-5 cold chain weight arena");
-        let catalog = (count > 3).then(|| cuteafd_loader::read_expert_catalog_view(
-            checkpoint.view.as_ref().context("Step-5 target chain requires its selected checkpoint view")?)).transpose()?;
+        let catalog = (count > 3).then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            checkpoint.view.as_ref().context("Step-5 target chain requires its selected checkpoint view")?, cuteafd_loader_step5::FAMILIES)).transpose()?;
         let mut routed = Vec::new();
         for layer in &contract.layers[..count] {
             if layer.dense_activation.is_some() {
@@ -369,8 +367,9 @@ mod tests {
 
     #[test]
     fn cold_mc_views_charge_selected_core_backing_once() -> Result<()> {
-        use cuteafd_loader::plan::{testing, checkpoint::{CheckpointView, CoreView},
-            families::step5::{Config, exl3}};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
+        use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::exl3};
         let filter_target = |cfg: &Config| -> std::collections::BTreeMap<String, Vec<usize>> {
             exl3::expected(cfg)
                 .into_iter()
@@ -401,10 +400,10 @@ mod tests {
         let mut source_hash_input = Vec::new();
         source_hash_input.extend_from_slice(include_bytes!("chain.rs"));
         source_hash_input.extend_from_slice(include_bytes!(
-            "../../../../cuteafd-loader/src/plan/families/step5/exl3.rs"
+            "../../../../cuteafd-loader-step5/src/plan/families/step5/exl3.rs"
         ));
         source_hash_input.extend_from_slice(include_bytes!(
-            "../../../../cuteafd-loader/src/plan/families/step5.rs"
+            "../../../../cuteafd-loader-step5/src/plan/families/step5.rs"
         ));
         source_hash_input.extend_from_slice(&serde_json::to_vec(&target)?);
         let mc = tempfile::tempdir()?;
@@ -439,11 +438,11 @@ mod tests {
                 let bytes = usize::try_from(recipe.allocation_bytes(contract.rope_tables.extent)? / 2)?;
                 for part in ["cos", "sin"] { tensors.push((format!("rope.{index}.{part}"), bytes)); }
             }
-            let expected = cuteafd_loader::serving_capacity::PackedWeightRegions::new(
+            let expected = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(
                 tensors.iter().map(|(_, bytes)| *bytes))?.bytes as u64;
             assert_eq!(arena.bytes() as u64, expected, "{view:?}");
             assert_eq!(physical_bytes(&[expected])?, expected +
-                cuteafd_loader::placement::planner::allocation_granularity_forecast(&[expected])?);
+                cuteafd_loader_placement::placement::planner::allocation_granularity_forecast(&[expected])?);
             if view != CoreView::Original {
                 assert!(!layout.core.is_empty());
                 assert!(arena.payload_bytes() as u64 > layout.operands.iter()
@@ -695,7 +694,7 @@ mod tests {
         let hosted = std::env::var("CUTEAFD_GOLDEN_EXPERT_LAYERS")?
             .split(',').map(str::parse).collect::<std::result::Result<Vec<usize>, _>>()?;
         ensure!(hosted == layers, "chain gate hosted layer selection differs");
-        let catalog = cuteafd_loader::read_expert_catalog(snapshot)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(snapshot, cuteafd_loader_step5::FAMILIES)?;
         let config = TcpTransportConfig::default();
         // Read architecture-independent sealed package metadata: Spark libraries
         // cannot be dlopened in this coordinator process.
@@ -718,7 +717,7 @@ mod tests {
             snapshot,
             ExpertGeometry::STEP5,
             Some(&catalog),
-            &cuteafd_loader::placement::SparkWorkingSet {
+            &cuteafd_loader_placement::placement::SparkWorkingSet {
                 rtx_layers: vec![],
                 spark_layers: layers.to_vec(),
                 spark_ranks: peers.len(),
@@ -779,7 +778,7 @@ mod tests {
             .programs()?
             .with_manifest(Path::new(&std::env::var("CUTEAFD_PROGRAM_MANIFEST")?))?;
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
-        let checkpoint = Checkpoint::coordinator(&snapshot, false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &snapshot, false, false)?;
         let dense_hashes = manifest["weights_sha256"]
             .as_object()
             .context("chain dense source hashes")?
@@ -1030,7 +1029,7 @@ mod tests {
         let device = crate::shared::memory::device::cache_test_device(&library)?;
         device.run(|| crate::shared::inventory::preload_native_modules(&library))?;
         let programs = library.programs()?.with_manifest(Path::new(&std::env::var("CUTEAFD_PROGRAM_MANIFEST")?))?;
-        let checkpoint = Checkpoint::coordinator(&snapshot, false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &snapshot, false, false)?;
         let link = device.run(|| link(device, &snapshot, &[88, 89, 90]))?;
         ensure!(link.borrow().world_size() == 6, "BF16 tail qualification requires TP6");
         let read = |buffer, bytes| {

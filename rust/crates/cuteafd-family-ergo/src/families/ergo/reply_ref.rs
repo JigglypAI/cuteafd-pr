@@ -103,12 +103,12 @@ impl<'a> ReplyRefCombine<'a> {
         library: &'a std::sync::Arc<cuteafd_ffi::NativeLibrary>,
         device: Device<'a>,
         programs: &'a Programs<'a>,
-        view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         peers: &[std::net::SocketAddr],
         served: std::ops::Range<usize>,
         waves: usize,
     ) -> Result<Self> {
-        use cuteafd_loader::families::ergo::reply_ref::predicted_digest;
+        use cuteafd_loader_ergo::families::ergo::reply_ref::predicted_digest;
         let world = peers.len();
         let layers: Vec<usize> = served.clone().collect();
         let codebook = view.exl3_codebook().map(|c| c.name.clone()).context("reply-ref needs the EXL3 codebook")?;

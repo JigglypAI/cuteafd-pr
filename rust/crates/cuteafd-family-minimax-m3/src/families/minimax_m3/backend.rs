@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{EncodeJob, EmbeddingCache, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool}};
-use cuteafd_loader::families::minimax_m3::MiniMaxM3Config;
+use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, ops::Range, path::Path};
 
@@ -124,7 +124,7 @@ pub struct MiniMaxBackend<'e, 'a> {
     next_identity: Cell<u64>,
     pending: RefCell<Option<Vec<Submitted>>>,
     terminal: Cell<bool>,
-    selector_receipts: RefCell<Option<Vec<cuteafd_loader::placement::planner::Receipt>>>,
+    selector_receipts: RefCell<Option<Vec<cuteafd_loader_placement::placement::planner::Receipt>>>,
     packing: crate::shared::prefill_packing::PackingMode,
 }
 
@@ -401,23 +401,23 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         self.owners.storage.embedding.check(&tokens)?;
         if job.probe.as_ref().is_some_and(|p|!p.spec.media.is_empty()) {
             return crate::shared::probe::still::prepare(job,tokens,self.cfg.vocab_size as u32,self.cfg.hidden,
-                self.context,&self.snapshot,cuteafd_loader::media::ImageFamily::MiniMax);
+                self.context,&self.snapshot,cuteafd_loader_io::media::ImageFamily::MiniMax);
         }
         ensure!(self.media_enabled || job.media.is_empty(),"vision is disabled");
         if job.media.is_empty() {
             return crate::shared::probe::still::prepare(job,tokens,self.cfg.vocab_size as u32,self.cfg.hidden,
-                self.context,&self.snapshot,cuteafd_loader::media::ImageFamily::MiniMax);
+                self.context,&self.snapshot,cuteafd_loader_io::media::ImageFamily::MiniMax);
         }
-        let tokenizer=cuteafd_loader::cached_tokenizer(&self.snapshot)?;
+        let tokenizer=cuteafd_loader_io::cached_tokenizer(&self.snapshot)?;
         let ids=tokenizer.added_token_ids(&["]<]image[>[","]<]start of image[>[","]<]end of image[>["]);
         ensure!(ids.len()==3,"MiniMax image markers absent");
         let mut job=job;
         let mut groups=std::mem::take(&mut job.image_groups);
         ensure!(groups.len()==job.media.len(),"MiniMax source groups absent");
         for group in &mut groups {
-            group.fragments=vec![cuteafd_loader::media::ImageFragment::Tokens(vec![ids[1]]),
-                cuteafd_loader::media::ImageFragment::Features {image:0,placeholder:ids[0]},
-                cuteafd_loader::media::ImageFragment::Tokens(vec![ids[2]])];
+            group.fragments=vec![cuteafd_loader_io::media::ImageFragment::Tokens(vec![ids[1]]),
+                cuteafd_loader_io::media::ImageFragment::Features {image:0,placeholder:ids[0]},
+                cuteafd_loader_io::media::ImageFragment::Tokens(vec![ids[2]])];
         }
         crate::shared::vision::still::Binding::prepare(job,tokens,self.cfg.vocab_size as u32,self.cfg.hidden,
             self.context,ids[0],groups)
@@ -425,7 +425,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
     fn probe_features(&self, prompt: &scheduler::Prompt, media: &mut RequestMedia,
         cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()> {
         if prompt.job.probe.as_ref().is_some_and(|p|p.spec.feature_scoring()) {
-            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader::media::ImageFamily::MiniMax)?;
+            crate::shared::probe::still::features(prompt, media, cache, snapshot, cuteafd_loader_io::media::ImageFamily::MiniMax)?;
         }
         Ok(())
     }
@@ -434,7 +434,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
             ensure!(media.prompt_len()==tokens.len(),"MiniMax media prompt extent");return Ok(());
         }
         let spans = crate::shared::probe::still::spans(job, tokens, self.cfg.vocab_size as u32,
-            self.context, &self.snapshot, cuteafd_loader::media::ImageFamily::MiniMax)?;
+            self.context, &self.snapshot, cuteafd_loader_io::media::ImageFamily::MiniMax)?;
         ensure!(spans == media.spans(), "MiniMax probe media coordinates differ");
         Ok(())
     }
@@ -668,8 +668,7 @@ mod tests {
     use cuteafd_core::memory_layout::Tag;
     use cuteafd_engine::prefix::{After, SnapshotKind};
     use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary, CuteafdDeviceBuffer as Buffer};
-    use cuteafd_loader::{families::minimax_m3::execution::{MsaCache, MsaRope},
-        placement::families::minimax_m3::RequestCapacity};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::MsaCache, families::minimax_m3::execution::MsaRope, placement::families::minimax_m3::RequestCapacity};
     use std::rc::Rc;
 
     #[test]
@@ -678,7 +677,7 @@ mod tests {
         use clap::Parser;
         use sha2::{Digest, Sha256};
         use std::sync::Arc;
-        use cuteafd_loader::{plan::Checkpoint, placement::planner::PrefillShape};
+        use cuteafd_loader_placement::{plan::Checkpoint, placement::planner::PrefillShape};
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::MINIMAX_M3)
             .map_err(|previous| anyhow::anyhow!("MiniMax native proof needs an isolated process, found {previous:?}"))?;
         let snapshot = std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?;
@@ -695,21 +694,21 @@ mod tests {
         args.prefix.resolve_entries(4);
         let view = args.attention.select(&args.snapshot)?;
         args.attention.validate_view(&view)?;
-        let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_minimax_m3::FAMILIES, &view, false, false)?;
         let cfg = MiniMaxM3Config::from_hf(&checkpoint.config)?;
-        let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(args.peers.len(),
-            cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::minimax::MINIMAX_M3),
+        let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(args.peers.len(),
+            cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_minimax_m3::plan::families::minimax::MINIMAX_M3),
             Default::default())?;
         // SAFETY: the sealed native library outlives all admitted owners/streams.
         let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
         let programs = library.programs()?.with_manifest(&args.manifest)?;
         let loaded = super::super::startup::load(&library, &programs, &view, &checkpoint, &cfg,
-            super::super::startup::Options { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, media: &crate::shared::vision::still::Options {vision:cuteafd_loader::plan::MediaMode::Off,..Default::default()},
+            super::super::startup::Options { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, media: &crate::shared::vision::still::Options {vision:cuteafd_loader_plan::plan::MediaMode::Off,..Default::default()},
                 device: args.device, split_device: args.split_device, peers: &args.peers,
                 native_lib: &args.native_lib, manifest_path: &args.manifest,
                 split_wire: super::super::dense::PartialPrecision::DEFAULT,
-                attention_placement: cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?
-                    .unwrap_or(cuteafd_loader::placement::AttentionPlacement::Heads),
+                attention_placement: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?
+                    .unwrap_or(cuteafd_loader_placement::placement::AttentionPlacement::Heads),
                 prefill: PrefillShape { rows: prefill.unit_rows, waves: prefill.waves },
                 decode_rows: args.decode_rows.as_option().unwrap_or(64),
                 sequences: 4, context_tokens: 0, pool_tokens: None,
@@ -726,7 +725,7 @@ mod tests {
         let family = &backend.owners.storage.prefix;
         let layout = family.layout();
         let mut pool = RefPagePool::new(layout.pages, layout.page_rows);
-        let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(&args.snapshot)?;
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&args.snapshot)?;
         let text = "Write a Rust function that merges two sorted slices. Explain bounds, empty inputs, duplicate elements, and why the result stays sorted.\n";
         let tokens = tokenizer.encode_ids(&text.repeat(32))?;
         let prompt: usize = 64;

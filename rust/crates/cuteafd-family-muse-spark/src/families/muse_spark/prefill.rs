@@ -17,7 +17,7 @@ use super::{device::{PeerExchange, StepPlanes}, engine::RankResources, experts::
 use crate::shared::prefill_pipeline::{FfnRoute, PrefillHooks, Unit};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 use std::ffi::c_void;
 
 /// One sequence's prefill call: its tokens from `start`, ring slot and pages.
@@ -41,8 +41,8 @@ fn score_chunks(total: usize, requested: usize, unit: std::ops::Range<usize>)
     ensure!(requested <= total && unit.start <= unit.end && unit.end <= total, "Muse prefill score range");
     let first = total - requested;
     let from = unit.start.max(first);
-    Ok((from..unit.end).step_by(cuteafd_loader::families::muse_spark::lane::HEAD_ROWS).map(|start| {
-        let end = (start + cuteafd_loader::families::muse_spark::lane::HEAD_ROWS).min(unit.end);
+    Ok((from..unit.end).step_by(cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS).map(|start| {
+        let end = (start + cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS).min(unit.end);
         (start - unit.start..end - unit.start, start - first)
     }).collect())
 }
@@ -335,7 +335,7 @@ mod tests {
         // Actual six-Spark admission geometry (2752 rows × 3 live slots).
         // A mid-page resume creates a fourth logical unit without increasing
         // live slot capacity; seal bank groups follow unit identity, not slot.
-        let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(6, Default::default(), Default::default())?;
+        let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(6, Default::default(), Default::default())?;
         let (unit, waves, span) = (prefill.unit_rows as usize, prefill.waves as usize, prefill.span_rows as usize);
         assert_eq!((unit, waves, span), (2752, 3, 8256));
         let pages = (0..(63 + span).div_ceil(64) as u32).collect::<Vec<_>>();
@@ -425,8 +425,8 @@ mod tests {
     fn bms_prefill_seals_around_each_full_layers_attention() -> anyhow::Result<()> {
         use crate::shared::bms_seal::{RecordingSealer, SealSite, FROM_STAGING};
         use super::super::{device::sealed_attention, step::{StepMetadata, StepSequence}};
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
-        let full = cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == cuteafd_loader::families::muse_spark::MuseAttention::Full)
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
+        let full = cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == cuteafd_loader_muse_spark::families::muse_spark::MuseAttention::Full)
             .map(|(layer, _)| layer).collect::<Vec<_>>();
         let pages: Vec<u32> = (0..200).map(|page| 1000 + page).collect();
         // (start, rows, unit rows) -> per BMS layer: (before pages and their launch rows, after page).
@@ -442,7 +442,7 @@ mod tests {
                     .with_bms_staging(std::slice::from_ref(&member), Some(&[end]))?.staging_slots.unwrap();
                 for (layer, kind) in cfg.attention.iter().enumerate() {
                     let Some(index) = full.iter().position(|&f| f == layer) else {
-                        assert_eq!(*kind, cuteafd_loader::families::muse_spark::MuseAttention::Sliding);
+                        assert_eq!(*kind, cuteafd_loader_muse_spark::families::muse_spark::MuseAttention::Sliding);
                         continue;
                     };
                     let before = sealer.launches.borrow().len();
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn scored_suffix_tiles_units_and_head_microbatches() -> anyhow::Result<()> {
-        use cuteafd_loader::families::muse_spark::lane::HEAD_ROWS;
+        use cuteafd_loader_muse_spark::families::muse_spark::lane::HEAD_ROWS;
         for total in [1usize, 63, 64, 65, 700, 2752, 8256, 8257] {
             for unit in [64usize, 1024, 2752, 4096] {
                 for requested in [0, 1, total / 2, total] {

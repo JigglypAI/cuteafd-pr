@@ -164,7 +164,7 @@ mod tests {
 pub(super) fn assert_original_table(spec: &super::TowerSpec) {
     let n = &spec.native;
     let expected: Vec<f32> = if n.perception.is_some() {
-        use cuteafd_loader::media::perception_vision::PerceptionKind;
+        use cuteafd_loader_io::media::perception_vision::PerceptionKind;
         match n.reserved {
             6 => PerceptionKind::Inkling2.inv_freq(),
             7 => PerceptionKind::Step5.inv_freq(),

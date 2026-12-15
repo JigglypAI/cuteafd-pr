@@ -11,7 +11,7 @@ pub use crate::shared::golden_scores::{
 pub fn spark_link<'a>(
     library: &'a std::sync::Arc<cuteafd_ffi::NativeLibrary>,
     device: crate::shared::memory::device::Device<'a>,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     geometry: cuteafd_core::ExpertGeometry,
     rtx_layers: Vec<usize>,
     spark_layers: Vec<usize>,
@@ -22,7 +22,8 @@ pub fn spark_link<'a>(
 ) -> Result<crate::shared::spark_intake::SparkLink<'a>> {
     use crate::shared::{placement::{spark_rings, SparkAdmission}, spark_intake::SparkLink};
     use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
-    use cuteafd_loader::placement::{families::{hy4, hy4_flash}, planner::PrefillShape, SparkWorkingSet};
+    use cuteafd_loader_hy4::{placement::families::hy4, placement::families::hy4_flash};
+    use cuteafd_loader_placement::{placement::planner::PrefillShape, placement::SparkWorkingSet};
     use cuteafd_transport::{
         expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
         worker_selection::ModelAdmission,
@@ -33,7 +34,7 @@ pub fn spark_link<'a>(
         ExpertGeometry::HY4_FLASH => ("hy4_flash", hy4_flash::LANES),
         _ => anyhow::bail!("unsupported Hy4 golden Spark geometry {geometry:?}"),
     };
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_hy4::FAMILIES)?;
     let capacity_rows = unit.max(decode_rows);
     let working = SparkWorkingSet {
         rtx_layers,
@@ -48,8 +49,8 @@ pub fn spark_link<'a>(
         partial_reply_bytes: None,
     };
     let tcp = TcpTransportConfig::default();
-    let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
-    let executions = cuteafd_loader::plan::spark_executions::admit_family(
+    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
         family, &backend.exports(), Some(decode_rows as u32), unit as u64, prefill_waves as u64,
     )?;
     let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(tcp.max_frame_bytes)?, 1, executions)?;

@@ -5,9 +5,9 @@ use crate::shared::memory::weight_arena::DeviceWeightArena;
 use anyhow::Result;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::hy4_flash::weight_layout::{fp8_role, CoordinatorWeights};
-use cuteafd_loader::formats::trellis_core::{CoreProjection, ProjectionScratchLayout};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::fp8_role, families::hy4_flash::weight_layout::CoordinatorWeights};
+use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::ProjectionScratchLayout};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
 pub use shared::{Hy4NativeCore, Hy4NativeScratch};
 

@@ -253,7 +253,7 @@ impl<'a> Hy4Graphs<'a> {
         &mut self,
         library: &'a cuteafd_ffi::NativeLibrary,
         device: i32,
-        policy: cuteafd_loader::placement::graph_reserve::Resolved,
+        policy: cuteafd_loader_placement::placement::graph_reserve::Resolved,
     ) -> Result<()> {
         self.bank.get_mut().attach_device(
             library,
@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn untraced_zero_reserve_runs_every_section_eagerly_without_capture() {
-        let policy = cuteafd_loader::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
+        let policy = cuteafd_loader_placement::placement::graph_reserve::resolve(None, 0, false, 0, 0).unwrap();
         assert_eq!(policy.bytes, 0);
         let mut bank: GraphBank<Key, ()> = GraphBank::with_family("hy4_flash");
         bank.attach_device_for_test(
@@ -772,8 +772,8 @@ mod tests {
 
     #[test]
     fn decode_graphs_off_resolves_zero_reserve_and_selects_eager_route() {
-        use cuteafd_loader::placement::graph_reserve::disabled;
-        use cuteafd_loader::serving_capacity::hy4_graphs::{reserve_policy_for, Hy4GraphLayout};
+        use cuteafd_loader_placement::placement::graph_reserve::disabled;
+        use cuteafd_loader_hy4::{serving_capacity::hy4_graphs::reserve_policy_for, serving_capacity::hy4_graphs::Hy4GraphLayout};
         for (gpus, sparks, tp2_dfly2) in [(1, 0, false), (2, 0, false), (2, 0, true), (1, 1, false), (1, 4, false)] {
             let layout = Hy4GraphLayout::resolve(gpus, sparks);
             let policies: Vec<_> = (0..gpus)

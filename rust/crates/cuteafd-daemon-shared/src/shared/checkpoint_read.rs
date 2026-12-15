@@ -2,10 +2,10 @@
 //! header-located positional read per tensor, checked against the index.
 //! Routed expert payloads stay on the Spark loading path.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::LoadedTensor;
+use cuteafd_loader_io::LoadedTensor;
 use std::os::unix::fs::FileExt;
 
-pub fn read_tensor(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &str) -> Result<LoadedTensor> {
+pub fn read_tensor(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, name: &str) -> Result<LoadedTensor> {
     let at = checkpoint.tensors.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name))
         .map_err(|_| anyhow::anyhow!("coordinator checkpoint lacks {name}"))?;
     let tensor = &checkpoint.tensors[at];

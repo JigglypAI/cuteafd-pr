@@ -31,23 +31,23 @@
 use crate::shared::experts::rtx::dense::{Job, Rect};
 use crate::shared::fp8_load_quant::Target;
 use crate::shared::memory::{DeviceAllocation, device::{Allocation, Device}, weight_arena::DeviceWeightArena};
-use cuteafd_loader::families::glm5_flash::weight_layout::joined;
+use cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout::joined;
 use crate::shared::peer_split::{Axis, RankDevice};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::kda::{KdaGeometry, KdaOutputGate, KdaRole, KdaOperand, KdaError};
+use cuteafd_loader_placement::{kda::KdaGeometry, kda::KdaOutputGate, kda::KdaRole, kda::KdaOperand, kda::KdaError};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
+use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::unix::fs::FileExt;
 
 use crate::shared::placement::layers::AttentionShare;
-use cuteafd_loader::placement::{FfnMode, LayerExecutionPlan, LayerMode};
+use cuteafd_loader_placement::{placement::FfnMode, placement::LayerExecutionPlan, placement::LayerMode};
 use cuteafd_core::memory_layout::ArenaTag;
 
-use cuteafd_loader::families::glm5_flash::weight_layout::PREFIX;
+use cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout::PREFIX;
 
 pub struct GlmfLayer<'a> {
     pub attention: GlmNextAttention,
@@ -60,7 +60,7 @@ pub struct GlmfLayer<'a> {
     pub core: std::collections::BTreeMap<String, crate::shared::dense_trellis::CoreWeights<'a>>,
     pub attention_native: std::collections::BTreeMap<String, NativeAttentionWeights<'a>>,
     pub native: HashMap<String, DeviceAllocation<'a>>,
-    pub native_projections: HashMap<&'static str, cuteafd_loader::plan::exlr8::dense::requests::NativeProjection>,
+    pub native_projections: HashMap<&'static str, cuteafd_loader_placement::plan::exlr8::dense::requests::NativeProjection>,
     operands: HashMap<&'static str, DeviceAllocation<'a>>,
 }
 
@@ -166,10 +166,10 @@ pub struct Residency {
 
 impl GlmfWeights<'_> {
     pub(super) fn allocation_receipts(&self,
-        peers: &[Vec<GlmfLayer<'_>>], devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        peers: &[Vec<GlmfLayer<'_>>], devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::Lifetime;
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices,
             "glm5_flash.target", Lifetime::RESIDENT, Category::Weights, "target weights");
         self.norm.inventory(&mut inventory, "norm")?;
@@ -316,15 +316,15 @@ fn quantize_kda_part(bytes: &[u8], rows: usize, cols: usize, layout: super::fp8:
 
 impl<'a> GlmfLoader<'a> {
     /// Register the source in the same dense delivery group as the target body.
-    fn head(&self, inventory: &cuteafd_loader::families::glm5_flash::core::CoreInventory) -> Result<super::head::GlmfHead<'a>> {
+    fn head(&self, inventory: &cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory) -> Result<super::head::GlmfHead<'a>> {
         Ok(if let Some(head) = inventory.get_weight("lm_head") {
                 super::head::GlmfHead::K6(self.core_weights(
-                    cuteafd_loader::formats::trellis_core::CoreWeightLayout::new(head,
-                        cuteafd_loader::formats::dense_trellis::TrellisSide::Output, 0, 1)?, 0)?)
+                    cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(head,
+                        cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output, 0, 1)?, 0)?)
             } else if let Some(head) = inventory.native.get("lm_head").filter(|head| head.fp8) {
-                let layout = cuteafd_loader::formats::native_attention::NativeLayout {
+                let layout = cuteafd_loader_placement::formats::native_attention::NativeLayout {
                     stem: "lm_head".into(), shape: head.shape, fp8: true, rank: 0, ranks: 1,
-                    split: cuteafd_loader::formats::trellis_core::CoreSplit::Whole,
+                    split: cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole,
                 };
                 let mut weights = self.native_operands(std::collections::BTreeMap::from([("head".into(), layout)]), 0)?;
                 let head = weights.remove("head").context("Flash block-FP8 head")?;
@@ -869,7 +869,7 @@ impl<'a> GlmfLoader<'a> {
         Ok(())
     }
 
-    fn core_weights(&self, layout: cuteafd_loader::formats::trellis_core::CoreWeightLayout,
+    fn core_weights(&self, layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout,
         rank: usize) -> Result<crate::shared::dense_trellis::CoreWeights<'a>> {
         let layout = crate::shared::dense_trellis::CoreWeightLayout::from_shared(layout);
         let stream = if rank == 0 { self.stream } else {
@@ -881,7 +881,7 @@ impl<'a> GlmfLoader<'a> {
     }
 
     fn native_operands(&self, native_layouts: std::collections::BTreeMap<String,
-        cuteafd_loader::formats::native_attention::NativeLayout>, rank: usize)
+        cuteafd_loader_placement::formats::native_attention::NativeLayout>, rank: usize)
         -> Result<std::collections::BTreeMap<String, NativeAttentionWeights<'a>>> {
         native_layouts.into_iter().map(|(name, layout)| {
                 let selected = self.checkpoint.projection(&layout.stem)?;
@@ -891,7 +891,7 @@ impl<'a> GlmfLoader<'a> {
                     if layout.fp8 { Some(self.allocation(rank, &format!("{}.scales", layout.stem), n/128*(k/128)*4)?) } else { None }
                 )))?;
                 let records = attention_records(&self.checkpoint.snapshot, &selected, self.checkpoint.projection_view(&layout.stem),
-                    &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true), self.fp8_scales, values.buffer, scales.as_ref().map(|s| s.buffer))?;
+                    &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true), self.fp8_scales, values.buffer, scales.as_ref().map(|s| s.buffer))?;
                 for record in records {
                     match record {
                         AttentionRecord::Operand(record) => self.dense.operand(record)?,
@@ -903,7 +903,7 @@ impl<'a> GlmfLoader<'a> {
     }
 
     fn native_layer_shares(&self, cfg: &GlmNextConfig, layer: usize, mode: LayerMode,
-        inventory: &cuteafd_loader::families::glm5_flash::core::CoreInventory) -> Result<Vec<GlmfLayer<'a>>> {
+        inventory: &cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory) -> Result<Vec<GlmfLayer<'a>>> {
         let ranks = self.ranks();
         let attention = cfg.attention[layer];
         let dense = cfg.dense[layer];
@@ -997,7 +997,7 @@ impl<'a> GlmfLoader<'a> {
     }
 
     pub fn layer(&self, cfg: &GlmNextConfig, layer: usize) -> Result<GlmfLayer<'a>> {
-        let inventory = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
+        let inventory = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
         if inventory.staged_layer(cfg, layer) {
             return self.native_layer_shares(cfg, layer, LayerMode::HeadSplit, &inventory)?
                 .into_iter().next().context("native Flash lead layer");
@@ -1146,7 +1146,7 @@ impl<'a> GlmfLoader<'a> {
 
     /// The shared KDA plan of `operand` over `ranks`, from checkpoint headers.
     fn kda_plan(&self, cfg: &GlmNextConfig, prefix: &str, operand: KdaOperand, ranks: usize)
-        -> Result<cuteafd_loader::kda::KdaPlan> {
+        -> Result<cuteafd_loader_placement::kda::KdaPlan> {
         Ok(Self::kda_geometry(cfg).plan(operand, ranks, |role| {
             let tensor = self.tensor(&Self::kda_name(prefix, role)).map_err(|error| KdaError::Source(error.to_string()))?;
             Ok((tensor.meta.dtype.clone(), tensor.meta.shape.clone()))
@@ -1154,7 +1154,7 @@ impl<'a> GlmfLoader<'a> {
     }
 
     /// One rank's pieces of a KDA plan as source rectangles (BF16/F32 bytes).
-    fn kda_rects(&self, prefix: &str, pieces: &[cuteafd_loader::kda::KdaPiece]) -> Result<Vec<Rect>> {
+    fn kda_rects(&self, prefix: &str, pieces: &[cuteafd_loader_placement::kda::KdaPiece]) -> Result<Vec<Rect>> {
         pieces.iter().map(|piece| {
             let element = if piece.source == DType::F32 { 4 } else { 2 };
             let name = Self::kda_name(prefix, piece.role);
@@ -1332,7 +1332,7 @@ impl<'a> GlmfLoader<'a> {
     /// Layer `layer`, one share per rank of this loader's head split (see the module
     /// docstring); without a split, [`Self::layer`] alone.
     pub fn layer_shares(&self, cfg: &GlmNextConfig, layer: usize, mode: LayerMode) -> Result<Vec<GlmfLayer<'a>>> {
-        let inventory = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
+        let inventory = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
         if inventory.staged_layer(cfg, layer) {
             return self.native_layer_shares(cfg, layer, mode, &inventory);
         }
@@ -1498,11 +1498,11 @@ impl<'a> GlmfLoader<'a> {
     /// Projection bytes stay native; only the original F32 convolution/mHC ABI widens BF16.
     #[allow(clippy::type_complexity)]
     pub fn native_model(&self, cfg: &GlmNextConfig, plan: &LayerExecutionPlan,
-        records: &[cuteafd_loader::plan::exlr8::dense::requests::NativeDenseRecords],
+        records: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords],
         vocabulary: std::rc::Rc<crate::shared::token_io::native::NativeVocabulary<'a>>)
         -> Result<(GlmfWeights<'a>, Vec<Vec<GlmfLayer<'a>>>)> {
         use crate::shared::experts::exlr8::dense_weights;
-        use cuteafd_loader::plan::exlr8::dense::requests::{key, PlainPack};
+        use cuteafd_loader_placement::{plan::exlr8::dense::requests::key, plan::exlr8::dense::requests::PlainPack};
         ensure!(records.len() == self.ranks() && !records.is_empty() && plan.modes().len() <= cfg.layers,
             "native Flash records or layer plan extent");
         for (rank, records) in records.iter().enumerate() {
@@ -1574,7 +1574,7 @@ impl<'a> GlmfLoader<'a> {
             }
         }
         let norm = dense_weights::landed_with(self.library, &self.dense, &format!("{PREFIX}norm.weight"),
-            &records[0].norm, cuteafd_loader::plan::exlr8::dense::DenseTransform::Identity, self.stream,
+            &records[0].norm, cuteafd_loader_placement::plan::exlr8::dense::DenseTransform::Identity, self.stream,
                 |name, bytes| self.allocate(self.device, name, bytes))?;
         for (rank, layers) in shares.iter().enumerate() {
             let loaded = layers.iter().map(GlmfLayer::bytes).sum::<usize>()
@@ -1593,7 +1593,7 @@ impl<'a> GlmfLoader<'a> {
     /// layer shares, the norm and head) and with a head split the other rank's layer shares.
     #[allow(clippy::type_complexity)]
     pub fn model(&self, cfg: &GlmNextConfig, plan: &LayerExecutionPlan) -> Result<(GlmfWeights<'a>, Vec<Vec<GlmfLayer<'a>>>)> {
-        let inventory = cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
+        let inventory = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(cfg, self.checkpoint)?;
         if inventory.projections.is_empty() {
             validate_kda_output_shard(self.ranks(), self.kda_fp8, self.kda_output_shard)?;
         }
@@ -1630,8 +1630,9 @@ mod tests {
     #[test]
     fn selected_attention_records_preserve_tp_slices_and_fp8_recipe() -> anyhow::Result<()> {
         use super::{attention_records, AttentionRecord};
-        use cuteafd_loader::{plan::checkpoint::{SelectedProjection, ProjectionStorage, CoreView,
-            CheckpointTensor}, SafetensorsTensorMetadata, families::glm5_flash::core::{NativeLayout, CoreSplit}};
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::core::NativeLayout, families::glm5_flash::core::CoreSplit};
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
+        use cuteafd_loader_placement::{plan::checkpoint::SelectedProjection, plan::checkpoint::ProjectionStorage, plan::checkpoint::CoreView, plan::checkpoint::CheckpointTensor};
         use cuteafd_ffi::CuteafdDeviceBuffer;
         use cuteafd_core::DType;
         use crate::shared::experts::rtx::dense::Job;
@@ -1654,11 +1655,11 @@ mod tests {
                         let selected = SelectedProjection { storage: ProjectionStorage::Native {
                             dtype: dtype.clone(), shape: shape.to_vec() }, tensors, source_bytes: 0 };
                         let layout = NativeLayout { stem: stem.into(), shape: [256,256], fp8, rank, ranks: 2, split };
-                        let records = attention_records(std::path::Path::new("/selected"), &selected, mode, &layout, cuteafd_loader::formats::native_attention::Fp8Role::exact("projection", true),
+                        let records = attention_records(std::path::Path::new("/selected"), &selected, mode, &layout, cuteafd_loader_placement::formats::native_attention::Fp8Role::exact("projection", true),
                             Fp8Scales::Pow2, buffer(256*256*2), fp8.then(|| buffer(256)));
                         if dtype == DType::F8E4M3 && mode == CoreView::Fp8Compact {
                             let error = records.err().expect("already-FP8 conversion must refuse");
-                            assert!(error.downcast_ref::<cuteafd_loader::formats::native_attention::UnsupportedFp8Conversion>().is_some());
+                            assert!(error.downcast_ref::<cuteafd_loader_placement::formats::native_attention::UnsupportedFp8Conversion>().is_some());
                             continue;
                         }
                         let records = records?;
@@ -1697,8 +1698,8 @@ mod tests {
 
     #[test]
     fn split_reads_bf16_blocks_without_a_companion_or_scale_tensors() {
-        use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
-        use cuteafd_loader::SafetensorsTensorMetadata;
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = Vec::new();
         for row in 0..256 {

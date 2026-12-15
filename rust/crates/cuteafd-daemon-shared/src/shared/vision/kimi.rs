@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::vision::{
     TowerExtension, TowerNorm, TowerProjector, VisionBlock, VisionSpec, NO_VISION_OFFSET as NONE,
 };
-use cuteafd_loader::families::kimi_k3::vision::{VisionContract, MAX_IMAGE_TOKENS, PROJECTOR_RMS_EPS, TOWER_RMS_EPS};
+use cuteafd_loader_io::media::vision_contracts::kimi::{VisionContract, MAX_IMAGE_TOKENS, PROJECTOR_RMS_EPS, TOWER_RMS_EPS};
 use std::{collections::BTreeMap, path::Path};
 
 /// Official GPU arange/pow bytes, identical on SM120 and SM121 in the pinned
@@ -21,7 +21,7 @@ pub fn tower(snapshot: &Path, max_output_rows: usize) -> Result<TowerSpec> {
         (1..=MAX_IMAGE_TOKENS as usize).contains(&max_output_rows),
         "Kimi vision output capacity must be1..={MAX_IMAGE_TOKENS}"
     );
-    let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+    let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
     let geometry = VisionContract::from_config(&cfg)?;
     let mut catalog = TowerSpec::catalog(snapshot, "vision_tower.")?;
     catalog.extend(TowerSpec::catalog(snapshot, "mm_projector.")?);
@@ -149,7 +149,7 @@ pub fn tower(snapshot: &Path, max_output_rows: usize) -> Result<TowerSpec> {
         native.k_norm[layer] = NONE;
     }
     TowerSpec::from_parts_with_constants(native, reads, vec![constant])
-        .map(|spec| spec.with_family(cuteafd_loader::media::ImageFamily::Kimi)).map_err(Into::into)
+        .map(|spec| spec.with_family(cuteafd_loader_io::media::ImageFamily::Kimi)).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -199,15 +199,15 @@ mod tests {
         file.set_len(8 + header.len() as u64 + end)?;
         let spec = tower(dir.path(), MAX_IMAGE_TOKENS as usize)?;
         assert_eq!(spec.native.weight_bytes, 894_718_080);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(dir.path()).unwrap();
-        let inventory = cuteafd_loader::media::still_tower::StillTowerInventory::from_checkpoint(
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+        let inventory = cuteafd_loader_placement::media::still_tower::StillTowerInventory::from_checkpoint(
             &checkpoint, MAX_IMAGE_TOKENS as usize).unwrap();
         assert_eq!(inventory.arena.bytes() as u64, spec.native.weight_bytes);
         assert_eq!(spec.native.blocks.len(), 27);
-        assert_eq!(spec.image_family(),cuteafd_loader::media::ImageFamily::Kimi);
+        assert_eq!(spec.image_family(),cuteafd_loader_io::media::ImageFamily::Kimi);
         let mut changed_geometry=spec.clone();
         changed_geometry.native.tower.as_mut().unwrap().temporal_patch=2;
-        assert_eq!(changed_geometry.image_family(),cuteafd_loader::media::ImageFamily::Kimi);
+        assert_eq!(changed_geometry.image_family(),cuteafd_loader_io::media::ImageFamily::Kimi);
         let extension = spec.native.tower.as_ref().unwrap();
         assert_eq!(extension.inv_freq[1], extension.inv_freq[2]);
         assert_eq!(extension.attention_width, 1536);

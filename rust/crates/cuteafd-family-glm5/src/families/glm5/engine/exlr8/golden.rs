@@ -242,7 +242,7 @@ fn native_layer3_same_quant() -> Result<()> {
         "dense source inventory"
     );
     let checkpoint =
-        cuteafd_loader::plan::Checkpoint::open_for_role(&dense, "EXLR8 fixture identity", |n| {
+        cuteafd_loader_placement::plan::Checkpoint::open_for_role(&dense, "EXLR8 fixture identity", |n| {
             hashes.contains_key(n)
         })?;
     ensure!(

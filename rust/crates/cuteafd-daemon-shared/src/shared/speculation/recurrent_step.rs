@@ -2,7 +2,7 @@
 use super::recurrent_forward::Rank;
 use anyhow::{ensure,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
+use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy;
 
 fn bytes<T:Copy>(value:&[T])->&[u8] {
     // SAFETY: plain initialized numeric metadata is borrowed until the native

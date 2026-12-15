@@ -453,7 +453,7 @@ mod tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
     fn distributed_layer_zero_tp2_matches_single_gpu_execution_and_handoff() -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
         let devices = [
@@ -588,11 +588,11 @@ mod tests {
         let roce = SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, 16, crate::families::deepseek_v41::v41_native_serve::transport_config(crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing()), 0)?;
         let mut transport = NativeTp4Wave::new(&lib, roce, NativeTp4Wave::device_bytes(16)?)?;
         transport.install_tp2(tp2_ffn::Wave::new(routed, shared, 1, 16, [None, None])?)?;
-        let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
-        let modes = (0..40).map(|layer| Ok(cuteafd_loader::placement::LayerMode::Whole {
-            gpu: map.attention(layer)? as u8, ffn: cuteafd_loader::placement::FfnMode::Owner,
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
+        let modes = (0..40).map(|layer| Ok(cuteafd_loader_placement::placement::LayerMode::Whole {
+            gpu: map.attention(layer)? as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
         })).collect::<Result<Vec<_>>>()?;
-        let hops: Vec<_> = cuteafd_loader::placement::plan_hops(&modes, &spec)?
+        let hops: Vec<_> = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?
             .into_iter().filter(|hop| hop.from == 1 && hop.to == 0).collect();
         let mut handoff = crate::shared::peer_split::hop::DirectInputHop::new(devices[1], devices[0], spec)?;
         handoff.bind(&hops, spec)?;

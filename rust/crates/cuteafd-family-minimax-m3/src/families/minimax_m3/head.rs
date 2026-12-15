@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{minimax_m3::forward::{ForwardProducer, Kind, NormBatch},
     programs::{Programs, VocabularyHead}, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::minimax_m3::MiniMaxM3Config;
+use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
 use std::rc::Rc;
 
 /// The handle drops before its borrowed BLAS workspace. All storage survives
@@ -27,7 +27,7 @@ impl Drop for Head<'_> {
 }
 impl<'a> Head<'a> {
     pub fn new(stream: Rc<Stream<'a>>, programs: &'a Programs<'a>, cfg: &MiniMaxM3Config, rows: usize) -> Result<Self> {
-        let layout = cuteafd_loader::families::minimax_m3::execution::HeadLayout::new(cfg, u32::try_from(rows)?)?;
+        let layout = cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadLayout::new(cfg, u32::try_from(rows)?)?;
         let device = stream.device;
         let mut buffers = layout.buffers().into_iter().map(|(_, bytes)|
             Allocation::new(device, usize::try_from(bytes)?, Tag::workspace("minimax/head")));
@@ -235,7 +235,7 @@ mod tests {
     use crate::shared::memory::device::Device;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
 
     #[test]
     fn serving_head_has_one_fixed_bounded_owner_set_and_retires_on_its_device() -> Result<()> {
@@ -259,7 +259,7 @@ mod tests {
         let mut inventory = Inventory::new(CoordinatorDevices::new(&devices)?, "minimax",
             Lifetime::TARGET, Category::Workspace, "bounded serving head");
         head.inventory(&mut inventory, "head")?;
-        let buffers = cuteafd_loader::families::minimax_m3::execution::HeadLayout::new(&cfg, 64)?.buffers();
+        let buffers = cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadLayout::new(&cfg, 64)?.buffers();
         assert_eq!(inventory.receipts.len(), buffers.len());
         for (receipt, (name, bytes)) in inventory.receipts.iter().zip(&buffers) {
             assert_eq!(receipt.allocation.id, format!("minimax.head.{name}"));
@@ -280,8 +280,8 @@ mod tests {
     #[ignore = "requires sealed MiniMax native library, checkpoint and real layer59 residual fixture"]
     fn native_bounded_head_preserves_full_projection_and_scoring_rows() -> Result<()> {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};
-        use cuteafd_loader::{families::minimax_m3::{execution::HeadLayout, weight_layout::CoordinatorWeights},
-            placement::planner::{ComponentKind, PhaseOrder}, plan::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::HeadLayout, families::minimax_m3::weight_layout::CoordinatorWeights};
+        use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::PhaseOrder, plan::Checkpoint, serving_capacity::WeightArenaLayout};
         use crate::shared::{memory::receipts::Census, probe::{ScoreLogits, ScoringRows}};
         use sha2::{Digest, Sha256};
 

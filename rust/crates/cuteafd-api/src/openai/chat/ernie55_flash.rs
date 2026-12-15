@@ -7,7 +7,7 @@
 pub mod parser;
 
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{LiteralSpans, LiteralTokens};
+use cuteafd_loader_io::{LiteralSpans, LiteralTokens};
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 use super::glm5::GlmThinking;

@@ -2,8 +2,8 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{media::{ImageFamily, PreparedImageGroup, ProcessorConfig},
-    plan::{encoder::{EncoderKind, EncoderPlacement}, MediaMode}};
+use cuteafd_loader_io::{media::ImageFamily, media::PreparedImageGroup, media::ProcessorConfig};
+use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement, plan::MediaMode};
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Debug, clap::Args)]

@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, ops::Range};
 /// way to ask an arena for a view of another kind (the compile-fail proofs
 /// live on `cuteafd_core::memory_layout::arena_class`).
 pub struct DeviceArena<'a, C: arena_class::Class> {
-    layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
+    layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
     allocation: std::rc::Rc<Allocation<'a>>,
     tag: ArenaTag<C>,
 }
@@ -23,7 +23,7 @@ pub type DeviceWeightArena<'a> = DeviceArena<'a, arena_class::Immutable>;
 
 impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
     #[track_caller]
-    pub fn new(device: Device<'a>, layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
+    pub fn new(device: Device<'a>, layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
         tag: ArenaTag<C>) -> Result<Self> {
         let allocation = allocate_weight_arena(device, &layout, tag.tag())?;
         let allocation = std::rc::Rc::new(allocation);
@@ -32,7 +32,7 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
     }
     /// The one tag every view of this arena carries.
     pub fn tag(&self) -> Tag { self.tag.tag() }
-    pub fn layout(&self) -> &cuteafd_loader::serving_capacity::WeightArenaLayout { &self.layout }
+    pub fn layout(&self) -> &cuteafd_loader_placement::serving_capacity::WeightArenaLayout { &self.layout }
     pub fn allocation(&self) -> &Allocation<'a> { &self.allocation }
     pub fn view(&self, name: &str, bytes: usize) -> Result<Allocation<'a>> {
         let view = self.layout.view(name).with_context(|| format!("{} lacks weight {name}", self.layout.id()))?;
@@ -60,7 +60,7 @@ impl DeviceWeightArena<'_> {
 }
 
 fn allocate_weight_arena<'a>(device: Device<'a>,
-    layout: &cuteafd_loader::serving_capacity::WeightArenaLayout, tag: Tag) -> Result<Allocation<'a>> {
+    layout: &cuteafd_loader_placement::serving_capacity::WeightArenaLayout, tag: Tag) -> Result<Allocation<'a>> {
     // The failure dump's arena registry reads the same kind the ledger records.
     let registration = cuteafd_ffi::memory_ledger::fault::register_arena(cuteafd_ffi::memory_ledger::fault::Arena {
         id: layout.id().into(), kind: tag.kind,
@@ -78,7 +78,7 @@ fn allocate_weight_arena<'a>(device: Device<'a>,
 /// Independent workspace sets retain their own backing through every plane view.
 /// The instance suffix distinguishes lanes and storage sets with identical layouts.
 pub fn workspace_arena<'a>(library: &'a cuteafd_ffi::NativeLibrary,
-    layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
+    layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
     tag: ArenaTag<arena_class::ReadWrite>) -> Result<DeviceArena<'a, arena_class::ReadWrite>> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let device = Device { library, id: library.cuda_get_device()? };
@@ -86,7 +86,7 @@ pub fn workspace_arena<'a>(library: &'a cuteafd_ffi::NativeLibrary,
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mut planes = layout.views().iter().collect::<Vec<_>>();
     planes.sort_by_key(|(_, view)| view.offset());
-    let renamed = cuteafd_loader::serving_capacity::WeightArenaLayout::new(id,
+    let renamed = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(id,
         planes.into_iter().map(|(name, view)| (name.clone(), view.bytes())))?;
     ensure!(renamed.bytes() == layout.bytes() && renamed.views() == layout.views(),
         "workspace arena identity changed its layout");
@@ -132,13 +132,13 @@ pub struct ArenaLayout {
     backing_bytes: usize,
     validation_bytes: usize,
     generated: Vec<Range<usize>>,
-    weights: Option<cuteafd_loader::serving_capacity::WeightArenaLayout>,
+    weights: Option<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>,
 }
 
 impl ArenaLayout {
     /// Keep each existing layer layout intact, including its own padding.
     pub fn new(sizes: impl IntoIterator<Item = usize>, admitted: usize) -> Result<Self> {
-        let layout = cuteafd_loader::serving_capacity::PackedWeightRegions::new(sizes)?;
+        let layout = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(sizes)?;
         let regions = layout.regions;
         let bytes = layout.bytes;
         ensure!(
@@ -160,12 +160,12 @@ impl ArenaLayout {
     }
     pub fn with_spark_carveout(mut self, admitted: usize) -> Result<Self> {
         self.backing_bytes = usize::try_from(
-            cuteafd_loader::serving_capacity::WeightArenaLayout::spark_backing_bytes(self.bytes.try_into()?)?)?;
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(self.bytes.try_into()?)?)?;
         ensure!(self.backing_bytes <= admitted, "Spark carveout backing needs {} bytes, admitted {admitted}", self.backing_bytes);
         Ok(self)
     }
     pub fn backing_bytes(&self) -> usize { self.backing_bytes }
-    pub fn with_weights(mut self, weights: cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<Self> {
+    pub fn with_weights(mut self, weights: cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<Self> {
         ensure!(weights.bytes() == self.bytes, "named weight backing differs from push arena");
         self.weights = Some(weights);
         Ok(self)
@@ -275,7 +275,7 @@ impl Coverage {
     }
 }
 
-use cuteafd_loader::push_load::PushDestinationShape as Shape;
+use cuteafd_loader_placement::push_load::PushDestinationShape as Shape;
 
 /// Exact destination footprint of a checked plan, excluding generated padding.
 ///
@@ -296,10 +296,10 @@ impl ExpectedCoverage {
     }
 
     pub fn from_plan(
-        plan: &cuteafd_loader::push_load::builder::CheckedPlan,
+        plan: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
         rank: u32,
     ) -> Result<Self> {
-        use cuteafd_loader::push_load::plan::Steps;
+        use cuteafd_loader_placement::push_load::plan::Steps;
         let mut shapes = Vec::new();
         for entry in plan.plan.entries.iter().filter(|e| e.rank == rank) {
             let pattern = &plan.plan.patterns[entry.pattern as usize];
@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn pmul_carveout_admits_physical_tail_without_expanding_transfer_or_mount_views() -> Result<()> {
-        use cuteafd_loader::{plan::exlr8::residency::pmul1x::PmulRankData, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_placement::{plan::exlr8::residency::pmul1x::PmulRankData, serving_capacity::WeightArenaLayout};
         use crate::shared::experts::pmul1x::weights::arena_tag;
         use cuteafd_ffi::pmul1x::Role;
         assert_eq!(arena_tag(Role::Spark).tag().owner, "experts/spark-pmul1x");
@@ -909,11 +909,8 @@ mod tests {
     fn spark_carveout_engages_non_2mib_mount_push_and_qwen4_moe_without_exposing_pad() -> Result<()> {
         use std::os::fd::{FromRawFd, OwnedFd};
         use cuteafd_ffi::attic;
-        use cuteafd_loader::{
-            families::qwen4::Qwen4Config,
-            placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome},
-            serving_capacity::WeightArenaLayout,
-        };
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        use cuteafd_loader_qwen4::{families::qwen4::Qwen4Config, placement::families::qwen4::moe_experts::ExpertArena, placement::families::qwen4::moe_experts::ExpertHome};
         let _attic_guard = attic::test_guard();
         assert_eq!(attic::release_pending(), 0);
 
@@ -1154,10 +1151,7 @@ mod tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
-    use cuteafd_loader::push_load::{
-        builder::CheckedPlan,
-        plan::{Dim, Entry, Pattern, Plan, Steps},
-    };
+    use cuteafd_loader_placement::{push_load::builder::CheckedPlan, push_load::plan::Dim, push_load::plan::Entry, push_load::plan::Pattern, push_load::plan::Plan, push_load::plan::Steps};
 
     fn checked(patterns: Vec<Pattern>, entries: Vec<Entry>, file: u64, arena: u64) -> Result<CheckedPlan> {
         let plan = Plan { files: vec!["weights".into()], patterns, entries };

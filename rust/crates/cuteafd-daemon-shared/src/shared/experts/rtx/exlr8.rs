@@ -6,7 +6,7 @@ use crate::shared::experts::exlr8::{grouped_decode_from_row, view, Exlr8Executio
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{expert_usage::UsagePhase, exlr8::KernelFamily, programs::Programs, CuteafdDeviceBuffer};
-use cuteafd_loader::plan::exlr8::residency::ExpertSet;
+use cuteafd_loader_placement::plan::exlr8::residency::ExpertSet;
 use std::{ffi::c_void, rc::Rc};
 
 const DECODE_ROWS: usize = 64;

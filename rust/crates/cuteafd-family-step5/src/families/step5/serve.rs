@@ -1,5 +1,5 @@
 //! Native target, bounded decode sections and default-on MTP over the shared scheduler.
-use cuteafd_loader::serving_capacity::step5::Step5KvFormats;
+use cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats;
 use super::{admission::{self, RuntimeInputs}, backend::{Inputs, Step5Backend}, cache::CacheRank,
     execution::Execution, transaction::Staging};
 use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, memory::device::Device,
@@ -8,8 +8,9 @@ use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, memory::devic
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet},
-    plan::{checkpoint::Checkpoint, families::step5::Config, spec::DraftOwnership}};
+use cuteafd_loader_placement::{placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet}, plan::checkpoint::Checkpoint};
+use cuteafd_loader_plan::plan::spec::DraftOwnership;
+use cuteafd_loader_step5::plan::families::step5::Config;
 use cuteafd_transport::{expert::SparkWorld, worker_selection::ModelAdmission, TcpTransportConfig};
 use std::{cell::RefCell, net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -31,7 +32,7 @@ impl OnboardBudget {
         }
     }
 
-    fn push_plan(self, catalog: &cuteafd_loader::OfficialV41Catalog, package: &std::path::Path,
+    fn push_plan(self, catalog: &cuteafd_loader_placement::OfficialV41Catalog, package: &std::path::Path,
         layers: &[usize], rows: usize, gpus: usize) -> Result<crate::shared::experts::rtx::push::CoordinatorExperts> {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2, fp8moe::Fp8MoeTp2, push::CoordinatorExperts, RtxSelectionPolicy};
         use crate::shared::experts::{exl3::execution::Exl3RowPolicy, layer::ExpertLayer};
@@ -120,7 +121,7 @@ pub struct ServeArgs {
     /// RTX expert layers: auto fills beside the pool, all fixes every routed
     /// target layer, or N fixes exactly N. Two RTX split onboarded layers TP2.
     #[arg(long, default_value = "auto")]
-    rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     /// Native predictor depth; 0 disables speculation.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=3))]
     mtp: u8,
@@ -130,7 +131,7 @@ pub struct ServeArgs {
     max_sequences: u8,
     /// Total anchor and draft rows in one live verify step; M64 owners stay compiled.
     #[arg(long, default_value = "auto")]
-    decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)]
     model_id: Option<String>,
     #[command(flatten)]
@@ -154,9 +155,9 @@ impl ServeArgs {
         SparkEndpoint { ring_depth: None, capacity: self.prefill_rows, ingress, partial_reply_bytes: None }
     }
 
-    fn shape(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        let shape = prefill_shape(self.peers.len(), cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::step5::STEP5), PrefillOverrides {
+    fn shape(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        let shape = prefill_shape(self.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_step5::plan::families::step5::STEP5), PrefillOverrides {
             unit_rows: (self.prefill_rows != 0).then_some(u64::from(self.prefill_rows)),
             waves: (self.prefill_waves != 0).then_some(u64::from(self.prefill_waves)),
             span_rows: None, reserve_rows: None,
@@ -166,7 +167,7 @@ impl ServeArgs {
     }
 
     fn kv_formats(&self) -> Result<Step5KvFormats> {
-        let default = cuteafd_loader::plan::families::step5::DEFAULT_KV;
+        let default = cuteafd_loader_step5::plan::families::step5::DEFAULT_KV;
         let sliding = self.swa_kv_cache.or_else(|| match self.kv_cache {
             cuteafd_core::GqaKvFormat { k, v } if k == v && matches!(k,
                 cuteafd_core::KvPrecision::Bf16 | cuteafd_core::KvPrecision::Fp8) => Some(k),
@@ -175,8 +176,9 @@ impl ServeArgs {
         Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?)
     }
 
-    fn decode_shape(&self) -> Result<cuteafd_loader::plan::families::step5::decode::DecodeShape> {
-        use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest, families::step5::decode::DecodeShape};
+    fn decode_shape(&self) -> Result<cuteafd_loader_step5::plan::families::step5::decode::DecodeShape> {
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest;
+        use cuteafd_loader_step5::plan::families::step5::decode::DecodeShape;
         let decode = DecodeShape::resolve_public(DecodeRowsRequest {
             requested: self.decode_rows.as_option(),
             concurrency: u64::from(self.max_sequences),
@@ -192,8 +194,8 @@ impl ServeArgs {
         self.validate_shape(self.shape()?, self.decode_shape()?)
     }
 
-    fn validate_shape(&self, shape: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
-        decode: cuteafd_loader::plan::families::step5::decode::DecodeShape) -> Result<()> {
+    fn validate_shape(&self, shape: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan,
+        decode: cuteafd_loader_step5::plan::families::step5::decode::DecodeShape) -> Result<()> {
         self.kv_formats()?;
         cuteafd_core::concurrency::validate("step5", u64::from(self.max_sequences))?;
         decode.validate_public_extent(usize::from(self.max_sequences), usize::try_from(shape.unit_rows)?)?;
@@ -244,7 +246,7 @@ pub fn package_exports(manifest: &serde_json::Value) -> Result<Vec<u32>> {
 /// typed owners over the sealed package's exports.
 pub fn spark_model(exports: &[u32], endpoint: SparkEndpoint, waves: u64, clients: usize,
     max_frame_bytes: usize) -> Result<ModelAdmission> {
-    let executions = cuteafd_loader::plan::spark_executions::admit_family("step5", exports, None,
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("step5", exports, None,
         u64::from(endpoint.capacity), waves)?;
     ModelAdmission::for_clients(ExpertGeometry::STEP5, endpoint, spark_rings(max_frame_bytes)?, clients, executions)
 }
@@ -324,7 +326,7 @@ fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split
 fn with_backend<T>(args: &ServeArgs,
     run: impl FnOnce(&Step5Backend<'_, '_>, usize, crate::shared::vision::still::Ready) -> Result<T>) -> Result<T> {
     let shape = args.shape()?;
-    let serving_context = cuteafd_loader::placement::planner::Context::resolve(
+    let serving_context = cuteafd_loader_placement::placement::planner::Context::resolve(
         if args.max_context == 0 { 1_048_576 } else { args.max_context }, (args.max_context > 0).then_some(args.max_context));
     let mut resolved = args.clone();
     resolved.max_context = serving_context.maximum;
@@ -338,10 +340,10 @@ fn with_backend<T>(args: &ServeArgs,
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
-    let mut checkpoint = Checkpoint::coordinator_view(&view, false, args.mtp > 0)?;
-    if args.vision.vision != cuteafd_loader::plan::MediaMode::Off {
-        let vision = cuteafd_loader::plan::files::open_role_view(&view,
-            cuteafd_loader::plan::files::ReadRole::Vision)?;
+    let mut checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_step5::FAMILIES, &view, false, args.mtp > 0)?;
+    if args.vision.vision != cuteafd_loader_plan::plan::MediaMode::Off {
+        let vision = cuteafd_loader_plan::plan::files::open_role_view_with_families(cuteafd_loader_step5::FAMILIES, &view,
+            cuteafd_loader_plan::plan::files::ReadRole::Vision)?;
         checkpoint.tensors.extend(vision.tensors);
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         checkpoint.missing_shards.extend(vision.missing_shards);
@@ -350,13 +352,13 @@ fn with_backend<T>(args: &ServeArgs,
     }
     let cfg = Config::parse(&checkpoint)?;
     cuteafd_bench::context::set_family(cfg.family_id());
-    let mut catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-    catalog.select_draft(DraftOwnership::None)?;
+    let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_step5::FAMILIES)?;
+    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_step5::plan::families::step5::STEP5, DraftOwnership::None)?;
     ensure!(catalog.routed_experts().geometry()? == ExpertGeometry::STEP5, "Step-5 routed geometry mismatch");
     let format = super::experts::StepExperts::from_catalog(&catalog)?;
     cuteafd_core::set_expert_geometry(ExpertGeometry::STEP5)
         .map_err(|_| anyhow::anyhow!("Step-5 serving requires an isolated process"))?;
-    let metadata = cuteafd_loader::plan::checkpoint::read_json(&format.package_manifest(&args.native_lib)?)?;
+    let metadata = cuteafd_loader_placement::plan::checkpoint::read_json(&format.package_manifest(&args.native_lib)?)?;
     let exports = format.exports(&metadata)?;
     // SAFETY: this owner outlives all programs, native lanes, transports and allocations.
     let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
@@ -371,10 +373,10 @@ fn with_backend<T>(args: &ServeArgs,
         args.prefill_packing, args.prefill_rows as usize)?;
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
         family: "step5", split_family: args.split_device.map(|_| "step52") };
-    let contract = std::rc::Rc::new(cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?);
+    let contract = std::rc::Rc::new(cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?);
     let specs = programs.names().map(|name| programs.spec(name)).collect::<Result<Vec<_>>>()?;
-    let manifest = cuteafd_loader::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
-    let native_selection = std::rc::Rc::new(cuteafd_loader::plan::families::step5::native::NativeSelection::resolve(
+    let manifest = cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_specs(specs.into_iter())?;
+    let native_selection = std::rc::Rc::new(cuteafd_loader_step5::plan::families::step5::native::NativeSelection::resolve(
         &contract, &cfg, ids.len(), usize::from(args.mtp), args.prefill_rows as usize, Some(&manifest))?);
     let measured = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
         programs.load_matching(|name| (selected.contains(name) && formats.program_enabled(name))
@@ -383,22 +385,22 @@ fn with_backend<T>(args: &ServeArgs,
             library.cuda_enable_peer(other)?;
             library.peer_exchange_initialize()?;
             library.peer_abort_initialize()?;
-            if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+            if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                 library.peer_diagnostic_initialize()?;
             }
         }
         Ok(())
     })?;
     let mut selected_programs = ProgramSet::from_names(
-        cuteafd_loader::plan::families::step5::native::program_prefixes(ids.len() == 2), programs.names().filter(|name| formats.program_enabled(name)));
+        cuteafd_loader_step5::plan::families::step5::native::program_prefixes(ids.len() == 2), programs.names().filter(|name| formats.program_enabled(name)));
     native_selection.augment_programs(&mut selected_programs);
     let pending_code = ids.iter().enumerate().map(|(rank, &id)| crate::shared::inventory::pending_code(
         &library, id, rank, ids.len() == 2, "step5", &format.package_name(), &selected_programs))
         .collect::<Result<Vec<_>>>()?;
-    let reserve = cuteafd_loader::placement::reserve::gpu("step5");
-    let graph_layout = cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
+    let reserve = cuteafd_loader_placement::placement::reserve::gpu("step5");
+    let graph_layout = cuteafd_loader_step5::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
         &catalog, &contract, ids.len(), args.peers.len());
-    let mut inputs = RuntimeInputs { decode, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?, graph_layout, decode_graphs: args.decode_graphs, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
+    let mut inputs = RuntimeInputs { decode, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?, graph_layout, decode_graphs: args.decode_graphs, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         host: Default::default(), resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_formats: cuteafd_core::spark_reply::requested(), full_format: formats.full, kv_format: formats.sliding, inventory: Inventory { gpus: measured.baselines(&[]).into_iter()
         .map(|(capacity_bytes, baseline)| GpuBudget { capacity_bytes, baseline, reserve_bytes: reserve }).collect(),
         spark_ranks: args.peers.len(), peer_access: ids.len() == 2 }, rows: usize::try_from(shape.span_rows)?,
@@ -406,19 +408,19 @@ fn with_backend<T>(args: &ServeArgs,
         sequences: usize::from(args.max_sequences), context: args.max_context, serving_context,
         requested_pool: args.pool_tokens, target_pool: None,
         marks: admission::prefix_marks(&args.prefix, usize::from(args.max_sequences)),
-        peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(), pending_code,
-        onboard: cuteafd_loader::plan::families::step5::admission::OnboardInputs::new(&catalog,
+        peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(), pending_code,
+        onboard: cuteafd_loader_step5::plan::families::step5::admission::OnboardInputs::new(&catalog,
             Some(&args.manifest), args.prefill_rows as usize, ids.len(), usize::from(args.prefill_waves),
             args.rtx_expert_layers.resolve(catalog.routed_experts().routed_layers()))? };
-    inputs.host = cuteafd_loader::plan::families::step5::admission::HostInputs::from_contract(
-        &contract, ids.len(), cuteafd_loader::formats::mapped_preload::host_memory()?,
+    inputs.host = cuteafd_loader_step5::plan::families::step5::admission::HostInputs::from_contract(
+        &contract, ids.len(), cuteafd_loader_io::formats::mapped_preload::host_memory()?,
         match args.prefix.host_cache_bytes {
             crate::shared::prefix::budget::HostBudget::Auto => None,
             crate::shared::prefix::budget::HostBudget::Bytes(bytes) => Some(bytes),
         }, args.prefix.host_cache_headroom_bytes)?;
-    inputs.spark_owners = cuteafd_loader::plan::families::step5::admission::spark_owners(&catalog, &inputs)?;
-    inputs.vision = cuteafd_loader::placement::still_encoder::StillEncoder::planned(&checkpoint,
-        args.vision.vision, args.vision.vision_replicas, &cuteafd_loader::placement::families::step5::budgets(&inputs)?,
+    inputs.spark_owners = cuteafd_loader_step5::plan::families::step5::admission::spark_owners(&catalog, &inputs)?;
+    inputs.vision = cuteafd_loader_plan::placement::still_encoder::StillEncoder::planned(&checkpoint,
+        args.vision.vision, args.vision.vision_replicas, &cuteafd_loader_step5::placement::families::step5::budgets(&inputs)?,
         args.vision.media_cache_bytes.unwrap_or(256 << 20))?;
     tracing::info!(elapsed_s = startup.elapsed().as_secs_f64(), "Step-5 startup inventory complete");
     let planning = std::time::Instant::now();
@@ -427,7 +429,7 @@ fn with_backend<T>(args: &ServeArgs,
     let (admission, native_plan) = admission::admit_mtp_with_contract(&programs, &checkpoint, &inputs, usize::from(args.mtp), contract, native_selection)?;
     let mut media = crate::shared::vision::still::Ready::load(&args.vision, &args.snapshot, &args.native_lib,
         &library, &ids, inputs.vision.as_ref().and_then(|vision| vision.admitted(&admission.solved)),
-        cuteafd_loader::media::ImageFamily::Step5, inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
+        cuteafd_loader_io::media::ImageFamily::Step5, inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
     publish_reconciliation(args, &ids, &admission.solved)?;
     cuteafd_bench::context::ResolvedSettings::placement(&admission.placement).publish();
     cuteafd_bench::context::set_resolved("max-context-tokens", &admission.solved.served_context().to_string());
@@ -453,11 +455,11 @@ fn with_backend<T>(args: &ServeArgs,
             inputs.rows, inputs.logit_rows(), &native_plan)?;
         let mut native = native;
         if rank == usize::from(admission.ownership.execution().spec().head_gpu) {
-            let projection = cuteafd_loader::plan::families::step5::native::native_scratch_bytes(
+            let projection = cuteafd_loader_step5::plan::families::step5::native::native_scratch_bytes(
                 &native_plan.layouts[rank], inputs.unit_rows())?;
-            native.workspace = cuteafd_loader::plan::families::step5::native::with_arena_phase(
+            native.workspace = cuteafd_loader_step5::plan::families::step5::native::with_arena_phase(
                 native.workspace, projection,
-                cuteafd_loader::plan::families::step5::native::mtp_forecast_workspace(inputs.unit_rows(), usize::from(args.mtp), inputs.kv_format)?)?;
+                cuteafd_loader_step5::plan::families::step5::native::mtp_forecast_workspace(inputs.unit_rows(), usize::from(args.mtp), inputs.kv_format)?)?;
         }
         let native = native.check(u64::MAX, &[])?;
         let total = future_allocation_bytes(&admission.placement.items[rank], &inputs.inventory.gpus[rank])?;
@@ -472,7 +474,7 @@ fn with_backend<T>(args: &ServeArgs,
             .map(|range| usize::try_from(range.peak_bytes)).transpose()?.map(OnboardBudget::Whole),
     };
     let predictor_budget = if args.mtp > 0 {
-        let own = cuteafd_loader::plan::families::step5::coordinator::RankWeightLayout::mtp_weight_charge(
+        let own = cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout::mtp_weight_charge(
             &checkpoint, &native_plan.contract, usize::from(args.mtp))?;
         let total = future_allocation_bytes(&admission.placement.items[head_rank], &inputs.inventory.gpus[head_rank])?;
         Some((available[head_rank], total.checked_sub(own).context("Step-5 predictor absent from ledger")?))
@@ -481,9 +483,9 @@ fn with_backend<T>(args: &ServeArgs,
     let caches = devices.iter().enumerate().map(|(rank, &device)| Ok(RefCell::new(CacheRank::new(device,
         admission.cache.clone(), rank, inputs.sequences as u64, admission.marks as u64,
         admission.placement.pool_tokens / 64, admission.reservations[rank].total)?
-        // The admitted BMS owners (`placement::families::step5::bms_owners`).
+        // The admitted BMS owners (`placement::cuteafd_loader_step5::plan::families::step5::bms_owners`).
         .with_bms(admission.cache.bms_rank(rank, inputs.sequences,
-            inputs.rows.min(cuteafd_loader::placement::families::step5::DECODE_ROWS), inputs.unit_rows(), inputs.rows)?)?)))
+            inputs.rows.min(cuteafd_loader_step5::placement::families::step5::DECODE_ROWS), inputs.unit_rows(), inputs.rows)?)?)))
         .collect::<Result<Vec<_>>>()?;
     let stages = devices.iter().enumerate().map(|(rank, &device)| {
         let cache = caches[rank].borrow();
@@ -599,8 +601,8 @@ fn with_backend<T>(args: &ServeArgs,
     if crate::shared::inventory::startup_probe_enabled() {
         // Arena receipts exist from Load: one backing per GPU plus a view per owner.
         use crate::shared::memory::receipts::{Census, Inventory};
-        let coordinator = cuteafd_loader::placement::planner::CoordinatorDevices::new(&ids)?;
-        let mut weights = Inventory::new(coordinator, "step5.target", cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+        let coordinator = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&ids)?;
+        let mut weights = Inventory::new(coordinator, "step5.target", cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Weights, "step5 weights");
         native.inventory(&mut weights)?;
         if let Some(mtp) = &mtp { mtp.inventory(&mut weights)?; }
@@ -643,7 +645,7 @@ fn with_backend<T>(args: &ServeArgs,
     }
     let backend = if let Some(mtp) = &mtp { backend.with_mtp(mtp) } else { backend };
     let backend = backend.with_vision(crate::shared::vision::perception::Binding::new(&args.snapshot,
-        cuteafd_loader::media::ImageFamily::Step5, media.preparer.is_some(), cfg.vocab as u32)?);
+        cuteafd_loader_io::media::ImageFamily::Step5, media.preparer.is_some(), cfg.vocab as u32)?);
     if args.decode_graphs { backend.warm_decode_graphs(graph_layout)?; }
     library.cuda_set_device(args.device)?;
     tracing::info!(elapsed_s = bind_start.elapsed().as_secs_f64(), total_s = startup.elapsed().as_secs_f64(),
@@ -660,11 +662,11 @@ pub(super) fn future_allocation_bytes(items: &[cuteafd_core::memory_layout::Item
     // CUDA free already excludes this occupancy; only future owners belong in
     // native/predictor checks against GpuBudget::available().
     let sampled = match gpu.baseline {
-        cuteafd_loader::placement::Baseline::Measured { free_bytes } => gpu.capacity_bytes
+        cuteafd_loader_placement::placement::Baseline::Measured { free_bytes } => gpu.capacity_bytes
             .checked_sub(free_bytes).context("Step-5 sample exceeds physical capacity")?,
-        cuteafd_loader::placement::Baseline::Planned { .. } => 0,
+        cuteafd_loader_placement::placement::Baseline::Planned { .. } => 0,
     };
-    let owners = items.iter().filter(|item| cuteafd_loader::placement::sampled_baseline::is_source(&item.group))
+    let owners = items.iter().filter(|item| cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group))
         .collect::<Vec<_>>();
     ensure!(owners.len() == usize::from(sampled > 0), "Step-5 sampled owner must appear exactly once");
     let published = owners.iter().try_fold(0u64, |sum, item| sum.checked_add(item.bytes))
@@ -673,8 +675,8 @@ pub(super) fn future_allocation_bytes(items: &[cuteafd_core::memory_layout::Item
     total.checked_sub(published).context("Step-5 sampled owner missing from solved ledger")
 }
 
-fn mtp_layout(ids: &[i32], head: u8, cache: &cuteafd_loader::serving_capacity::step5::Step5CacheLayout,
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan, sequences: usize)
+fn mtp_layout(ids: &[i32], head: u8, cache: &cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout,
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan, sequences: usize)
     -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     let state = &cache.ranks[usize::from(head)];
@@ -690,9 +692,9 @@ fn reconciliation_devices(ids: &[i32]) -> Vec<serde_json::Value> {
 }
 
 pub(super) fn publish_reconciliation(args: &ServeArgs, ids: &[i32],
-    solved: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<()> {
+    solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<()> {
     use sha2::{Digest, Sha256};
-    cuteafd_loader::placement::reserve::log_plan(solved, "step5");
+    cuteafd_loader_placement::placement::reserve::log_plan(solved, "step5");
     let hash = |path: &std::path::Path| -> Result<String> {
         let mut file = std::fs::File::open(path)?;
         let mut digest = Sha256::new();
@@ -823,11 +825,11 @@ mod tests {
     #[test]
     fn future_allocation_excludes_only_the_exact_published_sample() -> Result<()> {
         use cuteafd_core::memory_layout::{Basis, Category, Item};
-        use cuteafd_loader::placement::Baseline;
+        use cuteafd_loader_placement::placement::Baseline;
         let gpu = GpuBudget { capacity_bytes: 1000, reserve_bytes: 50,
             baseline: Baseline::Measured { free_bytes: 800 } };
         let owner = |bytes| Item::new(Category::Runtime,
-            cuteafd_loader::placement::sampled_baseline::source("Step-5 context and selected modules; pre-weight sample"), "", bytes, Basis::Formula);
+            cuteafd_loader_placement::placement::sampled_baseline::source("Step-5 context and selected modules; pre-weight sample"), "", bytes, Basis::Formula);
         let future = Item::new(Category::Workspace, "native", "", 600, Basis::Formula);
         let available = gpu.available();
         assert_eq!(future_allocation_bytes(&[owner(200), future.clone()], &gpu)?, 600);
@@ -899,13 +901,13 @@ mod tests {
         let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         assert!(source.contains("census.normalize(admission.solved.facts.phase_order)?"));
         assert!(source.contains("args.attention.selected_view = Some(view)"));
-        assert!(source.contains("Checkpoint::coordinator_view(&view"));
-        assert!(source.contains("read_expert_catalog_view(&view)"));
+        assert!(source.contains("cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_step5::FAMILIES, &view"));
+        assert!(source.contains("read_expert_catalog_view_with_families(&view, cuteafd_loader_step5::FAMILIES)"));
         assert!(source.contains("SparkAdmission::plan_view(&view"));
         assert!(source.contains("CoordinatorPush::prepare_alone_view(&view"));
         assert!(source.contains("CoordinatorPush::prepare_view(&view"));
-        assert!(!source.contains("Checkpoint::coordinator(&args.snapshot"));
-        assert!(!source.contains("read_expert_catalog(&args.snapshot"));
+        assert!(!source.contains("cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &args.snapshot"));
+        assert!(!source.contains("read_expert_catalog_with_families_snapshot(&args.snapshot"));
         assert!(!source.contains("CoordinatorPush::prepare_alone("));
         assert!(!source.contains("CoordinatorPush::prepare("));
     }
@@ -942,8 +944,8 @@ mod tests {
 
     #[test]
     fn step5_cpu_decode_daemon_and_planner_capacity_contract() -> Result<()> {
-        use cuteafd_loader::plan::{decode_rows::DecodeRowsRequest,
-            families::step5::decode::{DecodeCapacity, DecodeShape}};
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest;
+        use cuteafd_loader_step5::plan::families::step5::decode::{DecodeCapacity, DecodeShape};
         for gpus in [1, 2] {
             for (requested, sequences) in [(None, 16u8), (Some(1), 1), (Some(16), 16),
                 (Some(32), 16), (Some(32), 32), (Some(64), 16), (Some(64), 64)] {
@@ -953,7 +955,7 @@ mod tests {
                     args.prefill_rows = unit;
                     args.prefill_waves = waves;
                     args.split_device = (gpus == 2).then_some(1);
-                    args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting(requested);
+                    args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting(requested);
                     let planned = DecodeShape::resolve_public(DecodeRowsRequest {
                         requested, concurrency: u64::from(sequences), decode_lanes: 1,
                         rtx_gpus: gpus, draft_length: None,
@@ -968,7 +970,7 @@ mod tests {
             for rows in [0, 1, 15, 65, 96, 128, 129] {
                 let mut args = args();
                 args.split_device = (gpus == 2).then_some(1);
-                args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(rows);
+                args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(rows);
                 assert!(args.validate().is_err(), "{rows}");
             }
         }
@@ -995,7 +997,7 @@ mod tests {
 
     #[test]
     fn onboarding_uses_shared_target_layer_grammar() -> Result<()> {
-        use cuteafd_loader::placement::{Onboard, OnboardSetting};
+        use cuteafd_loader_placement::{placement::Onboard, placement::OnboardSetting};
         for (text, setting, resolved) in [
             ("auto", OnboardSetting::Auto, Onboard::Auto),
             ("all", OnboardSetting::All, Onboard::Layers(88)),
@@ -1049,7 +1051,7 @@ mod tests {
         args.validate()?;
         assert_eq!(args.max_context, 262_144);
         assert_eq!(args.pool_tokens, Some(args.max_context));
-        let policy = cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(args.max_context, args.pool_tokens, 64)).unwrap();
+        let policy = cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(args.max_context, args.pool_tokens, 64)).unwrap();
         policy.validate_explicit()?;
         assert_eq!(policy.compiled_context(), args.max_context);
         assert!(args.max_context >= 640 + u64::from(args.mtp));
@@ -1059,7 +1061,8 @@ mod tests {
     #[test]
     #[ignore = "CPU-only: requires real checkpoint headers and sealed native export metadata"]
     fn native_mtp_serve_startup_dry_run() -> Result<()> {
-        use cuteafd_loader::{placement::{self, Baseline}, plan::{self, layout::LayoutOptions}};
+        use cuteafd_loader_placement::{placement, placement::Baseline};
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions};
         let mut args = args();
         args.snapshot = std::env::var("CUTEAFD_STEP5_SNAPSHOT")?.into();
         args.kv_cache = std::env::var("CUTEAFD_STEP5_KV_CACHE")
@@ -1074,14 +1077,14 @@ mod tests {
         args.peers = (1..=6).map(|port| format!("127.0.0.1:{port}").parse()).collect::<std::result::Result<_, _>>()?;
         args.max_context = 1_048_576;
         args.pool_tokens = None;
-        let checkpoint = Checkpoint::coordinator(&args.snapshot, false, true)?;
-        let mut catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
-        catalog.select_draft(DraftOwnership::None)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_step5::FAMILIES, &args.snapshot, false, true)?;
+        let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&args.snapshot, cuteafd_loader_step5::FAMILIES)?;
+        cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_step5::plan::families::step5::STEP5, DraftOwnership::None)?;
         ensure!(catalog.routed_experts().geometry()? == ExpertGeometry::STEP5, "routed geometry");
         let format = super::super::experts::StepExperts::from_catalog(&catalog)?;
-        let metadata = plan::checkpoint::read_json(&format.package_manifest(&args.native_lib)?)?;
+        let metadata = cuteafd_loader_placement::plan::checkpoint::read_json(&format.package_manifest(&args.native_lib)?)?;
         let exports = format.exports(&metadata)?;
-        let manifest = plan::checkpoint::read_json(&args.manifest)?;
+        let manifest = cuteafd_loader_placement::plan::checkpoint::read_json(&args.manifest)?;
         ensure!(manifest["programs"].as_array().context("native programs")?.iter()
             .all(|program| program.get("card_plans").is_none()),
             "CPU-only startup needs exports without runtime SM selection");
@@ -1091,17 +1094,17 @@ mod tests {
         let capacity = placement::inventory::PRO_TOTAL_BYTES;
         let arch = placement::inventory::ArchContext::coordinator(capacity, None);
         let selected = ProgramSet::from_names(&["step5", "step52"], programs.names());
-        let mut inputs = RuntimeInputs { decode: args.decode_shape()?, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
+        let mut inputs = RuntimeInputs { decode: args.decode_shape()?, vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
                 full_format: args.kv_formats()?.full, kv_format: args.kv_formats()?.sliding,
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
                 baseline: Baseline::Measured { free_bytes: capacity - arch.context_bytes },
                 reserve_bytes: 0 }; 2], spark_ranks: 6, peer_access: true },
-            rows: 256, waves: 1, unit: 0, sequences: 16, context: args.max_context, serving_context: cuteafd_loader::placement::planner::Context::pinned(args.max_context), requested_pool: None, target_pool: None,
+            rows: 256, waves: 1, unit: 0, sequences: 16, context: args.max_context, serving_context: cuteafd_loader_placement::placement::planner::Context::pinned(args.max_context), requested_pool: None, target_pool: None,
             marks: admission::prefix_marks(&args.prefix, 16), peer_diagnostics: false,
             pending_code: (0..2).map(|rank| placement::inventory::loaded_code_allowance(
                 "step5", &format.package_name(), true, rank, &arch, Some(&selected)).bytes).collect(),
-            onboard: cuteafd_loader::plan::families::step5::admission::OnboardInputs::new(&catalog,
+            onboard: cuteafd_loader_step5::plan::families::step5::admission::OnboardInputs::new(&catalog,
                 Some(&args.manifest), 256, 2, 1, args.rtx_expert_layers.resolve(catalog.routed_experts().routed_layers()))?,
         };
         for depth in 1..=3 {
@@ -1122,38 +1125,38 @@ mod tests {
                 let mut native = Execution::serving_admission(&programs, &checkpoint,
                     &admitted.ownership, rank, inputs.unit_rows(), inputs.rows, inputs.logit_rows())?;
                 if rank == head_rank {
-                    let projection = plan::families::step5::native::native_scratch_bytes(
-                        &plan::families::step5::coordinator::RankWeightLayout::for_execution(
+                    let projection = cuteafd_loader_step5::plan::families::step5::native::native_scratch_bytes(
+                        &cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout::for_execution(
                             &checkpoint, rank, &admitted.ownership)?, inputs.unit_rows())?;
-                    native.workspace = plan::families::step5::native::with_arena_phase(native.workspace, projection,
-                        plan::families::step5::native::mtp_forecast_workspace(inputs.unit_rows(), usize::from(depth), inputs.kv_format)?)?;
+                    native.workspace = cuteafd_loader_step5::plan::families::step5::native::with_arena_phase(native.workspace, projection,
+                        cuteafd_loader_step5::plan::families::step5::native::mtp_forecast_workspace(inputs.unit_rows(), usize::from(depth), inputs.kv_format)?)?;
                 }
                 let native = native.check(u64::MAX, &[])?;
                 let total = future_allocation_bytes(&admitted.placement.items[rank], &inputs.inventory.gpus[rank])?;
                 ensure!(native <= total && total <= inputs.inventory.gpus[rank].available(),
                     "native allocation exceeds solved startup budget at rank {rank}");
             }
-            let predictor = plan::families::step5::coordinator::RankWeightLayout::for_mtp(
+            let predictor = cuteafd_loader_step5::plan::families::step5::coordinator::RankWeightLayout::for_mtp(
                 &checkpoint, usize::from(depth))?.resident_bytes;
             let total = admitted.placement.items[head_rank].iter().map(|item| item.bytes).sum::<u64>();
             ensure!(predictor <= total
                 && admitted.cache.ranks[head_rank].mtp_lengths.len() == usize::from(depth),
                 "predictor runtime exceeds admitted owners/cache");
-            let contract = plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
+            let contract = cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
             for stage in 0..usize::from(depth) {
                 super::super::mtp::InputPlan::prepare(&programs, &checkpoint, stage, inputs.unit_rows(), &contract)?;
                 super::super::head::HeadPlan::for_mtp_stage(&programs, &checkpoint, stage,
-                    plan::families::step5::native::head_rows(inputs.rows), &contract)?;
+                    cuteafd_loader_step5::plan::families::step5::native::head_rows(inputs.rows), &contract)?;
                 super::super::ffn::DensePlan::for_mtp_stage(&programs, &checkpoint,
                     stage, inputs.rows, u64::MAX, &[], &contract)?;
             }
-            let planned = plan::plan(&args.snapshot, &plan::PlanOptions {
+            let planned = cuteafd_loader_plan::plan::testing::plan_with_families(&args.snapshot, &plan::PlanOptions {
                 placement: plan::ExpertPlacement::from_spark_ranks(6),
                 draft_ownership: Some(DraftOwnership::NativeMtp),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![capacity; 2], step5_kv: args.kv_formats()?,
+                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![capacity; 2], step5_kv: args.kv_formats()?,
                     native_mtp_layers: usize::from(depth), workspace_manifest: Some(args.manifest.clone()),
                     ..Default::default() }), ..Default::default()
-            })?;
+            }, cuteafd_loader_step5::FAMILIES)?;
             ensure!(planned.wip_launchable(), "MTP depth {depth}: {:?}", planned.hints);
             ensure!(planned.solver_placement.as_ref() == Some(&admitted.placement),
                 "planned/measured MTP startup differs at depth {depth}");
@@ -1171,9 +1174,9 @@ mod tests {
         let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
         let mut args = live_mtp_args();
         // The text-only oracle starts routed experts, not remote vision workers.
-        args.vision.vision = cuteafd_loader::plan::MediaMode::Off;
+        args.vision.vision = cuteafd_loader_plan::plan::MediaMode::Off;
         // Golden-run starts every routed layer on the Spark ranks.
-        args.rtx_expert_layers = cuteafd_loader::placement::OnboardSetting::Layers(0);
+        args.rtx_expert_layers = cuteafd_loader_placement::placement::OnboardSetting::Layers(0);
         args.kv_cache = std::env::var("CUTEAFD_STEP5_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
         args.snapshot = std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?.into();
@@ -1493,7 +1496,7 @@ mod tests {
     fn packed_startup_catalogue_has_explicit_roles_and_rejects_new_programs() -> Result<()> {
         use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::*};
         for split in [false, true] {
-            let default = Step5KvFormats::from(cuteafd_loader::plan::families::step5::DEFAULT_KV);
+            let default = Step5KvFormats::from(cuteafd_loader_step5::plan::families::step5::DEFAULT_KV);
             let owned = packed_program_inventory(split, default);
             let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
             // Exporter namespace equality is exercised independently by test_step5_reference.py.
@@ -1575,7 +1578,7 @@ mod tests {
     fn live_decode_twins_need_no_packed_role() {
         use crate::shared::prefill_packing::validate_program_inventory;
         for split in [false, true] {
-            let default = Step5KvFormats::from(cuteafd_loader::plan::families::step5::DEFAULT_KV);
+            let default = Step5KvFormats::from(cuteafd_loader_step5::plan::families::step5::DEFAULT_KV);
             let owned = packed_program_inventory(split, default);
             let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
             // A live-rows slot exports a `*_live` twin beside every decode-section base,
@@ -1618,9 +1621,9 @@ mod tests {
         args.validate()?;
         assert_eq!((args.max_context, args.max_sequences, args.mtp), (0, 16, 3));
         assert_eq!(args.kv_cache.to_string(), "fp8");
-        assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().step5_kv, args.kv_formats()?);
+        assert_eq!(cuteafd_loader_plan::plan::layout::LayoutOptions::default().step5_kv, args.kv_formats()?);
         // The storage-only cache report sizes the same records serve allocates.
-        assert_eq!(cuteafd_loader::serving_capacity::CacheOptions::default().step5_kv, args.kv_formats()?);
+        assert_eq!(cuteafd_loader_placement::serving_capacity::CacheOptions::default().step5_kv, args.kv_formats()?);
         for format in ["bf16", "fp8"] {
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-step5", "--snapshot", "/m",
                 "--native-lib", "/lib.so", "--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4",
@@ -1695,16 +1698,16 @@ mod tests {
     }
 
 
-    fn planned(family: &str, backend: cuteafd_loader::plan::spark_executions::SparkBackend, decode: Option<u32>,
+    fn planned(family: &str, backend: cuteafd_loader_plan::plan::spark_executions::SparkBackend, decode: Option<u32>,
         unit: u64, waves: u64) -> cuteafd_core::SparkExecutions {
-        let options = cuteafd_loader::plan::layout::LayoutOptions { prefill_unit_rows: Some(unit),
+        let options = cuteafd_loader_plan::plan::layout::LayoutOptions { prefill_unit_rows: Some(unit),
             prefill_waves: waves, ..Default::default() };
-        cuteafd_loader::plan::layout::planned_spark_executions(family, backend, decode, &options).unwrap()
+        cuteafd_loader_plan::plan::layout::planned_spark_executions(family, backend, decode, &options).unwrap()
     }
 
     #[test]
     fn planner_serve_and_golden_admit_identical_spark_owners() -> Result<()> {
-        use cuteafd_loader::plan::spark_executions::SparkBackend;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         for (waves, unit) in [(1u64, 4096u32), (2, 4096), (3, 2752), (4, 2048), (3, 640)] {
             let endpoint = SparkEndpoint { ring_depth: None, capacity: unit, ingress: SparkIngress::Bf16, partial_reply_bytes: None };
             // Serve and golden share `spark_model`; the planner charges the same owners.
@@ -1741,13 +1744,14 @@ mod push_admission_tests {
 
     #[test]
     fn whole_zero_one_admission_matches_required_push_arena() -> Result<()> {
-        use cuteafd_loader::{placement::Onboard, plan::families::step5::admission::OnboardInputs};
+        use cuteafd_loader_placement::placement::Onboard;
+        use cuteafd_loader_step5::plan::families::step5::admission::OnboardInputs;
         use crate::shared::{experts::rtx::push::CoordinatorExperts,
             memory::push_coordinator::CoordinatorExpertPlan};
         let root = tempfile::tempdir()?;
         let snapshot = root.path().join("snapshot");
-        cuteafd_loader::plan::testing::write_step5_exl3_snapshot(&snapshot);
-        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        cuteafd_loader_placement::plan::testing::write_step5_exl3_snapshot(&snapshot);
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot, cuteafd_loader_step5::FAMILIES)?;
         let manifest = root.path().join("PROGRAMS.json");
         let package = root.path().join("exl3/exl3-step5-k46/rtx-tp1");
         let rows = 2752;
@@ -1775,7 +1779,7 @@ mod push_admission_tests {
         let CoordinatorExperts::Whole { owners } = push else { anyhow::bail!("whole push expected") };
         assert_eq!(owners[0].budget, resident);
         let residency = catalog.exl3().context("EXL3")?
-            .residency(cuteafd_loader::V41Exl3Layer::Backbone(3), 1, 0)?;
+            .residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(3), 1, 0)?;
         let plan = CoordinatorExpertPlan::whole(vec![residency], owners[0].budget)?;
         assert_eq!(plan.layout.bytes(), resident);
         // The old BF16 charge missed exactly the observed 22,544,384 bytes.
@@ -1784,7 +1788,7 @@ mod push_admission_tests {
         let underbudget = OnboardBudget::Whole(peak - missing).push_plan(&catalog, &package, &[3], rows, 1)?;
         let CoordinatorExperts::Whole { owners } = underbudget else { anyhow::bail!("whole push expected") };
         let residency = catalog.exl3().context("EXL3")?
-            .residency(cuteafd_loader::V41Exl3Layer::Backbone(3), 1, 0)?;
+            .residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(3), 1, 0)?;
         assert!(CoordinatorExpertPlan::whole(vec![residency], owners[0].budget).is_err());
         Ok(())
     }
@@ -1830,7 +1834,8 @@ mod session_ownership_tests {
 #[test]
 fn step5_mtp_report_uses_the_predictor_head_and_cache() -> Result<()> {
     use crate::shared::draft::report::{Kind, Placement, Rank, tests::{owner, plan}};
-    use cuteafd_loader::{plan::testing::{step5_fixture, write_snapshot}, serving_capacity::step5::Step5CacheLayout};
+    use cuteafd_loader_placement::{plan::testing::step5_fixture, plan::testing::write_snapshot};
+    use cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout;
     let root = tempfile::tempdir()?;
     let (json, tensors) = step5_fixture("fp8");
     write_snapshot(root.path(), &json, &tensors, None);

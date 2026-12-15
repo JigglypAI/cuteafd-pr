@@ -72,7 +72,7 @@ pub fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::graph_reserve::{disabled, resolve_envelope};
+    use cuteafd_loader_placement::{placement::graph_reserve::disabled, placement::graph_reserve::resolve_envelope};
     use std::cell::Cell;
 
     fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }

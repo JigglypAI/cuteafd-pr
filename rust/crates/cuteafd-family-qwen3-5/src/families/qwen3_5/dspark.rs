@@ -7,8 +7,9 @@ use crate::shared::{draft::history,
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{verify_dspark_greedy_vocab, DraftControl, DraftHistory, DrafterSpec, HeadScore};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{families::{glm5::draft_representation::GlmDraftRepresentation,
-    qwen3_5::Qwen35Config}, plan::checkpoint::Checkpoint};
+use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
 use std::time::{Duration, Instant};
 
 pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<'a>, snapshot: &std::path::Path,
@@ -16,7 +17,7 @@ pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<
     let device = engine.target_stream().device;
     // The drafter is an independently admitted scope with its own per-device arena.
     let mut requests = DsparkDrafter::arena_requests(snapshot, GlmDraftRepresentation::Bf16Only, device.id)?;
-    let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("qwen3_5/dspark/gpu{}", device.id),
+    let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("qwen3_5/dspark/gpu{}", device.id),
         requests.remove(&device.id).context("block dSpark arena lacks the target device")?)?;
     let arena = super::weights::ScopeArena::new(device, layout,
         cuteafd_core::memory_layout::ArenaTag::drafter_weights("qwen35/dspark"))?;
@@ -43,9 +44,9 @@ pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<
 
 /// Retained dSpark arena receipts (weights only; rings and scratch are separate owners).
 pub(super) fn weight_receipts(drafter: &DsparkDrafter<'_>,
-    devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-    -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
-    use cuteafd_loader::placement::planner::{Lifetime, Phase};
+    devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+    -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
+    use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
     let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "qwen3_5.dspark",
         Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
         cuteafd_core::memory_layout::Category::Drafter, "dSpark weights");
@@ -324,7 +325,7 @@ mod tests {
             && PushPolicy::for_snapshot(&draft)? == PushPolicy::Required,
             "native push regression requires target and drafter push namespaces");
         let checkpoint = Checkpoint::open(&snapshot)?;
-        let cfg = cuteafd_loader::families::qwen3_5::Qwen35Checkpoint::read(&snapshot)?.config;
+        let cfg = cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Checkpoint::read(&snapshot)?.config;
         block_dspark::check_checkpoint(&draft, cfg.hidden, cfg.vocab, cfg.attention.len())?;
         let draft_cfg = DsparkConfig::read(&draft)?;
         let native = path("CUTEAFD_NATIVE_LIB")?;

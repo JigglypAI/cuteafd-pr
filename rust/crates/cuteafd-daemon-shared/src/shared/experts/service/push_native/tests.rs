@@ -1,8 +1,7 @@
 use super::*;
 use crate::shared::memory::{push_native::LayerPlan, weight_arena::ArenaLayout};
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::push_load::{builder::{Builder, Destination, Source}, native::NativePlanes,
-    proto::{Event, Request}, slot, Listener};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, push_load::builder::Source, push_load::native::NativePlanes, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::Listener};
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
 #[test]
@@ -171,7 +170,7 @@ fn native_planes_ring_exact_commit_and_failed_transactions_drain_before_mount() 
             });
             let client = PushClient::at(socket, Duration::from_secs(20))?;
             let weights = receive(&library, plan, &checked, &selections, &budgets, 0, &client, &mut worker,
-            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 0 })?;
+            cuteafd_loader_placement::push_load::Credentials { group: 7, token: 11, rank: 0 })?;
             server.join().map_err(|_| anyhow::anyhow!("native fake server panicked"))??;
             if outcome == 0 {
                 let mut weights = weights.context("successful native push fell back")?;

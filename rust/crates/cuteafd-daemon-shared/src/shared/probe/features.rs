@@ -84,7 +84,7 @@ pub fn apply_probe_features(job: &NativeRequest, media: &mut RequestMedia,
         let bytes = span.len.checked_mul(media.row_bytes()).context("feature byte extent")?;
         let mut hash = Sha256::new();
         hash.update(b"cuteafd.probe.feature_override/1\0"); hash.update(span.key.as_bytes()); hash.update(&raw);
-        let override_key = cuteafd_loader::media::ImageKey(hash.finalize().into());
+        let override_key = cuteafd_loader_io::media::ImageKey(hash.finalize().into());
         // Admission precedes payload allocation, including on a warm override-cache hit.
         let pin = cache.reserve(override_key, bytes)?;
         let payload = feature_payload(&payload_path, bytes, &meta.sha256, pin.features())?;

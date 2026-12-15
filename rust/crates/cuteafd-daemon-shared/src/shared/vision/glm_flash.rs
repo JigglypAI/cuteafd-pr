@@ -53,16 +53,16 @@ fn validate(config: &serde_json::Value, max_tokens: usize) -> Result<()> {
 
 impl TowerSpec {
     pub fn glm_flash(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot,
-            cuteafd_loader::plan::checkpoint::CoreView::Original)
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original)
             .map_err(|error| VisionError::Unsupported(error.to_string()))?;
         Self::glm_flash_view(&view, max_tokens)
     }
 
-    pub fn glm_flash_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
+    pub fn glm_flash_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
         let config = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
         validate(&config, max_tokens)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open_view_for_role(view, "GLM Flash vision",
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, "GLM Flash vision",
             |name| name.starts_with("model.visual."))
             .map_err(|error| VisionError::Unsupported(error.to_string()))?;
         let tensors: BTreeMap<_, _> = checkpoint.tensors.into_iter().map(|tensor|
@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     use std::fs::File;
     fn config() -> serde_json::Value {
-        let mut config = cuteafd_loader::plan::testing::glm5_flash_config(2);
+        let mut config = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
         config["vision_config"] = serde_json::json!({
             "depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,
             "out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(spec.native.blocks[0].key0_bias, NO_VISION_OFFSET);
         assert_eq!(
             spec.image_family(),
-            cuteafd_loader::media::ImageFamily::GlmFlash
+            cuteafd_loader_io::media::ImageFamily::GlmFlash
         );
     }
     #[test]
@@ -298,7 +298,7 @@ mod tests {
         let spec = TowerSpec::from_snapshot(dir.path(), 4096).unwrap();
         assert_eq!(
             spec.image_family(),
-            cuteafd_loader::media::ImageFamily::GlmFlash
+            cuteafd_loader_io::media::ImageFamily::GlmFlash
         );
         super::super::constants::assert_original_table(&spec);
         super::super::tests::assert_ctypes_spec(dir.path(), "glm5_flash", &spec);
@@ -346,7 +346,7 @@ mod tests {
             dir.path().join("vision.safetensors")).unwrap();
         std::fs::remove_file(dir.path().join("experts/exlr8-layer-000.index.safetensors")).unwrap();
         std::fs::write(dir.path().join("model.safetensors.index.json"), hf_index).unwrap();
-        use cuteafd_loader::plan::checkpoint::{CoreView, CheckpointView};
+        use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         std::fs::write(dir.path().join("config.json"), b"invalid unselected config").unwrap();
         std::fs::write(dir.path().join("model.safetensors.index.json"), b"invalid unselected index").unwrap();

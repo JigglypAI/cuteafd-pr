@@ -4,8 +4,8 @@ use super::super::engine;
 use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::placement::families::glm5::weights::WeightInventory;
-use cuteafd_loader::placement::planner::{Allocation, CoordinatorDevices, EmbeddingHome, Lifetime};
+use cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory;
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::CoordinatorDevices, placement::planner::EmbeddingHome, placement::planner::Lifetime};
 use cuteafd_loader::plan::testing as fixture;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -28,16 +28,16 @@ fn installed(model: &str, revision: &str) -> Result<PathBuf> {
 
 /// An installed snapshot's selected core view. The standalone Core-K6 checkpoints are
 /// retired: their core is the MC checkpoint's `k6-compact` view.
-fn installed_view(model: &str, revision: &str, mode: cuteafd_loader::plan::checkpoint::CoreView)
-    -> Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
-    cuteafd_loader::plan::checkpoint::CheckpointView::select(&installed(model, revision)?, mode)
+fn installed_view(model: &str, revision: &str, mode: cuteafd_loader_placement::plan::checkpoint::CoreView)
+    -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+    cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&installed(model, revision)?, mode)
 }
 
 const GLM_MC: (&str, &str) = ("wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e");
 
 fn signatures(
     owners: impl IntoIterator<Item = Allocation>,
-) -> BTreeMap<String, (cuteafd_loader::placement::planner::Location, u64, String)> {
+) -> BTreeMap<String, (cuteafd_loader_placement::placement::planner::Location, u64, String)> {
     let mut out = BTreeMap::new();
     for owner in owners {
         assert!(
@@ -56,7 +56,7 @@ fn signatures(
 fn replay(
     catalog: &OfficialV41Catalog,
     cfg: &GlmDsaConfig,
-    checkpoint: &cuteafd_loader::plan::Checkpoint,
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     ranks: usize,
     owners: Option<&[u8]>,
     native_bf16: bool,
@@ -106,7 +106,7 @@ fn nvfp4_glm_snapshot(root: &std::path::Path) {
     fixture::write_snapshot(root, &config, &tensors, None);
 }
 
-fn check_variant_inventory(label: &str, checkpoint: &cuteafd_loader::plan::Checkpoint,
+fn check_variant_inventory(label: &str, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     catalog: &OfficialV41Catalog, cfg: &GlmDsaConfig) -> Result<()> {
     for ranks in [1, 2] {
         for whole in [false, true] {
@@ -132,37 +132,37 @@ fn check_variant_inventory(label: &str, checkpoint: &cuteafd_loader::plan::Check
 
 #[test]
 fn installed_variant_weight_inventory_equals_production_requests() -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     for (model, revision) in [
         ("zai-org--GLM-5.3", "aca966e4e02791568aa6a4ced368624b3d897f42"),
         ("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822"),
     ] {
         let root = installed(model, revision)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(&root)?;
-        let catalog = cuteafd_loader::read_expert_catalog(&root)?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&root)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&root, cuteafd_loader_glm5::FAMILIES)?;
         let cfg = GlmDsaConfig::read(&root)?;
         check_variant_inventory(model, &checkpoint, &catalog, &cfg)?;
     }
     // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
     let view = installed_view(GLM_MC.0, GLM_MC.1, CoreView::K6Compact)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_glm5::FAMILIES)?;
     let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
     check_variant_inventory("GLM-5.3-EXL3-K4-MC k6-compact", &checkpoint, &catalog, &cfg)?;
     // Deprecated NVFP4 stays supported without its (retired) official checkpoint.
     let root = tempfile::tempdir()?;
     nvfp4_glm_snapshot(root.path());
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let cfg = GlmDsaConfig::read(root.path())?;
     check_variant_inventory("synthetic GLM NVFP4", &checkpoint, &catalog, &cfg)?;
     Ok(())
 }
 
-fn arena_charge(components: &[cuteafd_loader::placement::planner::Component], id: &str,
-    location: cuteafd_loader::placement::planner::Location, bytes: u64, logical: u64,
+fn arena_charge(components: &[cuteafd_loader_placement::placement::planner::Component], id: &str,
+    location: cuteafd_loader_placement::placement::planner::Location, bytes: u64, logical: u64,
     kind: MemoryKind) -> Result<u64> {
-    use cuteafd_loader::placement::planner::{Activation, ComponentKind};
+    use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::ComponentKind};
     let roots = components.iter().filter_map(|component| match &component.kind {
         ComponentKind::Allocation { template, deferred, .. } if template.id == id => {
             assert!(!deferred);
@@ -208,7 +208,7 @@ fn arena_charge(components: &[cuteafd_loader::placement::planner::Component], id
 }
 
 fn arena_inventory(label: &str, inventory: &WeightInventory) -> Result<()> {
-    use cuteafd_loader::placement::planner::{ComponentKind, Location, View};
+    use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::Location, placement::planner::View};
     let components = inventory.components(1)?;
     for (rank, arena) in inventory.coordinator_arenas()?.iter().enumerate() {
         let location = Location::coordinator(rank as u8);
@@ -243,7 +243,7 @@ fn arena_inventory(label: &str, inventory: &WeightInventory) -> Result<()> {
         let shared = inventory.owners.iter().filter(|owner| owner.allocation.location == location
             && owner.allocation.id.contains(".shared.layer.")).collect::<Vec<_>>();
         if !shared.is_empty() {
-            let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(format!("glm/shared/{rank}"),
+            let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("glm/shared/{rank}"),
                 shared.iter().map(|owner| (owner.allocation.id.clone(), owner.allocation.bytes as usize)))?;
             tail += arena_charge(&components, layout.id(), location, layout.bytes() as u64,
                 layout.payload_bytes() as u64, MemoryKind::Weights)?;
@@ -282,16 +282,16 @@ fn arena_inventory(label: &str, inventory: &WeightInventory) -> Result<()> {
 
 #[test]
 fn installed_arena_cpu_inventory() -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     for (model, revision, mode) in [
         (GLM_MC.0, GLM_MC.1, CoreView::K6Compact),
         ("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", CoreView::Original),
     ] {
         let view = installed_view(model, revision, mode)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
         let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
         for ranks in [1, 2] {
-            let owners = cuteafd_loader::placement::families::glm5::attention_owners(&cfg, cfg.layers)?;
+            let owners = cuteafd_loader_glm5::placement::families::glm5::attention_owners(&cfg, cfg.layers)?;
             for whole in [false, true] {
                 if whole && ranks == 1 { continue; }
                 for home in [EmbeddingHome::Device(0), EmbeddingHome::HostPinned] {
@@ -307,7 +307,9 @@ fn installed_arena_cpu_inventory() -> Result<()> {
 
 #[test]
 fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Result<()> {
-    use cuteafd_loader::{families::glm5::{draft_physical::{GlmDflashConfig, GlmDflashPhysicalLayout, gqa_checkpoint_arena_requests}, draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}}, placement::{families::glm5::{admission::DraftFacts, ml4_draft_layout}, planner::{ComponentKind, Location}}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_glm5::{placement::families::glm5::admission::DraftFacts, placement::families::glm5::ml4_draft_layout};
+    use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, draft_physical::GlmDflashPhysicalLayout, draft_physical::gqa_checkpoint_arena_requests, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+    use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::Location, serving_capacity::WeightArenaLayout};
     use cuteafd_core::GqaPlaneKvLayout;
     let snapshot = installed("incoai--GLM-5.3-DFlash2", "425aa615ce320caac34400208b30808c8f14f76c")?;
     let cfg = GlmDflashConfig::read(&snapshot)?;
@@ -353,7 +355,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
         eprintln!("ARENA_CHARGE ML4-bundled-draft home={home} old={old} logical={logical} B={} tail={tail} new={} delta={} old_rounding=no",
             arena.bytes(), arena.bytes() as u64 + tail, arena.bytes() as u64 + tail - old);
     }
-    let tp2_layouts = cuteafd_loader::placement::families::glm5::ml4_tp2_draft_layouts(
+    let tp2_layouts = cuteafd_loader_glm5::placement::families::glm5::ml4_tp2_draft_layouts(
         &snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
     let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts)?;
     let tp2_components = tp2_facts.tp2_components(1)?;
@@ -375,12 +377,12 @@ fn installed_k6_max_streaming_staging_covers_measured_pools() -> Result<()> {
     for (model, revision, observed, old_dense) in [
         (GLM_MC.0, GLM_MC.1, [240060416usize, 27942912], 11891580928usize),
     ] {
-        let view = installed_view(model, revision, cuteafd_loader::plan::checkpoint::CoreView::K6Compact)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
+        let view = installed_view(model, revision, cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact)?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
         let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
         let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         let mut rects: [Vec<Vec<Rect>>; 2] = Default::default();
-        let mut add = |rank: usize, layout: cuteafd_loader::formats::trellis_core::CoreWeightLayout| -> Result<()> {
+        let mut add = |rank: usize, layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout| -> Result<()> {
             let outputs = core.get_weight(&layout.stem).context("native projection")?.stored_outputs;
             let layout = CoreWeightLayout::from_shared(layout);
             rects[rank].extend(layout.payload_rects(&checkpoint, outputs)?.into_iter().map(|(_, rect)| vec![rect]));
@@ -392,8 +394,8 @@ fn installed_k6_max_streaming_staging_covers_measured_pools() -> Result<()> {
             }
         }
         if let Some(head) = core.get_weight(cfg.head()) {
-            add(0, cuteafd_loader::formats::trellis_core::CoreWeightLayout::new(head,
-                cuteafd_loader::formats::dense_trellis::TrellisSide::Output, 0, 1)?)?;
+            add(0, cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(head,
+                cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output, 0, 1)?)?;
         }
         let charges = rects.iter().map(|steps| HostStaging::for_steps(steps.iter().map(Vec::as_slice), 0)
             .and_then(HostStaging::bytes)).collect::<Result<Vec<_>>>()?;
@@ -412,7 +414,7 @@ fn official_ml4_native_inventory_keeps_expert_package_refusal() -> Result<()> {
         "mistralai--Mistral-Large-4-1T-A52B",
         "f12dabdc0c1e99e7f7924461a6f308859b05af4d",
     )?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(&root)?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&root)?;
     let cfg = GlmDsaConfig::read(&root)?;
     let inventory = WeightInventory::from_checkpoint(
         &checkpoint,
@@ -423,7 +425,7 @@ fn official_ml4_native_inventory_keeps_expert_package_refusal() -> Result<()> {
         false,
         EmbeddingHome::Device(0),
     )?;
-    let loader = cuteafd_loader::read_expert_catalog(&root).unwrap_err();
+    let loader = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&root, cuteafd_loader_glm5::FAMILIES).unwrap_err();
     assert!(!inventory.owners.is_empty());
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     assert!(core.projections.is_empty());
@@ -464,8 +466,8 @@ fn original_ml4_native_inventory_equals_routes_and_single_arena_charges() -> Res
             "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}
     }))?)?;
     let cfg = GlmDsaConfig::from_hf(&config)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let attention = (0..cfg.layers).map(|layer| (layer % 2) as u8).collect::<Vec<_>>();
     for ranks in [1, 2] {
         for whole in [false, true] {
@@ -505,7 +507,7 @@ fn bf16_kv_b_mount_and_push_match_dev_layout_byte_for_byte() -> Result<()> {
     tensors.retain(|t| t.0 != format!("{name}_scale_inv"));
     tensors.iter_mut().find(|t| t.0 == name).unwrap().1 = "BF16";
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let cfg = GlmDsaConfig::read(root.path())?;
     let tensor = catalog.tensor(name)?;
     let (d, v, lat) = (cfg.nope_dim(0), cfg.v_head_dim, cfg.kv_lora_rank);
@@ -598,7 +600,7 @@ fn compact_real_load(owners: Option<&[u8]>, core: bool, placement: EmbedPlacemen
             .filter(|t| !t.0.ends_with("_scale_inv"))
             .flat_map(|(name, dtype, shape)| {
                 if let Some(stem) = name.strip_suffix(".weight").filter(|stem| {
-                    cuteafd_loader::families::glm5::core::split(&cfg, stem).is_some()
+                    cuteafd_loader_glm5::families::glm5::core::split(&cfg, stem).is_some()
                 }) {
                     fixture::exl3(
                         stem,
@@ -619,7 +621,7 @@ fn compact_real_load(owners: Option<&[u8]>, core: bool, placement: EmbedPlacemen
     fixture::write_snapshot(root.path(), &config, &tensors, None);
     if core {
         use std::io::{Seek, SeekFrom, Write};
-        let headers = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+        let headers = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
         for tensor in &headers.tensors {
             if tensor.meta.name.ends_with(".mcg") {
                 let mut file = std::fs::OpenOptions::new()
@@ -630,10 +632,10 @@ fn compact_real_load(owners: Option<&[u8]>, core: bool, placement: EmbedPlacemen
             }
         }
     }
-    let mut catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-    catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+    let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
+    cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
     let cfg = GlmDsaConfig::read(root.path())?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
     let layout_inventory = WeightInventory::from_checkpoint(&checkpoint, 2, cfg.layers, owners,
         bf16_programs(), false, if placement == EmbedPlacement::Host { EmbeddingHome::HostPinned }
             else { EmbeddingHome::Device(0) })?;
@@ -765,7 +767,7 @@ fn ml4_alpha_records_without_reads_and_decodes_only_after_group_commit() -> Resu
     cfg.variant = GlmDsaConfig::from_hf(&fixture::mistral_large4_config())?.variant;
     tensors.push(fixture::t("lerope.alpha", "BF16", &[cfg.qk_rope_head_dim / 2]));
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let tensor = catalog.tensor("lerope.alpha")?;
     let bits = (0..cfg.qk_rope_head_dim / 2).map(|i|
         [0x0000u16, 0x8000, 0x3f80, 0xbf80, 0x0001, 0x7f80, 0x7fc1][i % 7]).collect::<Vec<_>>();
@@ -804,7 +806,7 @@ fn rotary_tables_are_exact_target_arena_views_with_no_new_device_allocation() ->
             tensors.push(fixture::t("lerope.alpha", "BF16", &[cfg.qk_rope_head_dim / 2]));
         }
         fixture::write_snapshot(root.path(), &config, &tensors, None);
-        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
         if ml4 {
             use std::os::unix::fs::FileExt;
             let tensor = catalog.tensor("lerope.alpha")?;
@@ -813,7 +815,7 @@ fn rotary_tables_are_exact_target_arena_views_with_no_new_device_allocation() ->
             std::fs::File::options().write(true).open(root.path().join(&tensor.shard))?
                 .write_all_at(&alpha, tensor.metadata.byte_offset)?;
         }
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
         for ranks in [1, 2] {
             let mut inventory = WeightInventory::from_checkpoint(&checkpoint, ranks, cfg.layers, None,
                 false, false, EmbeddingHome::Device(0))?;
@@ -823,7 +825,7 @@ fn rotary_tables_are_exact_target_arena_views_with_no_new_device_allocation() ->
             let components = inventory.components(1)?;
             for rank in 0..ranks {
                 assert!(components.iter().any(|component| matches!(&component.kind,
-                    cuteafd_loader::placement::planner::ComponentKind::Allocation { template, .. }
+                    cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
                         if template.id == format!("glm.weights.gpu.{rank}.rope")
                             && template.bytes == bytes as u64 && template.view.as_ref()
                                 .is_some_and(|view| view.backing == format!("glm/coordinator/{rank}")))));
@@ -882,9 +884,9 @@ fn peer_routers_use_one_target_backing_and_replay_identical_push_bytes() -> Resu
     let root = tempfile::tempdir_in(fixture.directory())?;
     let (config, tensors) = fixture::glm5_compact_weights();
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let cfg = GlmDsaConfig::read(root.path())?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
     let range = cfg.first_moe_layer..cfg.layers;
     let mut inventory = WeightInventory::from_checkpoint(&checkpoint, 2, cfg.layers, None,
         false, false, EmbeddingHome::Device(0))?;
@@ -892,7 +894,7 @@ fn peer_routers_use_one_target_backing_and_replay_identical_push_bytes() -> Resu
     let components = inventory.components(1)?;
     let peer_arena = inventory.coordinator_arenas()?.remove(1);
     assert!(components.iter().any(|component| matches!(&component.kind,
-        cuteafd_loader::placement::planner::ComponentKind::Allocation { template, .. }
+        cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
             if template.id == "glm.weights.gpu.1.layer.1.operand.gate"
                 && template.view.as_ref().is_some_and(|view| view.backing == peer_arena.id()))));
     let arenas = inventory.coordinator_arenas()?.into_iter().enumerate().map(|(rank, layout)| {
@@ -947,7 +949,8 @@ fn compact_k6_payload_vectors_and_head_equal_inventory() -> Result<()> {
 #[test]
 fn glm_and_ml4_k6_min_max_push_plans_preserve_packed_bytes() -> Result<()> {
     use crate::shared::experts::rtx::dense::{self, Job, RankLayout};
-    use cuteafd_loader::formats::{dense_trellis::TrellisSide, trellis_core::CoreWeightLayout as SharedLayout};
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout as SharedLayout;
     use std::os::unix::fs::FileExt;
     let (dso, library) = compact_dso()?;
     for ml4 in [false, true] {
@@ -959,13 +962,13 @@ fn glm_and_ml4_k6_min_max_push_plans_preserve_packed_bytes() -> Result<()> {
             cfg.variant = GlmDsaConfig::from_hf(&fixture::mistral_large4_config())?.variant;
             cfg.q_lora_rank = 0;
         }
-        for (name, shape) in cuteafd_loader::families::glm5::core::expected(&cfg) {
+        for (name, shape) in cuteafd_loader_glm5::families::glm5::core::expected(&cfg) {
             let stem = name.strip_suffix(".weight").context("core stem")?;
             tensors.retain(|t| t.0 != name && t.0 != format!("{name}_scale_inv"));
             tensors.extend(fixture::exl3(stem, shape[0].next_multiple_of(128), shape[1], 6));
         }
         fixture::write_snapshot(root.path(), &config, &tensors, None);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
         for tensor in &checkpoint.tensors {
             if tensor.meta.name.ends_with(".mcg") || tensor.meta.name.ends_with(".trellis")
                 || tensor.meta.name.ends_with(".suh") || tensor.meta.name.ends_with(".svh") {
@@ -975,7 +978,7 @@ fn glm_and_ml4_k6_min_max_push_plans_preserve_packed_bytes() -> Result<()> {
                     .write_all_at(&bytes, tensor.meta.byte_offset)?;
             }
         }
-        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
         let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         for ranks in [1, 2] {
             let sink = std::rc::Rc::new(super::landing::PushSink::default());
@@ -997,7 +1000,7 @@ fn glm_and_ml4_k6_min_max_push_plans_preserve_packed_bytes() -> Result<()> {
                         tensors.push((format!("glm.weights.gpu.{rank}.{}.{suffix}", layout.stem), bytes));
                     }
                 }
-                let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+                let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
                     format!("glm/coordinator/{rank}"), tensors)?;
                 Ok((rank as i32, crate::shared::memory::weight_arena::DeviceWeightArena::new(
                     Device { library: &library, id: rank as i32 }, layout, crate::shared::memory::TEST_ARENA)?))
@@ -1049,8 +1052,8 @@ fn mixed_mlp_arithmetic_is_refused_before_upload() -> Result<()> {
             "model.layers.0.mlp.up_proj":{"quant_algo":"FP8"}
     }});
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let cfg = GlmDsaConfig::read(root.path())?;
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     let mut published = 0;
@@ -1138,7 +1141,7 @@ fn ml4_non_native_index_query_is_refused_before_upload() -> Result<()> {
     }
     // Inventory validates core shapes from config, so construct its complete core
     // descriptors with the same config rather than admitting an incomplete group.
-    for (name, shape) in cuteafd_loader::families::glm5::core::expected(&cfg) {
+    for (name, shape) in cuteafd_loader_glm5::families::glm5::core::expected(&cfg) {
         if !name.contains("indexer") && name != "output.weight" {
             let stem = name.strip_suffix(".weight").unwrap();
             renamed.retain(|t| !t.0.starts_with(&format!("{stem}.")));
@@ -1153,8 +1156,8 @@ fn ml4_non_native_index_query_is_refused_before_upload() -> Result<()> {
     // The native core object is independent of the catalog's missing future routes.
     renamed.extend(tensors);
     fixture::write_snapshot(root.path(), &config, &renamed, None);
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     let result = routes::layer_routes(
         &catalog,
@@ -1240,7 +1243,7 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
             ));
         }
     }
-    for (name, shape) in cuteafd_loader::families::glm5::core::expected(&cfg) {
+    for (name, shape) in cuteafd_loader_glm5::families::glm5::core::expected(&cfg) {
         if name.contains(".attention.") && !name.contains("indexer") {
             tensors.extend(fixture::exl3(
                 name.strip_suffix(".weight").unwrap(),
@@ -1251,7 +1254,7 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
         }
     }
     fixture::write_snapshot(root.path(), &config, &tensors, None);
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
     use std::os::unix::fs::FileExt;
     for tensor in &checkpoint.tensors {
         if tensor.meta.name.ends_with(".mcg") {
@@ -1261,7 +1264,7 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
                 .write_all_at(&0xcbac1fedu32.to_le_bytes(), tensor.meta.byte_offset)?;
         }
     }
-    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     let loader = GlmLoader {
         library: &library,
@@ -1292,9 +1295,9 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
     )?;
     let arenas = (0..2).map(|rank| {
         let tensors = requests.iter().filter(|request| request.location ==
-            cuteafd_loader::placement::planner::Location::coordinator(rank as u8))
+            cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8))
             .map(|request| (request.id.clone(), request.bytes as usize));
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
             format!("glm/coordinator/{rank}"), tensors)?;
         Ok((rank, crate::shared::memory::weight_arena::DeviceWeightArena::new(
             Device { library: &library, id: rank }, layout, crate::shared::memory::TEST_ARENA)?))
@@ -1323,7 +1326,7 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
 #[test]
 fn compact_native_shared_arenas_equal_requests() -> Result<()> {
     use crate::shared::experts::exlr8::Exlr8Weights;
-    use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
     let (dso, library) = compact_dso()?;
     let root = tempfile::tempdir_in(dso.directory())?;
     fixture::exlr8::fixture(root.path(), false);

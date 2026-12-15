@@ -34,10 +34,10 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     use crate::shared::memory::push_exl3::{validate_offer, RankPlan};
     use crate::shared::placement::SparkAdmission;
     use crate::shared::token_io::{EmbedSource, TokenEmbedding};
-    use cuteafd_loader::families::muse_spark::{core::CoreInventory, MuseSparkConfig};
-    use cuteafd_loader::placement::families::muse_spark as shared;
-    use cuteafd_loader::placement::{ExpertHome, Onboard};
-    use cuteafd_loader::plan::MediaMode;
+    use cuteafd_loader_muse_spark::{families::muse_spark::core::CoreInventory, families::muse_spark::MuseSparkConfig};
+    use cuteafd_loader_muse_spark::placement::families::muse_spark as shared;
+    use cuteafd_loader_placement::{placement::ExpertHome, placement::Onboard};
+    use cuteafd_loader_plan::plan::MediaMode;
     use cuteafd_transport::worker_selection::push::Offer;
 
     let Some(snapshot) = snapshot() else { return Ok(()) };
@@ -60,18 +60,18 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
 
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::MUSE_SPARK)
         .map_err(|_| anyhow::anyhow!("Muse Spark plan dump needs an isolated process"))?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_muse_spark::FAMILIES, &snapshot, false, false)?;
     let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
     cfg.release_geometry()?;
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
-    let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot, cuteafd_loader_muse_spark::FAMILIES)?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)
         .with_context(|| format!("program manifest {}", manifest_path.display()))?)?;
     // Serving's own argument defaults (no prefill overrides, 16 sequence slots,
     // the shared 2048 MiB mark rule with no host retention).
-    let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(SPARKS,
-        cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK),
-        cuteafd_loader::serving_capacity::prefill_waves::PrefillOverrides {
+    let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(SPARKS,
+        cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK),
+        cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
             unit_rows: None, waves: None, span_rows: None, reserve_rows: None })?;
     let mark = crate::shared::prefix::MarkRule { lanes: SEQUENCES,
         entries: cuteafd_core::concurrency::prefix_entries(SEQUENCES as u64) as usize,
@@ -97,30 +97,30 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
         super::startup::Measured { total_bytes: 101_970_345_984, free_bytes: 101_375_541_248,
             untracked_bytes: 594_804_736 },
     ];
-    let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
+    let (host_total, host_available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
     let built = super::startup::admit(super::startup::Options { decode_graphs: true, graph_buckets: false,
-        full_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: host_total, available: host_available, reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR,
+        full_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: host_total, available: host_available, reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
             prefix_bytes: Some(0), prefix_entries: 0, media_bytes: Some(0), device_sampling: true },
         cfg: &cfg, core: &core,
-        projections: cuteafd_loader::families::muse_spark::weight_layout::projections_with_manifest(
+        projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections_with_manifest(
             &cfg, &core, GPUS, usize::try_from(prefill.unit_rows)?,
-            Some(&cuteafd_loader::placement::inventory::ProgramsManifest::from_manifest(&manifest)?))?,
-        catalog: &catalog, manifest: &manifest, measured, headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: SPARKS,
+            Some(&cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(&manifest)?))?,
+        catalog: &catalog, manifest: &manifest, measured, headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: SPARKS,
         prefill, slots: SEQUENCES as u64, decode_rows: 64,
         mark_slots: mark.slots(shared::mark_bytes(&cfg, 1) as usize) as u64, max_context: None,
         pool_tokens: None, onboard: Onboard::Auto,
 
         spark_rank_bytes: vec![(100u64 << 30); SPARKS],
-        partial_bf16_max_rows: cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+        partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
         partial_reply_formats: Default::default(),
         local: shared::local_workspace(&catalog, Some(&manifest_path), GPUS, prefill.unit_rows)?,
         drafter, media: Some(super::media::inventory(checkpoint.view.as_ref()
             .context("Muse push dump requires its selected checkpoint view")?, MediaMode::Off, MediaMode::Off, 1)?) })?;
     let placement = &built.placement;
-    let cutoff = cuteafd_loader::families::muse_spark::replies::Cutoff::with_wide(
-        cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
-        cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
-        cuteafd_loader::families::muse_spark::replies::WideFormat::Nvfp4)?;
+    let cutoff = cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff::with_wide(
+        cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+        cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+        cuteafd_loader_muse_spark::families::muse_spark::replies::WideFormat::Nvfp4)?;
     let spark = super::admission::spark_plan(placement, prefill, cutoff, SEQUENCES, SPARKS, 64)?;
     let admission = SparkAdmission::plan_view(checkpoint.view.as_ref().context("Muse Spark admission requires selected checkpoint view")?, cuteafd_core::ExpertGeometry::MUSE_SPARK,
         Some(&catalog), &spark.working, SPARKS, spark.model.clone(), None)?;
@@ -157,7 +157,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
         let arenas = devices.iter().enumerate().map(|(rank, &device)| {
             let layers = built.layouts.iter().map(|per_rank| &per_rank[rank]).collect::<Vec<_>>();
             crate::shared::memory::weight_arena::DeviceWeightArena::new(device,
-                cuteafd_loader::families::muse_spark::weight_layout::coordinator_arena(
+                cuteafd_loader_muse_spark::families::muse_spark::weight_layout::coordinator_arena(
                     rank, GPUS, &built.global, &layers)?, crate::shared::memory::TEST_ARENA)
         }).collect::<Result<Vec<_>>>()?;
         devices[0].run(|| TokenEmbedding::load_with(&library, source.clone(),
@@ -176,7 +176,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     eprintln!("coordinator records: class2 {} B in {} operands; class3 {} B in {} steps \
         (largest {} B); {} finishes", summary.0, summary.1, summary.2, summary.3, summary.4, summary.5);
     let (dense, _arenas) = dense::plan_records(&snapshot, records, &devices, SPARKS)?;
-    let (root, host) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let (root, host) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let mut arenas: Vec<u64> = plans.iter().map(|plan| plan.layout.logical_bytes() as u64).collect();
     arenas.extend(dense.iter().map(|plan| plan.base + plan.host_bytes));
     // The coordinator ranks' offers as the group's driver receives them; the
@@ -184,7 +184,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     let offers: Vec<Offer> = dense.iter().enumerate().map(|(gpu, plan)| Offer { rank: SPARKS + gpu,
         host: host.clone(), arena_bytes: plan.base + plan.host_bytes, placement: Vec::new() }).collect();
     push.install_dense(dense);
-    let mut builder = cuteafd_loader::push_load::builder::Builder::new(&root, arenas);
+    let mut builder = cuteafd_loader_placement::push_load::builder::Builder::new(&root, arenas);
     // The Spark half of push_exl3::prepare: every worker-reported offer must
     // equal its admitted balanced residency, then the rank plan appends.
     for (rank, plan) in plans.iter().enumerate() {

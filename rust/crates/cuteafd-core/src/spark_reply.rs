@@ -129,13 +129,14 @@ pub enum SparkReplyTransform {
     Svd,
 }
 
-static TRANSFORM: std::sync::OnceLock<SparkReplyTransform> = std::sync::OnceLock::new();
+static TRANSFORM: std::sync::OnceLock<Option<SparkReplyTransform>> = std::sync::OnceLock::new();
 
 /// The common CLI selection, fixed before model planning or allocation.
-pub fn set_requested_transform(transform: SparkReplyTransform) -> Result<(), &'static str> {
+pub fn set_requested_transform(transform: Option<SparkReplyTransform>) -> Result<(), &'static str> {
     TRANSFORM.set(transform).map_err(|_| "Spark reply transform was already initialized")
 }
-pub fn requested_transform() -> SparkReplyTransform {
+/// `None` when unset: Ergo then follows its prefill format, every other family serves `off`.
+pub fn requested_transform() -> Option<SparkReplyTransform> {
     TRANSFORM.get().copied().unwrap_or_default()
 }
 
@@ -163,7 +164,7 @@ pub enum ReplyTransformRefusal {
     GroupedReplies,
     /// An unknown sidecar schema.
     UnknownSchema,
-    /// The snapshot has no verified, immutable, content-addressed weight identity.
+    /// The package here is a copy outside the Hub cache, or its sidecar file is missing or incomplete.
     IdentityUnverified,
     /// The sidecar payload, metadata or shape differs from the manifest's `reply_ref`.
     SidecarDigest,
@@ -174,7 +175,7 @@ pub enum ReplyTransformRefusal {
 impl fmt::Display for ReplyTransformRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoSidecar => "SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar (made by the reply_ref tool); SPARK_REPLY_TRANSFORM=svd needs none",
+            Self::NoSidecar => "SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar (made by the reply_ref tool); SPARK_REPLY_TRANSFORM=off serves without it",
             Self::SourceMismatch => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar was computed from a different source checkpoint than this package's",
             Self::NoPartialReplies => "SPARK_REPLY_TRANSFORM applies to per-expert partial replies; this family's Sparks combine their replies",
             Self::NoSparkWire => "SPARK_REPLY_TRANSFORM needs Spark expert ranks; this layout has none",
@@ -184,7 +185,7 @@ impl fmt::Display for ReplyTransformRefusal {
             Self::I6ExpertsUnsupported => "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i6 needs EXL3 experts: the MXFP4 tiled epilogue has no row maximum",
             Self::GroupedReplies => "ERGO_SPARK_EXL3=grouped with mean requires SPARK_PREFILL_REPLY_FORMAT=i6",
             Self::UnknownSchema => "SPARK_REPLY_TRANSFORM refused: unknown reply_ref sidecar schema",
-            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs a verified, immutable, content-addressed weight identity for this snapshot",
+            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs the package in the Hub or SparkNest cache with its complete reply_ref sidecar file: this one is a copy elsewhere, or the file is missing or incomplete; SPARK_REPLY_TRANSFORM=off serves without it",
             Self::SidecarDigest => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar payload, metadata or shape differs from the manifest's reply_ref",
             Self::KernelsNotBound => "SPARK_REPLY_TRANSFORM=mean or svd is refused: the reply-transform kernels are not bound in this build; leave it off",
         })

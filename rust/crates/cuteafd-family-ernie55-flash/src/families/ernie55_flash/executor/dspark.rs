@@ -5,7 +5,9 @@ use super::super::{cache::Placement, draft::DraftWeights, draft_context::DraftCo
 use crate::shared::qwen::scheduler::{DraftSeq, DraftState, DraftTiming};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{ernie55_flash::dspark::{MEMBERS, WIDTH}, programs::Programs};
-use cuteafd_loader::{families::ernie55_flash::fit::DraftRank, plan::{PlanInput, checkpoint::CoreView}};
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::DraftRank;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_plan::plan::PlanInput;
 use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
 
 pub(super) struct DraftLane<'a> {

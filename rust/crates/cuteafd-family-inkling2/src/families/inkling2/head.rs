@@ -4,7 +4,7 @@ use crate::shared::{memory::device::{Allocation, Stream}, target_head::{self, Ta
 use anyhow::{ensure, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{inkling2::producers::Precision, programs::VocabularyHead, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2::Inkling2Config;
+use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
 use std::rc::Rc;
 
 pub struct Head<'a> {

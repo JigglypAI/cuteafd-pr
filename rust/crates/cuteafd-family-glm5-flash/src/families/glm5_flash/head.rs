@@ -23,7 +23,7 @@ use crate::shared::packed_head::PackedHead;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_ffi::NativeLibrary;
-pub use cuteafd_loader::families::glm5_flash::resident::GlmfHeadFormat;
+pub use cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfHeadFormat;
 use std::ffi::c_void;
 pub use crate::shared::target_head::TargetHead;
 
@@ -268,7 +268,7 @@ mod tests {
         // SAFETY: the test's native library, loaded once.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let tensor = crate::shared::checkpoint_read::read_tensor(&checkpoint, "lm_head.weight")?;
         let [vocab, hidden] = tensor.info.shape[..] else { anyhow::bail!("lm_head.weight is not a matrix") };
         ensure!(tensor.info.dtype == cuteafd_core::DType::Bf16, "lm_head.weight is not BF16");

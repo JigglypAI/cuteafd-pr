@@ -5,12 +5,12 @@ use crate::shared::{dense_trellis::{Projection, ProjectionLayout, ProjectionScra
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{dense_trellis::{DenseTrellisDispatch, DenseTrellisPolicy, TrellisDType},
     native_attention::Fp8Projections};
-use cuteafd_loader::families::inkling2::weight_layout::{CoordinatorWeights, HEAD};
+use cuteafd_loader_inkling2::{families::inkling2::weight_layout::CoordinatorWeights, families::inkling2::weight_layout::HEAD};
 use std::rc::Rc;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{draft_projection::{DraftProjections, ProjectionOutput}, inkling2::{Attention, Kind, Route},
     inkling2::producers::{Op, Precision, Producer}, programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2::{execution::ResidualSite, live_twins, Inkling2Config};
+use cuteafd_loader_inkling2::{families::inkling2::execution::ResidualSite, families::inkling2::live_twins, families::inkling2::Inkling2Config};
 use std::collections::BTreeMap;
 
 pub struct Kernels<'a> {
@@ -51,9 +51,9 @@ struct CompactProjections<'a> {
     fp8_scratch: Option<Allocation<'a>>,
 }
 
-fn trellis_geometry(shape: [usize; 2], side: cuteafd_loader::formats::dense_trellis::TrellisSide,
-    bits: usize, codebook: cuteafd_loader::formats::exl3_storage::Exl3Codebook) -> TrellisGeometry {
-    use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+fn trellis_geometry(shape: [usize; 2], side: cuteafd_loader_io::formats::dense_trellis::TrellisSide,
+    bits: usize, codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook) -> TrellisGeometry {
+    use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
     (shape[1], shape[0], match side { TrellisSide::Output => 1, TrellisSide::Input => 2 }, bits,
         codebook.marker())
 }
@@ -112,7 +112,7 @@ impl<'a> Kernels<'a> {
     }
     pub fn bind_rank_rows(programs: &'a Programs<'a>, kv_format: cuteafd_core::GqaRowServingLayout,
         head_parts: usize, decode_rows: usize) -> Result<Self> {
-        Self::bind_rank_formats(programs, kv_format, cuteafd_loader::families::inkling2::execution::RING_LAYOUT, head_parts, decode_rows)
+        Self::bind_rank_formats(programs, kv_format, cuteafd_loader_inkling2::families::inkling2::execution::RING_LAYOUT, head_parts, decode_rows)
     }
     pub fn bind_rank_formats(programs: &'a Programs<'a>, kv_format: cuteafd_core::GqaRowServingLayout,
         swa_format: cuteafd_core::GqaRowServingLayout, head_parts: usize, decode_rows: usize) -> Result<Self> {
@@ -120,7 +120,7 @@ impl<'a> Kernels<'a> {
         Self::bind_formats_inner(programs,kv_format,swa_format,head_parts,decode_rows)
     }
 
-    pub fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+    pub fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader_inkling2::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
         ensure!(!rank.mini && rank.shape.decode_rows<=64 && rank.shape.prefill_waves==1,"Inkling Small BMS candidate geometry");
         rank.require_linked_programs(programs)?;
         Self::bind_formats_inner(programs,rank.serving_format()?,rank.swa_format,rank.parts,rank.shape.decode_rows)
@@ -128,9 +128,9 @@ impl<'a> Kernels<'a> {
 
     fn bind_formats_inner(programs:&'a Programs<'a>,kv_format:cuteafd_core::GqaRowServingLayout,
         swa_format:cuteafd_core::GqaRowServingLayout,head_parts:usize,decode_rows:usize)->Result<Self> {
-        cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
+        cuteafd_loader_inkling2::families::inkling2::execution::validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling kernel head partition differs");
-        let decode_cap = cuteafd_loader::families::inkling2::execution::replay_capacity(decode_rows);
+        let decode_cap = cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(decode_rows);
         let kv = 1024 / head_parts;
         let fir = [(4608, false), (kv, false), (kv, true)];
         let mut ops = Vec::new();
@@ -657,7 +657,7 @@ pub fn project_heads<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, target: 
     let weight = output_weight(target, layer)?;
     if let ProjectionWeight::Trellis(w) = weight {
         if k.head_parts == 2 {
-            ensure!(w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input,
+            ensure!(w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input,
                 "Inkling TP2 W_O requires an input-sharded trellis core");
             ensure!(w.shape == [cfg.hidden, q_width], "Inkling TP2 W_O geometry differs from forward");
             let (projection, scratch) = k.trellis_parts(owner.stream(), w)?;

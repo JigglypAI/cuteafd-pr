@@ -4,11 +4,8 @@ use super::{GoldenArgs, EngineArgs, MoeStartupMode, MoeStartupPlan, Qwen4Archite
     Qwen4Config, mtp_golden, validate_moe_startup_args_for};
 use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use cuteafd_loader::placement::{
-    families::qwen4::moe_plan::{CorePrograms, ExpertPrograms, Model, MoeExecution, MountMode, ProgramKit, QwenMoe},
-    inventory::{ArchContext, PRO_TOTAL_BYTES, loaded_code_allowance},
-    planner::{Baseline, Budget, Device, Domain, DriverPageTableModel, EmbeddingHome, Location, ResolvedPlan, serving::BlasHead},
-};
+use cuteafd_loader_placement::{placement::inventory::ArchContext, placement::inventory::PRO_TOTAL_BYTES, placement::inventory::loaded_code_allowance, placement::planner::Baseline, placement::planner::Budget, placement::planner::Device, placement::planner::Domain, placement::planner::DriverPageTableModel, placement::planner::EmbeddingHome, placement::planner::Location, placement::planner::ResolvedPlan, placement::planner::serving::BlasHead};
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::CorePrograms, placement::families::qwen4::moe_plan::ExpertPrograms, placement::families::qwen4::moe_plan::Model, placement::families::qwen4::moe_plan::MoeExecution, placement::families::qwen4::moe_plan::MountMode, placement::families::qwen4::moe_plan::ProgramKit, placement::families::qwen4::moe_plan::QwenMoe};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -42,7 +39,7 @@ pub(super) fn require_graphless(args: &EngineArgs) -> Result<()> {
     ensure!(args.mtp == 0 && args.serving_encoder.is_none()
         && args.planner_media_weights.is_none() && args.planner_media_cache_bytes == 0
         && args.kv_format == cuteafd_core::GqaRowServingLayout::Fp8
-        && args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+        && args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original
         && args.prefill_packing == PackingMode::Exact,
         "qualification is graphless original BF16 core/FP8 KV, exact packing, text-only, MTP off");
     ensure!(args.experts_snapshot.is_none() && args.max_context > 0 && args.pool_tokens > 0
@@ -312,7 +309,8 @@ fn valid_graphless_args() -> Result<EngineArgs> {
 #[test]
 fn host_embedding_qualification_guard_requires_explicit_controls() -> Result<()> {
     use crate::shared::{decode_graph::DecodeGraphBuckets, prefill_packing::PackingMode};
-    use cuteafd_loader::plan::{checkpoint::CoreView, encoder::{EncoderKind, EncoderPlacement}};
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+    use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
     let valid = valid_graphless_args()?;
     require_graphless(&valid)?;
     let reject = |label: &str, change: fn(&mut EngineArgs), expected: &str| {
@@ -332,7 +330,7 @@ fn host_embedding_qualification_guard_requires_explicit_controls() -> Result<()>
         kind: EncoderKind::Rtx { gpu: 0 }, weights: 1, scratch: 0, replicas: vec![],
         reason: "test control".into(), shortfall: 0,
     }), mode);
-    reject("media weights", |a| a.planner_media_weights = Some((0, cuteafd_loader::placement::ResidentWeights(1))), mode);
+    reject("media weights", |a| a.planner_media_weights = Some((0, cuteafd_loader_placement::placement::ResidentWeights(1))), mode);
     reject("media cache", |a| a.planner_media_cache_bytes = 1, mode);
     reject("different KV", |a| a.kv_format = cuteafd_core::GqaRowServingLayout::Bf16, mode);
     reject("compact core", |a| a.core_view = CoreView::K8Compact, mode);
@@ -421,7 +419,7 @@ fn host_embedding_qualification_dry_budget_groups_are_exact() -> Result<()> {
     invalid[2].baseline = Baseline::Forecast { occupied: 0, source: "unassumed".into(), assumed: false };
     reject(&invalid, label);
     invalid = valid.clone();
-    invalid[4].baseline = Baseline::Sampled { free: 1, phase: cuteafd_loader::placement::planner::Phase::Load, source: "sample".into() };
+    invalid[4].baseline = Baseline::Sampled { free: 1, phase: cuteafd_loader_placement::placement::planner::Phase::Load, source: "sample".into() };
     reject(&invalid, label);
     Ok(())
 }

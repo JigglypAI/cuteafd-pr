@@ -2,9 +2,9 @@
 use crate::shared::experts::rtx::*;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, ExpertGeometry};
-use cuteafd_loader::{families::glm5::GlmDsaConfig, placement::{families::glm5::{self,
-    local_physical::{LocalPhysicalInput, LocalPhysicalSource, LocalStorage}},
-    planner::{CoordinatorDevices, Lifetime, Location}}, plan::{self, exlr8::PrefillActivations}};
+use cuteafd_loader_glm5::{families::glm5::GlmDsaConfig, placement::families::glm5, placement::families::glm5::local_physical::LocalPhysicalInput, placement::families::glm5::local_physical::LocalPhysicalSource, placement::families::glm5::local_physical::LocalStorage};
+use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, plan::exlr8::PrefillActivations};
+use cuteafd_loader_plan::plan;
 use crate::shared::{memory::{device::{Device, Stream}, receipts::Inventory,
     weight_arena::{ArenaLayout, LoadingArena, ReadyArena, ExpectedCoverage}}, peer_split::RankDevice,
     experts::exl3::{Exl3Weights, execution::{Exl3Modules, Exl3ModulePaths}}};
@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, path::{Path, PathBuf}, rc::Rc};
 
 #[test]
 fn glm_expert_census_resides_weights_before_kv_only() -> Result<()> {
-    use cuteafd_loader::placement::planner::{Allocation, Phase, PhaseOrder, Receipt, View};
+    use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Receipt, placement::planner::View};
     use crate::families::glm5::engine::resident_expert_weights;
     let owner = |id: &str| Receipt { allocation: Allocation::buffer(id, Location::coordinator(0), 64,
         Lifetime::TARGET, Category::Experts, "resident expert owners"), address: 0x10000 };
@@ -93,7 +93,7 @@ fn modules<'a>(fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture,
 /// execution workspaces and pair receipts, without installed checkpoints or CUDA.
 #[test]
 fn glm_exl3_local_physical_equals_serving() -> Result<()> {
-    use cuteafd_loader::plan::testing::{exl3, exl3_compact, glm5_compact_weights, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::exl3, plan::testing::exl3_compact, plan::testing::glm5_compact_weights, plan::testing::write_snapshot};
     use crate::shared::experts::layer::ExpertLayer;
     use sha2::{Digest, Sha256};
     const CHILD: &str = "CUTEAFD_GLM_ARENA_PHYSICAL_CHILD";
@@ -125,7 +125,7 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(&path)?;
     use std::os::unix::fs::FileExt;
     let trellis_byte = |offset: usize| offset.wrapping_mul(17).wrapping_add(offset / 97) as u8;
-    for tensor in cuteafd_loader::read_safetensors_metadata(&path)? {
+    for tensor in cuteafd_loader_io::read_safetensors_metadata(&path)? {
         if tensor.name.ends_with(".mcg") { file.write_all_at(&0xcbac1fedu32.to_le_bytes(), tensor.byte_offset)?; }
         if tensor.name.ends_with(".trellis") {
             let bytes = (0..usize::try_from(tensor.byte_length)?).map(trellis_byte).collect::<Vec<_>>();
@@ -184,7 +184,7 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
                         let mut ranks = Vec::new();
                         for rank in 0..world {
                             let layouts = selected.layers.iter().map(|&layer| catalog.exl3().unwrap()
-                                .residency(cuteafd_loader::V41Exl3Layer::Backbone(layer), world, rank)).collect::<Result<Vec<_>>>()?;
+                                .residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank)).collect::<Result<Vec<_>>>()?;
                             let arena = ready(devices[rank], layouts.iter().map(|layout| layout.device_arena_layout().map(|(_, bytes)| bytes))
                                 .collect::<std::result::Result<Vec<_>, _>>()?)?;
                             ranks.push(layouts.into_iter().enumerate().map(|(index, layout)| {
@@ -220,7 +220,7 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
                             budgets[rank] as u64, "backend bytes omit a shared root or include pair owners");
                         if world == 2 && storage == LocalStorage::Mount {
                             let layer = selected.layers[0];
-                            let layout = catalog.exl3().unwrap().residency(cuteafd_loader::V41Exl3Layer::Backbone(layer), 2, rank)?;
+                            let layout = catalog.exl3().unwrap().residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), 2, rank)?;
                             let tensor = format!("model.layers.{layer}.mlp.experts.0.gate_proj.trellis");
                             let job = layout.loads.iter().find(|job| job.tensor == tensor).context("missing trellis load")?;
                             let slice = catalog.exl3_tensor_slice(&tensor, 2, rank)?;
@@ -283,7 +283,7 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
 #[test]
 fn glm_fp8_package_physical_weights_equal_mount_and_push() -> Result<()> {
     use crate::shared::{experts::fp8::Fp8Layer, memory::push_fp8::RankPlan};
-    use cuteafd_loader::{formats::fp8_experts::ExpertFormat, plan::testing::glm5_compact_weights};
+    use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, plan::testing::glm5_compact_weights};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.immediate_copies(&library)?;
@@ -321,10 +321,10 @@ fn glm_fp8_package_physical_weights_equal_mount_and_push() -> Result<()> {
                 Category::Experts, "resident expert owners");
             for rank in 0..2 {
                 let device = Device { library:&library, id:physical[rank] };
-                let (_, slicing) = cuteafd_loader::formats::fp8_experts::exact_layout_directory(&package, &tensors, 2, rank);
+                let (_, slicing) = cuteafd_loader_placement::formats::fp8_experts::exact_layout_directory(&package, &tensors, 2, rank);
                 let weights = if storage == LocalStorage::Mount {
                     let arena = crate::shared::experts::weight_layout::arena(device, "fp8",
-                        cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, &selected.layers, 2, rank, slicing)?)?;
+                        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(&tensors, &selected.layers, 2, rank, slicing)?)?;
                     device.run(|| selected.layers.iter().map(|&layer| Fp8Layer::load_into(&library,
                         &tensors.for_layer_metadata(layer)?, layer, 2, rank, slicing, &arena)).collect::<Result<Vec<_>>>())?
                 } else {
@@ -402,13 +402,13 @@ fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
         .with_context(|| format!("required installed PROGRAMS.json missing: {}", manifest.display()))?)?;
     fixture.register_programs(&library, metadata["programs"].as_array().context("installed programs missing")?)?;
     let _ = library.programs()?.with_manifest_value(metadata)?;
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&installed_snapshot(repo, None)?,
-        cuteafd_loader::plan::checkpoint::CoreView::K6Compact)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&installed_snapshot(repo, None)?,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact)?;
     let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
-    let input = plan::PlanInput::open_view(&view)?;
+    let input = cuteafd_loader::plan::open_view(&view)?;
     let options = plan::PlanOptions { vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
-        attention_placement: Some(cuteafd_loader::placement::AttentionPlacement::Context),
-        layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+        attention_placement: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
+        layout: Some(plan::layout::LayoutOptions { host_memory: Some((128 << 30, 128 << 30)), rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
             workspace_manifest: Some(manifest.clone()), glm5_drafter_snapshot: Some(installed_snapshot("incoai/GLM-5.3-DFlash2", None)?),
             ..Default::default() }), ..Default::default() };
     // Preserve the planner's 30 s computation budget, not time descheduled by
@@ -447,7 +447,7 @@ fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
         } else {
             let weights = [0, 1].map(|rank| -> Result<Vec<Exl3Weights<'_>>> {
                 let layouts = selected.layers.iter().map(|&layer| catalog.exl3().context("EXL3 catalog")?
-                    .residency(cuteafd_loader::V41Exl3Layer::Backbone(layer), 2, rank)).collect::<Result<Vec<_>>>()?;
+                    .residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), 2, rank)).collect::<Result<Vec<_>>>()?;
                 let arena = ready(devices[rank], layouts.iter().map(|l| l.device_arena_layout().map(|(_, bytes)| bytes)).collect::<std::result::Result<Vec<_>, _>>()?)?;
                 layouts.into_iter().enumerate().map(|(index, layout)| { let budget = Exl3Weights::plan(catalog,
                     crate::shared::experts::layer::ExpertLayer::BackboneTp2 { layer: selected.layers[index], rank })?;

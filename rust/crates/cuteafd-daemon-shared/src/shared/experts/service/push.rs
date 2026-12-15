@@ -9,7 +9,7 @@ use crate::shared::{experts::{exl3::Exl3Weights, layer::ExpertLoadBudget}, memor
 }};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{push_ring::{RegisteredRing, DEFAULT_SLOT_BYTES, DEFAULT_SLOTS}, NativeLibrary};
-use cuteafd_loader::{push_load::{JoinArgs, PushClient}, OfficialV41Catalog};
+use cuteafd_loader_placement::{push_load::JoinArgs, push_load::PushClient, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::{self, Offer};
 use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 
@@ -19,7 +19,7 @@ pub(super) fn candidate_diagnostic(error: &anyhow::Error) -> String {
     let mut parts = Vec::new();
     for cause in error.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            parts.push(match cuteafd_loader::push_load::peer_rejection_event(io) {
+            parts.push(match cuteafd_loader_placement::push_load::peer_rejection_event(io) {
                 Some(event) => event.to_owned(),
                 None if io.raw_os_error().is_some() => io.to_string(),
                 None => format!("push I/O {:?}", io.kind()),
@@ -38,7 +38,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     let Some(((plan, checked), credentials)) = plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
-        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "push source is not a SparkNest shard");
         let host_budget = budgets.iter().map(|b| b.read_scratch_bytes).max().unwrap_or(0);
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
@@ -80,14 +80,14 @@ pub(super) fn catch_startup<T>(phase: &'static str, work: impl FnOnce() -> Resul
 /// No allocation occurs for snapshots outside a SparkNest namespace.
 pub(super) fn plan_offer<T>(snapshot: &std::path::Path, stream: &mut TcpStream,
     plan: impl FnOnce(&std::path::Path, &str) -> Result<(T, Offer)>)
-    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
-    plan_offer_namespace(snapshot, stream, cuteafd_loader::push_load::namespace(snapshot), plan)
+    -> Result<Option<(T, cuteafd_loader_placement::push_load::Credentials)>> {
+    plan_offer_namespace(snapshot, stream, cuteafd_loader_placement::push_load::namespace(snapshot), plan)
 }
 
 fn plan_offer_namespace<T>(snapshot: &std::path::Path, stream: &mut TcpStream,
     namespace: std::io::Result<(std::path::PathBuf, String)>,
     plan: impl FnOnce(&std::path::Path, &str) -> Result<(T, Offer)>)
-    -> Result<Option<(T, cuteafd_loader::push_load::Credentials)>> {
+    -> Result<Option<(T, cuteafd_loader_placement::push_load::Credentials)>> {
     use crate::shared::experts::rtx::push::{PushPolicy, PushStartupError};
     let planned = catch_startup("push planning", || -> Result<_> {
         match namespace {
@@ -250,14 +250,14 @@ pub(super) fn load_remote_engram_host_arena(
     stream: &mut TcpStream,
 ) -> Result<RemoteEngramPushOutcome<cuteafd_ffi::thp_arena::ThpHostArena>> {
     use cuteafd_core::remote_arena::EngramColumnMap;
-    use cuteafd_loader::push_load::builder::EngramLayerSource;
+    use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
 
     ensure!(
         remote_engram.push_host_arena,
         "load_remote_engram_host_arena called when push_host_arena is false"
     );
     let prepared = (|| -> Result<_> {
-        let engram_catalog = cuteafd_loader::read_official_v41_engram_catalog(&config.snapshot)
+        let engram_catalog = cuteafd_loader_placement::read_official_v41_engram_catalog(&config.snapshot)
             .context("read V4.1 Engram header inventory for Spark host-arena push")?;
         let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
             .context("extract V4.1 Engram layer sources for Spark host-arena push")?;
@@ -279,8 +279,8 @@ pub(super) fn load_remote_engram_host_arena(
     receive_remote_engram_host_arena_passes_with(
         library,
         &config.snapshot,
-        cuteafd_loader::push_load::namespace(&config.snapshot),
-        cuteafd_loader::push_load::is_push_shard,
+        cuteafd_loader_placement::push_load::namespace(&config.snapshot),
+        cuteafd_loader_placement::push_load::is_push_shard,
         &column_map,
         &layers,
         config.rank,
@@ -301,7 +301,7 @@ pub(super) fn load_remote_engram_host_arena(
 fn default_engram_load_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(8, usize::from)
-        .clamp(1, cuteafd_loader::push_load::builder::ENGRAM_MAX_LOAD_THREADS)
+        .clamp(1, cuteafd_loader_placement::push_load::builder::ENGRAM_MAX_LOAD_THREADS)
 }
 
 /// Reads this Spark rank's assigned Remote Engram columns directly in parallel from the local/NFS
@@ -319,13 +319,13 @@ pub(super) fn load_remote_engram_local_mount(
     remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
 ) -> Result<RemoteEngramPushOutcome<cuteafd_ffi::thp_arena::ThpHostArena>> {
     use cuteafd_core::remote_arena::EngramColumnMap;
-    use cuteafd_loader::push_load::builder::EngramLayerSource;
+    use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
 
     ensure!(
         !remote_engram.push_host_arena,
         "load_remote_engram_local_mount called when push_host_arena is true"
     );
-    let engram_catalog = cuteafd_loader::read_official_v41_engram_catalog(&config.snapshot)
+    let engram_catalog = cuteafd_loader_placement::read_official_v41_engram_catalog(&config.snapshot)
         .context("read V4.1 Engram header inventory for Spark local-mount load")?;
     let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
         .context("extract V4.1 Engram layer sources for Spark local-mount load")?;
@@ -354,15 +354,13 @@ pub(super) fn load_remote_engram_local_mount(
 /// unit tests.
 pub fn load_remote_engram_local_mount_with<T>(
     column_map: &cuteafd_core::remote_arena::EngramColumnMap,
-    layers: &[cuteafd_loader::push_load::builder::EngramLayerSource],
+    layers: &[cuteafd_loader_placement::push_load::builder::EngramLayerSource],
     rank_id: usize,
     allocate: impl FnOnce(usize) -> Result<crate::shared::memory::push_host_arena::HostArenaBacking>,
     finalize_arena: impl FnOnce(crate::shared::memory::push_host_arena::HostArenaBacking) -> Result<T>,
     worker_threads: usize,
 ) -> Result<RemoteEngramPushOutcome<T>> {
-    use cuteafd_loader::push_load::builder::{
-        load_rank_engram_from_opened_shards, open_and_validate_rank_engram_shards,
-    };
+    use cuteafd_loader_placement::{push_load::builder::load_rank_engram_from_opened_shards, push_load::builder::open_and_validate_rank_engram_shards};
 
     let total_started = std::time::Instant::now();
     let arena_bytes_usize = column_map.per_rank_arena_bytes();
@@ -455,7 +453,7 @@ pub fn receive_remote_engram_host_arena_passes(
     namespace: std::io::Result<(std::path::PathBuf, String)>,
     is_push_shard: impl FnMut(&std::path::Path) -> bool,
     column_map: &cuteafd_core::remote_arena::EngramColumnMap,
-    layers: &[cuteafd_loader::push_load::builder::EngramLayerSource],
+    layers: &[cuteafd_loader_placement::push_load::builder::EngramLayerSource],
     rank_id: usize,
     backing: crate::shared::memory::push_host_arena::HostArenaBacking,
     client: &PushClient,
@@ -518,7 +516,7 @@ pub fn receive_remote_engram_host_arena_passes_with<T>(
     namespace: std::io::Result<(std::path::PathBuf, String)>,
     is_push_shard: impl FnMut(&std::path::Path) -> bool,
     column_map: &cuteafd_core::remote_arena::EngramColumnMap,
-    layers: &[cuteafd_loader::push_load::builder::EngramLayerSource],
+    layers: &[cuteafd_loader_placement::push_load::builder::EngramLayerSource],
     rank_id: usize,
     allocate: impl FnOnce(usize) -> Result<crate::shared::memory::push_host_arena::HostArenaBacking>,
     finalize_arena: impl FnOnce(crate::shared::memory::push_host_arena::HostArenaBacking) -> Result<T>,
@@ -529,10 +527,7 @@ pub fn receive_remote_engram_host_arena_passes_with<T>(
 ) -> Result<RemoteEngramPushOutcome<T>> {
     use crate::shared::experts::rtx::push::PushStartupError;
     use crate::shared::memory::push_host_arena::expected_coverages_for_passes;
-    use cuteafd_loader::push_load::builder::{
-        EngramLoadRoute, EngramPushPassKind, build_engram_host_push_plan,
-        interleave_rank_paired_blocks_parallel, select_engram_load_route_with,
-    };
+    use cuteafd_loader_placement::{push_load::builder::EngramLoadRoute, push_load::builder::EngramPushPassKind, push_load::builder::build_engram_host_push_plan, push_load::builder::interleave_rank_paired_blocks_parallel, push_load::builder::select_engram_load_route_with};
 
     let arena_bytes_usize = column_map.per_rank_arena_bytes();
     let arena_bytes = arena_bytes_usize as u64;
@@ -698,7 +693,7 @@ pub fn receive_host_arena(
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
-    credentials: cuteafd_loader::push_load::Credentials,
+    credentials: cuteafd_loader_placement::push_load::Credentials,
 ) -> Result<Option<crate::shared::memory::push_host_arena::DeliveredHostArena>> {
     receive_host_arena_with_ring(
         library,
@@ -722,7 +717,7 @@ pub fn receive_host_arena_with_ring(
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
-    credentials: cuteafd_loader::push_load::Credentials,
+    credentials: cuteafd_loader_placement::push_load::Credentials,
     slots: usize,
     slot_bytes: usize,
 ) -> Result<Option<crate::shared::memory::push_host_arena::DeliveredHostArena>> {
@@ -755,13 +750,13 @@ pub fn receive_host_arena_with_ring_and_finalize<T>(
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
-    credentials: cuteafd_loader::push_load::Credentials,
+    credentials: cuteafd_loader_placement::push_load::Credentials,
     slots: usize,
     slot_bytes: usize,
     finalize: impl FnOnce(crate::shared::memory::push_host_arena::DeliveredHostArena) -> Result<T>,
 ) -> Result<HostArenaPassOutcome<T>> {
     use crate::shared::memory::push_host_arena::HostArenaPushDestination;
-    let cuteafd_loader::push_load::Credentials {
+    let cuteafd_loader_placement::push_load::Credentials {
         group,
         token,
         rank: member,
@@ -829,8 +824,8 @@ pub fn receive_host_arena_with_ring_and_finalize<T>(
 /// Join, verify delivery coverage, build unpublished owners and wait for group commit.
 pub(super) fn receive_arena<'a,T>(library: &'a NativeLibrary,
     layout: crate::shared::memory::weight_arena::ArenaLayout,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan, rank_id: usize,
-    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan, rank_id: usize,
+    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
     tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     initialize: impl FnOnce(crate::shared::memory::weight_arena::DeliveredArena<'a>) -> Result<T>,
 ) -> Result<Option<T>> {
@@ -841,11 +836,11 @@ pub(super) fn receive_arena<'a,T>(library: &'a NativeLibrary,
 pub(super) fn receive_covered_arena<'a,T>(library: &'a NativeLibrary,
     layout: crate::shared::memory::weight_arena::ArenaLayout,
     expected: ExpectedCoverage, rank_id: usize,
-    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
     tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     initialize: impl FnOnce(crate::shared::memory::weight_arena::DeliveredArena<'a>) -> Result<T>,
 ) -> Result<Option<T>> {
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device { library, id: library.cuda_get_device()? };
     let joined = (|| -> Result<_> {
         let arena = LoadingArena::new(device, layout, expected, tag)?;
@@ -868,10 +863,10 @@ pub(super) fn receive_covered_arena<'a,T>(library: &'a NativeLibrary,
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
-    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials,
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan, budgets: &[ExpertLoadBudget],
+    rank_id: usize, client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials,
 ) -> Result<Option<Vec<Exl3Weights<'a>>>> {
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     tracing::info!(group, rank = rank_id, "Spark push rank joining load group");
     let device = Device { library, id: library.cuda_get_device()? };
     let joined = (|| -> Result<_> {

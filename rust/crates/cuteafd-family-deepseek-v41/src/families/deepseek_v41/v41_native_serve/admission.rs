@@ -1,12 +1,13 @@
 //! V4.1 pre-weight facts for the shared planner; execution consumes its one admission.
 pub use crate::shared::memory::budget::LocalLayers;
 use anyhow::{Context, Result, ensure};
-use cuteafd_loader::placement::*;
+use cuteafd_loader_placement::placement::*;
+use cuteafd_loader_deepseek::placement::families;
 
-fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
+fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
-    use cuteafd_loader::plan::spark_executions::{admit_family_lanes, SparkBackend};
+    use cuteafd_loader_plan::{plan::spark_executions::admit_family_lanes, plan::spark_executions::SparkBackend};
     let ingress = if bf16 { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     // The shared ladder: the unit's covering export, `waves` units buffered,
     // one decode execution per resolved lane at `decode` rows.
@@ -26,7 +27,7 @@ fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, wave
 
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
-    catalog: &cuteafd_loader::OfficialV41Catalog, local_layers: usize,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog, local_layers: usize,
     capacity: u32, spark_engram_active: bool, spark_host_cache_active: bool)
     -> Result<Option<crate::shared::placement::SparkAdmission>> {
     let geometry = catalog.routed_experts().geometry()?;
@@ -42,8 +43,8 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         return Ok(None);
     }
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
-    let mut admission = spark_admission(&cuteafd_loader::plan::checkpoint::CheckpointView::select(
-        &args.snapshot, cuteafd_loader::plan::checkpoint::CoreView::Original)?, catalog, local_layers, args.peers.len(), capacity, slots,
+    let mut admission = spark_admission(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+        &args.snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?, catalog, local_layers, args.peers.len(), capacity, slots,
         args.resolved_decode_lanes(), args.resolved_decode_rows())?;
     if spark_engram_active {
         let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
@@ -61,7 +62,7 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
 /// unit), `slots` prefill units buffered: what serve (and the GPU fixtures)
 /// start before any transport connects.
 #[allow(clippy::too_many_arguments)]
-pub fn spark_admission(view: &cuteafd_loader::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader::OfficialV41Catalog,
+pub fn spark_admission(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     local_layers: usize, ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32) -> Result<crate::shared::placement::SparkAdmission> {
     let geometry = catalog.routed_experts().geometry()?;
     let working = SparkWorkingSet { spark_layers: (local_layers..geometry.layers as usize).collect(),
@@ -77,21 +78,21 @@ mod spark_tests {
     #[test]
     fn planner_and_serve_admit_identical_spark_owners() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
-        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-        let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
         for live in [256u32, 2048, 4096] {
             for waves in [1u8, 2] {
                 // The planner's resolved unit and waves, as serve admits them.
-                let options = cuteafd_loader::plan::layout::LayoutOptions { prefill_unit_rows: Some(u64::from(live)),
+                let options = cuteafd_loader_plan::plan::layout::LayoutOptions { prefill_unit_rows: Some(u64::from(live)),
                     prefill_waves: u64::from(waves), ..Default::default() };
                 for lanes in [1u8, 2] {
                     for (world, decode) in (2..=8).flat_map(|world| [64u32, 65, 96, 128, 256].into_iter().map(move |decode| (world, decode))) {
-                        let options = cuteafd_loader::plan::layout::LayoutOptions {
+                        let options = cuteafd_loader_plan::plan::layout::LayoutOptions {
                             decode_lanes: lanes, decode_rows: decode, ..options.clone()
                         };
                         let served = spark_model(&catalog, live, waves, lanes, decode, false, world);
-                        let planned = cuteafd_loader::plan::layout::planned_spark_executions_for_world(
+                        let planned = cuteafd_loader_plan::plan::layout::planned_spark_executions_for_world(
                             "deepseek_v41", backend, None, &options, world, false);
                         if matches!(world, 4 | 6 | 8) && decode > cuteafd_core::V41_SPARK_MAX_DECODE_ROWS as u32 {
                             assert!(served.is_err() && planned.is_err());
@@ -119,8 +120,8 @@ mod spark_tests {
     #[test]
     fn the_fixture_admission_shape_validates() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
-        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let model = spark_model(&catalog, cuteafd_core::V41_VERIFY_ROWS as u32, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false, 4)?;
         model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
         assert!(spark_model(&catalog, 16, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, false, 4).is_err(),
@@ -131,8 +132,8 @@ mod spark_tests {
     #[test]
     fn endpoint_contract_covers_the_decode_and_prefill_links() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(root.path());
-        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_deepseek::FAMILIES)?;
         for (live, compiled) in [(256, 256), (2048, 4096), (4096, 4096)] {
             for bf16 in [false, true] {
                 let model = spark_model(&catalog, live, 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, bf16, 4)?;
@@ -269,7 +270,7 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, native_lib
 /// decode lanes at its width) equals what serve admits and allocates
 /// (`exact`, from the native library's own plans and the TP2 owner policy).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_expert_charges(catalog: &cuteafd_loader::OfficialV41Catalog, native_lib: &std::path::Path,
+pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
     sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<()> {
     let directory = native_lib.parent().context("native library has no directory")?;
     let programs = [directory.join("PROGRAMS.json"), directory.join("../share/PROGRAMS.json"),
@@ -300,7 +301,7 @@ fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
 /// excluding ledger-tracked allocations. Module bytes are a subset, not additive.
 pub(super) fn admit_startup(
     lib: &cuteafd_ffi::NativeLibrary,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     args: &crate::cli::NativeServeArgs,
     preweight_context: &[u64],
 ) -> Result<Admitted> {
@@ -367,7 +368,7 @@ pub(super) fn admit_startup(
     if local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()) {
         // The tower's arena (root, logical claim, tail) and its execution
         // buffers are separate owners allocated together on its thread.
-        let arena = cuteafd_loader::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
+        let arena = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
             catalog.tensors().iter().map(|tensor| &tensor.metadata))?;
         let device = crate::families::deepseek_v41::v41_vision::VisionRuntime::device_bytes(catalog, 9216)? as u64;
         let scratch = device.checked_sub(arena.bytes() as u64).context("vision scratch underflow")?;
@@ -397,7 +398,7 @@ pub(super) fn admit_startup(
         #[cfg(not(test))]
         {
             let host_memory =
-                cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+                cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
             let gpu_ids: Vec<i32> = (0..ranks as i32).collect();
             resolve_with_owners_for_host_with_catalog_and_preflight(
                 args,
@@ -452,7 +453,7 @@ pub(super) fn admit_startup(
 /// `lanes` decode lanes' private planes at `decode_rows`, all on the gate GPU (GPU0).
 fn validate_engram_rows(target: &[Demand], reserve: usize, decode_rows: usize, lanes_expected: u8) -> Result<()> {
     use cuteafd_core::memory_layout::Basis;
-    let row_bytes = cuteafd_loader::ENGRAM_DEVICE_ROW_BYTES as u64;
+    let row_bytes = cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES as u64;
     let rows = target.iter().filter(|d| d.group.ends_with(" engram rows")).collect::<Vec<_>>();
     let slots = rows.iter().filter(|d| d.group == "prefill slots engram rows").collect::<Vec<_>>();
     let lanes = rows.iter().filter(|d| d.group.starts_with("lane ")).collect::<Vec<_>>();
@@ -472,22 +473,22 @@ fn local_vision_owner(enabled: bool, remote: bool) -> bool {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::families::deepseek_v41::owners;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
     /// The planner's own target list (decode lanes + prefill slot set) passes
     /// the Engram check at every pinned depth, and the check still refuses a
     /// missing, mis-sized or misplaced owner.
     #[test]
     fn engram_row_admission_matches_the_slot_set_and_decode_lanes() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
         let fp8: serde_json::Value = serde_json::from_slice(&std::fs::read(
             manifest.parent().unwrap().join("V41_FP8_AOT.json"))?)?;
-        let programs = super::families::deepseek_v41::owners::NativePrograms::new(&fp8, 188)?;
+        let programs = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::NativePrograms::new(&fp8, 188)?;
         for k in 2..=4u64 {
-            let unit = cuteafd_loader::serving_capacity::prefill_waves::unit_rows(k);
+            let unit = cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(k);
             let reserve = (k * unit) as usize;
             let target = programs.target(owners::DECODE_LANE_ROWS, 2, reserve as u64, unit, 1, k as usize, 16,
-                super::families::deepseek_v41::resident::Fp8Head::Off, true)?;
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head::Off, true)?;
             super::validate_engram_rows(&target, reserve, owners::DECODE_LANE_ROWS as usize, 2)?;
             assert!(super::validate_engram_rows(&target, reserve - 64, owners::DECODE_LANE_ROWS as usize, 2).is_err(), "reserve mismatch");
             let missing: Vec<_> = target.iter().filter(|d| d.group != "lane 1 engram rows").cloned().collect();
@@ -497,7 +498,7 @@ mod startup_tests {
             assert!(super::validate_engram_rows(&moved, reserve, owners::DECODE_LANE_ROWS as usize, 2).is_err(), "off the gate GPU");
             // One lane: exactly lane 0's planes; a second lane's would be unplanned.
             let one = programs.target(owners::DECODE_LANE_ROWS, 1, reserve as u64, unit, 1, k as usize, 16,
-                super::families::deepseek_v41::resident::Fp8Head::Off, true)?;
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head::Off, true)?;
             super::validate_engram_rows(&one, reserve, owners::DECODE_LANE_ROWS as usize, 1)?;
             assert!(super::validate_engram_rows(&target, reserve, owners::DECODE_LANE_ROWS as usize, 1).is_err(), "second lane charged");
         }
@@ -523,14 +524,14 @@ mod startup_tests {
                 + sparse_growth);
         assert_eq!(
             single as u64,
-            cuteafd_loader::placement::families::deepseek_v41::verify_workspace_growth(1, 0)
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::verify_workspace_growth(1, 0)
         );
         let wide = DistributedTargetHead::device_bytes(rows, 64640)?;
         let narrow = DistributedTargetHead::device_bytes(48, 64640)?;
         for rank in 0..2 {
             assert_eq!(
                 (2 * (wide[rank] - narrow[rank] + sparse_growth)) as u64,
-                cuteafd_loader::placement::families::deepseek_v41::verify_workspace_growth(2, rank)
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::verify_workspace_growth(2, rank)
             );
         }
         Ok(())
@@ -581,7 +582,7 @@ pub(super) struct Admitted {
     pub spark_leftover_bytes: Vec<u64>,
     /// The admitted plan, kept so the Ready boundary can verify its predicted
     /// runtime-base owners against the device without re-solving.
-    pub solved: cuteafd_loader::placement::planner::ResolvedPlan,
+    pub solved: cuteafd_loader_placement::placement::planner::ResolvedPlan,
     /// The checkpoint header the plan was admitted from, kept for the pre-pool
     /// measurement's pool re-fit (never re-read from disk).
     pub config: serde_json::Value,
@@ -630,7 +631,7 @@ impl Admitted {
         self.placement.items = (0..ranks)
             .map(|rank| {
                 self.solved
-                    .items(cuteafd_loader::placement::planner::Location::coordinator(
+                    .items(cuteafd_loader_placement::placement::planner::Location::coordinator(
                         rank as u8,
                     ))
             })
@@ -675,7 +676,7 @@ pub(super) fn publish_host_cache_placement(
 
 pub(super) fn local_workspace(
     lib: &cuteafd_ffi::NativeLibrary,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     args: &crate::cli::NativeServeArgs,
     rows: u32,
 ) -> Result<u64> {
@@ -728,13 +729,13 @@ pub(super) fn resolve_with_owners(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
 ) -> Result<Admitted> {
     #[cfg(not(test))]
-    let host_memory = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host_memory = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     #[cfg(test)]
     let host_memory = (1u64 << 40, 1u64 << 40);
     // At startup admission time, always compute the real SparkRemoteArenaPlan against live
@@ -779,11 +780,11 @@ fn resolve_with_owners_with_catalog(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
 ) -> Result<Admitted> {
     let host_memory = (1u64 << 40, 1u64 << 40);
     resolve_with_owners_for_host_with_catalog_policy(
@@ -814,13 +815,13 @@ pub(super) fn resolve_with_owners_for_host_with_catalog(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
-    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
 ) -> Result<Admitted> {
     resolve_with_owners_for_host_with_catalog_policy(
         args,
@@ -850,13 +851,13 @@ fn resolve_with_owners_for_host_with_catalog_policy(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit_selection: SparkEngramCommitSelection,
-    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
 ) -> Result<Admitted> {
     resolve_with_owners_for_host_with_catalog_policy_and_rdma(
         args,
@@ -886,13 +887,13 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit_selection: SparkEngramCommitSelection,
-    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
     check_rdma_route: impl FnOnce(&[std::net::SocketAddr]) -> Result<()>,
 ) -> Result<Admitted> {
     let mut rdma_once = Some(check_rdma_route);
@@ -928,13 +929,13 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
-    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
     draft: Option<&families::deepseek_v41::DraftInventory>,
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit_selection: SparkEngramCommitSelection,
-    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
     resolve_rdma_route: impl FnMut(&[std::net::SocketAddr]) -> Result<R>,
     check_gpu_landing: impl FnMut(&R) -> Result<()>,
 ) -> Result<Admitted> {
@@ -942,7 +943,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         self, live_budgets, production_request, Owner, ProductionInput,
     };
     use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader::placement::planner::{Operation, PrefillShape};
+    use cuteafd_loader_placement::{placement::planner::Operation, placement::planner::PrefillShape};
     cuteafd_core::concurrency::validate("deepseek_v41", u64::from(args.concurrency))?;
     let ranks = memory.len();
     ensure!(
@@ -974,10 +975,10 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         cards.push((total as u64, total as u64, free));
     }
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(args.snapshot.join("config.json"))?)?;
-    let maximum = cuteafd_loader::serving_capacity::checkpoint_context_limit(&config)?
+    let maximum = cuteafd_loader_placement::serving_capacity::checkpoint_context_limit(&config)?
         .context("V4.1 checkpoint lacks context capability")?;
     ensure!(u64::from(args.max_context_tokens) <= maximum, "V4.1 context exceeds checkpoint capability");
-    let serving_context = cuteafd_loader::placement::planner::Context::resolve(
+    let serving_context = cuteafd_loader_placement::placement::planner::Context::resolve(
         if args.max_context_tokens == 0 { maximum } else { u64::from(args.max_context_tokens) },
         Some(u64::from(args.max_context_tokens)));
     let context = serving_context.maximum;
@@ -989,12 +990,12 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             "explicit KV byte pool is outside physical/admission limits");
         Some((groups - tails) * 512)
     } else { args.pool_tokens };
-    let mut facts = cuteafd_loader::placement::PoolFacts::new(serving_context, requested, 512);
-    let geometry = cuteafd_loader::serving_capacity::deepseek_v41_cache_geometry(&config, ranks)?;
+    let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(serving_context, requested, 512);
+    let geometry = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_geometry(&config, ranks)?;
     facts.memory = geometry.ranks.iter().zip(&totals).map(|(rank, &available_bytes)|
-        cuteafd_loader::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
     facts.encoding_limit = Some(131_072u64.saturating_sub(tails) * 512);
-    let pool = cuteafd_loader::placement::prepare_pool(facts)?;
+    let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     // An explicit pool below the pinned context is the first typed refusal;
     // zero and an omitted pool both selected automatic admission above.
     pool.validate_explicit()?;
@@ -1042,7 +1043,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     let formats = cuteafd_core::spark_reply::requested();
     let peer_strings = args.peers.iter().map(ToString::to_string).collect::<Vec<_>>();
     let spark_parts =
-        cuteafd_loader::serving_capacity::spark_memory::runtime_parts(&peer_strings)?;
+        cuteafd_loader_placement::serving_capacity::spark_memory::runtime_parts(&peer_strings)?;
     let sparks: Vec<u64> = spark_parts
         .iter()
         .map(|&(available, carveout)| available.saturating_add(carveout))
@@ -1052,7 +1053,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     let catalog = match preloaded_catalog {
         Some(catalog) => catalog,
         None => {
-            owned_catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
+            owned_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&args.snapshot, cuteafd_loader_deepseek::FAMILIES)?;
             &owned_catalog
         }
     };
@@ -1075,7 +1076,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     };
     let prefix_enabled = args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0;
     let host_chunk = crate::shared::prefix::PrefixArgs::host_chunk_bytes(super::prefix::layout(1, args.dspark));
-    let preload_cap = cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
+    let preload_cap = cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
     if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && preload_cap > 0 {
         return Err(admission::SparkEngramPreloadConflict {
             preload_cap_bytes: preload_cap,
@@ -1228,7 +1229,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         draft.is_some(),
     )?;
     if local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()) {
-        use cuteafd_loader::placement::planner::{Activation, Lifetime, Location, serving::BlasOwners};
+        use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Lifetime, placement::planner::Location, placement::planner::serving::BlasOwners};
         blas.push(BlasOwners {
             name: "V4.1 local vision".into(),
             process: "coordinator".into(),
@@ -1250,7 +1251,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             &[],
         )?
         .into_iter()
-        .filter(|budget| budget.locations.contains(&cuteafd_loader::placement::planner::Location::HOST)),
+        .filter(|budget| budget.locations.contains(&cuteafd_loader_placement::placement::planner::Location::HOST)),
     );
     let request = production_request(
         serving_context,
@@ -1263,10 +1264,6 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     );
     let startup_owners: Vec<Owner> = startup.iter().map(Owner::from_demand).collect();
     let base_prefix_slots = super::prefix::Arenas::slots_for(args) as u64;
-    let host_off_prefix_slots = args
-        .prefix
-        .mark_rule_with_host(args.concurrency as usize, false)
-        .slots(super::prefix::mark_bytes(args.dspark)) as u64;
     let dmabuf_pad_for_spark = || -> Result<u64> {
         // Any single GPU can own up to all 4 compressed sources depending on `CachePlacement`
         // (TP1 owns all 4; TP2 `encoder_decoder()` places `[0, 0, 0, 1]` = 3 on GPU0). Derive the
@@ -1280,16 +1277,16 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         let mut owners_vec = retained.clone();
         let mut startup_vec = startup_owners.clone();
         let mut draft_opt = draft.cloned();
-        if admission::uses_host_off_prefix_marks(&host.host_cache_decision) {
-            admission::upgrade_prefix_mark_owners(
-                &mut owners_vec,
-                &mut startup_vec,
-                draft_opt.as_mut(),
-                ranks,
-                base_prefix_slots,
-                host_off_prefix_slots,
-            )?;
-        }
+        let target_prefix_slots =
+            super::prefix::Arenas::slots_for_decision(args, &host.host_cache_decision) as u64;
+        admission::upgrade_prefix_mark_owners(
+            &mut owners_vec,
+            &mut startup_vec,
+            draft_opt.as_mut(),
+            ranks,
+            base_prefix_slots,
+            target_prefix_slots,
+        )?;
         if dmabuf_pad > 0 {
             for gpu in 0..ranks {
                 owners_vec.push(Owner::charged(
@@ -1303,7 +1300,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         if host_embedding_bytes > 0 {
             owners_vec.push(
                 Owner::host(Category::Embedding, "embedding", host_embedding_bytes)
-                    .at(cuteafd_loader::placement::planner::Location::PINNED),
+                    .at(cuteafd_loader_placement::placement::planner::Location::PINNED),
             );
         }
         owners_vec.extend(host.owners.clone());
@@ -1488,14 +1485,14 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             "V4.1 Spark RemoteArena admission planned"
         );
     }
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
     let host_ledger = admitted.host_ledger(host.prefix_bytes)?;
     let placement = admitted.placement;
     cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
     publish_host_cache_placement(&host_cache_decision);
     publish_engram_placement(&host.engram_decision);
     let groups = usize::try_from(placement.pool_tokens.div_ceil(512) + tails)?;
-    let exact = cuteafd_loader::serving_capacity::deepseek_v41_cache_bytes(
+    let exact = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_bytes(
         &config,
         ranks,
         args.concurrency as u64,
@@ -1550,7 +1547,7 @@ pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
     };
     let manifest = families::deepseek_v41::owners::native_manifest(&args.native_lib, "PROGRAMS.json")?;
     let programs_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&manifest)?));
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "deepseek_v41",
@@ -1574,7 +1571,7 @@ pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
 /// resident pack. The checkpoint header supplies staging and EXL3 arena layout.
 pub(super) fn expert_demands(
     lib: &cuteafd_ffi::NativeLibrary,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     rows: u32,
     ranks: usize,
 ) -> Result<Vec<ExpertCost>> {
@@ -1617,7 +1614,7 @@ const RUNTIME_BASE_RESIDUAL_BAR: u64 = 50 << 20;
 /// the device at Ready. Verification only: the pool already exists, so a
 /// residual reports later runtime growth without changing placement.
 pub(super) fn log_runtime_base(lib: &cuteafd_ffi::NativeLibrary, admitted: &Admitted) -> Result<()> {
-    use families::deepseek_v41::admission::{runtime_base_check, runtime_base_components};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{runtime_base_check, runtime_base_components};
     let ranks = admitted.placement.items.len();
     let current = lib.cuda_get_device()?;
     for gpu in 0..ranks {
@@ -1698,7 +1695,7 @@ pub(super) fn adopt_measured_pool(
     let adopted = adopt_measured(&admitted.config, ranks, slots, retained,
         args.tp2_attention, admitted.maximum_pool_tokens, &mut admitted.solved, &measured)
         .context("V4.1 pre-pool measurement adoption")?;
-    let exact = cuteafd_loader::serving_capacity::deepseek_v41_cache_bytes(
+    let exact = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_bytes(
         &admitted.config, ranks, slots, adopted.groups, args.tp2_attention)?;
     ensure!(exact == adopted.bytes, "adopted V4.1 cache owners differ from allocator");
     let groups = usize::try_from(adopted.groups)?;
@@ -1712,10 +1709,10 @@ pub(super) fn adopt_measured_pool(
     admitted.placement.pool_tokens = admitted.solved.pool_tokens;
     admitted.placement.items = (0..ranks)
         .map(|rank| admitted.solved.items(
-            cuteafd_loader::placement::planner::Location::coordinator(rank as u8)))
+            cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8)))
         .collect::<std::result::Result<_, _>>()?;
     admitted.served_context = u32::try_from(admitted.solved.served_context())?;
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
     tracing::info!(pages = adopted.pages, groups = adopted.groups,
         pool_tokens = admitted.placement.pool_tokens, cache_bytes = ?admitted.cache_bytes,
         served_context = admitted.served_context,
@@ -1809,7 +1806,7 @@ mod admission_tests {
                         * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(reserve * 5120 * 2)?);
                     let runtime = 2 * NativeTp4Wave::device_bytes_for(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS, ranks)?
                         + slots * rows as usize * 5120 * 2 + prefill;
-                    assert_eq!(cuteafd_loader::placement::families::deepseek_v41::owners::transports_bytes(u64::from(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS), 2, u64::from(rows), ranks, slots, format)?, runtime as u64,
+                    assert_eq!(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports_bytes(u64::from(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS), 2, u64::from(rows), ranks, slots, format)?, runtime as u64,
                         "{format}: {slots} x {rows} rows on {ranks} ranks");
                 }
             }
@@ -1821,7 +1818,7 @@ mod admission_tests {
 
     fn args(directory: &std::path::Path) -> crate::cli::NativeServeArgs {
         if !directory.join("model.safetensors.index.json").exists() {
-            cuteafd_loader::plan::testing::write_v41_snapshot(directory);
+            cuteafd_loader_placement::plan::testing::write_v41_snapshot(directory);
         }
         let cli = crate::cli::Cli::try_parse_from([
             "cuteafd",
@@ -1859,15 +1856,15 @@ mod admission_tests {
         for nvfp4 in [false, true] {
             let dir = tempfile::tempdir()?;
             if nvfp4 {
-                cuteafd_loader::plan::testing::write_v41_nvfp4_snapshot(dir.path());
+                cuteafd_loader_placement::plan::testing::write_v41_nvfp4_snapshot(dir.path());
             } else {
-                cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+                cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
             }
-            let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+            let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
             let fp8 = serde_json::from_slice(&std::fs::read(
                 manifest.parent().unwrap().join("V41_FP8_AOT.json"))?)?;
             let programs = owners::NativePrograms::new(&fp8, 188)?;
-            let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
             let config = serde_json::from_slice(&std::fs::read(dir.path().join("config.json"))?)?;
             for ranks in [if nvfp4 { 1 } else { 2 }] {
                 let weights = resident::resident_headers(&config,
@@ -1974,8 +1971,8 @@ mod admission_tests {
             let refused = resolve(&args, &short, experts, 64 << 20,
                 &vec![0; ranks], usize::from(ranks == 2), None).map(|_| ()).unwrap_err();
             assert!(matches!(
-                refused.downcast_ref::<cuteafd_loader::placement::planner::Refusal>(),
-                Some(cuteafd_loader::placement::planner::Refusal::FullContextShortfall {
+                refused.downcast_ref::<cuteafd_loader_placement::placement::planner::Refusal>(),
+                Some(cuteafd_loader_placement::placement::planner::Refusal::FullContextShortfall {
                     context: 262_144, .. })), "{refused}");
         }
         Ok(())
@@ -2009,7 +2006,7 @@ mod admission_tests {
             };
             let memory = vec![(80usize << 30, 96usize << 30); ranks];
             let moved = resolve(&args, &memory, no_experts(), 0, &vec![0; ranks], 0, Some(&draft))?;
-            assert_eq!(draft::home(&moved.placement), Some(home));
+            assert_eq!(cuteafd_loader_plan::placement::draft::home(&moved.placement), Some(home));
             let ids = &[7, 3][..ranks];
             let report = super::super::drafter_report(home, ids, &moved.solved)?;
             use crate::shared::draft::report::{Kind, Placement, Rank};
@@ -2065,8 +2062,9 @@ mod admission_tests {
 
     #[test]
     fn dspark_draft_marks_match_offline_plan_and_dmabuf_overalloc() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::resident::draft_prefix_arena_bytes;
-        use cuteafd_loader::plan::{layout::LayoutOptions, testing, ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::draft_prefix_arena_bytes;
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
         let dir = tempfile::tempdir()?;
         testing::write_v41_snapshot(dir.path());
         let manifest = testing::write_v41_workspaces(dir.path());
@@ -2094,7 +2092,7 @@ mod admission_tests {
                 ..Default::default()
             };
             let report = input.plan(&options)?;
-            ensure!(report.fits, "slots={slots}: {}", cuteafd_loader::plan::render(&report));
+            ensure!(report.fits, "slots={slots}: {}", cuteafd_loader_plan::plan::render(&report));
             let planned_draft_marks: u64 = report
                 .solver_placement
                 .as_ref()
@@ -2135,8 +2133,8 @@ mod admission_tests {
                     let facts = &named.solved.facts;
                     assert!(facts.allocations.iter().all(|owner| owner.group != CONTEXT_OWNER && owner.group != MODULE_OWNER));
                     let owners = facts.allowances.iter().filter(|owner|
-                        owner.location == cuteafd_loader::placement::planner::Location::coordinator(gpu as u8)
-                            && cuteafd_loader::placement::sampled_baseline::is_source(&owner.source)).collect::<Vec<_>>();
+                        owner.location == cuteafd_loader_placement::placement::planner::Location::coordinator(gpu as u8)
+                            && cuteafd_loader_placement::placement::sampled_baseline::is_source(&owner.source)).collect::<Vec<_>>();
                     assert_eq!(owners.len(), 1);
                     assert_eq!(owners[0].bytes, occupied[gpu]);
                     assert_eq!(families::deepseek_v41::admission::runtime_base_components(facts, gpu as u8).total(), occupied[gpu]);
@@ -2154,9 +2152,7 @@ mod admission_tests {
     #[test]
     fn sm120_blas_occupancy_persists_under_gpu_reserve_override() -> Result<()> {
         use cuteafd_core::memory_policy::MemoryPolicy;
-        use cuteafd_loader::placement::planner::{
-            Location, Phase, serving::{self, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER},
-        };
+        use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase, placement::planner::serving, placement::planner::serving::BLAS_INITIALIZATION_OWNER, placement::planner::serving::CUBLAS_HANDLE_OWNER};
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.json"),
@@ -2171,7 +2167,7 @@ mod admission_tests {
 
         let baseline = resolve_with_owners(&args, &memory, no_experts(), 0, &[0; 2], 0,
             &[], &[], &[], Some(&draft), &occupied)?;
-        let blas_for = |facts: &cuteafd_loader::placement::planner::Facts, gpu: u8| -> (u64, u64) {
+        let blas_for = |facts: &cuteafd_loader_placement::placement::planner::Facts, gpu: u8| -> (u64, u64) {
             let loc = Location::coordinator(gpu);
             let live = facts.allocations.iter().filter(|a| a.location == loc
                 && a.lifetime.contains(Phase::Ready, facts.phase_order)
@@ -2230,7 +2226,8 @@ mod admission_tests {
     #[test]
     fn public_plan_and_runtime_share_resolved_policy_before_and_after_growth() -> Result<()> {
         use cuteafd_core::memory_policy::MemoryPolicy;
-        use cuteafd_loader::plan::{self, layout::LayoutOptions, testing, ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
         let dir = tempfile::tempdir()?;
         testing::write_v41_snapshot(dir.path());
         let manifest = testing::write_v41_workspaces(dir.path());
@@ -2346,7 +2343,7 @@ mod admission_tests {
                 .iter()
                 .enumerate()
                 .map(|(gpu, &bytes)| {
-                    let reserve = cuteafd_loader::placement::reserve::gpu("deepseek_v41") as usize
+                    let reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41") as usize
                         + graph_reserves[gpu];
                     let blas = admitted.placement.items[gpu].iter().filter(|item|
                         item.group.starts_with("cuBLAS handles:")
@@ -2475,7 +2472,7 @@ mod admission_tests {
     /// planned bucket mode, so a test cannot invent a third graph budget.
     fn graph_reserve_bytes(ranks: usize, rank: usize, lanes: u8, decode_rows: u32,
         mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<usize> {
-        use cuteafd_loader::placement::graph_reserve::{v41_buckets, v41_current};
+        use cuteafd_loader_placement::{placement::graph_reserve::v41_buckets, placement::graph_reserve::v41_current};
         Ok(v41_current(ranks, rank, lanes, decode_rows, true, v41_buckets(mode.into(), true, decode_rows).map_err(anyhow::Error::msg)?)
             .map_err(anyhow::Error::msg)?.bytes as usize)
     }
@@ -2491,8 +2488,8 @@ mod admission_tests {
                 for lanes in [1u8, 2] {
                     for (mode, buckets) in [(DecodeGraphBuckets::Off, false), (DecodeGraphBuckets::Auto, true),
                         (DecodeGraphBuckets::On, true)] {
-                        let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, buckets).unwrap();
-                        let expected = cuteafd_loader::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured)?;
+                        let measured = cuteafd_loader_placement::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, buckets).unwrap();
+                        let expected = cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured)?;
                         assert_eq!(graph_reserve_bytes(ranks, rank, lanes, 64, mode)?, expected.bytes as usize);
                     }
                 }
@@ -2564,7 +2561,7 @@ mod admission_tests {
             a
         };
         let spark6_args = make_spark6();
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let resolve_cached = |a: &crate::cli::NativeServeArgs| {
             resolve_with_owners_with_catalog(a, &memory, no_experts(), 0, &[0], 0, &[], &[], &[], None, &[], &catalog)
         };
@@ -2995,7 +2992,7 @@ mod admission_tests {
             a
         };
         let base = make_base();
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let fp8_4_map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 4)?;
         let engram_per_rank = fp8_4_map.per_rank_accounting(4096)?.total_bytes();
         let target_leftover = 49u64 << 30;
@@ -3483,17 +3480,15 @@ mod admission_tests {
             ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES, OWNER_V41_ENGRAM_ROW_CACHE,
             OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
         };
-        use cuteafd_loader::placement::OnboardSetting;
-        use cuteafd_loader::plan::{
-            decode_rows::DecodeRowsSetting, layout::LayoutOptions, plan as run_plan,
-            render as render_plan, ExpertPlacement, MediaMode, PlanOptions,
-        };
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader::plan::plan as run_plan;
+        use cuteafd_loader_plan::{plan::decode_rows::DecodeRowsSetting, plan::layout::LayoutOptions, plan::render as render_plan, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
-        let headers: Vec<&cuteafd_loader::SafetensorsTensorMetadata> =
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let headers: Vec<&cuteafd_loader_io::SafetensorsTensorMetadata> =
             catalog.tensors().iter().map(|t| &t.metadata).collect();
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("config.json"))?)?;
@@ -3575,9 +3570,9 @@ mod admission_tests {
             u64::from(decode_rows),
             decode_lanes,
         )?;
-        let arch_ctx = cuteafd_loader::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
+        let arch_ctx = cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
         let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None)?[0].module_bytes();
-        let preweight_used = arch_ctx + mod_bytes + cuteafd_loader::placement::reserve::gpu("deepseek_v41");
+        let preweight_used = arch_ctx + mod_bytes + cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total)];
 
         let canonical_host_owners = |ledger: &cuteafd_core::memory_layout::HostLayout| -> Vec<(String, u64)> {
@@ -3597,7 +3592,7 @@ mod admission_tests {
                         vision_peers: Option<&str>,
                         onboard: LocalLayers,
                         spark_cap: Option<u64>|
-         -> Result<(Result<cuteafd_loader::plan::PlanReport>, Result<Admitted>)> {
+         -> Result<(Result<cuteafd_loader_plan::plan::PlanReport>, Result<Admitted>)> {
             let plan_opts = PlanOptions {
                 vision: vision_mode,
                 audio: MediaMode::Off,
@@ -3613,12 +3608,12 @@ mod admission_tests {
                     spark_rank_parts: if spark_cap.is_some() {
                         Vec::new()
                     } else {
-                        cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(4)
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(4)
                     },
                     spark_rank_bytes: if spark_cap.is_some() {
                         Vec::new()
                     } else {
-                        cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(4)
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(4)
                     },
                     host_cache_placement: hc_mode,
                     engram_placement: engram_mode,
@@ -3701,7 +3696,7 @@ mod admission_tests {
         };
 
         let assert_parity = |label: &str,
-                             plan_report: &cuteafd_loader::plan::PlanReport,
+                             plan_report: &cuteafd_loader_plan::plan::PlanReport,
                              daemon: &Admitted,
                              expected_resolved: ResolvedEngramPlacement| {
             assert_eq!(
@@ -3761,7 +3756,7 @@ mod admission_tests {
             );
         };
 
-        let plan_refusal = |label: &str, res: Result<cuteafd_loader::plan::PlanReport>| -> String {
+        let plan_refusal = |label: &str, res: Result<cuteafd_loader_plan::plan::PlanReport>| -> String {
             match res {
                 Err(err) => format!("{err:#}"),
                 Ok(report) => {
@@ -4017,8 +4012,8 @@ mod admission_tests {
     #[test]
     fn explicit_spark_engram_refuses_nonzero_mapped_scale_preload_gib_in_daemon() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let mut a = args(dir.path());
         a.peers = vec!["10.55.0.1:19441".parse().unwrap(); 4];
         a.engram_placement = crate::cli::EngramPlacementArg::Spark;
@@ -4056,7 +4051,7 @@ mod admission_tests {
         use std::collections::BTreeSet;
         use std::io::{Read, Write};
 
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir);
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir);
 
         let config_path = dir.join("config.json");
         let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
@@ -4169,8 +4164,8 @@ mod admission_tests {
         use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let mut a = args(dir.path());
         a.peers = (1..=4)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
@@ -4225,8 +4220,8 @@ mod admission_tests {
         use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let mut a = args(dir.path());
         a.peers = (1..=4)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
@@ -4280,12 +4275,12 @@ mod admission_tests {
             RemoteArenaDecision, ResolvedEngramPlacement, OWNER_V41_ENGRAM_ROW_CACHE,
             OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
         };
-        use cuteafd_loader::placement::planner::Location;
+        use cuteafd_loader_placement::placement::planner::Location;
         use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let commit = RemoteArenaDecision::Commit;
         let host_128g = (128u64 << 30, 120u64 << 30);
         let decline_reason = "Spark rank 1 THP mmap ENOMEM during SparkNestPush";
@@ -4503,15 +4498,14 @@ mod admission_tests {
     #[test]
     fn engram_warm_planner_and_daemon_admission_parity_on_1xrtx_4xspark() -> Result<()> {
         use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
-        use cuteafd_loader::placement::OnboardSetting;
-        use cuteafd_loader::plan::{
-            layout::LayoutOptions, plan as run_plan, ExpertPlacement, MediaMode, PlanOptions,
-        };
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader::plan::plan as run_plan;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let host_128g = (128u64 << 30, 120u64 << 30);
 
         let mut a = args(dir.path());
@@ -4562,9 +4556,9 @@ mod admission_tests {
                     host_memory: Some(host_128g),
                     rtx_bytes: vec![96u64 << 30],
                     spark_rank_parts:
-                        cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(4),
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(4),
                     spark_rank_bytes:
-                        cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(4),
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(4),
                     engram_placement: engram_mode,
                     engram_warm,
                     onboard: Some(OnboardSetting::Layers(4)),
@@ -4652,11 +4646,10 @@ mod admission_tests {
         use cuteafd_core::unqualified_work::{
             format_unqualified_work, UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET,
         };
-        use cuteafd_loader::placement::families::deepseek_v41::admission::UNVERIFIED_AUTO_ENGRAM_DETAIL;
-        use cuteafd_loader::placement::OnboardSetting;
-        use cuteafd_loader::plan::{
-            layout::LayoutOptions, plan as run_plan, ExpertPlacement, MediaMode, PlanOptions,
-        };
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::UNVERIFIED_AUTO_ENGRAM_DETAIL;
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader::plan::plan as run_plan;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
         use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
@@ -4717,24 +4710,24 @@ mod admission_tests {
         };
 
         let fp8_dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(fp8_dir.path());
-        let fp8_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(fp8_dir.path());
-        let fp8_catalog = cuteafd_loader::read_expert_catalog(fp8_dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(fp8_dir.path());
+        let fp8_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(fp8_dir.path());
+        let fp8_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(fp8_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
 
         let strided_dir = tempfile::tempdir()?;
         write_v41_strided_snapshot(strided_dir.path())?;
-        let strided_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(strided_dir.path());
-        let strided_catalog = cuteafd_loader::read_expert_catalog(strided_dir.path())?;
+        let strided_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(strided_dir.path());
+        let strided_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(strided_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         assert!(strided_catalog.config().strided_engram());
 
         let nvfp4_dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_nvfp4_snapshot(nvfp4_dir.path());
-        let nvfp4_manifest = cuteafd_loader::plan::testing::write_v41_workspaces(nvfp4_dir.path());
-        let nvfp4_catalog = cuteafd_loader::read_expert_catalog(nvfp4_dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_nvfp4_snapshot(nvfp4_dir.path());
+        let nvfp4_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(nvfp4_dir.path());
+        let nvfp4_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(nvfp4_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         // Prove the real Spark Remote Engram load-plan & worker catalog path works on ModelOpt NVFP4
         // checkpoints (which store standard paired 264 B/row FP8 Engram tables).
         let nvfp4_worker_engram_catalog =
-            cuteafd_loader::read_official_v41_engram_catalog(nvfp4_dir.path())?;
+            cuteafd_loader_placement::read_official_v41_engram_catalog(nvfp4_dir.path())?;
         assert_eq!(nvfp4_worker_engram_catalog.engram_row_bytes()?, 264);
         let nvfp4_load_plan = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
             nvfp4_dir.path(),
@@ -4749,7 +4742,7 @@ mod admission_tests {
 
         let run_daemon_auto = |label: &str,
                                snapshot: &std::path::Path,
-                               catalog: &cuteafd_loader::OfficialV41Catalog,
+                               catalog: &cuteafd_loader_placement::OfficialV41Catalog,
                                rtx_gpus: usize,
                                rtx_card_bytes: usize,
                                spark_ranks: usize,
@@ -4772,7 +4765,7 @@ mod admission_tests {
             a.prefill_batch_tokens = 2048;
             a.prefill_waves = 2;
             a.decode_lanes = Some(1);
-            a.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(64);
+            a.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
             a.engram_placement = crate::cli::EngramPlacementArg::Auto;
             a.mapped_scale_preload_gib = preload_gib;
             let free = rtx_card_bytes.saturating_sub(4usize << 30);
@@ -4820,7 +4813,7 @@ mod admission_tests {
                              preload_bytes: u64,
                              engram_mode: EngramPlacementMode,
                              spark_cap: Option<u64>|
-         -> Result<(cuteafd_loader::plan::PlanReport, Vec<RecordedEvent>)> {
+         -> Result<(cuteafd_loader_plan::plan::PlanReport, Vec<RecordedEvent>)> {
             let opts = PlanOptions {
                 vision: MediaMode::Off,
                 audio: MediaMode::Off,
@@ -4836,12 +4829,12 @@ mod admission_tests {
                     spark_rank_parts: if spark_cap.is_some() {
                         Vec::new()
                     } else {
-                        cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(spark_ranks)
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(spark_ranks)
                     },
                     spark_rank_bytes: if spark_cap.is_some() {
                         Vec::new()
                     } else {
-                        cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(spark_ranks)
+                        cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(spark_ranks)
                     },
                     engram_placement: engram_mode,
                     onboard: Some(if spark_ranks == 0 {
@@ -5149,8 +5142,8 @@ mod admission_tests {
         use cuteafd_transport::fabric::RdmaSelection;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let peers: Vec<std::net::SocketAddr> = (1..=6)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
             .collect();
@@ -5175,7 +5168,7 @@ mod admission_tests {
             a.prefill_batch_tokens = 2048;
             a.prefill_waves = 2;
             a.decode_lanes = Some(2);
-            a.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(64);
+            a.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
             a.engram_placement = mode;
             a.mapped_scale_preload_gib = preload_gib;
             a
@@ -5375,8 +5368,8 @@ mod admission_tests {
         };
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let admit_pool = |rtx: usize, sparks: usize| -> Result<(Admitted, Vec<RecordedEvent>)> {
             let mut a = args(dir.path());
             a.rtx_gpus = rtx as u32;
@@ -5538,8 +5531,8 @@ mod admission_tests {
     fn plan_spark_ranges_and_refused_plan_emit_zero_unqualified_work_warnings() -> Result<()> {
         use cuteafd_core::remote_arena::EngramPlacementMode;
         use cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET;
-        use cuteafd_loader::plan::layout::LayoutOptions;
-        use cuteafd_loader::plan::{ExpertPlacement, MediaMode, PlanInput, PlanOptions};
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        use cuteafd_loader_plan::{plan::ExpertPlacement, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
@@ -5591,11 +5584,11 @@ mod admission_tests {
         };
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
         let host_128g = (128u64 << 30, 120u64 << 30);
-        let input = PlanInput::open(dir.path())?;
-        let pro_bytes = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let pro_bytes = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
         let base_opts = PlanOptions {
             vision: MediaMode::Spark(None),
             audio: MediaMode::Off,
@@ -5605,8 +5598,8 @@ mod admission_tests {
             layout: Some(LayoutOptions {
                 host_memory: Some(host_128g),
                 rtx_bytes: vec![pro_bytes; 2],
-                spark_rank_parts: cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(6),
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(6),
+                spark_rank_parts: cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(6),
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(6),
                 engram_placement: EngramPlacementMode::Auto,
                 prefill_rows: 2048,
                 prefill_waves: 2,
@@ -5680,16 +5673,17 @@ mod admission_tests {
         use cuteafd_core::remote_arena::{
             EngramPlacementMode, HostCachePlacementMode, ResolvedEngramPlacement,
         };
-        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
-        use cuteafd_loader::plan::layout::LayoutOptions;
-        use cuteafd_loader::plan::{plan as run_plan, ExpertPlacement, MediaMode, PlanOptions};
-        use cuteafd_loader::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        use cuteafd_loader::plan::plan as run_plan;
+        use cuteafd_loader_plan::{plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
+        use cuteafd_loader_placement::placement::OnboardSetting;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
-        let headers: Vec<&cuteafd_loader::SafetensorsTensorMetadata> =
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let headers: Vec<&cuteafd_loader_io::SafetensorsTensorMetadata> =
             catalog.tensors().iter().map(|t| &t.metadata).collect();
         let fp8_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
             manifest.parent().unwrap().join("V41_FP8_AOT.json"),
@@ -5703,7 +5697,7 @@ mod admission_tests {
         let decode_rows = 64u32;
         let concurrency = 16u32;
         let prefix_entries = 20usize;
-        let rtx_total = usize::try_from(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)?;
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
         let spark_peers: Vec<std::net::SocketAddr> = (1..=6)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
             .collect();
@@ -5758,9 +5752,9 @@ mod admission_tests {
             decode_lanes,
         )?;
         let arch_ctx =
-            cuteafd_loader::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
+            cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
         let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None)?;
-        let gpu_reserve = cuteafd_loader::placement::reserve::gpu("deepseek_v41");
+        let gpu_reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let preweight_used: Vec<u64> = modules
             .iter()
             .map(|m| arch_ctx + m.module_bytes() + gpu_reserve)
@@ -5779,8 +5773,8 @@ mod admission_tests {
             layout: Some(LayoutOptions {
                 host_memory: Some(host_128g),
                 rtx_bytes: vec![rtx_total as u64; 2],
-                spark_rank_parts: cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(6),
-                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(6),
+                spark_rank_parts: cuteafd_loader_placement::serving_capacity::spark_memory::serving_parts_for(6),
+                spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes_for(6),
                 host_cache_placement: HostCachePlacementMode::Auto,
                 engram_placement: EngramPlacementMode::Auto,
                 onboard: Some(OnboardSetting::Auto),
@@ -5896,8 +5890,8 @@ mod admission_tests {
 
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let mut a = args(dir.path());
         a.rtx_gpus = 1;
         a.peers = (1..=4)
@@ -6064,10 +6058,11 @@ mod admission_tests {
             REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_STRIPE_BYTES,
         };
         use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
-        use cuteafd_loader::placement::OnboardSetting;
-        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
-        use cuteafd_loader::plan::layout::LayoutOptions;
-        use cuteafd_loader::plan::{plan as run_plan, ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader::plan::plan as run_plan;
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -6124,7 +6119,7 @@ mod admission_tests {
         cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
         let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
-        let rtx_total = usize::try_from(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)?;
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
         let expected_dmabuf_pad =
             crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::max_dmabuf_pad_per_gpu()?;
         assert!(expected_dmabuf_pad > 0);
@@ -6256,7 +6251,7 @@ mod admission_tests {
             assert_eq!(planned_hc.resolved, ResolvedHostCachePlacement::Local);
             assert!(!planned_hc.pending_live_commit);
             assert_eq!(planned_hc.status, "local");
-            let rendered = cuteafd_loader::plan::render(&report);
+            let rendered = cuteafd_loader_plan::plan::render(&report);
             assert!(rendered.contains("host cache local (requested auto;"), "{rendered}");
             assert!(
                 report.unqualified_work_warnings.iter().all(|w| w.area != "host_cache_placement"),
@@ -6549,7 +6544,7 @@ mod admission_tests {
                     }),
                 "PlanReport GPU0 must charge 42-slot host-off target snapshot arenas on auto -> Spark"
             );
-            let rendered = cuteafd_loader::plan::render(&report);
+            let rendered = cuteafd_loader_plan::plan::render(&report);
             assert!(
                 rendered.contains("host cache spark (pending live commit) (requested auto;"),
                 "{rendered}"
@@ -6900,7 +6895,7 @@ mod admission_tests {
         };
         use cuteafd_ffi::CuteafdDeviceBuffer;
         use cuteafd_hostcache::copy::{DeviceRange, StubCopyEngine};
-        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
         use cuteafd_transport::remote_arena::control::test_fabric::{
             LoopbackSparkControlServer, MockControlFabric,
         };
@@ -6933,7 +6928,7 @@ mod admission_tests {
         let dir = tempfile::tempdir()?;
         cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
-        let rtx_total = usize::try_from(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)?;
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
         let memory_2rtx = [(80usize << 30, rtx_total), (80usize << 30, rtx_total)];
         let spacious_policy = cuteafd_core::memory_policy::MemoryPolicy {
             spark_cap: Some(120u64 << 30),
@@ -6946,7 +6941,7 @@ mod admission_tests {
                 .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
                 .collect();
             a.rtx_gpus = 2;
-            a.dspark = false;
+            a.dspark = true;
             a.prefill_batch_tokens = 2048;
             a.prefill_waves = 2;
             a.decode_lanes = Some(2);
@@ -7005,10 +7000,16 @@ mod admission_tests {
             read_landing_region: 1,
             write_source_region: 1,
         };
-        let layout = super::super::prefix::layout(64, false);
+        let layout = super::super::prefix::layout(64, true);
+        assert_eq!(
+            layout.mark_bytes, 2_922_816,
+            "standard V4.1 dSpark mark must include backbone + 3 drafter rings (~2.9 MB)"
+        );
         let base_target_marks = families::deepseek_v41::resident::prefix_arena_bytes(2, false, 2)?[0];
         let host_off_target_marks =
             families::deepseek_v41::resident::prefix_arena_bytes(42, false, 2)?[0];
+        let base_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(2)?;
+        let host_off_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(42)?;
         let base_mark_owner = [Demand::new(
             0,
             Category::Prefix,
@@ -7016,6 +7017,18 @@ mod admission_tests {
             base_target_marks,
             Basis::Formula,
         )];
+        let base_tp2_load_phase = 4u64 << 30;
+        let base_startup = [Demand::new(
+            0,
+            Category::Staging,
+            "dSpark TP2 load phase",
+            base_tp2_load_phase,
+            Basis::Exact,
+        )];
+        let base_draft = families::deepseek_v41::DraftInventory {
+            marks: base_draft_marks,
+            ..Default::default()
+        };
 
         spacious_policy.scoped(|| -> Result<()> {
             let quota_32g = 32u64 << 30;
@@ -7037,8 +7050,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (48u64 << 30, 26u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7053,6 +7066,38 @@ mod admission_tests {
                     item.group == "target snapshot arenas" && item.bytes == host_off_target_marks
                 }),
                 "auto -> Spark admission must upgrade GPU0 target snapshot arenas to 42 host-off slots"
+            );
+            assert!(
+                admitted_off_fb.placement.items[1].iter().any(|item| {
+                    item.group == "dSpark marks" && item.bytes == host_off_draft_marks
+                }),
+                "auto -> Spark admission with dSpark must upgrade GPU1 dSpark marks to 42 host-off slots"
+            );
+            let gpu0 = cuteafd_loader_placement::placement::planner::Location::coordinator(0);
+            let load_phase = cuteafd_loader_placement::placement::planner::Phase::Load;
+            let gpu0_load_base_auto: u64 = admitted_off_fb
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == gpu0 && a.lifetime.first == load_phase)
+                .map(|a| a.bytes)
+                .sum();
+            let tp2_load_delta_auto = admitted_off_fb
+                .solved
+                .facts
+                .sequential
+                .iter()
+                .flat_map(|s| &s.members)
+                .find(|m| m.location == gpu0 && m.group == "dSpark TP2 load phase")
+                .map(|m| m.bytes)
+                .expect("auto -> Spark admission must keep GPU0 dSpark TP2 load phase sequential peak");
+            assert_eq!(
+                tp2_load_delta_auto,
+                base_tp2_load_phase
+                    - base_target_marks
+                    - admitted_off_fb.dmabuf_kv_pad_bytes[0] as u64,
+                "auto -> Spark admission with dSpark must upgrade TP2 load-phase coexistence by delta_target so staging headroom is not shrunk"
             );
             let outcome_1 = HostTier::build_spark_outcome_with_probe_and_driver(
                 &ok_probes,
@@ -7140,8 +7185,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (48u64 << 30, 26u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7194,8 +7239,8 @@ mod admission_tests {
                 0,
                 &base_mark_owner,
                 &[],
-                &[],
-                None,
+                &base_startup,
+                Some(&base_draft),
                 &[],
                 (192u64 << 30, 184u64 << 30),
                 SparkEngramCommitSelection::Policy,
@@ -7209,6 +7254,42 @@ mod admission_tests {
                     item.group == "target snapshot arenas" && item.bytes == base_target_marks
                 }),
                 "explicit spark must not pay host-off mark arena overhead"
+            );
+            assert!(
+                admitted_explicit.placement.items[1].iter().any(|item| {
+                    item.group == "dSpark marks" && item.bytes == base_draft_marks
+                }),
+                "explicit spark with dSpark must keep 2-slot GPU1 dSpark staging marks"
+            );
+            let gpu0_load_base_explicit: u64 = admitted_explicit
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == gpu0 && a.lifetime.first == load_phase)
+                .map(|a| a.bytes)
+                .sum();
+            let tp2_load_delta_explicit = admitted_explicit
+                .solved
+                .facts
+                .sequential
+                .iter()
+                .flat_map(|s| &s.members)
+                .find(|m| m.location == gpu0 && m.group == "dSpark TP2 load phase")
+                .map(|m| m.bytes)
+                .expect("explicit spark admission must keep GPU0 dSpark TP2 load phase sequential peak");
+            assert_eq!(
+                tp2_load_delta_explicit,
+                base_tp2_load_phase
+                    - base_target_marks
+                    - admitted_explicit.dmabuf_kv_pad_bytes[0] as u64,
+                "explicit spark must keep base GPU0 dSpark TP2 load phase"
+            );
+            assert_eq!(
+                (gpu0_load_base_auto + tp2_load_delta_auto)
+                    - (gpu0_load_base_explicit + tp2_load_delta_explicit),
+                host_off_target_marks - base_target_marks,
+                "auto -> Spark GPU0 Load coexistence peak must exceed explicit spark by exact target mark delta"
             );
             for (label, probes) in [("pre-spark-setup", &bad_probes), ("spark-refuse", &ok_probes)] {
                 let outcome = HostTier::build_spark_outcome_with_probe_and_driver(
@@ -7285,6 +7366,225 @@ mod admission_tests {
         drop(s1_refuse);
         Ok(())
     }
+
+    /// Review #3053 Nits 1 & 2: Tiny `PREFIX_CACHE_MARK_MIB` budgets (`<= 5` MiB, e.g. `0`, `1`,
+    /// `4`, `5` MiB with standard `dspark = true` ~2.9 MB/mark) under `HOST_CACHE_PLACEMENT=auto`
+    /// promoting to `Spark` (and on live fallback to `Off`) MUST clamp to at least 2 staging slots
+    /// (never 0 or 1), keeping daemon admission, offline `cuteafd plan`, runtime
+    /// `Arenas::slots_for_decision`, and `scheduler::prefix_config_for` 100% identical across
+    /// every budget value.
+    #[test]
+    fn v41_auto_spark_tiny_prefix_mark_budget_clamps_to_two_staging_slots_with_dspark() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        use cuteafd_core::memory_layout::{Basis, Category};
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, ResolvedHostCachePlacement,
+        };
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader::plan::plan as run_plan;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
+        let memory_2rtx = [(80usize << 30, rtx_total), (80usize << 30, rtx_total)];
+        let host_overflow = (48u64 << 30, 26u64 << 30);
+        let quota_32g = 32u64 << 30;
+        let spacious_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(120u64 << 30),
+            ..Default::default()
+        };
+
+        assert_eq!(super::super::prefix::mark_bytes(true), 2_922_816);
+
+        spacious_policy.scoped(|| -> Result<()> {
+            for (mark_mib, expected_slots) in [
+                (0usize, 2usize),
+                (1, 2),
+                (4, 2),
+                (5, 2),
+                (6, 2),
+                (9, 3),
+                (2048, 42),
+            ] {
+                let mut a = args(dir.path());
+                a.peers = (1..=6)
+                    .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                    .collect();
+                a.rtx_gpus = 2;
+                a.dspark = true;
+                a.prefill_batch_tokens = 2048;
+                a.prefill_waves = 2;
+                a.decode_lanes = Some(2);
+                a.decode_rows = DecodeRowsSetting::explicit(64);
+                a.max_context_tokens = 262_144;
+                a.concurrency = 16;
+                a.rtx_expert_layers = LocalLayers::Count(0);
+                a.prefix.prefix_cache_entries = 20;
+                a.prefix.prefix_cache_mark_mib = mark_mib;
+                a.prefix.host_cache_bytes = HostBudget::Bytes(quota_32g);
+                a.prefix.host_cache_placement = HostCachePlacementArg::Auto;
+                a.engram_placement = EngramPlacementArg::Auto;
+
+                let base_slots = super::super::prefix::Arenas::slots_for(&a) as u64;
+                assert_eq!(base_slots, 2, "mark_mib={mark_mib}: host-enabled base slots must be 2");
+                let base_target_marks =
+                    families::deepseek_v41::resident::prefix_arena_bytes(base_slots, false, 2)?[0];
+                let base_draft_marks =
+                    families::deepseek_v41::resident::draft_prefix_arena_bytes(base_slots)?;
+                let expected_target_marks = families::deepseek_v41::resident::prefix_arena_bytes(
+                    expected_slots as u64,
+                    false,
+                    2,
+                )?[0];
+                let expected_draft_marks = families::deepseek_v41::resident::draft_prefix_arena_bytes(
+                    expected_slots as u64,
+                )?;
+                let base_mark_owner = [Demand::new(
+                    0,
+                    Category::Prefix,
+                    "target snapshot arenas",
+                    base_target_marks,
+                    Basis::Formula,
+                )];
+                let base_draft = families::deepseek_v41::DraftInventory {
+                    marks: base_draft_marks,
+                    ..Default::default()
+                };
+
+                // 1. Daemon admission + runtime slot rule + PrefixConfig (before & after live Off fallback).
+                let mut admitted = resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &a,
+                    &memory_2rtx,
+                    no_experts(),
+                    0,
+                    &[0, 0],
+                    0,
+                    &base_mark_owner,
+                    &[],
+                    &[],
+                    Some(&base_draft),
+                    &[],
+                    host_overflow,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )?;
+                assert_eq!(
+                    admitted.host_cache_decision.resolved,
+                    ResolvedHostCachePlacement::Spark,
+                    "mark_mib={mark_mib}"
+                );
+                assert_eq!(
+                    admitted.prefix_mark_slots, expected_slots,
+                    "mark_mib={mark_mib}: admitted prefix_mark_slots must be >= 2 and match expected"
+                );
+                assert_eq!(
+                    super::super::prefix::Arenas::slots_for_decision(&a, &admitted.host_cache_decision),
+                    expected_slots,
+                    "mark_mib={mark_mib}: runtime Arenas::slots_for_decision must match admission"
+                );
+                assert!(
+                    admitted.placement.items[0].iter().any(|item| {
+                        item.group == "target snapshot arenas" && item.bytes == expected_target_marks
+                    }),
+                    "mark_mib={mark_mib}: daemon GPU0 target snapshot arenas must charge {expected_slots} slots"
+                );
+                assert!(
+                    admitted.placement.items[1].iter().any(|item| {
+                        item.group == "dSpark marks" && item.bytes == expected_draft_marks
+                    }),
+                    "mark_mib={mark_mib}: daemon GPU1 dSpark marks must charge {expected_slots} slots"
+                );
+                let cfg_spark = super::super::scheduler::prefix_config_for(
+                    &a,
+                    &admitted,
+                    admitted.prefix_mark_slots,
+                )?;
+                assert_eq!(cfg_spark.mark_slots, expected_slots);
+
+                admitted.apply_host_cache_auto_fallback("simulated Spark KV decline")?;
+                assert_eq!(
+                    admitted.host_cache_decision.resolved,
+                    ResolvedHostCachePlacement::Off
+                );
+                assert_eq!(
+                    super::super::prefix::Arenas::slots_for_decision(&a, &admitted.host_cache_decision),
+                    expected_slots,
+                    "mark_mib={mark_mib}: live Off fallback must keep identical mark_slots"
+                );
+                let cfg_off = super::super::scheduler::prefix_config_for(
+                    &a,
+                    &admitted,
+                    admitted.prefix_mark_slots,
+                )?;
+                assert_eq!(cfg_off.mark_slots, expected_slots);
+
+                // 2. Offline `cuteafd plan` parity with `native_mtp_layers = 3` (dSpark on).
+                let plan_opts = PlanOptions {
+                    vision: MediaMode::Off,
+                    audio: MediaMode::Off,
+                    placement: ExpertPlacement::from_spark_ranks(6),
+                    coordinator_gpu_budget_bytes: rtx_total as u64,
+                    inventory_host_memory: Some(host_overflow),
+                    layout: Some(LayoutOptions {
+                        host_memory: Some(host_overflow),
+                        rtx_bytes: vec![rtx_total as u64; 2],
+                        spark_rank_parts: vec![(120u64 << 30, 0); 6],
+                        spark_rank_bytes: vec![120u64 << 30; 6],
+                        host_cache_bytes: Some(quota_32g),
+                        host_cache_placement: HostCachePlacementMode::Auto,
+                        engram_placement: EngramPlacementMode::Auto,
+                        onboard: Some(OnboardSetting::Layers(0)),
+                        prefill_rows: 2048,
+                        prefill_waves: 2,
+                        prefill_lanes: 2,
+                        decode_lanes: 2,
+                        decode_rows: 64,
+                        context_tokens: 262_144,
+                        concurrency: 16,
+                        mimo_prefix_entries: 20,
+                        mimo_prefix_mark_bytes: (mark_mib as u64) << 20,
+                        expert_usage: true,
+                        native_mtp_layers: 3,
+                        physical_sms: Some(188),
+                        workspace_manifest: Some(manifest.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let report = run_plan(dir.path(), &plan_opts)?;
+                assert!(report.fits, "mark_mib={mark_mib}: {}", cuteafd_loader_plan::plan::render(&report));
+                assert_eq!(
+                    report.host_cache_placement.as_ref().map(|p| p.resolved),
+                    Some(ResolvedHostCachePlacement::Spark),
+                    "mark_mib={mark_mib}"
+                );
+                let mem = report.memory_layout.as_ref().context("PlanReport memory_layout")?;
+                assert!(
+                    mem.devices[0].items.iter().any(|item| {
+                        item.group == "target snapshot arenas" && item.bytes == expected_target_marks
+                    }),
+                    "mark_mib={mark_mib}: PlanReport GPU0 target snapshot arenas must charge {expected_slots} slots"
+                );
+                assert!(
+                    mem.devices[1].items.iter().any(|item| {
+                        item.group == "dSpark marks" && item.bytes == expected_draft_marks
+                    }),
+                    "mark_mib={mark_mib}: PlanReport GPU1 dSpark marks must charge {expected_slots} slots"
+                );
+            }
+            Ok(())
+        })?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -7299,10 +7599,10 @@ mod plan_runtime_breakdown {
         let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
         // SAFETY: trusted native library; only plan metadata is read.
         let lib = unsafe { cuteafd_ffi::NativeLibrary::load(&path)? };
-        let manifest = super::families::deepseek_v41::owners::native_manifest(&path, "V41_FP8_AOT.json")?;
-        let programs = super::families::deepseek_v41::owners::NativePrograms::new(&manifest, 188)?;
+        let manifest = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::native_manifest(&path, "V41_FP8_AOT.json")?;
+        let programs = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::NativePrograms::new(&manifest, 188)?;
         let rows = cuteafd_core::V41_VERIFY_ROWS as u32;
-        let plan = programs.decode_lanes(rows as u64, 1, 1, super::families::deepseek_v41::resident::Fp8Head::Off, true)?;
+        let plan = programs.decode_lanes(rows as u64, 1, 1, cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head::Off, true)?;
         for d in plan.iter().filter(|d| d.group.starts_with("lane 0 ")) { eprintln!("PLAN {} {}", d.group, d.bytes); }
         let r = rows as usize;
         let lane: usize = v41_backbone_lane::BackboneLane::workspace_bytes(&lib, rows)?.into_iter().sum();

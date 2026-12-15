@@ -25,22 +25,9 @@ use cuteafd_bench::{
 };
 use cuteafd_core::{ExpertGeometry, GqaKvFormat, KvPrecision};
 use cuteafd_engine::prefix::{After, SnapshotKind};
-use cuteafd_loader::{
-    families::ergo::{
-        ErgoConfig,
-        cache::{ErgoCacheLayout, ErgoKvFormats},
-        core::CoreInventory,
-        weight_layout::{self, GlobalLayout},
-    },
-    placement::{OnboardSetting, families::ergo as fit, planner::EmbeddingHome},
-    plan::{
-        Family, PlanInput,
-        checkpoint::{Checkpoint, CheckpointView},
-        decode_rows::DecodeRowsSetting,
-        families::ergo::ERGO,
-    },
-    serving_capacity::prefill_waves::{PrefillOverrides, PrefillPlan, prefill_shape},
-};
+use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::cache::ErgoKvFormats, families::ergo::core::CoreInventory, families::ergo::weight_layout, families::ergo::weight_layout::GlobalLayout, placement::families::ergo as fit, plan::families::ergo::ERGO};
+use cuteafd_loader_placement::{placement::OnboardSetting, placement::planner::EmbeddingHome, plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan, serving_capacity::prefill_waves::prefill_shape};
+use cuteafd_loader_plan::{plan::Family, plan::PlanInput, plan::decode_rows::DecodeRowsSetting};
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -282,7 +269,7 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
         .map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
-    let input = PlanInput::open_view(&view)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_ergo::FAMILIES)?;
     let checkpoint = input.checkpoint();
     let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
     cfg.release_geometry()?;
@@ -314,7 +301,7 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
         let mut per_layer = Vec::with_capacity(cfg.layers);
         for layer in 0..cfg.layers {
             per_layer.push(
-                cuteafd_loader::families::ergo::weight_layout::LayerLayout::ranks(
+                cuteafd_loader_ergo::families::ergo::weight_layout::LayerLayout::ranks(
                     &cfg, layer, gpus, &core,
                 )?[rank]
                     .clone(),
@@ -989,7 +976,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
 
-    let input = PlanInput::open_view(&view)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_ergo::FAMILIES)?;
     let cfg = ErgoConfig::from_hf(&input.checkpoint().config)?;
     cfg.release_geometry()?;
     let golden_dir = args
@@ -1126,11 +1113,11 @@ mod tests {
         for is_mc in [false, true] {
             let dir = tempfile::tempdir()?;
             if is_mc {
-                cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir.path());
+                cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot(dir.path());
             } else {
-                cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+                cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
             }
-            let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(dir.path());
+            let manifest = cuteafd_loader_placement::plan::testing::write_ergo_installed_inventory(dir.path());
             let args = Cmd::try_parse_from([
                 "ergo-golden",
                 "--snapshot",

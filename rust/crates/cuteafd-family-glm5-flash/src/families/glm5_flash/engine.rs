@@ -60,10 +60,10 @@ use crate::shared::token_io::{DeviceLogits, TokenEmbedding, TokenSelector};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
-use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-use cuteafd_loader::serving_capacity::{glmf_lane_bytes, glmf_core_step_scratch, GlmfCoreScratch, glmf_step_workspaces, glmf_table_pages,
-    glmf_temporary_bytes, GlmfKdaState, GlmfScratchOptions, GlmfStepShape};
+use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
+use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+use cuteafd_loader_glm5_flash::{serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
+use cuteafd_loader_placement::family_options::GlmfKdaState;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
@@ -104,7 +104,7 @@ mod layers;
 mod local_graph;
 #[path = "engine/units.rs"]
 mod units;
-pub use cuteafd_loader::placement::families::glm5_flash::GlmfAttention;
+pub use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfAttention;
 
 const HC: usize = 4;
 
@@ -174,7 +174,7 @@ const SPARSE_MLA_HEAD_BLOCKS: usize = 4;
 /// sparse MLA plans its 128-row bucket at one split (`full_launch_splits=1` at export; at 188 SMs
 /// the planner's own plan), so an object exported on either card keeps 4 CTAs a row.
 pub fn verify_budget(decode_rows: usize, sms: usize) -> usize {
-    cuteafd_loader::serving_capacity::glmf_graphs::verify_budget(decode_rows, sms)
+    cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::verify_budget(decode_rows, sms)
 }
 
 /// Hands the rows an even share of `verify_rows` leaves over to the first sequences, one each.
@@ -313,10 +313,10 @@ fn collect_layer_live_decode_requirements(
     }
     for (name, weight) in &layer.attention_native {
         if weight.layout.fp8 {
-            let prefix = cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
+            let prefix = cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
             let cap_rows = if cap == "m128" { 128 } else { 64 };
             required.insert(format!("{}_live",
-                cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
+                cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
         } else if name.starts_with("mlp.") {
             // `core_linear` routes non-FP8 native weights through `DraftProjections::launch`,
             // which has no *_live dispatcher (`ensure!(active_live_rows.is_null())`).
@@ -420,7 +420,7 @@ pub enum IndexCache {
     Compact,
 }
 
-impl From<IndexCache> for cuteafd_loader::serving_capacity::GlmfIndexCache {
+impl From<IndexCache> for cuteafd_loader_placement::serving_capacity::GlmfIndexCache {
     fn from(cache: IndexCache) -> Self {
         match cache {
             IndexCache::Keys => Self::Keys,
@@ -602,7 +602,7 @@ impl LocalExperts<'_> {
 pub struct LocalExl3<'a> {
     pub library: &'a NativeLibrary,
     pub native_lib: std::path::PathBuf,
-    pub catalog: &'a cuteafd_loader::OfficialV41Catalog,
+    pub catalog: &'a cuteafd_loader_placement::OfficialV41Catalog,
     pub resident: RefCell<Option<(Vec<usize>, crate::shared::experts::exl3::local::LocalExperts<'a>)>>,
     pub window: usize,
     /// Exact admitted backbone IDs; lazy windows never load a gap or another backend's layer.
@@ -1025,7 +1025,7 @@ pub fn output_shard_reserve(lanes: usize, prefill_rows: usize, hidden: usize) ->
 /// lanes run on one stream and use the temporaries only inside one unit's attention call (the
 /// lane's x, delta, shared-expert, route and wire rows carry everything across its expert
 /// exchange), so a GPU's lanes share one set of temporaries; decode keeps its own, since its
-/// graphs hold its pointers. Sizes: `cuteafd_loader::serving_capacity::glmf_lane_bytes`.
+/// graphs hold its pointers. Sizes: `cuteafd_loader_glm5_flash::serving_capacity::glmf_lane_bytes`.
 struct Workspace<'a> {
     core: Option<core::Slot<'a>>,
     native: Option<native::Slot<'a>>,
@@ -1067,7 +1067,7 @@ struct Workspace<'a> {
 }
 
 /// The temporaries of one attention call: produced and consumed inside it, on the one stream
-/// that orders every lane's programs. Sizes: `cuteafd_loader::serving_capacity::glmf_temporary_bytes`.
+/// that orders every lane's programs. Sizes: `cuteafd_loader_glm5_flash::serving_capacity::glmf_temporary_bytes`.
 struct Temporaries<'a> {
     rows: usize,
     query: Dev<'a>,
@@ -1123,7 +1123,7 @@ impl Workspace<'_> {
 }
 
 /// What a GPU's step workspaces depend on: the engine's configuration and where its experts run.
-/// Every buffer's size comes from `cuteafd_loader::serving_capacity::glmf_*`, the arithmetic the
+/// Every buffer's size comes from `cuteafd_loader_placement::serving_capacity::glmf_*`, the arithmetic the
 /// planner charges.
 pub struct StepPlan<'p, 'a> {
     library: &'a NativeLibrary,
@@ -1361,6 +1361,9 @@ impl<'a> StepPlan<'_, 'a> {
             }).transpose()?,
             sum: bytes.sum.map(|b| alloc(b)).transpose()?,
             streams: [alloc(bytes.streams)?, alloc(bytes.streams)?],
+            // Between larger planes, never at the arena's end: the Sparks' sessions register the
+            // host pages that hold this plane, and those must lie inside the allocation.
+            wire: alloc(bytes.wire)?,
             post: alloc(bytes.post)?,
             comb: alloc(bytes.comb)?,
             x: alloc(bytes.x)?,
@@ -1380,7 +1383,6 @@ impl<'a> StepPlan<'_, 'a> {
             router_logits: alloc(bytes.router_logits)?,
             route_ids: alloc(bytes.route_ids)?,
             route_weights: alloc(bytes.route_weights)?,
-            wire: alloc(bytes.wire)?,
             step_header: bytes.step_header.map(|b| alloc(b)).transpose()?,
             temps,
         })
@@ -1554,7 +1556,7 @@ impl<'a> Caches<'a> {
         let index_tails = compact_index_extents(index_cache, mla_layers, slots, decode_rows)
             .map(|(tails, replay)| -> Result<_> { Ok((zeroed(tails, Tag::kv("glmf/index-tails"))?,
                 zeroed(replay, Tag::workspace("glmf/index-replay"))?)) }).transpose()?;
-        let mark_geometry = cuteafd_loader::serving_capacity::RankCacheGeometry {
+        let mark_geometry = cuteafd_loader_placement::serving_capacity::RankCacheGeometry {
             persistent_unit_bytes: (mla_layers * (cfg.records_bytes(UNIT_ROWS) + UNIT_ROWS * if keys { KEY_BYTES } else { 0 }
                 + PAGE_ROWS * 132)) as u64,
             retained_mark_bytes: kda_layers.checked_mul(state + conv).context("KDA mark size overflow")? as u64,
@@ -1628,7 +1630,7 @@ fn output_rows(rows: usize, rank: usize) -> (usize, usize) {
 pub struct GlmfEngine<'a> {
     core: Vec<Option<core::Rank<'a>>>,
     native: Vec<native::Rank<'a>>,
-    core_admission: Option<cuteafd_loader::families::glm5_flash::core_admission::CoreCharges>,
+    core_admission: Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>,
     core_head: Option<crate::shared::dense_trellis::CoreHead<'a>>,
     draft_core_head: Option<crate::shared::dense_trellis::CoreHead<'a>>,
     /// The same admitted homes used to allocate early workspaces; validated against installed backends.
@@ -1749,7 +1751,7 @@ pub struct GlmfEngine<'a> {
     pub fp8_prefill: Fp8Prefill,
     /// FITQ dense core prefill precision (`FITQ_PREFILL`, #491); set from the launch
     /// arguments before [`Self::bind_core`]. Decode and verify always run exact.
-    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     pub kda_fp32_partials: bool,
     pub kda_output_shard: bool,
     pub kda_prefill_expanded: bool,
@@ -1901,11 +1903,11 @@ pub fn spark_session_shape(cfg: &GlmNextConfig, rows: usize, bf16: bool) -> Resu
     Ok(shape)
 }
 
-fn validate_attention_shares(plan: &cuteafd_loader::placement::LayerExecutionPlan,
+fn validate_attention_shares(plan: &cuteafd_loader_placement::placement::LayerExecutionPlan,
     shares: impl ExactSizeIterator<Item = crate::shared::placement::layers::AttentionShare>,
     rank: usize, ranks: usize) -> Result<()> {
     use crate::shared::placement::layers::AttentionShare;
-    use cuteafd_loader::placement::{FfnMode, LayerMode};
+    use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
     ensure!(ranks == 1 || !plan.modes().iter().any(|mode|
         matches!(mode, LayerMode::Whole { ffn: FfnMode::Owner, .. })),
         "GLM Flash two-rank layers retain split FFNs");
@@ -1937,7 +1939,7 @@ impl<'a> GlmfEngine<'a> {
         stream_owner: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize, prefill_waves: usize, prefill_span_rows: usize, pages: usize,
         slots: usize, embedding: TokenEmbedding<'a>, index_cache: IndexCache, kda_state: KdaState, decode_rows: usize,
         records: Option<PrefillScratch<'a>>, context_mode: Option<GlmfAttention>, pool_marks: bool,
-        execution: &cuteafd_loader::placement::LayerExecutionPlan, step_experts: StepExperts) -> Result<Self> {
+        execution: &cuteafd_loader_placement::placement::LayerExecutionPlan, step_experts: StepExperts) -> Result<Self> {
         let stream = stream_owner.raw;
         // Sizes follow the configuration's record, so the loaded programs must be that record's own.
         check_record(cfg.kv_cache, programs.mla_record())?;
@@ -2015,7 +2017,7 @@ impl<'a> GlmfEngine<'a> {
             selection_dump: None,
             spark_bf16: false,
             ops: std::env::var("CUTEAFD_GLMF_PROFILE_OPS").is_ok_and(|v| v == "1").then(RefCell::default),
-            fp8_prefill: Fp8Prefill::default(), fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy::Exact,
+            fp8_prefill: Fp8Prefill::default(), fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
             kda_fp32_partials: false,
             kda_output_shard: false, mark_slots: 0,
             kda_prefill_expanded: false, kda_state, l2: None, target_head: TargetHeadRoute::Tensor, embedding,
@@ -2055,7 +2057,7 @@ impl<'a> GlmfEngine<'a> {
     /// attaches with; a zero reserve on every rank runs decode eagerly, so `on` fails closed.
     /// Returns whether bucketed decode graphs are active.
     pub fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets,
-        reserve: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<bool> {
+        reserve: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> Result<bool> {
         self.decode_graph_buckets = mode;
         let effective = match mode {
             DecodeGraphBuckets::Auto if !Self::buckets_qualified_for(self.ranks(), self.decode_rows) => {
@@ -2209,7 +2211,7 @@ impl<'a> GlmfEngine<'a> {
 
     /// Attach the admitted rank-local sites before any first-use capture. No
     /// observed shape used at least half the cycles of a band, so none pin.
-    pub fn configure_graph_cache(&self, graphs: &cuteafd_loader::placement::families::glm5_flash::admission::GlmfGraphs)
+    pub fn configure_graph_cache(&self, graphs: &cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::GlmfGraphs)
         -> Result<()> {
         use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
         if !self.use_graphs || self.layer_execution.is_some() { return Ok(()); }
@@ -2482,10 +2484,10 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Freeze installed expert coverage against admission before any graph or step.
-    pub fn bind_expert_homes(&mut self, placement: &cuteafd_loader::placement::Placement,
+    pub fn bind_expert_homes(&mut self, placement: &cuteafd_loader_placement::placement::Placement,
         spark_layers: &[usize], skip: bool) -> Result<()> {
         use crate::shared::placement::layers::{BackendLayers, ExpertRouting};
-        use cuteafd_loader::placement::ExpertHome;
+        use cuteafd_loader_placement::placement::ExpertHome;
         ensure!(self.expert_routing.is_none(), "expert homes already bound");
         let dense: Vec<_> = self.weights.layers.iter().map(|layer| layer.dense).collect();
         let routes = if skip {
@@ -2518,7 +2520,7 @@ impl<'a> GlmfEngine<'a> {
 
     /// Validate allocated attention state, not just requested owners, before
     /// any capture. Prefix snapshots enumerate these same cache allocations.
-    pub fn validate_attention_homes(&self, plan: &cuteafd_loader::placement::LayerExecutionPlan) -> Result<()> {
+    pub fn validate_attention_homes(&self, plan: &cuteafd_loader_placement::placement::LayerExecutionPlan) -> Result<()> {
         use crate::shared::placement::layers::AttentionShare;
         ensure!(plan.modes().len() == self.weights.layers.len(), "attention binding layer count differs from admission");
         ensure!(plan.spec().lanes == self.prefill_waves as u64,
@@ -2526,8 +2528,8 @@ impl<'a> GlmfEngine<'a> {
         let ranks: Vec<_> = std::iter::once((&self.weights.layers, &self.caches))
             .chain(self.peer.iter().map(|peer| (&peer.layers, &peer.caches))).collect();
         if ranks.len() == 2 && plan.modes().iter().any(|mode|
-            matches!(mode, cuteafd_loader::placement::LayerMode::Whole { .. })) {
-            cuteafd_loader::placement::validate_layer_pipeline_lanes(plan.spec().lanes, self.prefill_waves)?;
+            matches!(mode, cuteafd_loader_placement::placement::LayerMode::Whole { .. })) {
+            cuteafd_loader_placement::placement::validate_layer_pipeline_lanes(plan.spec().lanes, self.prefill_waves)?;
         }
         for (index, &mode) in plan.modes().iter().enumerate() {
             let shares = AttentionShare::bind(mode, ranks.len())?;
@@ -2601,7 +2603,7 @@ impl<'a> GlmfEngine<'a> {
 
     fn routed_experts(&self, layer: usize) -> Option<&Experts<'a>> {
         use crate::shared::placement::layers::ExpertRoute;
-        use cuteafd_loader::placement::ExpertHome;
+        use cuteafd_loader_placement::placement::ExpertHome;
         match self.expert_routing.as_ref()?.route(layer)? {
             ExpertRoute::Backend(ExpertHome::RtxWhole { gpu: 0 }) => self.local.as_ref().map(|(_, e)| e),
             ExpertRoute::Backend(ExpertHome::Spark) | ExpertRoute::Skipped => self.experts.as_ref(),
@@ -2616,7 +2618,7 @@ impl<'a> GlmfEngine<'a> {
     fn tp2_layer(&self, layer: usize) -> bool {
         use crate::shared::placement::layers::ExpertRoute;
         self.expert_routing.as_ref().and_then(|routes| routes.route(layer))
-            == Some(ExpertRoute::Backend(cuteafd_loader::placement::ExpertHome::RtxTp2))
+            == Some(ExpertRoute::Backend(cuteafd_loader_placement::placement::ExpertHome::RtxTp2))
     }
 
     fn record_exchange(&self, rank: usize, name: &'static str, slot: usize, push: bool) {
@@ -2946,7 +2948,7 @@ impl<'a> GlmfEngine<'a> {
     /// layer's rank-1 share, see `GlmfLoader::model`). Loads the programs there, allocates its
     /// caches and the exchange (four slots per prefill lane, six with the KDA output shard).
     pub fn attach_peer(&mut self, device: i32, stream_owner: Rc<crate::shared::memory::device::Stream<'a>>, layers: Vec<GlmfLayer<'a>>,
-        execution: &cuteafd_loader::placement::LayerExecutionPlan) -> Result<()> {
+        execution: &cuteafd_loader_placement::placement::LayerExecutionPlan) -> Result<()> {
         let stream = stream_owner.raw;
         ensure!(layers.len() == self.weights.layers.len() && layers.iter().chain(&self.weights.layers).all(|l| l.split),
             "attach_peer needs the head-split shares of every loaded layer");
@@ -2957,10 +2959,10 @@ impl<'a> GlmfEngine<'a> {
             RankDevice { device, stream }], if self.kda_output_shard { 6 } else { 4 } * self.prefill_waves,
             rows * self.cfg.hidden * (self.partial_bytes()
                 + if self.weights.layers.iter().chain(&layers).flat_map(|l| l.core.values())
-                    .any(|w| w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)
+                    .any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
                     || self.weights.layers.iter().chain(&layers).any(|layer|
                         layer.attention_native.values().any(|w| w.layout.ranks > 1
-                            && w.layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input)) { 2 } else { 0 }),
+                            && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) { 2 } else { 0 }),
             decode_peer_bytes(self.decode_rows, self.cfg.hidden))?;
         exchange.trace_identity("glmf-target-main");
         // Compact state belongs only to whole MLA owners, or to both context halves.
@@ -5042,7 +5044,7 @@ impl<'a> GlmfEngine<'a> {
     fn mla_on(&self, rank: usize, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, rows: Scalar, cap: &str,
         tables: &StepTables, trace: Option<&std::path::Path>) -> Result<()> {
         if self.context.is_some() && self.layer_execution.as_ref().is_none_or(|execution|
-            execution.plan.mode(index).is_ok_and(|mode| mode == cuteafd_loader::placement::LayerMode::ContextSplit)) {
+            execution.plan.mode(index).is_ok_and(|mode| mode == cuteafd_loader_placement::placement::LayerMode::ContextSplit)) {
             if tables.decode {
                 return self.context_decode_attention(rank, w, index, layer, rows, cap, tables);
             }
@@ -5516,7 +5518,8 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Layer `index`'s wave on the link's exchange: routes and wire rows copy
-    /// into the wave slot's pinned staging on the stream, then the shared
+    /// into the wave slot's pinned staging on the stream (FP8 prefill rows stay
+    /// in the lane's `wire` plane and are sent from there), then the shared
     /// expert (`shared`) queues behind them and runs while the worker posts
     /// and the ranks compute. This thread never waits for the GPU. Complete
     /// with [`Self::spark_land`].
@@ -5544,21 +5547,35 @@ impl<'a> GlmfEngine<'a> {
         let ids = crate::shared::prefix::view(w.route_ids.buffer, route_offset, route_bytes)?;
         let weights = crate::shared::prefix::view(w.route_weights.buffer, route_offset, route_bytes)?;
         let wire = crate::shared::prefix::view(if bf16 { w.x.buffer } else { w.wire.buffer }, wire_offset, wire_bytes)?;
+        let payload = exchange.compact_payload(t);
+        let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
+            let mut request = spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)?;
+            if let Some(origins) = origins { origins.apply(&mut request)?; }
+            if audit {
+                let counts = audit_route_counts(&request.routes);
+                tracing::info!(layer = index, rows = t, distinct = counts.len(),
+                    max_routes = counts.values().max().copied().unwrap_or(0),
+                    histogram = %serde_json::to_string(&counts)?, "GLM Flash split audit routes");
+            }
+            Ok(request)
+        });
         // SAFETY: ids, weights and wire rows hold this layer's `first..first + t` rows in
-        // stream order; the copies read them before later stream work.
+        // stream order; the copies read them before later stream work. A prefill wave is sent
+        // from its lane's whole `wire` plane in place: only this lane's next `moe_front`
+        // rewrites it, on this stream behind the wave's `Landed` wait. After a failure or
+        // cancellation the terminal-owned link only marks itself failed and the waits are
+        // released, so that rewrite may meet a SEND that is still queued; the Sparks then get
+        // undefined rows and the failed submission discards every result. The lane is freed
+        // only after `shutdown_submission` destroyed the link's queue pairs; a teardown that
+        // cannot keeps the storage (`Retained`) or aborts the process.
         let ticket = unsafe {
-            exchange.send(t, exchange.compact_payload(t), layout, [ids, weights, wire],
-                self.stream, combined_reply, Box::new(move |routes, wire| {
-                    let mut request = spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)?;
-                    if let Some(origins) = origins { origins.apply(&mut request)?; }
-                    if audit {
-                        let counts = audit_route_counts(&request.routes);
-                        tracing::info!(layer = index, rows = t, distinct = counts.len(),
-                            max_routes = counts.values().max().copied().unwrap_or(0),
-                            histogram = %serde_json::to_string(&counts)?, "GLM Flash split audit routes");
-                    }
-                    Ok(request)
-                }))?
+            if decode || bf16 {
+                exchange.send(t, payload, layout, [ids, weights, wire], self.stream, combined_reply, build)?
+            } else {
+                ensure!(first == 0, "a GLM Flash prefill wave starts at its lane's first row");
+                exchange.send_in_place(t, payload, layout, [ids, weights, w.wire.buffer], self.stream,
+                    combined_reply, build)?
+            }
         };
         shared()?;
         Ok(ticket)
@@ -5927,9 +5944,8 @@ mod prefill_lane_tests {
 
     #[test]
     fn step_workspaces_reproduce_the_frozen_accounting_and_share_the_lanes_temporaries() {
-        use cuteafd_loader::families::glm5_flash::{GlmNextConfig, GlmNextAttention};
-        use cuteafd_loader::serving_capacity::{glmf_lane_bytes, glmf_step_workspaces, glmf_temporary_bytes, GlmfScratch,
-            GlmfStepShape};
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig, families::glm5_flash::GlmNextAttention};
+        use cuteafd_loader_glm5_flash::{serving_capacity::glmf_lane_bytes, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratch, serving_capacity::GlmfStepShape};
         let cfg = GlmNextConfig { vocab_size: 154880, hidden: 4096, layers: 2,
             attention: vec![GlmNextAttention::Kda, GlmNextAttention::Mla], dense: vec![false; 2],
             dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048,
@@ -5982,6 +5998,47 @@ mod prefill_lane_tests {
             < glmf_lane_bytes(&cfg, 4096, false, &shape).device_bytes());
         // Scoring drains the same bounded temporaries used by ordinary prefill.
         assert_eq!(glmf_step_workspaces(&cfg, 2, 4096, 64, &shape, decode, prefill).device_bytes(), shared);
+    }
+
+    /// A link session registers the host pages that hold a lane's `wire` plane and refuses a
+    /// range past the allocation, whatever the lane's rows, count and table sizes.
+    #[test]
+    fn every_lanes_wire_plane_lies_inside_the_arenas_whole_host_pages() -> anyhow::Result<()> {
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
+        use cuteafd_loader_glm5_flash::serving_capacity::{glmf_table_pages, GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape};
+        use serde_json::json;
+        const PAGE: usize = 4096;
+        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(8))?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        let entries: Vec<_> = ["mhc_pre", "mhc_post_pre_m4096", "kda_m4096", "mla_producer_m4096",
+            "sparse_mla_prefill_m4096", "o_m4096", "ffn_i2048_m4096", "ffn_i12288_m4096", "index_producer_m4096",
+            "index_topk_prefill_m4096"].iter().map(|name| json!({"name": format!("glmf_{name}"), "capacity_rows": 4096,
+                "geometry": {}, "pointers": [], "scalars": [], "scratch_bytes_at_capacity": {}})).collect();
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"families": {}, "programs": entries}))?;
+        for context in [8192, 32768, 1 << 20] {
+            let (table_pages, table_pool_pages) = glmf_table_pages(context);
+            let plan = super::StepPlan { library: &library, programs: &programs, cfg: &cfg,
+                scratch: GlmfScratchOptions::default(), native: GlmfCoreScratch::default(), native_head: true,
+                target_head: Default::default(), decode_rows: super::DECODE_ROWS, shared_records: 0,
+                shape: GlmfStepShape { lead: true, split: false, tp2_experts: false, local_experts: false, spark: true,
+                    partial_bytes: 2, output_shard: false, table_pages, table_pool_pages } };
+            for rows in [1, 100, 256, 1376] {
+                for lanes in 1..=MAX_PREFILL_WAVES {
+                    for (lane, w) in plan.slots(0, rows, lanes)?.iter().enumerate() {
+                        let arena = w.wire._owner.buffer;
+                        let start = w.wire.buffer.ptr as usize - arena.ptr as usize;
+                        assert!(w.wire.buffer.bytes >= rows * (cfg.hidden + cfg.hidden / 32));
+                        // The arena itself starts on a page: it is far above the allocator's small sizes.
+                        assert!((start + w.wire.buffer.bytes).next_multiple_of(PAGE) <= arena.bytes,
+                            "lane {lane} of {lanes}, {rows} rows, context {context}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -6038,8 +6095,8 @@ mod prefill_lane_tests {
 
     #[test]
     fn the_workspace_arithmetic_uses_the_engine_geometry() {
-        use cuteafd_loader::serving_capacity::{GLMF_DECODE_ROWS, GLMF_HEAD_WORKSPACE, GLMF_SPARSE_TOPK,
-            GLMF_WIDE_DECODE_ROWS};
+        use cuteafd_loader_glm5_flash::{serving_capacity::GLMF_DECODE_ROWS, serving_capacity::GLMF_SPARSE_TOPK, serving_capacity::GLMF_WIDE_DECODE_ROWS};
+        use cuteafd_loader_placement::serving_capacity::GLMF_HEAD_WORKSPACE;
         assert_eq!(GLMF_DECODE_ROWS, super::DECODE_ROWS as u64);
         assert_eq!(GLMF_WIDE_DECODE_ROWS, super::WIDE_DECODE_ROWS as u64);
         assert_eq!(GLMF_SPARSE_TOPK, super::SPARSE_TOPK as u64);
@@ -6084,9 +6141,9 @@ mod wide_decode_tests {
     /// alone (`glm_flash_kda_replay_bytes_rows`) where `--replay-records shared` places them.
     #[test]
     fn the_caches_hold_the_records_the_admissions_charge() {
-        use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
-        use cuteafd_loader::serving_capacity::{glm_flash_kda_replay_bytes_rows, glm_flash_rank_cache_geometry_rows,
-            GlmfIndexCache};
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
+        use cuteafd_loader_glm5_flash::{serving_capacity::glm_flash_kda_replay_bytes_rows, serving_capacity::glm_flash_rank_cache_geometry_rows};
+        use cuteafd_loader_placement::serving_capacity::GlmfIndexCache;
         let cfg = GlmNextConfig { vocab_size: 154880, hidden: 4096, layers: 45,
             attention: (0..45).map(|i| if i % 4 == 3 { GlmNextAttention::Mla } else { GlmNextAttention::Kda }).collect(),
             dense: vec![false; 45], dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048,
@@ -6161,7 +6218,7 @@ mod wide_decode_tests {
 #[cfg(test)]
 mod graph_key_tests {
     use super::{decode_strides, glmf_table_pages, GraphKey, StepTables, UNIT_PAGES, UNIT_ROWS};
-    use cuteafd_loader::serving_capacity::glmf_graphs::MIN_PAGE_STRIDE;
+    use cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::MIN_PAGE_STRIDE;
 
     fn tables(long: bool, pool_width: usize, page_stride: usize, pool_stride: usize) -> StepTables {
         StepTables { decode: true, long, pool_width, page_stride, pool_stride, spec: true, ..Default::default() }
@@ -6334,12 +6391,12 @@ mod replay_record_tests {
 #[cfg(test)]
 mod spark_session_tests {
     use super::{spark_request, spark_session_shape, DECODE_ROWS};
-    use cuteafd_loader::families::glm5_flash::GlmNextConfig;
+    use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
     use cuteafd_transport::{ExpertProtocolV2RouteEntry, ExpertV2SourceKind, SparkSessionShape};
 
     #[test]
     fn every_serving_wave_fits_the_layer_free_session() -> anyhow::Result<()> {
-        let cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(8))?;
+        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(8))?;
         for rows in [2048, 4096] {
             for bf16 in [false, true] {
                 let session = spark_session_shape(&cfg, rows, bf16)?;
@@ -6598,7 +6655,7 @@ mod decode_extent_tests {
         use crate::shared::memory::{DeviceAllocation, device::{Allocation, Device}};
         use crate::shared::native_attention::NativeAttentionWeights;
         use crate::shared::placement::layers::AttentionShare;
-        use cuteafd_loader::formats::{native_attention::NativeLayout, trellis_core::CoreSplit};
+        use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit};
         use serde_json::json;
         use std::collections::{BTreeMap, HashMap};
 

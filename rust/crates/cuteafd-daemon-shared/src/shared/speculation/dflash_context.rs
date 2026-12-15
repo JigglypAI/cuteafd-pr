@@ -6,7 +6,7 @@ use crate::shared::{draft::timing::DraftTiming, memory::device::{Allocation, Eve
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, mla_draft::{MlaDraftCombine, MlaDraftCombineBatch,
     MlaDraftPartial, MlaDraftPartialBatch, MlaDraftWindow}, peer_exchange::PeerPlane, programs::Programs};
-use cuteafd_loader::formats::dflash::{MlaDraftCacheBatch, MlaDraftRuntimeLayout};
+use cuteafd_loader_plan::{formats::dflash::MlaDraftCacheBatch, formats::dflash::MlaDraftRuntimeLayout};
 use std::{collections::BTreeMap, ffi::c_void, rc::Rc};
 use crate::shared::memory::Tag;
 
@@ -369,8 +369,8 @@ impl Drop for ContextOwner<'_> {
 mod tests {
     use super::*;
     use crate::shared::{fp8_linear::{Fp8Rows, Fp8Scales}, memory::device::Device};
-    use cuteafd_loader::{formats::dflash::MlaDflashConfig,
-        families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}};
+    use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
 
     #[test]
     #[ignore = "requires sealed h64 exports, native library, two RTX GPUs and CUTEAFD_KIMI_DRAFT_SNAPSHOT"]

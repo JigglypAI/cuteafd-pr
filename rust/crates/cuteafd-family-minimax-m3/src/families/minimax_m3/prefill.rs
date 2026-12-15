@@ -5,7 +5,7 @@ use crate::shared::{experts::staging::RouteStaging,
     spark_waves::{self, WaveTicket, Waves}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::minimax_m3::{MiniMaxM3Config, weight_layout::CoordinatorWeights};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::weight_layout::CoordinatorWeights};
 use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RouteEntry,
     ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16};

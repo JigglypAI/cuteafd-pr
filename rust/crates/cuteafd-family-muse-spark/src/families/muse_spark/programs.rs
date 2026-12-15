@@ -159,7 +159,7 @@ impl Default for AttentionSplitContract {
 /// `per_row_splits == true` (clamped to `ceil(window / split_chunk)` for SWA).
 pub fn validate_attention_splits(name: &str, stem: &str, geometry: &serde_json::Value)
     -> Result<AttentionSplitContract> {
-    use cuteafd_loader::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS;
+    use cuteafd_loader_muse_spark::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS;
     let max_splits = match geometry.get("max_splits") {
         None | Some(serde_json::Value::Null) => 1usize,
         Some(value) => value.as_u64()

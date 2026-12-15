@@ -26,7 +26,7 @@ use crate::shared::{
     memory::device::Device,
 };
 use anyhow::{ensure, Result};
-use cuteafd_loader::placement::graph_reserve::Resolved;
+use cuteafd_loader_placement::placement::graph_reserve::Resolved;
 use std::{cell::{Cell, RefCell}, collections::HashSet, ffi::c_void, rc::Rc};
 
 pub const SITE: &str = "ling3.segment";
@@ -433,7 +433,7 @@ mod tests {
         fixture.configure_memory(&library, 0, 1 << 30)?;
         let device = Device { library: &library, id: 0 };
         let stream = crate::shared::memory::device::Stream::new(device)?;
-        let reserve = cuteafd_loader::placement::graph_reserve::resolve_envelope(None, None, None, 0, 64 << 20)?;
+        let reserve = cuteafd_loader_placement::placement::graph_reserve::resolve_envelope(None, None, None, 0, 64 << 20)?;
         let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
         let key = Key { layer: 0, op: 0, rows: 4, route: Route::Decode, geometry: GraphGeometry::unused() };
         let mut runs = 0u32;

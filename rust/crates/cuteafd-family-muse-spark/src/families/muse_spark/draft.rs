@@ -22,7 +22,7 @@ use crate::shared::memory::weight_arena::{weight_allocation, DeviceWeightArena};
 use crate::shared::speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, TargetHead, TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 use std::{ffi::c_void, path::Path};
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -41,11 +41,11 @@ pub struct MuseDraft<'a> {
 }
 
 fn drafter_arenas<'a>(device: Device<'a>, snapshot: &Path, devices: &[i32], head_rank: usize,
-    representation: cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation)
+    representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation)
     -> Result<std::collections::BTreeMap<i32, DeviceWeightArena<'a>>> {
     DflashDrafter::arena_requests(snapshot, representation, devices, head_rank)?.into_iter()
         .map(|(id, requests)| {
-            let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+            let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
                 format!("muse/drafter/{id}"), requests)?;
             DeviceWeightArena::new(Device { library: device.library, id }, layout, ArenaTag::drafter_weights("muse/drafter"))
                 .map(|arena| (id, arena))
@@ -56,7 +56,7 @@ impl<'a> MuseDraft<'a> {
     /// Loads `snapshot` on the head rank's device and stream. `sequences`
     /// bounds a draft batch and the context slots (the admitted charge).
     pub fn load(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &MuseSparkConfig, head: &RankResources<'a>, stream: *mut c_void, snapshot: &Path,
-        table: &crate::shared::token_io::TokenEmbedding<'_>, admitted: &cuteafd_loader::placement::families::muse_spark::MuseDrafter,
+        table: &crate::shared::token_io::TokenEmbedding<'_>, admitted: &cuteafd_loader_muse_spark::placement::families::muse_spark::MuseDrafter,
         kv_cache: cuteafd_core::WindowedPlaneKvLayout,
         exchange: Option<std::rc::Rc<crate::shared::peer_split::PeerExchange<'a>>>) -> Result<Self> {
         head.check_head_stream(stream)?;
@@ -167,8 +167,8 @@ mod tests {
     use super::*;
     use crate::shared::memory::receipts::{Census, Inventory};
     use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader::{families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only,
-        placement::planner::{CoordinatorDevices, Lifetime, Phase, PhaseOrder}};
+    use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::Bf16Only;
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase, placement::planner::PhaseOrder};
 
     #[test]
     fn installed_muse_drafter_arenas_follow_physical_devices_and_retain_views() -> Result<()> {
@@ -183,9 +183,9 @@ mod tests {
         fixture.extent_only(&library)?;
         fixture.strict_device_free(&library, true)?;
         for id in 0..2 { fixture.configure_memory(&library, id, 96usize << 30)?; }
-        let target = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let target = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-        let draft = cuteafd_loader::placement::families::muse_spark::drafter_inventory(
+        let draft = cuteafd_loader_muse_spark::placement::families::muse_spark::drafter_inventory(
             &target, &config, 16, 16, 202_112, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8)?;
         for devices in [vec![1], vec![0, 1], vec![1, 0]] {

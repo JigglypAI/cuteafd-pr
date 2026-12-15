@@ -458,7 +458,7 @@ mod cuda_tests {
     fn copy_census_reports_present_chunks_not_quota_without_native_work() -> Result<()> {
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let owner = Allocation::new(Device { library: &library, id: 0 }, 256, crate::shared::memory::TEST)?;

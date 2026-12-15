@@ -64,9 +64,9 @@ fn installed_full_v41_push_host_owners_are_admitted_exactly() -> Result<()> {
         rtx::dense::{HostStaging, Operand, RankLayout, Rect}},
         memory::{push_coordinator::CoordinatorExpertPlan, push_native::ScalePlan}};
     use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
-    use cuteafd_loader::{push_load::native::NativePlanes, V41ExpertSelection, V41TensorPlacement};
+    use cuteafd_loader_placement::{push_load::native::NativePlanes, V41ExpertSelection, V41TensorPlacement};
     let Some(snapshot) = snapshot() else { return Ok(()) };
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     let shape = catalog.routed_experts();
     anyhow::ensure!(catalog.mxfp4_scale_codes() && shape.layers == 40 && shape.draft_stages == 3
         && shape.draft_experts == 128, "requires the complete coded V4.1 checkpoint");
@@ -169,7 +169,7 @@ fn installed_full_v41_push_host_owners_are_admitted_exactly() -> Result<()> {
 }
 
 /// The two-GPU (encoder/decoder) dense owners as `distributed::worker` builds them.
-pub fn mount_two_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog,
+pub fn mount_two_gpu(library: &NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     out: &mut Digests) -> Result<()> {
     let devices = [Device { library, id: 0 }, Device { library, id: 1 }];
     let map = CachePlacement::encoder_decoder();
@@ -215,7 +215,7 @@ pub fn mount_two_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::Official
 }
 
 /// The bottom `layers` TP2 routed halves on both GPUs.
-pub fn mount_tp2(library: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog, layers: usize,
+pub fn mount_tp2(library: &NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog, layers: usize,
     out: &mut Digests) -> Result<()> {
     let devices = [Device { library, id: 0 }, Device { library, id: 1 }];
     let budgets = [80usize << 30; 2];
@@ -231,7 +231,7 @@ pub fn mount_tp2(library: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41C
 }
 
 /// The one-GPU dense owners as `v41_native_serve::worker` builds them.
-pub fn mount_one_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog,
+pub fn mount_one_gpu(library: &NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     out: &mut Digests) -> Result<()> {
     let device = Device { library, id: 0 };
     device.run(|| {
@@ -329,7 +329,7 @@ fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     let library = library()?;
     library.cuda_set_device(0)?;
     for gpu in [0, 1] { Device { library: &library, id: gpu }.run(|| library.cuda_enable_peer(1 - gpu))?; }
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
     let mut actual = Digests::new();
     mount_two_gpu(&library, &catalog, &mut actual)?;
     mount_one_gpu(&library, &catalog, &mut actual)?;
@@ -362,8 +362,8 @@ fn pushed_coordinator_operands(real_push: bool) -> Result<()> {
     let library = library()?;
     library.cuda_set_device(0)?;
     for gpu in [0, 1] { Device { library: &library, id: gpu }.run(|| library.cuda_enable_peer(1 - gpu))?; }
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let layers = std::env::var("CUTEAFD_V41_GOLDEN_TP2_LAYERS").ok().map(|v| v.parse()).transpose()?.unwrap_or(2);
     let mut expected = Digests::new();
     if real_push {
@@ -482,8 +482,8 @@ fn checkpoint_pushed_projection_operands_match_mount() -> Result<()> {
     use cuteafd_core::memory_layout::ArenaTag;
     let snapshot = snapshot().context("set CUTEAFD_PUSH_V41")?;
     let library = library()?;
-    let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot)?;
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let sockets = tempfile::tempdir()?;
     for kind in [Kind::QueryB, Kind::OutputB] {
         for rank in 0..2 {
@@ -491,9 +491,9 @@ fn checkpoint_pushed_projection_operands_match_mount() -> Result<()> {
             let projection = match kind { Kind::QueryB => "wq_b", Kind::OutputB => "wo_b" };
             let weight = format!("layers.2.attn.{projection}.weight");
             let names = [weight.clone(),
-                cuteafd_loader::placement::families::deepseek_v41::weight_layout::packed_scale_name(&weight)];
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&weight)];
             let (k, n) = kind.geometry();
-            let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("projection/oracle",
+            let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("projection/oracle",
                 [(names[0].clone(), k * n / 2), (names[1].clone(), k * n / 64)])?;
             let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device,
                 layout.clone(), ArenaTag::weights("v41/target"))?;

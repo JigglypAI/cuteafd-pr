@@ -4,7 +4,7 @@ use crate::shared::{
     memory::device::Stream,
 };
 use anyhow::Result;
-use cuteafd_loader::placement::graph_reserve::Resolved;
+use cuteafd_loader_placement::placement::graph_reserve::Resolved;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

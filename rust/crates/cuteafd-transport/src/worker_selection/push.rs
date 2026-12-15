@@ -6,7 +6,7 @@ mod tests;
 use super::{read, write};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::RoutedSparkSlice;
-pub use cuteafd_loader::push_load::Credentials;
+pub use cuteafd_loader_placement::push_load::Credentials;
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 
@@ -45,13 +45,13 @@ enum Frame {
 /// The coordinator validates all offers before opening the optional group.
 /// Failed optional setup sends one mount decision, without device allocations.
 pub fn coordinate(streams: &mut [TcpStream],
-    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader::push_load::PushGroup>) -> Result<()> {
+    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>) -> Result<()> {
     coordinate_outcome(streams, prepare).map(|_| ())
 }
 
 /// [`coordinate`], returning the group's outcome (also kept for `/v1/stats`).
 pub fn coordinate_outcome(streams: &mut [TcpStream],
-    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader::push_load::PushGroup>) -> Result<Outcome> {
+    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>) -> Result<Outcome> {
     let result = coordinate_inner(streams, prepare);
     match &result {
         Ok(outcome) => cuteafd_core::push_outcome::record(outcome.clone()),
@@ -119,7 +119,7 @@ fn pending_rejection(streams: &[TcpStream], buf: &mut [u8]) -> Result<Option<usi
 }
 
 fn coordinate_inner(streams: &mut [TcpStream],
-    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader::push_load::PushGroup>) -> Result<Outcome> {
+    prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>) -> Result<Outcome> {
     let mut offers = Vec::new();
     let mut failures = Vec::new();
     for (rank, stream) in streams.iter().enumerate() {
@@ -166,7 +166,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
         let delivered = (|| -> Result<()> {
             group.start()?;
             let mut buf = vec![0; super::CONTROL_LIMIT];
-            while !matches!(group.next()?, cuteafd_loader::push_load::proto::Event::Done) {
+            while !matches!(group.next()?, cuteafd_loader_placement::push_load::proto::Event::Done) {
                 rejected = pending_rejection(streams, &mut buf)?;
                 if let Some(rank) = rejected {
                     tracing::warn!(group = id, rank, "rank rejected push during delivery; cancelling all hub groups");

@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps, programs::{BoundProgram, Programs}};
 
 pub(super) fn load_query<'a>(device: Device<'a>, programs: &Programs<'a>, ranks: usize, rows: usize) -> Result<BoundProgram<'a>> {
-    let contract = cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+    let contract = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::hca_query_contract(ranks)?;
     contract.validate(programs.spec(&contract.name)?, rows, 0)?;
     device.run(|| programs.bound(&contract.name, contract.pointers))
 }
@@ -81,7 +81,7 @@ impl<'a> LiveBlock<'a> {
     }
 
     pub(super) fn missing_live(&self, programs: &Programs<'a>, ranks: usize) -> Vec<String> {
-        let mut missing = match cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks) {
+        let mut missing = match cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::hca_query_contract(ranks) {
             Ok(contract) => super::programs::missing_live_variants(programs, [contract.name.as_str()]),
             Err(e) => vec![format!("ERNIE HCA query: {e:#}")],
         };
@@ -92,7 +92,7 @@ impl<'a> LiveBlock<'a> {
     }
 
     pub(super) fn bind(&self, programs: &Programs<'a>, ranks: usize) -> Result<()> {
-        let contract = cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+        let contract = cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::hca_query_contract(ranks)?;
         self.query.bind(programs, [contract.name.as_str()])?;
         *self.rowwise.borrow_mut() = Some(programs.library().ernie_target_ops_live()?);
         Ok(())

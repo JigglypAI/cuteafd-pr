@@ -4,7 +4,7 @@ use crate::shared::memory::{device::Device, receipts::Inventory,
 use crate::shared::rope::{RotaryTables, Table};
 use anyhow::Result;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract;
+use cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract;
 use std::rc::Rc;
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -81,7 +81,7 @@ impl<'a> TargetTables<'a> {
 mod tests {
     use super::*;
     use anyhow::{ensure, Context};
-    use cuteafd_loader::plan::checkpoint::Checkpoint;
+    use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
     #[test]
     #[ignore = "requires Step-5 snapshot, native library, Python RoPE fixtures and CUDA"]

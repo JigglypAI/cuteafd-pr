@@ -16,9 +16,8 @@ use crate::shared::memory::{device::{Allocation, Device, DeviceOwner, Event}, re
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::LingFixed64;
 use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeModule, FP8_MOE_POINTERS};
-use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
-    formats::fp8_experts::{Fp8ExpertTensors, Slicing}, plan::experts::LingRankBanks,
-    serving_capacity::{fp8moe_tp2_workspace, WeightArenaLayout}};
+use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing, serving_capacity::fp8moe_tp2_workspace, serving_capacity::WeightArenaLayout};
 use std::ffi::c_void;
 
 /// The one physical FP8 brick every Ling launch selects.
@@ -95,7 +94,7 @@ pub fn plan(device: i32, tensors: &Fp8ExpertTensors, layers: &[usize], banks: &[
     let hidden = packages.first().context("Ling whole owner has no packages")?.0.hidden;
     let (scratch_bytes, output_bytes, workspace_bytes) = fp8moe_tp2_workspace(scratch, hidden, ROWS)?;
     let arena = crate::shared::experts::weight_layout::layout(device, "fp8",
-        cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, layers, 1, 0, slicing)?)?;
+        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, 1, 0, slicing)?)?;
     let weight_read_bytes = layers.iter().map(|&layer| tensors.for_layer_metadata(layer)?
         .weight_read_bytes_with(1, 0, slicing)).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
     Ok(LingWholePlan { layers: layers.to_vec(), banks: banks.to_vec(), arena, scratch_bytes, output_bytes,
@@ -258,7 +257,7 @@ mod tests {
     use crate::shared::experts::ling_banks::tests::all_layers;
     use cuteafd_ffi::fp8_moe::Fp8MoeMetadata;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::ling3::routed::LingRoutedClass;
+    use cuteafd_loader_ling3::families::ling3::routed::LingRoutedClass;
 
     #[test]
     fn ling_rank_table_selects_once0_through_63_and_post10_from_64() -> Result<()> {
@@ -318,7 +317,7 @@ mod tests {
         let fixture = packages()?;
         let root = tempfile::tempdir()?;
         let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(),
-            cuteafd_loader::formats::fp8_experts::ExpertFormat::Fp8Block128, false)?;
+            cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Fp8Block128, false)?;
         let tensors = catalog.fp8().unwrap().for_coordinator();
         let device = Device { library: &fixture.library, id: 1 };
         let slicing = Slicing::Padded;
@@ -349,8 +348,8 @@ mod tests {
         assert_eq!(whole.workspace_bytes(), 8192 + ROWS * 128 * 2);
         let plan = plan(1, &tensors, &[1, 2], &[0, 1], &fixture.metadata.iter()
             .map(|m| (&m.info, m.scratch_layout().collect())).collect::<Vec<_>>(), slicing)?;
-        let mut inventory = Inventory::new(cuteafd_loader::placement::planner::CoordinatorDevices::new(&[1])?,
-            "fixture", cuteafd_loader::placement::planner::Lifetime::TARGET,
+        let mut inventory = Inventory::new(cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[1])?,
+            "fixture", cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
             cuteafd_core::memory_layout::Category::Experts, "Ling whole fixture");
         whole.allocation_receipts(&mut inventory, "ling")?;
         crate::shared::experts::weight_layout::assert_receipts(&inventory.receipts, &[plan.arena])?;

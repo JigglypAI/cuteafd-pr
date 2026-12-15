@@ -5,7 +5,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::{families::minimax_m3::weight_layout::{CoordinatorWeights, HeadsWeights, SplitFfnWeights, TensorSlice, slice_mount_load}, plan::Checkpoint};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::weight_layout::CoordinatorWeights, families::minimax_m3::weight_layout::HeadsWeights, families::minimax_m3::weight_layout::SplitFfnWeights, families::minimax_m3::weight_layout::TensorSlice, families::minimax_m3::weight_layout::slice_mount_load};
+use cuteafd_loader_placement::plan::Checkpoint;
 use std::collections::BTreeMap;
 use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
 
@@ -150,8 +151,7 @@ impl<'a> TargetWeights<'a> {
 mod tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::{placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
-        serving_capacity::WeightArenaLayout};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::PhaseOrder, serving_capacity::WeightArenaLayout};
     use crate::shared::memory::receipts::Census;
     use cuteafd_core::memory_layout::Category;
     use std::os::unix::fs::FileExt;
@@ -164,7 +164,7 @@ mod tests {
             ("norm.weight".into(), "BF16", vec![128]),
         ];
         // This fixture exercises landing only, not the separately tested family parser.
-        cuteafd_loader::plan::testing::write_snapshot(dir, &serde_json::json!({"model_type":"fixture"}), &tensors, None);
+        cuteafd_loader_placement::plan::testing::write_snapshot(dir, &serde_json::json!({"model_type":"fixture"}), &tensors, None);
         let checkpoint = Checkpoint::open(dir)?;
         let mut expected = BTreeMap::new();
         for (index, tensor) in checkpoint.tensors.iter().enumerate() {
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn raw_mount_streams_operands_larger_than_source_window() -> Result<()> {
-        use cuteafd_loader::shared::dense_read::STEP_BYTES;
+        use cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -254,7 +254,7 @@ mod tests {
         fixture.configure_memory(&library, 1, capacity)?;
         let dir = tempfile::tempdir_in(fixture.directory())?;
         let tensors = vec![("payload".into(), "U8", vec![STEP_BYTES / 4096 + 1, 4096])];
-        cuteafd_loader::plan::testing::write_snapshot(dir.path(), &serde_json::json!({"model_type":"fixture"}), &tensors, None);
+        cuteafd_loader_placement::plan::testing::write_snapshot(dir.path(), &serde_json::json!({"model_type":"fixture"}), &tensors, None);
         let checkpoint = Checkpoint::open(dir.path())?;
         let header = checkpoint.header("payload").unwrap();
         let bytes = header.byte_length as usize;
@@ -344,7 +344,7 @@ mod tests {
                 headers.push((format!("language_model.model.layers.0.{stem}.weight"), "F8_E4M3", vec![128, 128]));
                 headers.push((format!("language_model.model.layers.0.{stem}.weight_scale_inv"), "U8", vec![128, 4]));
             }
-            cuteafd_loader::plan::testing::write_snapshot(dir.path(), &config, &headers, None);
+            cuteafd_loader_placement::plan::testing::write_snapshot(dir.path(), &config, &headers, None);
             let checkpoint = Checkpoint::open(dir.path())?;
             let regions = tensors.iter().filter(|(name, _, _)|
                 placement == EmbedPlacement::Gpu || name != EMBEDDING)
@@ -391,7 +391,7 @@ mod tests {
             let roots = census.receipts.iter().filter(|r| r.allocation.view.is_none()).collect::<Vec<_>>();
             assert_eq!(roots.len(), if placement == EmbedPlacement::Gpu { 1 } else { 2 });
             assert_eq!(roots.iter().filter(|r| r.allocation.location.domain
-                == cuteafd_loader::placement::planner::Domain::Device).count(), 1);
+                == cuteafd_loader_placement::placement::planner::Domain::Device).count(), 1);
             assert_eq!(fixture.events()?.matches('D').count(), 1);
             drop((target, embedding));
             assert_eq!(device.run(|| library.cuda_physical_memory_info())?.0, 1 << 20);

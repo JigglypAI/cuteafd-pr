@@ -4,7 +4,7 @@ use super::layer::{ExpertLayer, ExpertLoadBudget, EXPERT_READ_LANES};
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::{OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 use std::ffi::c_void;
 
 /// Gate/up/down (or up/down) projections, each with `loads_per_projection`
@@ -13,7 +13,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
     let projections = if plan.buffers.iter().any(|buffer| buffer.name == "gate_suh") { 3 } else { 2 };
     projections * plan.loads_per_projection()
 }
-use cuteafd_loader::EXL3_READ_BANKS as BANKS;
+use cuteafd_loader_io::EXL3_READ_BANKS as BANKS;
 pub mod execution;
 mod fitq_ws_a8;
 pub mod partial;
@@ -28,7 +28,7 @@ pub mod local;
 pub fn package_name_for(
     family: &str,
     tiers: &[usize],
-    codebook: cuteafd_loader::Exl3Codebook,
+    codebook: cuteafd_loader_io::Exl3Codebook,
 ) -> String {
     codebook.package_name(family, tiers)
 }
@@ -37,7 +37,7 @@ pub fn package_name_for(
 pub fn aot_layout_directory_for(
     native_lib: &std::path::Path,
     tiers: &[usize],
-    codebook: cuteafd_loader::Exl3Codebook,
+    codebook: cuteafd_loader_io::Exl3Codebook,
     layout: &str,
 ) -> std::path::PathBuf {
     let root = native_lib
@@ -53,7 +53,7 @@ pub fn aot_layout_directory_for(
 /// when only the sibling MCG package is installed).
 pub fn read_export_manifest_bytes(
     directory: &std::path::Path,
-    required_codebook: Option<cuteafd_loader::Exl3Codebook>,
+    required_codebook: Option<cuteafd_loader_io::Exl3Codebook>,
 ) -> Result<Vec<u8>> {
     let path = directory.join("v41_exl3.json");
     match std::fs::read(&path) {
@@ -83,14 +83,14 @@ pub fn read_export_manifest_bytes(
                     path.display()
                 );
             }
-            if required_codebook == Some(cuteafd_loader::Exl3Codebook::Fitq) {
+            if required_codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq) {
                 anyhow::bail!(
                     "EXL3 FITQ routed-expert programs are not exported at {} \
                      (export with --codebook fitq; refusing fallback to MCG or MUL1)",
                     path.display()
                 );
             }
-            if required_codebook == Some(cuteafd_loader::Exl3Codebook::Mul1) {
+            if required_codebook == Some(cuteafd_loader_io::Exl3Codebook::Mul1) {
                 anyhow::bail!(
                     "EXL3 MUL1 routed-expert programs are not exported at {} \
                      (export with --codebook mul1; refusing fallback to MCG)",
@@ -184,9 +184,9 @@ fn budget(catalog: &OfficialV41Catalog, plan: &V41Exl3Residency) -> Result<Exper
     // Admit a fabric-bandwidth-delay window in pageable host RAM.
     let scratch = plan
         .scratch_bytes(catalog)?
-        .checked_mul(cuteafd_loader::EXL3_READ_SCRATCH_FACTOR)
+        .checked_mul(cuteafd_loader_io::EXL3_READ_SCRATCH_FACTOR)
         .context("EXL3 scratch overflow")?
-        .max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES);
+        .max(cuteafd_loader_io::EXPERT_READ_WINDOW_BYTES);
     Ok(ExpertLoadBudget {
         resident_bytes: arena_layout(plan)?.1,
         device_staging_bytes: plan.packing_scratch_bytes(),
@@ -677,7 +677,7 @@ impl<'a> Exl3Weights<'a> {
     /// from the resident tables (the device's committed load or push work is
     /// drained first). Precedes every graph capture: it runs at the first A8 bind.
     pub fn fitq_ws_a8_bound(&self, library: &NativeLibrary, hidden: usize, bits: &[usize]) -> Result<f64> {
-        ensure!(self.layout.codebook == cuteafd_loader::Exl3Codebook::Fitq && bits.len() == 2
+        ensure!(self.layout.codebook == cuteafd_loader_io::Exl3Codebook::Fitq && bits.len() == 2
             && self.layout.tiers == bits && self.layout.projection_counts.len() == 2,
             "FITQ WS A8 needs a two-tier FITQ residency");
         if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn arena_mount_exl3_views_preserve_all_tensor_destinations() -> Result<()> {
         use crate::shared::memory::device::Device;
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -765,7 +765,7 @@ mod tests {
         let path = root.path().join("model-00001-of-00001.safetensors");
         let file = std::fs::OpenOptions::new().write(true).open(&path)?;
         use std::os::unix::fs::FileExt;
-        for tensor in cuteafd_loader::read_safetensors_metadata(&path)? {
+        for tensor in cuteafd_loader_io::read_safetensors_metadata(&path)? {
             if tensor.name.ends_with(".mcg") {
                 file.write_all_at(&0xcbac1fedu32.to_le_bytes(), tensor.byte_offset)?;
             }
@@ -785,8 +785,8 @@ mod tests {
                 let layout = arena.layout().clone();
                 drop(arena);
                 let mut inventory = crate::shared::memory::receipts::Inventory::new(
-                    cuteafd_loader::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
-                    cuteafd_loader::placement::planner::Lifetime::TARGET,
+                    cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
+                    cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                     cuteafd_core::memory_layout::Category::Experts, "expert fixture");
                 for (index, weight) in weights.iter().enumerate() {
                     weight.allocation_receipts(&mut inventory, &format!("layer.{index}"))?;
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn larger_read_windows_preserve_device_and_pinned_admission() -> Result<()> {
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let (tensors, _) = qwen4_exl3(1, 4);
         let tensors: Vec<_> = tensors.into_iter().filter(|tensor| !tensor.0.contains(".experts.")
@@ -843,7 +843,7 @@ mod tests {
             assert_eq!(actual.pinned_host_bytes, staging.max(init) * EXPERT_READ_LANES * BANKS);
             let previous = plan.scratch_bytes(&catalog)? * 64 * EXPERT_READ_LANES * BANKS;
             assert_eq!(actual.read_scratch_bytes,
-                previous.max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES * BANKS));
+                previous.max(cuteafd_loader_io::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES * BANKS));
         }
         Ok(())
     }
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn ungated_ergo_exl3_residency_plans_six_loads_per_expert() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_ergo_mc_snapshot(root.path());
+        cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot(root.path());
         let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
         let layer = ExpertLayer::BackboneExl3Tp { layer: 1, rank: 0, world: 6 };
         let residency = planned_residency(&catalog, layer)?;
@@ -892,7 +892,7 @@ mod tests {
 
     #[test]
     fn qwen_coordinator_tp2_keeps_legacy_residency_while_sparks_use_compact() -> Result<()> {
-        use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let (tensors, _) = qwen4_exl3(1, 4);
         write_snapshot(root.path(), &qwen4_config(1), &tensors, None);
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn shared_exl3_exposes_only_explicit_codebook_package_resolvers() {
-        use cuteafd_loader::Exl3Codebook;
+        use cuteafd_loader_io::Exl3Codebook;
         assert_eq!(package_name_for("glm", &[4, 5], Exl3Codebook::Mcg), "exl3-glm-k45");
         assert_eq!(package_name_for("glm", &[4, 5], Exl3Codebook::Mul1), "exl3-glm-k45-mul1");
         let source = include_str!("exl3.rs").split("\n#[cfg(test)]").next().unwrap();
@@ -978,12 +978,12 @@ mod tests {
     }
 }
 
-pub fn arena<'a>(device: crate::shared::memory::device::Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+pub fn arena<'a>(device: crate::shared::memory::device::Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     layers: impl IntoIterator<Item = super::layer::ExpertLayer>) -> Result<crate::shared::memory::weight_arena::DeviceWeightArena<'a>> {
     super::weight_layout::arena(device, "exl3", regions(catalog, layers)?)
 }
 
-pub fn regions(catalog: &cuteafd_loader::OfficialV41Catalog,
+pub fn regions(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     layers: impl IntoIterator<Item = super::layer::ExpertLayer>) -> Result<Vec<(String, usize)>> {
     layers.into_iter().map(|layer| {
         let layout = super::exl3::planned_residency(catalog, layer)?;

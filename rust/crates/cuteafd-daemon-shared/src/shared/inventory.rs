@@ -1,10 +1,10 @@
 //! Phase-labelled runtime samples for coordinator admission and loaded workers.
-//! The runtime side of `cuteafd_loader::placement::inventory`: coordinator
+//! The runtime side of `cuteafd_loader_placement::placement::inventory`: coordinator
 //! admission uses pre-weight samples ([`RuntimeInventory::baselines`]); loaded
 //! workers report their own architecture and retained memory after loading.
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::placement::{Baseline, RuntimeSample};
+use cuteafd_loader_placement::{placement::Baseline, placement::RuntimeSample};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,12 +182,12 @@ mod phase_tests {
 
     #[test]
     fn unknown_package_live_reservation_uses_same_program_estimate_as_plan() {
-        use cuteafd_loader::placement::{inventory::loaded_code_allowance, ArchContext, ProgramSet};
+        use cuteafd_loader_placement::{placement::inventory::loaded_code_allowance, placement::ArchContext, placement::ProgramSet};
         let manifest = serde_json::json!({"programs":[{"name":"qwen4_decode"}]});
         let arch = ArchContext::for_device("sm_120", 96 << 30);
         let programs = ProgramSet::from_manifest(&manifest, &["qwen4"]);
         let allowance = loaded_code_allowance("qwen4", "unmeasured", false, 0, arch, Some(&programs));
-        let planned = cuteafd_loader::plan::layout::runtime_item(Some(&manifest), &["qwen4".into()],
+        let planned = cuteafd_loader_plan::plan::layout::runtime_item(Some(&manifest), &["qwen4".into()],
             "unmeasured", false, 0, 96 << 30);
         let pending = allowance.pending(arch.context_bytes, arch.context_bytes);
         assert!(pending > 0);
@@ -463,7 +463,7 @@ impl<'a> StartupMemoryPhases<'a> {
 /// Ready code still missing from the current sample, using the same calibrated
 /// or manifest-derived allowance as offline planning.
 pub fn pending_code(library: &NativeLibrary, device: i32, rank: usize, split: bool, program_family: &str,
-    experts: &str, programs: &cuteafd_loader::placement::ProgramSet) -> Result<u64> {
+    experts: &str, programs: &cuteafd_loader_placement::placement::ProgramSet) -> Result<u64> {
     let current = library.cuda_get_device()?;
     library.cuda_set_device(device)?;
     let sample = (|| -> Result<_> { Ok((library.cuda_memory_info()?, library.cuda_device_info(device)?)) })();
@@ -472,8 +472,8 @@ pub fn pending_code(library: &NativeLibrary, device: i32, rank: usize, split: bo
     let tracked = cuteafd_ffi::memory_ledger::snapshot().total(cuteafd_ffi::memory_ledger::Space::Device, device);
     let untracked = (total.saturating_sub(free) as u64).saturating_sub(tracked as u64);
     let arch = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
-    let context = cuteafd_loader::placement::ArchContext::for_device(&arch, total as u64);
-    let code = cuteafd_loader::placement::inventory::loaded_code_allowance(program_family, experts,
+    let context = cuteafd_loader_placement::placement::ArchContext::for_device(&arch, total as u64);
+    let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(program_family, experts,
         split, rank as u8, context, Some(programs));
     let pending = code.pending(untracked, context.context_bytes);
     tracing::info!(device, family = program_family, experts, loaded_code_bytes = code.bytes, untracked_bytes = untracked,
@@ -505,10 +505,10 @@ fn observer_capacity_reaches_glm_forecasts_and_v4_physical_inputs() -> Result<()
     let (free, physical) = library.cuda_allocatable_memory_info()?;
     assert_eq!((free, physical), (9_450, 9_450));
     assert_eq!(library.cuda_memory_info()?, (9_450, 9_450));
-    let budgets = cuteafd_loader::placement::families::glm5::admission::production_budgets(
+    let budgets = cuteafd_loader_glm5::placement::families::glm5::admission::production_budgets(
         &[(physical as u64, physical as u64)], 0, (10_000, 10_000), 0, &[])?;
     assert_eq!(budgets[0].available()?, 9_450);
-    let capped = cuteafd_loader::placement::families::glm5::admission::production_budgets(
+    let capped = cuteafd_loader_glm5::placement::families::glm5::admission::production_budgets(
         &[(physical as u64, 8_000)], 0, (10_000, 10_000), 0, &[])?;
     assert_eq!(capped[0].available()?, 8_000);
     // V4 reads this same pre-budget total separately from the logical sample.

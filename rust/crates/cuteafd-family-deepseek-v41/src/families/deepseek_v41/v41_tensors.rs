@@ -4,7 +4,7 @@ use crate::shared::memory::{DeviceAllocation, HostAllocation, device::Device,
     weight_arena::{DeviceWeightArena, weight_allocation}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::collections::{BTreeMap, BTreeSet};
 use cuteafd_core::memory_layout::ArenaTag;
 #[path = "v41_tensors/vocabulary_shard.rs"]
@@ -22,7 +22,7 @@ pub fn allocation<'a>(library: &'a NativeLibrary,
 pub fn rect(catalog: &OfficialV41Catalog, name: &str, rows: Option<std::ops::Range<usize>>)
     -> Result<crate::shared::experts::rtx::dense::Rect> {
     let tensor = catalog.tensor(name)?;
-    ensure!(matches!(tensor.placement, cuteafd_loader::V41TensorPlacement::CoordinatorRtx),
+    ensure!(matches!(tensor.placement, cuteafd_loader_placement::V41TensorPlacement::CoordinatorRtx),
         "{name}: only unsharded RTX tensors land on the coordinator");
     let total = tensor.metadata.shape.first().copied().filter(|_| tensor.metadata.shape.len() >= 2).unwrap_or(1);
     let bytes = usize::try_from(tensor.metadata.byte_length)?;
@@ -70,7 +70,7 @@ impl<'a> NativeRtxTensors<'a> {
             tracing::info!(?placement, device_bytes=bytes, pinned_bytes=0, "V4.1 embedding placement (single residency, RTX0 only)");
             return Self::load_in(library, catalog, &names, bytes, 16 << 20, arena);
         }
-        cuteafd_loader::plan::checkpoint::Checkpoint::open(catalog.snapshot())?
+        cuteafd_loader_placement::plan::checkpoint::Checkpoint::open(catalog.snapshot())?
             .require_untied_embedding("embed.weight")?;
         let mut storage = HostAllocation::new(library, bytes, Tag::embedding("v41/embedding"))?;
         let landing = crate::shared::memory::HostLanding::new(&mut storage);
@@ -189,7 +189,7 @@ pub struct VocabularyHead<'library> {
 /// exact 12-bit copy of the BF16 head (`packed_head`): target logits read it
 /// exactly, the dSpark drafter its coarse plane. `all` and `packed` release BF16
 /// after packing; `draft` retains BF16 for target projections.
-pub use cuteafd_loader::placement::families::deepseek_v41::resident::Fp8Head;
+pub use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head;
 static HEAD_MODE: std::sync::OnceLock<Fp8Head> = std::sync::OnceLock::new();
 pub fn fp8_head() -> Fp8Head {
     *HEAD_MODE.get_or_init(|| publish_head(Fp8Head::configured()))
@@ -427,7 +427,7 @@ impl<'library> VocabularyHead<'library> {
 impl<'a> NativeRtxTensors<'a> {
     pub fn hc_fixture(library: &'a NativeLibrary) -> Result<Self> {
         let specs = [("projection", 24 * 20480 * 4), ("scale", 12), ("base", 96), ("norm", 10240)];
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("v41-hc-fixture",
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("v41-hc-fixture",
             specs.iter().map(|&(name, bytes)| (name.to_owned(), bytes)))?;
         let arena = DeviceWeightArena::new(Device { library, id: library.cuda_get_device()? }, layout,
             ArenaTag::weights("v41/hc-fixture"))?;
@@ -446,7 +446,7 @@ impl<'a> NativeRtxTensors<'a> {
         }
         specs.push((format!("layers.{layer}.attn.indexer.wk.weight"), 128 * 512 * 2));
         specs.push((format!("layers.{layer}.attn.indexer.k_norm.weight"), 128 * 2));
-        let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new("v41-compressor-fixture",
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("v41-compressor-fixture",
             specs.iter().map(|(name, bytes)| (name.clone(), *bytes)))?;
         let arena = DeviceWeightArena::new(Device { library, id: library.cuda_get_device()? }, layout,
             ArenaTag::weights("v41/compressor-fixture"))?;

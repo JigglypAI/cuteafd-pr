@@ -153,7 +153,8 @@ pub fn hardware(settings: &[Setting]) -> Hardware {
 
 /// Storage formats per tensor group, from the loader's plan of the snapshot.
 fn quant(snapshot: &Path, spark_ranks: usize) -> Vec<QuantGroup> {
-    use cuteafd_loader::plan::{plan, ExpertPlacement, PlanOptions};
+    use cuteafd_loader::plan::plan;
+    use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanOptions};
     let candidate = PlanOptions { placement: ExpertPlacement::from_spark_ranks(spark_ranks), ..PlanOptions::default() };
     let ranks = if candidate.validate().is_ok() { spark_ranks } else { 4 };
     let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks), ..PlanOptions::default() };
@@ -192,7 +193,7 @@ pub(crate) fn speculator(family: Option<&str>, settings: &[Setting]) -> Option<S
 /// attention kind). A report without that setting keeps the earlier rule: a
 /// numeric `split-device` is a head split.
 fn split_label(settings: &[Setting]) -> Option<String> {
-    use cuteafd_loader::placement::AttentionPlacement;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     setting(settings, &["split-device"])?.parse::<usize>().ok()?;
     let name = |mode: &str| mode.parse::<AttentionPlacement>().ok().map(|mode| match mode {
         AttentionPlacement::Heads => "head split",
@@ -328,10 +329,10 @@ mod tests {
 
     #[test]
     fn loaded_config_identity_is_independent_of_executor_in_reports_and_probes() {
-        let glm = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(
-            &cuteafd_loader::plan::testing::glm5_config()).unwrap();
-        let mimo = cuteafd_loader::families::mimo_v2::MimoV2Config::from_hf(
-            &cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
+        let glm = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::glm5_config()).unwrap();
+        let mimo = cuteafd_loader_mimo_v2::families::mimo_v2::MimoV2Config::from_hf(
+            &cuteafd_loader_placement::plan::testing::mimo_flash_config()).unwrap();
         assert_eq!(glm.family_id(), "glm5");
         assert_eq!(mimo.family_id(), "mimo_v2");
         for (executor, loaded_family) in [("serve-glm", glm.family_id()), ("serve-mimo", mimo.family_id())] {
@@ -355,8 +356,8 @@ mod tests {
 
     #[test]
     fn muse_loaded_identity_is_published_through_the_serving_context() {
-        let config = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-            &cuteafd_loader::plan::testing::muse_spark_config()).unwrap();
+        let config = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::muse_spark_config()).unwrap();
         config.release_geometry().unwrap();
         assert_eq!(config.family_id(), "muse_spark");
         struct RestoreContext(ServerContext);
@@ -379,8 +380,8 @@ mod tests {
 
     #[test]
     fn ml4_loaded_identity_uses_glm_executor_without_relabeling_the_checkpoint() {
-        let config = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(
-            &cuteafd_loader::plan::testing::mistral_large4_config()).unwrap();
+        let config = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(
+            &cuteafd_loader_placement::plan::testing::mistral_large4_config()).unwrap();
         assert_eq!(config.family_id(), "mistral_large4");
         let mut context = ServerContext { command: "serve-glm".into(), ..Default::default() };
         context.set_family(config.family_id());

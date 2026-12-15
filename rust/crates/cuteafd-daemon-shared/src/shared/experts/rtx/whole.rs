@@ -5,8 +5,7 @@ use crate::shared::{experts::fp8::{self, Fp8Experts, Fp8Layer},
     memory::{device::{Allocation, Device, DeviceOwner, Event}, receipts::Inventory, Tag}};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::Fp8MoeInfo;
-use cuteafd_loader::{formats::fp8_experts::{Fp8ExpertTensors, Slicing},
-    serving_capacity::{fp8moe_tp2_workspace, WeightArenaLayout}};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing, serving_capacity::fp8moe_tp2_workspace, serving_capacity::WeightArenaLayout};
 use std::{ffi::c_void, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone)]
@@ -18,7 +17,7 @@ pub struct WholePlan {
     pub workspace_bytes: usize,
 }
 
-fn validate_layers(layers: &[usize], shape: &cuteafd_loader::RoutedExpertShape) -> Result<()> {
+fn validate_layers(layers: &[usize], shape: &cuteafd_loader_io::RoutedExpertShape) -> Result<()> {
     ensure!(!layers.is_empty() && layers.windows(2).all(|ids| ids[0] < ids[1])
         && layers.iter().all(|layer| (shape.first_layer..shape.layers).contains(layer)),
         "invalid whole routed expert backbone inventory {layers:?}");
@@ -57,7 +56,7 @@ impl<'a> Whole<'a> {
         let metadata = fp8::package_metadata(&directory, &tensors, layers, 1, 0, slicing)?;
         validate_info(&metadata.info, &tensors, layers, slicing, max_rows)?;
         let arena = crate::shared::experts::weight_layout::layout(device, "fp8",
-            cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, layers, 1, 0, slicing)?)?;
+            cuteafd_loader_placement::serving_capacity::fp8_expert_regions(&tensors, layers, 1, 0, slicing)?)?;
         let (scratch_bytes, output_bytes, workspace_bytes) = fp8moe_tp2_workspace(
             metadata.scratch_for(max_rows)?, tensors.shape().hidden, max_rows)?;
         Ok(WholePlan { directory, arena, scratch_bytes, output_bytes, workspace_bytes })
@@ -180,8 +179,8 @@ impl RtxExpertLayer for Whole<'_> {
 mod tests {
     use super::*;
     use cuteafd_ffi::fp8_moe::{Fp8MoeActivation, Fp8MoeProjection, Fp8MoeWeights};
-    use cuteafd_loader::{formats::fp8_experts::ExpertFormat, plan::testing::{fp8, mxfp4, nvfp4, write_snapshot},
-        RoutedExpertShape};
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, plan::testing::fp8, plan::testing::mxfp4, plan::testing::nvfp4, plan::testing::write_snapshot};
 
     #[test]
     fn whole_package_uses_catalog_geometry_and_checkpoint_native_arithmetic() -> Result<()> {
@@ -199,7 +198,7 @@ mod tests {
                 weights.extend(match format {
                     ExpertFormat::Fp8Block128 => fp8(&name, n, k, None),
                     ExpertFormat::Mxfp4 => mxfp4(&name, n, k),
-                    ExpertFormat::Mxfp8 => cuteafd_loader::plan::testing::mxfp8(&name, n, k),
+                    ExpertFormat::Mxfp8 => cuteafd_loader_placement::plan::testing::mxfp8(&name, n, k),
                     ExpertFormat::Nvfp4 => nvfp4(&name, n, k),
                     ExpertFormat::Bf16 => unreachable!(),
                 });

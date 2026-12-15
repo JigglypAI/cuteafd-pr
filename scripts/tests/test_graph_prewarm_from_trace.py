@@ -2110,7 +2110,7 @@ def test_dense_qwen_engine_graph_lifetime_reconciliation_contract():
     assert "external top-1024 quality is qualified separately" in golden
     verify = (root / "rust/crates/cuteafd-family-qwen3-5/src/families/qwen3_5/verify.rs").read_text()
     assert "if self.graphs.enabled && plan.stride > 0" in verify
-    admission = (root / "rust/crates/cuteafd-loader/src/placement/families/qwen3_5/admission.rs").read_text()
+    admission = (root / "rust/crates/cuteafd-loader-qwen3-5/src/placement/families/qwen3_5/admission.rs").read_text()
     assert 'id: "rtx0".into()' in admission
     assert "graph_capture_stats" not in graph
 

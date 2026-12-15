@@ -19,10 +19,7 @@ use cuteafd_engine::{
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::ergo::{
-    ErgoAttention, ErgoConfig,
-    cache::{ErgoCacheLayout, ErgoStateLayout, PAGE_ROWS, StateAt},
-};
+use cuteafd_loader_ergo::{families::ergo::ErgoAttention, families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::cache::ErgoStateLayout, families::ergo::cache::PAGE_ROWS, families::ergo::cache::StateAt};
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
@@ -698,7 +695,7 @@ mod tests {
     #[test]
     fn rank_extents_match_planner_for_mixed_records() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::*;
-        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
         for ranks in [1, 2] {
             for full in [Bf16, Fp8, I8] {
                 for sliding in [Bf16, Fp8, I8] {
@@ -1340,7 +1337,7 @@ mod tests {
     /// C4: the drafter's records join Ergo's identity; off keeps it unchanged.
     #[test]
     fn c4_identity_carries_the_draft_records_only_when_drafting() -> Result<(), BoxError> {
-        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
         let layout = ErgoCacheLayout::with_formats(&cfg, 1, cuteafd_core::GqaRowServingLayout::Fp8,
             cuteafd_core::GqaRowServingLayout::Fp8)?;
         let target = layout.prefix_identity(&cfg);

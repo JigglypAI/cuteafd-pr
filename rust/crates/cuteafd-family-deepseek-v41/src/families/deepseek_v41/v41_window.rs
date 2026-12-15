@@ -5,7 +5,7 @@ use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41Kv};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{
     ffi::c_void,
     marker::PhantomData,
@@ -459,7 +459,7 @@ impl<'a> WindowStorage<'a> {
     /// Plain scratch bytes for units of up to `unit` rows.
     pub fn scratch_bytes(library: &NativeLibrary, unit: u32) -> Result<usize> {
         let scratch = library.v41_fp8_decode_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize;
-        let layout = cuteafd_loader::serving_capacity::v41_workspace::window(unit as usize, unit as usize, &[0], scratch)?;
+        let layout = cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(unit as usize, unit as usize, &[0], scratch)?;
         Ok(layout.view("layer0.values").context("window proposal boundary")?.offset())
     }
     /// One layer's planes over `rows` rows.
@@ -477,7 +477,7 @@ impl<'a> WindowStorage<'a> {
         } else {
             library.v41_fp8_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize
         };
-        Ok(cuteafd_loader::serving_capacity::v41_workspace::window(rows, unit as usize,
+        Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit as usize,
             &(0..layers).collect::<Vec<_>>(), scratch)?.bytes())
     }
     /// Planes for `layers` over `rows` reserve rows, scratch for units of up to
@@ -501,7 +501,7 @@ impl<'a> WindowStorage<'a> {
             library.v41_fp8_matrix_plan(unit as u32, 5120, 512)?
         };
         let arena = crate::shared::memory::weight_arena::workspace_arena(library,
-            cuteafd_loader::serving_capacity::v41_workspace::window(rows, unit, layers, fp8.info().scratch_bytes as usize)?,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, fp8.info().scratch_bytes as usize)?,
             cuteafd_core::memory_layout::ArenaTag::workspace("v41/window-proposal"))?;
         let plane = |name: &str| -> Result<_> {
             let bytes = arena.layout().view(name).context("window plane")?.bytes();
@@ -1176,7 +1176,7 @@ mod cold_capture_tests {
         // SAFETY: checkpoint, library, inputs and request state outlive every wave.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let query_weights = AttentionQueryWeights::load(&library, &catalog, 2, usize::MAX, 1 << 20)?;
         let weights = WindowWeights::load(&library, &catalog, 2, usize::MAX, 1 << 20)?;

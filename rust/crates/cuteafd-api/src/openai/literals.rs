@@ -1,5 +1,5 @@
 //! Keep caller text separate from the control tokens a chat template emits.
-use cuteafd_loader::{LiteralSpans, LiteralTokens};
+use cuteafd_loader_io::{LiteralSpans, LiteralTokens};
 use serde_json::Value;
 
 /// How a family decodes JSON-encoded assistant `tool_calls[].function.arguments`.
@@ -387,7 +387,7 @@ mod tests {
         chat::{glm5, qwen4},
         ModelEncoding, ModelProfile, NativeLimits,
     };
-    use cuteafd_loader::LoadedTokenizer;
+    use cuteafd_loader_io::LoadedTokenizer;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -514,10 +514,7 @@ mod tests {
 
     #[test]
     fn media_literals_in_all_roles_remain_text_with_and_without_real_images() {
-        use cuteafd_loader::media::{
-            EncoderId, ImageFamily, ImageGrid, ImageKey, PreparedImage, ProcessorConfig,
-            SpanExpander,
-        };
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ImageGrid, media::ImageKey, media::PreparedImage, media::ProcessorConfig, media::SpanExpander};
         let dir = snapshot();
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
         let literals = MARKERS
@@ -590,7 +587,7 @@ mod tests {
                     };
                     let images = if real_image {
                         vec![PreparedImage {
-                            key: ImageKey([0; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]),
+                            key: ImageKey([0; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]),
                             grid: ImageGrid { t: 1, h: 2, w: 2 },
                             rgb8: Arc::from([0; 3]), pixels:cuteafd_core::media::ImagePixels::full(32,32),
                             tokens: 4,
@@ -739,7 +736,7 @@ mod tests {
 
     #[test]
     fn ordinary_image_request_ids_match_unshielded_checkpoint_rendering() {
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let dir = snapshot();
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
         for profile in profiles() {
@@ -805,10 +802,7 @@ mod tests {
     #[test]
     fn structural_audio_survives_literal_media_spans() {
         use cuteafd_core::AudioKey;
-        use cuteafd_loader::media::{
-            audio::{AudioGeometry, PreparedAudio},
-            SpanExpander,
-        };
+        use cuteafd_loader_io::{media::audio::AudioGeometry, media::audio::PreparedAudio, media::SpanExpander};
         let dir = snapshot();
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
         let tokens = LiteralTokens::from_snapshot(dir.path()).unwrap();
@@ -1342,7 +1336,7 @@ mod tests {
     #[test]
     fn extra_content_part_keys_shield_control_tokens_without_touching_media() {
         use crate::openai::chat::{hy4_flash, minimax, step5};
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let extra = [
             "[e~[",
             "]~b]",
@@ -1721,7 +1715,7 @@ mod tests {
     #[test]
     fn file_parts_and_unexpected_media_keys_cannot_inject_or_emit_fake_placeholders() {
         use crate::openai::chat::{hy4_flash, minimax};
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let extra = [
             "[e~[",
             "]~b]",
@@ -1973,7 +1967,7 @@ mod tests {
             deepseek::v41_turns::{V41Turns, V41_1214_MODEL_ID},
             hy4_flash,
         };
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
 
         let dir = snapshot();
         let vision = Arc::new(
@@ -3386,7 +3380,7 @@ mod official_tests {
     #[ignore = "requires CUTEAFD_LITERAL_SNAPSHOT and CUTEAFD_LITERAL_FAMILY"]
     async fn official_media_literals_http_admission_and_count() {
         use base64::Engine;
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig, SpanExpander};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig, media::SpanExpander};
         let snapshot =
             std::path::PathBuf::from(std::env::var_os("CUTEAFD_LITERAL_SNAPSHOT").unwrap());
         let family = std::env::var("CUTEAFD_LITERAL_FAMILY").unwrap();
@@ -3418,7 +3412,7 @@ mod official_tests {
                 .unwrap(),
             ));
         }
-        let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(&snapshot).unwrap();
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&snapshot).unwrap();
         let config: Value =
             serde_json::from_slice(&std::fs::read(snapshot.join("config.json")).unwrap()).unwrap();
         let url = format!(
@@ -3442,7 +3436,7 @@ mod official_tests {
                 limits: NativeLimits::default(),
                 images: images::ImageDecoder::new(4),
                 stats: Arc::new(Mutex::new(Value::Null)),
-                tables: cuteafd_loader::MappedTableStatsReader::default(),
+                tables: cuteafd_loader_io::MappedTableStatsReader::default(),
                 admission: admission::Admission::new(4, std::time::Duration::from_secs(25)),
                 recorded_health: Default::default(),
                 profile: Arc::new(profile.clone()),
@@ -3488,7 +3482,7 @@ mod official_tests {
             let ids = job.encode_prompt(&tokenizer).unwrap();
             let expanded_len = if family == "deepseek" {
                 let expanded =
-                    cuteafd_loader::V41VisionPrompt::expand(&ids, job.images, 100000).unwrap();
+                    cuteafd_loader_io::V41VisionPrompt::expand(&ids, job.images, 100000).unwrap();
                 assert_eq!(expanded.images.len(), usize::from(real_image));
                 expanded.tokens.len()
             } else {

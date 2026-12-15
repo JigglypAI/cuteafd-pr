@@ -18,7 +18,7 @@ use cuteafd_engine::prefix::{BoxError, DraftPageAttachment, DraftPageId, FamilyL
     PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::ling3::{cache::{self, KdaState}, Ling3Config};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaState, families::ling3::Ling3Config};
 use std::rc::Rc;
 
 const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;

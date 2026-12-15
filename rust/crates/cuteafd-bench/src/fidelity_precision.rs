@@ -1,5 +1,5 @@
 //! Fidelity bars follow routed-expert precision, not dense/head storage.
-use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView, Exlr8Codec};
+use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::checkpoint::Exlr8Codec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -551,7 +551,7 @@ mod tests {
                 .find(|v| v["name"] == "k8-compact").unwrap();
             v["metadata_sha256"]["config.k8.json"] = format!("{:x}", Sha256::digest(bytes)).into();
             let metadata = serde_json::from_value(v["metadata_sha256"].clone()).unwrap();
-            v["fingerprint"] = cuteafd_loader::plan::checkpoint::mc::variant_fingerprint(
+            v["fingerprint"] = cuteafd_loader_placement::plan::checkpoint::mc::variant_fingerprint(
                 CoreView::K8Compact, &shared, &metadata).into();
             std::fs::write(path.join("cuteafd-mc.json"), serde_json::to_vec(&mc).unwrap()).unwrap();
             assert!(matches!(score(&settings), Err(Error::Invalid(reason)) if reason.contains("unsupported EXLR8-v4 routed codec")));
@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn score_requires_valid_consistent_core_view_settings_and_a_bound_original() {
-        use cuteafd_loader::plan::testing::{t, write_mc_snapshot};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_mc_snapshot};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path();
         let config = json!({"quantization_config":{"quant_method":"exl3","bits":2}});
@@ -584,7 +584,7 @@ mod tests {
     }
 
     fn build_native_exlr8_v4_manifest_bytes(routed_width: f64) -> Vec<u8> {
-        use cuteafd_loader::plan::exlr8::{pmul1x, v4};
+        use cuteafd_loader_placement::{plan::exlr8::pmul1x, plan::exlr8::v4};
         use std::fmt::Write as _;
         let routed_row = serde_json::to_string(&vec![routed_width; pmul1x::UNITS]).unwrap();
         let mut gate_up = String::with_capacity((routed_row.len() + 1) * pmul1x::EXPERTS + 2);
@@ -616,11 +616,11 @@ mod tests {
     }
 
     fn seed_native_exlr8_v4_snapshot(snapshot: &Path, routed_width: f64) {
-        use cuteafd_loader::plan::exlr8::v4;
+        use cuteafd_loader_placement::plan::exlr8::v4;
         use std::sync::OnceLock;
         static BASE_FILES: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
         let (cfg_bytes, index_bytes, default_manifest) = BASE_FILES.get_or_init(|| {
-            let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
+            let mut cfg = cuteafd_loader_placement::plan::testing::kimi_k3_config();
             cfg["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
             let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
             cfg["text_config"]["dsa_config"] = json!({
@@ -767,10 +767,10 @@ mod tests {
         let v4_cfg: Value =
             serde_json::from_slice(&std::fs::read(conflict_plain_mc.path().join("config.json")).unwrap())
                 .unwrap();
-        cuteafd_loader::plan::testing::write_mc_snapshot(
+        cuteafd_loader_placement::plan::testing::write_mc_snapshot(
             conflict_plain_mc.path(),
             &v4_cfg,
-            &[cuteafd_loader::plan::testing::t("lm_head.weight", "BF16", &[128, 128])],
+            &[cuteafd_loader_placement::plan::testing::t("lm_head.weight", "BF16", &[128, 128])],
             &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]),
         );
         for settings in [
@@ -1035,7 +1035,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("config.json"),
-            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap(),
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap(),
         )
         .unwrap();
         let settings = json!([{"name": "exlr8-manifest", "value": "k1p5"}]);

@@ -6,7 +6,7 @@ use super::block::forward;
 use super::reference::{Layer, Matrix, Reference};
 use anyhow::{Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 use std::collections::BTreeMap;
 
 fn fixtures() -> std::path::PathBuf {
@@ -17,7 +17,7 @@ fn load() -> Result<BTreeMap<String, (Vec<usize>, Vec<f32>)>> {
     let path = fixtures().join("model.safetensors");
     let bytes = std::fs::read(&path)?;
     let mut out = BTreeMap::new();
-    for meta in cuteafd_loader::read_safetensors_metadata(&path)? {
+    for meta in cuteafd_loader_io::read_safetensors_metadata(&path)? {
         let raw = &bytes[meta.byte_offset as usize..(meta.byte_offset + meta.byte_length) as usize];
         let values: Vec<f32> = match meta.dtype {
             DType::Bf16 => raw.chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect(),
@@ -248,7 +248,7 @@ fn oracle_without_bf16_rounding_matches_the_official_fp32_model() -> Result<()> 
     let tokens: Vec<u32> = serde_json::from_value(record["tokens"].clone())?;
     let exact: Vec<Vec<f32>> = serde_json::from_value(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["logits"].clone())?;
     let mut ops = reference(&cfg)?;
-    let logits = cuteafd_loader::families::muse_spark::reference::without_bf16_rounding(||
+    let logits = cuteafd_loader_muse_spark::families::muse_spark::reference::without_bf16_rounding(||
         forward(&cfg, &mut ops, &tokens, cfg.layers))?;
     let (worst, top1) = compare(&logits, &exact);
     eprintln!("muse oracle (no BF16 rounding) vs official FP32: max |logit diff| {worst:.6}, top-1 {top1}/{}", tokens.len());

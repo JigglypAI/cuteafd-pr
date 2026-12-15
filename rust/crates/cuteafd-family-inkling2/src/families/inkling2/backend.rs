@@ -101,13 +101,13 @@ pub struct InklingBackend<'a> {
     host: Option<cuteafd_hostcache::config::Config>,
     profile: RefCell<[f64; 2]>,
     pending: RefCell<Option<Pending<'a>>>,
-    selector: Vec<cuteafd_loader::placement::planner::Allocation>,
+    selector: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     selector_ready: std::cell::Cell<bool>,
     vision: Option<crate::shared::vision::perception::Binding>,
 }
 impl<'a> InklingBackend<'a> {
     pub fn new(execution: Execution<'a>, context: usize,
-        host: Option<cuteafd_hostcache::config::Config>, plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<Self> {
+        host: Option<cuteafd_hostcache::config::Config>, plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<Self> {
         let library = execution.requests.decode.stream.device.library;
         let cache = execution.requests.cache.clone();
         ensure!(context > 0 && context <= execution.cfg.max_position && context <= cache.layout.pool_pages*64,
@@ -161,9 +161,9 @@ impl<'a> InklingBackend<'a> {
         for (index, (placement, tokens)) in sequences.iter().enumerate() {
             self.check(placement, tokens, pool)?;
             let cfg = &self.execution.borrow().cfg;
-            let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)?.ring_rows;
+            let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)?.ring_rows;
             debug_assert!(tokens.len() <= ring-cfg.window, "verify append exceeds ring dead horizon");
-            cuteafd_loader::families::inkling2::verify::verify_ring(cfg.window, ring, tokens.len())?;
+            cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(cfg.window, ring, tokens.len())?;
             ensure!(slots.insert(placement.slot), "Inkling decode aliases a request state slot");
             members.push(UnitSegment { sequence: index, rows: spans[index].clone(),
                 tokens: placement.len..placement.len+tokens.len(),
@@ -220,12 +220,12 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Location};
         ensure!(!self.selector_ready.get(), "Inkling selector initialized twice");
         selector.reserve_sampler()?;
         let physical = [self.execution.borrow().requests.decode.stream.device.id];
         let mut inventory = crate::shared::memory::receipts::Inventory::new(CoordinatorDevices::new(&physical)?, "selector",
-            cuteafd_loader::placement::planner::serving::ServingOwners::LIFETIME,
+            cuteafd_loader_placement::placement::planner::serving::ServingOwners::LIFETIME,
             cuteafd_core::memory_layout::Category::Workspace, "Inkling selector");
         selector.allocation_receipts(&mut inventory, "next")?;
         for receipt in &mut inventory.receipts {
@@ -449,11 +449,11 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
 
 fn scoring_verify_capacity(
     decode_rows: usize,
-    cfg: &cuteafd_loader::families::inkling2::Inkling2Config,
+    cfg: &cuteafd_loader_inkling2::families::inkling2::Inkling2Config,
 ) -> usize {
-    let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)
+    let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(cfg, true, 1)
         .map(|layout| layout.ring_rows.saturating_sub(cfg.window))
-        .unwrap_or(cuteafd_loader::placement::families::inkling2::DECODE_ROWS as usize);
+        .unwrap_or(cuteafd_loader_inkling2::placement::families::inkling2::DECODE_ROWS as usize);
     decode_rows.min(ring)
 }
 
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn wide_decode_rows_chunks_inkling_scoring_within_swa_ring_allowance() -> Result<()> {
         use crate::shared::probe::{score_plan, ScorePath};
-        let cfg = cuteafd_loader::families::inkling2::Inkling2Config {
+        let cfg = cuteafd_loader_inkling2::families::inkling2::Inkling2Config {
             vocab_size: 201024, unpadded_vocab_size: 200058, hidden: 5120, layers: 64,
             heads: 40, kv_heads: 8, head_dim: 128, d_rel: 16, rel_extent: 1024,
             local: (0..64).map(|l| (l + 1) % 4 != 0).collect(), window: 1024, sconv_kernel: 4,
@@ -528,7 +528,7 @@ mod tests {
             gate_softcap: 15.0, up_softcap: 15.0, route_scale: 1.0, final_softcap: 30.0,
             max_position: 131_072, eos: vec![200_006],
         };
-        let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg, true, 1)?.ring_rows;
+        let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(&cfg, true, 1)?.ring_rows;
         assert_eq!(ring - cfg.window, 64);
 
         let capacity = scoring_verify_capacity(128, &cfg);
@@ -540,7 +540,7 @@ mod tests {
         assert!(!decode_steps.is_empty());
         for step in decode_steps {
             assert!(step.tokens.len() <= 64, "scoring chunk {} exceeds 64-row ring step", step.tokens.len());
-            cuteafd_loader::families::inkling2::verify::verify_ring(cfg.window, ring, step.tokens.len())?;
+            cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(cfg.window, ring, step.tokens.len())?;
         }
 
         let err = score_plan(583, 64, 4096, capacity, Some(65), ScorePath::Decode, false).unwrap_err();
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn recurrent_native_seven_token_only_history_always_explores() -> Result<()> {
         use cuteafd_core::{DraftControl, DraftHistory, DraftOutcome, DrafterSpec, HeadScore};
-        let config = cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig::from_hf(
+        let config = cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig::from_hf(
             &serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         let width = config.predictions();
         assert_eq!(width, 7);
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn agreeing_history_copies_preserve_exact_fir_prefixes() -> Result<()> {
-        use cuteafd_loader::families::inkling2::verify::{accepted_history, Source};
+        use cuteafd_loader_inkling2::{families::inkling2::verify::accepted_history, families::inkling2::verify::Source};
         let mut history: Vec<u32> = (1..=8).collect();
         history.extend(20..60);
         history.extend(900..910);

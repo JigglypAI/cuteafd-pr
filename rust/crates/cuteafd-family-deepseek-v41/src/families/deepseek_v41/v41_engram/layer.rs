@@ -7,7 +7,7 @@ use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::shared::decode_graph::{CacheAttached, RowGraphs};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 #[cfg(test)]
 thread_local! {
     static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -155,7 +155,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
     pub fn device_bytes(library:&NativeLibrary,capacity:usize)->Result<usize> {
         ensure!(capacity>0 && capacity<=4096,"invalid engram gate capacity");
         let scratch=library.v41_fp8_matrix_plan(capacity as u32,6144,25600)?.info().scratch_bytes as usize;
-        Ok(cuteafd_loader::serving_capacity::v41_workspace::engram(capacity, scratch)?.bytes())
+        Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(capacity, scratch)?.bytes())
     }
     pub fn new(
         weights: &'weights EngramLayerWeights<'library>,
@@ -173,7 +173,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         let kernel = library.v41_fp8_matrix_plan(unit as u32, 6144, 25600)?;
         let scratch_bytes = kernel.info().scratch_bytes as usize;
         let arena = crate::shared::memory::weight_arena::workspace_arena(library,
-            cuteafd_loader::serving_capacity::v41_workspace::engram(unit, scratch_bytes)?,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(unit, scratch_bytes)?,
             cuteafd_core::memory_layout::ArenaTag::workspace("v41/engram-layer"))?;
         let plane = |name| -> Result<_> {
             let bytes = arena.layout().view(name).context("Engram plane")?.bytes();

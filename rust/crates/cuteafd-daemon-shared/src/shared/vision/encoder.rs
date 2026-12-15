@@ -1,7 +1,7 @@
 //! Shared local/remote vision encoder wrapper and placement helpers used by GLM 5.x and GLM 5.3 Flash.
 use anyhow::{Context, Result};
 use cuteafd_engine::media::EncodeJob;
-use cuteafd_loader::plan::MediaMode;
+use cuteafd_loader_plan::plan::MediaMode;
 use std::sync::Arc;
 
 pub fn local_vision_gpu(mode: MediaMode, device: i32, split_device: Option<i32>) -> Result<i32> {
@@ -9,7 +9,7 @@ pub fn local_vision_gpu(mode: MediaMode, device: i32, split_device: Option<i32>)
     if let MediaMode::Rtx(Some(gpu)) = mode {
         return Ok(i32::try_from(gpu)?);
     }
-    let rank = cuteafd_loader::plan::encoder::rtx_encoder_gpu(
+    let rank = cuteafd_loader_plan::plan::encoder::rtx_encoder_gpu(
         mode,
         false,
         1 + usize::from(split_device.is_some()),
@@ -69,8 +69,8 @@ impl RemoteVision {
     pub fn placement(
         &self,
         mode: MediaMode,
-    ) -> Result<(cuteafd_loader::plan::encoder::EncoderKind, Vec<usize>)> {
-        use cuteafd_loader::plan::encoder::EncoderKind;
+    ) -> Result<(cuteafd_loader_plan::plan::encoder::EncoderKind, Vec<usize>)> {
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
         if let Some(ranks) = &self.physical_ranks {
             return Ok((EncoderKind::Spark { rank: ranks[0] }, ranks[1..].to_vec()));
         }

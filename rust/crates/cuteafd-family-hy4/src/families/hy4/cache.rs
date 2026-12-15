@@ -17,11 +17,11 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::hy4::execution::{CacheLayout, INDEX_PAGE_BYTES};
-use cuteafd_loader::families::hy4::Hy4Config;
+use cuteafd_loader_hy4::{families::hy4::execution::CacheLayout, families::hy4::execution::INDEX_PAGE_BYTES};
+use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::{BmsStaging, MlaKvLayout};
-use cuteafd_loader::families::hy4_bms::BmsOwners;
-use cuteafd_loader::families::hy4_common::PAGE_ROWS;
+use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
+use cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -289,7 +289,7 @@ impl<'a> Hy4CacheRank<'a> {
 
     pub fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         let location = inventory.location(self.device.id)?;
-        let cuteafd_loader::placement::planner::Device::Coordinator(gpu) = location.device else {
+        let cuteafd_loader_placement::placement::planner::Device::Coordinator(gpu) = location.device else {
             anyhow::bail!("Hy4 cache is not coordinator-owned");
         };
         self.dsa_kv
@@ -465,7 +465,7 @@ pub struct Hy4Placement {
     pub units: Vec<u32>,
     pub slot: usize,
     pub len: usize,
-    pub rope: std::sync::Arc<cuteafd_loader::families::hy4::vision::RopePositions>,
+    pub rope: std::sync::Arc<cuteafd_loader_io::media::vision_contracts::hy4::RopePositions>,
     pub media: Option<std::sync::Arc<cuteafd_engine::media::RequestMedia>>,
 }
 
@@ -767,7 +767,7 @@ mod tests {
     use crate::shared::prefix::CudaCopyEngine;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::hy4::{Hy4IndexerKind, IndexCacheSchedule};
+    use cuteafd_loader_hy4::{families::hy4::Hy4IndexerKind, families::hy4::IndexCacheSchedule};
 
     #[test]
     fn hy4_pages_only_prefix_cache_restores_and_copies_tails_byte_identically() -> Result<()> {

@@ -12,7 +12,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding};
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
-use cuteafd_loader::{families::inkling2::draft::Selection, families::inkling2_mini::{admission::{gather_with_weights, Coordinator, FactsRequest, SelectedWeights}, execution::DECODE_ROWS, Inkling2MiniConfig}, placement::{families::inkling2_mini::{self as shared, AdmittedMini, LocalPackage, MiniInputs}, planner::PrefillShape, ResidentWeights}, plan::Checkpoint};
+use cuteafd_loader_inkling2::{families::inkling2::draft::Selection, families::inkling2_mini::admission::gather_with_weights, families::inkling2_mini::admission::Coordinator, families::inkling2_mini::admission::FactsRequest, families::inkling2_mini::admission::SelectedWeights, families::inkling2_mini::execution::DECODE_ROWS, families::inkling2_mini::Inkling2MiniConfig, placement::families::inkling2_mini as shared, placement::families::inkling2_mini::AdmittedMini, placement::families::inkling2_mini::LocalPackage, placement::families::inkling2_mini::MiniInputs};
+use cuteafd_loader_placement::{placement::planner::PrefillShape, placement::ResidentWeights, plan::Checkpoint};
 use cuteafd_core::GqaRowServingLayout;
 use std::{path::Path, sync::Arc};
 
@@ -59,8 +60,8 @@ fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("inkling2_mini", options.kv_format, Some(options.swa_format))?;
     ensure!(options.device >= 0, "Inkling 2 Mini requires a valid GPU device");
     cuteafd_core::concurrency::validate("inkling2_mini", options.sequences)?;
-    let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg.text, true, 1)?.ring_rows;
-    cuteafd_loader::families::inkling2::verify::verify_ring(cfg.text.window, ring, DECODE_ROWS)?;
+    let ring = cuteafd_loader_inkling2::families::inkling2::execution::SequenceLayout::new(&cfg.text, true, 1)?.ring_rows;
+    cuteafd_loader_inkling2::families::inkling2::verify::verify_ring(cfg.text.window, ring, DECODE_ROWS)?;
     ensure!(
         options.context_tokens == 0 || options.context_tokens <= cfg.text.max_position as u64,
         "Inkling 2 Mini context exceeds checkpoint"
@@ -92,8 +93,8 @@ pub fn prepare<'a>(
     cfg: &Inkling2MiniConfig,
     options: Options<'_>,
 ) -> Result<Prepared<'a>> {
-    use cuteafd_loader::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
-    let bms_layout = cuteafd_loader::families::inkling2_mini::admission::require_bms_options(
+    use cuteafd_loader_inkling2::{families::inkling2::bms_admission::CandidateAdmission, families::inkling2::bms_plan};
+    let bms_layout = cuteafd_loader_inkling2::families::inkling2_mini::admission::require_bms_options(
         options.kv_format, options.swa_format, options.decode_graphs, options.vision.vision,
         options.drafter, options.dflash.is_some(), match options.prefix.host_cache_bytes {
             HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes),
@@ -108,8 +109,8 @@ pub fn prepare<'a>(
     let eos = encoding.eos_token_ids();
     ensure!(eos == [200_006], "Inkling 2 Mini EOS differs from native marker");
     let catalog = match &checkpoint.view {
-        Some(view) => cuteafd_loader::read_expert_catalog_view(view)?,
-        None => cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?,
+        Some(view) => cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_inkling2::FAMILIES)?,
+        None => cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&checkpoint.snapshot, cuteafd_loader_inkling2::FAMILIES)?,
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
     let bms_prototype=bms_layout.map(|layout|CandidateAdmission::mini(cfg,layout,options.swa_format,
@@ -126,7 +127,7 @@ pub fn prepare<'a>(
     // the sampled pre-weight code; `decide` publishes the decision once they bound.
     let taps = options.drafter.is_some() || options.dflash.is_some();
     let mut live_facts = {
-        use cuteafd_loader::serving_capacity::inkling2_mini_graphs;
+        use cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs;
         let keys = inkling2_mini_graphs::KeySpace::for_config(options.sequences, options.decode_rows as usize, taps);
         // Graph state only reads whether a reserve is charged; the exact-row census decides it.
         let policy = inkling2_mini_graphs::policy(0, keys, options.decode_graphs)?;
@@ -137,14 +138,14 @@ pub fn prepare<'a>(
     let bind_live = super::live::resolve(options.decode_graph_buckets, &live_facts)?.active();
     let mut kernels = None;
     let mut module_pins = Vec::new();
-    let load_128 = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(options.decode_rows as usize) == 128;
+    let load_128 = cuteafd_loader_inkling2::families::inkling2_mini::execution::replay_capacity(options.decode_rows as usize) == 128;
     let devices = [options.device];
     let runtime = RuntimeInventory::measure(library, &devices, InventoryPhase::PreWeight, |_| {
         programs.program("inkling2_padded_transpose_bf16_r16_c1024_p64", &["source", "output"])?;
         if let Some(prototype)=&bms_prototype {
             let rank=&prototype.ranks[0];
             kernels=Some(MiniKernels::bind_bms_candidate(programs,rank)?);
-            let names=cuteafd_loader::families::inkling2::bms_target_names(true,1,options.decode_rows as usize,rank.layout)?;
+            let names=cuteafd_loader_inkling2::families::inkling2::bms_target_names(true,1,options.decode_rows as usize,rank.layout)?;
             let (loaded,_)=programs.load_matching(|name|names.iter().any(|n|n==name))?;
             ensure!(loaded==names.len(),"Mini BMS selected code not fully loaded before sample");
         } else {
@@ -154,7 +155,7 @@ pub fn prepare<'a>(
         }
         if options.drafter.is_some() || options.dflash.is_some() {
             programs.load_matching(|name| {
-                cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
+                cuteafd_loader_inkling2::families::inkling2::selected_draft_program(name, recurrent)
                     || name.starts_with("draft_bf16_")
                     || name == "fir_history_commit"
                     || (load_128 && name == "fir_history_commit_m128")
@@ -181,7 +182,7 @@ pub fn prepare<'a>(
     let bucketed = super::live::decide(options.decode_graph_buckets, &live_facts, taps)?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     let sample = &runtime.gpus[0];
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let host_cache_bytes = match options.prefix.host_cache_bytes {
         HostBudget::Auto => None,
         HostBudget::Bytes(bytes) => Some(bytes),
@@ -224,11 +225,11 @@ pub fn prepare<'a>(
     let inputs = gather_with_weights(&request, selected_weights)?;
     let admitted = inputs.admit(shared::request(
         inputs.context,options.pool_tokens,inputs.routed.len(),options.prefill,
-        cuteafd_loader::placement::planner::Operation::Serving,inputs.resident_weight_limit,
+        cuteafd_loader_placement::placement::planner::Operation::Serving,inputs.resident_weight_limit,
     ))?;
     if admitted.bms_candidate().is_some() {
-        ensure!(inputs.code==0 && cuteafd_loader::placement::sampled_baseline::charged_once(&admitted.solved,
-            cuteafd_loader::placement::planner::Location::coordinator(0), sample.total_bytes, sample.free_bytes),
+        ensure!(inputs.code==0 && cuteafd_loader_placement::placement::sampled_baseline::charged_once(&admitted.solved,
+            cuteafd_loader_placement::placement::planner::Location::coordinator(0), sample.total_bytes, sample.free_bytes),
             "Mini BMS preloaded code not charged exactly once");
         super::owners::RequestOwners::validate_bms(programs,&inputs,&admitted)?;
     }
@@ -262,7 +263,7 @@ fn artifact_hash(path: &Path, kind: &'static str) -> Option<String> {
 fn publish_allocating_plan(prepared: &Prepared<'_>, options: &Options<'_>,
     checkpoint: &Checkpoint, library: &NativeLibrary) {
     let admitted = &prepared.admitted.solved;
-    cuteafd_loader::placement::reserve::log_plan(admitted, "inkling2_mini");
+    cuteafd_loader_placement::placement::reserve::log_plan(admitted, "inkling2_mini");
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "inkling2_mini",
@@ -292,7 +293,7 @@ pub enum WholeUse { Serving, Golden }
 pub fn whole<'a>(
     library: &'a Arc<NativeLibrary>,
     programs: &'a Programs<'a>,
-    view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     checkpoint: &Checkpoint,
     cfg: &Inkling2MiniConfig,
     options: Options<'_>,
@@ -331,10 +332,10 @@ pub fn whole<'a>(
             .vision
             .as_ref()
             .and_then(|v| v.admitted(&prepared.admitted.solved)),
-        cuteafd_loader::media::ImageFamily::Inkling2,
+        cuteafd_loader_io::media::ImageFamily::Inkling2,
         prepared.inputs.vision.as_ref().map_or(0, |v| v.media_cache),
     )?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_inkling2::FAMILIES)?;
     let device = Device {
         library,
         id: options.device,
@@ -387,7 +388,7 @@ pub fn whole<'a>(
             .context("delivered Mini drafter has no admission facts")?;
         let mut layout = facts.layout.clone();
         let rank = &mut layout.runtime[0];
-        *rank = cuteafd_loader::formats::block_dspark::recurrent::runtime::RecurrentRuntimeLayout::new(
+        *rank = cuteafd_loader_inkling2::families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout::new(
             &layout.config,
             rank.slots,
             rank.sequences,
@@ -433,11 +434,11 @@ pub fn whole<'a>(
         crate::shared::draft::report::publish(report);
     }
 
-    let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+    let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
     let mut weights_inv = crate::shared::memory::receipts::Inventory::new(
         devices,
         "inkling_mini_target",
-        cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+        cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
         cuteafd_core::memory_layout::Category::Weights,
         "Inkling 2 Mini target",
     );
@@ -465,7 +466,7 @@ pub fn whole<'a>(
     let mut inventory = crate::shared::memory::receipts::Inventory::new(
         devices,
         "retained",
-        cuteafd_loader::placement::planner::Lifetime::TARGET,
+        cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
         cuteafd_core::memory_layout::Category::Workspace,
         "Inkling 2 Mini requests",
     );
@@ -482,12 +483,12 @@ pub fn whole<'a>(
     }
 
 
-    let graph_keys = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
+    let graph_keys = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
         inputs.sequences,
         decode_rows,
         inputs.drafter.is_some() || inputs.dflash.is_some(),
     ).bucketed(decode_rows, bucketed);
-    let graph_policy = cuteafd_loader::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, decode_graphs)?;
+    let graph_policy = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::policy(0, graph_keys, decode_graphs)?;
     ensure!(
         inputs.graph_reserve == graph_policy.bytes,
         "Mini graph cache disagrees with admission"

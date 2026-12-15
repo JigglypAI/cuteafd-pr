@@ -1,6 +1,6 @@
 //! Export offline per-object source tables for the shared native launcher.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::placement::families::qwen4::moe_experts::programs::OfflinePrograms;
+use cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::programs::OfflinePrograms;
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use std::path::{Path, PathBuf};
 

@@ -405,7 +405,7 @@ impl<'a> OwnerReduce<'a> {
             (1..=4096).contains(&capacity),
             "invalid owner reduction capacity"
         );
-        Ok(usize::try_from(cuteafd_loader::placement::families::deepseek_v41::owner_workspace(
+        Ok(usize::try_from(cuteafd_loader_deepseek::placement::families::deepseek_v41::owner_workspace(
             capacity as u64, geometry.hidden as u64, geometry.topk as u64)?)?)
     }
 

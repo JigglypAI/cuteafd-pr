@@ -144,10 +144,10 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         }
         resources.engram.capture_startup(rows)
     }
-    pub fn bind_execution_plan(&mut self, placement: &cuteafd_loader::placement::Placement) -> Result<()> {
-        use cuteafd_loader::placement::{HopKind, HopPoint, LayerExecutionPlan};
+    pub fn bind_execution_plan(&mut self, placement: &cuteafd_loader_placement::placement::Placement) -> Result<()> {
+        use cuteafd_loader_placement::{placement::HopKind, placement::HopPoint, placement::LayerExecutionPlan};
         let plan = LayerExecutionPlan::new(placement,
-            cuteafd_loader::placement::families::deepseek_v41::execution_hops(2))?;
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2))?;
         let map = CachePlacement::from_execution_plan(&plan)?;
         ensure!(map == self.resources.map, "distributed target differs from admitted ownership");
         for hop in plan.hops() {
@@ -211,7 +211,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                 "distributed index owner absent"
             );
         }
-        let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
         let transfers = [
             DirectInputHop::new(lanes[1].device, lanes[0].device, spec)?,
             DirectInputHop::new(lanes[0].device, lanes[1].device, spec)?,
@@ -635,7 +635,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                 }
                 if (2..14).contains(&layer) && !self.resources.engram.staged(1)
                     && self.resources.engram.can_enqueue(1)? {
-                    if let cuteafd_loader::EngramGatherPoll::Ready(lease) = requests.with_requests(|r| r.poll_engram_layer(guard.batch, 1))? {
+                    if let cuteafd_loader_placement::EngramGatherPoll::Ready(lease) = requests.with_requests(|r| r.poll_engram_layer(guard.batch, 1))? {
                         self.resources.engram.enqueue_lease(lease, guard.batch.engram_wave()?)?;
                     }
                 }
@@ -645,9 +645,9 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                         guard.batch.wait_engram_gather(gate, self.resources.timeout).await?;
                     self.resources.engram.wait_enqueue(gate, self.resources.timeout).await?;
                         match requests.with_requests(|r| r.poll_engram_gather(guard.batch, &self.resources.lanes[gpu]))? {
-                            cuteafd_loader::EngramGatherPoll::Ready(lease) => self.resources.engram.enqueue_lease(lease, guard.batch.engram_wave()?)?,
-                            cuteafd_loader::EngramGatherPoll::Cancelled => anyhow::bail!("distributed Engram gather cancelled"),
-                            cuteafd_loader::EngramGatherPoll::Pending => anyhow::bail!("engram gather wait returned pending"),
+                            cuteafd_loader_placement::EngramGatherPoll::Ready(lease) => self.resources.engram.enqueue_lease(lease, guard.batch.engram_wave()?)?,
+                            cuteafd_loader_placement::EngramGatherPoll::Cancelled => anyhow::bail!("distributed Engram gather cancelled"),
+                            cuteafd_loader_placement::EngramGatherPoll::Pending => anyhow::bail!("engram gather wait returned pending"),
                         }
                     }
                     unsafe { self.resources.engram.apply_staged(&mut self.resources.lanes[gpu], gate).await?; }
@@ -1136,7 +1136,7 @@ mod tests {
         let packed_windows = if packed_check { Some(packed_reference_windows()?) } else { None };
         let unit_rows = if packed_check { 2048 } else { 16 };
         let reserve_rows = 2 * unit_rows;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&snapshot),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&snapshot),
         )?;
         lib.cuda_set_device(0)?;
         let devices = [
@@ -1288,11 +1288,11 @@ mod tests {
                     .own(|| TargetTapWave::new(&lib, 16, TargetTapWave::device_bytes(16)?))?,
                 Duration::from_secs(120),
             )?;
-            let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
-            let modes = (0..40).map(|layer| Ok(cuteafd_loader::placement::LayerMode::Whole {
-                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader::placement::FfnMode::Owner,
+            let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
+            let modes = (0..40).map(|layer| Ok(cuteafd_loader_placement::placement::LayerMode::Whole {
+                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
             })).collect::<Result<Vec<_>>>()?;
-            let hops = cuteafd_loader::placement::plan_hops(&modes, &spec)?;
+            let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
             for (gpu, transfer) in pass.resources.transfers.iter_mut().enumerate() {
                 let incoming: Vec<_> = hops.iter().filter(|hop| usize::from(hop.to) == gpu).copied().collect();
                 transfer.bind(&incoming, spec)?;
@@ -1329,11 +1329,11 @@ mod tests {
                 devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
                 Duration::from_secs(120),
             )?;
-            let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
-            let modes = (0..40).map(|layer| Ok(cuteafd_loader::placement::LayerMode::Whole {
-                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader::placement::FfnMode::Owner,
+            let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
+            let modes = (0..40).map(|layer| Ok(cuteafd_loader_placement::placement::LayerMode::Whole {
+                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
             })).collect::<Result<Vec<_>>>()?;
-            let hops = cuteafd_loader::placement::plan_hops(&modes, &spec)?;
+            let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
             for (gpu, transfer) in pass.resources.transfers.iter_mut().enumerate() {
                 let incoming: Vec<_> = hops.iter().filter(|hop| usize::from(hop.to) == gpu).copied().collect();
                 transfer.bind(&incoming, spec)?;
@@ -1341,11 +1341,11 @@ mod tests {
             Ok(pass)
         };
         let mut pass = make_pass()?;
-        let token_map = cuteafd_loader::EngramTokenMap::from_file(
+        let token_map = cuteafd_loader_io::EngramTokenMap::from_file(
             &std::path::Path::new(&snapshot).join("tokenizer.json"),
         )?;
         let pipeline =
-            unsafe { cuteafd_loader::EngramPipeline::new(&lib, &catalog, token_map, cuteafd_loader::EngramStagingShape::new(unit_rows as usize, 2, 1)?, 0)? };
+            unsafe { cuteafd_loader_placement::EngramPipeline::new(&lib, &catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(unit_rows as usize, 2, 1)?, 0)? };
         let pages = if packed_check { BackboneCache::pages_for_context(2, 1024)? } else { [4, 4, 4, 8] };
         let mut requests = Requests::new_distributed(
             &lib,
@@ -1365,8 +1365,8 @@ mod tests {
         // As serve: the workers' selection/admission handshake (layers 20.. on
         // the Sparks, two prefill units) before any link. Endpoints admit the
         // decode owners' verify width (64 rows); the fixture's 16-row links fit.
-        crate::families::deepseek_v41::v41_native_serve::admission::spark_admission(&cuteafd_loader::plan::checkpoint::CheckpointView::select(
-            std::path::Path::new(&snapshot), cuteafd_loader::plan::checkpoint::CoreView::Original)?,
+        crate::families::deepseek_v41::v41_native_serve::admission::spark_admission(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+            std::path::Path::new(&snapshot), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?,
             &catalog, 20, peers.len(), unit_rows.max(cuteafd_core::V41_VERIFY_ROWS as u32), 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32)?.start(&peers)?.wait()?;
         let roce = SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, 16, crate::families::deepseek_v41::v41_native_serve::transport_config(crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing()), 0)?;
         let mut transport =

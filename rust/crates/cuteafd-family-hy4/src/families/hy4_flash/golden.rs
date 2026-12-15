@@ -12,11 +12,11 @@ use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::families::hy4_flash::records::KvFormats;
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointView};
-use cuteafd_loader::plan::families::hy4_flash as hy4_plan;
+use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
+use cuteafd_loader_hy4::plan::families::hy4_flash as hy4_plan;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
 
@@ -71,7 +71,7 @@ pub struct GoldenArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: u8,
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Serving-shaped N=1 decode parity: prefill `0..score_from-1` in chunks, then step 1 token at a time.
     #[arg(long)]
     pub decode: bool,
@@ -138,12 +138,12 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
     let cfg = Hy4FlashConfig::read(&args.snapshot)?;
     let model = hy4_plan::Model::open(&checkpoint)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
-    let modes = cuteafd_loader::placement::families::hy4_flash::layer_modes(
+    let modes = cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes(
         &cfg,
         gpus,
-        cuteafd_loader::placement::AttentionPlacement::Heads,
+        cuteafd_loader_placement::placement::AttentionPlacement::Heads,
     );
-    let arenas = cuteafd_loader::families::hy4_flash::weight_layout::target_arenas(
+    let arenas = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas(
         &checkpoint,
         &cfg,
         &model.core,
@@ -278,8 +278,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     for dev in &devices {
         dev.run(|| crate::shared::inventory::preload_native_modules(&library))?;
     }
-    let decode_rows = cuteafd_loader::plan::resolve_decode_rows("hy4_flash",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+    let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows("hy4_flash",
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
@@ -294,9 +294,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let onboarded: Vec<Option<crate::shared::experts::rtx::exl3::Exl3Tp2<'_>>> =
         if let Some(pkg) = &args.expert_package {
             use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
-            let catalog = cuteafd_loader::read_expert_catalog_view(
-                checkpoint.view.as_ref().context("Hy4-flash checkpoint view required for routed experts")?,
-            )?;
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+                checkpoint.view.as_ref().context("Hy4-flash checkpoint view required for routed experts")?, cuteafd_loader_hy4::FAMILIES)?;
             let layers: Vec<usize> = cfg
                 .routed_layers()
                 .into_iter()
@@ -340,7 +339,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     }
     let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
     formats.check_attention_placement(devices.len(), attention)?;
-    let context_split = attention == cuteafd_loader::placement::AttentionPlacement::Context;
+    let context_split = attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     let local_pages = if context_split { max_pages.div_ceil(2).max(16) } else { max_pages };
     let draft_tp = if args.resume_dfly2 && args.tp2_dflash { 2 } else { 1 };
     ensure!(
@@ -402,7 +401,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     engine.configure_l2_prefetch(&args.l2)?;
 
     if args.resume_dfly2 {
-        use cuteafd_loader::families::hy4_flash::{draft, Hy4DflyConfig};
+        use cuteafd_loader_hy4::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig};
         let model = hy4_plan::Model::open(&checkpoint)?;
         let config = Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?.context("no bundled DFly2")?;
         let layout = draft::Admission::new_tp_with_context(
@@ -432,14 +431,14 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     if args.resume_verify { engine.allocate_verify_keys()?; }
     engine.dump_dir = args.dump_dir.clone();
     if args.decode_graphs {
-        let layout = cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
-        let buckets = cuteafd_loader::families::hy4_common::buckets_charged(
+        let layout = cuteafd_loader_hy4::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(devices.len(), args.peers.len());
+        let buckets = cuteafd_loader_hy4::families::hy4_common::buckets_charged(
             args.decode_graph_buckets.into(),
-            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+            cuteafd_loader_hy4::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
             true,
             decode_rows as u32,
             formats.dsa.is_bms(),
-            cuteafd_loader::families::hy4_common::live_twins_proof(
+            cuteafd_loader_hy4::families::hy4_common::live_twins_proof(
                 Some(&args.manifest), ["hy4f", "hy4f2"][usize::from(devices.len() == 2)]).is_ok(),
         );
         engine.configure_graphs(layout, true, buckets)?;
@@ -769,7 +768,7 @@ fn run_resume_check(
     use crate::shared::prefill_pipeline::{sequence_units, Unit, UnitSegment};
     use crate::shared::prefix::CudaCopyEngine;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
-    use cuteafd_loader::formats::mapped_table::ReadPriority;
+    use cuteafd_loader_io::formats::mapped_table::ReadPriority;
 
     ensure!(resume_rows > 0, "--resume-rows must be positive");
     if forced_verify {
@@ -884,7 +883,7 @@ fn run_resume_check(
             engine.accept_draft(placement.slot, keep - 1, pos + keep)?;
             next.len = pos + keep;
             next.state_len = next.len;
-            next.engram_tail = cuteafd_loader::families::hy4_flash::advance_tail(placement.engram_tail, input, keep);
+            next.engram_tail = cuteafd_loader_hy4::families::hy4_flash::advance_tail(placement.engram_tail, input, keep);
         }
         *placement = next;
         logits.truncate(keep * vocab);

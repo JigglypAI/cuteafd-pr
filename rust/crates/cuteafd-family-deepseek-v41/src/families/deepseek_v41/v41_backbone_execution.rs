@@ -15,7 +15,7 @@ use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_window::{WindowWave, WindowWeights};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 const SOURCES: [usize; 4] = [2, 8, 14, 20];
 const INDEX: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 
@@ -930,7 +930,7 @@ mod tests {
         let model = std::env::var_os("CUTEAFD_LANE_PLAN_MODEL")
             .context("CUTEAFD_LANE_PLAN_MODEL required")?;
         let library = unsafe { NativeLibrary::load(path)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
         )?;
         let bytes = CacheProducerWeights::device_bytes(&library, &catalog)?;
         assert_eq!(bytes, 145_517_568);
@@ -991,7 +991,7 @@ mod tests {
     fn window_batch_inventory_matches_device_descriptor_storage() -> Result<()> {
         for rows in [1, 80, 256, 1024, 4096] {
             assert_eq!(WindowBatch::bytes(rows) as u64,
-                cuteafd_loader::placement::families::deepseek_v41::owners::window_batch_bytes(rows as u64)?);
+                cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::window_batch_bytes(rows as u64)?);
         }
         Ok(())
     }

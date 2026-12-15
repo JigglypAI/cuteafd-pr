@@ -557,7 +557,7 @@ mod tests {
             }
         }
         let spans = shape.snapshot_spans(0, 65, &[0; 3])?;
-        let components = |span: &cuteafd_loader::serving_capacity::step5::ByteSpan| {
+        let components = |span: &cuteafd_loader_step5::serving_capacity::step5::ByteSpan| {
             let state = &shape.ranks[0];
             std::iter::once(state.length).chain(state.mtp_lengths.iter().copied()).chain(state.mtp_hidden)
                 .chain(state.mtp_stage_hidden.iter().copied())

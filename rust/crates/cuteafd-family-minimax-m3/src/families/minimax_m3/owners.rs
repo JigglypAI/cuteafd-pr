@@ -6,9 +6,8 @@ use crate::shared::{decode_graph::device::Basis,
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::{programs::Programs, expert_usage::{ExpertUsage, UsageDevice, UsageStorage}};
-use cuteafd_loader::{families::minimax_m3::weight_layout::CoordinatorWeights,
-    placement::{families::minimax_m3::{AdmittedMiniMax, MiniMaxInputs, Owner},
-        planner::{Component, ComponentKind, CoordinatorDevices, Facts, Lifetime, Location, Recipe}}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::weight_layout::CoordinatorWeights, placement::families::minimax_m3::AdmittedMiniMax, placement::families::minimax_m3::MiniMaxInputs, placement::families::minimax_m3::Owner};
+use cuteafd_loader_placement::{placement::planner::Component, placement::planner::ComponentKind, placement::planner::CoordinatorDevices, placement::planner::Facts, placement::planner::Lifetime, placement::planner::Location, placement::planner::Recipe};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 fn paired_prewarm(work: impl FnOnce() -> Result<()>, cancel: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -72,16 +71,16 @@ pub struct Owners<'a> {
 }
 
 pub struct SelectorContract {
-    owners: Vec<cuteafd_loader::placement::planner::Allocation>,
+    owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
 }
 impl SelectorContract {
-    fn from_plan(plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<Self> {
+    fn from_plan(plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<Self> {
         let owners = plan.facts.allocations.iter().filter(|owner| owner.id.starts_with("selector.")).cloned().collect::<Vec<_>>();
         ensure!(!owners.is_empty(), "MiniMax admitted selector owner inventory missing");
         Ok(Self { owners })
     }
 
-    pub fn reconcile(&self, receipts: &[cuteafd_loader::placement::planner::Receipt]) -> Result<()> {
+    pub fn reconcile(&self, receipts: &[cuteafd_loader_placement::placement::planner::Receipt]) -> Result<()> {
         let physical = receipts.iter().filter(|receipt| receipt.allocation.location != Location::HOST).collect::<Vec<_>>();
         ensure!(receipts.iter().filter(|receipt| receipt.allocation.location == Location::HOST)
             .all(|receipt| receipt.allocation.id.starts_with("selector.sampler.host.")),
@@ -180,7 +179,7 @@ impl<'a> Owners<'a> {
                     let roles = (0..inputs.cfg.layers).map(|layer| inputs.roles(layer, gpu, rows))
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     ensure!(roles.iter().all(|roles| roles.iter().any(|role|
-                        role.role == cuteafd_loader::families::minimax_m3::execution::ExecutionRole::PartialFfn)),
+                        role.role == cuteafd_loader_minimax_m3::families::minimax_m3::execution::ExecutionRole::PartialFfn)),
                         "MiniMax split rank lacks admitted partial role");
                     UnitOwner::new_split(&kernels, stream, &inputs.cfg, &layout, rows,
                         inputs.split_wire.context("MiniMax split wire not selected")?, prefill,
@@ -228,7 +227,7 @@ impl<'a> Owners<'a> {
             let arena=DeviceWeightArena::new(head_stream.device,native.weights.clone(),
                 ArenaTag::drafter_weights("minimax/draft"))?;
             let rope=requests.banks()[head_rank].rotary();
-            let config=cuteafd_loader::families::minimax_m3::MiniMaxM3DsparkConfig::read(
+            let config=cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3DsparkConfig::read(
                 native.snapshot.parent().context("MiniMax draft parent snapshot")?)?
                 .context("MiniMax bundled draft config missing")?;
             let mask=embedding.host_rows(&[config.mask_token])?;
@@ -332,7 +331,7 @@ impl Owners<'_> {
 
     /// Initialize only persistent section scratch. No synthetic KV page or
     /// request enters the logical prefix cache, transport or usage counters.
-    pub fn prewarm(&self, cfg: &cuteafd_loader::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
+    pub fn prewarm(&self, cfg: &cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
         // A split layout's banks span and always prewarm; whole and heads layouts
         // are rank-local and capture on first use under `GRAPH_PREWARM=off` (#2303).
         let Some(_startup) = crate::shared::decode_graph::sites::startup(
@@ -381,7 +380,7 @@ impl Owners<'_> {
         Ok(())
     }
 
-    fn prewarm_heads(&self, cfg: &cuteafd_loader::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
+    fn prewarm_heads(&self, cfg: &cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
         let mut banks = self.graphs.borrow_mut();
         for (gpu, rank) in self.storage.ranks.iter().enumerate() {
             {
@@ -413,7 +412,7 @@ impl Owners<'_> {
         Ok(())
     }
 
-    fn prewarm_split(&self, cfg: &cuteafd_loader::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
+    fn prewarm_split(&self, cfg: &cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config) -> Result<()> {
         let split = self.storage.split.as_ref().context("MiniMax split prewarm owner missing")?;
         let mut banks = self.graphs.borrow_mut();
         ensure!(banks.len() == 2, "MiniMax split prewarm graph rank count");
@@ -470,10 +469,10 @@ impl Owners<'_> {
     }
 
     pub fn reconcile_selector(&self, selector: &crate::shared::token_io::TokenSelector<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         let device_ids = self.storage.ranks.iter().map(|rank| rank.decode.borrow().stream.device.id).collect::<Vec<_>>();
         let mut inventory = Inventory::new(CoordinatorDevices::new(&device_ids)?, "selector",
-            cuteafd_loader::placement::planner::serving::ServingOwners::LIFETIME,
+            cuteafd_loader_placement::placement::planner::serving::ServingOwners::LIFETIME,
             Category::Workspace, "token selector");
         // Inventory requires a nonempty suffix; strip only that diagnostic
         // namespace after observing the selector's actual backings.
@@ -520,8 +519,8 @@ impl Storage<'_> {
         if let Some(draft)=&self.draft_prefix {
             census.owners(draft.drafter.runtime_receipts(devices,"minimax.draft")?);
             let mut inventory=Inventory::new(devices,"minimax.draft",Lifetime {
-                first:cuteafd_loader::placement::planner::Phase::DraftLoad,
-                last:cuteafd_loader::placement::planner::Phase::Growth },Category::Drafter,"retained draft state");
+                first:cuteafd_loader_placement::placement::planner::Phase::DraftLoad,
+                last:cuteafd_loader_placement::placement::planner::Phase::Growth },Category::Drafter,"retained draft state");
             draft.marks.inventory(&mut inventory,"prefix.marks")?;
             if let Some(owner)=&self.verify_logits { owner.inventory(&mut inventory,"verify.logits")?; }
             if let Some(owner)=&self.verify_taps { owner.inventory(&mut inventory,"verify.taps")?; }
@@ -554,7 +553,7 @@ impl Storage<'_> {
             }
             census.owners(observed.receipts);
         }
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         Ok(census)
     }
 }
@@ -578,7 +577,7 @@ fn retained_owner(id: &str) -> bool {
         .iter().any(|prefix| id.starts_with(prefix))
 }
 
-fn unique_curve<'b>(matches: &[&'b Component]) -> Result<&'b cuteafd_loader::placement::planner::ByteCurve> {
+fn unique_curve<'b>(matches: &[&'b Component]) -> Result<&'b cuteafd_loader_placement::placement::planner::ByteCurve> {
     let first = matches.first().context("MiniMax retained owner needs a canonical allocation curve")?;
     for (index, component) in matches.iter().enumerate() {
         ensure!(component.bytes == first.bytes, "MiniMax repeated owner has unequal payload curves");
@@ -628,9 +627,9 @@ pub(super) mod tests {
     use super::*;
     use crate::shared::{experts::rtx::dense::recording, memory::device::{Device, Stream}};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::{families::minimax_m3::MiniMaxM3Config,
-        placement::{families::minimax_m3::{self as canonical, ExpertBacking, LocalPackage, SparkCharge},
-            planner::{serving, Context as ModelContext, Operation, PrefillShape}}, plan::{Checkpoint, testing}};
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, placement::families::minimax_m3 as canonical, placement::families::minimax_m3::ExpertBacking, placement::families::minimax_m3::LocalPackage, placement::families::minimax_m3::SparkCharge};
+    use cuteafd_loader_placement::{placement::planner::serving, placement::planner::Context as ModelContext, placement::planner::Operation, placement::planner::PrefillShape, plan::Checkpoint};
     use serde_json::{json, Value};
 
     #[test]
@@ -664,7 +663,7 @@ pub(super) mod tests {
 
     #[test]
     fn selector_receipts_are_exact_and_missing_sampler_is_not_accepted() -> Result<()> {
-        use cuteafd_loader::placement::planner::{Allocation, Receipt};
+        use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Receipt};
         let owner = Allocation::buffer("selector.output", Location::coordinator(0), 192,
             serving::ServingOwners::LIFETIME, Category::Workspace, "token selector");
         let sampler = Allocation::buffer("selector.sampler.param_device", Location::coordinator(0), 512,
@@ -786,22 +785,22 @@ pub(super) mod tests {
 
     pub fn inputs(checkpoint: &Checkpoint, cfg: &MiniMaxM3Config, ids: &[i32], concurrency: u64) -> Result<MiniMaxInputs> {
         let gpus = ids.len();
-        let namespace_error = cuteafd_loader::push_load::namespace(&checkpoint.snapshot)
+        let namespace_error = cuteafd_loader_placement::push_load::namespace(&checkpoint.snapshot)
             .expect_err("constructor fixture must use mount loading without a push namespace");
         ensure!(namespace_error.kind() == std::io::ErrorKind::NotFound
             && namespace_error.raw_os_error().is_none() && checkpoint.snapshot.exists(),
             "constructor fixture did not resolve the canonical mount route: {namespace_error}");
         let owners = canonical::layer_owners(cfg.layers, gpus);
-        let split = if gpus == 2 { Some(cuteafd_loader::families::minimax_m3::weight_layout::SplitFfnWeights::plan(
+        let split = if gpus == 2 { Some(cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::SplitFfnWeights::plan(
             checkpoint, cfg, &owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>(),
-            cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?) } else { None };
+            cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?) } else { None };
         let targets = match &split {
             Some(split) => split.iter().map(|w| w.target.clone()).collect(),
             None => CoordinatorWeights::plan(checkpoint, cfg, gpus,
                 &owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>())?,
         };
         let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
-        let catalog = cuteafd_loader::read_expert_catalog(&checkpoint.snapshot)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&checkpoint.snapshot, cuteafd_loader_minimax_m3::FAMILIES)?;
         let tensors = catalog.fp8().context("MiniMax fixture native expert catalog")?;
         let expert_backings = (0..=routed.len()).map(|count| if count == 0 { Ok(vec![]) } else {
             (0..gpus).map(|gpu| ExpertBacking::plan(tensors, &routed[..count], gpus, gpu, ids[gpu])).collect()
@@ -809,18 +808,18 @@ pub(super) mod tests {
         let prefill = PrefillShape { rows: 128, waves: 3 };
         let budgets = (0..gpus).map(|gpu| canonical::planned_budget(gpu as u8, 96 << 30, 96 << 30, 1 << 30))
             .chain((0..2).map(|rank| canonical::spark_budget(rank, 100 << 30)))
-            .chain([cuteafd_loader::placement::families::kimi::host_budget(512 << 30, 480 << 30)]).collect();
-        Ok(MiniMaxInputs { cfg: cfg.clone(), kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, gpus, split_wire: Some(cuteafd_loader::families::minimax_m3::execution::WirePrecision::Bf16),
+            .chain([cuteafd_loader_kimi_k3::placement::families::kimi::host_budget(512 << 30, 480 << 30)]).collect();
+        Ok(MiniMaxInputs { cfg: cfg.clone(), kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, gpus, split_wire: Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::Bf16),
             attention: canonical::MINIMAX_M3.check_attention(None, gpus, gpus == 2)?,
             spark_ranks: 2, context: ModelContext::pinned(257),
-            pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(ModelContext::pinned(257), Some(129 * 64), 64))?, prefill, decode_rows: 64, sequences: concurrency, manifest: std::sync::Arc::new(manifest(&targets)?),
+            pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(ModelContext::pinned(257), Some(129 * 64), 64))?, prefill, decode_rows: 64, sequences: concurrency, manifest: std::sync::Arc::new(manifest(&targets)?),
             routed: routed.clone(), expert_backings, owners, budgets,
             local: LocalPackage::Installed { scratch: 64 << 20, output: prefill.rows * 6144 * 2 },
             spark: (0..=routed.len()).map(|count| vec![if count == routed.len() {
                 SparkCharge { experts: 0, owners: 0, runtime: 0 }
             } else { SparkCharge { experts: 1 << 30, owners: 1 << 30, runtime: 1 << 30 } }; 2]).collect(),
             links: canonical::spark_link(0, 2, prefill, Default::default(), cuteafd_core::SparkIngress::Bf16)?,
-            spark_ingress: cuteafd_loader::families::minimax_m3::admission::SparkIngressPlan {
+            spark_ingress: cuteafd_loader_minimax_m3::families::minimax_m3::admission::SparkIngressPlan {
                 ingress: cuteafd_core::SparkIngress::Bf16, scales: vec![None; cfg.layers] },
             spark_reply_formats: Default::default(), drafter: None, vision: None, code: vec![64 << 20; gpus],
             measured_context: vec![0; gpus], graph_reserve: vec![500 << 20; gpus], head: serving::BlasHead::Gemm,
@@ -833,7 +832,7 @@ pub(super) mod tests {
 
     #[test]
     fn repeated_owner_curves_require_identical_curves_and_exclusive_activations() -> Result<()> {
-        use cuteafd_loader::placement::planner::{Activation, Allocation, ByteCurve, Choice};
+        use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Choice};
         let owner = Allocation::buffer("receive", Location::coordinator(1), 64,
             Lifetime::TARGET, Category::Transport, "route receive");
         let mut a = Component::allocation(owner, ByteCurve::fixed(64, 16), false, 16);
@@ -913,7 +912,7 @@ pub(super) mod tests {
                 inputs.expert_usage = expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
                     layers: cfg.layers, experts: cfg.experts, topk: cfg.topk, routed_layers: inputs.routed.clone(),
                 });
-                let request = canonical::request(inputs.context, Some(129 * 64), cuteafd_loader::placement::Onboard::Layers(onboard),
+                let request = canonical::request(inputs.context, Some(129 * 64), cuteafd_loader_placement::placement::Onboard::Layers(onboard),
                     inputs.prefill, Operation::Serving, None, Default::default());
                 let admitted = inputs.admit(request).with_context(|| format!("{} RTX C{concurrency} wire{wire:?} onboard{onboard}", ids.len()))?;
                 assert_eq!(admitted.solved.pool_tokens, 129 * 64);
@@ -922,9 +921,9 @@ pub(super) mod tests {
                 let path = dir.path().join("PROGRAMS.json");
                 std::fs::write(&path, serde_json::to_vec(&*inputs.manifest)?)?;
                 let programs = library.programs()?.with_manifest(&path)?;
-                let split = if ids.len() == 2 { Some(cuteafd_loader::families::minimax_m3::weight_layout::SplitFfnWeights::plan(
+                let split = if ids.len() == 2 { Some(cuteafd_loader_minimax_m3::families::minimax_m3::weight_layout::SplitFfnWeights::plan(
                     &checkpoint, &cfg, &inputs.owners.iter().map(|&gpu| usize::from(gpu)).collect::<Vec<_>>(),
-                    cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?) } else { None };
+                    cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?) } else { None };
                 let mut loaded = Vec::new();
                 let mut embedding = None;
                 for (gpu, &id) in ids.iter().enumerate() {

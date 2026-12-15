@@ -3,11 +3,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{ModelProfile, NativeRequest};
 use cuteafd_core::MediaSpan;
 use cuteafd_engine::media::{EncodeJob, EmbeddingCache, MediaKeys, RequestMedia};
-use cuteafd_loader::media::{ImageFamily, ProcessorConfig};
+use cuteafd_loader_io::{media::ImageFamily, media::ProcessorConfig};
 use std::{path::Path, sync::Arc};
 
 pub fn install(profile: ModelProfile, snapshot: &Path, family: ImageFamily) -> Result<ModelProfile> {
-    let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
     if config.get("vision_config").is_none_or(serde_json::Value::is_null) { return Ok(profile); }
     let processor = ProcessorConfig::from_snapshot(snapshot, family)?;
     let spec = crate::shared::vision::TowerSpec::from_snapshot(snapshot, processor.max_image_tokens)?;
@@ -24,7 +24,7 @@ pub fn admission<T>() -> cuteafd_engine::media::MediaAdmission<T, crate::shared:
 }
 
 fn marker(snapshot: &Path, name: &str, vocabulary: u32) -> Result<u32> {
-    let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("tokenizer_config.json"))?;
+    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("tokenizer_config.json"))?;
     let mut ids = config["added_tokens_decoder"].as_object().context("still probe tokenizer added tokens")?
         .iter().filter(|(_, token)| token["content"].as_str() == Some(name));
     let id: u32 = ids.next().with_context(|| format!("still probe tokenizer lacks {name}"))?.0.parse()?;
@@ -44,7 +44,7 @@ pub fn spans(job: &NativeRequest, tokens: &[u32], vocabulary: u32, context: usiz
         "still probe expanded ids/image count differs");
     probe.spec.validate_media_geometry(family.token_geometry())?;
     let placeholder = marker(snapshot, if family == ImageFamily::Kimi { "<|media_pad|>" } else { "]<]image[>[" }, vocabulary)?;
-    let tokenizer = cuteafd_loader::cached_tokenizer(snapshot)?;
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
     let mut covered = std::collections::BTreeSet::new();
     let mut spans = Vec::new();
     for (span, image) in probe.spec.media.iter().zip(&job.media) {
@@ -138,19 +138,19 @@ pub fn inject(stream: &crate::shared::memory::device::Stream<'_>,
 mod tests {
     use super::*;
     use cuteafd_api::openai::probe::{Probe, ProbeFixture, ProbeImageUrl, ProbeMedia, ProbeSpec};
-    use cuteafd_loader::media::{EncoderId, ImageGrid, ImageKey, PreparedImage, PreprocessId};
+    use cuteafd_loader_io::{media::EncoderId, media::ImageGrid, media::ImageKey, media::PreparedImage, media::PreprocessId};
 
     #[test]
     fn kimi_full_span_dimensions_reach_media_ready_and_exact_kv_lease() -> Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_tokenizer(root.path());
-        let mut config: serde_json::Value = cuteafd_loader::read_json_file(&root.path().join("tokenizer_config.json"))?;
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(root.path());
+        let mut config: serde_json::Value = cuteafd_loader_io::read_json_file(&root.path().join("tokenizer_config.json"))?;
         for (id, token) in [(258, "<|media_begin|>"), (259, "<|media_content|>"),
             (260, "<|media_pad|>"), (261, "<|media_end|>")] {
             config["added_tokens_decoder"][id.to_string()] = serde_json::json!({"content":token});
         }
         std::fs::write(root.path().join("tokenizer_config.json"), serde_json::to_vec(&config)?)?;
-        let tokenizer = cuteafd_loader::cached_tokenizer(root.path())?;
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(root.path())?;
         let prefix = tokenizer.encode_ids("<|media_begin|>image 7069x1833<|media_content|>")?;
         let mut tokens = vec![1]; tokens.extend(prefix);
         let start = tokens.len();
@@ -195,7 +195,7 @@ mod injection_tests {
     use super::*;
     use crate::shared::memory::device::{Allocation, Device, Stream};
     use cuteafd_core::memory_layout::Tag;
-    use cuteafd_loader::media::ImageKey;
+    use cuteafd_loader_io::media::ImageKey;
 
     #[test]
     fn feature_injection_preserves_text_rows_and_converts_bf16_to_f32_exactly() -> Result<()> {
