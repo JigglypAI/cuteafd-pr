@@ -41,7 +41,6 @@ if [[ "$role" == coordinator && -n "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" ]]; then
   qwen4_moe_kit_args=()
   if [[ "$CUTEAFD_WIP_PROGRAM_FAMILY" == qwen4_moe ]]; then
     qwen4_moe_kit_args=(
-      --require-kit
       --native-lib "$build_output/libcuteafd_native.so"
       --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json"
     )
@@ -54,7 +53,6 @@ if [[ "$role" == coordinator && -n "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" ]]; then
 elif [[ "$role" == spark-expert && "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" == qwen4_moe ]]; then
   python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
     --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role spark \
-    --require-kit \
     --native-lib "$build_output/libcuteafd_native.so" \
     --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
     --check-programs "$build_output/PROGRAMS.json"

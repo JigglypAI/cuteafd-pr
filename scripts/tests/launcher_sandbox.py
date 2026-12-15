@@ -406,10 +406,11 @@ def seed_checkpoint_metadata(hf):
                  "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 40,
                                  "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10},
                  "quantization_config": {"quant_method": "exl3"}}
-    for codebook in ("MCG", "MUL1", "FITQ"):
+    for codebook in ("MCG", "MUL1", "FITQ", "FITQp"):
         aliases[f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC"] = qwen4_moe
     # The K2/K3 pass (#619) declares its routed width, which picks the exl3-qwen4moe package.
-    for codebook, bits in (("MCG", 2), ("MUL1", 2), ("FITQ", 2), ("FITQ", 3)):
+    for codebook, bits in (("MCG", 2), ("MUL1", 2), ("FITQ", 2), ("FITQ", 3),
+                           ("FITQp", 2), ("FITQp", 3)):
         aliases[f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{bits}-MC"] = {
             **qwen4_moe, "quantization_config": {"quant_method": "exl3", "bits": bits}}
     # The ERNIE build scope validates the published K4 metadata and native
@@ -449,8 +450,9 @@ def seed_checkpoint_metadata(hf):
                                 stem="model.language_model.layers.1.mlp.experts.0.gate_proj")
                 bits = (config.get("quantization_config") or {}).get("bits")
                 if codebook == "fitq" and bits in (2, 3):  # the storage map tells SyAv from a FITQ Q code
+                    code = f"fitq_q3k{bits}" if "FITQp" in name else f"fitq_t{bits}"
                     (snapshot / "quantize_config.json").write_text(json.dumps({"tensor_storage": {
-                        "model.language_model.layers.1.mlp.experts.0.gate_proj": {"codebook": f"fitq_t{bits}"}}}))
+                        "model.language_model.layers.1.mlp.experts.0.gate_proj": {"codebook": code}}}))
             else:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
         elif name == "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5":
@@ -489,9 +491,12 @@ def seed_checkpoint_metadata(hf):
                 "shared_inventory_sha256": shared_digest,
                 "variants": variants,
             }))
-    for path in (repo / "examples/configs").glob("*.config"):
-        values = dict(line.split("=", 1) for line in path.read_text().splitlines()
-                      if line and not line.startswith("#") and "=" in line)
+    pinned = [dict(line.split("=", 1) for line in path.read_text().splitlines()
+                   if line and not line.startswith("#") and "=" in line)
+              for path in (repo / "examples/configs").glob("*.config")]
+    release = json.loads((repo / "scripts/bench/release-smoke-v7.json").read_text())
+    pinned += [entry["set"] for entry in release["export_only_entries"] if "set" in entry]
+    for values in pinned:
         model, revision = values.get("MODEL_ID"), values.get("MODEL_REVISION")
         if model in checkpoints and revision:
             root = Path(hf) / "hub" / ("models--" + model.replace("/", "--")) / "snapshots"

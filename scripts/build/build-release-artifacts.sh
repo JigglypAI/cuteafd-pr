@@ -473,6 +473,8 @@ if [[ "$role" == coordinator && "${CUTEAFD_RELEASE_DEFER_PMUL_PAIR:-0}" == 1 ]];
 else
   python3 "$source_dir/scripts/build/package-pmul-programs.py" --primary "$output_dir/PROGRAMS.json" --role "$role"
 fi
+# Dockerfile.release copies this directory, so it exists, empty, without the switch too.
+rm -rf "${output_dir:?}/qwen4moe"
 if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
   qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
   python3 "$build_root/source/scripts/build/package-qwen4moe-program-kit.py" package \
@@ -489,7 +491,7 @@ if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
     --sparkinfer-lock "$build_root/source/third_party/sparkinfer.lock.json" \
     --kit "$output_dir/qwen4moe"
 else
-  rm -rf "$output_dir/qwen4moe"
+  mkdir "$output_dir/qwen4moe"
 fi
 install -m 0644 \
   "$build_root/source/THIRD_PARTY_NOTICES.md" \

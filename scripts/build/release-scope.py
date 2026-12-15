@@ -257,6 +257,7 @@ def derive(repo, matrix, scope='all', environ=None):
 
 LING_WORLDS = (2, 3, 4, 6)
 LING_EXPORTER = 'python/tools/aot/ling3_decode_package.py'
+QWEN4_MOE_KIT = 'scripts/build/package-qwen4moe-program-kit.py'
 
 
 def ling_spark_contract(repo):
@@ -358,7 +359,7 @@ def requirements(repo, matrix, scope):
         if family == 'ling3':
             entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
-            entry_record['qwen4_moe_inventory'] = scopes_module(repo).qwen4_moe_role_contract(repo)
+            entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
         result.append(entry_record)
     if scope == 'all':
         result.append(dict(name='v2.0.0-export-floor', family='release_floor', programs=sorted(PREVIOUS_RELEASE_FLOOR['MIMO_GEOMETRIES']),
@@ -443,35 +444,32 @@ def check_package(root, package, layouts, role, verified=None):
         verified.add(path)
 
 
-def _qwen4_moe_manifest_ok(manifest, role_key, contract):
-    spec = contract[role_key]
-    expected_core = set(spec['core'])
-    expected_routed = spec['routed']
-    expected_sm = spec['sm']
-    programs = [p for p in manifest.get('programs', [])
-                if isinstance(p, dict) and p.get('family') == 'qwen4moe']
-    names = [p.get('name') for p in programs]
-    if len(names) != len(set(names)) or len(names) != len(expected_core) + len(expected_routed):
-        return False
-    core_seen, routed_seen = set(), set()
-    for program in programs:
-        name = program.get('name')
-        if name in expected_routed:
-            geom = program.get('geometry') if isinstance(program.get('geometry'), dict) else {}
-            receipt_sha, object_sha = expected_routed[name]
-            if (program.get('op') != 'routed_w8a8'
-                    or geom.get('arch') != expected_sm
-                    or geom.get('receipt_sha256') != receipt_sha
-                    or geom.get('object_sha256') != object_sha):
-                return False
-            routed_seen.add(name)
-        elif name in expected_core:
-            if program.get('op') == 'routed_w8a8':
-                return False
-            core_seen.add(name)
-        else:
-            return False
-    return core_seen == expected_core and routed_seen == set(expected_routed)
+def check_qwen4_moe_kit(root, role, contract):
+    """The image's Qwen4 MoE ProgramKit: its receipts and the PROGRAMS.json and native library it was
+    packaged with. The build ran the full verify of package-qwen4moe-program-kit.py on the same bytes;
+    this one needs no checkout, so it also runs over stdin on a Spark."""
+    role = 'spark' if role == 'expert' else role
+    share, digest = root / 'share', lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    kit = read_json(share / 'qwen4moe/kit.json')
+    receipts = {f'roles.{role}': kit.get('roles', {}).get(role) or {}}
+    if role == 'coordinator':
+        receipts['core'] = kit.get('core') or {}
+    require((kit.get('schema'), kit.get('role'), kit.get('sm')) == (contract['schema'], role, contract['sm'][role]),
+            f'qwen4moe kit is not a {contract["schema"]} {role} kit')
+    require(kit.get('manifest_sha256') == digest(share / 'PROGRAMS.json'),
+            'qwen4moe kit was packaged with another PROGRAMS.json')
+    require(kit.get('library_sha256') == digest(root / 'lib/libcuteafd_native.so'),
+            'qwen4moe kit was packaged with another native library')
+    for name, record in receipts.items():
+        path = share / 'qwen4moe' / record.get('receipt', 'kit.json')
+        require(path.is_file() and digest(path) == record.get('receipt_sha256'), f'qwen4moe kit: {name} receipt mismatch')
+    names = {p.get('name') for p in read_json(share / 'PROGRAMS.json').get('programs', [])
+             if p.get('family') == 'qwen4moe'}
+    routed = {name for name in names if name.startswith(contract['routed_prefix'])}
+    require(len(routed) == contract['routed'],
+            f'PROGRAMS.json has {len(routed)} routed Qwen4 MoE programs, not {contract["routed"]}')
+    missing = set(contract['core']) - names if role == 'coordinator' else set()
+    require(not missing, f'PROGRAMS.json missing Qwen4 MoE core programs {sorted(missing)}')
 
 
 def ling_coordinator_names(*, dual=False):
@@ -608,21 +606,6 @@ def check_inventory(root, role, wanted, symbols=None):
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')
-                if entry['family'] == 'qwen4_moe':
-                    kit_dir = share / 'qwen4moe'
-                    if kit_dir.exists():
-                        native_lib = root / 'lib/libcuteafd_native.so'
-                        scopes_module(Path(__file__).resolve().parents[2]).verify_qwen4_moe_kit(
-                            share / 'PROGRAMS.json',
-                            role='coordinator',
-                            kit_dir=kit_dir,
-                            native_lib=native_lib if native_lib.is_file() else None,
-                        )
-                    else:
-                        contract = entry.get('qwen4_moe_inventory') or scopes_module(
-                            Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
-                        require(_qwen4_moe_manifest_ok(manifest, 'coordinator', contract),
-                                'PROGRAMS.json lacks the widened 32-program SM120 W8A8 and 46-template core Qwen4 MoE inventory')
                 if entry['context_split']:
                     context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'
@@ -638,22 +621,8 @@ def check_inventory(root, role, wanted, symbols=None):
                 present = {p.get('family') for p in manifest.get('programs', [])}
                 missing = {'ergo_mxfp4', 'ergo_exl3'} - present
                 require(not missing, f'PROGRAMS.json missing Ergo Spark program families {sorted(missing)}')
-            if role == 'expert' and entry['family'] == 'qwen4_moe':
-                manifest = read_json(share / 'PROGRAMS.json')
-                kit_dir = share / 'qwen4moe'
-                if kit_dir.exists():
-                    native_lib = root / 'lib/libcuteafd_native.so'
-                    scopes_module(Path(__file__).resolve().parents[2]).verify_qwen4_moe_kit(
-                        share / 'PROGRAMS.json',
-                        role='spark',
-                        kit_dir=kit_dir,
-                        native_lib=native_lib if native_lib.is_file() else None,
-                    )
-                else:
-                    contract = entry.get('qwen4_moe_inventory') or scopes_module(
-                        Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
-                    require(_qwen4_moe_manifest_ok(manifest, 'spark', contract),
-                            'PROGRAMS.json lacks the widened 32-program SM121 W8A8 Qwen4 MoE Spark inventory')
+            if entry['family'] == 'qwen4_moe':
+                check_qwen4_moe_kit(root, role, entry['qwen4_moe_kit'])
             if entry.get('exlr8'):
                 # Each role's table carries the fork's EXLR8 set for that role (the
                 # exporter records it); the coordinator's sits beside the family programs.
@@ -759,12 +728,12 @@ def revision_requirements(repo, revision):
     matrices = [path for path in (DEFAULT_MATRIX, V6_MATRIX) if subprocess.run(
         ['git', '-C', str(repo), 'cat-file', '-e', f'{revision}:{path}'], capture_output=True).returncode == 0]
     require(matrices, 'build revision is missing its shipping matrix')
-    ling_inputs = subprocess.check_output([
+    family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        LING_EXPORTER, 'third_party/sparkinfer.lock.json'], text=True).splitlines()
+        LING_EXPORTER, QWEN4_MOE_KIT, 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
-                                       *policy['shared_inputs'], *ling_inputs])
+                                       *policy['shared_inputs'], *family_inputs])
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(archive)) as tree:

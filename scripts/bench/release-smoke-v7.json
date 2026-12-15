@@ -35,6 +35,60 @@
       "name": "lfm3-1.7b-export-max",
       "family": "lfm3",
       "config": "examples/configs/lfm3-1.7b-nvfp4-max.config"
+    },
+    {
+      "name": "qwen4-moe-k23q3-fitq-export-1rtx-1spark",
+      "family": "qwen4_moe",
+      "config": "cuteafd.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
+        "MODEL_REVISION": "a89437df8bdaef4d3525be1c33019e5ac1d32293",
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "1"
+      }
+    },
+    {
+      "name": "qwen4-moe-k23q3-fitq-export-2rtx",
+      "family": "qwen4_moe",
+      "config": "cuteafd.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
+        "MODEL_REVISION": "a89437df8bdaef4d3525be1c33019e5ac1d32293",
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0"
+      }
+    },
+    {
+      "name": "qwen4-moe-k46-fitq-export-1rtx-1spark",
+      "family": "qwen4_moe",
+      "config": "cuteafd.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
+        "MODEL_REVISION": "7a2c9992eb056754df4e73177d2b74fa3ebc054f",
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "1"
+      }
+    },
+    {
+      "name": "qwen4-moe-k46-fitq-export-2rtx",
+      "family": "qwen4_moe",
+      "config": "cuteafd.config",
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
+        "MODEL_REVISION": "7a2c9992eb056754df4e73177d2b74fa3ebc054f",
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "0"
+      }
+    },
+    {
+      "name": "glmf-fitq-k4-export-min",
+      "family": "glm5_flash",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config"
+    },
+    {
+      "name": "glmf-fitq-k4-export-max",
+      "family": "glm5_flash",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-fitq-max.config"
     }
   ],
   "entries": [
