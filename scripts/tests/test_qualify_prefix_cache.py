@@ -169,6 +169,10 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
             text = source.read_text()
             if "PrefixFamily" not in text:
                 continue
+            # A file its parent module declares under #[cfg(test)] is a fixture as a whole.
+            parents = (source.parent.with_suffix(".rs"), source.parent / "mod.rs")
+            if any(parent.is_file() and f"#[cfg(test)]\nmod {source.stem};" in parent.read_text() for parent in parents):
+                continue
             # Ignore test-only fixtures: inspect the production adapter before its first test module.
             text = re.split(r"(?m)^#\[cfg\(test\)\]\nmod ", text, maxsplit=1)[0]
             if not pooled_layout.search(text):
