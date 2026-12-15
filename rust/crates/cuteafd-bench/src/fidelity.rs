@@ -641,11 +641,25 @@ const KERNEL_BACKENDS: &[&str] = &["grouped", "rank"];
 /// unlock-link command, which embeds that port. Neither reaches a scored row.
 const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
 
-/// The core view's settings. A compact core view frees device memory, so the KV pool the
-/// server sizes from what is left differs too: `CORE_VIEW_CAPACITY_SETTINGS` may change only
-/// beside a core-view change. On its own (or beside a KV format change) a pool change refuses.
-const CORE_VIEW_SETTINGS: &[&str] = &["core-view", "core-view-fingerprint", "CUTEAFD_CORE_VIEW"];
-const CORE_VIEW_CAPACITY_SETTINGS: &[&str] = &["pool-tokens"];
+/// The Spark workers' endpoints, `host:port` separated by commas. The ports are deployment; the
+/// hosts, their number and their order are the layout.
+const PEERS_SETTING: &str = "peers";
+
+/// `value` without its ports, or as it is when an entry is not `host:port`.
+fn peer_hosts(value: &serde_json::Value) -> serde_json::Value {
+    let hosts = value.as_str().and_then(|peers| peers.split(',').map(|peer| peer.rsplit_once(':')
+        .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok()).map(|(host, _)| host))
+        .collect::<Option<Vec<_>>>());
+    hosts.map_or_else(|| value.clone(), |hosts| serde_json::json!(hosts))
+}
+
+/// Precision settings that change how much device memory is left: a compact core view is smaller,
+/// and FITQ INT8 prefill needs other scratch than A16. The KV pool the server sizes from the rest
+/// differs too, so `CAPACITY_SETTINGS` may change beside one of these, and only then. On its own
+/// (or beside a KV format change) a pool change refuses.
+const CAPACITY_CHANGING_SETTINGS: &[&str] = &["core-view", "core-view-fingerprint", "CUTEAFD_CORE_VIEW",
+    "fitq-prefill", "CUTEAFD_FITQ_PREFILL"];
+const CAPACITY_SETTINGS: &[&str] = &["pool-tokens"];
 
 /// The values a run's server recorded for `name` (normally one; duplicates are checked later).
 fn setting_values<'a>(server: &'a serde_json::Value, name: &str) -> Vec<&'a serde_json::Value> {
@@ -748,7 +762,7 @@ fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Re
             // A listed name may also be absent on one arm (an option only one checkpoint takes).
             if !PRECISION_SETTINGS.contains(&name) && !DEPLOYMENT_SETTINGS.contains(&name)
                 && !(cross_checkpoint && QUANT_SELECTION_SETTINGS.contains(&name)) {
-                fixed.insert(name.to_owned(), value.clone());
+                fixed.insert(name.to_owned(), if name == PEERS_SETTING { peer_hosts(value) } else { value.clone() });
             }
         }
         *settings = serde_json::to_value(fixed)?;
@@ -851,15 +865,15 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         Pairing::CrossCheckpoint { hub } => Some(cross_checkpoints(a, b, hub)?),
     };
     // A kernel A/B lists every difference it allows, so its capacity stays fixed.
-    let core_view_changed = !kernel && CORE_VIEW_SETTINGS.iter()
+    let capacity_changed = !kernel && CAPACITY_CHANGING_SETTINGS.iter()
         .any(|name| setting_values(&a.settings, name) != setting_values(&b.settings, name));
     let settings = |run: &Run| -> Result<serde_json::Value> {
         let mut value = comparison_settings(&run.settings, cross)?;
         if code { value.as_object_mut().unwrap().remove("build"); }
-        // The core-view keys themselves are PRECISION_SETTINGS, already dropped above;
+        // The keys that change it are PRECISION_SETTINGS, already dropped above;
         // only the capacity they derive is dropped here, and only when they differ.
-        if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| core_view_changed) {
-            for name in CORE_VIEW_CAPACITY_SETTINGS { fixed.remove(*name); }
+        if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| capacity_changed) {
+            for name in CAPACITY_SETTINGS { fixed.remove(*name); }
         }
         if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| kernel) {
             fixed.remove(KERNEL_SETTING);
@@ -1775,6 +1789,48 @@ mod tests {
             set(&mut bad, index, serde_json::json!(value));
             let error = compare(&bad, &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
             assert!(error.contains("different nonprecision server settings"), "{index}: {error}");
+        }
+    }
+
+    #[test]
+    fn pairing_accepts_fitq_prefill_with_its_pool_and_a_worker_port_but_not_another_worker() {
+        // The #830 shape: int8 against exact prefill on one build and layout, each arm with the
+        // pool it sized itself and its own Spark worker ports.
+        let mut b = run(3, 8);
+        b.settings = serde_json::json!({"model": "checkpoint", "settings": [
+            {"name": "fitq-prefill", "value": "exact", "source": "env"},
+            {"name": "CUTEAFD_FITQ_PREFILL", "value": "exact", "source": "env"},
+            {"name": "pool-tokens", "value": "6941952", "source": "resolved"},
+            {"name": "peers", "value": "10.55.0.6:19934,10.55.0.7:19934", "source": "cli"},
+            {"name": "prefill-rows", "value": "2752", "source": "cli"}]});
+        let with = |changes: &[(usize, &str)]| {
+            let mut a = b.clone();
+            for (index, value) in changes { a.settings["settings"][*index]["value"] = serde_json::json!(value); }
+            a
+        };
+        let int8 = [(0, "int8"), (1, "int8"), (2, "6952960"), (3, "10.55.0.6:19935,10.55.0.7:19936")];
+        let a = with(&int8);
+        assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        let (mut a_prefill, mut b_prefill) = (a.clone(), b.clone());
+        for r in [&mut a_prefill, &mut b_prefill] {
+            r.path_shape = "prefill-shaped".into();
+            r.verify_rows = None;
+        }
+        assert!(compare_full(&a, &b, &a_prefill, &b_prefill, 100, 1).unwrap().pass);
+        // Either key alone admits the pool; another port alone needs no other change.
+        for good in [&int8[..1], &[int8[0], int8[2]], &[int8[1], int8[2]], &int8[3..]] {
+            assert!(compare(&with(good), &b, 0.005, 0.005, 100, 1).unwrap().pass, "{good:?}");
+        }
+        // Refused: the pool on its own or beside a port, and, with the int8 change, another host,
+        // another order, another number of workers, an endpoint without a port, other units.
+        let mut refused = vec![vec![int8[2]], vec![int8[2], int8[3]]];
+        for other in [(3, "10.55.0.6:19934,10.55.0.8:19934"), (3, "10.55.0.7:19934,10.55.0.6:19934"),
+            (3, "10.55.0.6:19934"), (3, "10.55.0.6,10.55.0.7"), (3, "10.55.0.6:19934,10.55.0.7:x"), (4, "4096")] {
+            refused.push(vec![int8[0], int8[1], int8[2], other]);
+        }
+        for bad in refused {
+            let error = compare(&with(&bad), &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
+            assert!(error.contains("different nonprecision server settings"), "{bad:?}: {error}");
         }
     }
 
