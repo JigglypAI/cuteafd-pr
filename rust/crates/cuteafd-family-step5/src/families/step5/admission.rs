@@ -112,7 +112,7 @@ mod tests {
         const CHILD: &str = "CUTEAFD_TEST_STEP5_RECONCILIATION";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "cuteafd_loader_step5::plan::families::step5::admission::tests::production_reconciliation_registers_tp2_and_spark_owner_rows", "--nocapture"])
+                .args(["--exact", "families::step5::admission::tests::production_reconciliation_registers_tp2_and_spark_owner_rows", "--nocapture"])
                 .env(CHILD, "1").output()?;
             ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
                 "isolated Step-5 reconciliation: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
