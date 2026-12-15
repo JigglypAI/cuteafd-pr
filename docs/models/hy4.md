@@ -3,8 +3,9 @@
 The v7 Release-smoke checkpoint is `wrldsuksgo2mars/Hy4-EXL3-K4-MC`
 (pinned revision `67346c4bdee2d8694606b4b4db9a96442e8667b7`) with EXL3 K4 MUL1
 routed experts and four multi-core dense views (`original`, `k8-compact`,
-`k6-compact` and load-time `fp8-compact`). The v7 main cards use automatic KV
-sizing and `CORE_VIEW=k8-compact`.
+`k6-compact` and load-time `fp8-compact`). The v9 main cards and `min` starting
+config use automatic KV sizing and `CORE_VIEW=k6-compact` (v7/v8 cards used
+`k8-compact`).
 
 ## Architecture
 
@@ -53,7 +54,7 @@ head-split for BF16/FP8 KV; single-GPU layouts keep whole layers, and `layers` i
 
 | Layout | Starting config | Planned pool / onboarding (DFly2 + ViT on `spark:0`) |
 | --- | --- | --- |
-| 1 RTX PRO 6000 + 4 Sparks (`k8-compact`) | [Min](../../examples/configs/hy4-exl3-k4-mc-min.config) | 1,189,056 tokens, 0/77 layers onboarded (88.13 GiB/Spark) |
+| 1 RTX PRO 6000 + 4 Sparks (`k6-compact`) | [Min](../../examples/configs/hy4-exl3-k4-mc-min.config) | 1,295,680 tokens, 0/77 layers onboarded (88.13 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`k8-compact`) | [Max (K8)](../../examples/configs/hy4-exl3-k4-mc-k8-max.config) | 2,155,776 tokens, 8/77 layers onboarded TP2 (53.10 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`original`) | [Max (original)](../../examples/configs/hy4-exl3-k4-mc-max.config) | 2,105,088 tokens, 3/77 layers onboarded TP2 (56.95 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`k6-compact`) | [Max (K6)](../../examples/configs/hy4-exl3-k4-mc-k6-max.config) | 2,104,320 tokens, 10/77 layers onboarded TP2 (51.56 GiB/Spark) |

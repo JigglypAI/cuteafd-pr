@@ -119,15 +119,15 @@ concurrency point is that limit.
 
 ### Multi-core views
 
-Each multi-core checkpoint shares one set of routed experts across four core precisions selectable via `CORE_VIEW`. Each row's `k8-compact` main card is the comparison base.
+Each multi-core checkpoint shares one set of routed experts across four core precisions selectable via `CORE_VIEW`. Each row's `k6-compact` main card is the comparison base.
 
 <table>
-<tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>
+<tr><th>Model · quant</th><th>k6-compact</th><th>original</th><th>k8-compact</th><th>fp8-compact</th></tr>
 <tr>
 <td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX + 6× Spark</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0566 over 0.05)</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (original) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0633 over 0.05; confident top-1 95.92% under 96%)</sub></td>
 <td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k6-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0602 over 0.05)</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (original) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0633 over 0.05; confident top-1 95.92% under 96%)</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0566 over 0.05)</sub></td>
 <td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (fp8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0599 over 0.05)</sub></td>
 </tr>
 <tr>
@@ -158,13 +158,13 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>kindlingai/Kimi-K3.1-Pro-exlr8-k1p5</sub><br><sub></sub></td>
-<td width="27%" valign="top">n/a<br><sub>BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k8-compact for 1x RTX)</sub></td>
+<td width="27%" valign="top">n/a<br><sub>BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k6-compact for 1x RTX)</sub></td>
 <td width="27%" valign="top">pending<br><sub>Pending v9 card (official EXLR8 v4 K1.5, --exlr8-manifest k1p5, 2x RTX + 6 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/kimi_k3.md"><b>Kimi K3</b></a><br><sub>wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 1x RTX + 5 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact core + K1.5 pmul1x-f16 experts, 2x RTX + 6 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact core + K1.5 pmul1x-f16 experts, 1x RTX + 5 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact core + K1.5 pmul1x-f16 experts, 2x RTX + 6 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/glm5.md"><b>GLM 5.3</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
@@ -203,18 +203,18 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 2x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 2x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 2x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 2x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mistral_large4.md"><b>Mistral Large 4</b></a><br><sub>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</sub><br><sub>exl3-k4</sub></td>
@@ -274,7 +274,7 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <tr>
 <td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–540) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0596 over 0.05)</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (410–435) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0566 over 0.05)</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0602 over 0.05)</sub></td>
 </tr>
 </table>
 
@@ -299,18 +299,18 @@ One-time v9 comparison of local RTX experts against Spark-only routed experts (`
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 card (K8 compact, 1x RTX, 0 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K8 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (K6 compact, 1x RTX, 0 Sparks)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)</sub></td>
 </tr>
 </table>
 

@@ -1,8 +1,8 @@
 # GLM 5.3 Flash
 
 The v9 card set carries `GLM-5.3-Flash-EXL3-K4-MC-MUL1` and
-`GLM-5.3-Flash-EXL3-K4-MC-FITQ` (both `k8-compact`, 1 RTX + 2 Sparks min and
-2 RTX max). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`) and K3.25 MC
+`GLM-5.3-Flash-EXL3-K4-MC-FITQ` (both `k6-compact` for v9, 1 RTX + 2 Sparks min
+and 2 RTX max; pre-v9 dev cards used `k8-compact`). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`) and K3.25 MC
 (`GLM-5.3-Flash-EXL3-K3.25-MC`) cards retire for v9 (TJ 2026-12-13; moved to
 Retired, serving support unchanged). The v7 two-RTX core-view
 [comparisons](../../scripts/bench/release-smoke-v7-mc-compact.json) were retired

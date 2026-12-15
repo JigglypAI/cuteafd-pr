@@ -596,7 +596,7 @@
     {
       "name": "hy4-exl3-max",
       "family": "hy4",
-      "config": "examples/configs/hy4-exl3-k4-mc-k8-max.config",
+      "config": "examples/configs/hy4-exl3-k4-mc-k6-max.config",
       "gpus": [
         0,
         1

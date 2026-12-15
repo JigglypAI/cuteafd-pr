@@ -1,6 +1,6 @@
 # Muse Spark
 
-The v7 MC cards use K8 compact on 1 RTX + 4 Sparks and 2 RTX + 6 Sparks.
+The v7/v8 MC cards use K8 compact on 1 RTX + 4 Sparks and 2 RTX + 6 Sparks (v9+ MC main cards switch to K6 compact).
 V7 drops the original, K6 compact and FP8 compact comparison (TJ 2026-11-28); its last cards stay pinned in the [comparison matrix](../../scripts/bench/release-smoke-v7-mc-compact.json)'s retired list.
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
