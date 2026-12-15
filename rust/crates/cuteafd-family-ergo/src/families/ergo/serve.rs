@@ -446,7 +446,7 @@ pub(super) fn reply_phases(
     let phases = ErgoPartialPolicy::resolve(inputs)?;
     tracing::info!(target: "cuteafd::spark_reply", prefill = %phases.prefill, decode = %phases.decode,
         reason = ErgoPartialPolicy::prefill_reason(inputs),
-        "Ergo Spark replies: the reference applies to prefill and Score replies only");
+        "Ergo Spark replies: the reference applies to prefill replies only");
     Ok((phases, ErgoPartialPolicy::resolve(inputs.omitted())?))
 }
 

@@ -65,7 +65,8 @@ vocabulary head program), 1,048,576-token maximum context:
 
   The second comparison misses the KL limit. The operator made it the default
   knowing that; `SPARK_PREFILL_REPLY_FORMAT=i8` opts out. These are prefill
-  replies only, and its speed is not measured yet.
+  replies only. On the same card it raises 8K prefill from 1,807 to 2,309
+  tok/s (1.28x, one pair, #18093); decode is unchanged.
 - **EXL3 formats against BF16:**
   Measured on `ergo-mc-k8-compact-min` (1 RTX PRO 6000 + 6 Sparks,
   2026-12-10), Standard-v2 paired against BF16 replies and 8K prefill
@@ -81,7 +82,8 @@ vocabulary head program), 1,048,576-token maximum context:
   | `nvfp4` | both | +0.020 to +0.026 | 0.026 to 0.031 | — | fail | 797 (1.58x) |
 
   Decode stays `bf16` until an `i8` decode A/B at C1 and C8 shows it is not
-  slower.
+  slower. Before #838 the decode section was scored through prefill replies,
+  so the decode rows here and below do not measure the decode format.
 - **MXFP4 `i8` prefill default (TJ's decision #214, fails the gate):** on
   `ergo-mxfp4-min` (2026-12-11, same method) `i8` prefill replies raise 8K
   prefill from 545 to 816 tok/s (1.50x, median of three interleaved pairs)
