@@ -863,6 +863,10 @@ def _export_exl3(extra, output, compute=None):
     # FITQ t2p5 and the coordinator's Q pairs run the cooperative kernel only (#631, #796).
     cooperative_only = (hasattr(package, "fitq_cooperative_only")
                         and package.fitq_cooperative_only(codebook, bits, role))
+    fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
+    q_a8 = "--fitq-q-a8" in extra
+    if q_a8 and not fitq_q:
+        raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -941,16 +945,15 @@ def _export_exl3(extra, output, compute=None):
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
-            if "--fitq-q-a8" in extra and role == "coordinator" and rows > 128:
-                # The Q pair's INT8 prefill siblings (#830), exactly as package_exl3_aot.py exports them.
+            # FITQ WS A8 prefill siblings (#491) and the coordinator Q pair's (#830), exactly as
+            # package_exl3_aot.py exports them; a baseline package that predates them has no selector.
+            a8 = getattr(package, "fitq_ws_a8_export", None)
+            if q_a8 and role == "coordinator" and rows > 128:
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
                        ws_dynamic_tiles=True, activations="a8", broadcast_suh=True)
-            # FITQ WS A8 prefill siblings (#491), exactly as package_exl3_aot.py exports them;
-            # a baseline package that predates them has no selector.
-            a8 = getattr(package, "fitq_ws_a8_export", None)
-            if a8 is not None and a8(role, profile, codebook, compact, default_options):
+            elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})
                 if "geometry" in inspect.signature(a8_options).parameters:

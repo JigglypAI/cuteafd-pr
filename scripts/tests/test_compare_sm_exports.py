@@ -2506,21 +2506,22 @@ def test_v4_placement_inputs_export_native_expert_segments():
     assert len(exl3) == 1 and exl3[0][1] == "package_exl3_aot.py"
 
 
-@pytest.mark.parametrize("job", ["exl3/exl3-qwen4moe-k23q3-fitq", "exl3/exl3-qwen4moe-k46-fitq"])
-def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, job):
-    # The placement worker compiles what package_exl3_aot.py ships: the Q pair's cooperative A16
-    # programs with their INT8 prefill siblings (#830, #875), and the K4/K6 pair.
-    extra, = [extra for name, _, extra in json.loads(
-        (ROOT / "scripts/build/placement-jobs.json").read_text())["all"] if name == job]
-    package = compare_sm.load_file("test_fitq_q_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+def _recorded_exl3(monkeypatch, package, extra, output, compute):
+    """`(target below output, construction)` of every export the placement worker runs for `extra`."""
+    recorded = []
     monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
-    recorded = []
     monkeypatch.setattr(compare_sm, "recorded_construction",
                         lambda fn, target, width, experts, rows, bits, mode, topk, dtype, **options: recorded.append(
-                            (width, experts, rows, topk, dtype, tuple(bits), options)))
-    compare_sm._export_exl3(extra, tmp_path, (12, 0))
+                            (str(target.relative_to(output)), json.dumps(
+                                [width, experts, rows, topk, dtype, list(bits),
+                                 {k: v for k, v in options.items() if k != "compile_only"}], sort_keys=True))))
+    compare_sm._export_exl3(extra, output, compute)
+    return recorded
 
+
+def _shipped_exl3(monkeypatch, package, extra, output):
+    """The construction of every variant package_exl3_aot.py compiles for `extra`."""
     class Captured(Exception):
         pass
 
@@ -2537,13 +2538,66 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
-            output=tmp_path / "package", build_dir=tmp_path / "build"))
-    key = lambda entry: json.dumps(entry, sort_keys=True)
-    expected = {key([width, experts, rows, topk, dtype, bits, options])
-                for _, _, _, width, experts, rows, topk, dtype, options in shipped}
-    exported = {key([*head, list(tiers), {k: v for k, v in options.items() if k != "compile_only"}])
-                for *head, tiers, options in recorded}
-    assert exported == expected
+            output=output / "package", build_dir=output / "build"))
+    return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
+            for _, _, _, width, experts, rows, topk, dtype, options in shipped]
+
+
+def _fitq_package():
+    return compare_sm.load_file("test_fitq_q_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+
+
+def _placement_extra(job):
+    extra, = [extra for name, _, extra in json.loads(
+        (ROOT / "scripts/build/placement-jobs.json").read_text())["all"] if name == job]
+    return extra
+
+
+@pytest.mark.parametrize("pair", ["k23-fitq", "k23q3-fitq", "k46-fitq"])
+def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, pair):
+    # The placement worker compiles what package_exl3_aot.py ships, each variant once and at its own
+    # target: 9 A16 capacities and the INT8 prefill siblings above 128 rows, on 1 and 2 RTX (#830, #875).
+    extra, package = _placement_extra(f"exl3/exl3-qwen4moe-{pair}"), _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+    targets = [f"{profile}/m{rows}{suffix}" for profile in ("rtx-tp1", "rtx-tp2") for rows in capacities
+               for suffix in ("", "-a8") if not suffix or rows > 128]
+    assert len(targets) == 28 and sorted(target for target, _ in recorded) == sorted(targets)
+    for target, construction in recorded:
+        profile, name = target.split("/")
+        width, _, rows, *_, options = json.loads(construction)
+        assert width == {"rtx-tp1": 512, "rtx-tp2": 256}[profile]
+        assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
+    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
+    assert sorted(construction for _, construction in recorded) == sorted(shipped)
+
+
+@pytest.mark.parametrize("q_a8", [False, True])
+@pytest.mark.parametrize("bits", ["1022,1023", "1032,1033"])
+def test_spark_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8):
+    extra = ["--geometry", "qwen4moe", "--bits", bits, "--capacities", "1,16,80,128,256,1024,2048,2752,4096",
+             "--role", "spark", "--codebook", "fitq", "--source-package-layouts",
+             *(["--fitq-q-a8"] if q_a8 else [])]
+    package = _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
+    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
+    assert len({target for target, _ in recorded}) == len(recorded) == len(shipped) == (42 if q_a8 else 27)
+    assert any(target.endswith("-a8") for target, _ in recorded) == q_a8
+    assert sorted(construction for _, construction in recorded) == sorted(shipped)
+
+
+def test_fitq_q_a8_needs_a_q_pair(monkeypatch, tmp_path):
+    extra = [*_placement_extra("exl3/exl3-qwen4moe-k46-fitq"), "--fitq-q-a8"]
+    with pytest.raises(ValueError, match="requires a FITQ Q pair"):
+        _recorded_exl3(monkeypatch, _fitq_package(), extra, tmp_path, (12, 0))
+
+
+def test_baseline_without_the_q_selectors_keeps_its_fitq_exports(monkeypatch, tmp_path):
+    extra, package = _placement_extra("exl3/exl3-qwen4moe-k46-fitq"), _fitq_package()
+    current = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    for name in ("fitq_cooperative_only", "fitq_q"):
+        monkeypatch.delattr(package, name)
+    assert _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0)) == current
 
 
 def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
