@@ -1336,8 +1336,14 @@ impl<'a> QwenMoe<'a> {
         let counts: Vec<_> = match (s.sparks, s.onboard) {
             (0, None) => vec![layers],
             (0, Some(n)) if n != layers => anyhow::bail!("zero Sparks require complete RTX ownership"),
+            (_, Some(n)) if n == layers && s.prefill_waves > 1 => anyhow::bail!(
+                "unsupported prefill shape: {} waves x {} rows; all {layers} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0), so the executor supports at most 1 waves x 4096 rows; lower RTX_EXPERT_LAYERS below {layers} or set PREFILL_WAVES=1",
+                s.prefill_waves, s.prefill_rows
+            ),
             (_, Some(n)) if n <= layers => vec![n],
             (_, Some(_)) => anyhow::bail!("onboarding exceeds target layers"),
+            // Multi-wave prefill requires real Spark expert ownership in both planner and engine.
+            (_, None) if s.prefill_waves > 1 => (0..layers).collect(),
             (_, None) => (0..=layers).collect(),
         };
         let profiles: Vec<Vec<usize>> = if s.rtx == 1 {
@@ -1442,15 +1448,6 @@ impl<'a> QwenMoe<'a> {
     pub fn with_encoders(mut self, encoders: QwenEncoders) -> Self {
         self.encoders = encoders;
         self
-    }
-
-    /// Restrict a remote-geometry solve to candidates that leave at least one
-    /// routed layer on Sparks (used only if local re-admission cannot fit).
-    pub fn require_remote_experts(mut self) -> Result<Self> {
-        let layers = self.model.geometry().layers;
-        self.counts.retain(|&count| count < layers);
-        ensure!(!self.counts.is_empty(), "Qwen4 MoE remote-expert fallback has no partial onboarding candidate");
-        Ok(self)
     }
 
     /// Charge an external DFlash2 drafter beside the target's embedding and head on the
@@ -6115,8 +6112,8 @@ pub(crate) mod tests {
             ("dual_graphs_off", Shape { graphs: false, ..valid_dual.clone() }),
             ("single_sparks_graphs_off", Shape { graphs: false, ..valid_single_sparks.clone() }),
             ("dual_sparks_graphs_off", Shape { graphs: false, ..valid_dual_sparks.clone() }),
-            ("single_sparks_all_onboarded", Shape { onboard: Some(40), ..valid_single_sparks.clone() }),
-            ("dual_sparks_all_onboarded", Shape { onboard: Some(40), ..valid_dual_sparks.clone() }),
+            ("single_sparks_all_onboarded", Shape { onboard: Some(40), prefill_waves: 1, ..valid_single_sparks.clone() }),
+            ("dual_sparks_all_onboarded", Shape { onboard: Some(40), prefill_waves: 1, ..valid_dual_sparks.clone() }),
             ("single_mtp_on", Shape { mtp: true, ..valid_single.clone() }),
             ("dual_mtp_on", Shape { mtp: true, ..valid_dual.clone() }),
             ("single_sparks_mtp_on", Shape { mtp: true, ..valid_single_sparks.clone() }),

@@ -168,83 +168,83 @@ pub(super) fn rank_programs(
 
 pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: &mut PlanReport,
     opts: &mut crate::plan::layout::LayoutOptions, requested: ExpertPlacement) -> MemoryLayout {
+    let onboard_setting = opts.resolve_onboard(cfg.layers);
     let all_onboarded = cfg.layers > 0
-        && opts.resolve_onboard(cfg.layers) == Some(crate::placement::Onboard::Layers(cfg.layers));
-    let initial_expert_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+        && onboard_setting == Some(crate::placement::Onboard::Layers(cfg.layers));
+    let auto_onboard = matches!(onboard_setting, None | Some(crate::placement::Onboard::Auto));
+    let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    let explicit_waves = crate::plan::layout::requested_prefill_waves(opts);
+
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(cfg, input, report, opts, remote_world, all_onboarded);
+    }
+
     let original_report = report.clone();
     let original_options = opts.clone();
-    let (memory, _) = layout_for_experts(cfg, input, report, opts, initial_expert_world, false);
-    let all_local = report.solver_placement.as_ref().is_some_and(|placement|
-        !placement.layers.iter().any(|layer| layer.experts == crate::placement::ExpertHome::Spark));
-    if initial_expert_world == 0 || !all_local {
-        return memory;
+    let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false);
+    if !(report.placement_supported && report.solver_placement.is_some()) {
+        return remote_memory;
     }
-
-    // All routed layers fit on coordinator GPUs (`spark_expert_world == 0`).
-    // Re-admit the full local geometry under the local prefill rule (`max_waves = 1`)
-    // instead of keeping the remote multi-wave shape.
-    let mut local_report = original_report.clone();
-    let mut local_options = original_options.clone();
-    let (local, local_prefill_ok) = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false);
-    if !local_prefill_ok || local_report.solver_placement.is_some() {
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false);
+    // Qwen4 MoE has no vision-only Spark workers, so require encoder parity when preferring local.
+    if crate::plan::layout::prefer_local_over_remote(&local_report, report, true) {
         *report = local_report;
         *opts = local_options;
-        return local;
+        return local_memory;
     }
-
-    *report = original_report;
-    *opts = original_options;
-    layout_for_experts(cfg, input, report, opts, initial_expert_world, true).0
+    remote_memory
 }
 
 fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: &mut PlanReport,
-    opts: &mut crate::plan::layout::LayoutOptions, ranks: usize, require_remote: bool) -> (MemoryLayout, bool) {
+    opts: &mut crate::plan::layout::LayoutOptions, ranks: usize, all_onboarded: bool) -> MemoryLayout {
     let gpus = opts.rtx_bytes.len();
     report.bytes_by_owner.clear();
     if let Err(error) = crate::placement::families::qwen4::moe_plan::require_qualified_embedding(
         crate::placement::families::qwen4::moe_plan::embedding_home(opts.host_embedding)) {
-        return (refused(report, error.to_string(), "Use --embedding-placement gpu."), true);
+        return refused(report, error.to_string(), "Use --embedding-placement gpu.");
     }
     match report.requested_attention {
         None | Some(AttentionPlacement::Layers) => report.attention_placement = AttentionPlacement::Layers,
-        Some(other) => return (refused(report, format!("Qwen4 MoE attention placement {other} is not planned: the \
-            recipe owns whole contiguous layers"), "Use ATTENTION_PLACEMENT=auto or layers."), true),
+        Some(other) => return refused(report, format!("Qwen4 MoE attention placement {other} is not planned: the \
+            recipe owns whole contiguous layers"), "Use ATTENTION_PLACEMENT=auto or layers."),
     }
     let limits = super::prefill_limits(ranks == 0);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
-        Err(error) => return (crate::plan::layout::unsupported_prefill(report, error), false),
+        Err(error) => return crate::plan::layout::unsupported_prefill_for_onboard(report, error, all_onboarded, cfg.layers),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
     if !super::CAPACITIES.contains(&(prefill.unit_rows as u32))
         || (ranks == 0 && prefill.waves != 1)
     {
-        return (refused(report, format!("Qwen4 MoE prefill {} x {} rows has no admitted slot", prefill.waves,
-            prefill.unit_rows), "Use 1 to 4 Spark prefill waves (1 local) with 64, 128, 2048, 2752 or 4096 rows."), false);
+        return refused(report, format!("Qwen4 MoE prefill {} x {} rows has no admitted slot", prefill.waves,
+            prefill.unit_rows), "Use 1 to 4 Spark prefill waves (1 local) with 64, 128, 2048, 2752 or 4096 rows.");
     }
     let kit = match program_kit(opts.workspace_manifest.as_deref()) {
         Ok(kit) => kit,
-        Err(path) => return (refused(report, format!("Qwen4 MoE admission needs the sealed qwen4moe program kit \
-            at {}", path.display()), "Install the qwen4moe kit beside PROGRAMS.json or pass --workspace-manifest."), true),
+        Err(path) => return refused(report, format!("Qwen4 MoE admission needs the sealed qwen4moe program kit \
+            at {}", path.display()), "Install the qwen4moe kit beside PROGRAMS.json or pass --workspace-manifest."),
     };
     let model = match Model::open_view(&input.checkpoint().snapshot, input.checkpoint().core_view()) {
         Ok(model) => model,
-        Err(error) => return (refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
+        Err(error) => return refused(report, format!("Qwen4 MoE checkpoint inventory refused: {error:#}"),
             "Serve the complete official Qwen4-35B-A3B-FP8 publication, or an MC EXL3 quant at CORE_VIEW=original, \
-             k8-compact, k6-compact or fp8-compact."), true),
+             k8-compact, k6-compact or fp8-compact."),
     };
     // The kit's SM121 role holds the unit-major FP8 Spark programs; MC EXL3 Spark ranks run
     // their own exl3-qwen4moe package instead (#614).
     let (expert, core) = match kit.open(ranks > 0 && model.publication() == Publication::Fp8) {
         Ok(programs) => programs,
-        Err(error) => return (refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
-            "Install the role tables and receipts sealed together for this build."), true),
+        Err(error) => return refused(report, format!("Qwen4 MoE program kit refused: {error:#}"),
+            "Install the role tables and receipts sealed together for this build."),
     };
     let (total, available) = match crate::plan::layout::planner_host_memory(opts.host_memory,
         crate::plan::layout::HostMemorySample::Raw) {
         Ok(memory) => memory,
-        Err(error) => return (refused(report, format!("Qwen4 MoE host inventory refused: {error:#}"),
-            "Provide a host memory sample."), true),
+        Err(error) => return refused(report, format!("Qwen4 MoE host inventory refused: {error:#}"),
+            "Provide a host memory sample."),
     };
     let mut budgets = forecast_budgets(opts, ranks, total, available);
     let mut shape = build_shape(
@@ -268,8 +268,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
     for budget in &mut budgets[1 + gpus..] {
         if let Some(cap) = policy.spark_cap {
             if cap == 0 || cap > budget.physical_bytes {
-                return (refused(report, format!("Qwen4 MoE placement refused: SPARK_MEMORY_CAP ({cap}) exceeds {} physical capacity ({})",
-                    budget.id, budget.physical_bytes), "Set SPARK_MEMORY_CAP within physical Spark memory."), true);
+                return refused(report, format!("Qwen4 MoE placement refused: SPARK_MEMORY_CAP ({cap}) exceeds {} physical capacity ({})",
+                    budget.id, budget.physical_bytes), "Set SPARK_MEMORY_CAP within physical Spark memory.");
             }
             budget.logical_bytes = cap;
         }
@@ -281,11 +281,11 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
     let spark_layouts = match spark_encoder_layouts(&budgets[1 + gpus..]) {
         Ok(layouts) => layouts,
         Err(error) => {
-            return (refused(
+            return refused(
                 report,
                 format!("Qwen4 MoE placement refused: {error}"),
                 "Check Spark memory capacity, SPARK_MEMORY_CAP, and SPARK_RESERVE.",
-            ), true);
+            );
         }
     };
     let encoders = match qwen_layout::qwen_encoders(report, opts, &spark_layouts, gpus) {
@@ -302,8 +302,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
                     shortfall: 0,
                 });
             }
-            return (refused(report, format!("Qwen4 MoE vision: {reason}"),
-                "Use the bundled tower or --vision=off."), true);
+            return refused(report, format!("Qwen4 MoE vision: {reason}"),
+                "Use the bundled tower or --vision=off.");
         }
     };
     let mut host_for_refusal = None;
@@ -402,7 +402,6 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
             }
             None => recipe,
         };
-        let recipe = if require_remote { recipe.require_remote_experts()? } else { recipe };
         let known = recipe.forecast()?;
         let exec = recipe.execution(&known)?;
         Ok((known, exec))
@@ -414,8 +413,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
                 qwen_layout::refused_host(report, opts, host, &encoders, context_for_refusal);
             }
             qwen_layout::refused_encoder(report, &encoders);
-            return (refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
-                "Supported shapes are 1-2 RTX with 0-8 Sparks."), true);
+            return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
+                "Supported shapes are 1-2 RTX with 0-8 Sparks.");
         }
     };
     let mut devices = Vec::new();
@@ -424,8 +423,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
         for index in 0..count {
             let items = match known.items(location(index as u8)) {
                 Ok(items) => items,
-                Err(error) => return (refused(report, format!("Qwen4 MoE ledger refused: {error}"),
-                    "Supply complete Qwen4 MoE owner facts."), true),
+                Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
+                    "Supply complete Qwen4 MoE owner facts."),
             };
             let capacity = if kind == DeviceKind::Rtx { opts.rtx_bytes[index] } else { opts.spark_capacity(index) };
             devices.push(DeviceLayout { kind, index: index as u32, capacity_bytes: capacity,
@@ -439,14 +438,14 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
     let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
     if let Err(error) = qwen_layout::publish_host(report, opts, &exec.host, &known) {
-        return (refused(report, format!("Qwen4 MoE host ledger refused: {error:#}"),
-            "Report the host owner geometry."), true);
+        return refused(report, format!("Qwen4 MoE host ledger refused: {error:#}"),
+            "Report the host owner geometry.");
     }
     // `devices` above already owns every rank's solved items (including any admitted Spark
     // tower/scratch/BLAS), so pass `&mut []` to avoid re-appending duplicate Spark items.
     if let Err(error) = qwen_layout::adopt_encoder(report, &encoders, &known, &mut [], &mut notes) {
-        return (refused(report, format!("Qwen4 MoE encoder ledger refused: {error:#}"),
-            "Report the solved encoder owners."), true);
+        return refused(report, format!("Qwen4 MoE encoder ledger refused: {error:#}"),
+            "Report the solved encoder owners.");
     }
     report.solver_placement = Some(exec.placement);
     if opts.inventory {
@@ -458,5 +457,5 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report:
     if !opts.inventory {
         report.native_serving_admitted = true;
     }
-    (MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }, true)
+    MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }

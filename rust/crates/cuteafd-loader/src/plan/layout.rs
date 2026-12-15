@@ -1099,6 +1099,53 @@ pub(crate) fn unsupported_prefill(report: &mut PlanReport, error: anyhow::Error)
     MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![error.to_string()] }
 }
 
+pub(crate) fn requested_prefill_waves(options: &LayoutOptions) -> Option<u64> {
+    if options.prefill_lanes > 0 { Some(options.prefill_lanes) }
+    else if options.prefill_waves > 1 { Some(options.prefill_waves) }
+    else { None }
+}
+
+pub(crate) fn unsupported_prefill_for_onboard(report: &mut PlanReport, error: anyhow::Error,
+    all_onboarded: bool, routed: usize) -> MemoryLayout {
+    if all_onboarded && routed > 0
+        && error.downcast_ref::<crate::serving_capacity::prefill_waves::PrefillError>()
+            .is_some_and(|err| matches!(err, crate::serving_capacity::prefill_waves::PrefillError::ExecutorCapacity { max_waves: 1, waves, .. } if *waves > 1))
+    {
+        let what = format!("prefill unsupported: {error:#}; all {routed} routed layers are onboarded onto coordinator GPUs (spark_expert_world == 0)");
+        let how = format!("Lower RTX_EXPERT_LAYERS below {routed} to keep Spark experts for multi-wave prefill, or set PREFILL_WAVES=1.");
+        report.refuse_placement(what.clone(), how);
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
+    unsupported_prefill(report, error)
+}
+
+/// Prefer the all-local (`expert_world == 0`) solve over the Spark-backed remote
+/// solve whenever local matches or exceeds remote's search-phase KV pool (capped
+/// at the policy's target/requested pool, matching `solve_prepared`'s layout
+/// selection before automatic post-layout pool growth) and, for families without
+/// media-only Sparks, does not drop an admitted encoder.
+pub(crate) fn prefer_local_over_remote(local: &PlanReport, remote: &PlanReport,
+    require_encoder_parity: bool) -> bool {
+    let local_ok = local.placement_supported && local.solver_placement.is_some();
+    let remote_ok = remote.placement_supported && remote.solver_placement.is_some();
+    if !local_ok { return false; }
+    if !remote_ok { return true; }
+    let search_pool = |report: &PlanReport| -> u64 {
+        let pool = report.solver_placement.as_ref().map_or(0, |p| p.pool_tokens);
+        match report.phase_ledger.as_ref().and_then(|ledger| ledger.pool_policy) {
+            Some(policy) => pool.min(policy.requested().unwrap_or_else(|| policy.target())),
+            None => pool,
+        }
+    };
+    if search_pool(local) < search_pool(remote) { return false; }
+    if require_encoder_parity {
+        let has_encoder = |r: &PlanReport| r.encoder.as_ref()
+            .is_some_and(|e| e.kind != super::encoder::EncoderKind::Off);
+        if has_encoder(remote) && !has_encoder(local) { return false; }
+    }
+    true
+}
+
 /// Legacy planning inventories may omit the program list, but repeated names
 /// cannot attach to the native table. Check before selecting record/precision,
 /// where a duplicate unselected export could otherwise disappear.
@@ -1126,8 +1173,7 @@ pub fn resolve_prefill(input: &super::PlanInput, report: &mut PlanReport, option
             limits.max_unit_rows = limits.max_unit_rows.min(rows);
         }
     }
-    let waves = if options.prefill_lanes > 0 { Some(options.prefill_lanes) }
-        else if options.prefill_waves > 1 { Some(options.prefill_waves) } else { None };
+    let waves = requested_prefill_waves(options);
     let unit_rows = (options.prefill_rows > 0).then_some(options.prefill_rows)
         .or(options.prefill_unit_rows);
     let shape = prefill_shape(spark_ranks, limits, PrefillOverrides {

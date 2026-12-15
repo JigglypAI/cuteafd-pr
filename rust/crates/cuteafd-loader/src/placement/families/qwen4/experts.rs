@@ -206,16 +206,6 @@ impl QwenExperts {
         match onboard { Onboard::Auto => Pin::Auto, Onboard::Layers(count) => Pin::Exact(count as u64) }
     }
 
-    /// Restrict a remote-geometry solve to candidates that leave at least one
-    /// routed layer on Sparks (used only if local re-admission cannot fit).
-    pub fn require_remote_experts(&mut self) -> anyhow::Result<()> {
-        let total = self.layers.len();
-        self.candidates.retain(|candidate| candidate.layers.len() < total);
-        anyhow::ensure!(!self.candidates.is_empty(),
-            "Qwen4 remote-expert fallback has no partial onboarding candidate");
-        Ok(())
-    }
-
     pub fn extend(&self, variables: &mut Vec<Variable>,
         components: &mut Vec<Component>, maximum: u64) -> Result<(), Refusal> {
         if self.layers.is_empty() || self.candidates.is_empty()
@@ -249,10 +239,15 @@ impl QwenExperts {
         Ok(())
     }
 
-    pub fn requirements(&self, sparks: usize, variable: usize) -> Vec<Requires> {
+    /// Enforce Spark/local ownership invariants shared by planner and engine:
+    /// zero Sparks require all routed layers on RTX; multi-wave prefill (`> 1`)
+    /// requires at least one routed layer to remain on Sparks.
+    pub fn requirements(&self, sparks: usize, prefill_waves: u64, variable: usize) -> Vec<Requires> {
         self.candidates.iter().enumerate().filter(|(_, candidate)|
-            sparks == 0 && candidate.layers.len() != self.layers.len()).map(|(option, _)|
-                Requires { when: Choice { variable, option }, any_of: vec![] }).collect()
+            (sparks == 0 && candidate.layers.len() != self.layers.len())
+                || (sparks > 0 && prefill_waves > 1 && candidate.layers.len() == self.layers.len()))
+            .map(|(option, _)| Requires { when: Choice { variable, option }, any_of: vec![] })
+            .collect()
     }
 
     pub fn remap_devices(&mut self, devices: &[i32]) -> anyhow::Result<()> {

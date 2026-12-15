@@ -24,54 +24,57 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
     input: &super::super::PlanInput, options: &mut LayoutOptions,
     exlr8: Option<(&crate::plan::exlr8::native::DenseFacts, &crate::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
     let physical_sparks = report.placement.spark_ranks();
-    let remote_experts = report.spark_ranks > 0 && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
-        model.spec().moe.as_ref().is_some_and(|moe|
-            super::super::experts::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())))
-        && options.resolve_onboard(model.spec().moe_layers()) != Some(Onboard::Layers(model.spec().moe_layers()));
-    let initial_expert_world = if remote_experts { report.spark_ranks } else { 0 };
+    let routed = model.spec().moe_layers();
+    let onboard_setting = options.resolve_onboard(routed);
+    let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
+    let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
+    let remote_experts = report.spark_ranks > 0 && !all_onboarded
+        && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
+            model.spec().moe.as_ref().is_some_and(|moe|
+                super::super::experts::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())));
+    let remote_world = if remote_experts { report.spark_ranks } else { 0 };
+    let explicit_waves = requested_prefill_waves(options);
+
+    // Explicit multi-wave prefill (`PREFILL_WAVES > 1`), explicit partial/full onboarding,
+    // or zero remote-expert Sparks resolve in one pass via shared admission.
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(report, model, input, options, exlr8,
+            remote_world, physical_sparks, all_onboarded, routed);
+    }
+
+    // `Onboard::Auto` with Sparks available and unset (or 1) prefill waves: evaluate both
+    // the remote multi-wave geometry (`0..routed` via shared admission) and the full local
+    // geometry (`expert_world = 0`, `1 x <=4096`, preserving physical Sparks for Vision).
+    // Prefer all-local whenever it fits without losing KV pool capacity.
     let original_report = report.clone();
     let original_options = options.clone();
-    let (memory, _) = layout_for_experts(report, model, input, options, exlr8,
-        initial_expert_world, physical_sparks, false);
-    let all_local = report.solver_placement.as_ref().is_some_and(|placement|
-        !placement.layers.iter().any(|layer| layer.experts == placement::ExpertHome::Spark));
-    if initial_expert_world == 0 || !all_local {
-        return memory;
+    let remote_memory = layout_for_experts(report, model, input, options, exlr8,
+        remote_world, physical_sparks, false, routed);
+    if !(report.placement_supported && report.solver_placement.is_some()) {
+        return remote_memory;
     }
-
-    // All routed layers fit on coordinator GPUs (`spark_expert_world == 0`), even
-    // when Sparks remain present for media (Vision). Re-admit the full local
-    // geometry (workspaces, core/expert scratch, exchange, graph bootstrap,
-    // encoder on physical Sparks) under the shared local prefill rule (`max_waves = 1`)
-    // rather than retaining the remote multi-wave shape.
-    let mut local_report = original_report.clone();
-    let mut local_options = original_options.clone();
-    let (local, local_prefill_ok) = layout_for_experts(&mut local_report, model, input,
-        &mut local_options, exlr8, 0, physical_sparks, false);
-    if !local_prefill_ok || local_report.solver_placement.is_some() {
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, exlr8,
+        0, physical_sparks, false, routed);
+    if prefer_local_over_remote(&local_report, report, false) {
         *report = local_report;
         *options = local_options;
-        return local;
+        return local_memory;
     }
-
-    // The automatic local shape (`1 x <=4096`) did not fit all routed layers in
-    // memory: retain only candidates with real Spark expert ownership.
-    *report = original_report;
-    *options = original_options;
-    layout_for_experts(report, model, input, options, exlr8,
-        initial_expert_world, physical_sparks, true).0
+    remote_memory
 }
 
 #[allow(clippy::too_many_arguments)]
 fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     input: &super::super::PlanInput, options: &mut LayoutOptions,
     exlr8: Option<(&crate::plan::exlr8::native::DenseFacts, &crate::plan::exlr8::residency::MetadataInput)>,
-    expert_world: usize, physical_sparks: usize, require_remote: bool) -> (MemoryLayout, bool) {
+    expert_world: usize, physical_sparks: usize, all_onboarded: bool, routed: usize) -> MemoryLayout {
     report.tp2_dflash = Some(options.tp2_dflash);
     let prefill = match resolve_prefill(input, report, options, expert_world,
         crate::plan::families::glm::flash_prefill_limits(expert_world)) {
         Ok(shape) => shape,
-        Err(error) => return (unsupported_prefill(report, error), false),
+        Err(error) => return unsupported_prefill_for_onboard(report, error, all_onboarded, routed),
     };
     let shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
     let (manifest, rows, sequences, context) = (shape.manifest.as_deref(), shape.prefill_rows,
@@ -389,8 +392,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
              };
         let host = super::recipe_host_memory(options)?;
         let mut process = glmf::admission::ProcessOwners::new(host, crate::placement::reserve::host(host.0, crate::placement::reserve::DEFAULT_HOST_FLOOR));
-        process.remote_experts = expert_world > 0;
-        process.require_remote_experts = require_remote;
         if ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && exlr8.is_none() && core.projections.is_empty() {
             let mut alternate = resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks,
                 representation, attention.mode, (attention.first_owner ^ 1) as usize).map_err(anyhow::Error::msg)?;
@@ -615,7 +616,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
         }
         notes.push(format!("joint encoder {:?}: {} bytes admitted", encoder.kind, encoder.admitted_bytes()));
     }
-    (MemoryLayout { devices, pool_tokens: pool, waste, notes }, true)
+    MemoryLayout { devices, pool_tokens: pool, waste, notes }
 }
 
 #[cfg(test)]

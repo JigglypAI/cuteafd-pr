@@ -7721,26 +7721,35 @@ fn qwen4_auto_all_onboarded_re_admits_local_prefill_waves_and_preserves_vision_s
     assert!(auto_deploy.peers.is_empty());
 
     // Explicit PREFILL_WAVES=3 when spark_expert_world == 0 is forced (explicit all-onboard or
-    // 0 Sparks) is refused by name; under Auto with Sparks available it retains remote Spark
-    // ownership so Plan == Engine never pairs spark_expert_world == 0 with waves > 1.
-    for (label, placement, onboard) in [
-        ("explicit-all-onboard", ExpertPlacement::Sparks { ranks: 2 }, Some(crate::placement::OnboardSetting::Layers(1))),
-        ("zero-sparks", ExpertPlacement::Local, None),
-    ] {
-        let mut bad = base.clone();
-        bad.placement = placement;
-        bad.vision = if placement == ExpertPlacement::Local { MediaMode::Off } else { MediaMode::Spark(Some(0)) };
-        bad.layout.as_mut().unwrap().onboard = onboard;
-        bad.layout.as_mut().unwrap().prefill_lanes = 3;
-        bad.layout.as_mut().unwrap().prefill_waves = 3;
-        let refused = plan(dir.path(), &bad).unwrap();
-        assert!(!refused.placement_supported && !refused.executable(), "{label}: {}", render(&refused));
-        assert!(
-            refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
-                && h.what.contains("executor supports at most 1 waves")),
-            "{label}: {:?}", refused.hints
-        );
-    }
+    // 0 Sparks) is refused by name with cause & remedy; under Auto with Sparks available shared
+    // admission retains remote Spark ownership so Plan == Engine never pairs spark_expert_world == 0
+    // with waves > 1.
+    let mut bad_all = base.clone();
+    bad_all.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+    bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+    bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+    let refused_all = plan(dir.path(), &bad_all).unwrap();
+    assert!(!refused_all.placement_supported && !refused_all.executable(), "explicit-all-onboard: {}", render(&refused_all));
+    assert!(
+        refused_all.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+            && h.what.contains("executor supports at most 1 waves")
+            && h.what.contains("all 1 routed layers are onboarded")
+            && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+        "explicit-all-onboard: {:?}", refused_all.hints
+    );
+
+    let mut bad_local = base.clone();
+    bad_local.placement = ExpertPlacement::Local;
+    bad_local.vision = MediaMode::Off;
+    bad_local.layout.as_mut().unwrap().prefill_lanes = 3;
+    bad_local.layout.as_mut().unwrap().prefill_waves = 3;
+    let refused_local = plan(dir.path(), &bad_local).unwrap();
+    assert!(!refused_local.placement_supported && !refused_local.executable(), "zero-sparks: {}", render(&refused_local));
+    assert!(
+        refused_local.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+            && h.what.contains("executor supports at most 1 waves")),
+        "zero-sparks: {:?}", refused_local.hints
+    );
     let mut auto_3w = base.clone();
     auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
     auto_3w.layout.as_mut().unwrap().prefill_waves = 3;

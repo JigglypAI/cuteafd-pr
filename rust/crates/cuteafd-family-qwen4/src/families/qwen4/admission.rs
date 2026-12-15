@@ -2044,4 +2044,107 @@ mod dual_push_tests {
         Ok(())
     }
 
+    #[test]
+    fn multiwave_shared_admission_matches_planner_on_auto_and_refuses_all_onboard() -> anyhow::Result<()> {
+        use cuteafd_loader::placement::{families::qwen4 as q4, Baseline, Onboard, ResidentWeights};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader::serving_capacity::{qwen_graphs::QwenAdmissionInputs, PrefillShape};
+
+        let dir = tempfile::tempdir()?;
+        let config = testing::qwen4_config(4);
+        let cfg = Qwen4Config::from_hf(&config)?;
+        let mut tensors = testing::qwen4_coordinator(&config, false);
+        tensors.extend(testing::qwen4_exl3(4, 4).0);
+        testing::write_snapshot(dir.path(), &config, &tensors, None);
+        let checkpoint = cuteafd_loader::plan::Checkpoint::open(dir.path())?;
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+
+        // Single-GPU shared admission with 2 Sparks and 3 prefill waves (matching engine `preallocate`).
+        let shape = PrefillShape { unit_rows: 2752, waves: 3 }.validate()?;
+        let embedding = cuteafd_loader::families::qwen4::weight_layout::embedding_table_bytes(&checkpoint)?;
+        let rep = cuteafd_loader::families::qwen4::resident::Qwen4Representation::default();
+        let arenas: Vec<_> = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(
+            &checkpoint, &cfg, &vec![0; cfg.layers], 1, false, rep, embedding,
+        )?.into_iter().map(|(_, a)| a).collect();
+        let make_single = |onboard: Onboard, spark_ranks: usize| -> anyhow::Result<_> {
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1)?;
+            let inputs = q4::QwenInputs {
+                decode_graphs: true, target_pool: None, experts: Some(experts), onboard,
+                arenas: arenas.clone(), expert_arenas: vec![], preallocation: true, future: vec![],
+                blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
+                loaded_weights: ResidentWeights::default(), resident_weight_limit: None,
+                spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16,
+                context: cuteafd_loader::placement::planner::Context::pinned(32_768),
+                admission: QwenAdmissionInputs {
+                    prefill_shape: Some(shape), cfg: &cfg, layers: cfg.layers, mtp: false,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8, manifest: None,
+                    prefill_rows: shape.slot_rows(), slots: 8, mark_bytes: 0, ple: None,
+                    future_expert_bytes: 0, headroom: cuteafd_loader::placement::reserve::gpu("qwen4"),
+                    decode_rows: 64,
+                },
+                capacity_bytes: cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES,
+                baseline: Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+                pending_code_bytes: 0, max_context: 32_768, requested_pool: Some(32_768),
+                spark_ranks, host: q4::QwenHost::ample(&cfg, 1, 2752)?, encoders: Default::default(),
+            };
+            q4::admitted(&inputs)
+        };
+
+        // Engine Auto + 3 waves + 2 Sparks excludes all-onboarded (`count == 4`), solving 3 on RTX + 1 on Sparks.
+        let (placed, _) = make_single(Onboard::Auto, 2)?;
+        assert_eq!(placed.onboard_layers, cfg.layers - 1);
+        assert!(placed.layers.iter().any(|l| l.experts == cuteafd_loader::placement::ExpertHome::Spark));
+
+        // Explicit all-onboarded or zero Sparks with 3 waves refuses with cause and remedy.
+        let err_all = make_single(Onboard::Layers(cfg.layers), 2).unwrap_err().to_string();
+        assert!(err_all.contains("unsupported prefill shape: 3 waves")
+            && err_all.contains("all 4 routed layers are onboarded")
+            && err_all.contains("RTX_EXPERT_LAYERS"), "{err_all}");
+        let err_zero = make_single(Onboard::Auto, 0).unwrap_err().to_string();
+        assert!(err_zero.contains("unsupported prefill shape: 3 waves")
+            && err_zero.contains("PREFILL_WAVES=1"), "{err_zero}");
+
+        // Dual-GPU shared admission (`dual_admitted`, matching `dual.rs`) enforces the exact same rule.
+        let dual_arenas = cuteafd_loader::families::qwen4::weight_layout::dual_arenas(
+            &checkpoint, &cfg, &q4::dual_owners(cfg.layers), false, rep, embedding,
+        )?;
+        let costs = q4::dual_expert_costs(&catalog, cfg.layers)?;
+        let resident = cuteafd_loader::families::qwen4::resident::checkpoint_resident_bytes(&checkpoint, &cfg, cfg.layers, false, rep)?;
+        let extra = q4::dual_ple_demands(&cfg, cfg.layers, &resident)?;
+        let make_dual = |onboard: Onboard, spark_ranks: usize| -> anyhow::Result<_> {
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 2)?;
+            let headroom = cuteafd_loader::placement::reserve::gpu("qwen4");
+            let inputs = q4::QwenDualInputs {
+                decode_graphs: true, target_pool: None, experts: Some(experts),
+                blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
+                resident_weight_limit: None,
+                context: cuteafd_loader::placement::planner::Context::pinned(32_768),
+                owner_manifests: [None, None],
+                admission: QwenAdmissionInputs {
+                    prefill_shape: Some(shape), cfg: &cfg, layers: cfg.layers, mtp: false,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8, manifest: None,
+                    prefill_rows: shape.slot_rows(), slots: 8, mark_bytes: 0, ple: None,
+                    future_expert_bytes: 0, headroom, decode_rows: 64,
+                },
+                gpus: [0, 1].map(|_| cuteafd_loader::placement::GpuBudget {
+                    capacity_bytes: cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES,
+                    reserve_bytes: headroom,
+                    baseline: Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+                }),
+                arenas: &dual_arenas, layer_experts: &costs, layer_extra: &extra, fixed: vec![],
+                tp2_workspace: [0; 2], pending_code_bytes: [0; 2], mark_slots: 0, max_context: 32_768,
+                requested_pool: Some(32_768), spark_ranks, onboard,
+                host: q4::QwenHost::ample(&cfg, 2, 2752)?, encoders: Default::default(),
+            };
+            q4::dual_admitted(&inputs)
+        };
+        let (dual_placed, _) = make_dual(Onboard::Auto, 2)?;
+        assert_eq!(dual_placed.onboard_layers, cfg.layers - 1);
+        assert!(dual_placed.layers.iter().any(|l| l.experts == cuteafd_loader::placement::ExpertHome::Spark));
+        let dual_err = make_dual(Onboard::Layers(cfg.layers), 2).unwrap_err().to_string();
+        assert!(dual_err.contains("unsupported prefill shape: 3 waves")
+            && dual_err.contains("all 4 routed layers are onboarded"), "{dual_err}");
+        Ok(())
+    }
+
 }

@@ -464,20 +464,107 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             assert_eq!((auto_deploy.prefill_unit_rows, auto_deploy.prefill_waves, auto_deploy.prefill_span_rows), (2048, 1, 2048), "{label} auto");
             assert!(auto_deploy.spark_roles.is_empty(), "{label} auto");
 
-            // Explicit PREFILL_WAVES=3 when auto or explicit all-onboard lands all 40 layers on RTX must refuse by name.
-            for onboard in [None, Some(crate::placement::OnboardSetting::All)] {
-                let mut bad_waves = auto_opts.clone();
-                bad_waves.layout.as_mut().unwrap().onboard = onboard;
-                bad_waves.layout.as_mut().unwrap().prefill_lanes = 3;
-                bad_waves.layout.as_mut().unwrap().prefill_waves = 3;
-                let refused = input.plan(&bad_waves).unwrap();
-                assert!(!refused.placement_supported && !refused.wip_launchable(), "{label} {onboard:?}: {:?}", refused.hints);
-                assert!(
-                    refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
-                        && h.what.contains("executor supports at most 1 waves")),
-                    "{label} {onboard:?}: {:?}", refused.hints
-                );
-            }
+            // Auto + explicit PREFILL_WAVES=3 with Sparks is a feasible cell: shared admission
+            // retains remote Spark experts (`onboard_layers == 39`, `spark_expert_world == 4`).
+            let mut auto_3w = auto_opts.clone();
+            auto_3w.layout.as_mut().unwrap().prefill_rows = 0;
+            auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+            auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+            let auto_3w_report = input.plan(&auto_3w).unwrap();
+            assert!(auto_3w_report.fits && auto_3w_report.placement_supported && auto_3w_report.wip_launchable(),
+                "{label} auto+3w: {:?}", auto_3w_report.hints);
+            assert_eq!(auto_3w_report.onboard_layers, Some(39), "{label} auto+3w must keep >=1 layer on Sparks");
+            assert_eq!(auto_3w_report.spark_expert_world(), 4, "{label} auto+3w");
+            assert_eq!(
+                (auto_3w_report.prefill_unit_rows, auto_3w_report.prefill_waves, auto_3w_report.prefill_span_rows),
+                (Some(2752), Some(3), Some(8256)),
+                "{label} auto+3w"
+            );
+
+            // Verify engine-side shared `QwenMoe::new` agrees with planner on Auto + 3 waves
+            // (resolves 39 onboarded layers, never 40) and refuses explicit all-onboard + 3 waves.
+            let moe_model = crate::placement::families::qwen4::moe_plan::Model::open_view(
+                &input.checkpoint().snapshot, crate::plan::checkpoint::CoreView::Original).unwrap();
+            let (moe_expert, moe_core) = crate::placement::families::qwen4::moe_plan::ProgramKit::beside(&spark_manifest_path)
+                .unwrap().open(true).unwrap();
+            let auto_engine_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                embedding_home: crate::placement::planner::EmbeddingHome::Device(0),
+                rtx: rtx_gpus, sparks: 4, onboard: None, mtp: false, mtp_on_sparks: false,
+                graphs: true, live_core: false, prefill_rows: 2752, prefill_waves: 3,
+                decode_rows: 64, separate_prefill_slot: true, context_pin: None,
+                sequences: 8, retained_marks: 0, pool_pin: None, resident_weight_limit: None,
+                host_cache_bytes: Some(0),
+                mount_mode: crate::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+                kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+            };
+            let moe_budgets = || {
+                use crate::placement::planner::{Baseline, Budget, Device, Domain, Location, Phase};
+                let mut b = vec![Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
+                    physical_bytes: 512 << 30, logical_bytes: 512 << 30,
+                    baseline: Baseline::Sampled { free: 480 << 30, phase: Phase::Load, source: "test".into() },
+                    headroom: 8 << 30 }];
+                for gpu in 0..rtx_gpus {
+                    let phys = crate::placement::inventory::PRO_TOTAL_BYTES;
+                    b.push(Budget { id: format!("rtx{gpu}"), locations: vec![Location::coordinator(gpu as u8)],
+                        physical_bytes: phys, logical_bytes: phys,
+                        baseline: Baseline::Sampled { free: phys - (300 << 20), phase: Phase::Load, source: "test".into() },
+                        headroom: crate::placement::reserve::gpu("qwen4_moe") });
+                }
+                for rank in 0..4u8 {
+                    let phys = 128u64 << 30;
+                    b.push(Budget { id: format!("spark{rank}"),
+                        locations: vec![Location { device: Device::Spark(rank), domain: Domain::Managed }],
+                        physical_bytes: phys, logical_bytes: phys,
+                        baseline: Baseline::Sampled { free: phys - (2 << 30), phase: Phase::Load, source: "test".into() },
+                        headroom: crate::placement::reserve::spark() });
+                }
+                b
+            };
+            let moe_recipe = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                &moe_model, &auto_engine_shape, moe_budgets(), &moe_expert, &moe_core,
+                vec![0; rtx_gpus], crate::placement::planner::serving::BlasHead::TensorLt,
+            ).unwrap();
+            let moe_solved = moe_recipe.admit().unwrap();
+            let moe_exec = moe_recipe.execution(&moe_solved).unwrap();
+            assert_eq!(moe_exec.onboard_layers.len(), 39, "{label} engine QwenMoe Auto+3w must match planner");
+
+            let bad_engine_shape = crate::placement::families::qwen4::moe_plan::Shape {
+                onboard: Some(40), ..auto_engine_shape.clone()
+            };
+            let engine_err = crate::placement::families::qwen4::moe_plan::QwenMoe::new(
+                &moe_model, &bad_engine_shape, moe_budgets(), &moe_expert, &moe_core,
+                vec![0; rtx_gpus], crate::placement::planner::serving::BlasHead::TensorLt,
+            ).err().unwrap().to_string();
+            assert!(engine_err.contains("unsupported prefill shape: 3 waves")
+                && engine_err.contains("all 40 routed layers are onboarded")
+                && engine_err.contains("RTX_EXPERT_LAYERS"), "{label} engine all+3w: {engine_err}");
+
+            // Explicit PREFILL_WAVES=3 when spark_expert_world == 0 (explicit All or 0 Sparks) refuses by name with cause & remedy.
+            let mut bad_all = auto_opts.clone();
+            bad_all.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+            bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+            bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+            let refused_all = input.plan(&bad_all).unwrap();
+            assert!(!refused_all.placement_supported && !refused_all.wip_launchable(), "{label} all+3w: {:?}", refused_all.hints);
+            assert!(
+                refused_all.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                    && h.what.contains("executor supports at most 1 waves")
+                    && h.what.contains("all 40 routed layers are onboarded")
+                    && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+                "{label} all+3w: {:?}", refused_all.hints
+            );
+
+            let mut bad_local = auto_opts.clone();
+            bad_local.placement = crate::plan::ExpertPlacement::Local;
+            bad_local.layout.as_mut().unwrap().prefill_lanes = 3;
+            bad_local.layout.as_mut().unwrap().prefill_waves = 3;
+            let refused_local = input.plan(&bad_local).unwrap();
+            assert!(!refused_local.placement_supported && !refused_local.wip_launchable(), "{label} local+3w: {:?}", refused_local.hints);
+            assert!(
+                refused_local.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                    && h.what.contains("executor supports at most 1 waves")),
+                "{label} local+3w: {:?}", refused_local.hints
+            );
 
             // Control: RTX_EXPERT_LAYERS=0 with unset PREFILL_WAVES still resolves 3 waves with 4 Spark ranks.
             let mut remote_auto_waves = auto_opts.clone();

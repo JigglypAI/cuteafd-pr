@@ -1536,33 +1536,77 @@ mod tests {
         let vision_off_deploy = DeploymentSpec::from_report(&vision_off, &deploy_opts)?;
         assert_eq!((vision_off_deploy.spark_expert_world, vision_off_deploy.spark_ranks, vision_off_deploy.prefill_waves), (0, 0, 1));
 
-        // 2. Explicit infeasible overrides when spark_expert_world == 0: refused by name.
-        for (label, placement, onboard) in [
-            ("auto-all-onboard", ExpertPlacement::Sparks { ranks: 2 }, None),
-            ("explicit-all-onboard", ExpertPlacement::Sparks { ranks: 2 }, Some(OnboardSetting::Layers(42))),
-            ("zero-sparks", ExpertPlacement::Local, None),
-        ] {
-            let mut bad = auto_opts.clone();
-            bad.placement = placement;
-            bad.vision = if placement == ExpertPlacement::Local { MediaMode::Off } else { MediaMode::Auto };
-            bad.layout.as_mut().unwrap().onboard = onboard;
-            bad.layout.as_mut().unwrap().prefill_lanes = 3;
-            bad.layout.as_mut().unwrap().prefill_waves = 3;
-            let refused = input.plan(&bad)?;
-            assert!(!refused.placement_supported && !refused.executable(), "{label}: {}", crate::plan::render(&refused));
-            assert!(
-                refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
-                    && h.what.contains("executor supports at most 1 waves x 4096 rows")),
-                "{label}: expected named prefill capacity refusal, got {:?}", refused.hints
-            );
-        }
+        // 2. Auto + explicit PREFILL_WAVES=3 with Sparks is a feasible cell: shared admission
+        //    retains remote Spark experts (`onboard_layers == 41`, `spark_expert_world == 2`).
+        let mut auto_3w = auto_opts.clone();
+        auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
+        auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
+        let auto_3w_report = input.plan(&auto_3w)?;
+        assert!(auto_3w_report.executable(), "auto+3w: {}", crate::plan::render(&auto_3w_report));
+        assert_eq!(auto_3w_report.onboard_layers, Some(41));
+        assert_eq!(auto_3w_report.spark_expert_world(), 2);
+        assert_eq!(
+            (auto_3w_report.prefill_unit_rows, auto_3w_report.prefill_waves, auto_3w_report.prefill_span_rows, auto_3w_report.prefill_transports),
+            (Some(2752), Some(3), Some(8256), Some(1))
+        );
+
+        // 3. Tight VRAM where all 42 layers do not fit locally falls back to Spark multi-wave.
+        let mut tight = auto_opts.clone();
+        tight.layout.as_mut().unwrap().rtx_bytes = vec![64 << 30; 2];
+        let fallback = input.plan(&tight)?;
+        assert!(fallback.executable(), "fallback: {}", crate::plan::render(&fallback));
+        assert!(fallback.onboard_layers.unwrap() < 42, "expected partial onboarding: {:?}", fallback.onboard_layers);
+        assert_eq!(fallback.spark_expert_world(), 2);
+        assert_eq!(
+            (fallback.prefill_unit_rows, fallback.prefill_waves, fallback.prefill_span_rows),
+            (Some(2752), Some(3), Some(8256))
+        );
+
+        // 4. Explicit infeasible overrides when spark_expert_world == 0: refused by name with cause & remedy.
+        let mut bad_all = auto_opts.clone();
+        bad_all.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
+        bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad_all.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused_all = input.plan(&bad_all)?;
+        assert!(!refused_all.placement_supported && !refused_all.executable(), "{}", crate::plan::render(&refused_all));
+        assert!(
+            refused_all.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves x 4096 rows")
+                && h.what.contains("all 42 routed layers are onboarded")
+                && h.what.contains("spark_expert_world == 0")
+                && h.how.contains("RTX_EXPERT_LAYERS") && h.how.contains("PREFILL_WAVES=1")),
+            "explicit-all-onboard: expected cause+remedy refusal, got {:?}", refused_all.hints
+        );
+
+        let mut bad_local = auto_opts.clone();
+        bad_local.placement = ExpertPlacement::Local;
+        bad_local.vision = MediaMode::Off;
+        bad_local.layout.as_mut().unwrap().prefill_lanes = 3;
+        bad_local.layout.as_mut().unwrap().prefill_waves = 3;
+        let refused_local = input.plan(&bad_local)?;
+        assert!(!refused_local.placement_supported && !refused_local.executable(), "{}", crate::plan::render(&refused_local));
+        assert!(
+            refused_local.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
+                && h.what.contains("executor supports at most 1 waves x 4096 rows")),
+            "zero-sparks: expected named prefill capacity refusal, got {:?}", refused_local.hints
+        );
+
         let mut bad_rows = auto_opts.clone();
         bad_rows.layout.as_mut().unwrap().prefill_rows = 5120;
         let refused_rows = input.plan(&bad_rows)?;
         assert!(!refused_rows.placement_supported && !refused_rows.executable());
         assert!(refused_rows.hints.iter().any(|h| h.what.contains("unsupported prefill shape")), "{:?}", refused_rows.hints);
 
-        // 3. Controls: RTX_EXPERT_LAYERS=0 and RTX_EXPERT_LAYERS=21 retain spark_expert_world == 2 and 3 waves.
+        // When admission fails on insufficient VRAM, the real memory shortfall surfaces directly
+        // without being masked by any fallback error (N3).
+        let mut impossible = auto_opts.clone();
+        impossible.layout.as_mut().unwrap().rtx_bytes = vec![1 << 30; 2];
+        let refused_both = input.plan(&impossible)?;
+        assert!(!refused_both.placement_supported && !refused_both.executable());
+        assert!(refused_both.hints.iter().any(|h| h.what.contains("GLM Flash pool-first placement:")),
+            "expected real memory refusal hint: {:?}", refused_both.hints);
+
+        // 5. Controls: RTX_EXPERT_LAYERS=0 and RTX_EXPERT_LAYERS=21 retain spark_expert_world == 2 and 3 waves.
         for layers in [0usize, 21] {
             let mut control_opts = auto_opts.clone();
             control_opts.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(layers));

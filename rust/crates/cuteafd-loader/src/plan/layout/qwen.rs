@@ -36,46 +36,41 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
         return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
     }
     let routed = model.spec().moe_layers();
-    let all_onboarded = routed > 0
-        && options.resolve_onboard(routed) == Some(Onboard::Layers(routed));
-    let initial_expert_world = if report.placement == ExpertPlacement::Local || all_onboarded { 0 } else { report.spark_ranks };
+    let onboard_setting = options.resolve_onboard(routed);
+    let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
+    let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
+    let remote_world = if report.placement == ExpertPlacement::Local || all_onboarded { 0 } else { report.spark_ranks };
+    let explicit_waves = requested_prefill_waves(options);
+
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(report, model, input, options, remote_world, all_onboarded, routed);
+    }
+
     let original_report = report.clone();
     let original_options = options.clone();
-    let memory = layout_for_experts(report, model, input, options, initial_expert_world, false);
-    let all_local = report.solver_placement.as_ref().is_some_and(|placement|
-        !placement.layers.iter().any(|layer| layer.experts == crate::placement::ExpertHome::Spark));
-    if initial_expert_world == 0 || !all_local {
-        return memory;
+    let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed);
+    if !(report.placement_supported && report.solver_placement.is_some()) {
+        return remote_memory;
     }
-
-    // All routed layers fit on coordinator GPUs (`spark_expert_world == 0`), even
-    // when Sparks remain available for Vision. Re-admit the full local geometry
-    // under the local prefill rule (`max_waves = 1`) rather than keeping the
-    // remote multi-wave shape.
-    let mut local_report = original_report.clone();
-    let mut local_options = original_options.clone();
-    let local = layout_for_experts(&mut local_report, model, input, &mut local_options, 0, false);
-    if local_report.placement_supported && local_report.solver_placement.is_some() {
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, 0, false, routed);
+    if prefer_local_over_remote(&local_report, report, false) {
         *report = local_report;
         *options = local_options;
-        return local;
+        return local_memory;
     }
-
-    // If the local shape cannot fit (or conflicts with an explicit multi-wave shape),
-    // retain only candidates with real Spark ownership in the remote geometry.
-    *report = original_report;
-    *options = original_options;
-    layout_for_experts(report, model, input, options, initial_expert_world, true)
+    remote_memory
 }
 
 fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     input: &super::super::PlanInput, options: &mut LayoutOptions, expert_world: usize,
-    require_remote: bool) -> MemoryLayout {
+    all_onboarded: bool, routed: usize) -> MemoryLayout {
     let local = expert_world == 0;
     let prefill = match resolve_prefill(input, report, options, expert_world,
         crate::families::qwen4::prefill_limits(local)) {
         Ok(shape) => shape,
-        Err(error) => return unsupported_prefill(report, error),
+        Err(error) => return unsupported_prefill_for_onboard(report, error, all_onboarded, routed),
     };
     let shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
     if let Err(error) = shape.validate_unique_program_names() {
@@ -89,9 +84,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
     report.prefill_span_rows = Some(prefill.span_rows);
     if options.rtx_bytes.len() == 2 && options.head_split {
         return dual_layout(report, model, input, options, shape.prefill_rows, shape.concurrency,
-            shape.context_tokens, shape.native_layers > 0, shape.manifest.as_deref(), expert_world, require_remote);
+            shape.context_tokens, shape.native_layers > 0, shape.manifest.as_deref(), expert_world);
     }
-    single_layout(report, model, input, options, shape, expert_world, require_remote)
+    single_layout(report, model, input, options, shape, expert_world)
 }
 
 /// Exact resident weights on rtx0 (`checkpoint_resident_bytes`).
@@ -115,7 +110,7 @@ fn resident(checkpoint: &crate::plan::Checkpoint, mtp: bool,
 
 fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     input: &super::super::PlanInput, options: &LayoutOptions, mut shape: Shape,
-    expert_world: usize, require_remote: bool) -> MemoryLayout {
+    expert_world: usize) -> MemoryLayout {
     let checkpoint = input.checkpoint();
     let gpus = options.rtx_bytes.len().clamp(1, 2);
     let mut devices: Vec<DeviceLayout> = options.rtx_bytes.iter().take(gpus).enumerate()
@@ -215,7 +210,7 @@ fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     match host.as_ref().map_err(|error| anyhow::anyhow!("Qwen host owners: {error:#}")).and_then(|host|
         placement(input, report, options, &mut devices[0], shape.manifest.as_deref(),
             PlanShape { prefill_rows: shape.prefill_rows, concurrency: shape.concurrency, context_tokens: shape.context_tokens, mtp },
-            host.clone(), encoders.clone(), &mut sparks, &mut notes, expert_world, require_remote)) {
+            host.clone(), encoders.clone(), &mut sparks, &mut notes, expert_world)) {
         Ok(tokens) => pool_tokens = tokens,
         Err(error) => {
             let reason = format!("Qwen admission: {error:#}");
@@ -266,7 +261,7 @@ struct PlanShape {
 fn placement(input: &super::super::PlanInput, report: &mut PlanReport, options: &LayoutOptions,
     device: &mut DeviceLayout, manifest: Option<&serde_json::Value>, shape: PlanShape,
     host: qwen4::QwenHost, encoders: qwen4::QwenEncoders, sparks: &mut [DeviceLayout], notes: &mut Vec<String>,
-    expert_world: usize, require_remote: bool) -> anyhow::Result<u64> {
+    expert_world: usize) -> anyhow::Result<u64> {
     use crate::serving_capacity::qwen_graphs::*;
     let checkpoint = input.checkpoint();
     let cfg = crate::families::qwen4::Qwen4Config::from_hf(&checkpoint.config)?;
@@ -298,9 +293,6 @@ fn placement(input: &super::super::PlanInput, report: &mut PlanReport, options: 
     let mut experts = if manifest.is_some() {
         qwen4::QwenExperts::read(catalog, &lib, cfg.layers, 1, shape.prefill_rows.max(64))?
     } else { qwen4::QwenExperts::headers(catalog, cfg.layers, 1)? };
-    if require_remote {
-        experts.require_remote_experts()?;
-    }
     let embedding = if host_embedding { 0 } else { crate::families::qwen4::weight_layout::embedding_table_bytes(checkpoint)? };
     let arenas = crate::families::qwen4::weight_layout::coordinator_arenas(checkpoint, &cfg,
         &vec![0; cfg.layers], 1, mtp, options.qwen_representation, embedding)?
@@ -564,7 +556,7 @@ pub(crate) fn publish_host(report: &mut PlanReport, options: &LayoutOptions, hos
 fn dual_layout(report: &mut PlanReport, _model: &dyn super::super::FamilyModel,
     input: &super::super::PlanInput, options: &LayoutOptions, rows: u64, concurrency: u64,
     context: u64, mtp: bool, manifest: Option<&serde_json::Value>,
-    expert_world: usize, require_remote: bool) -> MemoryLayout {
+    expert_world: usize) -> MemoryLayout {
     let pkg = if report.experts.as_ref().is_some_and(|e| e.package.contains("exl3")) { "exl3" } else { "fp8" };
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &capacity)| {
         let arch = crate::placement::ArchContext::for_device("sm_120", capacity);
@@ -610,7 +602,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn super::super::FamilyModel,
             return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes } }
     };
     let (refused, encoders_refused) = (host.clone(), encoders.clone());
-    let pool_tokens = match apply(input, options, &mut devices, rows, concurrency, context, mtp, manifest, host, expert_world, encoders, require_remote) {
+    let pool_tokens = match apply(input, options, &mut devices, rows, concurrency, context, mtp, manifest, host, expert_world, encoders) {
         Ok((placement, solved, host, encoders)) => {
             if let Err(error) = publish_host(report, options, &host, &solved) {
                 report.refuse_placement(format!("Qwen host ledger: {error:#}"), "Report the host owner geometry.");
@@ -653,7 +645,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn super::super::FamilyModel,
 #[allow(clippy::too_many_arguments)]
 fn apply(input: &super::super::PlanInput, options: &LayoutOptions, devices: &mut [DeviceLayout],
     rows: u64, concurrency: u64, context: u64, mtp: bool, manifest: Option<&serde_json::Value>, host_owners: qwen4::QwenHost, spark_ranks: usize,
-    encoders: qwen4::QwenEncoders, require_remote: bool)
+    encoders: qwen4::QwenEncoders)
     -> Result<(Placement, crate::placement::planner::ResolvedPlan, qwen4::QwenHost, qwen4::QwenEncoders)> {
     let checkpoint = input.checkpoint();
     let cfg = Qwen4Config::from_hf(&checkpoint.config)?;
@@ -673,12 +665,9 @@ fn apply(input: &super::super::PlanInput, options: &LayoutOptions, devices: &mut
     let unit_rows = options.prefill_unit_rows.unwrap_or(rows);
     let prefill_shape = (options.prefill_waves > 1).then_some(crate::serving_capacity::PrefillShape {
         unit_rows, waves: options.prefill_waves }).map(|shape| shape.validate()).transpose()?;
-    let mut experts = if manifest.is_some() {
+    let experts = if manifest.is_some() {
         qwen4::QwenExperts::read(&catalog, &lib, cfg.layers, 2, unit_rows.max(64))?
     } else { qwen4::QwenExperts::headers(&catalog, cfg.layers, 2)? };
-    if require_remote {
-        experts.require_remote_experts()?;
-    }
     let host = options.host_embedding;
     // The loader's own arenas at the fixed cut; the head, entry mixer, MTP and
     // a device embedding are views in them, not separate owner0 demands.
