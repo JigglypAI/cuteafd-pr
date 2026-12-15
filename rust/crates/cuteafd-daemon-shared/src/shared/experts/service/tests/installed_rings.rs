@@ -165,3 +165,213 @@ fn installed_pmul_worker_rings() -> Result<()> {
     }
     Ok(())
 }
+
+/// Use the real CLI solve for this card and ring setting. Run in a dedicated
+/// process per solve because the transport caches its immutable settings.
+#[test]
+#[ignore = "requires installed GLM, MiMo or Step-5, CLI deployment JSON and matching ring environment"]
+fn installed_profiled_deployment_rings() -> Result<()> {
+    let reserve = std::env::var("CUTEAFD_TEST_RING_RESERVE").ok().map(|s| s.parse()).transpose()?;
+    cuteafd_core::memory_policy::MemoryPolicy { spark_reserve: reserve, ..Default::default() }
+        .scoped(check_profiled_deployment)
+}
+
+fn check_profiled_deployment() -> Result<()> {
+    let path = std::env::var("CUTEAFD_TEST_RING_DEPLOYMENT")?;
+    use sha2::{Digest, Sha256};
+    let payload = std::fs::read(path)?;
+    let plan: serde_json::Value = serde_json::from_slice(&payload)?;
+    let programs = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
+    let coordinator = std::fs::read(&programs)?;
+    let spark = std::fs::read(programs.with_file_name("PROGRAMS.spark.json"))?;
+    let target: serde_json::Value = serde_json::from_slice(&coordinator)?;
+    let worker_programs: serde_json::Value = serde_json::from_slice(&spark)?;
+    assert_eq!(target["capability"], serde_json::json!([12, 0]));
+    assert_eq!(worker_programs["capability"], serde_json::json!([12, 1]));
+    assert_eq!(target["sparkinfer_revision"], worker_programs["sparkinfer_revision"]);
+    assert_eq!(plan["wip_launchable"], true);
+    let family = plan["family"].as_str().context("family")?;
+    let (geometry, world, capacities) = match family {
+        "glm5" => (ExpertGeometry::GLM5, 4, vec![64, 2752]),
+        "glm5_flash" => (ExpertGeometry::GLM5_FLASH, 2, vec![2752]),
+        "mimo_v2" => (ExpertGeometry::MIMO_V2_FLASH, 2, vec![64, 2752]),
+        "step5" => (ExpertGeometry::STEP5, 3, vec![2752]),
+        _ => anyhow::bail!("unexpected deployment {family}"),
+    };
+    let snapshot = PathBuf::from(plan["snapshot"].as_str().context("snapshot")?);
+    let input = BudgetedPlanInput::open(&snapshot)?;
+    let catalog = input.expert_catalog()?;
+    assert_eq!(catalog.routed_experts().geometry()?, geometry);
+    assert!(!input.checkpoint().spark_input_is_bf16());
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run alone"))?;
+    assert_eq!(plan["spark_expert_world"], world);
+    assert_eq!(plan["decode_lanes"], 1);
+    assert_eq!(plan["prefill_unit_rows"], 2752);
+    let decode = u32::try_from(plan["decode_rows"].as_u64().context("decode")?)?;
+    assert_eq!(decode, 64);
+    let options = LayoutOptions {
+        prefill_unit_rows: Some(2752), decode_lanes: 1,
+        prefill_waves: plan["prefill_waves"].as_u64().context("waves")?.try_into()?,
+        ..Default::default()
+    };
+    let backend = SparkBackend::for_catalog(catalog)?;
+    match family {
+        "mimo_v2" => assert_eq!(backend, SparkBackend::Fp8),
+        _ => assert!(matches!(backend, SparkBackend::Exl3(_))),
+    }
+    let executions = if matches!(family, "mimo_v2" | "step5") {
+        // Both serve paths take the decode owner from the family policy.
+        cuteafd_loader_plan::plan::spark_executions::admit_family(
+            family, &backend.exports(), None, 2752, options.prefill_waves)?
+    } else {
+        planned_spark_executions_for_world(family, backend, Some(decode), &options, world, false)?
+    };
+    let rings = crate::shared::placement::spark_rings(64 << 20)?;
+    let endpoints = if family == "mimo_v2" {
+        use cuteafd_loader_mimo_v2::families::mimo_v2::admission::{spark_endpoints, MimoDecodeCapacity};
+        spark_endpoints(2752, options.mimo_expert_input, MimoDecodeCapacity::for_rows(decode as usize)?)?.to_vec()
+    } else {
+        capacities.into_iter().map(|capacity| SparkEndpoint {
+            capacity, ingress: SparkIngress::Fp8K32, ring_depth: None, partial_reply_bytes: None,
+        }).collect::<Vec<_>>()
+    };
+    let model = ModelAdmission::new(endpoints, rings, executions)?;
+    model.validate(geometry)?;
+    let per = model.ring_bytes(geometry)?;
+    let sparks = plan["memory_layout"]["devices"].as_array().context("devices")?
+        .iter().filter(|device| device["kind"] == "spark").collect::<Vec<_>>();
+    assert_eq!(sparks.len(), world);
+    let mut peaks = Vec::new();
+    let mut arenas = Vec::new();
+    for (rank, device) in sparks.iter().enumerate() {
+        assert_eq!(device["index"], rank);
+        let owners = device["items"].as_array().context("items")?.iter()
+            .filter(|item| item["group"] == "rdma rings").map(|item| item["bytes"].as_u64())
+            .collect::<Vec<_>>();
+        assert_eq!(owners, [Some(per as u64)]);
+        let mut worker = config(world, rank);
+        worker.snapshot = snapshot.clone();
+        worker.model_admission = Some(model.clone());
+        worker.capacity = model.capacity();
+        worker.rdma_endpoints = model.endpoints.len();
+        worker.bf16_ingress = false;
+        {
+            let working = SparkWorkingSet { spark_ranks: world, prefill_lanes: 3,
+                spark_layers: serde_json::from_value(plan["spark_roles"][rank]["layers"].clone())?,
+                ..Default::default() };
+            let bytes = model.executions.workspace_bytes(|extent|
+                cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes(
+                    catalog, family, &working, rank, extent))?.context("workspace overflow")?;
+            let io = selected_spark_io(&worker, geometry, worker_ring_geometry(&worker)?)?;
+            let items = device["items"].as_array().context("items")?;
+            assert!(items.iter().all(|i| i["group"] != "expert intake" && i["group"] != "expert waves"));
+            for (name, expected) in [("execution owners", bytes.device_bytes), ("execution staging", bytes.pinned_bytes),
+                ("host expert exchange", io.host_exchange), ("expert row indices", io.row_indices),
+                ("endpoint response prefixes", io.endpoint_staging)] {
+                assert_eq!(items.iter().filter(|i| i["group"] == name)
+                    .map(|i| i["bytes"].as_u64().unwrap()).collect::<Vec<_>>(), [expected], "{name}");
+            }
+
+            // Header-only mount load, using the same per-layer plans and
+            // maximum staging lifetimes as load_fp8 and load_exl3.
+            let (mut staging, mut pinned, mut scratch) = (0, 0, 0);
+            let mut resident = 0;
+            if let Some(tensors) = catalog.fp8() {
+                let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+                    "mimof:fp8", geometry.intermediate as usize, world)?;
+                for &layer in &working.spark_layers {
+                    let load = tensors.for_layer_metadata(layer)?.layer_load(layer, world, rank, recipe.slicing)?;
+                    resident += load.resident;
+                    pinned = pinned.max(load.pinned);
+                    scratch = scratch.max(load.host);
+                }
+            } else {
+                for &layer in &working.spark_layers {
+                    let load = crate::shared::experts::exl3::Exl3Weights::plan(catalog, worker.exl3_selection(layer)?)?;
+                    resident += load.resident_bytes;
+                    staging = staging.max(load.device_staging_bytes);
+                    pinned = pinned.max(load.pinned_host_bytes);
+                    scratch = scratch.max(load.read_scratch_bytes);
+                }
+            }
+            let weights = items.iter().filter(|i| i["group"] == "routed_expert" || i["group"] == "routed expert arena")
+                .map(|i| i["bytes"].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(weights, resident as u64);
+            let peak = spark_admission_budget_for_geometry(&worker, geometry, resident, staging, pinned, scratch,
+                bytes.total().context("workspace total")?.try_into()?)?;
+            assert_eq!(peak.serve_owners as u64, io.serve_owners(bytes)?);
+            let exact = peak.load_peak.max(peak.serve_peak);
+            check_worker_peaks(rank, LoadPath::Mount, peak.load_peak, peak.serve_peak, exact)?;
+            assert!(check_worker_peaks(rank, LoadPath::Mount, peak.load_peak, peak.serve_peak, exact - 1).is_err());
+            // Only the default census was already paid before the worker
+            // sampled availability. An explicit reserve stays in both peaks.
+            use cuteafd_core::memory_layout::{spark_runtime_reserve_group, SPARK_WORKER_PROCESS_RESIDENT_BYTES,
+                SPARK_WORKER_PROCESS_RESIDENT_GROUP};
+            let reserve = cuteafd_core::memory_policy::MemoryPolicy::current().spark_reserve;
+            let process = if reserve.is_none() { SPARK_WORKER_PROCESS_RESIDENT_BYTES } else { 0 };
+            let runtime = items.iter().filter(|i| i["group"] == SPARK_WORKER_PROCESS_RESIDENT_GROUP
+                || i["group"] == "SPARK_RESERVE" || i["group"] == "context+modules")
+                .map(|i| (i["group"].as_str().unwrap(), i["bytes"].as_u64().unwrap())).collect::<Vec<_>>();
+            assert_eq!(runtime, [(spark_runtime_reserve_group(), reserve.unwrap_or(process))]);
+            let total = items.iter().map(|i| i["bytes"].as_u64().unwrap()).sum::<u64>();
+            assert!(total <= device["worker_budget_bytes"].as_u64().context("worker budget")?);
+            let planned = total.checked_sub(process).context("missing process owner")?;
+            let excess = items.iter().filter(|i| i["group"] == "MiMo mount staging above serve")
+                .map(|i| i["bytes"].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(planned - excess, peak.serve_peak as u64);
+            assert_eq!(planned, exact as u64, "{family} rank={rank} load={} serve={} staging={staging} pinned={pinned} scratch={scratch}",
+                peak.load_peak, peak.serve_peak);
+            if family == "step5" {
+                use crate::shared::{experts::{exl3, weight_layout}, memory::push_exl3::RankPlan};
+                // Follow load_exl3 through its final rank allocation, then compare
+                // the alternative push plan. A matching sum can hide swapped views.
+                assert_eq!(plan["spark_roles"][rank]["rank"], rank);
+                worker.selected_layers = Some(working.spark_layers.clone());
+                let layers = worker.resident_layers(catalog.routed_experts().layers)?;
+                let selected = layers.iter().map(|&layer| worker.exl3_selection(layer)).collect::<Result<Vec<_>>>()?;
+                let regions = exl3::regions(catalog, selected)?;
+                let layout = weight_layout::layout(0, "exl3", regions.clone())?;
+                assert_eq!(layout.bytes(), resident);
+                assert_eq!(layout.views().len(), layers.len());
+                weight_layout::admit(&layout, 0, 0, resident)?;
+                assert!(weight_layout::admit(&layout, 0, 0, resident - 1).is_err());
+
+                let push_plan = RankPlan::new(catalog, &layers, world, rank, resident)?;
+                assert_eq!(push_plan.layout.backing_bytes(), resident);
+                for (index, (name, size)) in regions.iter().enumerate() {
+                    let view = layout.view(name).context("missing mounted layer")?;
+                    let pushed = push_plan.layout.region(index)?;
+                    assert_eq!((view.offset(), view.bytes()), (pushed.start, pushed.len()));
+                    assert_eq!(*size, pushed.len());
+                }
+                let validation = push_plan.validation.bytes();
+                let headroom = spark_runtime_headroom(&worker, geometry, push_plan.layout.bytes())?;
+                let push_load = push::load_peak(resident, validation, scratch, headroom)?
+                    .max(peak.startup_peak_for(resident, headroom)?);
+                let push_serve = peak.serve_peak_for(resident, headroom)?;
+                assert_eq!(push_serve, peak.serve_peak);
+                check_worker_peaks(rank, LoadPath::Push, push_load, push_serve, planned.try_into()?)?;
+                let required = push_load.max(push_serve);
+                assert!(check_worker_peaks(rank, LoadPath::Push, push_load, push_serve, required - 1).is_err());
+                arenas.push(serde_json::json!({"rank":rank,"id":layout.id(),"regions":regions,
+                    "backing":push_plan.layout.backing_bytes(),"validation":validation,"push_load":push_load}));
+            }
+            peaks.push(serde_json::json!({"rank":rank, "process":process, "load":peak.load_peak, "serve":peak.serve_peak,
+                "resident":resident, "staging":staging, "pinned":pinned, "scratch":scratch, "headroom":peak.headroom}));
+        }
+        let budget = worker_ring_budget(&worker, geometry)?;
+        assert_eq!(budget.limit(), per);
+        assert!(budget.reserve(per + 1).is_err());
+        let all = budget.reserve(per)?;
+        assert!(budget.reserve(1).is_err());
+        drop(all);
+        assert_eq!((budget.used(), budget.peak()), (0, per));
+    }
+    println!("installed_profiled_worker {}", serde_json::json!({
+        "family": family, "world": world, "model": model, "per_rank": per, "peaks": peaks, "arenas": arenas,
+        "deployment": format!("{:x}", Sha256::digest(payload)),
+        "coordinator_programs": format!("{:x}", Sha256::digest(coordinator)),
+        "spark_programs": format!("{:x}", Sha256::digest(spark)),
+    }));
+    Ok(())
+}

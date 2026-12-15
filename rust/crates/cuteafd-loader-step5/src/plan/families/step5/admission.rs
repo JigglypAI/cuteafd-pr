@@ -409,10 +409,11 @@ pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inpu
                 }
             })?.context("Step-5 Spark execution owner overflow")?;
             let io = working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::STEP5, &[endpoint], rings)?;
+            // The execution slots own intake. Keep only independent transport buffers.
+            io.validate_workspace(workspace)?;
             let mut items = vec![Item::new(Category::Experts, "routed expert arena", "",
                 resident_bytes, Basis::Exact)];
             for (category, group, bytes) in [
-                (Category::Transport, "expert intake", io.intake),
                 (Category::Transport, "host expert exchange", io.host_exchange),
                 (Category::Transport, "expert row indices", io.row_indices),
                 (Category::Transport, "endpoint response prefixes", io.endpoint_staging),

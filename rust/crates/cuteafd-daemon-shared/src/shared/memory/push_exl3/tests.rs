@@ -69,6 +69,16 @@ fn rendezvous_rejects_changed_worker_placement_for_the_complete_group() -> Resul
 #[test]
 #[ignore = "requires an installed EXL3 checkpoint selected by CUTEAFD_PUSH_EXL3"]
 fn installed_exl3_complete_rank_plans_fit_admission_and_control_frames() -> Result<()> {
+    check_installed_rank_plans(&[2, 4, 6])
+}
+
+#[test]
+#[ignore = "requires installed Step-5 EXL3 selected by CUTEAFD_PUSH_EXL3"]
+fn installed_step5_tp3_checked_rank_plans() -> Result<()> {
+    check_installed_rank_plans(&[3])
+}
+
+fn check_installed_rank_plans(worlds: &[usize]) -> Result<()> {
     let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PUSH_EXL3")
         .expect("set CUTEAFD_PUSH_EXL3 to the installed snapshot"));
     let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
@@ -78,7 +88,10 @@ fn installed_exl3_complete_rank_plans_fit_admission_and_control_frames() -> Resu
     // ADR-064; production activation still requires that attribute.
     let root = cuteafd_loader_placement::push_load::namespace(&snapshot).map(|(root, _)| root)
         .unwrap_or_else(|_| snapshot.clone());
-    for world in [2, 4, 6] {
+    for &world in worlds {
+        if world == 3 {
+            assert_eq!(shape.geometry()?, cuteafd_core::ExpertGeometry::STEP5);
+        }
         for rank in 0..world {
             let plan = RankPlan::new(&catalog, &layers, world, rank, usize::MAX)?;
             let admitted = plan.residencies.iter().map(|r| r.device_arena_layout().map(|(_, n)| n))

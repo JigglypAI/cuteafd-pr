@@ -832,6 +832,29 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
         return kimi_charge(device, working.spark_ranks, executions);
     }
     let rank = device.index as usize;
+    if matches!(family, "glm5" | "glm5_flash") && input.expert_catalog()?.exl3().is_some() {
+        // The coordinator's preliminary GLM solve includes the dense prefix.
+        // Price only the routed layers in the selected suffix. The checkpoint
+        // share omits padding and per-layer tables in the worker's arenas.
+        let catalog = input.expert_catalog()?;
+        let shape = catalog.routed_experts();
+        let mut resident = 0u64;
+        for &layer in &working.spark_layers {
+            if layer < shape.first_layer { continue; }
+            let arenas = catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?;
+            resident = resident.checked_add(*arenas.get(rank).context("GLM Spark arena rank")?)
+                .context("GLM Spark EXL3 arena overflow")?;
+        }
+        anyhow::ensure!(resident > 0, "GLM Spark rank has no selected EXL3 layers");
+        let weights = device.items.iter_mut().find(|i| i.group == "routed_expert")
+            .context("missing GLM Spark expert arena owner")?;
+        weights.bytes = resident;
+        weights.basis = Basis::Exact;
+        // The EXL3 execution plan already retains wire, route and output
+        // planes. Only the independent exchange and endpoint owners remain.
+        device.items.retain(|i| !matches!(i.group.as_str(), "expert waves" | "expert intake"));
+        return charge_owners(device, executions, owner_bytes(input, working, family, rank)?);
+    }
     // Only width-keyed package censuses verified against the worker's
     // allocations qualify. Legacy backends can report scratch with no I/O.
     let verified = match family {

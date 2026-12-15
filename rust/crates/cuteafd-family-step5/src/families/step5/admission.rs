@@ -590,7 +590,6 @@ mod tests {
             assert!(experts > 0, "{kind}: {}", device.name());
             assert_eq!(experts, assignment.resident_bytes, "{kind}: {} weights", device.name());
             for (group, expected) in [
-                ("expert intake", assignment.io.intake),
                 ("host expert exchange", assignment.io.host_exchange),
                 ("expert row indices", assignment.io.row_indices),
                 ("endpoint response prefixes", assignment.io.endpoint_staging),
@@ -600,7 +599,8 @@ mod tests {
                     item.category == Category::Transport && item.group == group).map(|item| item.bytes).sum();
                 assert_eq!(bytes, expected, "{kind}: {} {group}", device.name());
             }
-            assert!(device.items.iter().any(|item| item.group == "execution owners" && item.bytes > 0));
+            assert!(device.items.iter().all(|item| item.group != "expert intake"));
+            assert!(device.items.iter().any(|item| item.group == "execution owners" && item.bytes >= assignment.io.intake));
             eprintln!("Step-5 {kind} {}: experts={experts} rings={} total={}",
                 device.name(), assignment.io.mapped_rings, device.used_bytes());
         }

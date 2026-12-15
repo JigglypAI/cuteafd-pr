@@ -5156,3 +5156,72 @@ def test_v41_flash_1214_starting_configs_dispatch_dry_run_and_launch(
         assert "--tp2-dspark-experts" in serve
     else:
         assert "--tp2-dspark-experts" not in serve
+
+
+@pytest.mark.parametrize("profile,value,expected", [
+    ("transport-timing", "3", True), ("transport-timing", "  ", False), ("", "3", False)])
+def test_spark_ring_profile_reaches_plan_and_both_roles(tmp_path, profile, value, expected):
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    result = _family_launch_result(
+        tmp_path, config, "test/mimo",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+        + (f"PROFILE={profile}\n" if profile else ""),
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready", "CUTEAFD_VERBS_HOST_RING_DEPTH": value,
+                   "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES": "16777216"})
+    assert result.returncode == 0, result.stderr
+    for marker in ("cuteafd plan", "serve-mimo --snapshot", "cuteafd expertd-native"):
+        line = next(line for line in result.stderr.splitlines() if marker in line)
+        assert line.count("CUTEAFD_VERBS_HOST_RING_DEPTH=") == int(expected), line
+        assert line.count("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=16777216") == int(bool(profile)), line
+
+
+@pytest.mark.parametrize("family,serve,world", [("glm5", "serve-glm", 4), ("glm5_flash", "serve-glmf", 2),
+                                                 ("mimo_v2", "serve-mimo", 2), ("step5", "serve-step5", 3)])
+@pytest.mark.parametrize("depth,floor", [(None, None), ("2", "4097"), ("3", "16777216")])
+def test_spark_ring_profile_reaches_every_spark_role(tmp_path, family, serve, world, depth, floor):
+    keys = ("CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES")
+    overrides = dict(zip(keys, (depth, floor))) if depth else {}
+    result = _family_launch_result(
+        tmp_path, {
+            "glm5_flash": GLMF_CONFIG,
+            "glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
+            "mimo_v2": {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]},
+            "step5": {"model_type": "step5_vl", "text_config": {"model_type": "step5", "num_hidden_layers": 92,
+                                                                 "moe_layer_list": list(range(3, 91))}},
+        }[family], "test/" + family,
+        f"RTX_GPUS=1\nSPARK_COUNT={world}\nEXPERT_BACKEND=spark\nSPECULATOR=off\n"
+        "VISION=off\nAUDIO=off\nPROFILE=transport-timing\n",
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready", **overrides})
+    assert result.returncode == 0, result.stderr
+    for marker, count in [("cuteafd plan", 1), (f"cuteafd {serve} ", 1), ("cuteafd expertd-native", world)]:
+        lines = [line for line in result.stderr.splitlines() if marker in line]
+        assert len(lines) == count, result.stderr
+        for line in lines:
+            for key in keys:
+                assert line.count(key + "=") == int(bool(depth)), line
+                if depth:
+                    assert f"{key}={overrides[key]}" in line, line
+
+
+@pytest.mark.parametrize("reserve", ["0", "1MiB"])
+@pytest.mark.parametrize("family,config,world,serve", [
+    ("mimo", {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}, 2, "serve-mimo"),
+    ("glm5", {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, 4, "serve-glm"),
+    ("glm5_flash", GLMF_CONFIG, 2, "serve-glmf"),
+    ("step5", {"model_type": "step5_vl", "text_config": {"model_type": "step5", "num_hidden_layers": 92,
+               "moe_layer_list": list(range(3, 91))}}, 3, "serve-step5"),
+])
+def test_spark_process_override_reaches_every_expert_worker(tmp_path, reserve, family, config, world, serve):
+    result = _family_launch_result(
+        tmp_path, config, "test/" + family,
+        f"RTX_GPUS=1\nSPARK_COUNT={world}\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+        f"SPARK_RESERVE={reserve}\nPROFILE=transport-timing\n",
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready",
+                   "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES": "67108864"})
+    assert result.returncode == 0, result.stderr
+    for marker, count in (("cuteafd plan", 1), (f"{serve} --snapshot", 1), ("expertd-native --snapshot", world)):
+        lines = [line for line in result.stderr.splitlines() if marker in line]
+        assert len(lines) == count, result.stderr
+        for line in lines:
+            assert line.count("--spark-reserve") == 1 and f"--spark-reserve {reserve}" in line, line
+            assert line.count("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=67108864") == 1, line

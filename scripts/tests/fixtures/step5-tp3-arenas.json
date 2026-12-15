@@ -1,0 +1,35 @@
+{
+  "snapshot": "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4",
+  "deployment": "f1b29d5b9dc3024e6d6e904b5708cf7505dffc27553a5932c184b9d56632bc32",
+  "first_layer": 3,
+  "view_runs": [
+    [
+      85,
+      1128267776
+    ],
+    [
+      3,
+      1681915904
+    ]
+  ],
+  "ids": [
+    "experts.exl3.gpu.0.f9fcdea7f977f8f3f82a3530bb1cf5144b50b0a350e863bccf5c948565e84dea",
+    "experts.exl3.gpu.0.263d5c22bed668ce511b51bcda1a0b39f2e01a3c81b42959f17bcdb95d0e49df",
+    "experts.exl3.gpu.0.ae8c2bc2a90cd58f194cb9a10ef3183d74d9846b9a1d036126a6c9f9ca679b57"
+  ],
+  "arena": {
+    "backing": 100948508672,
+    "validation": 371712,
+    "push_load": 102266088448
+  },
+  "peak": {
+    "process": 1596606464,
+    "load": 102551814144,
+    "serve": 103600636104,
+    "resident": 100948508672,
+    "staging": 0,
+    "pinned": 151879680,
+    "scratch": 268435456,
+    "headroom": 1182990336
+  }
+}

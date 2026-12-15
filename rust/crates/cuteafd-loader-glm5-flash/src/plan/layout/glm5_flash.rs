@@ -595,8 +595,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let effective = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
                 .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
             let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: effective, worker_budget_bytes: effective,
-                kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact),
-                    Item::new(Category::Runtime, "context+modules", "", 512 * MIB, Basis::Calibrated)] };
+                kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact)] };
             let io = (|| -> anyhow::Result<()> {
                 let moe = model.spec().moe.as_ref().context("Spark experts need routed geometry")?;
                 let geometry = cuteafd_core::ExpertGeometry { hidden: model.spec().hidden as u32,

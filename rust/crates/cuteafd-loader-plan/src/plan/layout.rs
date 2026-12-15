@@ -1386,7 +1386,10 @@ pub fn spark_devices(report: &mut PlanReport, model: &dyn super::FamilyModel, in
     for device in &mut devices {
         charge_spark_devices(report, model, input, options, charges, working, endpoints,
             std::slice::from_mut(device), notes, |device| format!("Spark rank {} I/O admission", device.index));
-        device.items.push(Item::new(Category::Runtime, "context+modules", "", 512 * MIB, charges.basis));
+        // GLM expert ranks use the shared process census, including context.
+        if report.family.as_deref() != Some("glm5") {
+            device.items.push(Item::new(Category::Runtime, "context+modules", "", 512 * MIB, charges.basis));
+        }
     }
     waste.extend(padded);
     devices
