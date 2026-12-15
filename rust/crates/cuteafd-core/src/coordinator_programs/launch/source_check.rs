@@ -43,7 +43,7 @@ const ENTRY_POINTS: [(&str, &str, &str, usize); 16] = [
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_mla_record", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_sparse_mla_precision", 1),
     ("cuteafd-loader-glm5/src/plan/layout/glm5.rs", "select_launch", "from_planner_manifest", 1),
-    ("cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs", "layout_with_native", "from_planner_manifest", 1),
+    ("cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs", "layout_for_experts", "from_planner_manifest", 1),
 ];
 /// The method definitions, inside `impl` blocks.
 const METHODS: [(&str, &str, &str, usize); 2] = [
