@@ -283,8 +283,8 @@ impl<'a> Exchange<'a> {
     /// ([`Waves::send_in_place`]): it is the wave's own whole plane, and
     /// every rewrite of it is queued on `stream` behind this wave's `Landed`
     /// wait, also when the wave fails or is cancelled and never lands. The
-    /// plane stays allocated until the link's queue pairs are destroyed in
-    /// the engine's terminal teardown.
+    /// plane stays allocated until terminal teardown releases the link's
+    /// registrations after the streams drain.
     pub unsafe fn send(
         &mut self,
         waves: &mut Waves<'a>,

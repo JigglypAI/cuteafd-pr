@@ -1588,27 +1588,16 @@ impl<'a> Waves<'a> {
     /// completed, and a completed kernel's writes are in device memory,
     /// which is what the NIC reads. Nothing is ordered on the host.
     ///
-    /// A failed or cancelled wave: the worker gives the transport's waves up
-    /// (`Transport::abandon` or `cancel`) before `release_until_closed`
-    /// releases the stream's waits (`finish_worker`). A transport without a
-    /// terminal owner destroys its queue pairs there. A terminal-owned one
-    /// (every serving engine) only marks itself failed: it posts no further
-    /// request and delivers no reply, and its queue pairs live until the
-    /// engine's terminal teardown destroys them. Stream work behind the
-    /// wave's `Landed` wait may therefore rewrite the plane while a SEND
-    /// that was already posted still reads it. That SEND then carries
-    /// undefined rows to a Spark whose reply nobody receives; the NIC only
-    /// reads the plane. The reply planes are in the same position, with the
-    /// NIC writing.
+    /// If a wave fails or is cancelled with requests in flight, the worker
+    /// stops every queue pair before releasing stream waits in `finish_worker`.
+    /// This includes a dispatch that only reached some ranks. If a queue pair
+    /// cannot be stopped, the process aborts before the GPU can reuse a plane.
     ///
     /// # Safety
     /// As [`Self::send`], and `sources[2]` is a whole plane that is
     /// rewritten only by `stream` work queued behind this wave's `Landed`
-    /// wait, also after a failure or cancellation, and that stays allocated
-    /// until every queue pair of the link is destroyed (its sessions keep
-    /// the plane registered). An owner that cannot destroy one must not
-    /// free the plane: a terminal teardown that fails aborts the process
-    /// before any storage is released.
+    /// wait, also after a failure or cancellation. Keep the plane allocated
+    /// until the link releases its registrations after the streams drain.
     pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
         -> Result<WaveTicket> {

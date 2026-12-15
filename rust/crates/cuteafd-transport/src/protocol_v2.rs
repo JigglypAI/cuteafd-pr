@@ -447,17 +447,11 @@ impl DevicePayload {
     ///
     /// # Safety
     /// - `plane` is live device memory of `plane_bytes` bytes and stays
-    ///   allocated until the queue pair of every transport session it is
-    ///   sent on is destroyed (a session keeps the plane registered once it
-    ///   has sent from it). Where a queue pair cannot be destroyed, the
-    ///   session is kept and the plane must never be freed;
+    ///   allocated until every session that registered it releases its MR;
     /// - whatever wrote the payload has completed on the device;
-    /// - nothing rewrites the payload before every reply to its request has
-    ///   arrived (each rank's SEND has then completed), or, for a failed or
-    ///   cancelled request, before its transport gave the request up: it
-    ///   then delivers no reply to it. A SEND of such a request may still
-    ///   be queued, and reads whatever the plane holds when it goes out;
-    ///   the caller discards everything that request produces.
+    /// - nothing rewrites the payload until all ranks reply or the transport
+    ///   stops all of their queue pairs on failure or cancellation. Stopping
+    ///   a queue pair permits reuse but does not release the registration.
     pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
         Self { plane, plane_bytes, bytes }
     }
