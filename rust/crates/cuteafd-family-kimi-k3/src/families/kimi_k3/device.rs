@@ -786,13 +786,37 @@ impl LaneLayout {
         ensure!(stream.device.id == device.id && std::ptr::eq(stream.device.library, device.library),
             "Kimi admitted lane stream differs from device");
         let arena = Allocation::new(device, self.arena_bytes, Tag::workspace("kimi/lane"))?;
-        let operands = self.operands.iter().filter(|(name, _)| !self.arena_offsets.contains_key(*name))
-            .map(|(name, bytes)| {
-                let allocation = Allocation::new(device, *bytes, Tag::workspace("kimi/lane"))?;
-                ensure!(allocation.buffer.bytes == *bytes && allocation.buffer.device_id == device.id,
+        let mut operands = BTreeMap::new();
+        // Pair `expert wire` ahead of `expert combined` in one backing (0 B extra VRAM) so
+        // odd-KiB wire tails (e.g. unit=2752, waves=3 -> 3072 mod 4096) are strictly contained
+        // inside one physical allocation for host-page RDMA registration (`#839`).
+        let pair_wire = !self.arena_offsets.contains_key("expert wire")
+            && !self.arena_offsets.contains_key("expert combined")
+            && self.operands.get("expert wire").is_some_and(|&bytes| bytes % 256 == 0)
+            && self.operands.contains_key("expert combined");
+        if pair_wire {
+            let wire_bytes = self.operands["expert wire"];
+            let combined_bytes = self.operands["expert combined"];
+            let total = wire_bytes.checked_add(combined_bytes)
+                .context("Kimi expert wire/combined pair overflow")?;
+            let pair = Rc::new(Allocation::new(device, total, Tag::workspace("kimi/lane"))?);
+            for (name, offset, bytes) in [
+                ("expert wire", 0, wire_bytes),
+                ("expert combined", wire_bytes, combined_bytes),
+            ] {
+                let allocation = Allocation::view(&pair, offset, bytes)?;
+                ensure!(allocation.buffer.bytes == bytes && allocation.buffer.device_id == device.id,
                     "Kimi allocated lane operand {name} differs from admitted extent/device");
-                Ok((*name, allocation))
-            }).collect::<Result<BTreeMap<_, _>>>()?;
+                operands.insert(name, allocation);
+            }
+        }
+        for (&name, &bytes) in self.operands.iter().filter(|(name, _)| !self.arena_offsets.contains_key(*name)) {
+            if pair_wire && matches!(name, "expert wire" | "expert combined") { continue; }
+            let allocation = Allocation::new(device, bytes, Tag::workspace("kimi/lane"))?;
+            ensure!(allocation.buffer.bytes == bytes && allocation.buffer.device_id == device.id,
+                "Kimi allocated lane operand {name} differs from admitted extent/device");
+            operands.insert(name, allocation);
+        }
         let core = self.core.as_ref().map(|layout| layout.allocate(device, Tag::workspace("kimi/lane-projection"))).transpose()?;
         let lane = Lane { stream, operands, arena: Some(arena), layout: self.clone(), window: None, metadata_bank: 0, core };
         lane.prime_attention()?;
@@ -858,6 +882,13 @@ impl Lane<'_> {
 
     pub fn rows(&self) -> usize {
         self.window.as_ref().map_or(self.layout.rows, |window| window.len())
+    }
+
+    /// Full multi-slot `"expert wire"` plane and its physical backing allocation
+    /// (paired ahead of `"expert combined"` so host-page tails stay inside the backing).
+    pub fn expert_wire_backing(&self) -> Option<(cuteafd_ffi::CuteafdDeviceBuffer, cuteafd_ffi::CuteafdDeviceBuffer)> {
+        let wire = self.operands.get("expert wire")?;
+        Some((wire.buffer, wire.backing_buffer()))
     }
 
     fn prime_attention(&self) -> Result<()> {
@@ -1026,6 +1057,11 @@ impl<'a> LocalLane<'a> {
 
     /// External scheduling/staging uses only the admitted lane's actual owners.
     pub fn buffer(&self, name: &str) -> Result<CuteafdDeviceBuffer> { self.lane.buffer(name) }
+
+    /// Full `"expert wire"` span and its backing allocation for GPU-memory prefill ingress (`#839`).
+    pub fn expert_wire_backing(&self) -> Option<(CuteafdDeviceBuffer, CuteafdDeviceBuffer)> {
+        self.lane.expert_wire_backing()
+    }
 
     pub(super) fn rows(&self) -> usize { self.lane.rows() }
     pub(super) fn decode_rows(&self) -> usize { self.programs.decode_rows }

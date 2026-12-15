@@ -33,11 +33,20 @@ unsafe fn record_v41_routes(usage: Option<&cuteafd_ffi::expert_usage::ExpertUsag
 /// drains, so another slot's queued D2H can never write the read allocation.
 pub struct BackboneRouterStorage<'a> {
     stream: LoadStream<'a>,
-    buffers: Vec<DeviceAllocation<'a>>,
+    /// Single contiguous allocation holding all six router planes so both
+    /// `input` (BF16, index 0) and `expert_input` (FP8 K32, index 5) precede
+    /// `scores` (1536 B/row) and their enclosing host pages never run past the
+    /// allocation (`register_device_dmabuf`), with unchanged [`Self::storage_bytes`].
+    arena: DeviceAllocation<'a>,
+    buffers: [CuteafdDeviceBuffer; 6],
     rows: u32,
     unit: u32,
 }
 impl<'a> BackboneRouterStorage<'a> {
+    /// Packing order inside `arena`: `input` (256 B) -> `expert_input` (256 B) ->
+    /// `scores` (32 B, >=16 B for AOT router) -> `ids` (32 B) -> `routing` (8 B) -> `mask` (16 B).
+    const LAYOUT_ORDER: [usize; 6] = [0, 5, 2, 3, 4, 1];
+
     pub fn storage_bytes(rows: u32, unit: u32) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
@@ -46,13 +55,38 @@ impl<'a> BackboneRouterStorage<'a> {
     }
     fn allocation_sizes(rows: u32) -> [usize; 6] { ROW_BYTES.map(|n| n * rows as usize) }
     pub fn new(library: &'a NativeLibrary, rows: u32, unit: u32) -> Result<Rc<Self>> {
-        Self::storage_bytes(rows, unit)?;
+        let total = Self::storage_bytes(rows, unit)?;
+        let sizes = Self::allocation_sizes(rows);
+        let arena = DeviceAllocation::new(library, total, Tag::workspace("v41/backbone-router"))?;
+        let mut buffers = [arena.buffer; 6];
+        let mut offset = 0usize;
+        for index in Self::LAYOUT_ORDER {
+            let bytes = sizes[index];
+            buffers[index] = CuteafdDeviceBuffer {
+                ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
+                bytes,
+                ..arena.buffer
+            };
+            offset += bytes;
+        }
+        ensure!(offset == total, "router storage arena layout mismatch");
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
-            buffers: Self::allocation_sizes(rows).into_iter()
-                .map(|n| DeviceAllocation::new(library, n, Tag::workspace("v41/backbone-router"))).collect::<Result<_>>()?,
+            arena,
+            buffers,
             rows, unit,
         }))
+    }
+
+    /// Whole contiguous in-place Spark request plane inside `self.arena`
+    /// (`input` for BF16/NVFP4 checkpoints, `expert_input` for FP8 K32).
+    ///
+    /// # Safety
+    /// As [`crate::shared::spark_waves::RequestPlane::new_at`].
+    pub unsafe fn request_plane(&self, nvfp4: bool) -> Result<crate::shared::spark_waves::RequestPlane> {
+        let plane = if nvfp4 { self.buffers[0] } else { self.buffers[5] };
+        // SAFETY: forwarded from caller; `plane` lies inside `self.arena`.
+        unsafe { crate::shared::spark_waves::RequestPlane::new(plane, self.arena.buffer) }
     }
 }
 impl Drop for BackboneRouterStorage<'_> {
@@ -135,14 +169,22 @@ impl<'a> BackboneRouterWeights<'a> {
     }
     pub fn on_storage(&self, storage: Rc<BackboneRouterStorage<'a>>) -> Result<BackboneRouterWave<'_, 'a>> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
-            && storage.buffers[0].buffer.device_id == self.library.cuda_get_device()?, "router storage device/library differs");
+            && storage.buffers[0].device_id == self.library.cuda_get_device()?, "router storage device/library differs");
         let capacity = storage.unit;
+        // SAFETY: each slot's wave writes its disjoint row window of `storage` in
+        // chain order before `send_from` and never rewrites it until `land` queues
+        // `Landed` (on failure or cancellation, queue pairs quiesce before waits
+        // release); `PrefillSlots::drop` and decode-lane drop order retire every
+        // Spark link (destroying QPs and MRs) after streams drain and before
+        // `BackboneRouterStorage` frees its arena.
+        let request_plane = unsafe { storage.request_plane(self.nvfp4)? };
         Ok(BackboneRouterWave {
             #[cfg(test)]
             private_stream: if PRIVATE_ALIAS.with(|flag| flag.get()) {
                 Some(LoadStream { library: self.library, raw: self.library.cuda_stream_create()? })
             } else { None },
             storage,
+            request_plane,
             expert_usage: None,
             window: RowWindow::NONE,
             kernel: self.library.v41_router()?,
@@ -172,6 +214,7 @@ pub struct RouterOutput<'a> {
     pub rows: u32,
     pub input: CuteafdDeviceBuffer,
     pub expert_input: CuteafdDeviceBuffer,
+    request_plane: Option<crate::shared::spark_waves::RequestPlane>,
     request_nvfp4: bool,
     pub mask: CuteafdDeviceBuffer,
     pub scores: CuteafdDeviceBuffer,
@@ -483,6 +526,7 @@ mod reuse_tests {
 pub struct BackboneRouterWave<'w, 'a> {
     expert_usage: Option<Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>,
     storage: Rc<BackboneRouterStorage<'a>>,
+    request_plane: crate::shared::spark_waves::RequestPlane,
     #[cfg(test)]
     private_stream: Option<LoadStream<'a>>,
     window: RowWindow,
@@ -629,8 +673,8 @@ impl<'a> BackboneRouterWave<'_, 'a> {
     fn b(&self, i: usize) -> CuteafdDeviceBuffer {
         {
             #[cfg(test)]
-            if self.private_stream.is_some() { return self.storage.buffers[i].buffer; }
-            self.window.apply(self.storage.buffers[i].buffer, ROW_BYTES[i])
+            if self.private_stream.is_some() { return self.storage.buffers[i]; }
+            self.window.apply(self.storage.buffers[i], ROW_BYTES[i])
         }
     }
     pub fn inputs(&self) -> [CuteafdDeviceBuffer; 2] {
@@ -980,11 +1024,18 @@ impl<'a> BackboneRouterWave<'_, 'a> {
             b.bytes = rows as usize * n;
             b
         };
+        let input = b(0, 10240);
+        let expert_input = b(5, 5280);
+        let active = if self.weights.nvfp4 { input } else { expert_input };
+        // SAFETY: `self.window` selects this slot's disjoint row window of `self.storage`;
+        // the view shares this slot's `out` guard and single registered region.
+        let request_plane = Some(unsafe { self.request_plane.view(active)? });
         Ok(RouterOutput {
             layer: self.layer,
             rows,
-            input: b(0, 10240),
-            expert_input: b(5, 5280),
+            input,
+            expert_input,
+            request_plane,
             request_nvfp4: self.weights.nvfp4,
             mask: b(1, 1),
             scores: b(2, 1536),
@@ -1083,6 +1134,14 @@ impl RouterOutput<'_> {
         let layout = crate::shared::experts::staging::RouteStaging::new(self.rows as usize, 6, width)?;
         let input = if self.request_nvfp4 { self.input } else { self.expert_input };
         Ok((layout, [self.ids, self.routing, input]))
+    }
+
+    /// The slot's [`crate::shared::spark_waves::RequestPlane`] backing
+    /// `wave_sources()[2]`, sharing one registered region per GPU across all
+    /// windows for pure-prefill waves sent via [`crate::shared::spark_waves::Waves::send_from`].
+    pub fn request_plane(&self) -> Result<&crate::shared::spark_waves::RequestPlane> {
+        ensure!(self.full_request, "local router output has no remote request payload");
+        self.request_plane.as_ref().context("router output has no in-place device request plane")
     }
 
     /// The worker-side builder of this layer's Spark request: the same request
@@ -1197,6 +1256,7 @@ mod host_order_tests {
             staging.bytes_mut().fill(0xa5);
             let routed = super::RouterOutput {
                 layer: 0, rows: 1, input: ids.buffer, expert_input: ids.buffer,
+                request_plane: None,
                 request_nvfp4: false, mask: ids.buffer, scores: ids.buffer,
                 ids: ids.buffer, routing: ids.buffer, tokens: &[],
                 request_staging: staging.buffer, full_request: true, origin: None,
@@ -1361,6 +1421,21 @@ mod expert_usage_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn test_router_output<'a>(
+    plane: crate::shared::spark_waves::RequestPlane,
+    request_nvfp4: bool,
+    rows: u32,
+) -> RouterOutput<'a> {
+    let buf = plane.slice();
+    RouterOutput {
+        layer: 0, rows, input: buf, expert_input: buf, request_plane: Some(plane),
+        request_nvfp4, mask: buf, scores: buf, ids: buf, routing: buf, tokens: &[],
+        request_staging: cuteafd_ffi::CuteafdHostBuffer { ptr: std::ptr::null_mut(), bytes: 0, flags: 0 },
+        full_request: true, origin: None, stream: std::ptr::null_mut(), _owner: PhantomData,
+    }
+}
+
+#[cfg(test)]
 mod storage_bytes_tests {
     use super::*;
     #[test]
@@ -1368,6 +1443,75 @@ mod storage_bytes_tests {
         for unit in [4096, 2752, 2048] {
             assert_eq!(BackboneRouterStorage::storage_bytes(8192, unit)?,
                 BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>());
+        }
+        Ok(())
+    }
+
+    /// Every serving prefill geometry (including 3 waves x 2752 = 8256 rows, where
+    /// `8256 * 5280 % 4096 == 2048`) keeps exact planned `storage_bytes`, meets
+    /// every kernel alignment contract, encloses both BF16 (`input`) and FP8 K32
+    /// (`expert_input`) whole host pages inside the single `arena`, and resolves
+    /// every slot & dynamic prompt window into ONE fixed registered region.
+    #[test]
+    fn router_in_place_regions_are_page_contained_and_single_mr_across_windows() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 1 << 40)?;
+        for (waves, unit) in [(1u32, 256u32), (1, 2048), (2, 4096), (3, 2752), (4, 2048)] {
+            let reserve = waves * unit;
+            let owner = format!("test/v41-router-{waves}x{unit}");
+            let storage = {
+                let _guard = cuteafd_ffi::memory_ledger::owner(&owner);
+                BackboneRouterStorage::new(&lib, reserve, unit)?
+            };
+            let actual = cuteafd_ffi::memory_ledger::snapshot()
+                .by_owner(cuteafd_ffi::memory_ledger::Space::Device, lib.cuda_get_device()?)
+                .get(owner.as_str()).copied().unwrap_or(0);
+            assert_eq!(actual, BackboneRouterStorage::storage_bytes(reserve, unit)?,
+                "plan == runtime mismatch for {waves}x{unit}");
+
+            // Relative alignments from arena base (cudaMalloc base is >= 256B aligned).
+            let base = storage.arena.buffer.ptr as usize;
+            let rel = |i: usize| storage.buffers[i].ptr as usize - base;
+            assert_eq!(rel(0) % 256, 0, "input 256B aligned");
+            assert_eq!(rel(5) % 256, 0, "expert_input 256B aligned");
+            assert_eq!(rel(2) % 16, 0, "scores 16B aligned for AOT router");
+            assert_eq!(rel(3) % 4, 0, "ids 4B aligned");
+            assert_eq!(rel(4) % 4, 0, "routing 4B aligned");
+
+            for nvfp4 in [false, true] {
+                let width = request_hidden_format(nvfp4).1;
+                // SAFETY: test-only fixture buffers; no RDMA transfer is posted.
+                let base_plane = unsafe { storage.request_plane(nvfp4)? };
+                let plane_idx = if nvfp4 { 0 } else { 5 };
+                assert_eq!(base_plane.region().ptr, storage.buffers[plane_idx].ptr);
+                assert_eq!(base_plane.region().bytes, storage.buffers[plane_idx].bytes);
+                let end = rel(plane_idx) + storage.buffers[plane_idx].bytes;
+                assert!(end.next_multiple_of(4096) <= storage.arena.buffer.bytes,
+                    "nvfp4={nvfp4} {waves}x{unit} must cover 4K pages");
+                assert!(end.next_multiple_of(65536) <= storage.arena.buffer.bytes,
+                    "nvfp4={nvfp4} {waves}x{unit} must cover 64K pages");
+                // Dynamic prompt cuts and non-unit slot 0 all map into the ONE registered region.
+                for cut in [unit, unit.min(1280), unit.min(1088), 64] {
+                    for slot in 0..waves {
+                        let start = (slot * cut) as usize;
+                        let rows = (cut as usize).min(reserve as usize - start);
+                        let window = RowWindow::rows(start..start + rows);
+                        let mut view = window.apply(storage.buffers[plane_idx], width);
+                        view.bytes = rows * width;
+                        let sliced = unsafe { base_plane.view(view)? };
+                        assert_eq!(sliced.region().ptr, base_plane.region().ptr);
+                        assert_eq!(sliced.region().bytes, base_plane.region().bytes);
+                        assert_eq!(sliced.offset(), start * width);
+                        assert_eq!(sliced.slice().bytes, rows * width);
+                    }
+                }
+                let mut slot0 = RowWindow::NONE.apply(storage.buffers[plane_idx], width);
+                slot0.bytes = unit as usize * width;
+                let sliced = unsafe { base_plane.view(slot0)? };
+                assert_eq!(sliced.offset(), 0);
+                assert_eq!(sliced.slice().bytes, unit as usize * width);
+            }
         }
         Ok(())
     }

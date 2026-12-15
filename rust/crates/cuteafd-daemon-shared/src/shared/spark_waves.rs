@@ -109,10 +109,30 @@ pub type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, bytes::B
 /// nothing measurable, and a staged request leaves its plane free at once.
 pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
 
+/// Host page size (power-of-two bytes), used for dma-buf registration page bounds.
+pub fn host_page_size() -> Result<usize> {
+    // SAFETY: no arguments; reads a system constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    ensure!(page > 0, "host page size is unavailable (sysconf returned {page})");
+    let page = usize::try_from(page).context("host page size overflow")?;
+    ensure!(page.is_power_of_two(), "host page size {page} is not a power of two");
+    Ok(page)
+}
+
 /// A device plane a family's prefill waves send their expert input rows
 /// from ([`Waves::send_from`]): one per unit workspace, made once.
+///
+/// Multiple slot planes may share one backing `region` at disjoint inner
+/// offsets (`RequestPlane::new_at`), so each transport session registers one
+/// whole MR per Spark rank across all slots while each slot retains its own
+/// independent in-flight guard (`out`).
 pub struct RequestPlane {
-    plane: CuteafdDeviceBuffer,
+    /// Whole device region registered once with each transport session.
+    region: CuteafdDeviceBuffer,
+    /// Byte offset of this unit/slot's slice inside `region`.
+    offset: usize,
+    /// Byte length of this unit/slot's slice (`offset + len <= region.bytes`).
+    len: usize,
     /// A wave is out from this plane in place and its land is not queued yet.
     out: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -122,29 +142,112 @@ impl RequestPlane {
     /// allocation: a link session registers whole pages.
     ///
     /// # Safety
-    /// - Every write of `plane` is queued on one stream, the one its waves
-    ///   are sent on. A wave's rows are written before its
-    ///   [`Waves::send_from`], and the next write is queued only after that
-    ///   wave's [`Waves::land`] (or one of its variants), also when the
-    ///   wave fails or is cancelled.
-    /// - `allocation` stays allocated until every link the plane is sent on
-    ///   has released its registrations, after the streams drained.
+    /// As [`Self::new_at`] with `offset = 0` and `len = plane.bytes`.
     pub unsafe fn new(plane: CuteafdDeviceBuffer, allocation: CuteafdDeviceBuffer) -> Result<Self> {
-        // SAFETY: no arguments; reads a system constant.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).context("host page size")?;
-        let (start, base) = (plane.ptr as usize, allocation.ptr as usize);
-        let end = start.checked_add(plane.bytes).context("Spark request plane extent overflow")?;
-        let limit = base.checked_add(allocation.bytes).context("Spark request plane allocation overflow")?;
-        ensure!(page.is_power_of_two() && start != 0 && plane.bytes > 0
-            && plane.device_id == allocation.device_id, "Spark request plane is empty or on another device");
-        ensure!(start / page * page >= base && end.checked_next_multiple_of(page).is_some_and(|end| end <= limit),
-            "Spark request plane's host pages reach outside its allocation ({} bytes at offset {} of {})",
-            plane.bytes, start.wrapping_sub(base), allocation.bytes);
-        Ok(Self { plane, out: Arc::default() })
+        // SAFETY: forwarded from caller.
+        unsafe { Self::new_at(plane, 0, plane.bytes, allocation) }
     }
 
-    /// The plane, for the kernel that writes its rows.
-    pub fn buffer(&self) -> CuteafdDeviceBuffer { self.plane }
+    /// The slice `[offset, offset + len)` inside `region` (within the device
+    /// allocation `allocation`). Refused when the host pages that hold `region`
+    /// reach outside `allocation` (a link session registers whole pages) or
+    /// when `[offset, offset + len)` is empty or exceeds `region`. `offset`
+    /// need not be host-page aligned; only `region`'s enclosing pages must lie
+    /// inside `allocation`.
+    ///
+    /// # Safety
+    /// - Every write of `[region.ptr + offset, region.ptr + offset + len)` is
+    ///   queued on one stream, the one its waves are sent on. A wave's rows are
+    ///   written before its [`Waves::send_from`], and the next write is queued
+    ///   only after that wave's [`Waves::land`] (or one of its variants), also
+    ///   when the wave fails or is cancelled (queue pairs quiesce before waits
+    ///   release).
+    /// - `allocation` stays allocated until every link the plane is sent on
+    ///   has released its registrations, after the streams drained.
+    pub unsafe fn new_at(
+        region: CuteafdDeviceBuffer,
+        offset: usize,
+        len: usize,
+        allocation: CuteafdDeviceBuffer,
+    ) -> Result<Self> {
+        let page = host_page_size()?;
+        let (start, base) = (region.ptr as usize, allocation.ptr as usize);
+        let end = start.checked_add(region.bytes).context("Spark request plane extent overflow")?;
+        let limit = base.checked_add(allocation.bytes).context("Spark request plane allocation overflow")?;
+        ensure!(start != 0 && base != 0 && region.bytes > 0 && allocation.bytes > 0
+            && region.device_id == allocation.device_id, "Spark request plane is empty or on another device");
+        ensure!(start / page * page >= base && end.checked_next_multiple_of(page).is_some_and(|end| end <= limit),
+            "Spark request plane's host pages reach outside its allocation ({} bytes at offset {} of {})",
+            region.bytes, start.wrapping_sub(base), allocation.bytes);
+        ensure!(len > 0 && offset <= region.bytes && len <= region.bytes - offset,
+            "Spark request plane slice ({offset} + {len} bytes) exceeds its {}-byte region",
+            region.bytes);
+        Ok(Self { region, offset, len, out: Arc::default() })
+    }
+
+    /// Another slice inside the same already-validated `region`, sharing this
+    /// slot's in-flight guard (`out`) and single registered MR (for dynamic
+    /// per-call row windows such as V4.1 `RowWindow` and Kimi `select_subwave`).
+    ///
+    /// # Safety
+    /// `slice` must be owned exclusively by this slot's stream and lifecycle
+    /// while any wave from it is out, disjoint from every other slot's
+    /// in-flight slice inside `self.region`.
+    pub unsafe fn view(&self, slice: CuteafdDeviceBuffer) -> Result<Self> {
+        ensure!(!slice.ptr.is_null() && slice.bytes > 0 && slice.device_id == self.region.device_id,
+            "Spark request plane view is empty or on another device");
+        let start = slice.ptr as usize;
+        let base = self.region.ptr as usize;
+        let offset = start.checked_sub(base)
+            .context("Spark request plane view starts before its registered region")?;
+        ensure!(offset <= self.region.bytes && slice.bytes <= self.region.bytes - offset,
+            "Spark request plane view ({offset} + {} bytes) exceeds its {}-byte region",
+            slice.bytes, self.region.bytes);
+        Ok(Self { region: self.region, offset, len: slice.bytes, out: self.out.clone() })
+    }
+
+    /// This slot's slice inside [`Self::region`], for the kernel that writes
+    /// its rows and for staged fallback copies.
+    pub fn slice(&self) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer {
+            ptr: self.region.ptr.cast::<u8>().wrapping_add(self.offset).cast(),
+            bytes: self.len,
+            ..self.region
+        }
+    }
+
+    /// Alias of [`Self::slice`].
+    pub fn buffer(&self) -> CuteafdDeviceBuffer { self.slice() }
+
+    /// The whole registered device region backing this plane.
+    pub fn region(&self) -> CuteafdDeviceBuffer { self.region }
+
+    /// Byte offset of [`Self::slice`] inside [`Self::region`].
+    pub fn offset(&self) -> usize { self.offset }
+
+    /// Validates a wave of `wire_bytes` against this plane and resolves its
+    /// staging slice and optional in-place [`cuteafd_transport::DevicePayload`].
+    ///
+    /// # Safety
+    /// As [`cuteafd_transport::DevicePayload::at`] when this returns `Ok((_, Some(_)))`.
+    pub(crate) unsafe fn prepare_send(
+        &self,
+        link_in_place: bool,
+        wire_bytes: usize,
+    ) -> Result<(CuteafdDeviceBuffer, Option<cuteafd_transport::DevicePayload>)> {
+        ensure!(self.len >= wire_bytes, "Spark request plane holds {} bytes; the wave has {}",
+            self.len, wire_bytes);
+        let slice = self.slice();
+        if !(link_in_place && wire_bytes >= IN_PLACE_MIN_BYTES) {
+            return Ok((slice, None));
+        }
+        ensure!(!self.out.load(Ordering::Relaxed), "Spark request plane already has a wave out whose land is not queued");
+        // SAFETY: `RequestPlane::new_at`'s contract is `DevicePayload::at`'s; the fence is in `Waves::send_from`.
+        let payload = unsafe {
+            cuteafd_transport::DevicePayload::at(self.region.ptr as u64, self.region.bytes, self.offset, wire_bytes)
+        };
+        Ok((slice, Some(payload)))
+    }
 }
 
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
@@ -1643,16 +1746,13 @@ impl<'a> Waves<'a> {
     pub unsafe fn send_from(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         routes: [CuteafdDeviceBuffer; 2], plane: &RequestPlane, stream: *mut c_void, combined_reply: bool,
         build: BuildRequest) -> Result<WaveTicket> {
-        ensure!(plane.plane.bytes >= layout.wire_bytes, "Spark request plane holds {} bytes; the wave has {}",
-            plane.plane.bytes, layout.wire_bytes);
-        let sources = [routes[0], routes[1], plane.plane];
-        if !(self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES) {
-            // SAFETY: forwarded; the staging copies read the plane in stream order.
+        // SAFETY: `RequestPlane::new_at`'s contract is `DevicePayload::at`'s; the fence is above.
+        let (slice, payload) = unsafe { plane.prepare_send(self.in_place, layout.wire_bytes)? };
+        let sources = [routes[0], routes[1], slice];
+        let Some(payload) = payload else {
+            // SAFETY: forwarded; the staging copies read `plane.slice()` in stream order.
             return unsafe { self.send(rows, payload_bytes, layout, sources, stream, combined_reply, build) };
-        }
-        ensure!(!plane.out.load(Ordering::Relaxed), "Spark request plane already has a wave out whose land is not queued");
-        // SAFETY: `RequestPlane::new`'s contract is `DevicePayload::new`'s; the fence is above.
-        let payload = unsafe { cuteafd_transport::DevicePayload::new(plane.plane.ptr as u64, plane.plane.bytes, layout.wire_bytes) };
+        };
         let ticket = self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: Some(payload) },
             Some((stream, layout, sources)))?;
         plane.out.store(true, Ordering::Relaxed);

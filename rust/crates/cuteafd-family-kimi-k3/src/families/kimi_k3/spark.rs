@@ -52,6 +52,8 @@ pub struct RoutedLane<'a> {
     waves: usize,
     unit: usize,
     decode_handoff: usize,
+    /// Per-slot GPU request planes over the full `"expert wire"` span (1 MR/rank across slots).
+    request_planes: Vec<crate::shared::spark_waves::RequestPlane>,
     sequence: std::cell::Cell<u64>,
     /// Dispatched waves in dispatch order, received oldest first.
     outstanding: std::collections::VecDeque<Outstanding>,
@@ -72,7 +74,8 @@ impl<'a> RoutedLane<'a> {
         ensure!(std::ptr::eq(library.as_ref(), local.stream().device.library) && waves > 0 && unit > 0,
             "Kimi skipped-routed lane binding differs");
         Ok(Self { stream: local.stream().clone(), link: None, library_owner: Arc::clone(library),
-            terminal: false, capacity: unit, waves, unit, decode_handoff: unit, sequence: std::cell::Cell::new(0),
+            terminal: false, capacity: unit, waves, unit, decode_handoff: unit,
+            request_planes: Vec::new(), sequence: std::cell::Cell::new(0),
             outstanding: std::collections::VecDeque::new() })
     }
 
@@ -111,8 +114,19 @@ impl<'a> RoutedLane<'a> {
             ensure!(link.installed_grouping()?.len() == ranks,
                 "Kimi bootstrap requires installed grouping from all admitted ranks");
         }
+        let request_planes = match local.expert_wire_backing() {
+            Some((region, backing)) => (0..waves).map(|_| {
+                // SAFETY: `local`'s `"expert wire"` is paired ahead of `"expert combined"`
+                // inside `backing`; `Lanes` declares `routed` before `local` and `Engine::shutdown`
+                // quiesces QPs (`terminal_quiesce`), drains copies, and releases `SparkLink` under
+                // `fatal_drain` before any `LocalLane` operand can be freed.
+                unsafe { crate::shared::spark_waves::RequestPlane::new_at(region, 0, region.bytes, backing) }
+            }).collect::<Result<Vec<_>>>().unwrap_or_default(),
+            None => Vec::new(),
+        };
         Ok(Self { stream, link: Some(link), library_owner: Arc::clone(library_owner),
-            terminal: false, capacity: unit, waves, unit, decode_handoff, sequence: std::cell::Cell::new(0),
+            terminal: false, capacity: unit, waves, unit, decode_handoff,
+            request_planes, sequence: std::cell::Cell::new(0),
             outstanding: std::collections::VecDeque::new() })
     }
 
@@ -166,7 +180,7 @@ impl<'a> RoutedLane<'a> {
     /// shared FFN on this stream; the link's worker builds and posts the
     /// request once they complete. This thread never waits for the GPU.
     /// The caller owns the shared FFN launches, one per local rank.
-    pub fn begin(&mut self, local: &LocalLane<'a>, layer: usize, rows: usize,
+    pub fn begin(&mut self, local: &LocalLane<'a>, slot: usize, layer: usize, rows: usize,
         kind: ExpertV2SourceKind, routes: cuteafd_ffi::KimiRoutes,
         wire: cuteafd_ffi::CuteafdDeviceBuffer) -> Result<Ticket> {
         ensure!(rows <= local.rows(), "Kimi Spark request exceeds live lane storage");
@@ -175,7 +189,7 @@ impl<'a> RoutedLane<'a> {
             if range.end < rows {
                 ensure!(self.outstanding.is_empty(), "Kimi chunked decode overlaps an outstanding wave");
             }
-            let ticket = self.begin_chunk(local, layer, range.start, range.len(), kind, routes, wire)?;
+            let ticket = self.begin_chunk(local, slot, layer, range.start, range.len(), kind, routes, wire)?;
             if range.end == rows { return Ok(ticket); }
             // The lane stream consumes each returned slice before reusing its
             // return slot, including when the link has a single wave.
@@ -184,7 +198,7 @@ impl<'a> RoutedLane<'a> {
         unreachable!("handoff_chunks requires a nonempty input")
     }
 
-    fn begin_chunk(&mut self, local: &LocalLane<'a>, layer: usize, first: usize, rows: usize,
+    fn begin_chunk(&mut self, local: &LocalLane<'a>, slot: usize, layer: usize, first: usize, rows: usize,
         kind: ExpertV2SourceKind, routes: cuteafd_ffi::KimiRoutes,
         wire: cuteafd_ffi::CuteafdDeviceBuffer) -> Result<Ticket> {
         self.check(local, rows)?;
@@ -201,13 +215,32 @@ impl<'a> RoutedLane<'a> {
         let wire = row_view(wire, KimiExpertInput::ROW_BYTES)?;
         let output = row_view(local.buffer("expert combined")?, LATENT * 2)?;
         let stream = self.stream.raw;
+        // Decode and MTP verify stay strictly staged (`spec == decode` invariance);
+        // only pure prefill waves send `"expert wire"` directly from GPU memory.
+        let plane = if kind == ExpertV2SourceKind::Prefill {
+            match self.request_planes.get(slot) {
+                // SAFETY: `wire` is this prefill unit's disjoint row slice inside `local`'s
+                // `"expert wire"` span; no other unit touches these rows until `finish` lands
+                // this wave's reply, and on error/cancellation QPs quiesce before waits release.
+                Some(base) => Some(unsafe { base.view(wire)? }),
+                None => None,
+            }
+        } else { None };
         let link = self.link.as_mut().context("Kimi Spark lane retired")?;
         let wave = self.stream.device.run(|| {
-            // SAFETY: LocalLane retains these operands through whole-submission
-            // teardown; the copies read them in stream order.
             let exchange = link.exchange()?;
-            unsafe { exchange.send(rows, exchange.compact_payload(rows), layout, [routes.ids, routes.weights, wire], stream, crate::shared::spark_waves::single_reply_eligible(rows, kind),
-                Box::new(move |routes, wire| request_parts(layer, first, rows, sequence, kind, routes, wire))) }
+            let combined_reply = crate::shared::spark_waves::single_reply_eligible(rows, kind);
+            let build = Box::new(move |routes, wire| request_parts(layer, first, rows, sequence, kind, routes, wire));
+            if let Some(plane) = &plane {
+                // SAFETY: `plane` targets this prefill unit's disjoint `"expert wire"` slice on
+                // `local`'s stream; `RoutedLane` drops before `LocalLane` (`Lanes` field order) and
+                // `Engine::shutdown` quiesces QPs before waits release or lane storage can be freed.
+                unsafe { exchange.send_from(rows, exchange.compact_payload(rows), layout, [routes.ids, routes.weights], plane, stream, combined_reply, build) }
+            } else {
+                // SAFETY: LocalLane retains these operands through whole-submission
+                // teardown; the copies read them in stream order.
+                unsafe { exchange.send(rows, exchange.compact_payload(rows), layout, [routes.ids, routes.weights, wire], stream, combined_reply, build) }
+            }
         })?;
         self.sequence.set(sequence);
         let ticket = Ticket { layer, first, rows, sequence };
@@ -459,6 +492,60 @@ mod tests {
                     cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: unit as u64, waves: waves as u64 }, 0, ranks, cuteafd_core::SparkReplyFormat::Bf16)?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_prefill_ingress_pairs_wire_before_combined_handles_non_4k_slots_and_drops_routed_first() -> Result<()> {
+        use crate::shared::spark_waves::{host_page_size, RequestPlane};
+        let page = host_page_size()?;
+        // Verify pairing solves the unit=2752, waves=3 (8256 rows) 3072 mod 4096 tail landmine
+        // and non-4K inner slot offsets (1024 mod 4096, 2048 mod 4096) with 0 B extra VRAM and 1 MR.
+        for (waves, unit) in [(3usize, 2752usize), (2, 4096), (4, 2048)] {
+            let rows = waves * unit;
+            let wire_bytes = rows * KimiExpertInput::ROW_BYTES;
+            let combined_bytes = rows * LATENT * 2;
+            assert_eq!(wire_bytes % 256, 0);
+            if unit == 2752 {
+                assert_eq!(wire_bytes % 4096, 3072);
+                assert_eq!((unit * KimiExpertInput::ROW_BYTES) % 4096, 1024);
+            }
+            let base = page * 128;
+            let backing = cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: base as *mut _, bytes: wire_bytes + combined_bytes, device_id: 1, flags: 0,
+            };
+            let region = cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: base as *mut _, bytes: wire_bytes, device_id: 1, flags: 0,
+            };
+            // Standalone unpaired allocation would fail host-page containment on unit=2752, waves=3.
+            if wire_bytes % page != 0 {
+                // SAFETY: synthetic aligned test addresses; never dereferenced.
+                assert!(unsafe { RequestPlane::new_at(region, 0, region.bytes, region) }.is_err());
+            }
+            // Paired backing (`expert wire` + `expert combined`) contains every host page.
+            let slot_planes = (0..waves).map(|_| {
+                // SAFETY: synthetic aligned test addresses; never dereferenced.
+                unsafe { RequestPlane::new_at(region, 0, region.bytes, backing) }
+            }).collect::<Result<Vec<_>>>()?;
+            for slot in 0..waves {
+                let slice = row_view(region, slot * unit, unit, KimiExpertInput::ROW_BYTES)?;
+                // SAFETY: `slice` is a disjoint unit range inside `region`.
+                let view = unsafe { slot_planes[slot].view(slice)? };
+                assert_eq!(view.region().ptr, region.ptr);
+                assert_eq!(view.region().bytes, wire_bytes);
+                assert_eq!(view.offset(), slot * unit * KimiExpertInput::ROW_BYTES);
+                assert_eq!(view.slice().bytes, unit * KimiExpertInput::ROW_BYTES);
+            }
+        }
+        // Verify drop order (`routed` before `local` in `Lanes`) and staged decode guard.
+        let engine = include_str!("engine.rs").split("#[cfg(test)]").next().unwrap();
+        let lanes = engine.split("struct Lanes").nth(1).unwrap().split('}').next().unwrap();
+        assert!(lanes.find("routed:").unwrap() < lanes.find("local:").unwrap(),
+            "Kimi Lanes must drop RoutedLane before LocalLane");
+        let spark = include_str!("spark.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(spark.contains("kind == ExpertV2SourceKind::Prefill"));
+        assert!(spark.contains("exchange.send_from("));
+        assert!(spark.contains("exchange.send(rows, exchange.compact_payload(rows),"));
         Ok(())
     }
 }

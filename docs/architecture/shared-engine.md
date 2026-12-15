@@ -241,14 +241,21 @@ A prefill wave's expert input rows go to the Sparks straight from the GPU
 plane the router wrote them to, not through host staging: the NIC reading a
 large request from host memory while replies land in the same GPU halves the
 landing rate (#820). A family declares that plane once per unit workspace as
-a `RequestPlane` (`shared/spark_waves.rs`) and sends with `Waves::send_from`.
-Shared code decides the rest: a wave of at least 1 MiB on a link whose NIC
-reads device memory goes out in place, anything else is staged as by
-`Waves::send`; the plane's host pages must lie inside its allocation (checked
-when the plane is made); and a plane refuses a second in-place wave until the
-first one's land is queued. The family's part is the contract of
-`RequestPlane::new`: one writer stream, and no write between a wave's send
-and its land. Ergo and GLM Flash use it for FP8 rows.
+a `RequestPlane` (`shared/spark_waves.rs`: `RequestPlane::new` for a whole
+slot plane, or `RequestPlane::new_at` / `RequestPlane::view` for offset slices
+inside one multi-slot region registered as a single MR per Spark rank) and
+sends with `Waves::send_from`. Decode and mixed waves stay host-staged so
+decode preserves strict `spec == decode` bitwise invariance. Shared code
+decides the rest: a wave of at least 1 MiB on a link whose NIC reads device
+memory goes out in place, anything else is staged from `plane.slice()` as by
+`Waves::send`; the region's host pages must lie inside its allocation (checked
+when the plane is made); and each slot's plane refuses a second in-place wave
+until the first one's land is queued. The family's part is the contract of
+`RequestPlane::new_at`: one writer stream, no write between a wave's send and
+its land (on error or cancellation, queue pairs quiesce before waits release),
+and link registrations released after streams drain before freeing the backing
+allocation. Ergo, GLM Flash, DeepSeek V4.1, MiMo V2, Muse Spark, GLM 5.3 / ML4,
+Kimi K3, and Inkling 2 all use it.
 
 ### Never block the issuing thread
 

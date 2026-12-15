@@ -2738,3 +2738,222 @@ fn a_request_plane_keeps_its_host_pages_inside_its_allocation() {
     assert!(unsafe { super::RequestPlane::new(buffer(base, page, 1), buffer(base, 8 * page, 0)) }.is_err());
     assert_eq!(plane(base + page, 3 * page, base, 8 * page).unwrap().buffer().ptr as usize, base + page);
 }
+
+/// `RequestPlane::new_at` and `RequestPlane::view` allow multi-slot slices
+/// (including non-4K inner offsets like Kimi slot 1 at `1024 mod 4096`) to
+/// share one registered `region` (1 MR per Spark rank) while validating region
+/// host-page containment and slice bounds fail-closed.
+#[test]
+fn request_plane_new_at_supports_non_4k_inner_offsets_and_bounds_checks() -> Result<()> {
+    let page = super::host_page_size()?;
+    let buffer = |ptr: usize, bytes: usize, device_id: i32| CuteafdDeviceBuffer {
+        ptr: ptr as *mut c_void, bytes, device_id, flags: 0,
+    };
+    let base = 64 * page;
+    // Kimi K3 `unit=2752, waves=3`: wire = 8256 * 3696 = 30,514,176 B (3072 mod 4096),
+    // paired with combined = 8256 * 7168 = 59,179,008 B in one allocation.
+    let (unit_rows, waves, wire_stride, combined_stride) = (2752usize, 3usize, 3696usize, 7168usize);
+    let wire_bytes = waves * unit_rows * wire_stride;
+    let total_bytes = wire_bytes + waves * unit_rows * combined_stride;
+    assert_eq!(wire_bytes % 4096, 3072, "standalone wire has 1 KiB trailing page overrun");
+    let alloc = buffer(base, total_bytes, 0);
+    let region = buffer(base, wire_bytes, 0);
+
+    // Standalone wire allocation fails host-page containment; paired allocation succeeds.
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, unit_rows * wire_stride, region) }.is_err());
+
+    let unit_bytes = unit_rows * wire_stride;
+    assert_eq!(unit_bytes % 4096, 1024, "slot 1 starts at a non-4K inner offset");
+    assert_eq!((2 * unit_bytes) % 4096, 2048, "slot 2 starts at a non-4K inner offset");
+
+    let slots: Vec<_> = (0..waves).map(|slot| unsafe {
+        super::RequestPlane::new_at(region, slot * unit_bytes, unit_bytes, alloc)
+    }).collect::<Result<_>>()?;
+    for (slot, plane) in slots.iter().enumerate() {
+        assert_eq!(plane.region().ptr, region.ptr);
+        assert_eq!(plane.region().bytes, region.bytes);
+        assert_eq!(plane.offset(), slot * unit_bytes);
+        assert_eq!(plane.slice().ptr as usize, base + slot * unit_bytes);
+        assert_eq!(plane.slice().bytes, unit_bytes);
+        assert_eq!(plane.buffer().ptr, plane.slice().ptr);
+        assert_eq!(plane.buffer().bytes, plane.slice().bytes);
+    }
+
+    // Dynamic per-call view (e.g., 4K prompt cut 1408..2752) retargets within the one region.
+    let dynamic_offset = 1408 * wire_stride;
+    let dynamic_len = 1344 * wire_stride;
+    let view = unsafe { slots[1].view(buffer(base + dynamic_offset, dynamic_len, 0)) }?;
+    assert_eq!(view.region().ptr, region.ptr);
+    assert_eq!(view.offset(), dynamic_offset);
+    assert_eq!(view.slice().bytes, dynamic_len);
+    assert!(Arc::ptr_eq(&view.out, &slots[1].out), "view must share its slot's in-flight guard");
+    assert!(!Arc::ptr_eq(&slots[0].out, &slots[1].out), "distinct slots must keep independent guards");
+
+    // Bounds, overflow, zero-length, null-pointer, and device mismatches all fail closed.
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, 0, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, wire_bytes, 1, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, wire_bytes - unit_bytes + 1, unit_bytes, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, usize::MAX, 1, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(buffer(0, page, 0), 0, page, alloc) }.is_err());
+    assert!(unsafe { super::RequestPlane::new_at(region, 0, unit_bytes, buffer(base, total_bytes, 1)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base, 0, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base - 16, unit_bytes, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base + wire_bytes - 16, 32, 0)) }.is_err());
+    assert!(unsafe { slots[0].view(buffer(base, unit_bytes, 1)) }.is_err());
+    Ok(())
+}
+
+/// CPU-only verification of `RequestPlane::prepare_send`, independent per-slot
+/// `out` guards, `plane.slice()` fallback staging, and `Native::post` dispatch:
+/// - Multi-slot `RequestPlane::new_at` waves >= `IN_PLACE_MIN_BYTES` (including
+///   non-4K inner offsets and dynamic views) emit `DevicePayload::at` sharing
+///   ONE `(plane, plane_bytes)` registration across slots;
+/// - Each slot's `out` guard independently rejects a second in-place wave (even
+///   through a `view()`) while permitting other slots, and clears on land;
+/// - Waves below `IN_PLACE_MIN_BYTES` or on a non-in-place link fall back to
+///   staging from `plane.slice()` (at the slot's offset, not region base) and
+///   leave `out` false.
+#[test]
+fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() -> Result<()> {
+    use crate::shared::memory::DeviceAllocation;
+    struct EmptyFrame;
+    impl ReplyFrame for EmptyFrame {
+        fn len(&self) -> usize { 0 }
+        fn device_address(&self) -> Option<u64> { None }
+    }
+    struct CaptureTransport {
+        sends_device: bool,
+        captured: Arc<Mutex<Vec<Option<cuteafd_transport::DevicePayload>>>>,
+    }
+    impl Transport for CaptureTransport {
+        type Wave = ();
+        type Frame = EmptyFrame;
+        fn dispatch(&mut self, request: &ExpertProtocolV2Request, _landing: Option<&[cuteafd_transport::LandingSlice]>) -> Result<()> {
+            self.captured.lock().unwrap().push(request.device_payload());
+            Ok(())
+        }
+        fn poll(&mut self, _wave: &mut (), _sink: &mut dyn FnMut(usize, u32, EmptyFrame) -> Result<()>) -> Result<Option<u8>> {
+            Ok(Some(1))
+        }
+        fn timeout(&self) -> Duration { HANG }
+        fn abandon(&mut self) {}
+        fn retained_reply_slots(&self) -> Vec<usize> { vec![0] }
+        fn sends_device_payloads(&self) -> bool { self.sends_device }
+    }
+
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    // Kimi-style non-4K inner offsets (unit = 304 rows -> 304 * 3696 = 1,123,584 B >= 1 MiB,
+    // 1,123,584 % 4096 == 1280 != 0) paired with trailing BF16 combined rows.
+    let (slots, unit_rows, hidden, topk) = (3usize, 304usize, 3584usize, 16usize);
+    let wire_row = hidden + hidden / 32; // 3696 B
+    let reply_row = hidden * 2;
+    let wire_unit = unit_rows * wire_row;
+    assert!(wire_unit >= IN_PLACE_MIN_BYTES && wire_unit % 4096 != 0);
+    let wire_total = slots * wire_unit;
+    let combined_total = slots * unit_rows * reply_row;
+    let arena = DeviceAllocation::new(&library, wire_total + combined_total, crate::shared::memory::TEST)?;
+    let wire_region = CuteafdDeviceBuffer { bytes: wire_total, ..arena.buffer };
+    let planes: Vec<_> = (0..slots).map(|slot| unsafe {
+        super::RequestPlane::new_at(wire_region, slot * wire_unit, wire_unit, arena.buffer)
+    }).collect::<Result<_>>()?;
+    let control = HostAllocation::new(&library, Counter::words(slots) * LINE, crate::shared::memory::TEST)?;
+    let words = Words { base: control.buffer.ptr as usize, slots };
+
+    for sends_device in [true, false] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let max_layout = RouteStaging::new(unit_rows, topk, wire_row)?;
+        let arenas: Vec<_> = (0..slots).map(|_| StagingArena::with_library(library.clone(), max_layout.bytes)).collect::<Result<_>>()?;
+        let mut native = Native {
+            transport: CaptureTransport { sends_device, captured: captured.clone() },
+            reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            reply_payloads: vec![0; slots], prefill_rows: 0, compressed_prefill_rows: 0,
+            mixed_decode_rows: 0, timing: false, arenas,
+            unstaged_rows: bytes::Bytes::from(vec![0u8; if sends_device { max_layout.bytes } else { 0 }]),
+            words, pulls: Pulls { base: 0 }, slots, ranks: 1, row_bytes: reply_row, landing: 1,
+            placed: true, receiving: vec![(0, Vec::new(), Vec::new())], retained: VecDeque::new(),
+        };
+
+        let make_build = |rows: usize| -> BuildRequest {
+            Box::new(move |routes, wire| {
+                let descriptors = (0..rows as u32).map(|r| cuteafd_transport::ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r), source_kind: cuteafd_transport::ExpertV2SourceKind::Prefill,
+                    source_request_id: 1, token_position: u64::from(r),
+                    route_offset: r * topk as u32, route_count: topk as u32,
+                }).collect();
+                ExpertProtocolV2Request::new_bytes(1, 1, 0, hidden as u32,
+                    cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32, descriptors, routes, wire)
+            })
+        };
+
+        // 1) Small prefill wave (< 1 MiB) on slot 1 falls back to staged from slot 1's slice (`out` stays false).
+        let small_rows = 64usize;
+        let small_layout = RouteStaging::new(small_rows, topk, wire_row)?;
+        let (small_slice, small_payload) = unsafe { planes[1].prepare_send(sends_device, small_layout.wire_bytes)? };
+        assert_eq!(small_slice.ptr as usize, wire_region.ptr as usize + wire_unit);
+        assert_eq!(small_payload, None);
+        assert!(!planes[1].out.load(Ordering::Relaxed));
+
+        // 2) Oversized wave exceeding the plane's slice fails closed even on non-in-place links.
+        assert!(unsafe { planes[0].prepare_send(sends_device, wire_unit + 1) }.is_err());
+
+        // 3) Full waves across slots 0, 1 (non-4K), and 2 (288-row tail >= 1 MiB) concurrently.
+        let mut out_guards: Vec<(u32, Arc<AtomicBool>)> = Vec::new();
+        for (seq_idx, (slot_idx, rows)) in [(0usize, unit_rows), (1, unit_rows), (2, 288)].into_iter().enumerate() {
+            let sequence = seq_idx as u32 + 1;
+            let layout = RouteStaging::new(rows, topk, wire_row)?;
+            let (slice, payload) = unsafe { planes[slot_idx].prepare_send(sends_device, layout.wire_bytes)? };
+            assert_eq!(slice.ptr as usize, wire_region.ptr as usize + slot_idx * wire_unit);
+            if sends_device {
+                let p = payload.expect("expected in-place DevicePayload::at");
+                assert_eq!((p.plane(), p.plane_bytes(), p.offset(), p.bytes()),
+                    (wire_region.ptr as u64, wire_total, slot_idx * wire_unit, rows * wire_row));
+                planes[slot_idx].out.store(true, Ordering::Relaxed);
+                out_guards.push((sequence, planes[slot_idx].out.clone()));
+                // Same slot (direct or through a view) refuses a second concurrent wave.
+                assert!(unsafe { planes[slot_idx].prepare_send(true, layout.wire_bytes) }.is_err());
+                let view = unsafe { planes[slot_idx].view(slice) }?;
+                assert!(unsafe { view.prepare_send(true, layout.wire_bytes) }.is_err());
+            } else {
+                assert_eq!(payload, None);
+            }
+            let job = Job {
+                sequence, slot: slot_idx, rows, payload_bytes: rows * reply_row,
+                source: Source::Staged { layout, build: make_build(rows), combined_reply: false, in_place: payload },
+                consumed: vec![(slot_idx, 0)], slice: (0, unit_rows * reply_row),
+                release: 1, sent: Instant::now(),
+            };
+            words.store(Counter::Staged(slot_idx), sequence);
+            let mut wave = native.post(job)?;
+            let info = WaveInfo { sequence, slot: slot_idx, rows,
+                payload_bytes: rows * reply_row, slice: (0, unit_rows * reply_row), release: 1 };
+            assert!(native.poll(&mut wave, &info)?);
+            native.publish(sequence);
+
+            let observed = captured.lock().unwrap().pop().unwrap();
+            if sends_device {
+                let p = observed.expect("transport must receive DevicePayload::at");
+                assert_eq!((p.plane(), p.plane_bytes(), p.offset(), p.bytes()),
+                    (wire_region.ptr as u64, wire_total, slot_idx * wire_unit, rows * wire_row));
+            } else {
+                assert_eq!(observed, None);
+            }
+        }
+
+        // Landing sequence 1 clears slot 0 while slot 1 remains guarded until its own land.
+        if sends_device {
+            out_guards.retain(|(seq, out)| {
+                if *seq == 1 { out.store(false, Ordering::Relaxed); }
+                *seq != 1
+            });
+            assert!(unsafe { planes[0].prepare_send(true, wire_unit) }.is_ok());
+            assert!(unsafe { planes[1].prepare_send(true, wire_unit) }.is_err());
+            // Exchange teardown clears every remaining `out` guard.
+            for (_, out) in out_guards.drain(..) { out.store(false, Ordering::Relaxed); }
+            assert!(unsafe { planes[1].prepare_send(true, wire_unit) }.is_ok());
+            assert!(unsafe { planes[2].prepare_send(true, wire_unit) }.is_ok());
+        }
+    }
+    Ok(())
+}

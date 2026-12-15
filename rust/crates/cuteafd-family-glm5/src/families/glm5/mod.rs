@@ -2788,6 +2788,7 @@ impl Opened {
             let (peers, world) = ranks(peers)?;
             let mut link = SparkLink::prepared(&self.library, world, &peers, config.clone(),
                 admitted.decode_link.clone().context("admitted decode transport")?)?;
+            link.enable_terminal_ownership(self.library.clone())?;
             // The bootstrap opens every rank before any wave does, so the
             // installed grouping is readable from here on, without executing experts.
             link.bootstrap(&session_shape(spark_decode_rows)?)?;
@@ -2800,6 +2801,7 @@ impl Opened {
                 let (peers, world) = ranks(peers)?;
                 let mut link = SparkLink::prepared(&self.library, world, &peers, config.clone(),
                     admitted.prefill_link.clone().context("admitted prefill transport")?)?;
+                link.enable_terminal_ownership(self.library.clone())?;
                 link.bootstrap(&session_shape(args.prefill_rows)?)?;
                 Some(link)
             }
@@ -2911,7 +2913,17 @@ impl Opened {
         // Non-serving commands do not pass schedule's readiness boundary.
         drop(self.startup_audit.borrow_mut().take());
         drop(engine);
-        drop(transport);
+        if let Some(mut link) = transport.take() {
+            crate::shared::decode_graph::fatal_drain((|| -> Result<()> {
+                self.library.cuda_set_device(args.device)?;
+                link.terminal_quiesce()?;
+                stream_owner.drain()?;
+                link.terminal_drain_copies()?;
+                link.terminal_release()?;
+                drop(link);
+                Ok(())
+            })(), "GLM decode transport retirement");
+        }
         std::rc::Rc::into_inner(stream_owner).context("glm5 lead stream still referenced")?.destroy()?;
         if let Some((_, peer_owner)) = peer_stream_owner {
             std::rc::Rc::into_inner(peer_owner).context("glm5 peer stream still referenced")?.destroy()?;

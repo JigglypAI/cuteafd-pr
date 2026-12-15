@@ -142,30 +142,66 @@ impl<'a> GlmEngine<'a> {
     }
 
     pub fn retire_tp2(&self) -> Result<()> {
+        self.retire_tp2_with(None)
+    }
+
+    pub(super) fn retire_tp2_with(&self, active_link: Option<&mut SparkLink<'_>>) -> Result<()> {
         use crate::shared::peer_split::{TerminalState, TerminalPeerError};
         match self.terminal.get() {
             TerminalState::Drained => return Ok(()),
             TerminalState::Active => self.terminal.set(TerminalState::Aborting),
             state => return Err(TerminalPeerError::Closed(state).into()),
         }
+        // Borrow `prefill_link` unless the caller already passed it as `active_link`.
+        let prefill_slot = std::cell::RefCell::new(self.prefill_link.try_borrow_mut().ok());
+        let active_link = std::cell::RefCell::new(active_link);
+        let for_each_link = |op: fn(&mut SparkLink<'_>) -> Result<()>| -> Result<()> {
+            self.on(0, || {
+                let mut failures = Vec::new();
+                if let Some(link) = active_link.borrow_mut().as_deref_mut() {
+                    if let Err(error) = op(link) { failures.push(format!("{error:#}")); }
+                }
+                if let Some(guard) = prefill_slot.borrow_mut().as_mut() {
+                    if let Some(link) = guard.as_mut() {
+                        if let Err(error) = op(link) { failures.push(format!("{error:#}")); }
+                    }
+                }
+                ensure!(failures.is_empty(), "GLM Spark link teardown: {}", failures.join("; "));
+                Ok(())
+            })
+        };
         let result = crate::shared::experts::rtx::pair::teardown(&mut crate::shared::experts::rtx::pair::Teardown {
-            abort: || self.abort_tp2(),
+            abort: || {
+                let aborted = self.abort_tp2();
+                // Quiesce Spark QPs before draining streams so any queued
+                // `Landed` wait unblocks and no RDMA SEND can read a plane
+                // after drain.
+                let quiesced = for_each_link(|link| link.terminal_quiesce());
+                aborted?;
+                quiesced
+            },
             ranks: || {
                 if let Some(exchange) = &self.exchange { exchange.drain_compute()?; }
                 else {
-                    // SAFETY: one-GPU stream and all its queued storage remain owned.
-                    unsafe { self.library.cuda_stream_synchronize(self.stream)?; }
+                    self.on(0, || {
+                        // SAFETY: one-GPU stream and all its queued storage remain owned.
+                        unsafe { self.library.cuda_stream_synchronize(self.stream) }
+                    })?;
                 }
                 if let Some(pair) = &self.tp2 { pair.routes.drain_compute()?; }
                 if let Some(drafter) = &self.drafter { drafter.synchronize()?; }
                 Ok(())
             },
-            // The engine owns no terminal Spark links: prefill waves run on the
-            // caller's prefill link through its transport worker, which drains
-            // its uploads before every call returns.
-            links: || Ok(()),
-            copies: || Ok(()),
+            links: || for_each_link(|link| link.terminal_quiesce()),
+            copies: || for_each_link(|link| link.terminal_drain_copies()),
             graphs: || {
+                for_each_link(|link| link.terminal_release())?;
+                self.on(0, || {
+                    if let Some(guard) = prefill_slot.borrow_mut().as_mut() {
+                        drop(guard.take());
+                    }
+                    Ok(())
+                })?;
                 for rank in 0..self.ranks() {
                     self.on(rank, || {
                         if rank == 0 { self.graphs.borrow_mut().cache_clear_drained(); }
