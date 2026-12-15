@@ -2095,3 +2095,541 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     assert claims_before_contact == ['kakapo', 'cassowary', 'rhea', 'moa']
     assert released == ([] if status else ['kakapo', 'rhea', 'moa'])
     assert saved['seed_claims'] == (['kakapo', 'cassowary', 'rhea', 'moa'] if status else ['moa'])
+
+
+def _make_qwen4_moe_snapshot(hf_home: Path, model_id: str, revision: str, *, bits: int, codebook: str, storage_code: str | None = None) -> Path:
+    snap = hf_home / 'hub' / ('models--' + model_id.replace('/', '--')) / 'snapshots' / revision
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / 'config.json').write_text(json.dumps({
+        'model_type': 'qwen4_moe',
+        'architectures': ['Qwen4MoeForConditionalGeneration'],
+        'text_config': {
+            'model_type': 'qwen4_moe_text',
+            'hidden_size': 2048,
+            'num_hidden_layers': 40,
+            'layer_types': ['full_attention' if i % 4 == 3 else 'linear_attention' for i in range(40)],
+            'num_experts': 256,
+            'num_experts_per_tok': 8,
+            'moe_intermediate_size': 512,
+            'shared_expert_intermediate_size': 512,
+            'quantization_config': {'quant_method': 'exl3', 'bits': bits},
+        },
+        'quantization_config': {'quant_method': 'exl3', 'bits': bits},
+    }))
+    if storage_code is not None:
+        (snap / 'quantize_config.json').write_text(json.dumps({
+            'tensor_storage': {
+                'model.language_model.layers.1.mlp.experts.0.down_proj': {'codebook': storage_code},
+            },
+        }))
+    routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
+    markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
+    (snap / 'model.safetensors.index.json').write_text(json.dumps({
+        'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers},
+    }))
+    return snap
+
+
+def _make_wip_sh_stub_env(tmp_path: Path, hf_home: Path, extra_env: dict[str, str] | None = None, *, python_wrapper: str | None = None) -> dict[str, str]:
+    import os
+    import shutil
+
+    stub_bin = tmp_path / 'stub-bin'
+    stub_bin.mkdir(parents=True, exist_ok=True)
+    for tool in ('docker', 'ssh', 'rsync', 'nvidia-smi', 'peerswarm'):
+        p = stub_bin / tool
+        p.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        p.chmod(0o755)
+    if python_wrapper is not None:
+        real_python = shutil.which('python3')
+        assert real_python
+        py = stub_bin / 'python3'
+        py.write_text(
+            f'#!/usr/bin/env bash\n{python_wrapper}\nexec {real_python} "$@"\n',
+            encoding='utf-8',
+        )
+        py.chmod(0o755)
+    cache_root = tmp_path / 'caches'
+    cache_root.mkdir(parents=True, exist_ok=True)
+    wip_root = cache_root / 'builds' / 'wip-test845'
+    wip_root.mkdir(parents=True, exist_ok=True)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith('CUTEAFD_WIP_') and k not in (
+            'PEERSWARM_PEER', 'PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM',
+            'WIP_INSTANCE', 'WIP_ROOT', 'WIP_SEED_HOST', 'WIP_SEED_ADDR',
+            'SPARK_COUNT', 'SPARK_HOSTS',
+        )
+    }
+    env.update({
+        'PATH': f'{stub_bin}:{os.environ["PATH"]}',
+        'HF_HOME': str(hf_home),
+        'HF_HUB_OFFLINE': '1',
+        'CUTEAFD_NAMESPACE_ROOT': str(tmp_path / 'empty-ns'),
+        'CUTEAFD_CACHE_ROOT': str(cache_root),
+        'WIP_INSTANCE': 'test845',
+        'WIP_ROOT': str(wip_root),
+    })
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _parse_kv_config(path: Path) -> dict[str, str]:
+    parsed = {}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        line = line.split('#', 1)[0].strip()
+        if '=' in line:
+            key, value = line.split('=', 1)
+            parsed[key.strip()] = value.strip()
+    return parsed
+
+
+def test_staging_hosts_separate_seed_preserves_exact_union_and_legacy_keeps_padding():
+    """#845: with separate WIP_SEED_HOST (all revisions since 20ea95c919 admit 0..8 Sparks),
+    staging_hosts lists only the serving union (1 and 5 are not padded to 6); legacy
+    SPARK_0_HOST staging keeps its pre-20ea95c919 2/3/4/6 padding."""
+    for seed in ('kakapo', 'rhea', 'moa'):
+        assert cards.staging_hosts({'moa'}, seed, True) == ['moa']
+    assert cards.staging_hosts({'rhea', 'moa'}, 'kakapo', True) == ['rhea', 'moa']
+    assert cards.staging_hosts({'emu', 'rhea', 'moa'}, 'kakapo', True) == ['emu', 'rhea', 'moa']
+    assert cards.staging_hosts({'ostrich', 'dodo', 'emu', 'kiwi'}, 'kakapo', True) == ['ostrich', 'dodo', 'emu', 'kiwi']
+    assert cards.staging_hosts({'ostrich', 'dodo', 'emu', 'kiwi', 'rhea'}, 'kakapo', True) == [
+        'ostrich', 'dodo', 'emu', 'kiwi', 'rhea',
+    ]
+    assert cards.staging_hosts(set(cards.HOSTS), 'kakapo', True) == list(cards.HOSTS)
+    assert cards.staging_hosts(set(), 'kakapo', True) == []
+
+    # Legacy wip.sh builds on SPARK_0_HOST and keeps 2/3/4/6 padding.
+    assert cards.staging_hosts({'moa'}, 'kakapo', False) == ['kakapo', 'moa']
+    assert cards.staging_hosts({'moa'}, 'moa', False) == ['moa', 'ostrich', 'dodo', 'emu', 'kiwi', 'rhea']
+    assert cards.staging_hosts({'ostrich', 'dodo', 'emu', 'kiwi'}, 'rhea', False) == [
+        'rhea', 'ostrich', 'dodo', 'emu', 'kiwi', 'moa',
+    ]
+
+
+@pytest.mark.parametrize('seed_arg', ['auto', 'moa'])
+def test_build_arms_qwen4_moe_1spark_repro_18790_and_real_wip_sh_dry_run(monkeypatch, tmp_path, seed_arg):
+    """#845 / #18790: 2 RTX-only Qwen4-35B-A3B MC EXL3 cards + 1 Spark card (SPARK_COUNT=1,
+    sparks=['moa'], RTX_EXPERT_LAYERS=0) with separate WIP_SEED_HOST stages only moa
+    (SPARK_COUNT=1, never padded to 6), exports only qwen4moe=1 (no TP2/TP6), and passes
+    real wip.sh --dry-run both with card-derived scopes and directly."""
+    import subprocess
+
+    hf_home = tmp_path / 'hf'
+    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
+    model_id = 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC'
+    _make_qwen4_moe_snapshot(hf_home, model_id, rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+    monkeypatch.setenv('HF_HOME', str(hf_home))
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
+    monkeypatch.setattr(cards.cuteafd_paths, 'builds_root', lambda repo: tmp_path / 'builds')
+    for name, value in (
+        ('build_lock_mode', 'cpu-export'),
+        ('build_slot_capable', True),
+        ('seed_option_capable', True),
+        ('lan_seeds_known', ('kakapo', 'cassowary')),
+        ('toolchain_hash', 'abc1234567890def'),
+    ):
+        monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
+    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cards, 'verify_built_slot_revision', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cards, 'run', lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, '', ''))
+
+    captured = {}
+
+    def fake_run_build(cmd, env=None, cwd=None, timeout=None):
+        if any(str(part).endswith('wip.sh') for part in cmd):
+            captured['cmd'] = list(cmd)
+            captured['env'] = dict(env or {})
+        return 0
+
+    monkeypatch.setattr(cards, 'run_build', fake_run_build)
+
+    base_values = {
+        'MODEL_ID': model_id,
+        'MODEL_REVISION': rev,
+        'FAMILY': 'qwen4_moe',
+        'CORE_VIEW': 'k8-compact',
+        'VISION': 'off',
+        'AUDIO': 'off',
+    }
+    card_set = [
+        {
+            'name': 'qwen4-fitq-k3-1rtx',
+            'family': 'qwen4_moe',
+            'config': 'unused',
+            'gpus': [0],
+            'sparks': [],
+            'resolved_values': {**base_values, 'EXPERT_BACKEND': 'local', 'RTX_GPUS': '1', 'COORDINATOR_GPUS': '0', 'SPARK_COUNT': '0'},
+        },
+        {
+            'name': 'qwen4-fitq-k3-2rtx',
+            'family': 'qwen4_moe',
+            'config': 'unused',
+            'gpus': [0, 1],
+            'sparks': [],
+            'resolved_values': {**base_values, 'EXPERT_BACKEND': 'local', 'RTX_GPUS': '2', 'COORDINATOR_GPUS': '0,1', 'SPARK_COUNT': '0'},
+        },
+        {
+            'name': 'qwen4-fitq-k3-1rtx-1spark',
+            'family': 'qwen4_moe',
+            'config': 'unused',
+            'gpus': [0],
+            'sparks': ['moa'],
+            'resolved_values': {
+                **base_values,
+                'EXPERT_BACKEND': 'spark',
+                'RTX_EXPERT_LAYERS': '0',
+                'RTX_GPUS': '1',
+                'COORDINATOR_GPUS': '0',
+                'SPARK_COUNT': '1',
+            },
+        },
+    ]
+    state = tmp_path / f'state-{seed_arg}'
+    state.mkdir()
+    arms = {'base': {'instance': f'q845-{seed_arg}', 'slot': f'slot-{seed_arg}'}}
+    cards.build_arms({'base': 'b' * 40}, arms, card_set, state, f'task-845-{seed_arg}', False, seed_arg)
+
+    assert arms['base']['build_role'] == 'both'
+    assert arms['base']['staged_hosts'] == ['moa']
+    cfg_path = state / 'build-base.config'
+    cfg = _parse_kv_config(cfg_path)
+    assert cfg['SPARK_COUNT'] == '1'
+    assert cfg['SPARK_0_HOST'] == 'moa'
+    assert cfg['SPARK_0_LANE_A'] == '10.55.0.6'
+    assert cfg['SPARK_0_LANE_B'] == '10.55.1.6'
+    assert not any(k.startswith('SPARK_1_') for k in cfg)
+    assert cfg['EXPERT_BACKEND'] == 'spark'
+    assert cfg['RTX_GPUS'] == '1'
+    assert cfg['COORDINATOR_GPUS'] == '0'
+
+    build_env = captured['env']
+    assert build_env['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+    assert build_env['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
+    assert build_env['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
+    assert build_env['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'qwen4moe=1'
+    assert build_env['CUTEAFD_WIP_SPARK_TP_ROLES'] == ''
+
+    # Exercise real wip.sh --dry-run with the exact card-derived env AND directly without overrides.
+    for with_card_scopes in (True, False):
+        scope_extras = {
+            k: v for k, v in build_env.items()
+            if k.startswith('CUTEAFD_WIP_') or k in ('WIP_SEED_HOST', 'WIP_SEED_ADDR')
+        } if with_card_scopes else ({'WIP_SEED_HOST': seed_arg} if seed_arg != 'auto' else {})
+        run_env = _make_wip_sh_stub_env(tmp_path / f'run-{seed_arg}-{int(with_card_scopes)}', hf_home, scope_extras)
+        res = subprocess.run(
+            ['bash', str(ROOT / 'wip.sh'), '--slot', f'dry-{seed_arg}', '--role', 'both', '--config', str(cfg_path), '--dry-run'],
+            env=run_env, capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode == 0, res.stderr
+        assert 'WIP AOT scopes (qwen4_moe):' in res.stdout
+        assert 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=1' in res.stdout
+        assert 'qwen4moe=6' not in res.stdout and 'qwen4moe=2' not in res.stdout
+        assert 'Spark hosts (1): moa' in res.stdout
+        if seed_arg == 'moa':
+            assert 'seed host: moa (serving,' in res.stdout
+            assert 'Spark targets (0):' in res.stdout
+        else:
+            assert 'seed host: kakapo (build-only,' in res.stdout
+            assert 'Spark targets (1): moa' in res.stdout
+
+
+def test_wip_sh_explicit_card_scopes_allow_multi_card_union_and_multi_family_staging(monkeypatch, tmp_path):
+    """Multi-card staging configs whose host union count differs from any single card's TP
+    (e.g. 1-Spark moa + 2-Spark emu,rhea = 3 staging hosts for Qwen4 MoE EXL3, or multi-family
+    0-Spark + Spark cards, or Ergo ERGO_SPARK_EXL3=grouped) pass real wip.sh --dry-run when
+    all card-derived scopes are provided."""
+    import subprocess
+
+    hf_home = tmp_path / 'hf'
+    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
+    model_id = 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC'
+    _make_qwen4_moe_snapshot(hf_home, model_id, rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+    monkeypatch.setenv('HF_HOME', str(hf_home))
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
+    monkeypatch.setattr(cards.cuteafd_paths, 'builds_root', lambda repo: tmp_path / 'builds')
+    for name, value in (
+        ('build_lock_mode', 'cpu-export'),
+        ('build_slot_capable', True),
+        ('seed_option_capable', True),
+        ('lan_seeds_known', ('kakapo', 'cassowary')),
+        ('toolchain_hash', 'abc1234567890def'),
+    ):
+        monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
+    monkeypatch.setattr(cards, 'claim_root', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cards, 'verify_built_slot_revision', lambda *args, **kwargs: None)
+    monkeypatch.setattr(cards, 'run', lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, '', ''))
+
+    captured = {}
+
+    def fake_run_build(cmd, env=None, cwd=None, timeout=None):
+        if any(str(part).endswith('wip.sh') for part in cmd):
+            captured['env'] = dict(env or {})
+        return 0
+
+    monkeypatch.setattr(cards, 'run_build', fake_run_build)
+
+    # 1. Disjoint 1-Spark (moa) + 2-Spark (emu, rhea) Qwen4 MoE EXL3 -> 3 staging hosts, scopes qwen4moe=1;qwen4moe=2.
+    base_values = {
+        'MODEL_ID': model_id,
+        'MODEL_REVISION': rev,
+        'FAMILY': 'qwen4_moe',
+        'CORE_VIEW': 'k8-compact',
+        'EXPERT_BACKEND': 'spark',
+        'VISION': 'off',
+        'AUDIO': 'off',
+        'RTX_GPUS': '1',
+        'COORDINATOR_GPUS': '0',
+    }
+    disjoint_cards = [
+        {'name': 'q1', 'family': 'qwen4_moe', 'config': 'unused', 'gpus': [0], 'sparks': ['moa'],
+         'resolved_values': {**base_values, 'SPARK_COUNT': '1'}},
+        {'name': 'q2', 'family': 'qwen4_moe', 'config': 'unused', 'gpus': [0], 'sparks': ['emu', 'rhea'],
+         'resolved_values': {**base_values, 'SPARK_COUNT': '2'}},
+    ]
+    state = tmp_path / 'state-disjoint'
+    state.mkdir()
+    arms = {'base': {'instance': 'qdisj', 'slot': 'slot-disj'}}
+    cards.build_arms({'base': 'c' * 40}, arms, disjoint_cards, state, 'task-disj', False, 'auto')
+
+    assert arms['base']['staged_hosts'] == ['emu', 'rhea', 'moa']
+    cfg_path = state / 'build-base.config'
+    assert _parse_kv_config(cfg_path)['SPARK_COUNT'] == '3'
+    assert captured['env']['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'qwen4moe=1;qwen4moe=2'
+
+    scope_env = {k: v for k, v in captured['env'].items() if k.startswith('CUTEAFD_WIP_')}
+    res = subprocess.run(
+        ['bash', str(ROOT / 'wip.sh'), '--slot', 'dry-disj', '--role', 'both', '--config', str(cfg_path), '--dry-run'],
+        env=_make_wip_sh_stub_env(tmp_path / 'run-disj', hf_home, scope_env),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert 'WIP AOT scopes (qwen4_moe):' in res.stdout
+    assert 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=1;qwen4moe=2' in res.stdout
+    assert 'Spark hosts (3): emu,rhea,moa' in res.stdout
+
+    # 2. Multi-family: 0-Spark RTX-only LFM3 card + 1-Spark Qwen4 MoE card -> staging config picks Qwen4 Spark card
+    #    and preserves cards[0]'s COORDINATOR_GPUS=1.
+    mixed_cards = [
+        {'name': 'lfm3-local', 'family': 'lfm3', 'config': 'unused', 'gpus': [1], 'sparks': [],
+         'resolved_values': {'MODEL_ID': 'LiquidAI/LFM3-1.7B-NVFP4', 'FAMILY': 'lfm3',
+                             'RTX_GPUS': '1', 'COORDINATOR_GPUS': '1', 'SPARK_COUNT': '0'}},
+        {'name': 'qwen4-1s', 'family': 'qwen4_moe', 'config': 'unused', 'gpus': [0], 'sparks': ['moa'],
+         'resolved_values': {**base_values, 'SPARK_COUNT': '1'}},
+    ]
+    state_mix = tmp_path / 'state-mix'
+    state_mix.mkdir()
+    arms_mix = {'base': {'instance': 'qmix', 'slot': 'slot-mix'}}
+    cards.build_arms({'base': 'd' * 40}, arms_mix, mixed_cards, state_mix, 'task-mix', False, 'auto')
+    mix_cfg = _parse_kv_config(state_mix / 'build-base.config')
+    assert mix_cfg['MODEL_ID'] == model_id
+    assert mix_cfg['SPARK_COUNT'] == '1'
+    assert mix_cfg['COORDINATOR_GPUS'] == '1'
+    assert captured['env']['CUTEAFD_WIP_LFM3_AOT'] == 'ON'
+    assert captured['env']['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+
+    # 3. Ergo EXL3 with ERGO_SPARK_EXL3=grouped + explicit card scopes must not fail at scope_spark_count=0.
+    ergo_cfg = tmp_path / 'ergo-grouped.config'
+    ergo_cfg.write_text(
+        'FAMILY=ergo\nMODEL_ID=wrldsuksgo2mars/Ergo-EXL3-K4-MC\nERGO_SPARK_EXL3=grouped\n'
+        'RTX_GPUS=1\nCOORDINATOR_GPUS=1\nSPARK_COUNT=6\n'
+        + ''.join(f'SPARK_{i}_HOST={h}\nSPARK_{i}_LANE_A=10.55.0.{i + 1}\n' for i, h in enumerate(cards.HOSTS)),
+        encoding='utf-8',
+    )
+    ergo_scopes = {
+        'CUTEAFD_WIP_ERGO_AOT': 'ON',
+        'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': '',
+        'CUTEAFD_WIP_EXPERT_FAMILIES': 'ergo:exl3-k45-mul1',
+        'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': 'ergo:exl3=6',
+        'CUTEAFD_WIP_SPARK_TP_ROLES': '',
+    }
+    res_ergo = subprocess.run(
+        ['bash', str(ROOT / 'wip.sh'), '--slot', 'dry-ergo', '--role', 'both', '--config', str(ergo_cfg), '--dry-run'],
+        env=_make_wip_sh_stub_env(tmp_path / 'run-ergo', hf_home, ergo_scopes),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_ergo.returncode == 0, res_ergo.stderr
+    assert 'WIP AOT scopes (ergo):' in res_ergo.stdout
+    assert 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=ergo:exl3=6' in res_ergo.stdout
+
+    # 4. Ling3 config with 4 staging hosts + explicit card scopes (e.g. 0-Spark Ling3 + 4-Spark GLM5):
+    #    must NOT spuriously populate CUTEAFD_WIP_LING3_SPARK_WORLD=4.
+    ling_cfg = tmp_path / 'ling3-staged4.config'
+    ling_cfg.write_text(
+        'FAMILY=ling3\nMODEL_ID=inclusionAI/Ling-3.2-flash\nRTX_GPUS=1\nCOORDINATOR_GPUS=0\nSPARK_COUNT=4\n'
+        + ''.join(f'SPARK_{i}_HOST={cards.HOSTS[i]}\nSPARK_{i}_LANE_A=10.55.0.{i + 1}\n' for i in range(4)),
+        encoding='utf-8',
+    )
+    ling_scopes = {
+        'CUTEAFD_WIP_LING3_AOT': 'ON',
+        'CUTEAFD_WIP_GLM_AOT': 'ON',
+        'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': 'glm:fp8',
+        'CUTEAFD_WIP_EXPERT_FAMILIES': 'glm:fp8',
+        'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': 'glm=4',
+        'CUTEAFD_WIP_SPARK_TP_ROLES': '',
+    }
+    res_ling = subprocess.run(
+        ['bash', str(ROOT / 'wip.sh'), '--slot', 'dry-ling', '--role', 'both', '--config', str(ling_cfg), '--dry-run'],
+        env=_make_wip_sh_stub_env(tmp_path / 'run-ling', hf_home, ling_scopes),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_ling.returncode == 0, res_ling.stderr
+    assert 'WIP AOT scopes (ling3):' in res_ling.stdout
+    assert 'CUTEAFD_WIP_LING3_SPARK_WORLD' not in res_ling.stdout
+
+
+def test_wip_sh_direct_invalid_scopes_fail_closed_with_safe_actionable_diagnostics(tmp_path):
+    """#845: genuine scope refusals surface clear, fixed, secret-free diagnostics (not
+    'helper diagnostic withheld'), while unknown helper stderr remains withheld even under bash -x."""
+    import shlex
+    import subprocess
+
+    hf_home = tmp_path / 'hf'
+    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
+    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC', '1' * 40, bits=2, codebook='mcg')
+
+    def write_cfg(name: str, extra: str, spark_count: int) -> Path:
+        p = tmp_path / f'{name}.config'
+        sparks = ''.join(f'SPARK_{i}_HOST={cards.HOSTS[i]}\nSPARK_{i}_LANE_A=10.55.0.{i + 1}\n' for i in range(spark_count))
+        p.write_text(f'{extra}\nRTX_GPUS=1\nCOORDINATOR_GPUS=0\nSPARK_COUNT={spark_count}\n{sparks}', encoding='utf-8')
+        return p
+
+    cases = [
+        (
+            'qwen4-fitq-6spark',
+            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+            6,
+            'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=6)',
+        ),
+        (
+            'qwen4-fitq-3spark',
+            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+            3,
+            'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=3)',
+        ),
+        (
+            'qwen4-mcg-k2-1spark',
+            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC\nMODEL_REVISION={"1" * 40}',
+            1,
+            'Qwen4 MoE MC routed experts have no Spark layout yet',
+        ),
+        (
+            'ergo-grouped-4spark',
+            'FAMILY=ergo\nMODEL_ID=wrldsuksgo2mars/Ergo-EXL3-K4-MC\nERGO_SPARK_EXL3=grouped',
+            4,
+            'ERGO_SPARK_EXL3=grouped qualifies TP6 only (got SPARK_COUNT=4)',
+        ),
+        (
+            'lfm3-1spark',
+            'FAMILY=lfm3\nMODEL_ID=LiquidAI/LFM3-1.7B-NVFP4',
+            1,
+            'LFM3 is RTX-only and has no Spark layout',
+        ),
+        (
+            'qwen35-1spark',
+            'FAMILY=qwen3_5\nMODEL_ID=Qwen/Qwen3.5-9B',
+            1,
+            'dense Qwen has no Spark layout or dense-FFN offboarding',
+        ),
+    ]
+    for label, extra, spark_count, expected_msg in cases:
+        cfg = write_cfg(label, extra, spark_count)
+        res = subprocess.run(
+            ['bash', str(ROOT / 'wip.sh'), '--slot', f'bad-{label}', '--role', 'both', '--config', str(cfg), '--dry-run'],
+            env=_make_wip_sh_stub_env(tmp_path / f'bad-{label}', hf_home),
+            capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode != 0, f'{label} unexpectedly succeeded'
+        assert expected_msg in res.stderr, f'{label}: {res.stderr!r}'
+        assert 'helper diagnostic withheld' not in res.stderr, f'{label}: {res.stderr!r}'
+
+    # A partial override (only GENERIC_SPARK_COUNTS, not the full explicit scope set) still fails closed.
+    cfg_partial = tmp_path / 'qwen4-fitq-6spark.config'
+    res_partial = subprocess.run(
+        ['bash', str(ROOT / 'wip.sh'), '--slot', 'bad-partial', '--role', 'both', '--config', str(cfg_partial), '--dry-run'],
+        env=_make_wip_sh_stub_env(tmp_path / 'bad-partial', hf_home, {'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': 'qwen4moe=1'}),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_partial.returncode != 0
+    assert 'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=6)' in res_partial.stderr
+    assert 'helper diagnostic withheld' not in res_partial.stderr
+
+    # Privacy check under bash -x: neither matched wildcards nor unknown Hub/proxy stderr may leak private tokens.
+    cfg_priv = write_cfg(
+        'qwen4-priv',
+        f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+        6,
+    )
+    secret = 'fake-private-proxy-token-845'
+    for idx, (fake_line, expected_reason) in enumerate((
+        (
+            f'WIP AOT: Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {secret}',
+            'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=6)',
+        ),
+        (
+            f'WIP AOT: HTTPSConnectionPool proxy error: {secret}',
+            'helper diagnostic withheld',
+        ),
+    )):
+        wrapper = (
+            'case "$*" in *"wip_aot_scopes.py --config"*)\n'
+            f'  printf "%s\\n%s\\n" {shlex.quote(secret)} {shlex.quote(fake_line)} >&2\n'
+            '  exit 2;;\n'
+            'esac'
+        )
+        res = subprocess.run(
+            ['bash', '-x', str(ROOT / 'wip.sh'), '--wip-supervised', '--slot', f'priv-{idx}',
+             '--role', 'both', '--config', str(cfg_priv), '--dry-run'],
+            env=_make_wip_sh_stub_env(tmp_path / f'priv-{idx}', hf_home, python_wrapper=wrapper),
+            capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode != 0
+        assert expected_reason in res.stderr, res.stderr
+        assert secret not in res.stderr, f'private detail leaked: {res.stderr!r}'
+
+
+def test_wip_sh_direct_1spark_and_multispark_across_families(tmp_path):
+    """Direct wip.sh --dry-run succeeds across 1/2/4-Spark Qwen4 MoE and non-Qwen families (V4.1, Ergo)."""
+    import subprocess
+
+    hf_home = tmp_path / 'hf'
+    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
+    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+
+    def run_direct(label: str, extra: str, spark_count: int, expected_substrs: tuple[str, ...]):
+        cfg = tmp_path / f'{label}.config'
+        sparks = ''.join(f'SPARK_{i}_HOST={cards.HOSTS[i]}\nSPARK_{i}_LANE_A=10.55.0.{i + 1}\n' for i in range(spark_count))
+        cfg.write_text(f'{extra}\nRTX_GPUS=1\nCOORDINATOR_GPUS=0\nSPARK_COUNT={spark_count}\n{sparks}', encoding='utf-8')
+        res = subprocess.run(
+            ['bash', str(ROOT / 'wip.sh'), '--slot', f'ok-{label}', '--role', 'both', '--config', str(cfg), '--dry-run'],
+            env=_make_wip_sh_stub_env(tmp_path / f'ok-{label}', hf_home),
+            capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode == 0, f'{label}: {res.stderr}'
+        for needle in expected_substrs:
+            assert needle in res.stdout, f'{label}: missing {needle!r} in:\n{res.stdout}'
+
+    run_direct(
+        'qwen4-fp8-1s', 'FAMILY=qwen4_moe\nMODEL_ID=Qwen/Qwen4-35B-A3B-FP8', 1,
+        ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_QWEN4_MOE_AOT=ON', 'Spark hosts (1): ostrich'),
+    )
+    run_direct(
+        'qwen4-exl3-2s', f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 2,
+        ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=2', 'Spark hosts (2): ostrich,dodo'),
+    )
+    run_direct(
+        'qwen4-exl3-4s', f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 4,
+        ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=4', 'Spark hosts (4): ostrich,dodo,emu,kiwi'),
+    )
+    run_direct(
+        'v41-4s', 'MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017', 4,
+        ('WIP AOT scopes (deepseek_v41):', 'CUTEAFD_WIP_V41_AOT=ON', 'Spark hosts (4): ostrich,dodo,emu,kiwi'),
+    )
+    run_direct(
+        'ergo-6s', 'FAMILY=ergo\nMODEL_ID=wrldsuksgo2mars/Ergo-EXL3-K4-MC', 6,
+        ('WIP AOT scopes (ergo):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=ergo:exl3=6', 'Spark hosts (6): ostrich,dodo,emu,kiwi,rhea,moa'),
+    )
