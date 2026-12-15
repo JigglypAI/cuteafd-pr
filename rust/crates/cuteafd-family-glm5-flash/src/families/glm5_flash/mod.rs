@@ -2875,6 +2875,8 @@ impl Opened {
             crate::shared::inventory::InventoryPhase::PreWeight, |id| {
                 programs.load_matching(|name| glmf_startup_program(name, split, args.resolved_decode_rows() > engine::DECODE_ROWS)
                     || core_charge.as_ref().is_some_and(|c| c.programs.iter().any(|n| n == name))
+                    // The input mix of routed experts whose gate / up inputs rotate in wide blocks.
+                    || name.starts_with(crate::shared::experts::exl3::InputMix::PROGRAM_PREFIX)
                     || native_code.contains(name)
                     || (self.native && name.starts_with("exlr8_glmf_")))?;
                 // Spark intake and the peer exchange load every registered native

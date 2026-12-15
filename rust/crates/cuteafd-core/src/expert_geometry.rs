@@ -678,6 +678,7 @@ impl ExpertGeometry {
     /// Sparks without looking up their package asks `rtx_onboard::require_input_mixes` for that program.
     const WIDE_ROUTED_INPUTS: &[(Self, &'static [usize])] = &[
         (Self::QWEN4_MOE, &[2048]),
+        (Self::GLM5_FLASH, &[4096]),
     ];
 
     /// The routed input rotations above 128 this family runs ([`Self::WIDE_ROUTED_INPUTS`]).

@@ -332,7 +332,10 @@ FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # asks for the programs of exactly that width. Only the input step differs, so a rotated policy shares the core and
 # the egress of its shape and names its own input, fused K8 and A8 programs. The 128 policies stay beside it.
 WIDE_INPUTS = {"qwen4moe": {"qwen4moe_qkv": 2048, "qwen4moe_gdn_z": 2048, "qwen4moe_kv_shared_gate_up": 2048,
-                            "qwen4moe_index_qk": 2048, "qwen4moe_lm_head": 2048}}
+                            "qwen4moe_index_qk": 2048, "qwen4moe_lm_head": 2048},
+               "glmf": {"glmf_kda_qkv": 4096, "glmf_kda_qkv_tp2": 4096, "glmf_q_a": 4096, "glmf_kv_a": 4096,
+                        "glmf_q_b": 512, "glmf_q_b_tp2": 512, "glmf_dense_gate_up": 4096, "glmf_dense_gate_up_tp2": 4096,
+                        "glmf_shared_gate_up": 4096, "glmf_shared_gate_up_tp2": 4096, "glmf_lm_head": 4096}}
 
 
 def wide_input(name, bits, book, shared):
@@ -662,7 +665,7 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
 
     built = tuple(f for f in families if f != "ergo")
-    glmf_keys = {_key(item) for item in shapes_for(("glmf",)) if _bits(item) == 8}
+    glmf_keys = {_key(item): WIDE_INPUTS["glmf"].get(item[0]) for item in shapes_for(("glmf",)) if _bits(item) == 8}
     shared = shared_codebooks(built)
     result = []
     seen = set()
@@ -684,6 +687,11 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
                           input_dtype="bf16", output_dtype=fused_odt, live_rows=True)
             result.append((stem, "trellis_linear_fused", params,
                            partial(compile_trellis_linear_fused_aot, **params)))
+            # A geometry shared with another family is exported in that family's width too, which no GLM Flash graph runs.
+            if (rotation := wide_input(name, 8, codebook, shared)) and rotation == glmf_keys[_key(item)]:
+                wide = dict(params, rotation=rotation)
+                result.append((f"trellis_{name}_r{rotation}_{codebook}_k8_fused_live", "trellis_linear_fused", wide,
+                               partial(compile_trellis_linear_fused_aot, **wide)))
     return result
 
 

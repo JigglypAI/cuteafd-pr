@@ -136,10 +136,10 @@ CHECKPOINT_CONTEXTS = {
 }
 
 
-# Routed EXL3 experts whose gate / up inputs rotate in blocks wider than 128 (#843), as (hidden, rotation): Qwen4 MoE
-# FITQ checkpoints. Every owner of such a layer, RTX or Spark, mixes its rows once before the H128 kernels, so the mix
-# is linked wherever the expert wire programs are.
-EXL3_INPUT_MIXES = ((2048, 2048),)
+# Routed EXL3 experts whose gate / up inputs rotate in blocks wider than 128 (#843), as (hidden, rotation): the FITQ
+# checkpoints of Qwen4 MoE and GLM Flash. Every owner of such a layer, RTX or Spark, mixes its rows once before the H128
+# kernels, so the mix is linked wherever the expert wire programs are.
+EXL3_INPUT_MIXES = ((2048, 2048), (4096, 4096))
 
 
 def exl3_input_mix_programs(max_rows):

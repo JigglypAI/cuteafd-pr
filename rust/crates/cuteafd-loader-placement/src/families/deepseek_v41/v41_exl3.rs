@@ -1280,7 +1280,7 @@ mod tests {
     #[test]
     fn wide_routed_inputs_are_refused_by_family_name() {
         use cuteafd_core::ExpertGeometry as G;
-        assert_eq!(G::QWEN4_MOE.wide_routed_inputs(), [2048]);
+        assert_eq!((G::QWEN4_MOE.wide_routed_inputs(), G::GLM5_FLASH.wide_routed_inputs()), (&[2048][..], &[4096][..]));
         for (family, _) in G::FAMILIES {
             for &width in family.wide_routed_inputs() {
                 assert!(width.is_power_of_two() && width > 128 && family.hidden as usize % width == 0, "{family:?}");
@@ -1289,7 +1289,7 @@ mod tests {
         check_routed_input("m.up_proj", 2048, Some(&G::QWEN4_MOE)).unwrap();
         for (family, _) in G::FAMILIES { check_routed_input("m.up_proj", 128, Some(&family)).unwrap(); }
         check_routed_input("m.up_proj", 128, None).unwrap();
-        for (width, family, reason) in [(1024, Some(G::QWEN4_MOE), "qwen4moe run 128 and [2048]"),
+        for (width, family, reason) in [(1024, Some(G::QWEN4_MOE), "qwen4moe run 128 and [2048]"), (2048, Some(G::GLM5_FLASH), "glmf run 128 and [4096]"),
             (4096, Some(G::MIMO_V26_PRO), "mimop run 128 only"), (2048, Some(G::HY4_FLASH), "hy4f run 128 only"),
             (2048, None, "this model run 128 only")] {
             let error = check_routed_input("m.up_proj", width, family.as_ref()).unwrap_err().to_string();

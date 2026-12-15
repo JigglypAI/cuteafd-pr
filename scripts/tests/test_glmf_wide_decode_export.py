@@ -1687,9 +1687,14 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
 @pytest.mark.parametrize("families", [
     ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f"),
     ("step5", "ernie55f", "glmf", "kimik3", "glm", "muse", "ml4", "inkling2", "hy4f", "hy4"),
+    ("step5", "ernie55f", "glmf", "qwen4moe"),
 ])
-def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families):
-    """Multi-family deduplication must emit {fused_program}_live matching row_policies(families)."""
+@pytest.mark.parametrize("wide", [False, True])
+def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families, wide):
+    """Multi-family deduplication must emit {fused_program}_live matching row_policies(families). With wide FITQ
+    inputs in the pin, that includes GLM Flash's own widths and leaves out Qwen4 MoE's."""
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_dense_fitq=wide,
+        supports_dense_fitq_q4k6=wide, supports_fused_fitq=wide, supports_wide_rotation=wide))
     trellis_mod = _Compilers("b12x.integration.cuteafd.trellis_linear")
     package = sys.modules["b12x.integration.cuteafd"]
     monkeypatch.setattr(package, "trellis_linear", trellis_mod, raising=False)
@@ -1703,7 +1708,7 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         if policy.get("bits") != 8:
             continue
         key = (policy["input_features"], policy["output_features"], policy["sharded_side"], 8)
-        if key not in glmf_keys:
+        if key not in glmf_keys or policy.get("rotation") not in (None, {4096: 4096, 1536: 512}.get(key[0])):
             continue
         expected[f"{policy['fused_program']}_live"] = (
             policy["input_features"], policy["output_features"], policy["sharded_side"], policy["codebook"]
@@ -1716,6 +1721,7 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         assert thunk()[3]["live_rows"] is True
         actual[stem] = (params["input_features"], params["output_features"], params["sharded_side"], params["codebook"])
     assert actual == expected
+    assert any(params.get("rotation") for _, _, params, _ in live) == wide
     # When step5 and ernie55f precede glmf, shared geometries take their canonical stems; the
     # owner exports every selected family's codebooks (ERNIE's MUL1-only hca_o also carries the
     # MCG that GLM Flash's kda_o needs; review #2008).

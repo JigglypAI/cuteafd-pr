@@ -221,6 +221,39 @@ def _validate_trellis_entry(op: str, params: dict, geometry_fn, fused_geometry_f
         )
 
 
+def _full_live_context(live_programs, dense_families):
+    """An export of ``dense_families`` with every geometry that has dense-trellis live programs."""
+    # Activate every geometry that triggers dense-trellis live emission across CUTEAFD_LIVE_ROW_FAMILIES
+    # (glmf, glm, ml4, step5, kimik3, ernie55f, hy4, hy4f, muse, inkling2, plus all other namespaces).
+    geometries = (
+        "dense_trellis_k6",
+        "step5",
+        "step52",
+        "muse",
+        "muse2",
+        "ernie55f",
+        "inkling2",
+        "hy4",
+        "hy42",
+        "hy4f",
+        "hy4f2",
+    )
+    return live_programs.LiveExportContext(
+        geometries=geometries,
+        decode_rows=64,
+        prefill_rows=4096,
+        max_context=1 << 20,
+        context_split="off",
+        kv_caches={},
+        dense_families=dense_families,
+        glmf_wide_decode_rows=128,
+        geometry_context=lambda _name, cap: cap,
+        page_rows=64,
+        args=types.SimpleNamespace(context_split_only=False, p3c_k3_kv=False),
+        props=types.SimpleNamespace(major=12, minor=0),
+    )
+
+
 def test_pinned_sparkinfer_fused_geometry_rejects_fitq_t6(monkeypatch):
     """Sanity check: real SparkInfer ``fused_geometry`` rejects ``bits=8, codebook='fitq_t6'``."""
     _geometry, fused_geometry = _load_sparkinfer_trellis_validators(monkeypatch)
@@ -296,35 +329,7 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
         }
         assert exact_fused
 
-        # Activate every geometry that triggers dense-trellis live emission across CUTEAFD_LIVE_ROW_FAMILIES
-        # (glmf, glm, ml4, step5, kimik3, ernie55f, hy4, hy4f, muse, inkling2, plus all other namespaces).
-        geometries = (
-            "dense_trellis_k6",
-            "step5",
-            "step52",
-            "muse",
-            "muse2",
-            "ernie55f",
-            "inkling2",
-            "hy4",
-            "hy42",
-            "hy4f",
-            "hy4f2",
-        )
-        ctx = live_programs.LiveExportContext(
-            geometries=geometries,
-            decode_rows=64,
-            prefill_rows=4096,
-            max_context=1 << 20,
-            context_split="off",
-            kv_caches={},
-            dense_families=dense_families,
-            glmf_wide_decode_rows=128,
-            geometry_context=lambda _name, cap: cap,
-            page_rows=64,
-            args=types.SimpleNamespace(context_split_only=False, p3c_k3_kv=False),
-            props=types.SimpleNamespace(major=12, minor=0),
-        )
+        ctx = _full_live_context(live_programs, dense_families)
         live_programs.append_live_programs(work, live_namespaces, ctx)
 
         # 1. No duplicate (family, suffix) across the full multi-family worklist.
@@ -358,28 +363,33 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
 
 @pytest.mark.parametrize("families", [
     ("step5", "hy4", "ernie55f", "qwen4moe"),
+    ("step5", "glmf"), ("glmf", "step5"), ("kimik3", "glmf"), ("muse", "glmf"), ("glm", "glmf"),
     ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe"),
 ])
 def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(monkeypatch, families):
-    """The families share one worklist, and a family's live twins are picked from it by width and op alone. Qwen4 MoE's
-    wide inputs (exact-row graphs only) must add nothing to the twins of the families built beside it."""
+    """The families share one worklist, and a family's live twins are picked from it by width and op alone. The wide
+    inputs of Qwen4 MoE (exact-row graphs only) and GLM Flash must add nothing to the twins of the families built
+    beside them: the only wide live programs are GLM Flash's own fused K8 ones."""
     def worklist(wide):
         with _isolated_aot_env(monkeypatch, dense_fitq=True, fused_fitq=True, fitq_a8=True, wide=wide) as (aot, live):
             work = [("dense_trellis_k6", *item) for item in aot.programs(families=families, input_dtype="bf16")]
-            geometries = ("dense_trellis_k6", "step5", "step52", "muse", "muse2", "ernie55f", "inkling2", "hy4", "hy42", "hy4f", "hy4f2")
-            live.append_live_programs(work, _cmake_live_row_families(), live.LiveExportContext(
-                geometries=geometries, decode_rows=64, prefill_rows=4096, max_context=1 << 20, context_split="off",
-                kv_caches={}, dense_families=families, glmf_wide_decode_rows=128, geometry_context=lambda _name, cap: cap,
-                page_rows=64, args=types.SimpleNamespace(context_split_only=False, p3c_k3_kv=False),
-                props=types.SimpleNamespace(major=12, minor=0)))
-            return {f"{family}_{suffix}": params for family, suffix, _op, params, _ in work}
+            live.append_live_programs(work, _cmake_live_row_families(), _full_live_context(live, families))
+            # GLM Flash's own widths: a geometry it shares with Qwen4 MoE is also built in that family's width.
+            key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("rotation"))
+            own = {key(p) for p in aot.row_policies(("glmf",)) if "rotation" in p}
+            fused = {p["fused_program"] for p in aot.row_policies(families) if key(p) in own and "fused_program" in p}
+            return {f"{family}_{suffix}": params for family, suffix, _op, params, _ in work}, fused
 
-    plain, wide = worklist(False), worklist(True)
+    (plain, _), (wide, glmf_fused) = worklist(False), worklist(True)
     added = set(wide) - set(plain)
-    assert "dense_trellis_k6_trellis_input_k2048_r2048_bf16" in added
+    inputs = {(wide[name]["features"], wide[name]["rotation"]) for name in added if "trellis_input" in name}
+    assert inputs == {*([(2048, 2048)] if "qwen4moe" in families else []),
+                      *([(4096, 4096), (1536, 512)] if "glmf" in families else [])}
     assert any(name.endswith("_live") for name in plain), "the scope builds live twins"
-    assert not [name for name in added if name.endswith("_live") or wide[name].get("live_rows")]
-    assert all(wide[name].get("rotation") == 2048 for name in added)
+    live = {name for name in added if name.endswith("_live") or wide[name].get("live_rows")}
+    assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused} if "glmf" in families else set())
+    assert live or "glmf" not in families
+    assert all(wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
     assert {name: wide[name] for name in plain} == plain
 
 
@@ -473,8 +483,8 @@ def test_every_fused_k8_live_emitter_matches_row_policies_and_fused_geometry(
                 for p in policies
                 if p.get("bits") == 8
                 and "fused_program" in p
-                # Wide inputs are Qwen4 MoE's, which runs exact-row graphs only: no live twin.
-                and "rotation" not in p
+                # Only GLM Flash runs live graphs over wide inputs, in its own widths; Qwen4 MoE's graphs are exact-row.
+                and ("rotation" not in p or label == "glmf" and p["rotation"] in (4096, 512))
                 and (p["input_features"], p["output_features"], p["sharded_side"], 8) in fam_keys
             }
             actual = {}

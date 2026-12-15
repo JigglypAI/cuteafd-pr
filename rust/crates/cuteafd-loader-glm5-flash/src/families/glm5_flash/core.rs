@@ -119,7 +119,7 @@ impl CoreInventory {
                 && !leaf.contains(".experts."));
         let expected = expected(cfg);
         let projections = read_projections(checkpoint, &expected, selected,
-            |stem| split(cfg, stem).map(|split| CoreContract { wide_inputs: false, family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
+            |stem| split(cfg, stem).map(|split| CoreContract { wide_inputs: true, family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
         let mut inventory = Self { projections, native: BTreeMap::new() };
         // Stage complete native MLA/FFN groups whenever a member is BF16.
         // KDA's packed BF16 path already preserves its source precision.
@@ -1802,6 +1802,90 @@ mod tests {
             assert_eq!((control_deploy.spark_expert_world, control_deploy.spark_ranks, control_deploy.peers.len()), (2, 2, 2));
             assert_eq!((control_deploy.prefill_unit_rows, control_deploy.prefill_waves, control_deploy.prefill_span_rows),
                 (2752, 3, 8256));
+        }
+        Ok(())
+    }
+
+    /// The input rotation of a FITQ format 2 core matrix: the hidden state in one 4096-wide block, the
+    /// 1536-wide `q_b_proj` input in 512, every input the second card splits in 128.
+    fn wide_width(stem: &str) -> usize {
+        match stem.rsplit('.').next().unwrap() { "o_proj" | "down_proj" => 128, "q_b_proj" => 512, _ => 4096 }
+    }
+
+    /// `manifest` plus a policy with each FITQ geometry's wide input (and A8) programs.
+    fn with_wide_inputs(mut manifest: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let programs = manifest["programs"].as_array().unwrap().iter()
+            .map(|p| (p["name"].as_str().unwrap().to_owned(), p.clone())).collect::<BTreeMap<_, _>>();
+        let (mut policies, mut entries) = (Vec::new(), Vec::new());
+        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap() {
+            let rotation = match policy["input_features"].as_u64().unwrap() { 4096 => 4096, 1536 => 512, _ => continue };
+            if policy["sharded_side"] != 1 || !policy["codebook"].as_str().unwrap().starts_with("fitq") { continue; }
+            let mut wide = policy.clone();
+            wide["rotation"] = json!(rotation);
+            for key in ["shape", "native_input", "a8_program"] {
+                let Some(name) = policy[key].as_str() else { continue };
+                wide[key] = json!(format!("{name}_r{rotation}"));
+                if key == "shape" { continue; }
+                let mut program = programs[&format!("dense_trellis_k6_{name}")].clone();
+                program["name"] = json!(format!("dense_trellis_k6_{name}_r{rotation}"));
+                program["geometry"]["rotation"] = json!(rotation);
+                entries.push(program);
+            }
+            policies.push(wide);
+        }
+        manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap().extend(policies);
+        manifest["programs"].as_array_mut().unwrap().extend(entries);
+        manifest
+    }
+
+    /// FITQ format 2 (#843): every core matrix runs the input program of the width its signs state, on one and
+    /// two RTX, exact and INT8; nothing else of the admission moves. A kit without those programs is refused,
+    /// and so is a wide input the second card would split.
+    #[test]
+    fn dense_core_fitq_wide_inputs_admit_with_their_own_programs() -> Result<()> {
+        use super::super::core_admission::CoreCharges;
+        use cuteafd_loader_io::{formats::exl3_storage::{core_width, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION, FITQ_Q4K6}};
+        let int8 = cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8;
+        for (key, code) in [(FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+            let (cfg, flat) = fitq_checkpoint(key);
+            let rotated = |width: &dyn Fn(&str) -> usize| {
+                let (_, mut checkpoint) = fitq_checkpoint(key);
+                checkpoint.config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION);
+                for tensor in &mut checkpoint.tensors {
+                    let r = match tensor.meta.name.rsplit_once('.') {
+                        Some((stem, "suh")) => width(stem), Some((_, "svh")) => 128, _ => continue };
+                    tensor.meta.shape = vec![tensor.meta.shape[0] / r, r];
+                }
+                checkpoint
+            };
+            let (narrow, wide) = (CoreInventory::from_checkpoint(&cfg, &flat)?,
+                CoreInventory::from_checkpoint(&cfg, &rotated(&wide_width))?);
+            assert!(narrow.projections.values().all(|p| p.rotation == 128));
+            assert!(wide.projections.iter().all(|(stem, p)| p.rotation == wide_width(stem)));
+            let kit = with_a8(codebook_manifest(&cfg, &narrow, core_width(key), &[code], None)?);
+            let wide_kit = with_wide_inputs(kit.clone());
+            for (ranks, policy) in [(1usize, EXACT), (1, int8), (2, EXACT), (2, int8)] {
+                let charge = |core: &CoreInventory, kit: &serde_json::Value|
+                    CoreCharges::from_package(&cfg, core, cfg.layers, ranks, None, 4096, 1, 64, None, false, policy, kit);
+                let (base, got) = (charge(&narrow, &kit)?, charge(&wide, &wide_kit)?);
+                // The wide kit changes nothing for format 1.0, and the width changes no byte.
+                assert_eq!(charge(&narrow, &wide_kit)?, base);
+                assert_eq!(got.bytes(cfg.hidden)?, base.bytes(cfg.hidden)?, "{code} {ranks} RTX");
+                let own = got.programs.iter().filter(|n| !base.programs.contains(n)).collect::<Vec<_>>();
+                assert!(own.iter().all(|n| n.ends_with("_r4096") || n.ends_with("_r512")), "{own:?}");
+                for rotation in ["_r4096", "_r512"] {
+                    assert!(own.iter().any(|n| n.contains("input_k") && n.ends_with(rotation)), "{own:?}");
+                    assert_eq!(own.iter().any(|n| n.ends_with(&format!("_a8{rotation}"))), policy == int8, "{own:?}");
+                }
+                let error = format!("{:#}", charge(&wide, &kit).unwrap_err());
+                assert!(error.contains("input rotation"), "{error}");
+            }
+            let split = CoreInventory::from_checkpoint(&cfg, &rotated(&|stem|
+                if stem.ends_with("down_proj") { 1024 } else { wide_width(stem) }))?;
+            let error = format!("{:#}", CoreCharges::from_package(&cfg, &split, cfg.layers, 2, None, 4096, 1, 64, None, false,
+                EXACT, &wide_kit).unwrap_err());
+            assert!(error.contains("would cut its 1024-wide rotation blocks"), "{error}");
         }
         Ok(())
     }

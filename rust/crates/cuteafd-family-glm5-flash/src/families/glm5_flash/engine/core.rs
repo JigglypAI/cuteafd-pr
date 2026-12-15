@@ -6,9 +6,10 @@ use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, Bf
 use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
 use std::collections::BTreeMap;
 
-type Key = (usize, usize, usize, &'static str, usize);
+/// Input and output features, sharded side, codebook, width, input rotation.
+type Key = (usize, usize, usize, &'static str, usize, usize);
 fn key(w: &CoreWeights<'_>) -> Key {
-    (w.shape[1], w.shape[0], if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.width())
+    (w.shape[1], w.shape[0], if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.width(), w.rotation)
 }
 fn rows(value: Scalar) -> Result<usize> {
     match value { Scalar::I32(n) if n > 0 => Ok(n as usize), _ => anyhow::bail!("Flash K6 positive row count") }
@@ -67,7 +68,7 @@ impl<'a> Rank<'a> {
         for weights in layers.iter().flat_map(|l| l.core.values()) {
             let k = key(weights);
             if projections.contains_key(&k) { continue; }
-            let mut p = Projection::load_geometry_bits(engine.programs, k.0, k.1, k.2, k.4, k.3,
+            let mut p = Projection::load_rotated(engine.programs, k.0, k.1, k.2, k.4, k.3, k.5,
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
             // FITQ_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
@@ -146,7 +147,7 @@ impl<'a> Rank<'a> {
     pub(super) fn projections_thresholds(&self, max_rows: usize) -> Result<Vec<ProjectionThreshold>> {
         use cuteafd_ffi::dense_trellis::TrellisRoute;
         let mut out = Vec::new();
-        for (&(_, _, side, _, _), projection) in &self.projections {
+        for (&(_, _, side, ..), projection) in &self.projections {
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
             for edge in projection.program.decode_route_thresholds(route, max_rows)? {
                 out.push(ProjectionThreshold { name: "dense_trellis", skinny_rows: edge });
