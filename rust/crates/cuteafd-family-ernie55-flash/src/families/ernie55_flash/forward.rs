@@ -1282,7 +1282,7 @@ pub(super) enum ExchangeStep {
 }
 
 impl ExchangeStep {
-    pub(super) fn row_bytes(self) -> usize {
+    pub(super) const fn row_bytes(self) -> usize {
         match self {
             Self::PushHalf => 4096 * 4,
             Self::PushSum => 4096 * 2,
@@ -1297,18 +1297,13 @@ pub(super) fn sum_off_home(kind: cuteafd_transport::ExpertV2SourceKind, spark_la
     (kind == cuteafd_transport::ExpertV2SourceKind::Prefill && spark_layer).then_some(0)
 }
 
-/// Both ranks' steps in queue order. `None`: two-way FP32 exchange.
-/// `Some(home)`: `home` pushes FP32, `1 - home` adds in rank order `(0, 1)` + egresses to BF16
+/// Both ranks' steps in queue order for an off-home exchange (`#842`):
+/// `home` pushes its FP32 half, `1 - home` adds in rank order `(0, 1)` + egresses to BF16
 /// and pushes the BF16 sum (half the bytes) back to `home`.
-pub(super) fn exchange_steps(off_home: Option<usize>) -> [(usize, ExchangeStep); 6] {
+pub(super) const fn exchange_steps(home: usize) -> [(usize, ExchangeStep); 6] {
     use ExchangeStep::{PushHalf, PushSum, Sum, TakeSum, Wait};
-    match off_home {
-        None => [(0, PushHalf), (1, PushHalf), (0, Wait), (0, Sum), (1, Wait), (1, Sum)],
-        Some(home) => {
-            let other = 1 - home;
-            [(home, PushHalf), (other, Wait), (other, Sum), (other, PushSum), (home, Wait), (home, TakeSum)]
-        }
-    }
+    let other = 1 - home;
+    [(home, PushHalf), (other, Wait), (other, Sum), (other, PushSum), (home, Wait), (home, TakeSum)]
 }
 
 /// Full-precision TP2 meet for HCA VHA z, K-split linear cores, or routed
@@ -1427,16 +1422,22 @@ impl<'a> F32Meet<'a> {
         let count = rows.checked_mul(4096).ok_or_else(|| anyhow::anyhow!("ERNIE off-home meet extent"))?;
         let f32_bytes = Self::bytes(exchange, home, count, &[ranks[home].b(partial_name)?])?;
         Self::bytes(exchange, other, count, &[ranks[other].b(partial_name)?, ranks[other].b(sum_name)?])?;
-        let bf16_bytes = count.checked_mul(2).ok_or_else(|| anyhow::anyhow!("ERNIE off-home BF16 extent"))?;
+        let bf16_bytes = rows
+            .checked_mul(ExchangeStep::PushSum.row_bytes())
+            .ok_or_else(|| anyhow::anyhow!("ERNIE off-home BF16 extent"))?;
+        ensure!(
+            f32_bytes == rows.checked_mul(ExchangeStep::PushHalf.row_bytes()).unwrap_or(0),
+            "ERNIE off-home FP32 extent"
+        );
         for rank in 0..2 {
             let out = ranks[rank].b(out_name)?;
             ensure!(out.device_id == exchange.device(rank) && out.bytes >= bf16_bytes && !out.ptr.is_null(),
                 "ERNIE off-home BF16 destination view");
         }
-        for (rank, step) in exchange_steps(Some(home)) {
+        for (rank, step) in exchange_steps(home) {
             match step {
                 ExchangeStep::PushHalf => {
-                    exchange.push(rank, slot, ranks[rank].b(partial_name)?.ptr, f32_bytes)?;
+                    exchange.push(rank, slot, ranks[rank].b(partial_name)?.ptr, rows * step.row_bytes())?;
                 }
                 ExchangeStep::Wait => exchange.wait(rank, slot)?,
                 ExchangeStep::Sum => {
@@ -1458,7 +1459,7 @@ impl<'a> F32Meet<'a> {
                     }
                 }
                 ExchangeStep::PushSum => {
-                    exchange.push(rank, slot, ranks[rank].b(out_name)?.ptr, bf16_bytes)?;
+                    exchange.push(rank, slot, ranks[rank].b(out_name)?.ptr, rows * step.row_bytes())?;
                 }
                 ExchangeStep::TakeSum => {
                     let remote = Buffer {
@@ -1684,36 +1685,135 @@ mod tests {
 
     #[test]
     fn ernie_prefill_spark_layers_send_no_f32_half_into_spark_home() {
-        use super::{exchange_steps, sum_off_home, ExchangeStep};
+        use super::{exchange_steps, sum_off_home};
         use cuteafd_transport::ExpertV2SourceKind;
 
-        let into = |card: usize, kind, spark_layer| -> Vec<usize> {
-            exchange_steps(sum_off_home(kind, spark_layer))
+        assert_eq!(sum_off_home(ExpertV2SourceKind::Prefill, true), Some(0));
+        for (kind, spark_layer) in [
+            (ExpertV2SourceKind::Prefill, false),
+            (ExpertV2SourceKind::Decode, true),
+            (ExpertV2SourceKind::Decode, false),
+        ] {
+            assert_eq!(sum_off_home(kind, spark_layer), None);
+        }
+
+        let into = |home: usize, card: usize| -> Vec<usize> {
+            exchange_steps(home)
                 .iter()
                 .filter(|(from, _)| *from != card)
                 .map(|(_, step)| step.row_bytes())
                 .filter(|&bytes| bytes > 0)
                 .collect()
         };
-        assert_eq!(into(0, ExpertV2SourceKind::Prefill, true), [4096 * 2]);
-        assert_eq!(into(1, ExpertV2SourceKind::Prefill, true), [4096 * 4]);
-        for (kind, spark_layer) in [
-            (ExpertV2SourceKind::Prefill, false),
-            (ExpertV2SourceKind::Decode, true),
-            (ExpertV2SourceKind::Decode, false),
-        ] {
-            for card in [0, 1] {
-                assert_eq!(into(card, kind, spark_layer), [4096 * 4]);
+        for home in [0, 1] {
+            assert_eq!(into(home, home), [4096 * 2]);
+            assert_eq!(into(home, 1 - home), [4096 * 4]);
+        }
+    }
+
+    #[test]
+    fn sum_off_home_matches_two_way_bits_for_both_homes_and_every_interleaving() {
+        use super::{exchange_steps, ExchangeStep};
+
+        // IEEE round-to-nearest-even F32 -> BF16 narrowing (preserving signed zero/NaN payload).
+        fn narrow_bf16(value: f32) -> u16 {
+            let bits = value.to_bits();
+            if bits & 0x7fff_ffff > 0x7f80_0000 {
+                return ((bits >> 16) | 0x0040) as u16;
             }
-            assert_eq!(exchange_steps(sum_off_home(kind, spark_layer)), exchange_steps(None));
+            let lsb = (bits >> 16) & 1;
+            let rounded = bits.wrapping_add(0x7fff + lsb);
+            (rounded >> 16) as u16
+        }
+        fn egress_scale(col: usize) -> f32 {
+            // Non-trivial signed scales in [1.0, 2.0) matching FP16 svh output scaling.
+            let mag = 1.0 + ((col * 37) % 1024) as f32 / 1024.0;
+            if (col * 5) & 1 == 1 { -mag } else { mag }
+        }
+        fn egress_bf16(col: usize, sum_f32: f32) -> u16 {
+            narrow_bf16(sum_f32 * egress_scale(col))
+        }
+        // Two-way reference (`F32Meet::sum` + `egress`): each rank adds in rank order `(0, 1)`
+        // and runs egress/narrow independently.
+        fn two_way(h0: &[f32], h1: &[f32], cols: usize) -> [Vec<u16>; 2] {
+            let mut out = [vec![0u16; h0.len()], vec![0u16; h0.len()]];
+            for rank in 0..2 {
+                for (at, (&a, &b)) in h0.iter().zip(h1).enumerate() {
+                    let (own, remote) = if rank == 0 { (a, b) } else { (b, a) };
+                    let (lhs, rhs) = if rank == 0 { (own, remote) } else { (remote, own) };
+                    out[rank][at] = egress_bf16(at % cols, lhs + rhs);
+                }
+            }
+            out
         }
 
-        // Exhaustive stream-interleaving check: consecutive off-home exchanges on one slot
-        // produce bit-identical narrowed sums on both cards across full, odd, and short waves.
-        fn narrow(value: f32) -> u32 {
-            let bits = value.to_bits();
-            (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+        // Part 1: Deterministic edge-case & multi-row tail bit-equality against two-way for
+        // both `home = 0` and `home = 1` (covers signed zeros, subnormals, BF16 half-way ties
+        // on even/odd mantissas, negative/positive values, and full/odd/1-row shapes).
+        let edge_pairs: [(f32, f32); 12] = [
+            (0.0, -0.0),
+            (-0.0, 0.0),
+            (-0.0, -0.0),
+            (1.0, -1.0),
+            (f32::from_bits(0x3f80_8000), 0.0),           // exact tie -> even mantissa
+            (f32::from_bits(0x3f81_8000), 0.0),           // exact tie -> odd mantissa
+            (f32::from_bits(0x0000_0001), f32::from_bits(0x0000_0002)), // subnormals
+            (1e-30, -1e-30),
+            (1234.5, -0.000_122_070_31),
+            (-65504.0, 0.25),
+            (3.141_592_7, -2.718_281_7),
+            (f32::from_bits(0xbf81_8000), f32::from_bits(0x3f00_0000)),
+        ];
+        const COLS: usize = 8;
+        for rows in [1usize, 2, 3, 7, 17] {
+            let n = rows * COLS;
+            let mut h0 = Vec::with_capacity(n);
+            let mut h1 = Vec::with_capacity(n);
+            for at in 0..n {
+                if at < edge_pairs.len() {
+                    h0.push(edge_pairs[at].0);
+                    h1.push(edge_pairs[at].1);
+                } else {
+                    let a = ((at * 7919 + 1) as f32 * 0.618_034).fract() * 5.0 - 2.5;
+                    let b = ((at * 104_729 + 3) as f32 * 0.414_213).fract() * 5.0 - 2.5;
+                    h0.push(a);
+                    h1.push(b);
+                }
+            }
+            let want = two_way(&h0, &h1, COLS);
+            assert_eq!(want[0], want[1], "{rows} rows: two-way cards differ");
+            assert!(want[0].iter().any(|&b| b != 0 && b != 0x8000), "{rows} rows: trivial sum");
+            for home in [0usize, 1] {
+                let mut recv_f32 = [vec![0u32; n], vec![0u32; n]];
+                let mut recv_bf16 = [vec![0u16; n], vec![0u16; n]];
+                let mut got = [vec![0u16; n], vec![0u16; n]];
+                let halves = [&h0, &h1];
+                for (rank, step) in exchange_steps(home) {
+                    match step {
+                        ExchangeStep::PushHalf => {
+                            recv_f32[1 - rank] = halves[rank].iter().map(|v| v.to_bits()).collect();
+                        }
+                        ExchangeStep::Wait => {}
+                        ExchangeStep::Sum => {
+                            for at in 0..n {
+                                let own = halves[rank][at];
+                                let remote = f32::from_bits(recv_f32[rank][at]);
+                                let (a, b) = if rank == 0 { (own, remote) } else { (remote, own) };
+                                got[rank][at] = egress_bf16(at % COLS, a + b);
+                            }
+                        }
+                        ExchangeStep::PushSum => recv_bf16[1 - rank] = got[rank].clone(),
+                        ExchangeStep::TakeSum => got[rank] = recv_bf16[rank].clone(),
+                    }
+                }
+                assert_eq!(got[0], want[0], "{rows} rows, home {home}, card 0");
+                assert_eq!(got[1], want[1], "{rows} rows, home {home}, card 1");
+            }
         }
+
+        // Part 2: Exhaustive stream-interleaving check across consecutive off-home exchanges on
+        // one slot for both `home = 0` and `home = 1`, verifying bit identity with two-way on
+        // both cards across full, odd, and 1-row tail waves.
         fn half(k: usize, rank: usize, at: usize) -> f32 {
             let x = (k * 7919 + rank * 104_729 + at * 31 + 1) as f32;
             (x * 0.618_034).fract() * 3.0 - 1.5 + x * 1e-5
@@ -1727,7 +1827,7 @@ mod tests {
             Copy { from_sum: bool, range: (usize, usize), last: bool },
             Wait,
             Sum(usize),
-            Take { k: usize, rows: usize },
+            Take { rows: usize },
             Use { k: usize, rows: usize },
         }
         #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1743,7 +1843,7 @@ mod tests {
             let mut streams: [Vec<Op>; 2] = Default::default();
             for (k, &(home, rows)) in exchanges.iter().enumerate() {
                 for stream in &mut streams { stream.push(Op::Produce(k)); }
-                for (rank, step) in exchange_steps(Some(home)) {
+                for (rank, step) in exchange_steps(home) {
                     let words = rows * H;
                     match step {
                         ExchangeStep::PushHalf | ExchangeStep::PushSum => {
@@ -1758,7 +1858,7 @@ mod tests {
                             streams[rank].push(Op::Use { k, rows });
                         }
                         ExchangeStep::TakeSum => {
-                            streams[rank].push(Op::Take { k, rows });
+                            streams[rank].push(Op::Take { rows });
                             streams[rank].push(Op::Use { k, rows });
                         }
                     }
@@ -1795,13 +1895,16 @@ mod tests {
                             for at in 0..rows * H {
                                 let (own, remote) = (f32::from_bits(me.half[at]), f32::from_bits(me.recv[at]));
                                 let (a, b) = if rank == 0 { (own, remote) } else { (remote, own) };
-                                me.sum[at] = narrow(a + b);
+                                me.sum[at] = u32::from(egress_bf16(at % H, a + b));
                             }
                         }
-                        Op::Take { rows, .. } => me.sum[..rows * H].copy_from_slice(&me.recv[..rows * H]),
+                        Op::Take { rows } => me.sum[..rows * H].copy_from_slice(&me.recv[..rows * H]),
                         Op::Use { k, rows } => {
+                            let h0: Vec<f32> = (0..rows * H).map(|at| half(k, 0, at)).collect();
+                            let h1: Vec<f32> = (0..rows * H).map(|at| half(k, 1, at)).collect();
+                            let expected = two_way(&h0, &h1, H);
                             for at in 0..rows * H {
-                                let want = narrow(half(k, 0, at) + half(k, 1, at));
+                                let want = u32::from(expected[rank][at]);
                                 if me.sum[at] != want {
                                     return Err(format!("exchange {k} card {rank} at {at}: {:#x} != {want:#x}", me.sum[at]));
                                 }
@@ -1817,7 +1920,14 @@ mod tests {
             }
             Ok(seen.len())
         };
+        // Same-home consecutive exchanges on one slot are race-free without a fence for both
+        // `home = 0` and `home = 1` across full, odd, and 1-row tail waves.
         assert!(check(&[(0, 3), (0, 3), (0, 2), (0, 1)]).unwrap() > 4);
         assert!(check(&[(0, 1), (0, 3), (0, 1), (0, 2)]).unwrap() > 4);
+        assert!(check(&[(1, 3), (1, 3), (1, 2), (1, 1)]).unwrap() > 4);
+        assert!(check(&[(1, 1), (1, 3), (1, 1), (1, 2)]).unwrap() > 4);
+        // Non-vacuity: flipping `home` mid-slot without a fence lets the new home overwrite
+        // the old home's receive slot before `TakeSum` finishes, and the checker catches it.
+        assert!(check(&[(0, 1), (1, 3)]).is_err());
     }
 }

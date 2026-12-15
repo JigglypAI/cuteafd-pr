@@ -70,18 +70,54 @@ pub(super) struct Shape {
     pub ranks: [&'static [Op]; 2],
 }
 
+use super::super::forward::{ExchangeStep, exchange_steps};
+
+/// Derive one rank's receive-slot operations directly from production `forward::exchange_steps`
+/// so reordering `exchange_steps` updates the ledger and race-check model in lockstep (`#842`).
+const fn off_home_rank_ops(home: usize, target_rank: usize, slot: usize) -> [Op; 3] {
+    let steps = exchange_steps(home);
+    let mut out = [Wait(slot); 3];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < steps.len() {
+        let (rank, step) = steps[i];
+        if rank == target_rank {
+            out[count] = match step {
+                ExchangeStep::PushHalf | ExchangeStep::PushSum => Push(slot),
+                ExchangeStep::Wait => Wait(slot),
+                ExchangeStep::Sum | ExchangeStep::TakeSum => Read(slot),
+            };
+            count += 1;
+        }
+        i += 1;
+    }
+    assert!(count == 3, "off-home exchange must emit 3 ops per rank");
+    out
+}
+
 const BEGIN_OPS: &[Op] = &[Push(BEGIN_SLOT), Wait(BEGIN_SLOT), Read(BEGIN_SLOT)];
 const HCA_OPS: &[Op] = &[
     Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
     Push(ATTENTION_SLOTS[1]), Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]),
 ];
-const HCA_OFF_HOME_LEAD_OPS: &[Op] = &[
-    Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
-    Push(ATTENTION_SLOTS[1]), Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]),
-];
+const HCA_OFF_HOME_LEAD_TAIL: [Op; 3] = off_home_rank_ops(0, 0, ATTENTION_SLOTS[1]);
+const HCA_OFF_HOME_PEER_TAIL: [Op; 3] = off_home_rank_ops(0, 1, ATTENTION_SLOTS[1]);
+const _: () = {
+    // Rank 0's off-home HCA output exchange matches `HCA_OPS[3..6]` so `Shape::HCA_OFF_HOME`
+    // reuses `HCA_OPS` directly without duplicating the slice.
+    let mut i = 0usize;
+    while i < 3 {
+        let matches = match (HCA_OPS[3 + i], HCA_OFF_HOME_LEAD_TAIL[i]) {
+            (Push(a), Push(b)) | (Wait(a), Wait(b)) | (Read(a), Read(b)) => a == b,
+            _ => false,
+        };
+        assert!(matches, "HCA_OPS tail diverged from off_home_rank_ops(0, 0, OUTPUT)");
+        i += 1;
+    }
+};
 const HCA_OFF_HOME_PEER_OPS: &[Op] = &[
     Push(ATTENTION_SLOTS[0]), Wait(ATTENTION_SLOTS[0]), Read(ATTENTION_SLOTS[0]),
-    Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1]), Push(ATTENTION_SLOTS[1]),
+    HCA_OFF_HOME_PEER_TAIL[0], HCA_OFF_HOME_PEER_TAIL[1], HCA_OFF_HOME_PEER_TAIL[2],
 ];
 const MLA_OWNER_OPS: &[Op] = &[Push(ATTENTION_SLOTS[1])];
 const MLA_PEER_OPS: &[Op] = &[Wait(ATTENTION_SLOTS[1]), Read(ATTENTION_SLOTS[1])];
@@ -92,12 +128,8 @@ const ROUTED_OPS: &[Op] = &[
 ];
 
 const REMOTE_ROUTE_OPS: &[Op] = &[Push(ROUTED_SLOTS[0]), Wait(ROUTED_SLOTS[0]), Read(ROUTED_SLOTS[0])];
-const REMOTE_ROUTE_OFF_HOME_LEAD_OPS: &[Op] = &[
-    Push(REMOTE_ROUTE_OFF_HOME_SLOT), Wait(REMOTE_ROUTE_OFF_HOME_SLOT), Read(REMOTE_ROUTE_OFF_HOME_SLOT),
-];
-const REMOTE_ROUTE_OFF_HOME_PEER_OPS: &[Op] = &[
-    Wait(REMOTE_ROUTE_OFF_HOME_SLOT), Read(REMOTE_ROUTE_OFF_HOME_SLOT), Push(REMOTE_ROUTE_OFF_HOME_SLOT),
-];
+const REMOTE_ROUTE_OFF_HOME_LEAD_OPS: [Op; 3] = off_home_rank_ops(0, 0, REMOTE_ROUTE_OFF_HOME_SLOT);
+const REMOTE_ROUTE_OFF_HOME_PEER_OPS: [Op; 3] = off_home_rank_ops(0, 1, REMOTE_ROUTE_OFF_HOME_SLOT);
 const REMOTE_LEAD_OPS: &[Op] = &[Push(ROUTED_SLOTS[1])];
 const REMOTE_PEER_OPS: &[Op] = &[Wait(ROUTED_SLOTS[1]), Read(ROUTED_SLOTS[1])];
 
@@ -108,7 +140,7 @@ impl Shape {
     pub const HCA: Self = Self { ranks: [HCA_OPS; 2] };
     /// `ordinary_attention` on an HCA Spark layer in prefill (`#842`): two-way F32 VHA meet,
     /// then off-home `o_proj` addition on rank 1 returning one BF16 delta to rank 0.
-    pub const HCA_OFF_HOME: Self = Self { ranks: [HCA_OFF_HOME_LEAD_OPS, HCA_OFF_HOME_PEER_OPS] };
+    pub const HCA_OFF_HOME: Self = Self { ranks: [HCA_OPS, HCA_OFF_HOME_PEER_OPS] };
     /// `ordinary_local_ffn` on the pair.
     pub const DENSE: Self = Self { ranks: [DENSE_OPS; 2] };
     /// `ordinary_resident_pair_ffn`: shared meet, then latent meet.
@@ -119,7 +151,7 @@ impl Shape {
     /// Off-home prefill shared-expert meet on Spark layers (`#842`): rank 0 pushes its FP32
     /// half on OUTPUT, rank 1 adds and egresses to BF16, and returns the BF16 sum to rank 0.
     pub const REMOTE_ROUTE_OFF_HOME: Self = Self {
-        ranks: [REMOTE_ROUTE_OFF_HOME_LEAD_OPS, REMOTE_ROUTE_OFF_HOME_PEER_OPS],
+        ranks: [&REMOTE_ROUTE_OFF_HOME_LEAD_OPS, &REMOTE_ROUTE_OFF_HOME_PEER_OPS],
     };
     pub const REMOTE_LAND: Self = Self { ranks: [REMOTE_LEAD_OPS, REMOTE_PEER_OPS] };
 
@@ -428,8 +460,10 @@ mod tests {
         Ok(())
     }
 
+    /// Two-way Spark sections (decode and `execute_inner` packed-decode fallback) keep every
+    /// receive plane ordered across mixed resident + Spark schedules.
     #[test]
-    fn mixed_pair_prefill_and_decode_receive_planes_are_ordered() -> Result<()> {
+    fn mixed_pair_two_way_fallback_and_decode_receive_planes_are_ordered() -> Result<()> {
         let cfg = cfg()?;
         for resident in [0, 7, 19, 42] {
             let routes = (0..cfg.layers).map(|layer| if layer <= resident {
@@ -579,6 +613,34 @@ mod tests {
             &["let [shared_slot, latent_slot] = slots;", "meet.publish(peer, shared_slot,", "enqueue_resident_pair(",
               "meet.land(peer, rank, shared_slot,", "meet.publish(peer, latent_slot,", "shared_experts.w2",
               "meet.land(peer, rank, latent_slot,", "r.land(layer, rows)?"]);
+        // Off-home shapes are derived directly from production `forward::exchange_steps(0)`,
+        // and `sum_egress_off_home` drives `exchange_steps(home)` in that exact order.
+        let derived = |slot: usize| -> [Vec<Op>; 2] {
+            let mut per_rank = [Vec::new(), Vec::new()];
+            for (rank, step) in exchange_steps(0) {
+                per_rank[rank].push(match step {
+                    ExchangeStep::PushHalf | ExchangeStep::PushSum => Push(slot),
+                    ExchangeStep::Wait => Wait(slot),
+                    ExchangeStep::Sum | ExchangeStep::TakeSum => Read(slot),
+                });
+            }
+            per_rank
+        };
+        let hca_tail = derived(ATTENTION_SLOTS[1]);
+        assert_eq!(Shape::HCA_OFF_HOME.ranks[0], HCA_OPS);
+        assert_eq!(&Shape::HCA_OFF_HOME.ranks[0][3..], hca_tail[0].as_slice());
+        assert_eq!(&Shape::HCA_OFF_HOME.ranks[1][3..], hca_tail[1].as_slice());
+        let remote_ops = derived(REMOTE_ROUTE_OFF_HOME_SLOT);
+        assert_eq!(Shape::REMOTE_ROUTE_OFF_HOME.ranks[0], remote_ops[0].as_slice());
+        assert_eq!(Shape::REMOTE_ROUTE_OFF_HOME.ranks[1], remote_ops[1].as_slice());
+        in_order(body(forward, "pub(super) unsafe fn sum_egress_off_home("), &[
+            "for (rank, step) in exchange_steps(home)",
+            "ExchangeStep::PushHalf =>", "exchange.push(rank, slot,",
+            "ExchangeStep::Wait => exchange.wait(rank, slot)?",
+            "ExchangeStep::Sum =>", "exchange.recv(rank, slot)?", "self.adds[rank].launch(", "weights.egress(",
+            "ExchangeStep::PushSum =>", "exchange.push(rank, slot,",
+            "ExchangeStep::TakeSum =>", "exchange.recv(rank, slot)?", "copy_d2d_async(",
+        ]);
         // A meet queues both pushes before either rank waits, then reads.
         in_order(body(forward, "pub unsafe fn sum("), &["self.publish(exchange, slot, count, local)?",
             "self.land(exchange, rank, slot,"]);
