@@ -4686,7 +4686,11 @@ fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
             let io = working.rank_io(device.index as usize, geometry, 4096, checkpoint.spark_input_is_bf16(),
                 placement::SparkRingGeometry { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20,
                     alignment: 4096, endpoints: 1 }).unwrap();
-            for (group, bytes) in [("expert intake", io.intake), ("host expert exchange", io.host_exchange),
+            // The FP8 execution buffers already cover intake on every active rank.
+            assert!(io.intake > 0);
+            assert!(device.items.iter().all(|item| item.group != "expert intake"));
+            assert_eq!(device.items.iter().filter(|item| item.group == "execution owners").count(), 1);
+            for (group, bytes) in [("host expert exchange", io.host_exchange),
                 ("expert row indices", io.row_indices), ("endpoint response prefixes", io.endpoint_staging),
                 ("rdma rings", io.mapped_rings)] {
                 let item = device.items.iter().find(|item| item.group == group).unwrap();
