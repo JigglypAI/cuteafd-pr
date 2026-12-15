@@ -41,16 +41,17 @@ pub const DEFAULT_RELEASE_BARRIER_TIMEOUT: Duration =
 /// Hard ceiling on configurable release-barrier deadlines so callers cannot disable the bound.
 pub const MAX_RELEASE_BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Active spin window after the most recent CQE or paced refill before `wait()` yields to
-/// `std::thread::sleep`, eliminating ~50–70 us Linux timer-slack gaps between paced READ waves
-/// while avoiding CPU burn if a transfer stalls.
+/// Short active-poll window after recent progress in [`RemoteArenaCopyEngine::wait`] before
+/// falling back to `std::thread::sleep` (not varied independently in the #835 sweep; avoids
+/// Linux timer-slack gaps between paced READ waves without spinning indefinitely on a stall).
 const WAIT_ACTIVE_SPIN_NS: u64 = 250_000;
 
 /// Completion-driven RDMA_READ pacing policy for [`RemoteArenaCopyEngine`].
 ///
-/// Bounds both total RDMA_READ bytes outstanding across all Spark ranks and the number of
-/// Spark ranks concurrently returning READ completions so multi-Spark fan-in cannot overrun
-/// coordinator RX buffers and trigger PFC / RoCE adaptive-retransmit stalls (#835).
+/// Caps concurrent Spark reading ranks, total outstanding RDMA_READ bytes, and per-WR slice size
+/// (while serializing destination GPUs one `device_id` at a time) so multi-Spark fan-in does not
+/// overrun coordinator RX buffers on an otherwise idle port and trigger PFC / RoCE
+/// adaptive-retransmit stalls (#835).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadPacingConfig {
     /// Maximum total RDMA_READ bytes outstanding across all Spark ranks simultaneously.
@@ -62,18 +63,26 @@ pub struct ReadPacingConfig {
     pub max_read_chunk_bytes: usize,
 }
 
-/// Default completion-driven RDMA_READ pacing policy (derived from live `1x6` & `2x6` sweeps #835):
-/// - `max_concurrent_read_ranks = 3`: caps concurrent 100 GbE Spark fan-in to 300 GbE (< 400 GbE
-///   coordinator port and below GPUDirect RX PFC watermark; 4 ranks already triggered 1,306 pause
-///   frames and 85 ms stalls, while 2 ranks capped throughput at 21.8 GB/s).
-/// - `max_inflight_read_bytes = 4 MiB`: ~6-10x BDP across 3 active ranks, sustaining 28.9-29.4 GB/s
-///   median on both GPU 0 and GPU 1 with tightest tail latency (p95 ~1.0 ms, 0 pauses, 0 retransmits).
-/// - `max_read_chunk_bytes = 512 KiB`: splits coalesced 2 MiB stripes into 128-MTU WRs so all
-///   4 QPs per rank stay fed and CQE refills fire smoothly every ~40 us.
-/// - Single destination GPU at a time: multi-GPU restores drain one target `device_id` before
-///   starting the next so `mlx5_0` never interleaves cross-root-complex GPUDirect P2P writes to
-///   two GPUs simultaneously (which dropped safe `2x6` drain rate below 300 GbE and triggered
-///   73-141 ms stalls even on 7 MiB restores).
+/// Default completion-driven RDMA_READ pacing policy (measured on `raptor` 400 GbE coordinator
+/// with 100 GbE Sparks in #835):
+/// - `max_concurrent_read_ranks = 3`: caps concurrent 100 GbE Spark fan-in to 300 GbE, staying
+///   below `raptor`'s 400 GbE pause watermark **on an otherwise idle port** (concurrent
+///   shared-port or active-decode traffic is unmeasured and tracked in #852; `1x4` and `2x4` are
+///   unmeasured, and `3` is tuned for a 400 GbE coordinator with 100 GbE Sparks). In the live
+///   `1x6` sweep, 3 ranks at 4, 6, and 8 MiB all produced 0 pauses and 0 stalls, whereas 4 and 6
+///   ranks at 6 MiB stalled (`r4-b6m`: 1,306 pauses, 85 ms max; `r6-b6m`: 1,826 pauses, 130 ms
+///   max) and 2 ranks capped throughput at 21.8 GB/s; only the rank bound was shown to separate
+///   clean from stalled runs.
+/// - `max_inflight_read_bytes = 4 MiB`: lowest tested in-flight read byte cap at 3 ranks (4, 6,
+///   and 8 MiB all achieved 0 pauses/0 stalls and 28.4–29.7 GB/s median on an idle port, with
+///   4 MiB showing the tightest p95 in the `1x6` sweep).
+/// - `max_read_chunk_bytes = 512 KiB`: splits coalesced 2 MiB stripes into finer WRs for
+///   CQE-driven refill (not varied independently in the sweep).
+/// - Single destination GPU at a time: multi-GPU restores drain one target `device_id` to 0
+///   outstanding READ bytes before activating the next so `mlx5_0` does not interleave
+///   cross-root-complex GPUDirect P2P writes to two GPUs simultaneously (measured on `2x6`, where
+///   concurrent dual-GPU reads stalled 20/20 even at 3 ranks / 4 MiB, whereas per-GPU serialized
+///   reads ran at 28.6 GB/s median with 0 pauses and 0 stalls on an idle port).
 pub const DEFAULT_READ_PACING: ReadPacingConfig = ReadPacingConfig {
     max_inflight_read_bytes: 4 * 1024 * 1024,
     max_concurrent_read_ranks: 3,
@@ -1303,13 +1312,13 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
                 return Ok(true);
             }
             let now = self.now_ns();
-            if made_progress {
-                last_progress_ns = now;
-                continue;
-            }
             let remaining = deadline.saturating_sub(now);
             if remaining == 0 {
                 return Ok(false);
+            }
+            if made_progress {
+                last_progress_ns = now;
+                continue;
             }
             if now.saturating_sub(last_progress_ns) < WAIT_ACTIVE_SPIN_NS || remaining <= 50_000 {
                 std::hint::spin_loop();
@@ -2917,6 +2926,464 @@ pub mod tests {
         assert_eq!(shared.read(0, 0, unit), expected_gpu0[..unit]);
         assert_eq!(shared.read(2, 0, unit), expected_gpu1[..unit]);
         assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_error_completion_with_queued_ops_clears_queues_and_never_posts_after_failure()
+        -> Result<()>
+    {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let payload_len = 12 << 20;
+        let owner = Rc::new(Allocation::dmabuf_exportable(
+            device,
+            payload_len,
+            crate::shared::memory::TEST,
+        )?);
+        let ptr = owner.buffer.ptr as u64;
+        let weak = Rc::downgrade(&owner);
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(ptr, payload_len, 0, false)],
+            vec![Rc::clone(&owner)],
+            None,
+        )?;
+        drop(owner);
+
+        copy.set_read_pacing(ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        })?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let pattern: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(23) ^ 0x6b) as u8)
+            .collect();
+        shared.write(0, 0, &pattern);
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: ptr,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        // Manual completion + MidChainError on rank 1 so wave 1 posts normally across ranks 0..2
+        // while ranks 3..5 stay queued, and rank 1 emits an error CQE on the next poll.
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        let rank1_qps = copy.rank_engine(1).backend().num_qps();
+        for qp_idx in 0..rank1_qps {
+            copy.rank_engine_mut(1)
+                .backend_mut()
+                .push_fault(MockFault::MidChainError {
+                    qp_idx,
+                    fail_index: 0,
+                    status: 12,
+                    garbage_opcode: 0xdead_beef,
+                });
+        }
+        shared.write(0, 0, &vec![0u8; payload_len]);
+
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: ptr,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        assert_eq!(copy.active_read_ranks(), 3);
+        assert!(copy.queued_read_ops_len() > 0);
+
+        let read_posts = |c: &RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>| -> Vec<usize> {
+            (0..6)
+                .map(|r| {
+                    c.rank_engine(r)
+                        .backend()
+                        .posted_local_regions
+                        .iter()
+                        .filter(|&&(op, _)| op == RemoteArenaOpcode::Read)
+                        .count()
+                })
+                .collect()
+        };
+        let posts_before = read_posts(&copy);
+        assert!(posts_before[0..3].iter().all(|&n| n > 0));
+        assert_eq!(
+            &posts_before[3..6],
+            &[0, 0, 0],
+            "ranks 3..5 must remain strictly queued before poll"
+        );
+
+        // Retire success CQEs on rank 0 BEFORE rank 1's error CQE in the same `poll_all_ranks`
+        // pass to verify error handling aborts BEFORE `pump_paced_reads()` can refill anything.
+        let rank0_qps = copy.rank_engine(0).backend().num_qps();
+        for qp in 0..rank0_qps {
+            copy.rank_engine_mut(0).backend_mut().complete_qp(qp, false);
+        }
+
+        assert!(
+            copy.completed(ev).is_err(),
+            "error completion on rank 1 must fail closed"
+        );
+        assert!(copy.is_terminal());
+        assert!(copy.is_drain_quiescent());
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.active_read_device_id(), None);
+        assert_eq!(
+            read_posts(&copy),
+            posts_before,
+            "fail_all_ranks must never post queued READ ops after an error completion"
+        );
+        for r in 0..6 {
+            assert!(copy.rank_engine(r).is_terminal());
+            assert!(copy.rank_engine(r).backend().destroyed);
+        }
+        assert!(
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: 4096,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: 4096,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(read_posts(&copy), posts_before);
+        assert!(!failures.lock().unwrap().is_empty());
+        drop(copy);
+        assert!(
+            weak.upgrade().is_none(),
+            "quiescent drain after error completion must release device owners"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_wait_honors_budget_expiry_while_progress_arrives_and_barrier_drains()
+        -> Result<()>
+    {
+        // With `auto_execute_on_post = true`, every `poll_all_ranks()` retires a wave and refills
+        // the next (`made_progress == true`). With `budget_ns == 0`, `wait()` must check the
+        // deadline BEFORE `continue` and return `Ok(false)` after at most one poll instead of
+        // running through all remaining waves past its budget (N1).
+        let gpu_base = 0xb000_0000u64;
+        let payload_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, payload_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        copy.set_read_pacing(ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        })?;
+        let chunk = copy.allocate_chunk(payload_len)?;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(47) ^ (i >> 10) ^ 0x91) as u8)
+            .collect();
+        shared.write(0, 0, &expected);
+        copy.d2h(
+            Stream::Store,
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+        )?;
+        copy.release_barrier(Stream::Store)?;
+
+        shared.write(0, 0, &vec![0u8; payload_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange {
+                chunk: chunk.id,
+                offset: 0,
+                bytes: payload_len,
+            },
+            DeviceRange {
+                addr: gpu_base,
+                bytes: payload_len,
+            },
+        )?;
+        let ev = copy.record(Stream::Restore)?;
+        let queued_before = copy.queued_read_ops_len();
+        assert!(queued_before > 8, "expected multi-wave queued READ ops");
+
+        let done = copy.wait(ev, 0)?;
+        assert!(
+            !done,
+            "wait(ev, 0) must return Ok(false) at deadline even when poll_all_ranks made progress"
+        );
+        let queued_after_wait = copy.queued_read_ops_len();
+        assert!(
+            queued_after_wait < queued_before,
+            "first poll must still advance one paced wave (before={queued_before}, after={queued_after_wait})"
+        );
+        assert!(
+            queued_after_wait > 0,
+            "wait(ev, 0) must stop after one poll while pieces remain queued"
+        );
+
+        // Subsequent release_barrier must drain every remaining wave cleanly and restore exact data.
+        copy.release_barrier(Stream::Restore)?;
+        assert_eq!(copy.queued_read_ops_len(), 0);
+        assert_eq!(copy.outstanding_read_bytes(), 0);
+        assert!(copy.completed(ev)?);
+        assert_eq!(shared.read(0, 0, payload_len), expected);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn read_pacing_drop_with_queued_ops_drains_or_times_out_without_posting_queued_ranks()
+        -> Result<()>
+    {
+        const HANG: Duration = Duration::from_secs(30);
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let payload_len: usize = 12 << 20;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(59) ^ (i >> 9) ^ 0x4e) as u8)
+            .collect();
+        let pacing = ReadPacingConfig {
+            max_inflight_read_bytes: 1 << 20,
+            max_concurrent_read_ranks: 3,
+            max_read_chunk_bytes: 256 << 10,
+        };
+
+        // Case A: Healthy engine dropped while READ pieces remain queued drains all queued waves
+        // cleanly via Drop's release_barrier and releases device owners.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            drop(copy);
+            assert!(weak.upgrade().is_none());
+            assert!(failures.lock().unwrap().is_empty());
+            assert_eq!(shared.read(0, 0, payload_len), expected);
+        }
+
+        // Case B: Hung rank dropped while ranks 3..5 remain queued times out promptly, cascades
+        // quiescent #408 drain, releases device owners, and never posts/DMAs queued ranks 3..5.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            let started = Instant::now();
+            drop(copy);
+            assert!(started.elapsed() < HANG);
+            assert!(
+                weak.upgrade().is_none(),
+                "quiescent drain on drop timeout must release device owners"
+            );
+            assert!(failures
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("release_barrier timed out after 15 ms")));
+            assert!(
+                shared.read(0, 6 << 20, 6 << 20).iter().all(|&b| b == 0),
+                "queued stripes for ranks 3..5 must never be posted or written after drop timeout"
+            );
+        }
+
+        // Case C: Hung rank + DropMarkerFlush (unproven quiescence) on drop with queued ops exits
+        // promptly, retains device owners via mem::forget, and never posts queued ranks 3..5.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                payload_len,
+                crate::shared::memory::TEST,
+            )?);
+            let ptr = owner.buffer.ptr as u64;
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, shared, _failures) = make_mock_cluster(
+                6,
+                4 << 20,
+                &[(ptr, payload_len, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_read_pacing(pacing)?;
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            let chunk = copy.allocate_chunk(payload_len)?;
+            shared.write(0, 0, &expected);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+
+            for r in 0..6 {
+                copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+            }
+            copy.rank_engine_mut(0)
+                .backend_mut()
+                .push_fault(MockFault::DropMarkerFlush { qp_idx: 0 });
+            shared.write(0, 0, &vec![0u8; payload_len]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload_len,
+                },
+                DeviceRange {
+                    addr: ptr,
+                    bytes: payload_len,
+                },
+            )?;
+            assert!(copy.queued_read_ops_len() > 0);
+            let started = Instant::now();
+            drop(copy);
+            assert!(started.elapsed() < HANG);
+            assert!(
+                weak.upgrade().is_some(),
+                "unproven quiescence on drop with queued ops must retain device owners"
+            );
+            assert!(
+                shared.read(0, 6 << 20, 6 << 20).iter().all(|&b| b == 0),
+                "queued stripes for ranks 3..5 must remain untouched after unproven drop"
+            );
+        }
         Ok(())
     }
 

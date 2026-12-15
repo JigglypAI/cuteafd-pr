@@ -716,21 +716,17 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         Ok(retired_count)
     }
 
-    /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
+    /// Non-blocking completion check that reads already-polled engine state **without** polling
+    /// the CQ (for callers that already called [`Self::poll_once`] in the same cycle).
     ///
-    /// Completion checks are intentionally **idempotent** for retired transfer IDs so the engine's
-    /// live tracking table stays strictly `O(in-flight)` without retaining unbounded ID history:
-    /// - Returns `Ok(true)` once every WR of `id` has completed, including on repeated queries of
-    ///   a previously retired ID while the engine remains active.
+    /// Preserves the same idempotent retirement and terminal-error semantics as [`Self::completed`]:
+    /// - Returns `Ok(true)` once every WR of `id` has completed (including on repeated queries
+    ///   while active).
     /// - Returns `Ok(false)` while `id` still has in-flight or queued WRs.
-    /// - Returns `Err(RemoteArenaError::UnknownTransfer(id))` for never-submitted IDs (`id == 0`
-    ///   or `id >= next_transfer_id`).
-    /// - Once the engine enters `EngineState::Terminal`, returns
-    ///   `Err(RemoteArenaError::TransferFailed)` (once, draining the crash-time failure record)
-    ///   for IDs that were in-flight at crash time, and `Err(RemoteArenaError::Terminal)` for
-    ///   already-retired IDs or repeat queries after `TransferFailed`.
-    /// Non-polling completion check for callers that have already polled this engine's CQ via
-    /// [`Self::poll_once`] in the same cycle.
+    /// - Returns `Err(RemoteArenaError::UnknownTransfer(id))` for never-submitted IDs.
+    /// - Once `EngineState::Terminal` is entered, returns `Err(RemoteArenaError::TransferFailed)`
+    ///   once for transfers that were in-flight at crash time, and `Err(RemoteArenaError::Terminal)`
+    ///   thereafter or for already-retired IDs.
     pub fn completed_polled(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
         if id.0 == 0 || id.0 >= self.next_transfer_id {
             return Err(RemoteArenaError::UnknownTransfer(id));
@@ -749,6 +745,19 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         Ok(!self.transfers.contains_key(&id))
     }
 
+    /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
+    ///
+    /// Completion checks are intentionally **idempotent** for retired transfer IDs so the engine's
+    /// live tracking table stays strictly `O(in-flight)` without retaining unbounded ID history:
+    /// - Returns `Ok(true)` once every WR of `id` has completed, including on repeated queries of
+    ///   a previously retired ID while the engine remains active.
+    /// - Returns `Ok(false)` while `id` still has in-flight or queued WRs.
+    /// - Returns `Err(RemoteArenaError::UnknownTransfer(id))` for never-submitted IDs (`id == 0`
+    ///   or `id >= next_transfer_id`).
+    /// - Once the engine enters `EngineState::Terminal`, returns
+    ///   `Err(RemoteArenaError::TransferFailed)` (once, draining the crash-time failure record)
+    ///   for IDs that were in-flight at crash time, and `Err(RemoteArenaError::Terminal)` for
+    ///   already-retired IDs or repeat queries after `TransferFailed`.
     pub fn completed(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
         if id.0 == 0 || id.0 >= self.next_transfer_id {
             return Err(RemoteArenaError::UnknownTransfer(id));
