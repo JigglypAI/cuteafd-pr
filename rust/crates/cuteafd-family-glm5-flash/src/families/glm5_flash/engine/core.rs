@@ -881,7 +881,7 @@ mod tests {
                     let mut pointers = vec!["rotated", "payload", "svh", "scratch", "output"];
                     if live { geometry["live_rows"] = json!(true); pointers.push("live_rows_ptr"); }
                     entries.push(entry(name, &pointers, 2,
-                        json!({"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(ROWS, K, N)?}), ROWS, geometry));
+                        json!({"scratch": cuteafd_ffi::dense_trellis::prerotated_scratch_bytes(ROWS, K, N)?}), ROWS, geometry));
                     tags.push(if live { 'f' } else { 'F' });
                 }
             }

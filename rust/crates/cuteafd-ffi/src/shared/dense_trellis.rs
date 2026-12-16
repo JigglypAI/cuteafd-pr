@@ -60,15 +60,19 @@ pub fn fitq_a8_scratch_bytes(max_rows: usize, input: usize) -> Result<usize> {
 /// Single contiguous scratch extent for the fused K8 decode kernel:
 /// `partial[rows, splits, N]` F32 followed by `rotated[rows, K]` BF16.
 pub fn fused_scratch_bytes(rows: usize, input: usize, output: usize) -> Result<usize> {
-    let splits = input.div_ceil(1024);
-    let partial = rows.checked_mul(splits)
-        .and_then(|v| v.checked_mul(output))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or(DenseTrellisError::Invalid("fused scratch overflow"))?;
+    let partial = prerotated_scratch_bytes(rows, input, output)?;
     let rotated = rows.checked_mul(input)
         .and_then(|v| v.checked_mul(2))
         .ok_or(DenseTrellisError::Invalid("fused scratch overflow"))?;
     partial.checked_add(rotated).ok_or(DenseTrellisError::Invalid("fused scratch overflow"))
+}
+/// The scratch of a fused K8 program that reads rotated rows: the partials of [`fused_scratch_bytes`] alone. Plans and
+/// buffers keep the larger extent, so that one row policy has one scratch size whichever program it names.
+pub fn prerotated_scratch_bytes(rows: usize, input: usize, output: usize) -> Result<usize> {
+    rows.checked_mul(input.div_ceil(1024))
+        .and_then(|v| v.checked_mul(output))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DenseTrellisError::Invalid("fused scratch overflow"))
 }
 
 #[derive(Debug, Error)]
@@ -517,7 +521,7 @@ impl<'a> DenseTrellis<'a> {
             ("rotated", b.rotated, rows * g.input * 2),
             ("payload", b.payload, self.payload_bytes()),
             ("svh", b.svh, g.output * 2),
-            ("scratch", b.fused, fused_scratch_bytes(rows, g.input, g.output)?),
+            ("scratch", b.fused, prerotated_scratch_bytes(rows, g.input, g.output)?),
             ("output", output, rows * g.output * g.output_dtype.bytes()),
         ])?;
         let operands = [b.rotated, b.payload, b.svh, b.fused, output];
@@ -1117,7 +1121,8 @@ fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook
         expected_pointers.push("live_rows_ptr");
     }
     let expected_output = if g.side == 2 { "raw_f32" } else { g.output_dtype.name() };
-    let compiled_scratch = fused_scratch_bytes(compiled_rows, g.input, g.output)?;
+    let scratch = if prerotated(spec) { prerotated_scratch_bytes } else { fused_scratch_bytes };
+    let compiled_scratch = scratch(compiled_rows, g.input, g.output)?;
     let geom = &spec.geometry;
     if spec.scalar_kinds.as_slice() != b"ii"
         || spec.pointers.iter().map(String::as_str).ne(expected_pointers.iter().copied())
