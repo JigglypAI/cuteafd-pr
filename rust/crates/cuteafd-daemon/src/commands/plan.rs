@@ -4981,6 +4981,7 @@ mod tests {
         for (config, runs) in [
             (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3", "codebook": "fitq"})), true),
             (testing::qwen4_moe_mc_config("fitq", 4), true),
+            (testing::v41_exl3_config(testing::V41_EXL3_MIN), true),
             (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3"})), false),
             (testing::glm5_flash_config(2), false), (testing::qwen4_moe_mc_config("mul1", 4), false),
             (testing::qwen4_config(2), false), (testing::kimi_k3_config(), false),

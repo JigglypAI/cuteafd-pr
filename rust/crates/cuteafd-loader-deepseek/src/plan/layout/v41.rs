@@ -137,7 +137,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
     let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
-        decode_rows, lanes)?;
+        decode_rows, lanes, options.fitq_prefill)?;
     let draft = dspark.then(|| -> Result<DraftInventory> {
         let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|

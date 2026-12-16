@@ -71,6 +71,10 @@ impl<'a> Exl3Tp2Weights<'a> {
     pub fn execution(&self) -> Result<Exl3Tp2<'a>> {
         self.execution_with_modules(None)
     }
+    /// The routed prefill these weights were admitted with; every lane built from them runs it.
+    pub fn prefill(&self) -> Exl3Prefill {
+        self.prefill
+    }
 
     /// A separately owned full-width draft weight set, using the same token-sum
     /// executor as a whole target layer without coupling their retirement.
@@ -80,7 +84,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         let geometry = expert_geometry();
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let selection = RtxSelectionPolicy::CanonicalDecode;
-        validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
+        validate_whole_package(package, max_rows, row_policy, selection, geometry, Exl3Prefill::A16)?;
         let layer = ExpertLayer::Dspark { stage };
         let layout = crate::shared::experts::weight_layout::layout(device.id, "exl3",
             crate::shared::experts::exl3::regions(catalog, [layer])?)?;
@@ -263,8 +267,8 @@ fn selected_directories(
 }
 
 fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
-    selection: RtxSelectionPolicy, geometry: ExpertGeometry) -> Result<()> {
-    validate_shard_package(package, rows, policy, selection, geometry, geometry.intermediate as u64, Exl3Prefill::A16)
+    selection: RtxSelectionPolicy, geometry: ExpertGeometry, prefill: Exl3Prefill) -> Result<()> {
+    validate_shard_package(package, rows, policy, selection, geometry, geometry.intermediate as u64, prefill)
 }
 
 fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
@@ -711,16 +715,22 @@ impl<'a> Exl3Tp2<'a> {
         rows: usize, geometry: ExpertGeometry, selection: RtxSelectionPolicy)
         -> Result<Vec<Exl3Modules<'a>>> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
-        validate_whole_package(package, rows, policy, selection, geometry)?;
+        validate_whole_package(package, rows, policy, selection, geometry, Exl3Prefill::A16)?;
         Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
     }
 
     pub fn whole_workspace_bytes(package: &Path, max_rows: usize,
         geometry: ExpertGeometry, selection: RtxSelectionPolicy) -> Result<usize> {
+        Self::whole_workspace_bytes_with_prefill(package, max_rows, geometry, selection, Exl3Prefill::A16)
+    }
+
+    /// [`Self::whole_workspace_bytes`] of the exports `prefill` selects.
+    pub fn whole_workspace_bytes_with_prefill(package: &Path, max_rows: usize, geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> Result<usize> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
-        validate_whole_package(package, max_rows, policy, selection, geometry)?;
+        validate_whole_package(package, max_rows, policy, selection, geometry, prefill)?;
         Self::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize,
-            max_rows, policy, selection, Self::input_format_for(geometry), Exl3Prefill::A16,
+            max_rows, policy, selection, Self::input_format_for(geometry), prefill,
             Exl3WorkspaceAlign::for_rtx_geometry(geometry))
     }
 
@@ -760,8 +770,8 @@ impl<'a> Exl3Tp2<'a> {
         Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, Exl3Prefill::A16, None)
     }
 
-    /// [`Self::load_whole_weights`] with a FITQ checkpoint's prefill precision (A8 binds the
-    /// `m<capacity>-a8` siblings above the decode capacities; see `Exl3Prefill::for_checkpoint`).
+    /// [`Self::load_whole_weights`] with a resolved routed prefill (A8 binds the
+    /// `m<capacity>-a8` siblings above the decode capacities).
     #[allow(clippy::too_many_arguments)]
     pub fn load_whole_weights_with_prefill(
         device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
@@ -771,7 +781,7 @@ impl<'a> Exl3Tp2<'a> {
         Self::whole_weights(device, catalog, package, layers, max_rows, budget, selection, prefill, None)
     }
 
-    /// [`Self::pushed_whole_weights`] with a FITQ checkpoint's prefill precision.
+    /// [`Self::pushed_whole_weights`] with a resolved routed prefill.
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_whole_weights_with_prefill(
         device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
@@ -804,7 +814,7 @@ impl<'a> Exl3Tp2<'a> {
         let workspace_bytes = Self::workspace_bytes_for_selection_aligned(package,
             geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry),
             prefill, Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
-        validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
+        validate_whole_package(package, max_rows, row_policy, selection, geometry, prefill)?;
         let plans = layers.iter().map(|&layer| Exl3Weights::plan(catalog,
             ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
         let layout = crate::shared::experts::weight_layout::layout(device.id, "exl3",
@@ -852,6 +862,8 @@ impl<'a> Exl3Tp2<'a> {
 
     fn initialize_lane_with_serial(&mut self, modules: Option<Vec<Exl3Modules<'a>>>,
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<()> {
+        ensure!(modules.is_none() || self.prefill == Exl3Prefill::A16,
+            "preloaded EXL3 modules are the exact exports; an int8 prefill lane loads its own");
         let paths = selected_directories(
             &self.package,
             self.max_rows,
@@ -1288,7 +1300,7 @@ mod tests {
         };
         write(&meta)?;
         let validate = || validate_whole_package(temp.path(), 1,
-            Exl3RowPolicy::for_geometry(geometry), RtxSelectionPolicy::FirstCapacity, geometry);
+            Exl3RowPolicy::for_geometry(geometry), RtxSelectionPolicy::FirstCapacity, geometry, Exl3Prefill::A16);
         validate()?;
         meta["intermediate"] = (geometry.intermediate / 2).into();
         write(&meta)?;
@@ -1482,7 +1494,6 @@ mod tests {
         assert_eq!(size(Exl3Prefill::A16)?, a16);
         write("m1024", 1024, true, 1000 * 1024, 64)?;
         assert!(size(Exl3Prefill::A16).is_err());
-        use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
         assert_eq!(Exl3Prefill::from(Policy::Int8), Exl3Prefill::A8);
         assert_eq!(Exl3Prefill::from(Policy::Exact), Exl3Prefill::A16);

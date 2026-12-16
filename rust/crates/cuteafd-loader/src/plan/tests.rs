@@ -2559,7 +2559,7 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                             &catalog, &dir.path().join("share/PROGRAMS.json"),
                             report.prefill_unit_rows.unwrap(), gpus, 188, report.prefill_waves.unwrap() as usize,
                             report.prefill_waves.unwrap() * report.prefill_unit_rows.unwrap(),
-                            u64::from(report.decode_rows), report.decode_lanes).unwrap();
+                            u64::from(report.decode_rows), report.decode_lanes, Default::default()).unwrap();
                         let cost = if gpus == 1 { costs[0].whole } else { costs[0].half[device.index as usize] };
                         assert_eq!(cost.resident, packed(gpus as u64));
                         assert_eq!(local.bytes, cost.resident + cost.staging + workspace.iter().sum::<u64>());
@@ -8034,6 +8034,7 @@ fn every_family_without_int8_prefill_refuses_it_by_model_name() {
         ("mimo_v2", &|dir| testing::write_snapshot(dir, &mimo_flash_config(), &mimo_flash_tensors(), Some(1))),
         ("muse_spark", &|dir| write_muse_spark_snapshot(dir, &[4])),
         ("deepseek_v4", &|dir| write_v4_snapshot(dir)),
+        // V4.1 has one for its MUL1 experts, which this FP8 checkpoint does not have.
         ("deepseek_v41", &|dir| write_v41_snapshot(dir)),
         ("mistral_large4", &|dir| write_mistral_large4_snapshot(dir, None, true)),
         ("ergo", &|dir| write_ergo_mc_snapshot(dir)),
@@ -8042,6 +8043,7 @@ fn every_family_without_int8_prefill_refuses_it_by_model_name() {
         let dir = hub.path().join(format!("models--org--{family}/snapshots/0123"));
         std::fs::create_dir_all(&dir).unwrap();
         write(&dir);
+        let why = if family == "deepseek_v41" { "this launch runs no EXL3 experts".into() } else { format!("CuteAFD has none for {family}") };
         for ranks in [0, 2] {
             let report = |request| {
                 let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
@@ -8053,7 +8055,7 @@ fn every_family_without_int8_prefill_refuses_it_by_model_name() {
             let asked = report(Request::Int8);
             assert_eq!(asked.family.as_deref(), Some(family));
             assert!(!asked.executable() && !asked.fits && asked.hints.iter().any(|hint| hint.what == format!("org/{family}: \
-                EXL3_PREFILL=int8 needs int8 prefill programs, and CuteAFD has none for {family}; leave EXL3_PREFILL at auto \
+                EXL3_PREFILL=int8 needs int8 prefill programs, and {why}; leave EXL3_PREFILL at auto \
                 or set it to exact to prefill at 16 bits")), "{family}, {ranks} Sparks: {:?}", asked.hints);
             let [auto, exact] = [Request::Auto, Request::Exact].map(|request| render(&report(request)));
             assert!(auto == exact && !auto.contains("EXL3_PREFILL"), "{family}, {ranks} Sparks: {auto}");

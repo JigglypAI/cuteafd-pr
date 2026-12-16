@@ -1,24 +1,26 @@
-//! Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`, #491, #587): prefill steps run INT8 activations (A8), decode
-//! and verify always run exact (A16). Two places take it: FITQ's dense core (per (row, K128) INT8 activations on
-//! INT8 IMMA, FITQ weights decoded with no weight error), and the routed experts of every lane (the 2-RTX TP2
-//! ranks, the 1-RTX whole layer and the Spark workers) on the #490 FITQ WS A8 fused direct-reduce exports.
+//! Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`, #491, #587, #898): prefill steps run INT8 activations (A8),
+//! decode and verify always run exact (A16). Two places take it: FITQ's dense core (per (row, K128) INT8
+//! activations on INT8 IMMA, FITQ weights decoded with no weight error), and the routed experts of every lane
+//! (the 2-RTX TP2 ranks, the 1-RTX whole layer and the Spark workers) on a package's `m<capacity>-a8` programs.
 //!
 //! A launch asks for a [`Request`]; each routed package resolves it to the [`Policy`] that is priced, sealed into
-//! the Spark workers' selection and bound ([`Request::routed_for`]). The package, not a width list, decides (#680):
-//! `auto` runs int8 for a FITQ package that has the programs (split t4/t6 and SyAv t2/t3, #619, #629), else A16;
-//! `int8` refuses a package without them; `exact` is always A16.
+//! the Spark workers' selection and bound ([`Request::routed_for`]). The package, not a width list, decides:
+//! `auto` runs int8 where the codebook's quality check has passed ([`AUTO_INT8`]) and the package has the
+//! programs, else A16; `int8` refuses a package without them; `exact` is always A16.
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_PREFILL";
 pub const KEY: &str = "EXL3_PREFILL";
 
+/// Codebooks whose int8 prefill passed the engine's fidelity check, so `auto` runs it. MUL1's joins them once
+/// its kernels have (#898).
+pub const AUTO_INT8: &[cuteafd_loader_io::Exl3Codebook] = &[cuteafd_loader_io::Exl3Codebook::Fitq];
+
 /// What a launch asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Request {
-    /// Int8 wherever the checkpoint and its package have it.
     #[default]
     Auto,
-    /// Int8, or no launch.
     Int8,
     Exact,
 }
@@ -43,14 +45,26 @@ impl Request {
     pub fn fitq_core(self) -> Policy {
         if self == Self::Exact { Policy::Exact } else { Policy::Int8 }
     }
+    /// The request of a launch whose decode lanes are `rows` wide. A package's int8 programs replace its
+    /// 16-bit ones above [`ROUTED_DECODE_ROWS`], for every lane on the same weights, and decode always runs at
+    /// 16 bits. So a launch with wider decode lanes (V4.1 allows 256 rows) has no int8 prefill.
+    pub fn for_decode_rows(self, rows: u32) -> anyhow::Result<Self> {
+        if rows <= ROUTED_DECODE_ROWS { return Ok(self); }
+        anyhow::ensure!(self != Self::Int8, "{KEY}=int8 needs DECODE_ROWS of at most {ROUTED_DECODE_ROWS}, got {rows}: \
+            above that, decode would run the int8 programs");
+        Ok(Self::Exact)
+    }
     /// What the routed experts of a checkpoint run: `codebook` of its EXL3 experts (`None`: it has none), from a
-    /// package that `ships_a8` (carries `m<capacity>-a8` prefill programs). Only FITQ has an int8 form, whatever
-    /// another package claims.
+    /// package that `ships_a8` (carries `m<capacity>-a8` prefill programs).
     pub fn routed_for(self, codebook: Option<cuteafd_loader_io::Exl3Codebook>, ships_a8: bool) -> anyhow::Result<Policy> {
-        let runs = ships_a8 && codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq);
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        // MCG has no int8 form, whatever a package claims.
+        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook, Fitq | Mul1));
         match self {
-            Self::Auto | Self::Int8 if runs => Ok(Policy::Int8),
-            Self::Auto | Self::Exact => Ok(Policy::Exact),
+            Self::Exact => Ok(Policy::Exact),
+            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook)) => Ok(Policy::Int8),
+            Self::Auto => Ok(Policy::Exact),
+            Self::Int8 if runs => Ok(Policy::Int8),
             Self::Int8 => Err(no_int8(&match codebook {
                 Some(codebook) => format!("the {} expert package this layout runs has none", codebook.marker().to_uppercase()),
                 None => "this launch runs no EXL3 experts".into(),
@@ -73,7 +87,11 @@ impl Request {
 
 /// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
 pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
-    matches!(family, "glm5_flash" | "qwen4_moe").then_some(cuteafd_loader_io::Exl3Codebook::Fitq)
+    match family {
+        "glm5_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::Fitq),
+        "deepseek_v41" => Some(cuteafd_loader_io::Exl3Codebook::Mul1),
+        _ => None,
+    }
 }
 
 /// The codebook of the EXL3 weights a checkpoint's `config.json` declares. `None`: it declares none.
@@ -123,16 +141,14 @@ impl Policy {
     /// Whether FITQ dense core projections (attention, dense and shared FFN; never the LM
     /// head) take the A8 prefill route.
     pub fn dense(self) -> bool { self == Self::Int8 }
-    /// Whether FITQ routed-expert prefill steps (above [`ROUTED_DECODE_ROWS`]) run the
-    /// `m<capacity>-a8` FITQ WS A8 exports, on the coordinator and on the Sparks alike.
+    /// Whether routed-expert prefill steps (above [`ROUTED_DECODE_ROWS`]) run the
+    /// `m<capacity>-a8` exports, on the coordinator and on the Sparks alike.
     pub fn routed(self) -> bool { self == Self::Int8 }
-    /// Whether a routed EXL3 capacity of a `codebook` checkpoint runs its A8 sibling.
-    pub fn routed_a8(self, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32) -> bool {
-        self.routed() && codebook == cuteafd_loader_io::Exl3Codebook::Fitq && capacity > ROUTED_DECODE_ROWS
-    }
+    /// Whether a routed EXL3 capacity runs its A8 sibling under this resolved policy.
+    pub fn routed_a8(self, capacity: u32) -> bool { self.routed() && capacity > ROUTED_DECODE_ROWS }
     /// The export directory name of a routed EXL3 capacity: `m<capacity>` or its A8 sibling.
-    pub fn routed_export(self, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32) -> String {
-        if self.routed_a8(codebook, capacity) { format!("m{capacity}-a8") } else { format!("m{capacity}") }
+    pub fn routed_export(self, capacity: u32) -> String {
+        if self.routed_a8(capacity) { format!("m{capacity}-a8") } else { format!("m{capacity}") }
     }
 }
 
@@ -153,10 +169,30 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
     }
 }
 
+/// The one form of MUL1 int8 prefill program the engine runs (`a8_form`, #898): its core leaves each route's
+/// rotated F16 FC2 row, and the separate top-k sum adds them, as in the A16 programs. A core that sums by itself
+/// would need an overflow bound for MUL1's scales, which nothing certifies.
+pub const MUL1_A8_FORM: &str = "fc2_rows";
+
+/// A MUL1 A8 manifest names [`MUL1_A8_FORM`], and no other export names a form. FITQ's A8 exports carry their
+/// own contract (`fitq_ws_a8`). Shared by placement and the runtime, so a plan never accepts what cannot start.
+pub fn check_a8_form(manifest: &serde_json::Value) -> anyhow::Result<()> {
+    let form = manifest.get("a8_form").filter(|form| !form.is_null());
+    if manifest_a8(manifest)? && manifest["codebook"] == cuteafd_loader_io::Exl3Codebook::Mul1.marker() {
+        let found = form.map_or("none".into(), |form| form.as_str().map_or_else(|| form.to_string(), Into::into));
+        anyhow::ensure!(found == MUL1_A8_FORM,
+            "MUL1 int8 prefill runs programs of the form {MUL1_A8_FORM} only, and this export names {found}; \
+             set {KEY}=exact to prefill at 16 bits");
+    } else {
+        anyhow::ensure!(form.is_none(), "only a MUL1 int8 prefill export names a form (a8_form)");
+    }
+    Ok(())
+}
+
 /// Spark FITQ prefill programs write the token sums in their core and leave no rotated FC2
 /// rows, so Spark workers cannot produce a compressed prefill reply from them: the FITQ WS A8
 /// fused direct-reduce (`int8`), and on SM121 the FITQ WS A16 arrive-finalize FC2 (#647,
-/// `exact`, at the prefill capacities its FC2 fits). Shared by the offline plan and engine
+/// `exact`, at the prefill capacities its FC2 fits). MUL1's int8 programs keep their FC2 rows. Shared by the offline plan and engine
 /// startup, on the solved placement: a launch whose routed layers all end up on the RTX lanes
 /// is not refused.
 pub fn check_spark_replies(policy: Request, codebook: Option<cuteafd_loader_io::Exl3Codebook>, spark_layers: bool,
@@ -173,46 +209,50 @@ pub fn check_spark_replies(policy: Request, codebook: Option<cuteafd_loader_io::
 mod tests {
     use super::*;
 
-    /// `auto`, the default, runs what `int8` ran before it existed, package by package: int8 for a FITQ package with
-    /// the programs, A16 for one without (t2p5, #631) and for MCG and MUL1. `int8` now refuses all but the first.
     #[test]
-    fn auto_runs_int8_where_the_package_has_it_and_int8_refuses_the_rest() {
+    fn auto_runs_int8_only_where_the_codebook_passed_and_the_package_has_it() {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
         assert_eq!(Request::default(), Request::Auto);
         for (codebook, ships_a8, auto) in [(Some(Fitq), true, Policy::Int8), (Some(Fitq), false, Policy::Exact),
+            // MUL1 waits for the fidelity check of its kernels (#898).
             (Some(Mul1), true, Policy::Exact), (Some(Mul1), false, Policy::Exact),
             (Some(Mcg), true, Policy::Exact), (Some(Mcg), false, Policy::Exact), (None, false, Policy::Exact)] {
             assert_eq!(Request::Auto.routed_for(codebook, ships_a8).unwrap(), auto, "{codebook:?} {ships_a8}");
             assert_eq!(Request::Exact.routed_for(codebook, ships_a8).unwrap(), Policy::Exact, "{codebook:?}");
             let asked = Request::Int8.routed_for(codebook, ships_a8);
-            if auto == Policy::Int8 { assert_eq!(asked.unwrap(), Policy::Int8); continue; }
-            let error = asked.unwrap_err().to_string();
-            assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs")
-                && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
-            assert!(error.contains(codebook.map_or("no EXL3 experts".into(), |c| c.marker().to_uppercase()).as_str()), "{error}");
+            if ships_a8 && codebook != Some(Mcg) { assert_eq!(asked.unwrap(), Policy::Int8, "{codebook:?}"); }
+            else {
+                let error = asked.unwrap_err().to_string();
+                assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs") && error.contains("exact"), "{error}");
+                assert!(error.contains(codebook.map_or("no EXL3 experts".into(), |c| c.marker().to_uppercase()).as_str()), "{error}");
+            }
         }
         // FITQ's dense core: no package choice, and only `exact` keeps it at 16 bits.
         for (request, core) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
             assert_eq!(request.fitq_core(), core);
-            assert_eq!((core.dense(), core.routed()), (core == Policy::Int8, core == Policy::Int8));
+            assert_eq!(core.dense(), core == Policy::Int8);
         }
-        // Routed A8 is FITQ prefill only: decode capacities and other codebooks keep `m<c>`.
-        for (policy, codebook, capacity, directory) in [(Policy::Int8, Fitq, 256, "m256-a8"),
-            (Policy::Int8, Fitq, 4096, "m4096-a8"), (Policy::Int8, Fitq, 128, "m128"), (Policy::Int8, Fitq, 1, "m1"),
-            (Policy::Exact, Fitq, 4096, "m4096"), (Policy::Int8, Mcg, 4096, "m4096"), (Policy::Int8, Mul1, 256, "m256")] {
-            assert_eq!(policy.routed_export(codebook, capacity), directory);
-            assert_eq!(policy.routed_a8(codebook, capacity), directory.ends_with("-a8"));
+        // Decode capacities keep `m<c>` under every policy.
+        for (policy, capacity, directory) in [(Policy::Int8, 256, "m256-a8"), (Policy::Int8, 4096, "m4096-a8"),
+            (Policy::Int8, 128, "m128"), (Policy::Int8, 1, "m1"), (Policy::Exact, 4096, "m4096")] {
+            assert_eq!(policy.routed_export(capacity), directory);
+            assert_eq!(policy.routed_a8(capacity), directory.ends_with("-a8"));
         }
+        // Decode never runs int8, so lanes wider than the 16-bit programs rule it out.
+        for request in [Request::Auto, Request::Int8, Request::Exact] { assert_eq!(request.for_decode_rows(128).unwrap(), request); }
+        for request in [Request::Auto, Request::Exact] { assert_eq!(request.for_decode_rows(129).unwrap(), Request::Exact); }
+        let error = Request::Int8.for_decode_rows(256).unwrap_err().to_string();
+        assert!(error.contains("needs DECODE_ROWS of at most 128, got 256"), "{error}");
         for value in ["auto", "int8", "exact"] {
             assert_eq!(value.parse::<Request>().unwrap().to_string(), value);
         }
-        for value in ["", "on", "off", "AUTO", "INT8", "a8"] {
+        for value in ["", "on", "off", "INT8", "a8"] {
             assert!(value.parse::<Request>().unwrap_err().contains("EXL3_PREFILL must be auto, int8 or exact"));
         }
     }
 
     /// No family may ignore `int8`: the shared check refuses it by model name for every family without an int8 path
-    /// and for every checkpoint of the others that has no FITQ experts. `auto` and `exact` pass everywhere.
+    /// and for every checkpoint of the others without experts in their codebook. `auto` and `exact` pass everywhere.
     #[test]
     fn int8_is_refused_by_model_name_wherever_no_package_could_run_it() {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
@@ -223,15 +263,15 @@ mod tests {
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
             [Some(Fitq), Some(Mul1), Some(Mcg), None, None]);
         for family in ["glm5_flash", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
-            let has_path = matches!(family, "glm5_flash" | "qwen4_moe");
+            let has = match family { "glm5_flash" | "qwen4_moe" => Some(Fitq), "deepseek_v41" => Some(Mul1), _ => None };
             for codebook in [None, Some(Fitq), Some(Mcg), Some(Mul1)] {
                 for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 let asked = Request::Int8.check_checkpoint(snapshot, family, codebook);
-                if has_path && codebook == Some(Fitq) { asked.unwrap(); continue; }
+                if has.is_some() && codebook == has { asked.unwrap(); continue; }
                 let error = asked.unwrap_err().to_string();
                 assert!(error.starts_with("org/Model: EXL3_PREFILL=int8 needs int8 prefill programs, and ")
                     && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
-                assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), !has_path, "{error}");
+                assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), has.is_none(), "{error}");
             }
         }
     }
@@ -276,6 +316,24 @@ mod tests {
             json!({"activations": 8}), json!({"activations": true}), json!({"activations": ["a8"]})] {
             assert!(manifest_a8(&manifest).unwrap_err().to_string().contains("invalid EXL3 export activations"), "{manifest}");
         }
+    }
+
+    #[test]
+    fn mul1_int8_programs_name_the_one_form_the_engine_runs() {
+        use serde_json::json;
+        let a8 = |form: serde_json::Value| json!({"codebook": "mul1", "activations": "a8", "a8_form": form});
+        check_a8_form(&a8("fc2_rows".into())).unwrap();
+        for (form, named) in [(json!("fused"), "fused"), (json!(null), "none"), (json!(3), "3"), (json!("FC2_ROWS"), "FC2_ROWS")] {
+            let error = check_a8_form(&a8(form)).unwrap_err().to_string();
+            assert!(error.contains(&format!("names {named}")) && error.contains("EXL3_PREFILL=exact"), "{error}");
+        }
+        for codebook in [json!(null), json!("mul1"), json!("fitq")] {
+            check_a8_form(&json!({"codebook": codebook})).unwrap();
+            let named = json!({"codebook": codebook, "a8_form": "fc2_rows"});
+            assert!(check_a8_form(&named).is_err(), "an A16 export with a form");
+        }
+        check_a8_form(&json!({"codebook": "fitq", "activations": "a8"})).unwrap();
+        assert!(check_a8_form(&json!({"codebook": "fitq", "activations": "a8", "a8_form": "fc2_rows"})).is_err());
     }
 
     /// FITQ with routed layers on the Sparks refuses `SPARK_PREFILL_REPLY_FORMAT=fp8|nvfp4`

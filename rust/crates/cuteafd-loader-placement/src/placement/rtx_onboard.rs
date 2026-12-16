@@ -191,7 +191,7 @@ pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&
     )
 }
 
-/// Whether a package rank root (`<package>/rtx-tp<n>` or `tp<world>-rank<r>`) ships FITQ WS A8 prefill programs:
+/// Whether a package rank root (`<package>/rtx-tp<n>` or `tp<world>-rank<r>`) ships A8 prefill programs:
 /// any `m<capacity>-a8` export with its manifest. Which capacities need one is checked where
 /// they bind ([`routed_capacity_manifest`]).
 pub fn package_ships_a8(root: &std::path::Path) -> Result<bool> {
@@ -209,41 +209,42 @@ pub fn package_ships_a8(root: &std::path::Path) -> Result<bool> {
 
 /// The routed prefill the RTX `tp` package of `catalog`'s experts runs under `request`:
 /// [`crate::plan::fitq_prefill::Request::routed_for`] of whether the installed package ships A8
-/// prefill programs. MCG, MUL1 and `exact` resolve without reading the package.
+/// prefill programs. The package is read only when that decides.
 pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, tp: usize,
     request: crate::plan::fitq_prefill::Request) -> Result<crate::plan::fitq_prefill::Policy> {
-    use crate::plan::fitq_prefill::Request;
+    use crate::plan::fitq_prefill::{Request, AUTO_INT8};
     let codebook = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?.codebook();
-    let ships_a8 = codebook == cuteafd_loader_io::Exl3Codebook::Fitq && request != Request::Exact
+    let ships_a8 = (request == Request::Int8 || request == Request::Auto && AUTO_INT8.contains(&codebook))
         && package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?;
     catalog.routed_prefill(request, ships_a8)
 }
 
-/// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
-/// `m<capacity>-a8` prefill sibling under `EXL3_PREFILL=int8`. A missing or mislabeled
+/// The export manifest one routed capacity runs: `m<capacity>`, or its `m<capacity>-a8` prefill
+/// sibling under resolved int8 prefill. A missing or mislabeled
 /// sibling fails closed; it never sizes (or runs) another precision.
 pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
-    let a8 = fitq_prefill.routed_a8(codebook, capacity);
-    let path = root.join(fitq_prefill.routed_export(codebook, capacity)).join("v41_exl3.json");
+    let a8 = fitq_prefill.routed_a8(capacity);
+    let path = root.join(fitq_prefill.routed_export(capacity)).join("v41_exl3.json");
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
         "read {}{}", path.display(),
-        if a8 { " (int8 prefill needs the FITQ WS A8 export; EXL3_PREFILL=exact keeps A16)" } else { "" }))?)?;
+        if a8 { " (int8 prefill needs this export; EXL3_PREFILL=exact keeps A16)" } else { "" }))?)?;
     codebook.check_aot_manifest(&value)?;
     let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
-    ensure!(recorded == a8, "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
+    ensure!(recorded == a8, "{} activations differ from routed prefill {fitq_prefill}", path.display());
+    crate::plan::fitq_prefill::check_a8_form(&value).with_context(|| path.display().to_string())?;
     Ok(value)
 }
 
-/// [`exl3_workspace`] of a checkpoint with no A8 routed prefill (every codebook but FITQ).
+/// [`exl3_workspace`] at 16 bits.
 pub fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize) -> Result<Vec<(String, u64)>> {
     exl3_workspace(catalog, manifest, rows, tp, crate::plan::fitq_prefill::Request::Exact)
 }
 
 /// Physical workspace and F32 routed output of the selected RTX package. The request
-/// resolves as the engine binds it ([`exl3_routed_prefill`]): int8 prefill sizes a FITQ package's
-/// `m<capacity>-a8` siblings, anything else the A16 exports.
+/// resolves as the engine binds it ([`exl3_routed_prefill`]): int8 prefill sizes the package's
+/// `m<capacity>-a8` siblings.
 pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, request: crate::plan::fitq_prefill::Request) -> Result<Vec<(String, u64)>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
@@ -293,7 +294,7 @@ mod tests {
     use cuteafd_loader_io::Exl3Codebook;
     use crate::plan::fitq_prefill::Policy;
 
-    /// `EXL3_PREFILL=int8` sizes a FITQ package's A8 prefill siblings (#587) and nothing else.
+    /// Int8 prefill sizes a package's A8 prefill siblings (#587, #898) and nothing else.
     #[test]
     fn fitq_int8_sizes_the_a8_prefill_siblings_and_fails_closed() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -328,11 +329,15 @@ mod tests {
                 assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
             }
         }
-        // Other codebooks never read an A8 sibling.
-        write("m256", None, false)?;
-        assert_eq!(read(Exl3Codebook::Mcg, 256, Policy::Int8)?["marker"], "m256");
+        // MUL1 siblings name their form (#898); one without it, or of another, is refused.
         write("m256", Some("mul1"), false)?;
-        assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Int8)?["marker"], "m256");
+        write("m256-a8", Some("mul1"), true)?;
+        assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Exact)?["marker"], "m256");
+        let unnamed = format!("{:#}", read(Exl3Codebook::Mul1, 256, Policy::Int8).unwrap_err());
+        assert!(unnamed.contains("fc2_rows") && unnamed.contains("names none"), "{unnamed}");
+        std::fs::write(root.path().join("m256-a8/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+            "marker": "m256-a8", "codebook": "mul1", "activations": "a8", "a8_form": "fc2_rows"}))?)?;
+        assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Int8)?["marker"], "m256-a8");
         Ok(())
     }
 }

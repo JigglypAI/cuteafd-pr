@@ -50,7 +50,8 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     }
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
     let mut admission = spark_admission(&worker_view(args)?, catalog, local_layers, args.peers.len(), capacity, slots,
-        args.resolved_decode_lanes(), args.resolved_decode_rows())?;
+        args.resolved_decode_lanes(), args.resolved_decode_rows())?
+        .with_fitq_prefill(Some(catalog), crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?);
     if spark_engram_active {
         let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
             &args.snapshot,
@@ -277,10 +278,11 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
 /// Returns the allocations behind it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
-    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<Vec<u64>> {
+    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8,
+    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, exact: u64) -> Result<Vec<u64>> {
     let programs = families::deepseek_v41::owners::native_manifest_path(native_lib, "PROGRAMS.json")?;
     let (_, requests) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
-        slots, reserve, u64::from(decode_rows), lanes).context("V4.1 expert workspaces of the plan")?;
+        slots, reserve, u64::from(decode_rows), lanes, prefill).context("V4.1 expert workspaces of the plan")?;
     let planned = requests.iter().sum::<u64>();
     tracing::info!(planned, exact, ranks, unit, slots, reserve, "V4.1 expert workspaces: plan == runtime");
     ensure!(planned == exact, "V4.1 expert workspaces: planned {planned} B per GPU, serve admits {exact} B ({:+} B)",
@@ -404,15 +406,16 @@ pub(super) fn admit_startup(
     let workspace = if ranks == 1 { local_workspace(lib, catalog, args, expert_rows)? } else {
         use crate::families::deepseek_v41::v41_experts::{exl3_package, tp2_ffn::Storage};
         let exl3 = catalog.exl3().map(|_| exl3_package(lib.artifact_root(), catalog, 2)).transpose()?;
+        let prefill = crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?.into();
         let lane = |rows, unit| match &exl3 {
-            Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit),
+            Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit, prefill),
             None => Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some()),
         };
         (lane(shape.reserve_rows() as u32, capacity)? + usize::from(lanes) * lane(decode_rows, decode_rows)?) as u64
     };
     let workspace = if workspace == 0 { Vec::new() } else {
         verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
-            decode_rows, lanes, workspace)?
+            decode_rows, lanes, args.fitq_prefill, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.
@@ -715,8 +718,9 @@ pub(super) fn local_workspace(
     use crate::families::deepseek_v41::v41_experts::local::LocalExpertWave;
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), catalog, 1)).transpose()?;
+    let prefill = crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?.into();
     let lane = |rows: u32| match &exl3 {
-        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows),
+        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, prefill),
         None => LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some()),
     };
     // One local expert wave per prefill slot at the unit, one per decode lane
@@ -2025,7 +2029,7 @@ mod admission_tests {
                 let fixed = owners::TargetOwners::new(weights, target, ranks,
                     vec![2 * owners::transport_bytes(256, 4)?], 42)?.fixed;
                 let (experts, workspace) = families::deepseek_v41::expert_inventory(
-                    &catalog, &manifest, 256, ranks, 188, 2, 512, owners::DECODE_LANE_ROWS, 2)?;
+                    &catalog, &manifest, 256, ranks, 188, 2, 512, owners::DECODE_LANE_ROWS, 2, Default::default())?;
                 // Deliberately synthetic pre-weight inventory, independent of
                 // planner output. This is not a CUDA sample or ready-parity gate.
                 let memory = vec![(80usize << 30, 96usize << 30); ranks];
@@ -3725,6 +3729,7 @@ mod admission_tests {
             u64::from(prefill_waves) * u64::from(prefill_rows),
             u64::from(decode_rows),
             decode_lanes,
+            Default::default(),
         )?;
         let arch_ctx = cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
         let mod_bytes = families::deepseek_v41::admission::MODULE_BYTES;
@@ -5901,6 +5906,7 @@ mod admission_tests {
             u64::from(prefill_waves) * u64::from(prefill_rows),
             u64::from(decode_rows),
             decode_lanes,
+            Default::default(),
         )?;
         let arch_ctx =
             cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
@@ -6547,6 +6553,7 @@ mod admission_tests {
             4096,
             64,
             2,
+            Default::default(),
         )?;
         spacious_policy.scoped(|| -> Result<()> {
             for (label, onboard, experts, workspace) in [

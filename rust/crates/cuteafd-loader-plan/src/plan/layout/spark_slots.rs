@@ -283,7 +283,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
 fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
-    if codebook == cuteafd_loader_io::Exl3Codebook::Fitq
+    if (codebook == cuteafd_loader_io::Exl3Codebook::Fitq || resolved.routed())
         && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
         tracing::info!(%requested, %resolved, %package, "EXL3 Spark routed prefill plan");
     }
@@ -358,7 +358,7 @@ fn select_recorded_exl3_manifests(
             &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
     }
     let manifests = capacities.iter().map(|&capacity| {
-        let a8 = codebook.is_some_and(|cb| fitq_prefill.routed_a8(cb, capacity));
+        let a8 = fitq_prefill.routed_a8(capacity);
         let pool = a8_pool.filter(|_| a8).unwrap_or(a16_pool);
         pool.iter()
             .find(|manifest| manifest["capacity"].as_u64() == Some(u64::from(capacity)))
@@ -371,6 +371,19 @@ fn select_recorded_exl3_manifests(
     Ok((manifests, fitq_prefill))
 }
 
+/// One capacity's manifest carries the activations the resolved prefill runs there, in a form the engine runs.
+fn check_activations(family: &str, codebook: cuteafd_loader_io::Exl3Codebook, manifest: &serde_json::Value, width: u32,
+    capacity: u32, prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::fitq_prefill;
+    let label = |a8| if a8 { "a8" } else { "a16" };
+    let (expected, recorded) = (prefill.routed_a8(capacity), fitq_prefill::manifest_a8(manifest)?);
+    anyhow::ensure!(recorded == expected,
+        "{family} SM121 EXL3 manifest {} width{width}/m{capacity} activations ({}) differ from expected {}",
+        codebook.marker(), label(recorded), label(expected));
+    fitq_prefill::check_a8_form(manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_exl3_owner_manifests(
     manifests: &[serde_json::Value],
     geometry: cuteafd_core::ExpertGeometry,
@@ -404,7 +417,10 @@ fn validate_exl3_owner_manifests(
                 && (m["descriptor_rows"] == 7) == compact
                 && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
                 "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
-            if let Some(codebook) = codebook { codebook.check_aot_manifest(m)?; }
+            if let Some(codebook) = codebook {
+                codebook.check_aot_manifest(m)?;
+                check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
+            }
         }
     } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE) {
         for (m, &cap) in manifests.iter().zip(capacities) {
@@ -423,15 +439,7 @@ fn validate_exl3_owner_manifests(
             );
             if let Some(cb) = codebook {
                 cb.check_aot_manifest(m)?;
-                let expected_a8 = fitq_prefill.routed_a8(cb, cap);
-                let recorded_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(m)?;
-                anyhow::ensure!(
-                    recorded_a8 == expected_a8,
-                    "Qwen4 MoE SM121 EXL3 manifest {} width{width}/m{cap} activations ({}) differ from expected {}",
-                    cb.marker(),
-                    if recorded_a8 { "a8" } else { "a16" },
-                    if expected_a8 { "a8" } else { "a16" },
-                );
+                check_activations("Qwen4 MoE", cb, m, width, cap, fitq_prefill)?;
             }
         }
     }
@@ -481,7 +489,7 @@ pub fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: &str,
 }
 
 /// A recorded owner's bytes and the prefill policy they are priced at.
-fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
+pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool,
     codebook: Option<cuteafd_loader_io::Exl3Codebook>, tiers: Option<&[usize]>,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request, extent: cuteafd_core::OwnerExtent)
@@ -989,7 +997,8 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
     if !native {
         return charge_executions_beside(device, input, working, family, executions,
-            options.fitq_prefill, options.workspace_manifest.as_deref());
+            options.fitq_prefill.for_decode_rows(options.decode_rows)?,
+            options.workspace_manifest.as_deref());
     }
     let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let programs = input.manifest(path)?;

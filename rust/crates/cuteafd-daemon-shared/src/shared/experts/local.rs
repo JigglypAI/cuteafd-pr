@@ -1,5 +1,5 @@
 //! One lane's local routed-expert scratch; both lanes share immutable weights.
-use super::exl3::execution::Exl3Modules;
+use super::exl3::execution::{Exl3Modules, Exl3Prefill};
 use super::layer::{ExpertLayer, ExpertWeights};
 use super::rtx::{
     exl3::{Exl3Tp2, Exl3Tp2Weights},
@@ -257,15 +257,16 @@ impl<'a> LocalExpertWave<'a> {
         })
     }
     /// The package's workspace and FP32 token sums ([`Exl3Tp2::whole_workspace_bytes`], the
-    /// planner's `exl3_workspace`), then this lane's finished BF16 rows.
-    pub fn exl3_device_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry) -> Result<usize> {
+    /// planner's `exl3_workspace`) of the exports `prefill` selects, then this lane's finished BF16 rows.
+    pub fn exl3_device_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry, prefill: Exl3Prefill) -> Result<usize> {
         Self::require_geometry(geometry)?;
-        Exl3Tp2::whole_workspace_bytes(package, capacity as usize, geometry, RtxSelectionPolicy::CanonicalDecode)?
+        Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize, geometry,
+            RtxSelectionPolicy::CanonicalDecode, prefill)?
             .checked_add(capacity as usize * geometry.row_bytes() as usize)
             .context("local EXL3 workspace overflow")
     }
     /// One serialized lane of complete EXL3 experts on the weights' device, which must be
-    /// current. `modules` were loaded by [`Exl3Tp2::preload_whole_modules`] for `capacity`.
+    /// current. It runs the routed prefill the weights were admitted with. `modules` were loaded by [`Exl3Tp2::preload_whole_modules`] for `capacity`.
     pub fn new_exl3(
         weights: &Exl3Tp2Weights<'a>,
         package: &Path,
@@ -274,7 +275,7 @@ impl<'a> LocalExpertWave<'a> {
         geometry: ExpertGeometry,
         modules: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
-        let workspace = Self::exl3_device_bytes(package, capacity, geometry)?;
+        let workspace = Self::exl3_device_bytes(package, capacity, geometry, weights.prefill())?;
         ensure!(workspace <= budget, "local EXL3 workspace exceeds budget");
         let device = weights.device();
         let library = device.library;

@@ -880,6 +880,62 @@ mod tests {
         Ok(())
     }
 
+    /// V4.1's MUL1 Spark package (#898): `auto` stays at 16 bits even where the census row lists int8 programs,
+    /// `int8` prices them and is refused without them, and only the form the engine runs is accepted.
+    #[test]
+    fn v41_spark_int8_prefill_is_priced_from_its_own_programs_or_refused() -> anyhow::Result<()> {
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
+        use serde_json::json;
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let manifests = |width: u32, compact: bool, int8: bool| cuteafd_core::EXL3_CAPACITIES.into_iter()
+            .filter(|&capacity| !int8 || capacity > 128).map(|capacity| {
+                let mut manifest = json!({"compute": [12, 1], "sms": 48, "capacity": capacity, "hidden": 5120,
+                    "intermediate": width, "experts": 384, "top_k": 6, "bits": [25, 3], "codebook": "mul1",
+                    "output_dtype": "bf16", "descriptor_rows": if compact { 7 } else { 3 }, "trellis_lut": {"bytes": 4096},
+                    "buffers": {"fc1": {"allocation": "fc1", "dtype": "f16", "zero_on_create": false,
+                        "bytes": capacity * if int8 { 1024 } else { 2048 }}}});
+                if int8 { manifest["activations"] = "a8".into(); manifest["a8_form"] = "fc2_rows".into(); }
+                manifest
+            }).collect::<Vec<_>>();
+        let row = |width: u32, compact: bool, int8: bool| {
+            let mut row = json!({"family": "deepseek_v41", "format": "exl3", "codebook": "mul1", "width": width,
+                "compact": compact, "manifests": manifests(width, compact, false)});
+            if int8 { row["a8_manifests"] = manifests(width, compact, true).into(); }
+            row
+        };
+        let extent = |owner, capacity| OwnerExtent { owner, capacity, compiled: capacity, staging_rows: capacity, buffered_units: 1 };
+        let (prefill, decode) = (extent(ExecutionOwner::Prefill, 2752), extent(ExecutionOwner::Decode(0), 128));
+        let owner = |row: &serde_json::Value, request, extent| recorded_exl3_owner(std::slice::from_ref(row), "deepseek_v41",
+            geometry, 1152, 2, false, Some(Exl3Codebook::Mul1), Some(&[25, 3]), request, extent);
+        let (plain, int8) = (row(1152, false, false), row(1152, false, true));
+        let exact = owner(&plain, Request::Auto, prefill)?;
+        assert_eq!(exact.1, Policy::Exact);
+        for request in [Request::Auto, Request::Exact] { assert_eq!(owner(&int8, request, prefill)?, exact, "{request}"); }
+        let asked = owner(&int8, Request::Int8, prefill)?;
+        assert_eq!(asked.1, Policy::Int8);
+        // The scratch is shared at the widest program: half of it here.
+        assert_eq!(exact.0.scratch - asked.0.scratch, 2752 * 1024);
+        assert_eq!(asked.0.io, exact.0.io);
+        assert_eq!(owner(&int8, Request::Int8, decode)?.0, owner(&int8, Request::Exact, decode)?.0, "decode stays at 16 bits");
+        // Rows without int8 programs, which the uneven compact layouts of 4 Sparks never have.
+        let error = format!("{:#}", owner(&plain, Request::Int8, prefill).unwrap_err());
+        assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}");
+        let error = format!("{:#}", recorded_exl3_owner(&[row(640, true, false)], "deepseek_v41", geometry, 640, 4, true,
+            Some(Exl3Codebook::Mul1), Some(&[25, 3]), Request::Int8, prefill).unwrap_err());
+        assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}");
+        // A mislabelled program, or one of a form the engine does not run.
+        for (key, value, refusal) in [("activations", json!("a16"), "differ from expected a8"), ("a8_form", json!("fused"), "fc2_rows only"),
+            ("a8_form", json!(null), "names none")] {
+            let mut bad = int8.clone();
+            for manifest in bad["a8_manifests"].as_array_mut().unwrap() { manifest[key] = value.clone(); }
+            let error = format!("{:#}", owner(&bad, Request::Int8, prefill).unwrap_err());
+            assert!(error.contains(refusal), "{key}={value}: {error}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
         use crate::plan::testing;

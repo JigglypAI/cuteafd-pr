@@ -63,7 +63,7 @@ fn write_v41_k2p53_package(package: &Path) -> Result<()> {
 /// planner prices (package workspace, FP32 token sums), plus this lane's finished BF16 rows.
 #[test]
 fn local_exl3_lane_is_the_shared_whole_layer_owner() -> Result<()> {
-    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Workspace};
+    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Prefill, Exl3Workspace};
     use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceAlign;
     let g = ExpertGeometry::DEEPSEEK_V41;
     let root = tempfile::tempdir()?;
@@ -74,15 +74,15 @@ fn local_exl3_lane_is_the_shared_whole_layer_owner() -> Result<()> {
         let directories = capacities.iter().map(|c| package.join(format!("m{c}"))).collect::<Vec<_>>();
         let workspace = Exl3Workspace::plan_with_align(&directories, Exl3InputFormat::Fp8K32,
             Exl3Epilogue::Sum, Exl3WorkspaceAlign::for_rtx_geometry(g))?;
-        assert_eq!(LocalExpertWave::exl3_device_bytes(&package, rows, g)?,
+        assert_eq!(LocalExpertWave::exl3_device_bytes(&package, rows, g, Exl3Prefill::A16)?,
             workspace + rows as usize * 5120 * (4 + 2), "rows={rows}");
     }
     // A package that cannot serve the lane is refused, never replaced by another capacity.
     std::fs::remove_dir_all(package.join("m80"))?;
-    LocalExpertWave::exl3_device_bytes(&package, 1, g)?;
-    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&package, 64, g).unwrap_err()).contains("m80"));
+    LocalExpertWave::exl3_device_bytes(&package, 1, g, Exl3Prefill::A16)?;
+    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&package, 64, g, Exl3Prefill::A16).unwrap_err()).contains("m80"));
     let absent = root.path().join("exl3/exl3-v41-k2p53-mul1/rtx-tp9");
-    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&absent, 1, g).unwrap_err())
+    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&absent, 1, g, Exl3Prefill::A16).unwrap_err())
         .contains("exl3-v41-k2p53-mul1"));
     Ok(())
 }

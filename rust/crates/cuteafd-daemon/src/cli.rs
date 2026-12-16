@@ -309,7 +309,7 @@ pub(crate) struct PlanArgs {
     /// Activation precision over already-resident FP8 projections: auto, off or group list.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
     pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
-    /// Int8 prefill of EXL3 checkpoints: auto (where the package has it), int8 (refuses a package without it) or exact.
+    /// Int8 prefill of EXL3 checkpoints: auto (where its quality is checked), int8 (refuses a package without it) or exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[command(flatten)]

@@ -4,7 +4,7 @@ use super::admission;
 use crate::families::deepseek_v41::{
     v41_attention_output::AttentionOutputWeights, v41_attention_query::AttentionQueryWeights,
     v41_backbone_router::BackboneRouterStorage, v41_backbone_shared::{tp2, BackboneSharedStorage, BackboneSharedWeights},
-    v41_compressor::{CompressorStorage, CompressorWave}, v41_experts::{exl3_draft_package, exl3_package, exl3_tests::write_package,
+    v41_compressor::{CompressorStorage, CompressorWave}, v41_experts::{exl3_draft_package, exl3_package, exl3_tests::{write_a8_siblings, write_package},
         local::LocalExpertWave, tp2_ffn},
     v41_index_query::IndexQueryWeights, v41_index_selection::IndexSelectionWave, v41_sparse_attention::SparseAttentionStorage,
     v41_target_head::{distributed_target::DistributedTargetHead, TargetHeadWave}, v41_window::WindowWeights,
@@ -104,6 +104,8 @@ fn group(demands: &[Demand], rank: usize, name: &str) -> u64 {
 
 #[test]
 fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
+    use crate::shared::experts::exl3::execution::Exl3Prefill;
+    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = fixture.load()?;
     let root = library.artifact_root();
@@ -118,16 +120,22 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
             let [one, two] = [1, 2].map(|cards| exl3_package(root, &catalog, cards).unwrap());
             write_package(&one, [25, 3], 384, 6, 2304)?;
             write_package(&two, [25, 3], 384, 6, 1152)?;
+            for package in [&one, &two] { write_a8_siblings(package)?; }
             assert_eq!(dspark, exl3_draft_package(root, &catalog, 1).is_ok());
-            for (reserve, unit, slots, decode, lanes) in SHAPES {
+            // Plan and start price the same programs, at 16 bits and with int8 prefill (#898).
+            for ((reserve, unit, slots, decode, lanes), policy) in SHAPES.into_iter().flat_map(|shape|
+                [Policy::Exact, Policy::Int8].map(|policy| (shape, policy))) {
+                let request = if policy == Policy::Int8 { Request::Int8 } else { Request::Auto };
+                let prefill = Exl3Prefill::from(policy);
                 let mut verify = |ranks, exact: usize| if let Err(error) = admission::verify_expert_charges(&catalog,
-                    &root.join("libcuteafd_native.so"), 188, ranks, unit, slots, u64::from(reserve), decode, lanes, exact as u64) {
-                    report.0.push(format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit}: {error:#}", quant.name));
+                    &root.join("libcuteafd_native.so"), 188, ranks, unit, slots, u64::from(reserve), decode, lanes, request,
+                    exact as u64) {
+                    report.0.push(format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit} {policy}: {error:#}", quant.name));
                 };
-                let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?)?;
-                let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode)?)?;
+                let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?, prefill)?;
+                let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode)?, prefill)?;
                 verify(1, slot * slots + lane * usize::from(lanes));
-                let arena = |rows, unit| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit);
+                let arena = |rows, unit| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, prefill);
                 verify(2, arena(reserve, unit)? + usize::from(lanes) * arena(decode, decode)?);
             }
         }
@@ -139,7 +147,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
     let catalog = catalog(home.path(), V41_EXL3_MAX, false)?;
     let (reserve, unit, slots, decode, lanes) = SHAPES[0];
     let error = admission::verify_expert_charges(&catalog, &root.join("libcuteafd_native.so"), 188, 2, unit, slots,
-        u64::from(reserve), decode, lanes, 0).unwrap_err();
+        u64::from(reserve), decode, lanes, Request::Auto, 0).unwrap_err();
     assert!(format!("{error:#}").starts_with("V4.1 expert workspaces of the plan: "), "{error:#}");
     Ok(())
 }
@@ -495,6 +503,40 @@ fn exl3_spark_push_plans_what_each_spark_expects() -> Result<()> {
     cuteafd_loader_placement::plan::testing::write_v41_engram_source(&other);
     check_spark_push(&snapshot, None, home.path())?;
     check_spark_push(&snapshot, Some(other), home.path())
+}
+
+/// The Spark workers run the mode the coordinator resolved (#898): int8 is sealed into their selection, and a
+/// launch at 16 bits keeps the selection bytes it had before.
+#[test]
+fn exl3_spark_selection_names_int8_prefill_only_when_it_runs() -> Result<()> {
+    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
+    let (home, root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+    let mut args = start_args(V41_EXL3_MIN, &snapshot, &root.path().join("libcuteafd_native.so"), false)?;
+    let catalog = super::open_catalog(&args)?;
+    let package = exl3_package(root.path(), &catalog, 1)?;
+    write_package(&package, [25, 3], 384, 6, 2304)?;
+    let select = |args: &crate::cli::NativeServeArgs| -> Result<_> {
+        let admission = admission::plan_sparks(args, &catalog, 0, 2752, false, false)?.context("a Spark admission")?;
+        Ok((admission.selection_for_test().fitq_prefill(), serde_json::to_string(admission.selection_for_test())?))
+    };
+    let (sealed, wire) = select(&args)?;
+    assert!(sealed.is_none() && !wire.contains("fitq_prefill"));
+    args.fitq_prefill = Request::Int8;
+    let error = format!("{:#}", select(&args).unwrap_err());
+    assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}");
+    write_a8_siblings(&package)?;
+    assert_eq!(select(&args)?.0, Some(Policy::Int8));
+    for request in [Request::Auto, Request::Exact] {
+        args.fitq_prefill = request;
+        assert_eq!(select(&args)?, (None, wire.clone()), "{request}");
+    }
+    // A decode lane wider than the 16-bit programs would run the int8 ones.
+    args.fitq_prefill = Request::Int8;
+    args.decode_rows = "256".parse().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let error = format!("{:#}", select(&args).unwrap_err());
+    assert!(error.contains("needs DECODE_ROWS of at most 128"), "{error}");
+    Ok(())
 }
 
 fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {

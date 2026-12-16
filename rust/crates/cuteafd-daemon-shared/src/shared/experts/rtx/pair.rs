@@ -1174,6 +1174,7 @@ pub enum OwnerPolicy<'p> {
     Exl3 {
         package: &'p std::path::Path,
         selection: super::RtxSelectionPolicy,
+        prefill: crate::shared::experts::exl3::execution::Exl3Prefill,
     },
 }
 impl<'p> OwnerPolicy<'p> {
@@ -1189,8 +1190,8 @@ impl<'p> OwnerPolicy<'p> {
             nvfp4,
         }
     }
-    pub fn exl3(package: &'p std::path::Path) -> Self {
-        Self::Exl3 { package, selection: super::RtxSelectionPolicy::CanonicalDecode }
+    pub fn exl3(package: &'p std::path::Path, prefill: crate::shared::experts::exl3::execution::Exl3Prefill) -> Self {
+        Self::Exl3 { package, selection: super::RtxSelectionPolicy::CanonicalDecode, prefill }
     }
     /// The widest partial a rank of this policy hands its owner. Native kernels may
     /// publish one plane per route at some capacities; EXL3 always sums per token.
@@ -1217,12 +1218,12 @@ impl<'a> OwnerPair<'a> {
             OwnerPolicy::Native { selection, output, nvfp4 } =>
                 super::native::NativeTp2::allocation_sizes_for_format(library,
                     capacity as usize, selection, output, nvfp4)?,
-            OwnerPolicy::Exl3 { package, selection } =>
+            OwnerPolicy::Exl3 { package, selection, prefill } =>
                 super::exl3::Exl3Tp2::allocation_sizes_for_selection_aligned(package,
                     geometry.hidden as usize, capacity as usize,
                     cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection,
                     super::exl3::Exl3Tp2::input_format_for(geometry),
-                    crate::shared::experts::exl3::execution::Exl3Prefill::A16,
+                    prefill,
                     crate::shared::experts::exl3::execution::Exl3WorkspaceAlign::for_rtx_geometry(geometry))?,
         };
         Self::allocation_sizes(backend, capacity, geometry, policy.widest_partial(geometry))?.into_iter()
@@ -1665,7 +1666,8 @@ mod tests {
                 assert_eq!(requests, [12345, partial, unit as usize * 5120 * 6 * 4, unit as usize * 5120 * 2]);
                 assert_eq!(requests.into_iter().sum::<usize>(), 12345 + partial + unit as usize * 133120);
             }
-            let exl3 = OwnerPolicy::exl3(std::path::Path::new("fixture"));
+            let exl3 = OwnerPolicy::exl3(std::path::Path::new("fixture"),
+                crate::shared::experts::exl3::execution::Exl3Prefill::A16);
             assert!(matches!(exl3, OwnerPolicy::Exl3 { selection: RtxSelectionPolicy::CanonicalDecode, .. }));
             let requests = OwnerPair::allocation_sizes([67890, unit as usize * 5120 * 4], unit, geometry,
                 exl3.widest_partial(geometry))?;

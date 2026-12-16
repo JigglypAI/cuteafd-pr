@@ -50,6 +50,20 @@ pub fn write_package(package: &Path, bits: [u32; 2], experts: u32, topk: u32, in
     Ok(())
 }
 
+/// Adds an int8 sibling, with half the scratch, for every prefill capacity of a [`write_package`] package.
+pub fn write_a8_siblings(package: &Path) -> Result<()> {
+    for capacity in cuteafd_core::EXL3_CAPACITIES.into_iter().filter(|&capacity| capacity > 128) {
+        let mut export: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join(format!("m{capacity}/v41_exl3.json")))?)?;
+        export["activations"] = "a8".into();
+        export["a8_form"] = "fc2_rows".into();
+        export["buffers"]["scratch"]["bytes"] = (capacity * 32).into();
+        let directory = package.join(format!("m{capacity}-a8"));
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&export)?)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn packages_name_their_own_tiers_and_card_layout() {
     let (catalog, root) = (catalog(), Path::new("/native"));
@@ -100,13 +114,59 @@ fn rtx_experts_refuse_a_router_that_leaves_their_rows_unwritten() {
 
 #[test]
 fn local_lane_prices_the_installed_package_and_refuses_a_missing_one() -> Result<()> {
+    use crate::shared::experts::exl3::execution::Exl3Prefill::A16;
     let (catalog, root) = (catalog(), tempfile::tempdir()?);
     let package = exl3_package(root.path(), &catalog, 1)?;
-    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&package, 64).unwrap_err()).contains("exl3-v41-k2p53-mul1"));
+    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&package, 64, A16).unwrap_err()).contains("exl3-v41-k2p53-mul1"));
     write_package(&package, [25, 3], 384, 6, 2304)?;
-    let [narrow, wide] = [64u32, 80].map(|rows| LocalExpertWave::exl3_device_bytes(&package, rows).unwrap());
+    let [narrow, wide] = [64u32, 80].map(|rows| LocalExpertWave::exl3_device_bytes(&package, rows, A16).unwrap());
     // 64 and 80 rows share the m80 ladder, so only token sums and finished rows differ.
     assert_eq!(wide - narrow, 16 * 5120 * (4 + 2));
+    Ok(())
+}
+
+/// `EXL3_PREFILL` on V4.1's routed experts (#898): `auto` stays exact even beside int8 programs until their quality
+/// is checked, `int8` runs them or is refused, and the lanes price and bind what was resolved.
+#[test]
+fn routed_prefill_follows_the_request_and_the_installed_package() -> Result<()> {
+    use crate::shared::experts::exl3::execution::Exl3Prefill::{A16, A8};
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    use clap::Parser;
+    let (catalog, root) = (catalog(), tempfile::tempdir()?);
+    let library = root.path().join("libcuteafd_native.so");
+    let resolve = |cards: usize, request: Option<&str>| -> Result<Policy> {
+        let cards = cards.to_string();
+        let mut arguments = vec!["cuteafd", "serve-native", "--snapshot", "/checkpoint", "--native-lib", library.to_str().unwrap(),
+            "--rtx-gpus", &cards];
+        if let Some(request) = request { arguments.extend(["--exl3-prefill", request]); }
+        let crate::cli::Commands::ServeNative(args) = crate::cli::Cli::try_parse_from(arguments)?.command else { unreachable!() };
+        super::routed_prefill(&args, &catalog)
+    };
+    for cards in [1, 2] {
+        let package = exl3_package(root.path(), &catalog, cards)?;
+        write_package(&package, [25, 3], 384, 6, 2304 / cards as u32)?;
+        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request)?, Policy::Exact); }
+        let error = format!("{:#}", resolve(cards, Some("int8")).unwrap_err());
+        assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs") && error.contains("MUL1"), "{error}");
+        write_a8_siblings(&package)?;
+        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request)?, Policy::Exact); }
+        assert_eq!(resolve(cards, Some("int8"))?, Policy::Int8);
+    }
+    let package = exl3_package(root.path(), &catalog, 1)?;
+    let bytes = |rows, prefill| LocalExpertWave::exl3_device_bytes(&package, rows, prefill);
+    // Decode widths run the 16-bit programs either way; a prefill unit takes the int8 ones.
+    for rows in [1, 64, 128] { assert_eq!(bytes(rows, A8)?, bytes(rows, A16)?, "{rows} rows"); }
+    assert!(bytes(4096, A8)? < bytes(4096, A16)?);
+    // A program of another form, or a missing one, is refused; its 16-bit sibling never stands in.
+    let path = package.join("m1024-a8/v41_exl3.json");
+    let mut export: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    export["a8_form"] = "fused".into();
+    std::fs::write(&path, serde_json::to_vec(&export)?)?;
+    let error = format!("{:#}", bytes(4096, A8).unwrap_err());
+    assert!(error.contains("fc2_rows only") && error.contains("names fused"), "{error}");
+    std::fs::remove_dir_all(package.join("m1024-a8"))?;
+    assert!(format!("{:#}", bytes(4096, A8).unwrap_err()).contains("m1024-a8"));
+    bytes(4096, A16)?;
     Ok(())
 }
 
