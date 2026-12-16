@@ -172,8 +172,8 @@ fn wide_layers_mix_beside_the_callers_rows_or_in_place() -> Result<()> {
     cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("expert geometry already selected"))?;
     let (h, k) = (geometry.hidden as usize, geometry.topk as usize);
     let root = PathBuf::from(std::env::var("CUTEAFD_EXL3_AOT")?);
-    let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneFull { layer: 0 }, usize::MAX)?]);
-    ensure!(weights[0].input_mix().is_some(), "layer 0 rotates its inputs in blocks of 128");
+    let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneFull { layer: catalog.routed_experts().first_layer }, usize::MAX)?]);
+    ensure!(weights[0].input_mix().is_some(), "the first routed layer rotates its inputs in blocks of 128");
     let mut fused_cores = 0;
     for name in ["m1", "m80", "m256", "m256-a8", "m4096-a8"] {
         let path = root.join(name);
