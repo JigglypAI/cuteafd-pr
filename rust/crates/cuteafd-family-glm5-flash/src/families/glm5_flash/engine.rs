@@ -614,6 +614,17 @@ pub struct LocalExl3<'a> {
     pub loads: RefCell<usize>,
 }
 
+/// The step of a layer whose experts may not be resident yet. The front and the shared expert write the rows for the
+/// input that fits the layers resident before `load`, so `input` is settled before it too: asked again afterwards, it
+/// could name the mixed rows of a layer just loaded, which nobody wrote.
+fn windowed_experts<I>(input: impl FnOnce() -> Result<I>, shared: impl FnOnce() -> Result<()>,
+    load: impl FnOnce() -> Result<()>, run: impl FnOnce(I) -> Result<()>) -> Result<()> {
+    let input = input()?;
+    shared()?;
+    load()?;
+    run(input)
+}
+
 impl LocalExl3<'_> {
     /// Makes `layer` and the following admitted IDs resident, never the IDs between them.
     pub fn ensure(&self, layer: usize, stream: *mut c_void) -> Result<()> {
@@ -5522,18 +5533,16 @@ impl<'a> GlmfEngine<'a> {
                     ("out", w.delta.buffer.ptr)], &[rows]);
             }
             Experts::LocalExl3(local) => {
-                shared()?;
-                local.ensure(index, self.stream)?;
-                let input = local_input()?;
-                let mut resident = local.resident.borrow_mut();
-                let (_, experts) = resident.as_mut().context("EXL3 window")?;
-                // SAFETY: wire rows, routes and the shared-expert rows are complete in
-                // stream order; delta retains the reduction through its consumers.
-                unsafe {
-                    experts.run_into(crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t, input,
-                        w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, w.shared.buffer.ptr, w.delta.buffer.ptr, self.stream)?;
-                }
-                return Ok(());
+                return windowed_experts(local_input, shared, || local.ensure(index, self.stream), |input| {
+                    let mut resident = local.resident.borrow_mut();
+                    let (_, experts) = resident.as_mut().context("EXL3 window")?;
+                    // SAFETY: wire rows, routes and the shared-expert rows are complete in
+                    // stream order; delta retains the reduction through its consumers.
+                    unsafe {
+                        experts.run_into(crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t, input,
+                            w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, w.shared.buffer.ptr, w.delta.buffer.ptr, self.stream)
+                    }
+                });
             }
             Experts::Spark { transport, decode_handoff } => {
                 // The compact reducer adds the shared expert plane to the rank partials.
@@ -6158,6 +6167,42 @@ mod prefill_lane_tests {
 
 
 
+}
+
+#[cfg(test)]
+mod windowed_expert_tests {
+    use super::windowed_experts;
+    use std::cell::{Cell, RefCell};
+
+    /// Two layers that take turns in a window of one. A step writes the mixed rows only for a layer that is resident
+    /// when it starts, and the wire rows otherwise; its experts must read the rows it wrote.
+    #[test]
+    fn a_reloaded_layer_reads_the_rows_its_step_wrote() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Rows { Wire, Mixed }
+        let (resident, loads) = (RefCell::new(vec![0usize]), Cell::new(0));
+        let choice = |layer: usize| if resident.borrow().contains(&layer) { Rows::Mixed } else { Rows::Wire };
+        for (layer, expected) in [(0, Rows::Mixed), (1, Rows::Wire), (0, Rows::Wire), (0, Rows::Mixed), (1, Rows::Wire)] {
+            let front = choice(layer);
+            let (written, read) = (Cell::new(None), Cell::new(None));
+            windowed_experts(|| Ok(choice(layer)), || { written.set(Some(choice(layer))); Ok(()) }, || {
+                if !resident.borrow().contains(&layer) { *resident.borrow_mut() = vec![layer]; loads.set(loads.get() + 1); }
+                Ok(())
+            }, |input| {
+                assert!(resident.borrow().contains(&layer), "the experts run on a resident layer");
+                read.set(Some(input));
+                Ok(())
+            }).unwrap();
+            assert_eq!((front, written.get(), read.get()), (expected, Some(expected), Some(expected)), "layer {layer}");
+        }
+        assert_eq!(loads.get(), 3);
+        // The only backend with a window takes this path.
+        let source = include_str!("engine.rs").split("\n#[cfg(test)]").next().unwrap();
+        let arm = source.split_once("    fn moe_experts(").unwrap().1.split_once("Experts::LocalExl3(local) => {").unwrap().1
+            .split_once("Experts::Spark {").unwrap().0;
+        assert!(arm.trim_start().starts_with("return windowed_experts(local_input, shared, || local.ensure(index, self.stream), |input| {"));
+        assert_eq!(source.matches(".ensure(index,").count(), 1);
+    }
 }
 
 #[cfg(test)]
