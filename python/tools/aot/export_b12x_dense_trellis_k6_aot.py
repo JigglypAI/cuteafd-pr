@@ -270,8 +270,48 @@ ERGO_SHAPES = (
     ("ergo_dense_down_tp2", 16384, 8192, 2),
     ("ergo_lm_head", 8192, 262144, 1),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES}
-F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320)
+# DeepSeek V4.1 Flash Mia EXL3 (#887): MUL1 codebook only (no MCG/FITQ, no K8 clones).
+# Backbone head (129280 / TP2 64640, F32 output) and indexer.wq_b are K6; backbone core
+# attention (wq_a, wkv, wq_b, 8x wo_a.slice, wo_b) and shared_experts are K5 (with TP2
+# output-sharded wq_b/wo_b/shared_w1/w3 and input-sharded shared_w2); MTP 0..2 dense
+# (main_proj, attention, shared_experts) ship at K4 (MIN 2.9bpw) and K3 (MAX 2xRTX).
+_V41_MTP_DENSE = (
+    ("v41_mtp_main_proj", 15360, 5120, 1),
+    ("v41_mtp_q_a", 5120, 1280, 1),
+    ("v41_mtp_kv", 5120, 512, 1),
+    ("v41_mtp_q_b", 1280, 32768, 1),
+    ("v41_mtp_q_b_tp2", 1280, 16384, 1),
+    ("v41_mtp_o_a_slice", 4096, 1024, 1),
+    ("v41_mtp_o_b", 8192, 5120, 1),
+    ("v41_mtp_o_b_tp2", 8192, 2560, 1),
+    ("v41_mtp_shared_gate_up", 5120, 2304, 1),
+    ("v41_mtp_shared_gate_up_tp2", 5120, 1152, 1),
+    ("v41_mtp_shared_down", 2304, 5120, 1),
+    ("v41_mtp_shared_down_tp2", 1152, 5120, 2),
+)
+V41_SHAPES = (
+    # Backbone K6
+    ("v41_head", 5120, 129280, 1),
+    ("v41_head_tp2", 5120, 64640, 1),
+    ("v41_indexer_q_b", 1280, 4096, 1),
+    # Backbone K5
+    ("v41_q_a", 5120, 1280, 1, 5),
+    ("v41_kv", 5120, 512, 1, 5),
+    ("v41_q_b", 1280, 32768, 1, 5),
+    ("v41_q_b_tp2", 1280, 16384, 1, 5),
+    ("v41_o_a_slice", 4096, 1024, 1, 5),
+    ("v41_o_b", 8192, 5120, 1, 5),
+    ("v41_o_b_tp2", 8192, 2560, 1, 5),
+    ("v41_shared_gate_up", 5120, 2304, 1, 5),
+    ("v41_shared_gate_up_tp2", 5120, 1152, 1, 5),
+    ("v41_shared_down", 2304, 5120, 1, 5),
+    ("v41_shared_down_tp2", 1152, 5120, 2, 5),
+    # MTP 0..2 K4 (MIN) and K3 (MAX)
+    *((*shape, 4) for shape in _V41_MTP_DENSE),
+    *((*shape, 3) for shape in _V41_MTP_DENSE),
+)
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES}
+F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2)})
 
 
@@ -284,7 +324,10 @@ def _bits(item):
 
 
 def _suffix(item):
-    return "_k8" if _bits(item) == 8 else ""
+    bits = _bits(item)
+    if bits == 6 or (bits == 4 and item[0].startswith("step5_")):
+        return ""
+    return f"_k{bits}"
 
 
 def _key(item):
@@ -430,7 +473,7 @@ def _codebooks(name, bits=6, shared=None):
         return shared[(name, bits)]
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_")):
+    if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_", "v41_")):
         return ("mul1",)
     return ("mcg", "mul1", *(_fitq_dense(bits) if name.startswith(FITQ_DENSE_PREFIXES) else ()))
 

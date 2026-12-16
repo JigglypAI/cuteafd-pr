@@ -553,6 +553,8 @@ if [[ "$exl3_aot" == ON ]]; then
   IFS=';' read -ra wip_family_list <<<"$expert_families"
   for wip_family in "${wip_family_list[@]}"; do
     [[ "$wip_family" == *:exl3-k* ]] || continue
+    [[ "$role" == coordinator && "$wip_family" == ergo:exl3-* ]] && continue
+    [[ "$role" == expert && "$wip_family" == v41_dspark:exl3-* ]] && continue
     wip_package="exl3-${wip_family%%:*}-${wip_family#*:exl3-}"
     python3 "$source_dir/python/tools/aot/package_exl3_aot.py" install \
       --package "$build_dir/native/$wip_package" --output "$output_dir/exl3/$wip_package"

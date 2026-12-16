@@ -235,7 +235,7 @@ def derive(repo, matrix, scope='all', environ=None):
                 continue
             if kind not in ('fp8', 'bf16', 'nvfp4', 'nvfp4a4', 'mxfp8') and not kind.startswith('exl3-k'):
                 continue
-            if family in ('glmfdense', 'inkling2_mini'):
+            if family in ('glmfdense', 'inkling2_mini', 'v41_dspark'):
                 continue  # Dense-only / local-only families have no Spark package.
             format = 'exl3' if kind.startswith('exl3-k') else kind
             formats = (format, 'nvfp4a4') if format == 'nvfp4' and family != 'step5' else (format,)
@@ -282,7 +282,10 @@ def requirements(repo, matrix, scope):
         count = int(values.get('SPARK_COUNT', '0'))
         tp = count or 1
         programs = set()
-        if family == 'deepseek_v4':
+        if family == 'deepseek_v41':
+            if any(s.startswith('v41:exl3-') for s in experts):
+                programs = {'dense_trellis_k6'}
+        elif family == 'deepseek_v4':
             tag = 'dsv4p' if any(s.startswith('dsv4p:') for s in experts) else 'dsv4f'
             programs = {tag, tag + '2'} if dual else {tag}
         elif family == 'glm5':
@@ -642,8 +645,9 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(set(entry['roles']) <= set(roles.get('spark_tp_roles', [])),
                             f'V41_EXPERT_TP_AOT.json missing roles {entry["roles"]}')
                     symbol_role = '' if entry['spark_tp'] == 4 else '_spark_tp' + str(entry['spark_tp'])
-                    require(f'cuteafd_v41{symbol_role}_expert_launch' in symbols,
-                            f'missing V4.1 Spark TP{entry["spark_tp"]} native package')
+                    if not any(s.startswith('v41:exl3-') for s in entry['experts']):
+                        require(f'cuteafd_v41{symbol_role}_expert_launch' in symbols,
+                                f'missing V4.1 Spark TP{entry["spark_tp"]} native package')
                     if entry['nvfp4']:
                         suffix = '' if entry['spark_tp'] == 4 else '_spark_tp' + str(entry['spark_tp'])
                         require(f'cuteafd_v41_nvfp4{suffix}_expert_launch' in symbols,

@@ -416,12 +416,14 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
                 self.assertIn('FITQ routed experts ship', ' '.join(result.stderr.split()))
-        # The 2p53 tag is the FITQ t2p5/t3 package's alone; other spellings are not tags.
-        for invalid in ('qwen4moe:exl3-k2p53', 'qwen4moe:exl3-k2p53-mul1', 'glmf:exl3-k2p53-fitq'):
+        # The 2p53 tag is the FITQ t2p5/t3 or V4.1 MUL1 K=2.5/3 package's alone; other spellings are rejected.
+        for invalid in ('qwen4moe:exl3-k2p53', 'qwen4moe:exl3-k2p53-mul1', 'glmf:exl3-k2p53-fitq',
+                        'v41_dspark:exl3-k2p53-mul1'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
-                self.assertIn('ship as qwen4moe:exl3-k2p53-fitq only', ' '.join(result.stderr.split()))
+                self.assertIn('ship as qwen4moe:exl3-k2p53-fitq or v41:exl3-k2p53-mul1 only',
+                              ' '.join(result.stderr.split()))
         # The 23q tags are the FITQ Q packages' alone.
         for invalid in ('qwen4moe:exl3-k23q3', 'qwen4moe:exl3-k23q2-mul1', 'glmf:exl3-k23q3-fitq'):
             with self.subTest(invalid=invalid):
@@ -434,6 +436,110 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
+
+    def test_v41_exl3_backbone_and_dspark_cmake_rules(self):
+        # SM120 builds both exl3-v41-k2p53-mul1 and exl3-v41_dspark-k34-mul1.
+        for arch in ('120', '120f'):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(arch))
+                result = self.cmake(root, build, [
+                    '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1',
+                ])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+                self.assertEqual(len(commands), 2)
+                v41_cmd = next(line for line in commands if '--geometry v41 ' in line)
+                self.assertIn('--bits 25 3', v41_cmd)
+                self.assertIn('--codebook mul1', v41_cmd)
+                self.assertIn('--require-layout rtx-tp1,rtx-tp2', v41_cmd)
+                self.assertIn('exl3-v41-k2p53-mul1/manifest.json', rules)
+                dspark_cmd = next(line for line in commands if '--geometry v41_dspark ' in line)
+                self.assertIn('--bits 3 4', dspark_cmd)
+                self.assertIn('--codebook mul1', dspark_cmd)
+                self.assertIn('--require-layout rtx-tp1,rtx-tp2', dspark_cmd)
+                self.assertIn('exl3-v41_dspark-k34-mul1/manifest.json', rules)
+        # SM121 skips v41_dspark and builds v41 with compact companions across worlds 2..8.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, build, [
+                '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1',
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (build / 'build.ninja').read_text()
+            commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+            self.assertEqual(len(commands), 1)
+            self.assertIn('--geometry v41 ', commands[0])
+            self.assertIn('--bits 25 3', commands[0])
+            self.assertIn('--codebook mul1', commands[0])
+            self.assertIn('--compact-companions', commands[0])
+            self.assertIn('--profile tp2-width1152', commands[0])
+            self.assertNotIn('v41_dspark', rules)
+        # Explicit Spark count narrows v41:exl3 cleanly (Mia MIN = 2 Sparks -> tp2-width1152).
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, build, [
+                '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1',
+                '-DCUTEAFD_GENERIC_SPARK_COUNTS=v41:exl3=2',
+            ])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (build / 'build.ninja').read_text()
+            commands = [line for line in rules.splitlines() if 'package_exl3_aot.py build' in line]
+            self.assertEqual(len(commands), 1)
+            self.assertIn('--profile tp2-width1152', commands[0])
+            self.assertIn('--require-layout tp2-rank0,tp2-rank1', commands[0])
+            self.assertNotIn('--profile tp3-', commands[0])
+        # v41 and v41_dspark reject non-mul1 codebooks.
+        for invalid in ('v41:exl3-k2p53', 'v41:exl3-k2p53-fitq', 'v41_dspark:exl3-k34', 'v41_dspark:exl3-k34-fitq'):
+            with self.subTest(invalid=invalid):
+                result, _ = self.configure('-DCUTEAFD_CUDA_ARCHITECTURES=120',
+                                           f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
+                self.assertNotEqual(result.returncode, 0, invalid)
+                self.assertIn('requires -mul1', ' '.join(result.stderr.split()))
+
+    def test_v41_dense_trellis_cmake_opt_in_is_coordinator_exl3_only(self):
+        dsv4_cmake = RULES.with_name('dsv4_programs.cmake')
+        cases = [
+            ('coordinator_exl3', '120', 'v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1', True),
+            ('coordinator_official', '120', '', False),
+            ('spark_exl3', '121', 'v41:exl3-k2p53-mul1', False),
+        ]
+        for label, arch, families, expect_v41 in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                out = root / 'result.txt'
+                (root / 'CMakeLists.txt').write_text(f'''
+cmake_minimum_required(VERSION 3.24)
+project(dsv4_v41_probe NONE)
+set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES "{arch}")
+set(CUTEAFD_ENABLE_V41_EXPERT_AOT ON)
+set(CUTEAFD_ENABLE_EXL3_PACKAGES ON)
+set(CUTEAFD_EXPERT_FAMILIES "{families}")
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(CUTEAFD_DSV4_DECODE_ROWS 64)
+set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
+set(CUTEAFD_GLMF_WIDE_DECODE_ROWS 128)
+set(CUTEAFD_DSV4_MAX_CONTEXT 1048576)
+set(CUTEAFD_LIVE_ROW_FAMILIES "")
+set(Python3_EXECUTABLE python3)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{dsv4_cmake}")
+file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n")
+''')
+                proc = self.cmake(root, build, [])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                lines = dict(line.split('=', 1) for line in out.read_text().splitlines())
+                if expect_v41:
+                    self.assertIn('dense_trellis_k6', lines['GEOM'].split(','))
+                    self.assertIn('v41', lines['DENSE'].split(';'))
+                else:
+                    self.assertNotIn('dense_trellis_k6', lines['GEOM'].split(','))
+                    self.assertNotIn('v41', lines['DENSE'].split(';'))
 
 
 if __name__ == '__main__':

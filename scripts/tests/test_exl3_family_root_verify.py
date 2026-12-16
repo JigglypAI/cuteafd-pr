@@ -31,7 +31,7 @@ def load_tool():
     return module
 
 
-@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4"])
+@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "v41"])
 def test_generic_spark_profiles_cover_every_nonempty_whole_block_rank(geometry):
     tool = load_tool()
     intermediate = tool.GEOMETRIES[geometry][1]
@@ -54,7 +54,7 @@ def test_generic_spark_profiles_cover_every_nonempty_whole_block_rank(geometry):
             assert max(ranks.values()) - min(ranks.values()) <= 128
 
 
-@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4"])
+@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "v41"])
 def test_default_profiles_follow_checkpoint_package_ranges(geometry):
     tool = load_tool()
     legacy = tool.build_profiles("spark", geometry)
@@ -64,12 +64,13 @@ def test_default_profiles_follow_checkpoint_package_ranges(geometry):
     assert tool.build_profiles("spark", geometry, all_spark_counts=True) == tool.profiles_for_role("spark", geometry)
 
 
-@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "kimik3", "ernie55f"])
+@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "kimik3", "ernie55f", "v41"])
 def test_cmake_spark_profiles_exist_in_production_package(tmp_path, geometry):
     import subprocess
     tool = load_tool()
     script = tmp_path / 'profiles.cmake'
     output = tmp_path / 'profiles.txt'
+    tag = "k2p53-mul1" if geometry == "v41" else "k45-mul1" if geometry == "ernie55f" else "k23"
     script.write_text(f'''
 cmake_minimum_required(VERSION 3.20)
 function(add_custom_command)
@@ -83,7 +84,7 @@ set(CMAKE_CURRENT_SOURCE_DIR "{REPO}/native")
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 121)
 set(CUDAToolkit_INCLUDE_DIRS unused)
-set(CUTEAFD_EXPERT_FAMILIES "{geometry}:exl3-{"k45-mul1" if geometry == "ernie55f" else "k23"}")
+set(CUTEAFD_EXPERT_FAMILIES "{geometry}:exl3-{tag}")
 include("{REPO}/native/cmake/shared/exl3.cmake")
 ''')
     subprocess.run(['cmake', '-P', str(script)], check=True, capture_output=True, text=True)
@@ -672,3 +673,51 @@ def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
         if not registers:
             with pytest.raises(ValueError, match="requires a newer SparkInfer pin"):
                 caps.require_routed_fitq_t2p5()
+
+
+def test_mul1_k2p5_probe_needs_the_registered_k2p5_constant(tmp_path, monkeypatch):
+    """#887: the MUL1 K=2.5 pin probe requires both routed MUL1 support and a module-level
+    `MUL1_K2P5_BITS = 25` definition in `b12x/moe/_shared/trellis_codebooks.py`."""
+    import sys
+
+    monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
+    sys.modules.pop("_pinned_sparkinfer", None)
+    sys.modules.pop("_sparkinfer_capabilities", None)
+    import _pinned_sparkinfer as pinned
+    import _sparkinfer_capabilities as caps
+
+    def tree(name, codebooks_text, *, with_mul1=True):
+        root = tmp_path / name
+        codebooks = root / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+        codebooks.parent.mkdir(parents=True)
+        prefix = 'MUL1 = "mul1"\nCODEBOOKS = ("mcg", "mul1")\n' if with_mul1 else 'CODEBOOKS = ("mcg",)\n'
+        codebooks.write_text(prefix + codebooks_text, encoding="utf-8")
+        mixed = root / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+        mixed.parent.mkdir(parents=True)
+        mixed.write_text("MUL1\n" if with_mul1 else "MCG\n", encoding="utf-8")
+        return root
+
+    registered = tree("registered", "MUL1_K2P5_BITS = 25\n")
+    assert caps.supports_routed_mul1_k2p5(registered)
+    caps.require_routed_mul1_k2p5(registered, "fixture")
+    for name, text, with_mul1 in (
+        ("no_mul1", "MUL1_K2P5_BITS = 25\n", False),
+        ("absent", "MUL1_BITS = (2, 3, 4)\n", True),
+        ("commented", "# MUL1_K2P5_BITS = 25\n", True),
+        ("indented", "if True:\n    MUL1_K2P5_BITS = 25\n", True),
+        ("wrong_value", "MUL1_K2P5_BITS = 26\n", True),
+    ):
+        unregistered = tree(name, text, with_mul1=with_mul1)
+        assert not caps.supports_routed_mul1_k2p5(unregistered), name
+        with pytest.raises(ValueError, match=r"MUL1 K=2\.5 .*requires a newer SparkInfer pin \(current revision fixture"):
+            caps.require_routed_mul1_k2p5(unregistered, "fixture")
+    assert not caps.supports_routed_mul1_k2p5(tmp_path / "missing")
+    # Current pinned tree agrees with its own trellis_codebooks.py.
+    pinned_cb = pinned.SOURCE / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+    if pinned_cb.is_file():
+        registers = any(line == "MUL1_K2P5_BITS = 25" or line.startswith("MUL1_K2P5_BITS = 25 ")
+                        for line in pinned_cb.read_text(encoding="utf-8").splitlines())
+        assert caps.supports_routed_mul1_k2p5() == (caps.supports_routed_mul1() and registers)
+        if not registers:
+            with pytest.raises(ValueError, match="requires a newer SparkInfer pin"):
+                caps.require_routed_mul1_k2p5()

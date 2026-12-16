@@ -193,9 +193,10 @@ def export_jobs(ernie55f_target=False):
             # exl3-k<bits>[-mul1|-fitq]: the routed-expert codebook package suffix.
             codebook = next((c for c in ("mul1", "fitq") if kind.endswith(f"-{c}")), None)
             bits = kind.removesuffix(f"-{codebook}").removeprefix("exl3-k")
-            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake).
+            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake);
+            # 2p53 encodes the K=2.5 + K=3 pair (width token 25 + 3).
             q3 = kind == "exl3-k23q3-fitq"
-            tiers = ["1032", "1033"] if q3 else list(bits)
+            tiers = ["25", "3"] if bits == "2p53" else ["1032", "1033"] if q3 else list(bits)
             suffix = f"-{codebook}" if codebook else ""
             codebook_args = ["--codebook", codebook, *(["--fitq-q-a8"] if q3 else [])] if codebook else []
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [

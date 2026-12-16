@@ -30,8 +30,12 @@ else:
 
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
+V41_EXL3_RELEASES = (
+    'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw',
+    'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000',
+)
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
-                'deepseek-ai/DeepSeek-V4.1-Flash-1214')
+                'deepseek-ai/DeepSeek-V4.1-Flash-1214', *V41_EXL3_RELEASES)
 LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
@@ -769,9 +773,23 @@ def family_scopes(cards, config_reader):
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
-            # The V4.1 coordinator and expert exports (native, NVFP4, FP8, attention).
+            # The V4.1 coordinator and expert exports (native, NVFP4, FP8, attention, EXL3).
             env['CUTEAFD_WIP_V41_AOT'] = 'ON'
-            if count != 4 and count in native_spark_artifacts('v41'):
+            model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+            model_fmt = None if not model or Path(model).expanduser().is_dir() else model_id_format(model)
+            is_exl3 = (
+                model_fmt == 'exl3' if model_fmt is not None
+                else config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3'
+            )
+            if is_exl3:
+                if exl3_codebook_suffix(family, values) != '-mul1':
+                    raise ValueError('deepseek_v41 routed EXL3 checkpoints ship MUL1 only')
+                scopes.update(('v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'))
+                if count:
+                    if not 1 <= count <= 8:
+                        raise ValueError(f'invalid Spark TP {count}')
+                    counts.add(f'v41:exl3={count}')
+            elif count != 4 and count in native_spark_artifacts('v41'):
                 roles.add('tp' + str(count))
         if family in VISION_ATTENTION_FAMILIES and values.get('VISION', 'auto') != 'off':
             env['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
@@ -978,7 +996,7 @@ def family_scopes(cards, config_reader):
                     env['CUTEAFD_WIP_MIMO_GEOMETRIES'] = ';'.join(sorted(set(env.get('CUTEAFD_WIP_MIMO_GEOMETRIES', '').split(';')) - {''} | wanted))
         card_scopes, scopes = scopes, scopes_before | scopes
         if count:
-            spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:'))}
+            spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
     if ling_worlds:
         env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),

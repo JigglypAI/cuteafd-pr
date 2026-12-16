@@ -33,6 +33,8 @@ wip_native_required_items() {
     case "$family" in
       *:exl3-k*)
         [[ "$exl3_aot" == ON ]] || continue
+        [[ "$role" == coordinator && "$family" == ergo:exl3-* ]] && continue
+        [[ "$role" == expert && "$family" == v41_dspark:exl3-* ]] && continue
         printf 'dir exl3\nfile exl3/exl3-%s-%s/manifest.json\n' "${family%%:*}" "${family#*:exl3-}"
         continue ;;
       *:fp8) package="fp8-${family%%:*}" ;;

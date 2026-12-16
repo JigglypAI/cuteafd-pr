@@ -347,6 +347,8 @@ for release_family in "${release_family_list[@]}"; do
   [[ "$release_family" == *:exl3-k* ]] || continue
   # Ergo's coordinator uses union PROGRAMS.json (ergo_exl3_grouped); exl3-ergo-k45-mul1 is Spark-only.
   [[ "$role" == coordinator && "$release_family" == ergo:exl3-* ]] && continue
+  # V4.1 EXL3 MTP (v41_dspark) runs on RTX coordinator only; exl3.cmake skips it on Spark.
+  [[ "$role" == expert && "$release_family" == v41_dspark:exl3-* ]] && continue
   release_package="exl3-${release_family%%:*}-${release_family#*:exl3-}"
   python3 "$build_root/source/python/tools/aot/package_exl3_aot.py" install \
     --package "$build_root/native/$release_package" --output "$output_dir/exl3/$release_package"
