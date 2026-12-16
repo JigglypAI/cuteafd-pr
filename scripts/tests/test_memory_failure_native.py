@@ -194,3 +194,39 @@ int main() {
     assert built.returncode == 0, built.stderr
     ran = subprocess.run([str(executable)], capture_output=True, text=True)
     assert ran.returncode == 0, ran.stderr
+
+
+def test_cublas_out_of_memory_is_refused_gpu_memory(tmp_path):
+    """A failed cuBLAS allocation during a V4.1 capture must look like any other refused GPU memory."""
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+
+    def function(path, signature):
+        return signature + (ROOT / path).read_text().split(signature, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+
+    source = tmp_path / "blas_status.cc"
+    source.write_text(r'''
+#include "cuteafd_native.h"
+#include <cassert>
+#include <cstdint>
+enum cublasStatus_t { CUBLAS_STATUS_SUCCESS = 0, CUBLAS_STATUS_ALLOC_FAILED = 3, CUBLAS_STATUS_INVALID_VALUE = 7 };
+constexpr int cudaErrorMemoryAllocation = 2;
+''' + function("native/shared/include/blas_owner.h", "inline int32_t raw_cuda_status(cublasStatus_t status) {")
+        + function("native/shared/cuda/linear.cu", "cuteafd_status_t status_from_cublas(cublasStatus_t status) {") + r'''
+int main() {
+  assert(raw_cuda_status(CUBLAS_STATUS_SUCCESS) == 0);
+  assert(raw_cuda_status(CUBLAS_STATUS_ALLOC_FAILED) == cudaErrorMemoryAllocation);
+  assert(raw_cuda_status(CUBLAS_STATUS_INVALID_VALUE) == -7);
+  assert(status_from_cublas(CUBLAS_STATUS_SUCCESS) == CUTEAFD_STATUS_OK);
+  assert(status_from_cublas(CUBLAS_STATUS_ALLOC_FAILED) == CUTEAFD_STATUS_ALLOCATION_FAILED);
+  assert(status_from_cublas(CUBLAS_STATUS_INVALID_VALUE) == CUTEAFD_STATUS_INTERNAL_ERROR);
+}
+''')
+    executable = tmp_path / "blas_status"
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "native/shared/include"),
+                    str(source), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True)
+    for name in ("v41_attention_ops", "v41_compressor", "v41_dspark"):
+        launches = (ROOT / f"native/families/deepseek_v41/cuda/{name}.cu").read_text()
+        assert "cuteafd::raw_cuda_status(" in launches and "(cublasStatus_t" not in launches

@@ -134,7 +134,6 @@ extern "C" int32_t cuteafd_v41_attention_rope_live(const uint16_t* input, const 
 namespace {
 constexpr uint64_t kGroupedWorkspace = 4*1024*1024;
 struct GroupedHandle { std::shared_ptr<cuteafd::BlasOwner> owner; cublasHandle_t blas; void* workspace; int device; };
-int32_t blas_status(cublasStatus_t s) { return s==CUBLAS_STATUS_SUCCESS ? 0 : -int32_t(s); }
 }
 extern "C" int32_t cuteafd_v41_grouped_output_create(void* workspace, uint64_t bytes, void** out) {
   if (!out) return cudaErrorInvalidValue;
@@ -146,7 +145,7 @@ extern "C" int32_t cuteafd_v41_grouped_output_create(void* workspace, uint64_t b
   if(status!=cudaSuccess) {delete h;return status;}
   auto result=cuteafd::borrow_blas(false,h->owner,"v41/blas/grouped-output");
   if(result==CUBLAS_STATUS_SUCCESS)h->blas=h->owner->gemm;
-  if(result!=CUBLAS_STATUS_SUCCESS) {delete h;return blas_status(result);}
+  if(result!=CUBLAS_STATUS_SUCCESS) {delete h;return cuteafd::raw_cuda_status(result);}
   h->workspace=workspace;*out=h;return 0;
 }
 extern "C" int32_t cuteafd_v41_grouped_output_destroy(void* opaque) {
@@ -169,11 +168,11 @@ extern "C" int32_t cuteafd_v41_grouped_output_launch(void* opaque, const uint16_
       !disjoint(h->workspace,kGroupedWorkspace,output,c)) return cudaErrorInvalidValue;
   auto result=cuteafd::bind_blas(h->owner,reinterpret_cast<cudaStream_t>(stream),
       h->workspace,kGroupedWorkspace,CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
-  if(result!=CUBLAS_STATUS_SUCCESS) return blas_status(result);
+  if(result!=CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(result);
   const float alpha=1,beta=0;
   // Column-major W^T [1024,4096] times strided token columns; group slices
   // interleave within each row but share no elements. No transpose/copy kernels.
-  return blas_status(cublasGemmStridedBatchedEx(h->blas,CUBLAS_OP_T,CUBLAS_OP_N,
+  return cuteafd::raw_cuda_status(cublasGemmStridedBatchedEx(h->blas,CUBLAS_OP_T,CUBLAS_OP_N,
       1024,rows,4096,&alpha,weight,CUDA_R_16BF,4096,1024LL*4096,
       input,CUDA_R_16BF,8*4096,4096,&beta,output,CUDA_R_16BF,8*1024,1024,
       8,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));

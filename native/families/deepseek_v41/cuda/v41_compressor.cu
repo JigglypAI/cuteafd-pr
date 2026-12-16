@@ -19,7 +19,6 @@ bool disjoint(const void* a,uint64_t na,const void* b,uint64_t nb) {
   const auto x=reinterpret_cast<uintptr_t>(a),y=reinterpret_cast<uintptr_t>(b);
   return x+na<=y || y+nb<=x;
 }
-int32_t bs(cublasStatus_t s){return s==CUBLAS_STATUS_SUCCESS?0:-int32_t(s);}
 struct ProjectionPlan {
   cublasLtMatmulDesc_t operation=nullptr;
   cublasLtMatrixLayout_t weight=nullptr,input=nullptr,output=nullptr;
@@ -197,11 +196,11 @@ extern "C" int32_t cuteafd_v41_compressor_create(void* workspace,uint64_t bytes,
   if(cuda!=cudaSuccess){delete h;return cuda;}
   auto status=cuteafd::borrow_blas(true,h->owner,"v41/blas/serving");
   if(status==CUBLAS_STATUS_SUCCESS)h->blas=h->owner->lt;
-  if(status!=CUBLAS_STATUS_SUCCESS){delete h;return bs(status);}
+  if(status!=CUBLAS_STATUS_SUCCESS){delete h;return cuteafd::raw_cuda_status(status);}
   const int n[]={512,512,128,32},k[]={5120,5120,512,5120};
   for(int i=0;i<4;++i) {
     status=create_plan(h,h->plans[i],n[i],k[i],i==0?CUDA_R_32F:CUDA_R_16BF);
-    if(status!=CUBLAS_STATUS_SUCCESS){delete h;return bs(status);}
+    if(status!=CUBLAS_STATUS_SUCCESS){delete h;return cuteafd::raw_cuda_status(status);}
   }
   h->workspace=workspace;*output=h;return 0;
 }
@@ -216,7 +215,7 @@ static int32_t project(void* opaque,const uint16_t* input,
   if(cuda!=cudaSuccess)return cuda;
   if(device!=h->device)return cudaErrorInvalidDevice;
   const auto owner_status=cuteafd::check_blas_owner(h->owner);
-  if(owner_status!=CUBLAS_STATUS_SUCCESS)return bs(owner_status);
+  if(owner_status!=CUBLAS_STATUS_SUCCESS)return cuteafd::raw_cuda_status(owner_status);
   const uint64_t x=uint64_t(rows)*k*2,w=uint64_t(n)*k*2,o=uint64_t(rows)*n*(ratio==2?4:2);
   if(!valid(input,x,16)||!valid(weight,w,16)||!valid(output,o,16)||
       !disjoint(input,x,output,o)||!disjoint(weight,w,output,o)||
@@ -225,9 +224,9 @@ static int32_t project(void* opaque,const uint16_t* input,
   if(n!=512 && ratio!=1)return cudaErrorInvalidValue;
   auto& plan=h->plans[n==512?(ratio==2?0:1):(n==128?2:3)];
   auto status=set_rows(plan,uint64_t(rows));
-  if(status!=CUBLAS_STATUS_SUCCESS)return bs(status);
+  if(status!=CUBLAS_STATUS_SUCCESS)return cuteafd::raw_cuda_status(status);
   const float alpha=1,beta=0;
-  return bs(cublasLtMatmul(h->blas,plan.operation,&alpha,weight,plan.weight,input,plan.input,
+  return cuteafd::raw_cuda_status(cublasLtMatmul(h->blas,plan.operation,&alpha,weight,plan.weight,input,plan.input,
       &beta,output,plan.output,output,plan.output,&plan.algorithm,h->workspace,workspace_bytes,
       reinterpret_cast<cudaStream_t>(stream)));
 }

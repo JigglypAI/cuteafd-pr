@@ -111,7 +111,6 @@ struct MarkovHandle {
   TensorHeadPlan tensor;
 };
 constexpr uint64_t kMarkovWorkspace = 4 * 1024 * 1024;
-int32_t blas_status(cublasStatus_t status) { return status == CUBLAS_STATUS_SUCCESS ? 0 : -int32_t(status); }
 // Choose once for a canonical 16-row shape, then reuse exactly the same tile
 // and reduction for decode/verify/prefill. No current-row-count heuristics.
 static cublasStatus_t create_tensor_plan(MarkovHandle* handle) {
@@ -198,7 +197,7 @@ static int32_t create_head(void* workspace, uint64_t bytes, void** output, int w
   handle->role = role;
   if (mode == 0) {
     const auto created = cuteafd::borrow_blas(false, handle->owner, cuteafd::vocabulary_head_blas_owner(role));
-    if (created != CUBLAS_STATUS_SUCCESS) { delete handle; return blas_status(created); }
+    if (created != CUBLAS_STATUS_SUCCESS) { delete handle; return cuteafd::raw_cuda_status(created); }
     handle->blas = handle->owner->gemm;
   }
   handle->workspace = workspace;
@@ -208,7 +207,7 @@ static int32_t create_head(void* workspace, uint64_t bytes, void** output, int w
   if (mode == 1) {
     handle->tensor.status = create_tensor_plan(handle);
     if (handle->tensor.status != CUBLAS_STATUS_SUCCESS) {
-      const auto error = handle->tensor.status; delete handle; return blas_status(error);
+      const auto error = handle->tensor.status; delete handle; return cuteafd::raw_cuda_status(error);
     }
   }
   *output = handle;
@@ -248,7 +247,7 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
   if (status != cudaSuccess) return status;
   if (device != handle->device) return cudaErrorInvalidDevice;
   const auto owner_status = cuteafd::check_blas_owner(handle->owner);
-  if (owner_status != CUBLAS_STATUS_SUCCESS) return blas_status(owner_status);
+  if (owner_status != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(owner_status);
   const uint64_t e = uint64_t(rows) * width * 2, w = uint64_t(handle->vocab_rows) * width * 2;
   const uint64_t o = uint64_t(rows) * handle->vocab_rows * 4;
   if (!span(embedding, e, 2) || !span(weight, w, 2) || !span(logits, o, 4) ||
@@ -266,23 +265,23 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
 #endif
   if (launch == cuteafd::VocabularyHeadLaunch::InvariantTensorLt) {
     auto& plan = handle->tensor;
-    if (plan.status != CUBLAS_STATUS_SUCCESS) return blas_status(plan.status);
+    if (plan.status != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(plan.status);
     const uint64_t columns = rows;
     auto result = cublasLtMatrixLayoutSetAttribute(plan.input, CUBLASLT_MATRIX_LAYOUT_COLS,
                                                   &columns, sizeof(columns));
-    if (result != CUBLAS_STATUS_SUCCESS) return blas_status(result);
+    if (result != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(result);
     result = cublasLtMatrixLayoutSetAttribute(plan.output, CUBLASLT_MATRIX_LAYOUT_COLS,
                                              &columns, sizeof(columns));
-    if (result != CUBLAS_STATUS_SUCCESS) return blas_status(result);
+    if (result != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(result);
     const float alpha = 1, beta = 0;
-    return blas_status(cublasLtMatmul(plan.blas, plan.operation, &alpha, weight,
+    return cuteafd::raw_cuda_status(cublasLtMatmul(plan.blas, plan.operation, &alpha, weight,
         plan.weight, embedding, plan.input, &beta, logits, plan.output, logits,
         plan.output, &plan.algorithm, handle->workspace, kMarkovWorkspace,
         reinterpret_cast<cudaStream_t>(stream)));
   }
   auto result = cuteafd::bind_blas(handle->owner, reinterpret_cast<cudaStream_t>(stream),
       handle->workspace, kMarkovWorkspace);
-  if (result != CUBLAS_STATUS_SUCCESS) return blas_status(result);
+  if (result != CUBLAS_STATUS_SUCCESS) return cuteafd::raw_cuda_status(result);
   const float alpha = 1, beta = 0;
   // Explicit role/route dispatch (never infer pedantic vs drafter from width):
   // exact vocabulary heads use FP32 CUDA-core math at every admitted model width
@@ -293,7 +292,7 @@ static int32_t launch_head(void* opaque, const uint16_t* embedding,
       cuteafd::VocabularyHeadGemmMath::PedanticFp32;
   const auto compute = pedantic ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F;
   const auto algorithm = pedantic ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-  return blas_status(cublasGemmEx(handle->blas, CUBLAS_OP_T, CUBLAS_OP_N,
+  return cuteafd::raw_cuda_status(cublasGemmEx(handle->blas, CUBLAS_OP_T, CUBLAS_OP_N,
       handle->vocab_rows, rows, width, &alpha, weight, CUDA_R_16BF, width,
       embedding, CUDA_R_16BF, width, &beta, logits, CUDA_R_32F, handle->vocab_rows,
       compute, algorithm));
