@@ -359,6 +359,7 @@ mod tests {
                     })
                 }).collect(),
                 decoder_tiers: vec![4],
+                draft_decoder_tiers: None,
                 storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::Headers,
                 ling3: None, fitq_q_units: Default::default(),
                 resident_bytes: Default::default(),

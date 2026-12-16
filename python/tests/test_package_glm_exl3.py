@@ -107,7 +107,10 @@ class GlmExl3PackageTest(unittest.TestCase):
         # Other geometries keep their policies.
         self.assertEqual([tool.route_block('dsv4p', c, 'coordinator') for c in (256, 1024, 2048, 4096)], [8, 8, 64, 8])
         self.assertEqual([tool.route_block('dsv4p', c, 'spark') for c in (256, 1024, 4096)], [8, 8, 8])
-        self.assertNotIn('v41', tool.GEOMETRIES)
+        self.assertEqual([tool.cooperative_route_block('v41', c, 'coordinator') for c in (80, 256, 1024, 4096)],
+                         [8, 8, 64, 64])
+        self.assertEqual([tool.cooperative_route_block('v41', c, 'spark') for c in (80, 256, 1024, 4096)],
+                         [8, 8, 64, 64])
         self.assertNotIn('dsv4f', tool.GEOMETRIES)
 
     def test_policy_functions_require_an_explicit_role(self):

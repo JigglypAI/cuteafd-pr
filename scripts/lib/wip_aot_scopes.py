@@ -30,8 +30,12 @@ else:
 
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
+V41_EXL3_RELEASES = (
+    'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw',
+    'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000',
+)
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
-                'deepseek-ai/DeepSeek-V4.1-Flash-1214')
+                'deepseek-ai/DeepSeek-V4.1-Flash-1214', *V41_EXL3_RELEASES)
 LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
@@ -769,9 +773,23 @@ def family_scopes(cards, config_reader):
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
-            # The V4.1 coordinator and expert exports (native, NVFP4, FP8, attention).
+            # The V4.1 coordinator and expert exports (native, NVFP4, FP8, attention, EXL3).
             env['CUTEAFD_WIP_V41_AOT'] = 'ON'
-            if count != 4 and count in native_spark_artifacts('v41'):
+            model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+            model_fmt = None if not model or Path(model).expanduser().is_dir() else model_id_format(model)
+            is_exl3 = (
+                model_fmt == 'exl3' if model_fmt is not None
+                else config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3'
+            )
+            if is_exl3:
+                if exl3_codebook_suffix(family, values) != '-mul1':
+                    raise ValueError('deepseek_v41 routed EXL3 checkpoints ship MUL1 only')
+                scopes.update(('v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'))
+                if count:
+                    if not 2 <= count <= 8:
+                        raise ValueError(f'DeepSeek V4.1 EXL3 Spark experts need 2..8 Sparks, not {count}')
+                    counts.add(f'v41:exl3={count}')
+            elif count != 4 and count in native_spark_artifacts('v41'):
                 roles.add('tp' + str(count))
         if family in VISION_ATTENTION_FAMILIES and values.get('VISION', 'auto') != 'off':
             env['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
@@ -978,7 +996,7 @@ def family_scopes(cards, config_reader):
                     env['CUTEAFD_WIP_MIMO_GEOMETRIES'] = ';'.join(sorted(set(env.get('CUTEAFD_WIP_MIMO_GEOMETRIES', '').split(';')) - {''} | wanted))
         card_scopes, scopes = scopes, scopes_before | scopes
         if count:
-            spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:'))}
+            spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
     if ling_worlds:
         env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),
@@ -1091,6 +1109,39 @@ def ernie55_target_manifest_ok(manifest):
             and families.get('ernie55f', {}).get('target_only') is True
             and 'ernie55f' in dense.get('architectures', [])
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
+
+
+def v41_exl3_dense_manifest_ok(manifest):
+    """Seal the exact 28 DeepSeek V4.1 Mia EXL3 dense MUL1 shapes in PROGRAMS.json (#887).
+
+    Independent of the dense trellis exporter: checks `families.dense_trellis_k6.architectures`
+    and every required `(K, N, side, bits)` MUL1 row policy plus its `dense_trellis_k6_*`
+    native/input/output program names so an `all` release cannot silently omit V4.1 shapes.
+    """
+    dense = manifest.get('families', {}).get('dense_trellis_k6', {})
+    if 'v41' not in dense.get('architectures', []):
+        return False
+    mtp_tp1 = (
+        (15360, 5120, 1), (5120, 1280, 1), (5120, 512, 1), (1280, 32768, 1),
+        (4096, 1024, 1), (8192, 5120, 1), (5120, 2304, 1), (2304, 5120, 1),
+    )
+    required = {
+        (5120, 129280, 1, 6), (5120, 64640, 1, 6), (1280, 4096, 1, 6),
+        (5120, 1280, 1, 5), (5120, 512, 1, 5), (1280, 32768, 1, 5),
+        (4096, 1024, 1, 5), (8192, 5120, 1, 5),
+        (5120, 2304, 1, 5), (5120, 1152, 1, 5), (2304, 5120, 1, 5), (1152, 5120, 2, 5),
+        *((*shape, bits) for bits in (4, 3) for shape in mtp_tp1),
+    }
+    dense_programs = {p.get('name') for p in manifest.get('programs', []) if p.get('family') == 'dense_trellis_k6'}
+    present = {
+        (p.get('input_features'), p.get('output_features'), p.get('sharded_side'), p.get('bits', 6))
+        for p in dense.get('row_policies', [])
+        if p.get('codebook') == 'mul1'
+        and all(f'dense_trellis_k6_{p.get(member)}' in dense_programs
+                for member in ('native_program', 'native_input', 'output_program'))
+        and (p.get('output_features') not in (129280, 64640) or str(p.get('output_program', '')).endswith('_f32'))
+    }
+    return required <= present
 
 
 MIMO_NAMESPACES = ('mimo', 'mimo2', 'mimof', 'mimof2', 'mimop', 'mimop2')

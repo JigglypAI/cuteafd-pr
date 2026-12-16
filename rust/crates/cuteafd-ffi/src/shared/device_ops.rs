@@ -35,8 +35,7 @@ impl Bf16Add<'_> {
         let status = unsafe {
             (self.launch)(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), count, stream)
         };
-        ensure!(status == 0, "shared TP2 addition failed with CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("shared TP2 addition", status)
     }
 
     /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].

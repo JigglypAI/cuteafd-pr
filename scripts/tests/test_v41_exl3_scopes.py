@@ -1,0 +1,326 @@
+"""CPU-only scope, release-scope, and placement-catalog tests for DeepSeek V4.1 EXL3 (#887)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_v41_exl3_snapshot(root: Path, *, codebook: str = 'mul1') -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'config.json').write_text(json.dumps({
+        'model_type': 'deepseek_v41',
+        'architectures': ['DeepSeekV41ForConditionalGeneration'],
+        'quantization_config': {'quant_method': 'exl3', 'codebook': codebook},
+    }))
+    weight_map = {}
+    for prefix in ('layers.0.ffn.experts.0.w1', 'mtp.0.ffn.experts.0.w1'):
+        for suffix in ('trellis', 'suh', 'svh', codebook):
+            weight_map[f'{prefix}.{suffix}'] = 'model-00001-of-00001.safetensors'
+    (root / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
+    return root
+
+
+def test_wip_aot_scopes_mia_v41_exl3_min_max_and_official_unchanged(tmp_path, monkeypatch):
+    wip = _load('v41_exl3_wip_scopes', ROOT / 'scripts/lib/wip_aot_scopes.py')
+    assert 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw' in wip.V41_RELEASES
+    assert 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000' in wip.V41_RELEASES
+
+    # Synthetic HF cache with Mia MIN (v3-2.9bpw) and MAX (2xRTX-PRO-6000) snapshots.
+    hf_home = tmp_path / 'hf'
+    for model, rev in (
+        ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw', 'deadcf390b3057d7d4b359ba26dc42fb9a071635'),
+        ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000', '49a6c3634382ef9d707419d9491aefce83f7256e'),
+    ):
+        repo = hf_home / 'hub' / ('models--' + model.replace('/', '--'))
+        (repo / 'refs').mkdir(parents=True)
+        (repo / 'refs/main').write_text(rev + '\n')
+        _make_v41_exl3_snapshot(repo / 'snapshots' / rev, codebook='mul1')
+    monkeypatch.setenv('HF_HOME', str(hf_home))
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    monkeypatch.delenv('CUTEAFD_NAMESPACE_ROOT', raising=False)
+
+    # Mia MIN (1 RTX + 2 Sparks): coordinator gets v41 + v41_dspark, Spark gets v41 only at TP2.
+    fam_min, scopes_min = wip.config_scopes({
+        'MODEL_ID': 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw',
+        'RTX_GPUS': '1',
+        'SPARK_COUNT': '2',
+    })
+    assert fam_min == 'deepseek_v41'
+    assert scopes_min['CUTEAFD_WIP_V41_AOT'] == 'ON'
+    assert scopes_min['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1'
+    assert scopes_min['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'v41:exl3-k2p53-mul1'
+    assert scopes_min['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'v41:exl3=2'
+    assert scopes_min['CUTEAFD_WIP_SPARK_TP_ROLES'] == ''
+
+    # Mia MAX (2 RTX + 0 Sparks): coordinator gets v41 + v41_dspark, Spark gets nothing.
+    fam_max, scopes_max = wip.config_scopes({
+        'MODEL_ID': 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000',
+        'RTX_GPUS': '2',
+        'SPARK_COUNT': '0',
+    })
+    assert fam_max == 'deepseek_v41'
+    assert scopes_max['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1'
+    assert scopes_max['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
+    assert scopes_max['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
+
+    # Local directory with neutral name still detects EXL3 from config.json.
+    local_dir = _make_v41_exl3_snapshot(tmp_path / 'deepseek-v4.1-flash', codebook='mul1')
+    _, scopes_local = wip.config_scopes({'MODEL_ID': str(local_dir), 'RTX_GPUS': '1', 'SPARK_COUNT': '2'})
+    assert scopes_local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1'
+
+    # Non-MUL1 routed codebook fails closed; Spark counts outside 2..8 (matching spark-package-ranges.json) fail closed.
+    mcg_dir = _make_v41_exl3_snapshot(tmp_path / 'v41-mcg', codebook='mcg')
+    with pytest.raises(ValueError, match='ship MUL1 only'):
+        wip.config_scopes({'MODEL_ID': str(mcg_dir), 'RTX_GPUS': '1', 'SPARK_COUNT': '0'})
+    for bad_sparks in ('1', '9'):
+        with pytest.raises(ValueError, match='need 2\\.\\.8 Sparks'):
+            wip.config_scopes({
+                'MODEL_ID': 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw',
+                'RTX_GPUS': '1',
+                'SPARK_COUNT': bad_sparks,
+            })
+
+    # Official DeepSeek V4.1 stays on native MXFP4 with zero EXL3 scopes and zero Hub calls.
+    fam_off, scopes_off = wip.config_scopes({
+        'MODEL_ID': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+        'RTX_GPUS': '1',
+        'SPARK_COUNT': '2',
+    })
+    assert fam_off == 'deepseek_v41'
+    assert scopes_off['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == ''
+    assert scopes_off['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
+    assert scopes_off['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
+    assert scopes_off['CUTEAFD_WIP_SPARK_TP_ROLES'] == 'tp2'
+
+
+def test_release_scope_derive_and_requirements_for_v41_exl3(tmp_path, monkeypatch):
+    rel = _load('v41_exl3_release_scope', ROOT / 'scripts/build/release-scope.py')
+    snap_min = _make_v41_exl3_snapshot(tmp_path / 'mia-min', codebook='mul1')
+    snap_max = _make_v41_exl3_snapshot(tmp_path / 'mia-max', codebook='mul1')
+    matrix = tmp_path / 'matrix.json'
+    matrix.write_text(json.dumps({
+        'entries': [
+            {
+                'name': 'mia-v41-min',
+                'family': 'deepseek_v41',
+                'config': 'cuteafd.config',
+                'set': {'MODEL_ID': str(snap_min), 'RTX_GPUS': 1, 'SPARK_COUNT': 2},
+            },
+            {
+                'name': 'mia-v41-max',
+                'family': 'deepseek_v41',
+                'config': 'cuteafd.config',
+                'set': {'MODEL_ID': str(snap_max), 'RTX_GPUS': 2, 'SPARK_COUNT': 0},
+            },
+        ],
+    }))
+
+    derived, _ = rel.derive(ROOT, matrix, scope='all', environ={})
+    experts = set(filter(None, derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')))
+    counts = set(filter(None, derived['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'].split(';')))
+    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'} <= experts
+    assert {f'v41:exl3={w}' for w in range(2, 9)} <= counts
+    assert not any(item.startswith('v41_dspark') for item in counts)
+
+    reqs = {r['name']: r for r in rel.requirements(ROOT, matrix, scope='mia-v41-min,mia-v41-max')}
+    assert reqs['mia-v41-min']['programs'] == ['dense_trellis_k6']
+    assert reqs['mia-v41-min']['experts'] == ['v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1']
+    assert reqs['mia-v41-min']['spark_experts'] == ['v41:exl3-k2p53-mul1']
+    assert reqs['mia-v41-min']['spark_layouts'] == {'v41:exl3-k2p53-mul1': ['tp2-rank0', 'tp2-rank1']}
+    assert reqs['mia-v41-max']['programs'] == ['dense_trellis_k6']
+    assert reqs['mia-v41-max']['spark_experts'] == []
+    assert reqs['mia-v41-max']['spark_layouts'] == {}
+
+    # check_inventory() seals the exact 28 V4.1 dense trellis programs — having only
+    # another family's dense_trellis_k6 program in an `all` release fails closed.
+    wip = _load('v41_exl3_wip_manifest', ROOT / 'scripts/lib/wip_aot_scopes.py')
+    sys.path.insert(0, str(ROOT / 'python/tools/lib'))
+    try:
+        from types import ModuleType
+        saved = sys.modules.get('_pinned_sparkinfer')
+        sys.modules['_pinned_sparkinfer'] = ModuleType('_pinned_sparkinfer')
+        dense = _load('v41_dense_for_manifest', ROOT / 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py')
+        policies = dense.row_policies(('v41',))
+        program_entries = [
+            {'name': f'dense_trellis_k6_{p[member]}', 'family': 'dense_trellis_k6'}
+            for p in policies for member in ('native_program', 'native_input', 'output_program')
+        ]
+        manifest = {
+            'programs': program_entries,
+            'families': {'dense_trellis_k6': {'architectures': ['glm', 'v41'], 'row_policies': policies}},
+        }
+        assert wip.v41_exl3_dense_manifest_ok(manifest)
+        # Missing v41 architecture or dropping even one V4.1 program fails closed.
+        no_v41 = {'programs': program_entries, 'families': {'dense_trellis_k6': {'architectures': ['glm'], 'row_policies': policies}}}
+        assert not wip.v41_exl3_dense_manifest_ok(no_v41)
+        drop_one = {
+            'programs': [p for p in program_entries if p['name'] != 'dense_trellis_k6_trellis_v41_mtp_main_proj_mul1_k3'],
+            'families': manifest['families'],
+        }
+        assert not wip.v41_exl3_dense_manifest_ok(drop_one)
+    finally:
+        sys.path.pop(0)
+        if saved is None:
+            sys.modules.pop('_pinned_sparkinfer', None)
+        else:
+            sys.modules['_pinned_sparkinfer'] = saved
+
+
+def test_placement_catalog_owns_v41_dspark_and_export_jobs_include_v41_exl3():
+    sys.path.insert(0, str(ROOT / 'scripts/lib'))
+    try:
+        from placement_groups import catalog
+        assert catalog.OWNERS['v41'] == 'v41'
+        assert catalog.OWNERS['v41_dspark'] == 'v41'
+        assert catalog.package_owner((
+            'exl3/exl3-v41-k2p53-mul1', 'package_exl3_aot.py', ['--geometry', 'v41'],
+        )) == 'v41'
+        assert catalog.package_owner((
+            'exl3/exl3-v41_dspark-k34-mul1', 'package_exl3_aot.py', ['--geometry', 'v41_dspark'],
+        )) == 'v41'
+    finally:
+        sys.path.pop(0)
+
+    publisher = _load('v41_placement_publisher', ROOT / 'scripts/build/export-placement-inputs.py')
+    derived = {name: (exporter, args) for name, exporter, args in publisher.export_jobs()}
+    prog_args = derived['programs'][1]
+    assert 'v41' in prog_args[prog_args.index('--dense-trellis-families') + 1].split(',')
+    expected_caps = publisher.compare.EXL3_CAPACITIES
+    assert derived['exl3/exl3-v41-k2p53-mul1'] == (
+        'package_exl3_aot.py',
+        ['--geometry', 'v41', '--bits', '25,3', '--capacities', expected_caps, '--role', 'coordinator', '--codebook', 'mul1'],
+    )
+    assert derived['exl3/exl3-v41_dspark-k34-mul1'] == (
+        'package_exl3_aot.py',
+        ['--geometry', 'v41_dspark', '--bits', '3,4', '--capacities', expected_caps, '--role', 'coordinator', '--codebook', 'mul1'],
+    )
+    checked_in = {name: (exporter, args) for name, exporter, args in json.loads(
+        (ROOT / 'scripts/build/placement-jobs.json').read_text())['all']}
+    assert checked_in['exl3/exl3-v41-k2p53-mul1'] == derived['exl3/exl3-v41-k2p53-mul1']
+    assert checked_in['exl3/exl3-v41_dspark-k34-mul1'] == derived['exl3/exl3-v41_dspark-k34-mul1']
+
+
+def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_path):
+    """#887: SM121/48 Spark census extractor validates verbatim v41_exl3.json manifests,
+    enforces the m16 canonical tile & MUL1 cooperative A16 contract, and merges cleanly
+    into a copy of spark_slot_census.json without mutating existing rows."""
+    ext = _load('v41_exl3_census_extract', ROOT / 'scripts/build/extract-v41-exl3-spark-census.py')
+
+    def write_profile(base: Path, profile: str, width: int, compact: bool, *, rev: str = 'a' * 40,
+                      override_cap=None, override_fields=None):
+        tile_n = 128 if compact or width % 256 != 0 else 256
+        for cap in ext.CAPACITIES:
+            dest = base / profile / f'm{cap}'
+            dest.mkdir(parents=True, exist_ok=True)
+            meta = {
+                'schema': 'cuteafd.v41-exl3-aot.v1',
+                'sparkinfer_revision': rev,
+                'compute': [12, 1],
+                'sms': 48,
+                'hidden': 5120,
+                'intermediate': width,
+                'experts': 384,
+                'top_k': 6,
+                'capacity': cap,
+                'output_dtype': 'bf16',
+                'input_format': 'bf16',
+                'bits': [25, 3],
+                'codebook': 'mul1',
+                'route_block': 64 if cap >= 1024 else 8,
+                'tile': [64, tile_n, 64, tile_n],
+                'buffers': {
+                    'rotation_gate': {'bytes': cap * 6 * 5120 * 2, 'allocation': 'rotation_gate'},
+                    'fc1_scratch': {'bytes': 4096, 'allocation': 'fc1_scratch'},
+                    'fc2_scratch': {'bytes': 4096, 'allocation': 'fc2_scratch'},
+                    'workspace': {'bytes': 776, 'allocation': 'workspace', 'zero_on_create': True},
+                },
+            }
+            if compact:
+                meta.update(descriptor_rows=7, native_info_version=3)
+            if override_cap == cap and override_fields:
+                meta.update(override_fields)
+            (dest / 'v41_exl3.json').write_text(json.dumps(meta))
+
+    ord_dir, cmp_dir = tmp_path / 'ordinary', tmp_path / 'compact'
+    for profile, width in (
+        ('tp2-width1152', 1152), ('tp3-width768', 768), ('tp4-width640', 640),
+        ('tp4-width512', 512), ('tp5-width512', 512), ('tp6-width384', 384),
+        ('tp7-width384', 384), ('tp8-width256', 256),
+    ):
+        write_profile(ord_dir, profile, width, False)
+    for profile, width in (
+        ('tp4-compact-width640', 640), ('tp5-compact-width512', 512),
+        ('tp7-compact-width384', 384), ('tp8-compact-width384', 384),
+    ):
+        write_profile(cmp_dir, profile, width, True)
+
+    rows = ext.collect_rows([ord_dir, cmp_dir])
+    assert len(rows) == 9
+    assert [(r['width'], r['compact']) for r in rows] == [
+        (256, False), (384, False), (512, False), (640, False), (768, False), (1152, False),
+        (384, True), (512, True), (640, True),
+    ]
+    for row in rows:
+        assert (row['family'], row['format'], row['codebook'], row['hidden'], row['topk']) == (
+            'deepseek_v41', 'exl3', 'mul1', 5120, 6)
+        assert [m['capacity'] for m in row['manifests']] == list(ext.CAPACITIES)
+        assert row['source']['compute'] == [12, 1] and row['source']['sms'] == 48
+
+    # Real spark_slot_census.json carries the 9 measured SM121/48 deepseek_v41:exl3 MUL1 rows
+    # matching the pinned SparkInfer revision, and merging replaces only those rows idempotently.
+    real_census = ROOT / 'rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json'
+    base_rows = json.loads(real_census.read_text())
+    pinned_rev = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())['revision']
+    real_v41 = [row for row in base_rows if ext._is_v41_exl3_row(row)]
+    assert [(r['width'], r['compact']) for r in real_v41] == [
+        (256, False), (384, False), (512, False), (640, False), (768, False), (1152, False),
+        (384, True), (512, True), (640, True),
+    ]
+    for row in real_v41:
+        assert row['sparkinfer_revision'] == pinned_rev
+        assert [m['capacity'] for m in row['manifests']] == list(ext.CAPACITIES)
+        m1 = next(m for m in row['manifests'] if m['capacity'] == 1)
+        m16 = next(m for m in row['manifests'] if m['capacity'] == 16)
+        assert m1['tile'] == m16['tile'] == ext._canonical_m1_tile(row['width'], row['compact'])
+
+    non_v41 = [row for row in base_rows if not ext._is_v41_exl3_row(row)]
+    copy_path = tmp_path / 'spark_slot_census.json'
+    copy_path.write_bytes(real_census.read_bytes())
+    assert ext.main(['--export-dir', str(ord_dir), '--export-dir', str(cmp_dir),
+                     '--census', str(copy_path), '--write']) == 0
+    first_bytes = copy_path.read_bytes()
+    merged = json.loads(first_bytes)
+    assert merged[:len(non_v41)] == non_v41
+    assert len(merged) == len(non_v41) + 9
+    # Second write replaces deepseek_v41:exl3 rows cleanly without duplicating them or reformatting.
+    assert ext.main(['--export-dir', str(ord_dir), '--export-dir', str(cmp_dir),
+                     '--census', str(copy_path), '--write']) == 0
+    assert copy_path.read_bytes() == first_bytes
+
+    # Fail-closed rejections: widened m16 tile, wrong compute, wrong sms, missing widths.
+    for label, kwargs, pattern in (
+        ('bad_m16', dict(override_cap=16, override_fields={'tile': [128, 128, 128, 128]}), 'canonical m1 tile'),
+        ('bad_sm', dict(override_cap=1, override_fields={'compute': [12, 0]}), 'expected SM121'),
+        ('bad_sms', dict(override_cap=1, override_fields={'sms': 188}), 'expected 48 SMs'),
+        ('bad_ws', dict(override_cap=256, override_fields={'warp_specialized': True}), 'cooperative A16'),
+    ):
+        bad_dir = tmp_path / label
+        write_profile(bad_dir, 'tp2-width1152', 1152, False, **kwargs)
+        with pytest.raises(ValueError, match=pattern):
+            ext.collect_rows([bad_dir], require_all_widths=False)
+    with pytest.raises(ValueError, match='incomplete V4.1 EXL3 width census'):
+        ext.collect_rows([ord_dir], require_all_widths=True)
+

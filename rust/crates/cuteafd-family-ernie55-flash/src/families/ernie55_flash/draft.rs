@@ -49,7 +49,11 @@ impl<'a> DraftWeights<'a> {
         let attention = device.run(|| device.library.ernie_draft_attention(64 / ranks, admitted.ring_layout))?;
         let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, 64, admitted.arena.bytes())?;
         let regions: Vec<_> = (0..cfg.dspark_stages()).map(|stage| format!("expert.{stage}")).collect();
-        let weights = Exl3Tp2Weights::draft_regions(device, catalog, package, rank, ranks, &regions, DRAFT_EXPERT_ROWS, &projections.arena)?;
+        // Pin draft waves (`1..=DRAFT_EXPERT_ROWS`) to one static compiled capacity so live
+        // member count never crosses reduction buckets (e.g. m80 -> m256 at 11 -> 12).
+        let weights = Exl3Tp2Weights::draft_regions(device, catalog, catalog.routed_experts().geometry()?, package, rank,
+            ranks, &regions, DRAFT_EXPERT_ROWS, crate::shared::experts::rtx::RtxSelectionPolicy::FixedCapacity,
+            &projections.arena)?;
         let experts = weights.execution_with_modules(Some(modules))?;
         let expert_bytes = regions.iter().map(|name| admitted.arena.view(name).context("missing draft expert region")
             .map(|v| v.bytes() as u64)).sum::<Result<u64>>()?;

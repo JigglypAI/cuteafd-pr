@@ -7,7 +7,7 @@ FAMILIES = {
     "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "exlr8_dense",
                     "expert_partial", "expert_reply", "fir"),
     "v4": ("dsv4f", "dsv4f2", "dsv4p", "dsv4p2", "native_experts"),
-    "v41": ("v41",),
+    "v41": ("v41", "v41_dspark"),
     "glm": ("glm", "glm2", "glm_stage", "glm2_stage", "exlr8"),
     "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage", "exlr8_glmf"),
     "mimo": ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"),

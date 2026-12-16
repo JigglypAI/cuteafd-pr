@@ -367,7 +367,7 @@ def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch:
 
         import export_b12x_dense_trellis_k6_aot as dense
 
-        non_fitq = ("hy4", "hy4f", "ernie55f", "kimik3", "glm", "muse", "step5", "ml4", "inkling2", "ergo")
+        non_fitq = ("hy4", "hy4f", "ernie55f", "kimik3", "glm", "muse", "step5", "ml4", "inkling2", "ergo", "v41")
         assert dense.row_policies(non_fitq)
         assert dense.programs(families=non_fitq, input_dtype="bf16")
         assert "_sparkinfer_capabilities" not in sys.modules

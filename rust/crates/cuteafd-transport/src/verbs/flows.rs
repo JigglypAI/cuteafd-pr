@@ -197,6 +197,7 @@ fn probe_once(
         &peer_label,
         Some(routed_local_ip),
         PROBE_CONTROL_TIMEOUT,
+        PROBE_CONTROL_TIMEOUT,
         || {
             NativeRdmaEndpoint::create_from_wire_bytes_on_device(
                 Arc::clone(library),

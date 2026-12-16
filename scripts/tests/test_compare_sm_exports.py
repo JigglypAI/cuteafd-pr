@@ -2280,11 +2280,17 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'exl3/exl3-glm-k45', 'exl3/exl3-glmf-k34', 'exl3/exl3-kimik3-k23',
             'exl3/exl3-step5-k46', 'exl3/exl3-muse-k45', 'exl3/exl3-ml4-k45',
             'exl3/exl3-qwen4-k45', 'exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1',
-            'exl3/exl3-ernie55f-k45-mul1',
+            'exl3/exl3-ernie55f-k45-mul1', 'exl3/exl3-v41-k2p53-mul1', 'exl3/exl3-v41_dspark-k34-mul1',
             'fp8/fp8-mimop', 'fp8/fp8-mimof'} <= names
-    for pkg in ('exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1', 'exl3/exl3-ernie55f-k45-mul1'):
+    for pkg, expected_bits in (
+        ('exl3/exl3-hy4f-k45-mul1', '4,5'),
+        ('exl3/exl3-hy4-k45-mul1', '4,5'),
+        ('exl3/exl3-ernie55f-k45-mul1', '4,5'),
+        ('exl3/exl3-v41-k2p53-mul1', '25,3'),
+        ('exl3/exl3-v41_dspark-k34-mul1', '3,4'),
+    ):
         job = next(extra for name, _, extra in jobs if name == pkg)
-        assert job[job.index('--bits') + 1] == '4,5'
+        assert job[job.index('--bits') + 1] == expected_bits
         assert job[job.index('--codebook') + 1] == 'mul1'
     assert set(publisher.V41_MANIFESTS) <= names
     for name, exporter, extra in jobs:
@@ -2308,7 +2314,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
             'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
-    assert set(('hy4f', 'hy4', 'ernie55f')) <= set(dense_fams)
+    assert set(('hy4f', 'hy4', 'ernie55f', 'v41')) <= set(dense_fams)
     assert args[args.index('--exlr8-role') + 1] == 'coordinator'
     assert len(names) == len(jobs)
 
@@ -2650,6 +2656,66 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
             tmp_path,
             (12, 0),
         )
+
+
+def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
+    """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks."""
+    opt_in = {name: (exporter, args) for name, exporter, args in compare_sm.opt_in_jobs("all")}
+    expected_opt_in = {
+        "v41-dense-trellis",
+        "exl3-v41-k2p53-mul1",
+        "exl3-v41-k2p53-spark-mul1",
+        "exl3-compact-v41-k2p53-mul1",
+        "exl3-v41_dspark-k34-mul1",
+    }
+    assert expected_opt_in <= set(opt_in)
+    assert opt_in["v41-dense-trellis"] == (
+        "export_b12x_dsv4_aot.py",
+        ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "v41"],
+    )
+    default_names = {name for name, _, _ in compare_sm.jobs("all")}
+    assert not (expected_opt_in & default_names)
+
+    package = _fitq_package()
+    fake_caps = SimpleNamespace(require_routed_mul1=lambda: None, require_routed_mul1_k2p5=lambda: None)
+    monkeypatch.setattr(package, "_sparkinfer_capabilities_module", lambda: fake_caps)
+
+    for job_name, compute in (
+        ("exl3-v41-k2p53-mul1", (12, 0)),
+        ("exl3-v41-k2p53-spark-mul1", (12, 1)),
+        ("exl3-compact-v41-k2p53-mul1", (12, 1)),
+        ("exl3-v41_dspark-k34-mul1", (12, 0)),
+    ):
+        _, extra = opt_in[job_name]
+        recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path / job_name, compute)
+        assert recorded, job_name
+        # Build package.build() equivalent for parity.
+        compact = "--compact-companions" in extra
+        role = "spark" if compact else (extra[extra.index("--role") + 1] if "--role" in extra else "coordinator")
+        build_extra = [*extra, *([] if "--role" in extra else ["--role", role])]
+        if compact:
+            class Captured(Exception):
+                pass
+            shipped_payloads = []
+            monkeypatch.setattr(package, "compile_variants", lambda p, j: (shipped_payloads.extend(p), (_ for _ in ()).throw(Captured()))[1])
+            bits = [int(b) for b in extra[extra.index("--bits") + 1].split(",")]
+            with pytest.raises(Captured):
+                package.build(SimpleNamespace(
+                    geometry="v41", role="spark", codebook="mul1", bits=bits,
+                    capacities=extra[extra.index("--capacities") + 1], compact_companions=True,
+                    output=tmp_path / job_name / "pkg", build_dir=tmp_path / job_name / "bld"))
+            shipped = [json.dumps([w, e, r, tk, dt, bits, opts], sort_keys=True)
+                       for _, _, _, w, e, r, tk, dt, opts in shipped_payloads if opts.get("compact_weights")]
+        else:
+            shipped = _shipped_exl3(monkeypatch, package, build_extra, tmp_path / job_name)
+        assert sorted(set(c for _, c in recorded)) == sorted(set(shipped)), job_name
+        if "k2p53" in job_name:
+            for _, construction in recorded:
+                _, _, rows, *_, opts = json.loads(construction)
+                assert not opts.get("warp_specialized")
+                assert not opts.get("wire_input")
+                assert not opts.get("row_addresses")
+                assert opts.get("route_block", 8) == (64 if rows >= 1024 else 8)
 
 
 

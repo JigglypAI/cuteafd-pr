@@ -2110,6 +2110,7 @@ mod tests {
             "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
             "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
             "v41-flash-strided-min", "v41-flash-strided-max",
+            "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max",
         ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
@@ -2130,7 +2131,8 @@ mod tests {
             // v9 retirements.
             "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
             "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
-            "v41-flash-strided-min", "v41-flash-strided-max"]));
+            "v41-flash-strided-min", "v41-flash-strided-max",
+            "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

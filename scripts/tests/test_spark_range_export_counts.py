@@ -161,6 +161,36 @@ def test_hy4_exl3_spark_range_and_profiles_cover_tp3_to_tp8():
         assert len(widths) == world and sum(widths.values()) == 2048
 
 
+def test_v41_exl3_spark_range_and_profiles_cover_tp2_to_tp8():
+    packages = module('v41_exl3_spark_package_coverage', ROOT / 'python/tools/lib/spark_packages.py')
+    assert pack.GEOMETRIES['v41'] == (5120, 2304, 384, 6)
+    assert pack.GEOMETRIES['v41_dspark'] == (5120, 2304, 128, 3)
+    assert pack.activation('v41') == 'silu'
+    assert pack.swiglu_limit('v41') == 10.0
+    assert packages.package_worlds('v41', 'exl3') == [2, 3, 4, 5, 6, 7, 8]
+    entry = packages.package_entry('v41', 'exl3')
+    assert entry['basis'] == 'lower_bound'
+    assert entry['intermediate'] == 2304
+    assert entry['checkpoints'] == [
+        {
+            'model': 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw',
+            'revision': 'deadcf390b3057d7d4b359ba26dc42fb9a071635',
+            'routed_expert_bytes': 197732782080,
+        },
+        {
+            'model': 'Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000',
+            'revision': '49a6c3634382ef9d707419d9491aefce83f7256e',
+            'routed_expert_bytes': 170553692160,
+        },
+    ]
+    profiles = pack.build_profiles('spark', 'v41')
+    assert ('tp2-width1152', 1152, 384, 6, 'bf16', ['tp2-rank0', 'tp2-rank1']) in profiles
+    for world in range(2, 9):
+        widths = {destination: width for _, width, _, _, _, destinations in profiles
+                  for destination in destinations if destination.startswith(f'tp{world}-rank')}
+        assert len(widths) == world and sum(widths.values()) == 2304
+
+
 def count_objects(geometry, worlds, intermediate, unit=128):
     """Today's tp-keyed jobs versus proposed compact width-class jobs.
 

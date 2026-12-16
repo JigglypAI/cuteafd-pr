@@ -3,10 +3,15 @@ use super::ExpertWeights;
 use crate::families::deepseek_v41::{
     v41_backbone_router::RouterOutput, v41_backbone_shared::SharedOutput,
 };
-use crate::shared::experts::local::LocalExpertWave as Execution;
-use anyhow::{ensure, Result};
+use crate::shared::experts::{
+    exl3::execution::Exl3Modules,
+    local::LocalExpertWave as Execution,
+    rtx::{exl3::{Exl3Tp2, Exl3Tp2Weights}, RtxSelectionPolicy},
+};
+use crate::shared::memory::device::Device;
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 pub struct LocalExpertWave<'a>(Execution<'a>);
 impl<'a> LocalExpertWave<'a> {
@@ -39,6 +44,35 @@ impl<'a> LocalExpertWave<'a> {
             cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
         )?))
     }
+    /// Complete EXL3 experts of the leading `layers` on one RTX, loaded once for every lane.
+    /// `budget` is for the weights alone; the lanes' workspaces are admitted separately.
+    pub fn load_exl3_weights(
+        device: Device<'a>,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        package: &Path,
+        layers: usize,
+        capacity: u32,
+        budget: usize,
+    ) -> Result<Exl3Tp2Weights<'a>> {
+        let selection = RtxSelectionPolicy::CanonicalDecode;
+        let workspace = Exl3Tp2::whole_workspace_bytes(package, capacity as usize,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, selection)?;
+        Exl3Tp2::load_whole_weights(device, catalog, package, (0..layers).collect(), capacity as usize,
+            budget.checked_add(workspace).context("local EXL3 load budget overflow")?, selection)
+    }
+    pub fn exl3_device_bytes(package: &Path, capacity: u32) -> Result<usize> {
+        Execution::exl3_device_bytes(package, capacity, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)
+    }
+    pub fn new_exl3(
+        weights: &Exl3Tp2Weights<'a>,
+        package: &Path,
+        capacity: u32,
+        budget: usize,
+        modules: Option<Vec<Exl3Modules<'a>>>,
+    ) -> Result<Self> {
+        Ok(Self(Execution::new_exl3(weights, package, capacity, budget,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, modules)?))
+    }
     pub fn contains(&self, layer: usize) -> bool {
         self.0.contains(layer)
     }
@@ -53,6 +87,7 @@ impl<'a> LocalExpertWave<'a> {
                 && routed.rows == shared.rows,
             "local router and shared expert binding differ"
         );
+        super::check_router_rows(routed.request_nvfp4(), self.0.uses_bf16_input())?;
         Ok([
             self.0
                 .select_input(routed.rows, routed.input, routed.expert_input)?,

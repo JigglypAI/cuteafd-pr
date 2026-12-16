@@ -175,6 +175,9 @@ def export_jobs(ernie55f_target=False):
     # Both Qwen4 MoE FITQ K2/K3 packages, the SyAv pair and the Q3 pair (FITQp, #830), whichever
     # of them the example configs name.
     experts.update(("qwen4moe:exl3-k23-fitq", "qwen4moe:exl3-k23q3-fitq"))
+    # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
+    # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
+    experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
     geometries = [*compare.GEOMETRIES, "kimik3", "kimik31", "muse", "muse2", "ml4", "hy4f", "hy4f2",
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
@@ -185,7 +188,7 @@ def export_jobs(ernie55f_target=False):
         "--geometry", ",".join(geometries), "--max-context", "1048576",
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
-        "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,qwen4moe",
+        "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,v41,qwen4moe",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
@@ -193,9 +196,10 @@ def export_jobs(ernie55f_target=False):
             # exl3-k<bits>[-mul1|-fitq]: the routed-expert codebook package suffix.
             codebook = next((c for c in ("mul1", "fitq") if kind.endswith(f"-{c}")), None)
             bits = kind.removesuffix(f"-{codebook}").removeprefix("exl3-k")
-            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake).
+            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake);
+            # 2p53 encodes the K=2.5 + K=3 pair (width token 25 + 3).
             q3 = kind == "exl3-k23q3-fitq"
-            tiers = ["1032", "1033"] if q3 else list(bits)
+            tiers = ["25", "3"] if bits == "2p53" else ["1032", "1033"] if q3 else list(bits)
             suffix = f"-{codebook}" if codebook else ""
             codebook_args = ["--codebook", codebook, *(["--fitq-q-a8"] if q3 else [])] if codebook else []
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [

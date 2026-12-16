@@ -544,6 +544,21 @@ def opt_in_jobs(scope="all"):
     result.append(("exl3-compact-ernie55f-k45-mul1", "package_exl3_aot.py",
                    ["--geometry", "ernie55f", "--capacities", EXL3_CAPACITIES,
                     "--bits", "4,5", "--compact-companions", "--codebook", "mul1"]))
+    result.append(("v41-dense-trellis", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "v41"]))
+    result.append(("exl3-v41-k2p53-mul1", "package_exl3_aot.py",
+                   ["--geometry", "v41", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "25,3", "--codebook", "mul1"]))
+    result.append(("exl3-v41-k2p53-spark-mul1", "package_exl3_aot.py",
+                   ["--geometry", "v41", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "25,3", "--role", "spark", "--source-package-layouts",
+                    "--codebook", "mul1"]))
+    result.append(("exl3-compact-v41-k2p53-mul1", "package_exl3_aot.py",
+                   ["--geometry", "v41", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "25,3", "--compact-companions", "--codebook", "mul1"]))
+    result.append(("exl3-v41_dspark-k34-mul1", "package_exl3_aot.py",
+                   ["--geometry", "v41_dspark", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "3,4", "--codebook", "mul1"]))
     result.append(("ling3", "export_b12x_dsv4_aot.py",
                    ["--geometry", "ling3", "--decode-rows", "64", "--prefill-rows", "4096",
                     "--max-context", "1048576", "--live-rows", "ling3"]))
@@ -860,9 +875,13 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
-    # FITQ t2p5 and the coordinator's Q pairs run the cooperative kernel only (#631, #796).
-    cooperative_only = (hasattr(package, "fitq_cooperative_only")
-                        and package.fitq_cooperative_only(codebook, bits, role))
+    # FITQ t2p5, FITQ coordinator Q pairs, and MUL1 K=2.5 run the cooperative kernel only (#631, #796, #887).
+    cooperative_only = (
+        (hasattr(package, "fitq_cooperative_only")
+         and package.fitq_cooperative_only(codebook, bits, role))
+        or (hasattr(package, "mul1_k2p5")
+            and package.mul1_k2p5(codebook, bits))
+    )
     fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:
@@ -882,13 +901,17 @@ def _export_exl3(extra, output, compute=None):
                 options["codebook"] = codebook
             if compact:
                 options["compact_weights"] = True
-            tile = (64, 128, 64, 128) if compact else None
+            tile = ((64, 128, 64, 128) if compact else
+                    package.decode_tile(geometry, width, rows) if hasattr(package, "decode_tile") else None)
             if tile is not None:
                 options["tile"] = tile
             options["hidden"] = package.GEOMETRIES[geometry][0]
             if package.activation(geometry) != "silu":
                 options["activation"] = package.activation(geometry)
-            block = (package.fitq_t2p5_route_block(geometry, rows, role) if cooperative_only else
+            block = ((package.cooperative_route_block(geometry, rows, role)
+                      if hasattr(package, "cooperative_route_block")
+                      else package.fitq_t2p5_route_block(geometry, rows, role))
+                     if cooperative_only else
                      package.route_block(geometry, rows, *_policy_role_args(package.route_block, role)))
             # A baseline package that predates the measured-tier gate only has
             # the width/capacity predicate; keep its exports loadable.

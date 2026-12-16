@@ -147,7 +147,8 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False):
+                      codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
+                      mul1_k2p5_pin=True):
         args = argparse.Namespace(
             fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
@@ -159,6 +160,10 @@ class PackageProfileTests(unittest.TestCase):
         pinned = ModuleType('_pinned_sparkinfer')
         pinned.REVISION = 'fixture-revision'
         caps = ModuleType('_sparkinfer_capabilities')
+        caps.require_routed_mul1 = Mock()
+        caps.require_routed_mul1_k2p5 = Mock(side_effect=None if mul1_k2p5_pin else ValueError(
+            'EXL3 routed-expert MUL1 K=2.5 (tiers 25/3) requires a newer SparkInfer pin '
+            '(current revision fixture-revision has no MUL1_K2P5_BITS)'))
         caps.require_routed_fitq = Mock()
         caps.require_routed_fitq_syav = Mock()
         caps.require_routed_fitq_syav_prefill = Mock()
@@ -2437,6 +2442,162 @@ class PackageProfileTests(unittest.TestCase):
         with patch.object(package, '_sparkinfer_capabilities_module', return_value=caps):
             self.assertIsNotNone(package.segment_export_options(
                 'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=(4, 6)))
+
+    def test_v41_mul1_k2p53_builds_cooperative_a16_only_on_rtx_and_sparks(self):
+        self.assertEqual(package.GEOMETRIES['v41'], (5120, 2304, 384, 6))
+        self.assertEqual(package.package_name('v41', [25, 3], 'mul1'), 'exl3-v41-k2p53-mul1')
+        self.assertEqual(package.activation('v41'), 'silu')
+        self.assertEqual(package.swiglu_limit('v41'), 10.0)
+        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        # Coordinator (RTX TP1=2304, TP2=1152, FP32): cooperative A16 only, 64-row blocks at >=1024.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'coordinator', (25, 3), geometry='v41', capacities=capacities,
+                codebook='mul1', segments=True)
+            self.caps.require_routed_mul1.assert_called_once_with()
+            self.caps.require_routed_mul1_k2p5.assert_called_once_with()
+            self.assertEqual((manifest['role'], manifest['geometry'], manifest['codebook']),
+                             ('coordinator', 'v41', 'mul1'))
+            self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']},
+                             {'rtx-tp1', 'rtx-tp2'})
+            self.assertTrue(all(v['bits'] == [25, 3] and v['output_dtype'] == 'fp32'
+                                for v in manifest['variants']))
+            for call in calls:
+                width, cap = call.args[1], call.args[3]
+                self.assertEqual(call.kwargs.get('codebook'), 'mul1')
+                self.assertEqual(call.kwargs.get('hidden'), 5120)
+                self.assertEqual(call.kwargs.get('route_block', 8), 64 if cap >= 1024 else 8)
+                expected_tile = (64, 256 if width % 256 == 0 else 128, 64, 256 if width % 256 == 0 else 128) if cap == 16 else None
+                self.assertEqual(call.kwargs.get('tile'), expected_tile, (width, cap))
+                for forbidden in ('warp_specialized', 'activations', 'wire_input', 'row_addresses',
+                                  'ws_dynamic_tiles', 'ws_input_stages', 'decode_schedule'):
+                    self.assertNotIn(forbidden, call.kwargs, (cap, forbidden))
+            self.assertFalse(any('tile_requested' in v for v in manifest['variants']))
+            self.assertEqual(package.verify(out)['codebook'], 'mul1')
+            # Tampering any MUL1 K=2.5 variant to claim WS/A8/wire/segments fails closed.
+            path = out / 'rtx-tp1/m1024/v41_exl3.json'
+            original = json.loads(path.read_text())
+            for change, refusal in (
+                ({'warp_specialized': True}, 'cooperative A16 BF16-input only'),
+                ({'activations': 'a8'}, 'cooperative A16 BF16-input only'),
+                ({'input_format': 'e4m3_k32'}, 'cooperative A16 BF16-input only'),
+                ({'row_addresses': True}, 'cooperative A16 BF16-input only'),
+            ):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**original, **change}))
+                    signed = json.loads(json.dumps(manifest))
+                    signed['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path),
+                    }
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        package.verify(out)
+        # Spark (even tp2 + uneven tp4 with cooperative compact companion): BF16, no WS, no segments.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'spark', (25, 3), geometry='v41', capacities=capacities,
+                codebook='mul1', profiles=('tp2-width1152', 'tp4-width640', 'tp4-width512'),
+                compact=True, segments=True)
+            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+            self.assertIn('tp2-rank0', layouts)
+            self.assertIn('tp2-rank1', layouts)
+            self.assertIn('tp4-compact-rank0', layouts)
+            self.assertIn('tp4-compact-rank3', layouts)
+            self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
+            self.assertFalse(any(c.kwargs.get('warp_specialized') for c in calls))
+            self.assertFalse(any(c.kwargs.get('wire_input') for c in calls))
+            compact_calls = [c for c in calls if c.kwargs.get('compact_weights')]
+            self.assertEqual(len(compact_calls), len(capacities))
+            for call in compact_calls:
+                self.assertEqual(call.kwargs.get('tile'), (64, 128, 64, 128))
+                self.assertEqual(call.kwargs.get('route_block', 8), 64 if call.args[3] >= 1024 else 8)
+            self.assertEqual(package.verify(out)['codebook'], 'mul1')
+        # Missing MUL1 K=2.5 pin fails early before creating package outputs.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, r'MUL1 K=2\.5 .*requires a newer SparkInfer pin'):
+                self.build_fixture(Path(root), 'coordinator', (25, 3), geometry='v41',
+                                   capacities=(1, 1024), codebook='mul1', mul1_k2p5_pin=False)
+            self.assertFalse((Path(root) / 'package').exists())
+        # Reject wrong codebooks / geometries / bit orders for MUL1 K=2.5.
+        for bad_geom, bad_cb, bad_bits in (
+            ('v41', 'mcg', [25, 3]), ('v41', 'fitq', [25, 3]),
+            ('v41', 'mul1', [3, 25]), ('glm', 'mul1', [25, 3]),
+        ):
+            with self.subTest(bad=(bad_geom, bad_cb, bad_bits)):
+                with self.assertRaises(ValueError):
+                    package.check_codebook(bad_geom, bad_cb, bad_bits, 'coordinator')
+
+    def test_v41_dspark_mul1_k34_is_coordinator_only_with_rtx_ws_prefill(self):
+        self.assertEqual(package.GEOMETRIES['v41_dspark'], (5120, 2304, 128, 3))
+        self.assertEqual(package.package_name('v41_dspark', [3, 4], 'mul1'), 'exl3-v41_dspark-k34-mul1')
+        self.assertIsNone(package.segment_export_options('v41_dspark', 'spark', 1152, codebook='mul1'))
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'coordinator', (3, 4), geometry='v41_dspark',
+                capacities=(1, 16, 80, 128, 256, 1024, 4096), codebook='mul1')
+            self.caps.require_routed_mul1.assert_called_once_with()
+            self.caps.require_routed_mul1_k2p5.assert_not_called()
+            self.assertEqual((manifest['role'], manifest['geometry'], manifest['codebook']),
+                             ('coordinator', 'v41_dspark', 'mul1'))
+            self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']},
+                             {'rtx-tp1', 'rtx-tp2'})
+            self.assertTrue(all(v['experts'] == 128 and v['top_k'] == 3 and v['output_dtype'] == 'fp32'
+                                for v in manifest['variants']))
+            for call in calls:
+                width, cap = call.args[1], call.args[3]
+                if cap <= 128:
+                    self.assertNotIn('warp_specialized', call.kwargs)
+                    self.assertEqual(call.kwargs.get('route_block', 8), 8)
+                    expected_tile = (64, 256 if width % 256 == 0 else 128, 64, 256 if width % 256 == 0 else 128) if cap == 16 else None
+                    self.assertEqual(call.kwargs.get('tile'), expected_tile, (width, cap))
+                else:
+                    self.assertTrue(call.kwargs.get('warp_specialized'))
+                    self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
+                    self.assertEqual(call.kwargs.get('tile'), package.TILE_RTX_MIXED)
+                    self.assertEqual(call.kwargs.get('route_block'), 32 if cap == 256 else 64)
+            self.assertFalse(any('tile_requested' in v for v in manifest['variants']))
+            self.assertEqual(package.verify(out)['codebook'], 'mul1')
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, 'coordinator-only'):
+                self.build_fixture(Path(root), 'spark', (3, 4), geometry='v41_dspark',
+                                   capacities=(1,), codebook='mul1')
+        for bad_cb in ('mcg', 'fitq'):
+            with self.assertRaises(ValueError):
+                package.check_codebook('v41_dspark', bad_cb, [3, 4], 'coordinator')
+
+    def test_v41_and_v41_dspark_decode_capacities_ship_the_canonical_m1_tile(self):
+        # Restored from c85c0a1e55^ (#309, #887): B12x widens 10..32-row batches to
+        # (128,128,128,128), breaking m1's K=64 reduction signature so Rust would
+        # reject m16. Pin both v41 and v41_dspark m16 back to m1's canonical tile,
+        # while leaving all other 14 EXL3 geometries untouched.
+        d = package.decode_tile
+        for geometry in ('v41', 'v41_dspark'):
+            for width, expected in (
+                (2304, (64, 256, 64, 256)), (1152, (64, 128, 64, 128)),
+                (768, (64, 256, 64, 256)), (640, (64, 128, 64, 128)),
+                (512, (64, 256, 64, 256)), (384, (64, 128, 64, 128)),
+                (256, (64, 256, 64, 256)),
+            ):
+                with self.subTest(geometry=geometry, width=width):
+                    self.assertEqual(d(geometry, width, 16), expected)
+            for capacity in (1, 9, 33, 80, 128, 256, 4096):
+                self.assertIsNone(d(geometry, 2304, capacity))
+        for geometry in package.GEOMETRIES:
+            if geometry not in ('v41', 'v41_dspark'):
+                self.assertIsNone(d(geometry, 512, 16), geometry)
+        # An explicit --tile override still wins over the decode pin without leaking tile_requested.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'coordinator', (3, 4), geometry='v41_dspark',
+                capacities=(1, 16, 80), codebook='mul1',
+                tiles=['rtx-tp1=16:64,128,64,128'])
+            requested = {v['directory'] for v in manifest['variants'] if 'tile_requested' in v}
+            self.assertEqual(requested, {'rtx-tp1/m16'})
+            by_dir = {v['directory']: v for v in manifest['variants']}
+            self.assertEqual(by_dir['rtx-tp1/m16']['tile'], [64, 128, 64, 128])
+            self.assertEqual(by_dir['rtx-tp2/m16']['tile'], [64, 128, 64, 128])
+            self.assertNotIn('tile_requested', by_dir['rtx-tp2/m16'])
+            self.assertEqual(package.verify(out)['codebook'], 'mul1')
 
 
 if __name__ == '__main__':

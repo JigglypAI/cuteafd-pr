@@ -154,8 +154,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     assert!(
         report_4.fits
             && report_4.placement_supported
-            && report_4.wip_launchable()
-            && !report_4.executable(),
+            && report_4.executable(),
         "2x+4x MXFP4 failed: {:?}",
         report_4.hints
     );
@@ -239,8 +238,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     assert!(
         report_6.fits
             && report_6.placement_supported
-            && report_6.wip_launchable()
-            && !report_6.executable(),
+            && report_6.executable(),
         "2x+6x MXFP4 failed: {:?}",
         report_6.hints
     );
@@ -260,11 +258,17 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
     assert!(
         report_1x6.fits
             && report_1x6.placement_supported
-            && report_1x6.wip_launchable()
-            && !report_1x6.executable(),
+            && report_1x6.executable(),
         "1x+6x MXFP4 failed: {:?}",
         report_1x6.hints
     );
+    // The defaults are measured on the vendor checkpoint. BF16 KV is not: the plan says so and still launches.
+    let areas = |report: &cuteafd_loader_plan::plan::PlanReport| report.unqualified_work_warnings.iter().map(|w| w.area).collect::<Vec<_>>();
+    assert!(areas(&report_1x6).is_empty());
+    opts_1x6.layout.as_mut().unwrap().ergo_kv = cuteafd_core::GqaRowKvLayout::Bf16.into();
+    let bf16 = input.plan(&opts_1x6).unwrap();
+    assert!(bf16.executable(), "{:?}", bf16.hints);
+    assert_eq!(areas(&bf16), ["fidelity", "prefix_cache"]);
     assert_eq!(report_1x6.onboard_layers, Some(0));
 
     // Refusal paths: 1x+4, 2x+2, 1x+2, 2x+0.
@@ -432,8 +436,7 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
         assert!(
             report.fits
                 && report.placement_supported
-                && report.wip_launchable()
-                && !report.executable(),
+                && report.executable(),
             "view {view:?} 2x+4x failed: {:?}",
             report.hints
         );
@@ -508,8 +511,7 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
         assert!(
             tp6_report.fits
                 && tp6_report.placement_supported
-                && tp6_report.wip_launchable()
-                && !tp6_report.executable(),
+                && tp6_report.executable(),
             "k8-compact {rtx}x RTX + {sparks}x Spark failed: {:?}",
             tp6_report.hints
         );
@@ -615,7 +617,7 @@ fn amazon_fmr_ergo_snapshot_headers_match_loader_and_solve() {
     assert!(report.missing_shards.is_empty(), "{:?}", report.missing_shards);
     assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
     assert!(
-        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+        report.fits && report.placement_supported && report.executable(),
         "real Ergo snapshot 2x+4x failed: {:?}",
         report.hints
     );
@@ -768,7 +770,7 @@ fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
         report.hints
     );
     assert!(
-        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+        report.fits && report.placement_supported && report.executable(),
         "E4M3 head 2x+4x plan failed: {:?}",
         report.hints
     );
@@ -818,6 +820,20 @@ fn missing_local_package_restricts_auto_to_zero_onboard_and_refuses_explicit_loc
     let mut no_spark = with_cluster(2, 0, &empty_manifest);
     no_spark.layout.as_mut().unwrap().context_tokens = 131_072;
     assert!(!input.plan(&no_spark).unwrap().fits);
+}
+
+/// No card holds every expert layer, so the planner never gets to a layout without Sparks here:
+/// take an admitted report and withdraw the serving path, as that layout's report does.
+#[test]
+fn a_sized_layout_without_a_serving_path_never_launches() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let mut opts = with_cluster(1, 6, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let mut report = input.plan(&opts).unwrap();
+    assert!(report.sizing_admitted && report.executable(), "{:?}", report.hints);
+    report.native_serving_admitted = false;
+    assert!(!report.executable() && !report.wip_launchable());
 }
 
 #[test]
@@ -1120,7 +1136,7 @@ fn ergo_shared_placement_and_registry_contracts() {
     let mc_orig_input = testing::BudgetedPlanInput::open_view_with_families(&orig_selected, crate::FAMILIES).unwrap();
 
     check_ergo_missing_exl3_capacity_manifest(&mc_k8_input, &mc_manifest);
-    check_ergo_native_spark_layouts_wip_launchable(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
+    check_ergo_native_spark_layouts_are_executable(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
     check_ergo_automatic_context_bounds(&mxfp4_input, &mxfp4_manifest);
     check_ergo_prefill_4096_rows(&mxfp4_input, &mxfp4_manifest, &mc_k8_input, &mc_manifest);
     check_ergo_exl3_local_package_validates_registry(&mc_k8_input, &mc_manifest);
@@ -1175,7 +1191,7 @@ fn check_ergo_missing_exl3_capacity_manifest(
     );
 }
 
-fn check_ergo_native_spark_layouts_wip_launchable(
+fn check_ergo_native_spark_layouts_are_executable(
     mxfp4_input: &testing::BudgetedPlanInput,
     mxfp4_manifest: &std::path::Path,
     mc_k8_input: &testing::BudgetedPlanInput,
@@ -1194,45 +1210,45 @@ fn check_ergo_native_spark_layouts_wip_launchable(
         opts.layout.as_mut().unwrap().context_tokens = 262_144;
         let report = mxfp4_input.plan(&opts).unwrap();
         assert!(
-            report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+            report.fits && report.placement_supported && report.executable(),
             "MXFP4 {rtx}x+{ranks}x: {:?}",
             report.hints
         );
         assert!(!report.hints.iter().any(|h| h.what.contains("sizing-only")), "{:?}", report.hints);
         let options = deployment(rtx, ranks);
         let spec = DeploymentSpec::from_report(&report, &options).unwrap();
-        assert!(spec.wip_launchable && !spec.executable);
+        assert!(spec.executable);
         // Workers load Ergo programs from PROGRAMS.json, never package directories.
         assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
         let counted =
             mxfp4_input.plan_spark_count(&opts, ranks, None).unwrap();
-        assert!(counted.wip_launchable() && counted.spark_ranks == ranks, "{:?}", counted.hints);
+        assert!(counted.executable() && counted.spark_ranks == ranks, "{:?}", counted.hints);
     }
     // TP5 has no native MXFP4 recipe: an explicit count is refused naming the
     // counts that launch; all five available Sparks fall back to TP4.
     let mut five = with_cluster(2, 5, mxfp4_manifest);
     five.layout.as_mut().unwrap().context_tokens = 262_144;
     let explicit = mxfp4_input.plan_spark_count(&five, 5, Some(5)).unwrap();
-    assert!(!explicit.wip_launchable());
+    assert!(!explicit.executable());
     assert!(
         explicit.hints.iter().any(|h| h.what.contains("Spark count 5 refused") && h.what.contains("counts that work: [4]")),
         "{:?}",
         explicit.hints
     );
     let fallback = mxfp4_input.plan_spark_count(&five, 5, None).unwrap();
-    assert!(fallback.wip_launchable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
+    assert!(fallback.executable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
 
     let mut opts = with_cluster(2, 6, mc_manifest);
     opts.layout.as_mut().unwrap().context_tokens = 262_144;
     let report = mc_k8_input.plan(&opts).unwrap();
     assert!(
-        report.fits && report.placement_supported && report.wip_launchable() && !report.executable(),
+        report.fits && report.placement_supported && report.executable(),
         "EXL3 K8Compact 2x+6x: {:?}",
         report.hints
     );
     let options = deployment(2, 6);
     let spec = DeploymentSpec::from_report(&report, &options).unwrap();
-    assert!(spec.wip_launchable && !spec.executable);
+    assert!(spec.executable);
     assert!(spec.artifact_requirements.spark_packages.is_empty(), "{:?}", spec.artifact_requirements.spark_packages);
 }
 
@@ -1300,13 +1316,13 @@ fn check_ergo_automatic_context_bounds(
     let mut opts = with_cluster(1, 6, manifest);
     opts.layout.as_mut().unwrap().context_tokens = 0;
     let report = input.plan(&opts).unwrap();
-    assert!(report.fits && report.wip_launchable(), "{:?}", report.hints);
+    assert!(report.fits && report.executable(), "{:?}", report.hints);
     let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
     let served = report.phase_ledger.as_ref().unwrap().served_context_tokens;
     assert_eq!(served, LIMIT.min(pool), "pool {pool}");
     opts.layout.as_mut().unwrap().context_tokens = LIMIT + 1;
     let report = input.plan(&opts).unwrap();
-    assert!(!report.fits && !report.wip_launchable());
+    assert!(!report.fits && !report.executable());
     assert!(report.hints.iter().any(|h| h.what.contains("exceeds the checkpoint's")), "{:?}", report.hints);
 }
 

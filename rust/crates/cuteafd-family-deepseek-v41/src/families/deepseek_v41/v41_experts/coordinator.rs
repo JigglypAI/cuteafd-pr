@@ -111,7 +111,9 @@ impl<'a> NativeTp4Wave<'a> {
         ensure!(binding == input.binding() && input.layer == routed.layer
             && input.tokens.len() == routed.rows as usize && input.tokens == routed.tokens,
             "TP2 FFN input/router identity mismatch");
-        let values = unsafe { self.tp2.as_mut().context("TP2 expert lane missing")?
+        let tp2 = self.tp2.as_mut().context("TP2 expert lane missing")?;
+        super::check_router_rows(routed.request_nvfp4(), tp2.uses_bf16_input())?;
+        let values = unsafe { tp2
             .execute(input.layer, routed.rows, input.values, routed.expert_input, routed.ids, routed.routing).await? };
         self.ready_rows = Some(routed.rows);
         Ok(NativeFfnOutput { values, binding, _owner: std::marker::PhantomData })

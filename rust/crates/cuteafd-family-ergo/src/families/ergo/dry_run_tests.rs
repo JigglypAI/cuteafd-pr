@@ -17,9 +17,22 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cuteafd_ffi::{ergo::PartialFormat, native_library_lifetime_fixture::Fixture};
-use std::{net::SocketAddr, path::Path, process::Command};
+use std::{
+    fs::File,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
 
 const CHILD: &str = "CUTEAFD_ERGO_DRY_RUN_WORKER";
+const WORKER_LISTEN_TIMEOUT: Duration = Duration::from_secs(300);
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(480);
+const CHILD_CASE_TIMEOUT: Duration = Duration::from_secs(120);
+const CHILD_WAIT_POLL: Duration = Duration::from_millis(25);
+const DIAGNOSTIC_TAIL_BYTES: usize = 8192;
+const DIAGNOSTIC_TAIL_LINES: usize = 80;
 /// The r5 witness's measured Spark worker budgets were 123.34-123.49 GB.
 const BUDGET: usize = 123_341_463_552;
 /// The witness's RTX PRO 6000 (96 GiB) coordinator device.
@@ -354,6 +367,259 @@ fn listening(peer: SocketAddr) -> bool {
     }))
 }
 
+/// Bounded UTF-8-safe tail of captured child output for timeout/failure diagnostics.
+fn tail_text(bytes: &[u8], max_bytes: usize, max_lines: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.is_empty() {
+        return "<empty>".to_owned();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let truncated_lines = lines.len() > max_lines;
+    let slice = if truncated_lines { &lines[lines.len() - max_lines..] } else { &lines };
+    let joined = slice.join("\n");
+    if joined.len() <= max_bytes {
+        return if truncated_lines {
+            format!("... (showing last {max_lines} of {} lines, {} total bytes)\n{joined}", lines.len(), bytes.len())
+        } else {
+            joined
+        };
+    }
+    let mut start = joined.len() - max_bytes;
+    while !joined.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("... (showing tail of {} total bytes)\n{}", bytes.len(), &joined[start..])
+}
+
+struct CapturedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Child process whose stdout and stderr go directly to regular files in a test
+/// tempdir rather than OS pipes, preventing pipe-buffer deadlocks when Linux
+/// pipe quotas shrink under concurrent load, while bounding every wait.
+struct CapturedChild {
+    label: String,
+    pid: u32,
+    child: Child,
+    exited: Option<ExitStatus>,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    _owned_log_dir: Option<tempfile::TempDir>,
+}
+
+impl CapturedChild {
+    fn spawn_in_dir(label: impl Into<String>, command: &mut Command, log_dir: &Path, stem: &str) -> Result<Self> {
+        let label = label.into();
+        std::fs::create_dir_all(log_dir)?;
+        let stdout_path = log_dir.join(format!("{stem}.stdout"));
+        let stderr_path = log_dir.join(format!("{stem}.stderr"));
+        let stdout_file = File::create(&stdout_path)
+            .with_context(|| format!("creating stdout capture for {label}"))?;
+        let stderr_file = File::create(&stderr_path)
+            .with_context(|| format!("creating stderr capture for {label}"))?;
+        command.stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+        let child = command.spawn().with_context(|| format!("spawning {label}"))?;
+        let pid = child.id();
+        Ok(Self { label, pid, child, exited: None, stdout_path, stderr_path, _owned_log_dir: None })
+    }
+
+    fn spawn_temp(label: impl Into<String>, command: &mut Command, stem: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let mut child = Self::spawn_in_dir(label, command, dir.path(), stem)?;
+        child._owned_log_dir = Some(dir);
+        Ok(child)
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        if let Some(status) = self.exited {
+            return Ok(Some(status));
+        }
+        if let Some(status) = self.child.try_wait()? {
+            self.exited = Some(status);
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    fn read_logs(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::fs::read(&self.stdout_path).unwrap_or_default(),
+            std::fs::read(&self.stderr_path).unwrap_or_default(),
+        )
+    }
+
+    fn tailed_logs(&self) -> String {
+        let (stdout, stderr) = self.read_logs();
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            tail_text(&stdout, DIAGNOSTIC_TAIL_BYTES, DIAGNOSTIC_TAIL_LINES),
+            tail_text(&stderr, DIAGNOSTIC_TAIL_BYTES, DIAGNOSTIC_TAIL_LINES),
+        )
+    }
+
+    fn poll_exit(&mut self, timeout: Duration) -> Result<Option<CapturedOutput>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.try_wait()? {
+                let (stdout, stderr) = self.read_logs();
+                return Ok(Some(CapturedOutput { status, stdout, stderr }));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(CHILD_WAIT_POLL);
+        }
+    }
+
+    fn wait_with_timeout(&mut self, timeout: Duration) -> Result<CapturedOutput> {
+        if let Some(output) = self.poll_exit(timeout)? {
+            return Ok(output);
+        }
+        let _ = self.child.kill();
+        let _ = self.poll_exit(Duration::from_secs(2));
+        anyhow::bail!(
+            "{} (pid {}) timed out after {:.2} s;\n{}",
+            self.label,
+            self.pid,
+            timeout.as_secs_f64(),
+            self.tailed_logs(),
+        )
+    }
+
+    fn kill_and_reap(&mut self, timeout: Duration) -> Result<CapturedOutput> {
+        if let Some(status) = self.try_wait()? {
+            let (stdout, stderr) = self.read_logs();
+            return Ok(CapturedOutput { status, stdout, stderr });
+        }
+        let _ = self.child.kill();
+        if let Some(output) = self.poll_exit(timeout)? {
+            return Ok(output);
+        }
+        anyhow::bail!(
+            "{} (pid {}) did not exit within {:.2} s after kill;\n{}",
+            self.label,
+            self.pid,
+            timeout.as_secs_f64(),
+            self.tailed_logs(),
+        )
+    }
+}
+
+impl Drop for CapturedChild {
+    fn drop(&mut self) {
+        if self.exited.is_none() && matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.poll_exit(Duration::from_secs(1));
+        }
+    }
+}
+
+fn self_test_command(test: &str) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", test, "--nocapture"]);
+    Ok(command)
+}
+
+fn run_command_with_timeout(label: &str, command: &mut Command, timeout: Duration) -> Result<CapturedOutput> {
+    let mut child = CapturedChild::spawn_temp(label, command, "child")?;
+    child.wait_with_timeout(timeout)
+}
+
+fn stop_workers_and_collect_tails(
+    children: &mut [CapturedChild],
+    shutdown_timeout: Duration,
+    skip_rank: Option<usize>,
+) -> String {
+    let mut notes = Vec::new();
+    for (rank, child) in children.iter_mut().enumerate() {
+        if skip_rank == Some(rank) {
+            let _ = child.kill_and_reap(shutdown_timeout);
+            continue;
+        }
+        let note = match child.kill_and_reap(shutdown_timeout) {
+            Ok(out) => format!(
+                "--- {} ({})\nstdout:\n{}\nstderr:\n{}",
+                child.label,
+                out.status,
+                tail_text(&out.stdout, DIAGNOSTIC_TAIL_BYTES, DIAGNOSTIC_TAIL_LINES),
+                tail_text(&out.stderr, DIAGNOSTIC_TAIL_BYTES, DIAGNOSTIC_TAIL_LINES),
+            ),
+            Err(err) => format!("--- {} (shutdown error: {err:#})", child.label),
+        };
+        notes.push(note);
+    }
+    notes.join("\n")
+}
+
+fn bail_exited_worker(
+    children: &mut [CapturedChild],
+    peers: &[SocketAddr],
+    exited_rank: usize,
+    status: ExitStatus,
+    shutdown_timeout: Duration,
+) -> Result<()> {
+    let mut diagnostics = format!(
+        "{} (pid {}) exited with {status} before listening on {};\n{}",
+        children[exited_rank].label,
+        children[exited_rank].pid,
+        peers[exited_rank],
+        children[exited_rank].tailed_logs(),
+    );
+    let extra = stop_workers_and_collect_tails(children, shutdown_timeout, Some(exited_rank));
+    if !extra.is_empty() {
+        diagnostics.push_str(&format!("\nother workers:\n{extra}"));
+    }
+    anyhow::bail!("{diagnostics}")
+}
+
+fn wait_for_workers_listening(
+    children: &mut [CapturedChild],
+    peers: &[SocketAddr],
+    timeout: Duration,
+    shutdown_timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if peers.iter().all(|&peer| listening(peer)) {
+            for (rank, child) in children.iter_mut().enumerate() {
+                if let Some(status) = child.try_wait()? {
+                    return bail_exited_worker(children, peers, rank, status, shutdown_timeout);
+                }
+            }
+            return Ok(());
+        }
+        for (rank, child) in children.iter_mut().enumerate() {
+            if let Some(status) = child.try_wait()? {
+                return bail_exited_worker(children, peers, rank, status, shutdown_timeout);
+            }
+        }
+        if Instant::now() >= deadline {
+            let stuck: Vec<usize> = peers.iter().enumerate()
+                .filter_map(|(rank, &peer)| (!listening(peer)).then_some(rank))
+                .collect();
+            let stuck_desc = stuck.iter()
+                .map(|&rank| format!("{} (pid {}, peer {})", children[rank].label, children[rank].pid, peers[rank]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let stuck_tails = stuck.iter()
+                .map(|&rank| format!("--- {} ({})\n{}", children[rank].label, peers[rank], children[rank].tailed_logs()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = stop_workers_and_collect_tails(children, shutdown_timeout, None);
+            anyhow::bail!(
+                "worker(s) did not listen within {:.2} s: [{stuck_desc}];\n{stuck_tails}",
+                timeout.as_secs_f64(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// serve-ergo's coordinator half for `onboard` RTX layers: the witness kit's argv
 /// (run.sh) for prefill and decode, the default reply policy, and the solver's
 /// working-set shape (routed layers after the onboarded prefix go to the Sparks).
@@ -361,21 +627,21 @@ fn dry_run(case: Case) -> Result<()> {
     let Case { package, world, onboard, .. } = case;
     let test = std::thread::current().name().context("test name")?.to_owned();
     let child = |role: String| {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.args(["--exact", &test, "--nocapture"]).env(CHILD, role)
+        let mut command = self_test_command(&test)?;
+        command.env(CHILD, role)
             .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
-            .env_remove("CUTEAFD_ERGO_SPARK_EXL3")
-            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            .env_remove("CUTEAFD_ERGO_SPARK_EXL3");
         anyhow::Ok(command)
     };
     match std::env::var(CHILD).ok().as_deref() {
         // Process-global expert geometry and reply formats: every role is its own process.
         None => {
-            let started = std::time::Instant::now();
-            let output = child("coordinator".into())?.output()?;
+            let started = Instant::now();
+            let mut cmd = child("coordinator".into())?;
+            let output = run_command_with_timeout("Ergo dry-run coordinator", &mut cmd, COORDINATOR_TIMEOUT)?;
             let logs = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             ensure!(output.status.success(), "Ergo dry-run coordinator failed ({}):\n{logs}", output.status);
             for line in String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Ergo Spark dry-run")) {
@@ -399,6 +665,7 @@ fn dry_run(case: Case) -> Result<()> {
     }
     let base = Fixture::build_for_tests()?;
     let sandbox = tempfile::tempdir_in(base.directory())?;
+    let log_dir = sandbox.path().join("worker-logs");
     // The sparse snapshot's expert holes are what the workers mount: on tmpfs they read
     // from the zero page, while a disk filesystem fills page cache with every byte
     // (about 425 GiB at 13 onboarded layers, which oomd kills under pressure).
@@ -414,20 +681,14 @@ fn dry_run(case: Case) -> Result<()> {
     std::fs::create_dir_all(sandbox.path().join("lib/share"))?;
     std::fs::write(sandbox.path().join("lib/share/PROGRAMS.json"), serde_json::to_vec(&package.programs_manifest()?)?)?;
     let peers = worker_addresses(world)?;
-    let mut children = peers.iter().enumerate().map(|(rank, peer)|
-        Ok(child(format!("{}|{}|{rank}|{}", sandbox.path().display(), snapshot.display(), peer))?.spawn()?))
-        .collect::<Result<Vec<_>>>()?;
+    let mut children = peers.iter().enumerate().map(|(rank, peer)| {
+        let mut cmd = child(format!("{}|{}|{rank}|{}", sandbox.path().display(), snapshot.display(), peer))?;
+        CapturedChild::spawn_in_dir(format!("worker {rank}"), &mut cmd, &log_dir, &format!("rank-{rank}"))
+    }).collect::<Result<Vec<_>>>()?;
     // A probe connection would be a malformed selection to the worker: watch the
     // kernel's listening sockets instead, and stop early if a worker exits. The
     // deadline is only a hang guard: startup under concurrently running gates is slow.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while !peers.iter().all(|&peer| listening(peer)) {
-        for (rank, child) in children.iter_mut().enumerate() {
-            ensure!(child.try_wait()?.is_none() || listening(peers[rank]), "worker {rank} exited before listening");
-        }
-        ensure!(std::time::Instant::now() < deadline, "workers did not listen within 300 s");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    wait_for_workers_listening(&mut children, &peers, WORKER_LISTEN_TIMEOUT, WORKER_SHUTDOWN_TIMEOUT)?;
     let admitted = (|| -> Result<()> {
         let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot,
             cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
@@ -491,17 +752,35 @@ fn dry_run(case: Case) -> Result<()> {
     let mut logs = String::new();
     let mut accepted = 0;
     let mut peaks = Vec::new();
+    let mut shutdown_error: Option<anyhow::Error> = None;
     for (rank, mut child) in children.drain(..).enumerate() {
         // Read before the kill: a reaped rank has no status left.
-        peaks.push(peak_rss(&child.id().to_string()).map_err(|error| format!("rank {rank}: {error:#}")));
-        let _ = child.kill();
-        let output = child.wait_with_output()?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // As on hardware: ready after admission, then the coordinator's session accepted.
-        accepted += usize::from(stderr.contains("native local RoCE expert worker ready")
-            && stderr.contains("expert RoCE endpoint selected from control address"));
-        logs.push_str(&format!("--- rank {rank} ({})\n{}{stderr}", output.status,
-            String::from_utf8_lossy(&output.stdout)));
+        peaks.push(peak_rss(&child.pid.to_string()).map_err(|error| format!("rank {rank}: {error:#}")));
+        match child.kill_and_reap(WORKER_SHUTDOWN_TIMEOUT) {
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // As on hardware: ready after admission, then the coordinator's session accepted.
+                accepted += usize::from(stderr.contains("native local RoCE expert worker ready")
+                    && stderr.contains("expert RoCE endpoint selected from control address"));
+                logs.push_str(&format!("--- rank {rank} ({})\n{}{stderr}", output.status,
+                    String::from_utf8_lossy(&output.stdout)));
+            }
+            Err(error) => {
+                logs.push_str(&format!("--- rank {rank} (shutdown error: {error:#})\n"));
+                if shutdown_error.is_none() {
+                    shutdown_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = shutdown_error {
+        let base = match admitted {
+            Ok(()) => error,
+            Err(admit_err) => anyhow::anyhow!("{admit_err:#}; additionally {error:#}"),
+        };
+        return Err(base).with_context(|| format!(
+            "Ergo Spark dry-run ({package:?}) with {onboard} onboarded layers; worker logs:\n{logs}"
+        ));
     }
     admitted.and_then(|()| {
         ensure!(accepted == world, "{accepted}/{world} workers logged a ready worker and an accepted session");
@@ -539,8 +818,9 @@ fn dry_run_cases(cases: &[Case]) -> Result<()> {
     }
     let test = std::thread::current().name().context("test name")?.to_owned();
     for (index, case) in cases.iter().enumerate() {
-        let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
-            .env(INDEX, index.to_string()).env_remove(CHILD).output()?;
+        let mut cmd = self_test_command(&test)?;
+        cmd.env(INDEX, index.to_string()).env_remove(CHILD);
+        let output = run_command_with_timeout(&format!("case {index} ({case:?})"), &mut cmd, COORDINATOR_TIMEOUT)?;
         ensure!(output.status.success(), "{case:?} failed ({}):\n{}{}", output.status,
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         println!("{case:?}: admitted");
@@ -638,14 +918,14 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     let Ok(index) = std::env::var(ROW) else {
         let test = std::thread::current().name().context("test name")?.to_owned();
         for index in 0..rows.len() {
-            let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
-                .env(ROW, index.to_string()).env_remove(CHILD)
+            let mut cmd = self_test_command(&test)?;
+            cmd.env(ROW, index.to_string()).env_remove(CHILD)
                 .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
                 .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
                 .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
                 .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
-                .env_remove("CUTEAFD_ERGO_SPARK_EXL3")
-                .output()?;
+                .env_remove("CUTEAFD_ERGO_SPARK_EXL3");
+            let output = run_command_with_timeout(&format!("reply row {index}"), &mut cmd, CHILD_CASE_TIMEOUT)?;
             ensure!(output.status.success(), "reply row {index} failed ({}):\n{}{}", output.status,
                 String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
@@ -715,8 +995,9 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
     if std::env::var_os(CHILD).is_none() {
         // The expert geometry is process-global.
         let test = std::thread::current().name().context("test name")?.to_owned();
-        let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
-            .env(CHILD, "wire").output()?;
+        let mut cmd = self_test_command(&test)?;
+        cmd.env(CHILD, "wire");
+        let output = run_command_with_timeout("reply wire round-trip", &mut cmd, CHILD_CASE_TIMEOUT)?;
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         ensure!(output.status.success() && text.contains("1 passed"), "{text}");
         return Ok(());
@@ -854,5 +1135,176 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
         }
     }
     ensure!(units == 42, "{units} units ran");
+    Ok(())
+}
+
+/// Regression (#889): worker stdout/stderr exceeding both 64 KiB default Linux
+/// pipes and 8 KiB shrunk pipes must not deadlock while the parent waits
+/// before reading the workers' output.
+#[test]
+fn ergo_worker_large_output_does_not_deadlock_before_parent_reads() -> Result<()> {
+    const LARGE_KIND: &str = "large-output-worker";
+    const EXIT_KIND: &str = "large-output-exit";
+    const MIN_STREAM_BYTES: usize = 300 * 1024;
+    if let Ok(spec) = std::env::var(CHILD) {
+        use std::io::Write;
+        let write_burst = |stream: &mut dyn Write, tag: &str| -> Result<()> {
+            writeln!(stream, "{tag}_BEGIN")?;
+            let line = format!("{tag}_LINE_{}\n", "x".repeat(64));
+            let mut written = tag.len() + 7;
+            while written < MIN_STREAM_BYTES {
+                stream.write_all(line.as_bytes())?;
+                written += line.len();
+            }
+            writeln!(stream, "{tag}_END")?;
+            stream.flush()?;
+            Ok(())
+        };
+        if let Some(address) = spec.strip_prefix(&format!("{LARGE_KIND}|")) {
+            write_burst(&mut std::io::stdout().lock(), "LARGE_STDOUT")?;
+            write_burst(&mut std::io::stderr().lock(), "LARGE_STDERR")?;
+            let _listener = std::net::TcpListener::bind(address)?;
+            std::thread::sleep(Duration::from_secs(60));
+            return Ok(());
+        }
+        if spec == EXIT_KIND {
+            write_burst(&mut std::io::stdout().lock(), "EXIT_STDOUT")?;
+            write_burst(&mut std::io::stderr().lock(), "EXIT_STDERR")?;
+            return Ok(());
+        }
+    }
+
+    let test = std::thread::current().name().context("test name")?.to_owned();
+    let dir = tempfile::tempdir()?;
+
+    // 1. Live worker emits > 256 KiB on both stdout and stderr before listening;
+    // parent waits for listening and pauses before collecting/reading logs.
+    let peers = worker_addresses(1)?;
+    let mut cmd = self_test_command(&test)?;
+    cmd.env(CHILD, format!("{LARGE_KIND}|{}", peers[0]));
+    let mut workers = vec![CapturedChild::spawn_in_dir("worker 0", &mut cmd, dir.path(), "rank-0")?];
+    wait_for_workers_listening(&mut workers, &peers, Duration::from_secs(15), Duration::from_secs(5))?;
+    std::thread::sleep(Duration::from_millis(100));
+    let output = workers[0].kill_and_reap(Duration::from_secs(5))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.stdout.len() > 256 * 1024, "expected >256 KiB stdout, got {}", output.stdout.len());
+    ensure!(output.stderr.len() > 256 * 1024, "expected >256 KiB stderr, got {}", output.stderr.len());
+    ensure!(stdout.contains("LARGE_STDOUT_BEGIN") && stdout.contains("LARGE_STDOUT_END"), "missing stdout markers");
+    ensure!(stderr.contains("LARGE_STDERR_BEGIN") && stderr.contains("LARGE_STDERR_END"), "missing stderr markers");
+
+    // 2. Normal-exiting child emits > 256 KiB on both stdout and stderr while
+    // parent pauses before collecting output via `wait_with_timeout`.
+    let mut exit_cmd = self_test_command(&test)?;
+    exit_cmd.env(CHILD, EXIT_KIND);
+    let mut exit_child = CapturedChild::spawn_in_dir("worker exit", &mut exit_cmd, dir.path(), "exit")?;
+    std::thread::sleep(Duration::from_millis(100));
+    let exit_out = exit_child.wait_with_timeout(Duration::from_secs(15))?;
+    ensure!(exit_out.status.success(), "exiting child failed: {}", exit_out.status);
+    let exit_stdout = String::from_utf8_lossy(&exit_out.stdout);
+    let exit_stderr = String::from_utf8_lossy(&exit_out.stderr);
+    ensure!(exit_out.stdout.len() > 256 * 1024, "expected >256 KiB exit stdout, got {}", exit_out.stdout.len());
+    ensure!(exit_out.stderr.len() > 256 * 1024, "expected >256 KiB exit stderr, got {}", exit_out.stderr.len());
+    ensure!(exit_stdout.contains("EXIT_STDOUT_BEGIN") && exit_stdout.contains("EXIT_STDOUT_END"), "missing exit stdout markers");
+    ensure!(exit_stderr.contains("EXIT_STDERR_BEGIN") && exit_stderr.contains("EXIT_STDERR_END"), "missing exit stderr markers");
+    Ok(())
+}
+
+/// Bounded wait must fail promptly when a worker stalls, name the stuck worker,
+/// and include tailed stdout/stderr diagnostics.
+#[test]
+fn ergo_worker_timeout_names_stuck_worker_and_tails_output() -> Result<()> {
+    const LISTEN_KIND: &str = "timeout-listen";
+    const STUCK_KIND: &str = "timeout-stuck";
+    if let Ok(spec) = std::env::var(CHILD) {
+        use std::io::Write;
+        if let Some(address) = spec.strip_prefix(&format!("{LISTEN_KIND}|")) {
+            let _listener = std::net::TcpListener::bind(address)?;
+            std::thread::sleep(Duration::from_secs(60));
+            return Ok(());
+        }
+        if spec == STUCK_KIND {
+            let mut out = std::io::stdout().lock();
+            let mut err = std::io::stderr().lock();
+            for i in 0..120 {
+                writeln!(out, "STUCK_STDOUT_LINE_{i:03}")?;
+                writeln!(err, "STUCK_STDERR_LINE_{i:03}")?;
+            }
+            writeln!(out, "STUCK_STDOUT_TAIL")?;
+            writeln!(err, "STUCK_STDERR_TAIL")?;
+            out.flush()?;
+            err.flush()?;
+            std::thread::sleep(Duration::from_secs(60));
+            return Ok(());
+        }
+    }
+
+    let wait_for_stuck_markers = |child: &mut CapturedChild| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            ensure!(child.try_wait()?.is_none(), "{} exited prematurely", child.label);
+            let (out, err) = child.read_logs();
+            if String::from_utf8_lossy(&out).contains("STUCK_STDOUT_TAIL")
+                && String::from_utf8_lossy(&err).contains("STUCK_STDERR_TAIL")
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("{} did not flush markers within 10 s", child.label);
+    };
+
+    let test = std::thread::current().name().context("test name")?.to_owned();
+    let dir = tempfile::tempdir()?;
+    let peers = worker_addresses(2)?;
+
+    let mut ready_cmd = self_test_command(&test)?;
+    ready_cmd.env(CHILD, format!("{LISTEN_KIND}|{}", peers[0]));
+    let mut stuck_cmd = self_test_command(&test)?;
+    stuck_cmd.env(CHILD, STUCK_KIND);
+
+    let mut workers = vec![
+        CapturedChild::spawn_in_dir("worker 0", &mut ready_cmd, dir.path(), "rank-0")?,
+        CapturedChild::spawn_in_dir("worker 1", &mut stuck_cmd, dir.path(), "rank-1")?,
+    ];
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while !listening(peers[0]) && Instant::now() < ready_deadline {
+        ensure!(workers[0].try_wait()?.is_none(), "worker 0 exited prematurely");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(listening(peers[0]), "test fixture worker 0 did not listen");
+    wait_for_stuck_markers(&mut workers[1])?;
+
+    let started = Instant::now();
+    let err = wait_for_workers_listening(
+        &mut workers,
+        &peers,
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+    )
+    .err()
+    .context("stuck worker must trigger bounded listen timeout")?;
+    let elapsed = started.elapsed();
+    ensure!(elapsed < Duration::from_secs(5), "listen timeout took too long: {elapsed:?}");
+    let msg = format!("{err:#}");
+    ensure!(msg.contains("worker 1"), "expected stuck worker 1 in diagnostic: {msg}");
+    ensure!(!msg.contains("worker 0 (pid"), "listening worker 0 should not be listed as stuck: {msg}");
+    ensure!(msg.contains("STUCK_STDOUT_TAIL"), "expected tailed stdout in diagnostic: {msg}");
+    ensure!(msg.contains("STUCK_STDERR_TAIL"), "expected tailed stderr in diagnostic: {msg}");
+    ensure!(!msg.contains("STUCK_STDOUT_LINE_000"), "expected early stdout lines to be trimmed in tail: {msg}");
+
+    let mut solo_cmd = self_test_command(&test)?;
+    solo_cmd.env(CHILD, STUCK_KIND);
+    let mut solo = CapturedChild::spawn_in_dir("stuck-solo-worker", &mut solo_cmd, dir.path(), "solo")?;
+    wait_for_stuck_markers(&mut solo)?;
+    let solo_err = solo
+        .wait_with_timeout(Duration::from_millis(200))
+        .err()
+        .context("hung child must fail wait_with_timeout")?;
+    let solo_msg = format!("{solo_err:#}");
+    ensure!(solo_msg.contains("stuck-solo-worker"), "expected worker label in diagnostic: {solo_msg}");
+    ensure!(solo_msg.contains("timed out"), "expected timeout reason in diagnostic: {solo_msg}");
+    ensure!(solo_msg.contains("STUCK_STDOUT_TAIL"), "expected tailed stdout in solo diagnostic: {solo_msg}");
+    ensure!(solo_msg.contains("STUCK_STDERR_TAIL"), "expected tailed stderr in solo diagnostic: {solo_msg}");
     Ok(())
 }

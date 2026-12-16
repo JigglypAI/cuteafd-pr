@@ -525,6 +525,7 @@ mod tests {
         use serde_json::json;
         // v3.0.1 SM121 TP2 maxima. rotation_up aliases rotation_gate at
         // m4096, but smaller capacities retain a separate owner of that name.
+        // V4.1 has no calibrated number: its owners are sized from the package itself.
         for (family, hidden, topk, arenas, expected) in [
             ("glm5_flash", 4096, 8, vec![("rotation_gate", 268_435_456), ("rotation_up", 8_388_608),
                 ("fc1", 134_217_728), ("activated", 67_108_864), ("output", 33_554_432),
@@ -536,11 +537,6 @@ mod tests {
                 ("packed_route_indices", 195_072), ("block_expert_ids", 3_048), ("packed_route_count", 16),
                 ("expert_offsets", 1_540), ("expert_counts", 1_536),
                 ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 853_538_116),
-            ("deepseek_v41", 5120, 6, vec![("rotation_gate", 251_658_240), ("rotation_up", 251_658_240),
-                ("fc1", 113_246_208), ("activated", 56_623_104), ("output", 41_943_040),
-                ("packed_route_indices", 109_056), ("block_expert_ids", 13_632), ("packed_route_count", 16),
-                ("expert_offsets", 1_540), ("expert_counts", 1_536),
-                ("fc1_scratch", 3_145_728), ("fc2_scratch", 3_145_728)], 849_919_644),
         ] {
             let manifests = cuteafd_core::EXL3_CAPACITIES.into_iter().map(|rows| {
                 let mut buffers = serde_json::Map::new();
@@ -804,6 +800,83 @@ mod tests {
         for world in 1..=8 {
             assert_eq!(exl3_segment_width(ExpertGeometry::QWEN4_MOE, world), None, "Qwen4 MoE TP{world}");
         }
+        Ok(())
+    }
+
+    /// The half-rate tier has no row-addressed program in any codebook, so its owners never charge merged waves
+    /// on a layout where other tiers do.
+    #[test]
+    fn half_rate_exl3_packages_charge_no_merged_waves() -> anyhow::Result<()> {
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
+        use serde_json::json;
+        for (tiers, segments) in [([25, 3], false), ([2, 3], true), ([3, 4], true), ([4, 6], true)] {
+            assert_eq!(exl3_tiers_have_segments(&tiers), segments, "{tiers:?}");
+        }
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        assert_eq!(exl3_segment_width(geometry, 2), Some(1152), "the layout itself allows merged waves");
+        let row = |tiers: [usize; 2]| json!({"family": "deepseek_v41", "format": "exl3", "codebook": "mul1", "width": 1152,
+            "compact": false, "manifests": cuteafd_core::EXL3_CAPACITIES.map(|capacity| json!({"compute": [12, 1], "sms": 48,
+                "capacity": capacity, "hidden": 5120, "intermediate": 1152, "experts": 384, "top_k": 6, "bits": tiers,
+                "codebook": "mul1", "output_dtype": "bf16", "trellis_lut": {"bytes": 4096}, "buffers": {
+                    "fc1": {"allocation": "fc1", "dtype": "f16", "bytes": 1 << 20, "zero_on_create": false}}}))});
+        let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3 };
+        let single = OwnerExtent { buffered_units: 1, ..waves };
+        let bytes = |tiers: [usize; 2], extent| recorded_exl3_owner_bytes_for(&[row(tiers)], "deepseek_v41", geometry, 1152, 2,
+            false, Some(Exl3Codebook::Mul1), Some(&tiers), Policy::Exact, extent);
+        assert_eq!(bytes([25, 3], waves)?, bytes([25, 3], single)?);
+        // Requests arrive as FP8 K32 rows and the core reads BF16: every capacity also owns its decoded plane.
+        assert_eq!(bytes([25, 3], single)?.scratch, (1 << 20) + cuteafd_core::EXL3_CAPACITIES.into_iter()
+            .filter(|&capacity| capacity <= 2752).map(|capacity| 4096 + u64::from(capacity) * 10_240).sum::<u64>());
+        assert_eq!(bytes([25, 3], single)?.io, 2752 * (5280 + 6 * 8));
+        assert!(bytes([3, 4], waves)?.io > bytes([3, 4], single)?.io);
+        // Another package's manifests are refused, and no calibrated number stands in for a missing one.
+        let error = recorded_exl3_owner_bytes_for(&[row([3, 4])], "deepseek_v41", geometry, 1152, 2, false,
+            Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single).unwrap_err().to_string();
+        assert!(error.contains("invalid DeepSeek V4.1 SM121 EXL3 manifest for width1152/m1"), "{error}");
+        // A compact package names its seven descriptor rows; neither kind stands in for the other.
+        for (compact, descriptor_rows, valid) in [(false, 3, true), (false, 7, false), (true, 7, true), (true, 3, false)] {
+            let mut row = row([25, 3]);
+            row["compact"] = compact.into();
+            for manifest in row["manifests"].as_array_mut().unwrap() { manifest["descriptor_rows"] = descriptor_rows.into(); }
+            let owner = recorded_exl3_owner_bytes_for(&[row], "deepseek_v41", geometry, 1152, 2, compact,
+                Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single);
+            assert_eq!(owner.is_ok(), valid, "compact {compact}, {descriptor_rows} rows: {owner:?}");
+        }
+        // The owner holds every plane of the separate intake charge, which therefore goes, with the old allowance.
+        let working = SparkWorkingSet { spark_layers: vec![0], spark_ranks: 2, prefill_lanes: 1, ..Default::default() };
+        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 0, capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB,
+            items: vec![], kv_tokens: 0 };
+        cuteafd_loader_plan::plan::layout::charge_spark_io(&mut device, &working, geometry, 2752, false,
+            cuteafd_loader_plan::plan::layout::spark_ring_geometry(1), 2 * GIB)?;
+        let find = |device: &DeviceLayout, group: &str| device.items.iter().find(|item| item.group == group).map(|item| item.bytes);
+        let intake = find(&device, "expert intake").unwrap();
+        assert!(intake <= bytes([25, 3], single)?.io + 2752 * 10_240, "{intake}");
+        let (exchange, rings) = (find(&device, "host expert exchange"), find(&device, "rdma rings"));
+        let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+        let compiled_capacity = *policy.capacities(64)?.last().unwrap();
+        let executions = cuteafd_core::SparkExecutions {
+            decode: vec![cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity }],
+            prefill: cuteafd_core::PrefillExecution { capacity: 2752, compiled_capacity: 2752, unit_rows: 2752, buffered_units: 3 } };
+        charge_package_owners(&mut device, &executions, |extent| bytes([25, 3], extent))?;
+        let total = executions.workspace_bytes(|extent| bytes([25, 3], extent))?.unwrap();
+        assert_eq!((find(&device, "expert waves"), find(&device, "expert intake")), (None, None));
+        assert_eq!(find(&device, "execution owners"), Some(total.device_bytes), "no credit for a charge that is gone");
+        assert_eq!((find(&device, "host expert exchange"), find(&device, "rdma rings")), (exchange, rings));
+        let exl3 = SparkBackend::Exl3(policy);
+        for (family, backend, sized) in [("deepseek_v41", exl3, true), ("deepseek_v41", SparkBackend::V41, false),
+            ("deepseek_v4", exl3, false), ("glm5_flash", exl3, false), ("muse_spark", exl3, false), ("mistral_large4", exl3, false)] {
+            assert_eq!(sized_from_package(family, backend), sized, "{family} {backend:?}");
+            assert_eq!(owners_hold_intake(family, backend), sized, "{family} {backend:?}");
+        }
+        // Sized from their package as well, but their separate rows have not been checked against the worker.
+        for family in ["qwen4_moe", "ernie55_flash", "ling3", "hy4_flash"] {
+            assert!(sized_from_package(family, exl3) && !owners_hold_intake(family, exl3), "{family}");
+        }
+        let error = exl3_owner_bytes("deepseek_v41", geometry, single, None).unwrap_err().to_string();
+        assert!(error.contains("no calibrated Spark EXL3 scratch for deepseek_v41"), "{error}");
         Ok(())
     }
 

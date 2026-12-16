@@ -40,12 +40,15 @@ pub fn aot_layout_directory_for(
     codebook: cuteafd_loader_io::Exl3Codebook,
     layout: &str,
 ) -> std::path::PathBuf {
-    let root = native_lib
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("exl3");
     let family = cuteafd_core::expert_geometry().family().unwrap_or("unknown");
-    root.join(package_name_for(family, tiers, codebook)).join(layout)
+    aot_package_layout(native_lib.parent().unwrap_or(std::path::Path::new(".")),
+        &package_name_for(family, tiers, codebook), layout)
+}
+
+/// `layout` of a named package installed in the native library's directory `root`
+/// (a drafter's own tiers and expert geometry ship in a package of their own).
+pub fn aot_package_layout(root: &std::path::Path, package: &str, layout: &str) -> std::path::PathBuf {
+    root.join("exl3").join(package).join(layout)
 }
 
 /// Read an EXL3 export manifest, failing closed with an actionable error when a

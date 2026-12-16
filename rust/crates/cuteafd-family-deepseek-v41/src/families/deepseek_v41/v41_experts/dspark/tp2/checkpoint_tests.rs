@@ -210,3 +210,95 @@ fn cuda_dspark_tp2_checkpoint_experts_and_graph() -> Result<()> {
     }
     Ok(())
 }
+
+/// EXL3 draft experts: whole on the drafter's card against halves on both, eager and replayed
+/// from a captured graph.
+#[test]
+#[ignore = "requires EXL3 checkpoint, native library with the drafter's rtx-tp1 and rtx-tp2 packages and two GPUs"]
+fn cuda_exl3_dspark_whole_split_and_replay_agree() -> Result<()> {
+    use super::{whole::Whole, Exl3Experts, LAYOUT};
+    use crate::shared::memory::device::Allocation;
+    // SAFETY: operator-selected trusted native library, retained through all owners.
+    let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    let devices = [0, 1].map(|id| Device { library: &lib, id });
+    let owner = devices[1];
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+    let package = |cards| crate::families::deepseek_v41::v41_experts::exl3_draft_package(lib.artifact_root(), &catalog, cards);
+    const CAPACITY: u32 = 256;
+    let whole = Exl3Experts::load(&[owner], &catalog, &package(1)?, CAPACITY)?;
+    let split = Exl3Experts::load(&devices, &catalog, &package(2)?, CAPACITY)?;
+    // Outlives both waves.
+    let root = Stream::new(owner)?;
+    let mut whole = owner.own(|| Whole::new(&whole.ranks[0], None, CAPACITY, LAYOUT))?;
+    let mut pair = owner.own(|| Pair::new_exl3([&split.ranks[0], &split.ranks[1]], [None, None], CAPACITY, LAYOUT))?;
+    let buffer = |bytes: usize| Allocation::new(owner, CAPACITY as usize * bytes, crate::shared::memory::TEST);
+    let planes = [buffer(10240)?, buffer(12)?, buffer(12)?];
+    let (inputs, shared) = (planes.each_ref().map(|plane| plane.buffer), buffer(10240)?);
+    for stage in 0..3 {
+        for rows in [1u32, 7, 16, 40, 80, 112, 1] {
+            let mut fill = |seed: usize| -> Result<()> {
+                let count = rows as usize;
+                let hidden = (0..count * 5120).flat_map(|i| bf16((((i * 37 + seed * 11) % 257) as f32 - 128.0) * 0.003).to_ne_bytes()).collect::<Vec<u8>>();
+                let ids = (0..count * 3).flat_map(|i| (((i / 3 * 7 + i % 3 * 41 + seed) % 128) as i32).to_ne_bytes()).collect::<Vec<u8>>();
+                let routing = (0..count * 3).flat_map(|i| (0.15 + (i % 3) as f32 * 0.1).to_ne_bytes()).collect::<Vec<u8>>();
+                let rest = (0..count * 5120).flat_map(|i| bf16(((i + seed) % 17) as f32 * 0.001).to_ne_bytes()).collect::<Vec<u8>>();
+                for (buffer, data) in inputs.into_iter().zip([hidden, ids, routing]) { owner.run(|| lib.copy_h2d(buffer, &data))?; }
+                owner.run(|| lib.copy_h2d(shared.buffer, &rest))
+            };
+            let read = |output| -> Result<Vec<u8>> {
+                let mut bytes = vec![0; rows as usize * 10240];
+                root.copy_d2h(&mut bytes, output)?;
+                Ok(bytes)
+            };
+            fill(0)?;
+            // SAFETY: the planes outlive every launch; each launch drains before its inputs change.
+            owner.run(|| unsafe { pair.get_mut().enqueue(stage, rows, inputs, Some(shared.buffer), root.raw) })?;
+            root.drain()?;
+            pair.get_mut().drain_peer()?;
+            // SAFETY: as above; the graph is destroyed after the last replay drained.
+            let graph = owner.run(|| unsafe {
+                lib.cuda_graph_begin_capture(root.raw)?;
+                let queued = pair.get_mut().enqueue(stage, rows, inputs, Some(shared.buffer), root.raw);
+                let captured = lib.cuda_graph_end_capture_for_test(root.raw);
+                match (queued, captured) {
+                    (Ok(()), Ok(graph)) => Ok(graph),
+                    (Err(error), Ok(graph)) => { lib.cuda_graph_exec_destroy(graph)?; Err(error) }
+                    (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
+                }
+            })?;
+            let checked = (|| -> Result<()> {
+                for seed in [1usize, 19, 83] {
+                    fill(seed)?;
+                    // SAFETY: as above.
+                    owner.run(|| unsafe { pair.get_mut().enqueue(stage, rows, inputs, Some(shared.buffer), root.raw) })?;
+                    root.drain()?;
+                    let eager = read(pair.get_mut().output())?;
+                    // SAFETY: as above.
+                    owner.run(|| unsafe { lib.cuda_graph_launch(graph, root.raw) })?;
+                    root.drain()?;
+                    ensure!(read(pair.get_mut().output())? == eager, "EXL3 draft eager/replay bytes differ at stage={stage} rows={rows}");
+                    // SAFETY: as above.
+                    owner.run(|| unsafe { whole.get_mut().enqueue(stage, rows, inputs, shared.buffer, root.raw) })?;
+                    root.drain()?;
+                    let (actual, expected) = (values(&eager), values(&read(whole.get_mut().output())?));
+                    let (mut error, mut norm) = (0f64, 0f64);
+                    for (&a, &b) in actual.iter().zip(&expected) {
+                        ensure!(a.is_finite() && b.is_finite(), "nonfinite draft output");
+                        error += f64::from(a - b).powi(2);
+                        norm += f64::from(b).powi(2);
+                    }
+                    let relative = (error / norm.max(1e-30)).sqrt();
+                    eprintln!("EXL3 draft stage={stage} rows={rows} seed={seed} relative_rms={relative:.7}");
+                    ensure!(norm > 0. && relative < 0.005, "split EXL3 draft experts differ: relative RMS {relative}");
+                }
+                Ok(())
+            })();
+            let drained = root.drain().and(pair.get_mut().drain_peer());
+            // SAFETY: no replay is pending.
+            owner.run(|| unsafe { lib.cuda_graph_exec_destroy(graph) })?;
+            drained?;
+            checked?;
+        }
+    }
+    Ok(())
+}

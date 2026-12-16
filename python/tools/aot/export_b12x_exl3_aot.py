@@ -24,6 +24,10 @@ import _pinned_sparkinfer
 # in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
+# MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
+# in the tier order [25, 3] on the cooperative A16 kernel only (no WS, A8, wire or row-address form).
+MUL1_K2P5 = 25
+MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 # FITQ Q codes (#796): width keys 1000 + 10v + K (their .fitq marker), the Q3 pair (FITQp at K2 / K3)
 # or the Q2 pair, in K order; their tiles are 16 x K int16 (the t2 / t3 widths).
 FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
@@ -385,6 +389,12 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
     if codebook == "mul1" and hasattr(caps, "require_routed_mul1"):
         caps.require_routed_mul1()
+    mul1_k2p5 = codebook == "mul1" and list(bits) == MUL1_K2P5_BITS
+    if mul1_k2p5:
+        caps.require_routed_mul1_k2p5()
+        if warp_specialized or activations != "a16" or row_addresses or wire_input:
+            raise ValueError("MUL1 K=2.5 routed experts export the cooperative A16 kernel only "
+                             "(no warp-specialized, A8, wire-input or row-address form)")
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
     # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
     # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
@@ -439,7 +449,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                          'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q)
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q or mul1_k2p5)
                                                          and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own

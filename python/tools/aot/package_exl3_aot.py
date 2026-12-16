@@ -103,6 +103,12 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError('unsupported EXL3 package geometry')
         if manifest['geometry'] in MUL1_ONLY_GEOMETRIES and package_codebook != 'mul1':
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
+        if manifest['geometry'] == 'v41_dspark' or package_codebook == 'mul1':
+            check_codebook(manifest['geometry'], package_codebook, meta['bits'], manifest['role'])
+        if mul1_k2p5(package_codebook, meta['bits']) and (
+                meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'
+                or meta.get('input_format', 'bf16') != 'bf16' or meta.get('row_addresses')):
+            raise ValueError(f'EXL3 MUL1 K=2.5 exports are cooperative A16 BF16-input only: {directory}')
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
             q = fitq_q('fitq', meta['bits'])
@@ -193,7 +199,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             layout = directory.split('/')[0]
             world = int(layout.split('-')[0][2:])
             recipe = segment_export_options(geometry, 'spark', width, compact=True,
-                                            world=world, codebook=package_codebook)
+                                            world=world, codebook=package_codebook, bits=meta['bits'])
             if recipe:
                 required_segments.add(f'{layout}/m{SEGMENT_MAX_ROWS}-segments')
             if segments:
@@ -500,9 +506,13 @@ GEOMETRIES = {
     'ernie55f': (2048, 2048, 512, 10),
     # Ergo ungated ReLU^2 MoE, K4 MUL1 (empty K5 tier) and BF16 rotated FC2.
     'ergo': (8192, 4096, 256, 8),
+    # DeepSeek V4.1 Flash (Mia EXL3, #887): 384 experts, top-6, SwiGLU clamped at 10, MUL1 only.
+    'v41': (5120, 2304, 384, 6),
+    # DeepSeek V4.1 dSpark MTP drafter (#887): 128 experts, top-3, SwiGLU clamped at 10, MUL1 only (coordinator RTX).
+    'v41_dspark': (5120, 2304, 128, 3),
 }
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
-MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo'})
+MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo', 'v41', 'v41_dspark'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash and Qwen4 MoE
 # coordinator and Spark layouts. The kernels run over resident per-expert BF16-input
@@ -522,6 +532,13 @@ FITQ_SYAV_BITS = [2, 3]
 # A16, so FITQ_PREFILL does not apply).
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
+# MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
+# beside K=3, in that tier order. DeepSeek V4.1 only, on the cooperative A16 kernel alone:
+# no warp-specialized prefill, no A8, no wire input, and no row-address segments (uneven Spark
+# worlds keep cooperative A16 compact companions).
+MUL1_K2P5 = 25
+MUL1_K2P5_BITS = [MUL1_K2P5, 3]
+MUL1_K2P5_GEOMETRIES = frozenset({'v41'})
 
 
 # FITQ Q codes (#796): the Q3 pair (FITQp at K2 / K3) or the Q2 pair, keyed by their marker 1000 + 10v + K
@@ -538,6 +555,16 @@ def fitq_q(codebook: str, bits) -> bool:
 def fitq_cooperative_only(codebook: str, bits, role: str) -> bool:
     """Whether a package holds cooperative A16 exports only: t2p5, and the Q pairs on the coordinator."""
     return fitq_t2p5(codebook, bits) or (fitq_q(codebook, bits) and role == 'coordinator')
+
+
+def mul1_k2p5(codebook: str, bits) -> bool:
+    """Whether a package decodes MUL1 half-rate K=2.5 beside K=3 (cooperative A16 exports only)."""
+    return codebook == 'mul1' and list(bits) == MUL1_K2P5_BITS
+
+
+def cooperative_only_export(codebook: str, bits, role: str) -> bool:
+    """Whether a package holds cooperative A16 exports only (no WS prefill, no A8, no segments)."""
+    return fitq_cooperative_only(codebook, bits, role) or mul1_k2p5(codebook, bits)
 
 
 def fitq_syav(codebook: str, bits) -> bool:
@@ -559,8 +586,13 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     """Reject a codebook the geometry's routed-expert packages do not ship."""
     if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
+    if geometry == 'v41_dspark' and role == 'spark':
+        raise ValueError('EXL3 geometry v41_dspark is coordinator-only (MTP runs on RTX, never on Sparks)')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    if bits is not None and MUL1_K2P5 in bits and codebook != 'fitq':
+        if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
+            raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
     syav = geometry in FITQ_SYAV_GEOMETRIES and bits is not None and (
         sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS or list(bits) in FITQ_Q_BITS)
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
@@ -623,6 +655,16 @@ def fitq_t2p5_route_block(geometry: str, capacity: int, role: str) -> int:
     if str(capacity) not in override and geometry == 'qwen4moe' and role == 'coordinator' and capacity >= 1024:
         return 64
     return route_block(geometry, capacity, role)
+
+
+def cooperative_route_block(geometry: str, capacity: int, role: str) -> int:
+    """Cooperative packed-route M block of cooperative-only exports (FITQ t2p5/coordinator Q,
+    MUL1 K=2.5). Decode capacities (<=128) and small prefill (256) keep 8 rows; large V4.1
+    prefill (>=1024) amortizes trellis tile decoding with 64-row blocks on both RTX and Sparks."""
+    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
+    if str(capacity) not in override and geometry == 'v41' and capacity >= 1024:
+        return 64
+    return fitq_t2p5_route_block(geometry, capacity, role)
 
 
 def token_major_rotation(geometry: str, capacity: int, role: str) -> bool:
@@ -905,7 +947,8 @@ def compact_warp_specialized(geometry: str, role: str, width: int, capacity: int
 
 def compact_ws_export(geometry: str, role: str, width: int, capacity: int,
                       bits: list[int]) -> bool:
-    return len(bits) == 2 and compact_warp_specialized(geometry, role, width, capacity)
+    return (len(bits) == 2 and MUL1_K2P5 not in bits
+            and compact_warp_specialized(geometry, role, width, capacity))
 
 
 def compact_ws_cell(geometry: str, width: int, capacity: int) -> tuple[int, int]:
@@ -1060,6 +1103,30 @@ def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capaci
     if tile is not None:
         options['tile'] = tile
     return options
+
+
+# Decode capacities ship the tile m1 ships. B12x's mixed-Trellis planner widens
+# the tile of 10..32-row batches to (128,128,128,128) (`_projection_mixed_tile_config`
+# with no direct top-k routes, which no packaged EXL3 geometry uses). The tile is
+# part of the reduction signature a decode plan admits, so a widened decode export
+# can never be selected: rows in its range fall through to the next capacity, and
+# the export ships as dead weight (#309, #887). Re-exporting it with the canonical
+# tile makes m16 selectable for both V4.1 backbone and V4.1 dSpark MTP.
+DECODE_TILE_PIN = ('v41', 'v41_dspark')
+
+
+def decode_tile(geometry: str, width: int, capacity: int) -> tuple[int, ...] | None:
+    """Canonical m1 tile for a decode capacity the B12x planner would widen.
+
+    The canonical tile is the planner's own prefill/default answer at this width,
+    which is what m1 and every capacity above the widened window already compile:
+    tile_n is 256 when both the rank's intermediate width and the geometry's hidden
+    size are whole 256 tiles, 128 otherwise.
+    """
+    if geometry not in DECODE_TILE_PIN or not 10 <= capacity <= 32:
+        return None
+    tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
+    return (64, tile_n, 64, tile_n)
 
 
 # Decode-schedule variants: a capacity directory m<capacity>-<name> beside the
@@ -1719,6 +1786,8 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
                            world: int | None = None, codebook: str = 'mcg', bits=None) -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook, bits=bits)
+    if geometry == 'v41_dspark' or (bits is not None and mul1_k2p5(codebook, bits)):
+        return None
     fp32_reply = geometry in FP32_REPLY_GEOMETRIES
     if fp32_reply and (compact or codebook == 'fitq' or not fp32_segment_qualified(geometry, world, width)):
         return None
@@ -1855,6 +1924,8 @@ def build(args: argparse.Namespace) -> None:
         caps = _sparkinfer_capabilities_module()
         if hasattr(caps, 'require_routed_mul1'):
             caps.require_routed_mul1()
+        if mul1_k2p5(codebook, args.bits):
+            caps.require_routed_mul1_k2p5()
     if codebook == 'fitq':
         caps = _sparkinfer_capabilities_module()
         caps.require_routed_fitq()
@@ -1885,8 +1956,8 @@ def build(args: argparse.Namespace) -> None:
                 caps.require_routed_fitq_q_spark_a8()
             else:
                 caps.require_routed_fitq_q_a8()
-    # Only the coordinator's exact Q programs use the cooperative route-block policy.
-    cooperative_only = fitq_cooperative_only(codebook, args.bits, args.role)
+    # Cooperative-only exports: FITQ t2p5, coordinator exact Q pairs, and MUL1 K=2.5.
+    cooperative_only = cooperative_only_export(codebook, args.bits, args.role)
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -1901,6 +1972,10 @@ def build(args: argparse.Namespace) -> None:
             for capacity in capacities:
                 requested = tiles.get(profile, {}).get(capacity)
                 tile = (64, 128, 64, 128) if compact else requested
+                if tile is None:
+                    # A decode capacity the B12x policy widens is pinned back to the
+                    # canonical tile (an explicit override above still wins).
+                    tile = decode_tile(geometry, width, capacity)
                 compact_ws = compact and len(args.bits) == 2 and compact_ws_export(
                     geometry, args.role, width, capacity, args.bits)
                 compact_block = (compact_ws_route_block(geometry, args.role, width, capacity)
@@ -1917,7 +1992,7 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if cooperative_only
+                block = (cooperative_route_block(geometry, capacity, args.role) if cooperative_only
                          else route_block(geometry, capacity, args.role))
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
                 # t2p5 and coordinator Q run the cooperative kernel only (#631, #796).

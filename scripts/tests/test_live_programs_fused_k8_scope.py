@@ -293,8 +293,8 @@ def test_pinned_sparkinfer_fused_geometry_rejects_fitq_t6(monkeypatch):
     "scope_label",
     [
         "release_v7_all",
-        "all_12_canonical",
-        "all_12_reversed",
+        "all_13_canonical",
+        "all_13_reversed",
     ],
 )
 def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
@@ -307,17 +307,17 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
     with _isolated_aot_env(
         monkeypatch, dense_fitq=dense_fitq, fused_fitq=fused_fitq, fitq_a8=dense_fitq
     ) as (dense_aot, live_programs):
-        all_12 = (
+        all_13 = (
             "kimik3", "glm", "glmf", "step5", "muse", "ml4",
-            "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe",
+            "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41",
         )
-        assert set(all_12) == set(dense_aot.FAMILY_SHAPES)
+        assert set(all_13) == set(dense_aot.FAMILY_SHAPES)
         if scope_label == "release_v7_all":
             dense_families = _cached_release_v7_dense_families()
-        elif scope_label == "all_12_canonical":
-            dense_families = all_12
+        elif scope_label == "all_13_canonical":
+            dense_families = all_13
         else:
-            dense_families = tuple(reversed(all_12))
+            dense_families = tuple(reversed(all_13))
 
         live_namespaces = _cmake_live_row_families()
         assert set(live_namespaces) <= set(live_programs.available_namespaces())

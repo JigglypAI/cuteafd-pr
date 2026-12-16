@@ -141,12 +141,18 @@ pub struct CaptureTicket {
 
 fn capture_failed(cache: &super::device::SharedCache, id: u64, error: &anyhow::Error) -> bool {
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    cache.source_capture_failed(id, error.downcast_ref::<cuteafd_ffi::SmallGraphCapture>().map(|small| small.nodes));
-    if let Some(small) = error.downcast_ref::<cuteafd_ffi::SmallGraphCapture>() {
+    let small = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<cuteafd_ffi::SmallGraphCapture>());
+    cache.source_capture_failed(id, small.map(|small| small.nodes));
+    if let Some(small) = small {
         cache.capture_too_small(id, small.nodes);
         false
-    } else if error.downcast_ref::<cuteafd_ffi::NativeStatusError>()
-        .is_some_and(|error| error.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED) {
+    } else if error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<cuteafd_ffi::NativeStatusError>())
+        .any(|error| error.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)
+    {
         cache.capture_oom(id)
     } else {
         cache.cancel_capture(id);
@@ -1956,6 +1962,45 @@ mod device_tests {
                 else { black_box(bank.cached_launch(black_box(&key))); }
             }
             println!("{label}: {:.1} ns/replay", started.elapsed().as_nanos() as f64 / iterations as f64);
+        }
+    }
+
+    #[test]
+    fn capture_failed_detects_native_status_oom_wrapped_in_dense_trellis_program_error() {
+        let mut bank = GraphBank::<u64, u64>::new();
+        bank.attach_device_for_test(-3887, 1 << 20, site()).unwrap();
+        let Miss::Capture(id) = bank.cache_miss(&1, false, None) else {
+            panic!("expected capture miss");
+        };
+        let cache = bank.device.as_ref().expect("attached device binding").cache.clone();
+        // Raw CUDA status 2 (cudaErrorMemoryAllocation) maps through `cuda_status_to_result`
+        // to `CUTEAFD_STATUS_ALLOCATION_FAILED`.
+        let oom = cuteafd_ffi::cuda_status_to_result("v41_q_a_k5 launch", 2).unwrap_err();
+        let wrapped = anyhow::Error::new(cuteafd_ffi::dense_trellis::DenseTrellisError::Program(oom))
+            .context("capturing V4.1 trellis attention query");
+        assert!(capture_failed(&cache, id, &wrapped), "first OOM must report warning");
+        bank.cache_measured(0);
+        // OOM backoff turns the immediate retry into Miss::Eager (whereas cancel_capture would retry Miss::Capture).
+        assert!(
+            matches!(bank.cache_miss(&1, false, None), Miss::Eager),
+            "capture_failed must classify wrapped CUDA status 2 OOM via error chain into OOM cooldown"
+        );
+        // Contrast: raw CUDA statuses 4 and 9 (which collide numerically with CuteafdStatus
+        // ALLOCATION_FAILED and CAPTURE_REQUIRES_PREPARE) map to INTERNAL_ERROR via
+        // `cuda_status_to_result` and must cancel capture without entering OOM cooldown.
+        for (key, raw_cuda) in [(2u64, 4), (3u64, 9)] {
+            let Miss::Capture(cid) = bank.cache_miss(&key, false, None) else {
+                panic!("expected capture miss for key {key}");
+            };
+            let non_oom = anyhow::Error::new(cuteafd_ffi::dense_trellis::DenseTrellisError::Program(
+                cuteafd_ffi::cuda_status_to_result("v41_q_a_k5 launch", raw_cuda).unwrap_err(),
+            ))
+            .context("capturing V4.1 trellis attention query");
+            assert!(capture_failed(&cache, cid, &non_oom));
+            assert!(
+                matches!(bank.cache_miss(&key, false, None), Miss::Capture(_)),
+                "raw CUDA status {raw_cuda} must not misclassify as OOM cooldown"
+            );
         }
     }
 }

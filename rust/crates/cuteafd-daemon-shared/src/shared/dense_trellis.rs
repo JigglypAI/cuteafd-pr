@@ -22,7 +22,7 @@ pub struct CoreWeightLayout {
     pub rotation: usize,
 }
 impl CoreWeightLayout {
-    /// Bits per weight (4, 6 or 8) of the width key `bits`.
+    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`.
     pub fn width(&self) -> usize { core_width(self.bits) }
     pub fn from_shared(layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout) -> Self {
         Self { stem: layout.stem, side: layout.side, rank: layout.rank, ranks: layout.ranks,
@@ -276,7 +276,7 @@ pub struct CoreWeights<'a> {
     pub rotation:usize,
 }
 impl CoreWeights<'_> {
-    /// Bits per weight (4, 6 or 8) of the width key `bits`, as program policies state it.
+    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`, as program policies state it.
     pub fn width(&self) -> usize { core_width(self.bits) }
 }
 
@@ -319,9 +319,25 @@ impl ProjectionLayout {
     }
     pub fn allocate_packed<'a>(&self, device: Device<'a>, tag: Tag) -> Result<ProjectionScratch<'a>> {
         let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
-        let storage = layout.storage()?;
         let packed = layout.packed()?;
         let backing = Allocation::new(device, packed.bytes, tag)?;
+        self.bind_packed(device, backing)
+    }
+    /// Bind packed scratch regions onto a caller-owned arena backing view and
+    /// initialize its rotated-input pointer table. Shared by [`Self::allocate_packed`]
+    /// and family workspace arenas so region carving is never duplicated.
+    pub fn bind_packed<'a>(&self, device: Device<'a>, backing: Allocation<'a>) -> Result<ProjectionScratch<'a>> {
+        let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
+        let storage = layout.storage()?;
+        let packed = layout.packed()?;
+        ensure!(
+            backing.buffer.device_id == device.id && backing.buffer.bytes == packed.bytes,
+            "dense trellis packed scratch backing differs (device {} vs {}, bytes {} vs {})",
+            backing.buffer.device_id,
+            device.id,
+            backing.buffer.bytes,
+            packed.bytes
+        );
         let owner_regions: BTreeMap<&'static str, _> = storage.owners.keys().copied().zip(packed.regions).collect();
         let buffers = self.extents.iter().map(|(&name, &bytes)| {
             let (owner, offset) = if let Some(&offset) = storage.route_offsets.get(name) {

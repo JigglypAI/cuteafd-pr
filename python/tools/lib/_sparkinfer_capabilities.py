@@ -69,6 +69,27 @@ def require_routed_mul1(source: Path | None = None, revision: str | None = None)
         )
 
 
+def supports_routed_mul1_k2p5(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree registers the MUL1 half-rate K=2.5 code
+    (width key 25, 40-int16 tiles, KA=2 MASK=0xAAAA) for the cooperative routed-expert kernel."""
+    resolved = _default_source(source)
+    codebooks = resolved / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+    return (
+        supports_routed_mul1(resolved)
+        and codebooks.is_file()
+        and any(line.rstrip() == "MUL1_K2P5_BITS = 25"
+                for line in codebooks.read_text(encoding="utf-8").splitlines())
+    )
+
+
+def require_routed_mul1_k2p5(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_routed_mul1_k2p5(source):
+        raise ValueError(
+            "EXL3 routed-expert MUL1 K=2.5 (tiers 25/3) requires a newer SparkInfer pin "
+            f"(current revision {_default_revision(revision)} has no MUL1_K2P5_BITS code)"
+        )
+
+
 def supports_dense_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports dense MC-FITQ trellis_linear programs."""
     resolved = _default_source(source)

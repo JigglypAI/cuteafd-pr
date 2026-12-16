@@ -216,9 +216,9 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
     path = ROOT / "python/tools/aot/export_b12x_exl3_aot.py"
     module = ast.parse(path.read_text()).body
     node = next(n for n in module if isinstance(n, ast.FunctionDef) and n.name == "export")
-    # The module's own FITQ tier constants (#631 t2p5), which export() reads.
+    # The module's own FITQ and MUL1 tier constants (#631 t2p5, #887 k2p5), which export() reads.
     constants = [n for n in module if isinstance(n, ast.Assign)
-                 and all(isinstance(t, ast.Name) and t.id.startswith("FITQ_") for t in n.targets)]
+                 and all(isinstance(t, ast.Name) and t.id.startswith(("FITQ_", "MUL1_")) for t in n.targets)]
     called = []
 
     class BeforeNativeSetup(Exception):

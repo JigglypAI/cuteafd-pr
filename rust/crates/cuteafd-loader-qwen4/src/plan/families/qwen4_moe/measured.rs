@@ -38,6 +38,8 @@ const MEASURED: &[MeasuredCells] = &[
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S1]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
@@ -140,6 +142,17 @@ mod tests {
         let (fitq, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
         assert!(areas(&fitq, CoreView::Original, (1, 0), "dflash2").is_empty());
         assert_eq!(areas(&fitqp, CoreView::Original, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
+    }
+
+    #[test]
+    fn fitqp_int8_fidelity_covers_only_the_layouts_that_ran() {
+        let missing = |bits, layout| areas(&exl3("fitq", bits, Some(2)), CoreView::K6Compact, layout, "off");
+        for (bits, layout) in [(2, (2, 0)), (2, (1, 2)), (2, (1, 4)), (4, (1, 4))] {
+            assert_eq!(missing(bits, layout), ["prefix_cache"], "K{bits} {layout:?}");
+        }
+        for (bits, layout) in [(4, (1, 2)), (3, (1, 2)), (3, (1, 4)), (2, (2, 4))] {
+            assert_eq!(missing(bits, layout), ["fidelity", "prefix_cache"], "K{bits} {layout:?}");
+        }
     }
 
     #[test]

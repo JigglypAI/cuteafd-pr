@@ -25,8 +25,9 @@ pub struct V41Exl3Info {
     pub sum_scalars: usize,
 }
 
-/// Tier pairs whose widths are FITQ code keys, in the exporter's tier order (`FITQ_SYAV_T2P5_BITS` and
-/// `FITQ_Q_BITS` in `export_b12x_exl3_aot.py`): t2p5/t3, and the Q3 and Q2 codes at K2/K3.
+/// Tier pairs whose widths include non-integer code keys, in the exporter's tier order:
+/// half-rate K=2.5/K=3 (`[25, 3]`, shared by FITQ `t2p5/t3` and ExLlamaV3 MUL1 `K=2.5/K=3`),
+/// and FITQ Q3/Q2 codes at K2/K3 (`FITQ_Q_BITS` in `export_b12x_exl3_aot.py`).
 const CODE_KEY_TIERS: [[u32; 2]; 3] = [[25, 3], [1032, 1033], [1022, 1023]];
 
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128
@@ -119,6 +120,43 @@ pub struct V41Exl3Kernel {
     _owner_thread: PhantomData<Rc<()>>,
 }
 
+fn check_native_launch_status(context: &str, status: i32, detail: &str) -> Result<()> {
+    if status == crate::CUTEAFD_STATUS_OK {
+        return Ok(());
+    }
+    Err(crate::memory_ledger::capture_failure(anyhow::Error::new(
+        crate::NativeStatusError {
+            context: context.to_owned(),
+            status,
+            detail: detail.to_owned(),
+        },
+    )))
+}
+
+fn check_exl3_core_status(status: i32) -> Result<()> {
+    check_native_launch_status(
+        "EXL3 core launch",
+        status,
+        "EXL3 core failed with non-zero CUDA status",
+    )
+}
+
+fn check_exl3_sum_status(status: i32) -> Result<()> {
+    check_native_launch_status(
+        "EXL3 sum launch",
+        status,
+        "EXL3 sum failed with non-zero CUDA status",
+    )
+}
+
+fn check_exl3_route_launch_status(status: i32) -> Result<()> {
+    check_native_launch_status(
+        "EXL3 route launch",
+        status,
+        "EXL3 route launch failed with non-zero CUDA status",
+    )
+}
+
 impl V41Exl3Kernel {
     /// # Safety
     /// Load only trusted generated code, with a current CUDA device. Caller must
@@ -205,8 +243,7 @@ impl V41Exl3Kernel {
             scalars.as_ptr(),
             stream,
         );
-        ensure!(status == 0, "EXL3 core failed with CUDA status {status}");
-        Ok(())
+        check_exl3_core_status(status)
     }
 
     /// # Safety
@@ -229,8 +266,7 @@ impl V41Exl3Kernel {
             scalars.as_ptr(),
             stream,
         );
-        ensure!(status == 0, "EXL3 sum failed with CUDA status {status}");
-        Ok(())
+        check_exl3_sum_status(status)
     }
 }
 
@@ -309,8 +345,7 @@ impl V41Exl3Routes {
             rows,
             stream,
         );
-        ensure!(status == 0, "EXL3 route launch failed: {status}");
-        Ok(())
+        check_exl3_route_launch_status(status)
     }
 }
 impl Drop for V41Exl3Routes {
@@ -400,7 +435,7 @@ mod info_tests {
 
     /// Every tier pair outside K2..K6 that the exporter or the packager names (`*_BITS`) is one this loader
     /// takes, and the reverse: a new pair there fails here until `CODE_KEY_TIERS` has it (#802). The
-    /// exporter exempts only the t2p5 and Q pairs from its own K2..K6 rule; another exemption fails too.
+    /// exporter exempts only the t2p5, Q, and mul1_k2p5 pairs from its own K2..K6 rule; another exemption fails too.
     #[test]
     fn code_key_tiers_are_the_exporters() {
         let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
@@ -427,7 +462,7 @@ mod info_tests {
         }
         let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
         let compact: String = exporter.split_whitespace().collect();
-        assert_eq!(compact.matches("(not(t2p5orfitq_q)andany(bnotinrange(2,7)forbinbits))").count(), 1,
+        assert_eq!(compact.matches("(not(t2p5orfitq_qormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
             "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
     }
 
@@ -558,6 +593,52 @@ mod info_tests {
             let mut words = separate;
             words[index] = value;
             assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{index}");
+        }
+    }
+
+    #[test]
+    fn native_info_accepts_v41_mul1_k2p53_backbone_and_k34_dspark() {
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        // Backbone: hidden=5120, TP2=1152 / TP6=384, experts=384, topk=6, tiers=[25, 3].
+        for width in [1152u32, 384] {
+            let words = [2, 5120, width, 384, 16, 6, 2, 44, 18, 7, 3, 25, 3, 0, 0, 2];
+            let info = V41Exl3Info::from_words_for_geometry(words, geometry).unwrap();
+            assert_eq!((info.intermediate, info.experts, info.topk, info.bits), (width as usize, 384, 6, [25, 3, 0, 0]));
+        }
+        // dSpark: hidden=5120, TP1=2304 / TP2=1152, experts=128, topk=3, tiers=[3, 4].
+        for width in [2304u32, 1152] {
+            let words = [2, 5120, width, 128, 16, 3, 2, 44, 18, 7, 3, 3, 4, 0, 0, 2];
+            let info = V41Exl3Info::from_words_for_geometry(words, geometry).unwrap();
+            assert_eq!((info.intermediate, info.experts, info.topk, info.bits), (width as usize, 128, 3, [3, 4, 0, 0]));
+        }
+        // Misordered [3, 25], bogus synthesized [25, 26], or invalid [25, 4] fail closed.
+        for bad in [[3u32, 25], [25, 26], [25, 4]] {
+            let words = [2, 5120, 1152, 384, 16, 6, 2, 44, 18, 7, 3, bad[0], bad[1], 0, 0, 2];
+            assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn native_launch_failures_carry_native_status_error() {
+        let checks: [(&str, fn(i32) -> Result<()>); 3] = [
+            ("EXL3 core launch", check_exl3_core_status),
+            ("EXL3 sum launch", check_exl3_sum_status),
+            ("EXL3 route launch", check_exl3_route_launch_status),
+        ];
+        for (expected_context, check) in checks {
+            assert!(check(crate::CUTEAFD_STATUS_OK).is_ok(), "{expected_context}");
+            for status in [2i32, 98, 700] {
+                let err = check(status).unwrap_err();
+                let tagged = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
+                    .unwrap_or_else(|| {
+                        panic!("{expected_context} status {status} must carry NativeStatusError: {err:#}")
+                    });
+                assert_eq!(tagged.context, expected_context);
+                assert_eq!(tagged.status, status);
+                assert!(!tagged.detail.is_empty());
+            }
         }
     }
 }
