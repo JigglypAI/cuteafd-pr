@@ -459,11 +459,25 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     if opts.inventory {
         report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&known));
     }
-    // Admit WIP serving (`wip_launchable = true`) only when a non-inventory layout
-    // solved cleanly through the sealed `ProgramKit` and `QwenMoe::forecast()`,
-    // keeping `RuntimeStatus::Planned` (`executable = false`) until §6 gates pass.
     if !opts.inventory {
         report.native_serving_admitted = true;
+        let checkpoint = input.checkpoint();
+        let cell = super::measured::ServingCell {
+            config: &checkpoint.config,
+            core: checkpoint.core_view(),
+            rtx: gpus,
+            sparks: ranks,
+            speculator: if opts.qwen4_moe_drafter_snapshot.is_some() { "dflash2" }
+                else if shape.mtp { "mtp" } else { "off" },
+            kv: opts.qwen_kv,
+            fitq_prefill: opts.fitq_prefill,
+            vision: report.encoder.as_ref()
+                .is_some_and(|encoder| encoder.kind != cuteafd_loader_plan::plan::encoder::EncoderKind::Off),
+        };
+        for warning in cell.unmeasured() {
+            notes.push(warning.format());
+            report.unqualified_work_warnings.push(warning);
+        }
     }
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }

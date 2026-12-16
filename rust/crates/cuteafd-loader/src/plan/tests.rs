@@ -1163,7 +1163,7 @@ fn boot_concurrency_full_plan_matrix() {
     // no stock ProgramKit or qualified serving admission. Exercise the real
     // planned report at the same matrix concurrencies (plus its invalid upper
     // bound) without manufacturing a complete owner inventory or launchable fit.
-    assert_planned_qwen4_moe_concurrency_matrix();
+    assert_kitless_qwen4_moe_concurrency_matrix();
     seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
@@ -1178,7 +1178,7 @@ fn boot_concurrency_full_plan_matrix() {
     }
 }
 
-fn qwen4_moe_planned_snapshot() -> tempfile::TempDir {
+fn qwen4_moe_snapshot() -> tempfile::TempDir {
     let mut config: Value = serde_json::from_str(
         include_str!("../../tests/fixtures/qwen4_moe_text_config.json")).unwrap();
     let excerpt: Value = serde_json::from_str(
@@ -1201,7 +1201,7 @@ fn qwen4_moe_planned_snapshot() -> tempfile::TempDir {
     snapshot(config, &tensors)
 }
 
-fn qwen4_moe_planned_options(dir: &Path, rtx_gpus: usize, attention_placement: Option<AttentionPlacement>,
+fn qwen4_moe_options(dir: &Path, rtx_gpus: usize, attention_placement: Option<AttentionPlacement>,
     concurrency: u64) -> PlanOptions {
     let mut options = wave_plan_options(dir, 0);
     options.vision = MediaMode::Off;
@@ -1218,15 +1218,15 @@ fn qwen4_moe_planned_options(dir: &Path, rtx_gpus: usize, attention_placement: O
     options
 }
 
-fn assert_planned_qwen4_moe_concurrency_matrix() {
-    let dir = qwen4_moe_planned_snapshot();
+fn assert_kitless_qwen4_moe_concurrency_matrix() {
+    let dir = qwen4_moe_snapshot();
     let input = crate::plan::open(dir.path()).unwrap();
     for c in [16, 17, 64, 65] {
-        let options = qwen4_moe_planned_options(dir.path(), 1, None, c);
-        let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("qwen4_moe planned C{c}"),
+        let options = qwen4_moe_options(dir.path(), 1, None, c);
+        let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("qwen4_moe C{c}"),
             || input.plan(&options)).unwrap();
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
-        assert_eq!(report.runtime, Some(family::RuntimeStatus::Planned));
+        assert_eq!(report.runtime, Some(family::RuntimeStatus::Serving));
         assert!(!report.native_serving_admitted && !report.sizing_admitted);
         assert!(!report.fits && !report.placement_supported && !report.executable() && !report.wip_launchable());
         match cuteafd_core::concurrency::validate("qwen4_moe", c) {
@@ -1234,9 +1234,6 @@ fn assert_planned_qwen4_moe_concurrency_matrix() {
                 assert_eq!(report.attention_placement, AttentionPlacement::Layers);
                 assert!(report.config_error.is_none());
                 assert!(report.hints.iter().any(|hint| hint.what.contains("sealed qwen4moe program kit")));
-                assert!(report.hints.iter().any(|hint|
-                    hint.what.contains("planned family has no executable serving admission")),
-                    "{}", render(&report));
                 let cache = report.cache_requirements.as_ref().unwrap_or_else(|| panic!(
                     "qwen4_moe C{c}: expected declared cache requirements: {}", render(&report)));
                 assert_eq!(u64::from(cache.concurrency), c);
@@ -1251,17 +1248,17 @@ fn assert_planned_qwen4_moe_concurrency_matrix() {
 }
 
 #[test]
-fn qwen4_moe_2rtx_plan_passes_executor_check_while_staying_planned() {
-    let dir = qwen4_moe_planned_snapshot();
+fn qwen4_moe_2rtx_plan_passes_executor_check_and_names_the_missing_kit() {
+    let dir = qwen4_moe_snapshot();
     let input = crate::plan::open(dir.path()).unwrap();
-    // 2-RTX auto and explicit layers pass the generic executor gate while keeping
-    // RuntimeStatus::Planned and fail-closed admission without sealed kit/receipts.
+    // 2-RTX auto and explicit layers pass the generic executor gate; without the sealed kit the
+    // plan is refused and names it.
     for requested in [None, Some(AttentionPlacement::Layers)] {
-        let options = qwen4_moe_planned_options(dir.path(), 2, requested, 16);
-        let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("qwen4_moe planned 2-RTX {requested:?}"),
+        let options = qwen4_moe_options(dir.path(), 2, requested, 16);
+        let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("qwen4_moe 2-RTX {requested:?}"),
             || input.plan(&options)).unwrap();
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
-        assert_eq!(report.runtime, Some(family::RuntimeStatus::Planned));
+        assert_eq!(report.runtime, Some(family::RuntimeStatus::Serving));
         assert_eq!(report.attention_placement, AttentionPlacement::Layers);
         assert!(report.config_error.is_none(), "{:?}", report.config_error);
         assert!(!report.native_serving_admitted && !report.sizing_admitted);
@@ -1269,13 +1266,13 @@ fn qwen4_moe_2rtx_plan_passes_executor_check_while_staying_planned() {
         assert!(report.hints.iter().any(|hint| hint.what.contains("sealed qwen4moe program kit")));
         assert_eq!(report.cache_requirements.as_ref().unwrap().target_only_layouts.len(), 2);
     }
-    let ctx_options = qwen4_moe_planned_options(dir.path(), 2, Some(AttentionPlacement::Context), 16);
-    let ctx_report = within_cpu_limit(PLAN_CPU_LIMIT, "qwen4_moe planned 2-RTX context",
+    let ctx_options = qwen4_moe_options(dir.path(), 2, Some(AttentionPlacement::Context), 16);
+    let ctx_report = within_cpu_limit(PLAN_CPU_LIMIT, "qwen4_moe 2-RTX context",
         || input.plan(&ctx_options)).unwrap();
     assert!(ctx_report.config_error.is_some());
     assert!(!ctx_report.fits && !ctx_report.placement_supported && !ctx_report.executable());
-    let heads_options = qwen4_moe_planned_options(dir.path(), 2, Some(AttentionPlacement::Heads), 16);
-    let heads_report = within_cpu_limit(PLAN_CPU_LIMIT, "qwen4_moe planned 2-RTX heads",
+    let heads_options = qwen4_moe_options(dir.path(), 2, Some(AttentionPlacement::Heads), 16);
+    let heads_report = within_cpu_limit(PLAN_CPU_LIMIT, "qwen4_moe 2-RTX heads",
         || input.plan(&heads_options)).unwrap();
     assert!(!heads_report.fits && !heads_report.placement_supported && !heads_report.executable());
 }

@@ -33,8 +33,7 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     let flash = checkpoint(crate::plan::testing::qwen4_config(48));
     assert_eq!(crate::FAMILIES.iter().copied().find(|f| f.detect(&flash)).map(|f| f.id()), Some("qwen4"));
     assert!(!family.detect(&flash));
-    // Serving stays Planned until the shared admission is qualified on hardware.
-    assert_eq!(family.runtime(), RuntimeStatus::Planned);
+    assert_eq!(family.runtime(), RuntimeStatus::Serving);
     assert!(matches!(family.decode_lanes(), cuteafd_loader_plan::plan::decode_lanes::LaneSupport::One { reason } if reason.contains("#744")));
     assert_eq!(family.decode_rows().max_for_gpus(1), 64);
     assert_eq!(family.decode_rows().max_for_gpus(2), 64);
@@ -227,7 +226,6 @@ fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
         assert!(shape.separate_prefill_slot && !shape.mtp);
     }
     assert!(cuteafd_core::concurrency::validate("qwen4_moe", 65).is_err());
-    assert_eq!(QWEN4_MOE.runtime(), RuntimeStatus::Planned);
 }
 
 #[test]
@@ -267,7 +265,7 @@ fn multiwave_prefill_unit_capacity_selection_matches_shared_contract() {
 }
 
 #[test]
-fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwise() {
+fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::tests::synthetic_qwen4_moe_checkpoint};
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
     use crate::plan::testing;
@@ -299,7 +297,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
     // 1. Inventory-only plan (no --layout) must stay un-admitted.
     let inv = input.plan(&PlanOptions::default()).unwrap();
     assert_eq!(inv.family.as_deref(), Some("qwen4_moe"));
-    assert_eq!(inv.runtime, Some(RuntimeStatus::Planned));
+    assert_eq!(inv.runtime, Some(RuntimeStatus::Serving));
     assert!(!inv.native_serving_admitted && !inv.wip_launchable() && !inv.executable());
 
     let make_options = |rtx_gpus: usize, decode_graphs: bool, manifest: Option<std::path::PathBuf>, vision: MediaMode| {
@@ -332,42 +330,40 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
     assert!(!no_kit.native_serving_admitted && !no_kit.wip_launchable() && !no_kit.executable());
 
     // 3. Sealed ProgramKit + calibrated Single0Spark (graphs ON and OFF):
-    //    admits WIP serving (`wip_launchable = true`) while keeping `RuntimeStatus::Planned` (`executable = false`).
+    //    a release launch is executable without `--wip`.
     for decode_graphs in [true, false] {
         let report = input
             .plan(&make_options(1, decode_graphs, Some(manifest_path.clone()), MediaMode::Off))
             .unwrap();
-        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
         assert!(
             report.fits && report.placement_supported && report.native_serving_admitted,
-            "Single0Spark graphs={decode_graphs} should admit WIP serving: {:?}",
+            "Single0Spark graphs={decode_graphs} should admit serving: {:?}",
             report.hints
         );
-        assert!(report.wip_launchable(), "Single0Spark graphs={decode_graphs} must be wip_launchable");
-        assert!(!report.executable(), "Planned qwen4_moe must never be release-executable yet");
+        assert!(report.executable(), "Single0Spark graphs={decode_graphs}");
+        // FP8 without speculation is measured on one RTX, so nothing warns.
+        assert!(report.unqualified_work_warnings.is_empty(), "{:?}", report.unqualified_work_warnings);
     }
 
-    // 4. Calibrated Dual0Spark (graphs ON and OFF) admits WIP serving while staying Planned.
+    // 4. Calibrated Dual0Spark (graphs ON and OFF) is executable too.
     for decode_graphs in [true, false] {
         let dual_report = input
             .plan(&make_options(2, decode_graphs, Some(manifest_path.clone()), MediaMode::Off))
             .unwrap();
-        assert_eq!(dual_report.runtime, Some(RuntimeStatus::Planned));
         assert!(
             dual_report.fits && dual_report.placement_supported && dual_report.native_serving_admitted,
-            "Dual0Spark graphs={decode_graphs} should admit WIP serving: {:?}",
+            "Dual0Spark graphs={decode_graphs} should admit serving: {:?}",
             dual_report.hints
         );
-        assert!(dual_report.wip_launchable(), "Dual0Spark graphs={decode_graphs} must be wip_launchable");
-        assert!(!dual_report.executable(), "Planned qwen4_moe must never be release-executable yet");
+        assert!(dual_report.executable(), "Dual0Spark graphs={decode_graphs}");
     }
 
     // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a
     //    Spark-attached ProgramKit for both decode_graphs=true and decode_graphs=false
     //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON).
     //    With Spark-resident experts (`onboard=Layers(0)`), the typed unit-lookup Spark
-    //    recipe admits WIP serving and deploys all 4 Spark ranks at one and two prefill
-    //    waves while the family stays Planned (`executable=false`); with default auto
+    //    recipe admits serving and deploys all 4 Spark ranks at one and two prefill
+    //    waves, and names the missing fidelity and prefix-cache results; with default auto
     //    onboarding on 96 GiB PRO 6000 GPUs, all 40 layers onboard onto RTX so
     //    `solver_placement` retires unused Sparks (`spark_expert_world == 0`).
     let spark_kit_dir = tempfile::tempdir().unwrap();
@@ -385,7 +381,6 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                 opts.layout.as_mut().unwrap().prefill_waves = waves;
                 opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
                 let report = input.plan(&opts).unwrap();
-                assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{label} graphs={decode_graphs}");
                 assert!(
                     report.native_serving_admitted,
                     "{label} decode_graphs={decode_graphs} should solve QwenMoe placement cleanly: {:?}",
@@ -406,7 +401,11 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                     assert_eq!((report.prefill_waves, report.prefill_unit_rows), (Some(waves), Some(2048)), "{label}");
                 }
                 assert_eq!(report.experts.as_ref().unwrap().spark_worlds, cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS);
-                assert!(report.wip_launchable() && !report.executable(), "{label} graphs={decode_graphs}");
+                assert!(report.executable(), "{label} graphs={decode_graphs}");
+                assert_eq!(report.unqualified_work_warnings.iter().map(|w| w.area).collect::<Vec<_>>(),
+                    ["fidelity", "prefix_cache"], "{label}");
+                assert!(report.memory_layout.as_ref().unwrap().notes.iter().any(|note|
+                    note.starts_with("[UNQUALIFIED_WORK] area=fidelity family=qwen4_moe")), "{label}");
                 let options = cuteafd_loader_plan::plan::deployment::DeploymentOptions { rtx_gpus,
                     peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
                 let deployment = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&report, &options).unwrap();
@@ -448,7 +447,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
             auto_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
             auto_opts.layout.as_mut().unwrap().prefill_rows = 2048;
             let auto_report = input.plan(&auto_opts).unwrap();
-            assert!(auto_report.fits && auto_report.placement_supported && auto_report.wip_launchable(), "{label} auto");
+            assert!(auto_report.fits && auto_report.placement_supported && auto_report.executable(), "{label} auto");
             assert_eq!(auto_report.onboard_layers, Some(40), "{label} auto onboards all 40 layers");
             assert!(auto_report.spark_expert_layers().is_empty(), "{label} auto retires Spark layers");
             assert_eq!(
@@ -998,14 +997,14 @@ fn native_mtp_draft_ownership_manifest_counts_and_host_cache_geometry() {
         assert!(!req.iter().any(|name| name.starts_with("mtp.")), "{role:?} must omit mtp.*");
     }
 
-    // Plan components: Planned with rejected == 0 and bytes > 0 when NativeMtp, Disabled with bytes == 0 when None.
+    // Plan components: Ready with rejected == 0 and bytes > 0 when NativeMtp, Disabled with bytes == 0 when None.
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let on = input.plan(&PlanOptions { draft_ownership: Some(DraftOwnership::NativeMtp), ..Default::default() }).unwrap();
     let off = input.plan(&PlanOptions { draft_ownership: Some(DraftOwnership::None), ..Default::default() }).unwrap();
     for which in [Component::Speculator, Component::SpeculatorExpert] {
         let c_on = on.components.iter().find(|c| c.component == which).unwrap();
         let c_off = off.components.iter().find(|c| c.component == which).unwrap();
-        assert_eq!(c_on.status, Status::Planned, "{which:?} on");
+        assert_eq!(c_on.status, Status::Ready, "{which:?} on");
         assert_eq!(c_on.rejected, 0, "{which:?} on rejected");
         assert!(c_on.bytes > 0, "{which:?} on bytes");
         assert_eq!(c_off.status, Status::Disabled, "{which:?} off");

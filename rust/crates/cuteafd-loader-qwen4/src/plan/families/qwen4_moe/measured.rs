@@ -1,0 +1,180 @@
+//! What has been measured on hardware for Qwen4 MoE. Every feasible cell runs; one without a
+//! result warns and names it. A new result is a new value or row here.
+use cuteafd_core::unqualified_work::{unmeasured, MeasuredCells, Measurement, UnqualifiedWorkWarning};
+use cuteafd_core::GqaRowServingLayout;
+use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::fitq_prefill};
+
+const CHECKPOINT: &str = "checkpoint";
+const CORE: &str = "core";
+const LAYOUT: &str = "layout";
+const SPECULATOR: &str = "speculator";
+const KV: &str = "kv";
+const FITQ_PREFILL: &str = "fitq-prefill";
+
+const R1: &str = "1xRTX+0xSpark";
+const R2: &str = "2xRTX+0xSpark";
+const R1S1: &str = "1xRTX+1xSpark";
+const R1S2: &str = "1xRTX+2xSpark";
+const R1S4: &str = "1xRTX+4xSpark";
+const ALL_CORES: &[&str] = &["original", "k8-compact", "k6-compact", "fp8-compact"];
+
+const FIDELITY: &[Measurement] = &[Measurement::Fidelity];
+/// The ten-prompt set: speculative tokens equal plain decoding's.
+const LOSSLESS: &[Measurement] = &[Measurement::LosslessSpeculation];
+/// Restored rows are byte-identical to the saved ones.
+const PREFIX: &[Measurement] = &[Measurement::PrefixCache];
+
+const MEASURED: &[MeasuredCells] = &[
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1]), (KV, &["i4m", "i4mr"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, &["original", "k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S1, R1S2, R1S4]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original", "k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2, R1S1, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S1]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["original"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k2", "mul1-k2", "mul1-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mul1-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mul1-k2", "mul1-k3"]), (CORE, &["original"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2, R1S1, "1xRTX+6xSpark"]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2]), (SPECULATOR, &["dflash2"]), (KV, &["i4mr"])]),
+    MeasuredCells(LOSSLESS, &[
+        (CHECKPOINT, &["fp8"]),
+        (LAYOUT, &[R1, R2, R1S1, R1S2, "1xRTX+3xSpark", R1S4, "1xRTX+5xSpark", "1xRTX+6xSpark"]),
+        (SPECULATOR, &["mtp"]),
+        (KV, &["fp8"]),
+    ]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k2", "mul1-k4", "fitq-k2", "fitq-k3", "fitq-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k3", "fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+];
+
+/// The settings a Qwen4 MoE result depends on.
+#[derive(Debug, Clone, Copy)]
+pub struct ServingCell<'a> {
+    /// The checkpoint's `config.json`.
+    pub config: &'a serde_json::Value,
+    pub core: CoreView,
+    pub rtx: usize,
+    pub sparks: usize,
+    /// `off`, `dflash2` or `mtp`.
+    pub speculator: &'static str,
+    pub kv: GqaRowServingLayout,
+    pub fitq_prefill: fitq_prefill::Policy,
+    pub vision: bool,
+}
+
+impl ServingCell<'_> {
+    /// `fp8`, or the experts' codebook and bits. `fitqp` is FITQ package format 2.
+    fn checkpoint(&self) -> String {
+        let quant = &self.config["quantization_config"];
+        if quant["quant_method"] != "exl3" {
+            return "fp8".into();
+        }
+        let codebook = match quant["codebook"].as_str().unwrap_or("mcg") {
+            "fitq" if quant["fitq_format"] == 2 => "fitqp",
+            codebook => codebook,
+        };
+        format!("{codebook}-k{}", quant["bits"])
+    }
+
+    fn settings(&self) -> Vec<(&'static str, String)> {
+        let checkpoint = self.checkpoint();
+        let fitq = checkpoint.starts_with("fitq");
+        let mut settings = vec![(CHECKPOINT, checkpoint), (CORE, self.core.name().into()),
+            (LAYOUT, format!("{}xRTX+{}xSpark", self.rtx, self.sparks)),
+            (SPECULATOR, self.speculator.into()), (KV, self.kv.label().into())];
+        if fitq {
+            settings.push((FITQ_PREFILL, self.fitq_prefill.to_string()));
+        }
+        settings
+    }
+
+    /// One warning for each result this cell has none of.
+    pub fn unmeasured(&self) -> Vec<UnqualifiedWorkWarning> {
+        let mut wanted = vec![Measurement::Fidelity, Measurement::PrefixCache];
+        if self.speculator != "off" {
+            wanted.push(Measurement::LosslessSpeculation);
+        }
+        if self.vision {
+            wanted.push(Measurement::Vision);
+        }
+        unmeasured("qwen4_moe", &self.settings(), &wanted, MEASURED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_core::PhysicalKvLayout as _;
+    use serde_json::{json, Value};
+
+    fn areas(config: &Value, core: CoreView, (rtx, sparks): (usize, usize), speculator: &'static str) -> Vec<&'static str> {
+        ServingCell { config, core, rtx, sparks, speculator, kv: GqaRowServingLayout::Fp8,
+            fitq_prefill: fitq_prefill::Policy::Int8, vision: false }.unmeasured().iter().map(|w| w.area).collect()
+    }
+
+    fn exl3(codebook: &str, bits: u32, format: Option<u32>) -> Value {
+        let mut config = json!({"quantization_config": {"quant_method": "exl3", "codebook": codebook, "bits": bits}});
+        if let Some(format) = format { config["quantization_config"]["fitq_format"] = json!(format); }
+        config
+    }
+
+    #[test]
+    fn measured_cells_are_silent_and_others_name_the_missing_result() {
+        let fp8 = json!({"quantization_config": {"quant_method": "fp8"}});
+        assert!(areas(&fp8, CoreView::Original, (1, 0), "dflash2").is_empty());
+        assert!(areas(&fp8, CoreView::Original, (2, 0), "mtp").is_empty());
+        assert_eq!(areas(&fp8, CoreView::Original, (1, 1), "mtp"), ["fidelity", "prefix_cache"]);
+        let mul1 = exl3("mul1", 4, None);
+        assert!(areas(&mul1, CoreView::K6Compact, (1, 0), "dflash2").is_empty());
+        assert_eq!(areas(&mul1, CoreView::K6Compact, (2, 0), "dflash2"), ["lossless_speculation"]);
+        assert!(areas(&mul1, CoreView::K6Compact, (2, 0), "off").is_empty());
+    }
+
+    #[test]
+    fn fitqp_never_inherits_a_fitq_result() {
+        let (fitq, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
+        assert!(areas(&fitq, CoreView::Original, (1, 0), "dflash2").is_empty());
+        assert_eq!(areas(&fitqp, CoreView::Original, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
+    }
+
+    /// A misspelled key or value would silently never match.
+    #[test]
+    fn every_row_uses_settings_a_cell_can_have() {
+        for row in MEASURED {
+            for (key, values) in row.1 {
+                for value in *values {
+                    let known = match *key {
+                        CHECKPOINT => *value == "fp8" || value.split_once("-k").is_some_and(|(codebook, bits)|
+                            ["mcg", "mul1", "fitq", "fitqp"].contains(&codebook) && bits.parse::<u32>().is_ok()),
+                        CORE => ALL_CORES.contains(value),
+                        LAYOUT => value.strip_suffix("xSpark").and_then(|v| v.split_once("xRTX+"))
+                            .is_some_and(|(rtx, sparks)| ["1", "2"].contains(&rtx) && sparks.parse::<usize>().is_ok_and(|n| n <= 8)),
+                        SPECULATOR => ["dflash2", "mtp"].contains(value),
+                        KV => GqaRowServingLayout::ALL.iter().chain(GqaRowServingLayout::BMS).any(|kv| kv.label() == *value),
+                        FITQ_PREFILL => value.parse::<fitq_prefill::Policy>().is_ok(),
+                        _ => false,
+                    };
+                    assert!(known, "{key}={value}");
+                }
+            }
+        }
+    }
+}

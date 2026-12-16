@@ -449,7 +449,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 assert!(report.fits && report.placement_supported && report.native_serving_admitted,
                     "{codebook} K{bits} {rtx} RTX {policy}: {:?}", report.hints);
                 assert_eq!(report.onboard_layers, Some(40));
-                assert!(report.wip_launchable() && !report.executable());
+                assert!(report.executable());
                 let layout = report.memory_layout.as_ref().unwrap();
                 assert_eq!(layout.devices.len(), rtx);
                 let workspace_bytes = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()

@@ -4,8 +4,7 @@
 //! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3 or K2.5, on the shared
 //! EXL3 executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619, #631), or the
 //! original BF16 keep-list converted to block FP8 at load (fp8-compact, #613). Placement
-//! is the shared `QwenMoe` recipe; serving admission stays
-//! refused until its device-measured owners qualify.
+//! is the shared `QwenMoe` recipe. A layout without a hardware result serves and warns (`measured`).
 use super::qwen::{classify, vision_shape};
 use cuteafd_loader_plan::plan::families::{bf16, bf16_or_f32, describe, leaf, require};
 use crate::{families::qwen4::moe_fp8::Publication, families::qwen4::moe_fp8::Qwen4MoeFp8, families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
@@ -15,6 +14,7 @@ use cuteafd_loader_plan::{plan::family::ConfigError, plan::family::ExpertContrac
 use cuteafd_loader_placement::{plan::format::Encoding, plan::format::QuantOperand, plan::format::ScaleEncoding};
 use cuteafd_loader_plan::plan::spec::*;
 
+pub mod measured;
 mod placement;
 #[cfg(test)]
 mod tests;
@@ -82,7 +82,7 @@ impl Family for Qwen4Moe {
         "qwen4_moe"
     }
     fn runtime(&self) -> RuntimeStatus {
-        RuntimeStatus::Planned
+        RuntimeStatus::Serving
     }
     fn media_cache_headroom(&self) -> bool {
         true

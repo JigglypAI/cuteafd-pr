@@ -262,7 +262,7 @@ fn section_6_tp2_counts_use_exact_pages_and_real_layer_ownership() {
 }
 
 #[test]
-fn qwen4_moe_executor_registers_2rtx_layers_and_hops_while_staying_planned() {
+fn qwen4_moe_executor_registers_2rtx_layers_and_hops() {
     let executor = families::executor("qwen4_moe").unwrap();
     assert_eq!(executor.modes, &[W0, W1]);
     assert_eq!(executor.attention_default(), AttentionPlacement::Layers);
@@ -283,7 +283,7 @@ fn qwen4_moe_executor_registers_2rtx_layers_and_hops_while_staying_planned() {
 
     let family = crate::plan::family_registry::registry().iter().copied()
         .find(|entry| entry.id() == executor.family).unwrap();
-    assert_eq!(family.runtime(), cuteafd_loader_plan::plan::RuntimeStatus::Planned);
+    assert_eq!(family.runtime(), cuteafd_loader_plan::plan::RuntimeStatus::Serving);
 
     let mut req = request(1, 20 * GIB, 2, 0, Onboard::Auto);
     req.executor = executor;
