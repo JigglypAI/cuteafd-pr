@@ -1728,4 +1728,133 @@ mod tests {
             assert!(error.to_string().contains(text), "{error}");
         }
     }
+
+    #[test]
+    fn mul1_k2p5_is_keyed_25_with_forty_int16_tiles_on_routed_experts_only() {
+        let stem = "layers.18.ffn.experts.0.w3";
+        let headers = vec![
+            header(&format!("{stem}.trellis"), DType::I16, &[320, 144, 40]),
+            header(&format!("{stem}.suh"), DType::F16, &[5120]),
+            header(&format!("{stem}.svh"), DType::F16, &[2304]),
+            header(&format!("{stem}.mul1"), DType::I32, &[]),
+        ];
+        let derived = derive_storage_map(&headers).unwrap();
+        let module = &derived[stem];
+        assert_eq!(module.codebook, Exl3Codebook::Mul1);
+        assert_eq!(module.bits, EXL3_K2P5);
+        assert_eq!((module.input_features, module.output_features), (5120, 2304));
+        assert_eq!(trellis_width(EXL3_K2P5), 40);
+        assert_eq!(tile_bytes(EXL3_K2P5), 80);
+        assert_eq!(trellis_bytes(5120, 2304, EXL3_K2P5), 3_686_400);
+        assert_eq!(core_width(EXL3_K2P5), 0);
+        assert_eq!(bits_tag(EXL3_K2P5), "2p5");
+        assert!(declares_bits(&serde_json::json!(2.5), EXL3_K2P5));
+        assert!(!declares_bits(&serde_json::json!(25), EXL3_K2P5));
+        assert!(!declares_bits(&serde_json::json!(3), EXL3_K2P5));
+        assert_eq!(Exl3Codebook::Mul1.native_name(EXL3_K2P5), "mul1");
+        assert_eq!(Exl3Codebook::Mul1.marker_value(EXL3_K2P5), EXL3_MUL1_MULTIPLIER as u32);
+        assert_eq!(Exl3Codebook::Mul1.package_name("v41", &MUL1_K2P5_TIERS), "exl3-v41-k2p53-mul1");
+        // FITQ t2p5 remains strictly distinct from MUL1 K=2.5.
+        assert_eq!(Exl3Codebook::Fitq.native_name(FITQ_T2P5), "fitq_t2p5");
+        assert_eq!(Exl3Codebook::Fitq.package_name("qwen4_moe", &FITQ_SYAV_T2P5_TIERS), "exl3-qwen4_moe-k2p53-fitq");
+
+        // Verbatim Mia DS4.1 tensor_storage entry shape for a K=2.5 MUL1 expert.
+        let entry = serde_json::json!({
+            "quant_format": "exl3",
+            "bits_per_weight": 2.5,
+            "mul1_multiplier": EXL3_MUL1_MULTIPLIER,
+            "stored_tensors": {
+                format!("{stem}.suh"): {"shape": [5120], "n_bytes": 10240, "dtype": "torch.float16", "torch_dtype": "float16"},
+                format!("{stem}.svh"): {"shape": [2304], "n_bytes": 4608, "dtype": "torch.float16", "torch_dtype": "float16"},
+                format!("{stem}.mul1"): {"shape": [], "n_bytes": 4, "dtype": "torch.int32", "torch_dtype": "int32"},
+                format!("{stem}.trellis"): {"shape": [320, 144, 40], "n_bytes": 3686400, "dtype": "torch.int16", "torch_dtype": "int16"},
+            }
+        });
+        let declared = parse_storage_map("quantization_config.json", &serde_json::json!({stem: entry.clone()})).unwrap();
+        verify_storage_map("quantization_config.json", &declared, &derived).unwrap();
+        let meta_doc = serde_json::json!({
+            "quant_method": "exl3", "version": "1.7.1", "bits": 2.92, "codebook": "mul1",
+            "tensor_storage": {stem: entry.clone()},
+        });
+        let parsed = parse_storage_metadata(
+            std::path::Path::new("quantization_config.json"),
+            &serde_json::to_vec(&meta_doc).unwrap(),
+            Some(&derived),
+        ).unwrap();
+        assert_eq!(parsed["bits"], serde_json::json!(2.92));
+
+        // Mismatched declared bits_per_weight fails closed.
+        let mut wrong_bpw = entry;
+        wrong_bpw["bits_per_weight"] = serde_json::json!(3);
+        assert!(parse_storage_map("quantization_config.json", &serde_json::json!({stem: wrong_bpw}))
+            .unwrap_err().to_string().contains("bits_per_weight 3 but its trellis is K2p5"));
+
+        // Non-routed MUL1 w=40 fails closed.
+        for dense in ["layers.0.attn.wq_a", "layers.0.ffn.shared_experts.w1", "head"] {
+            let dense_headers = vec![
+                header(&format!("{dense}.trellis"), DType::I16, &[320, 80, 40]),
+                header(&format!("{dense}.suh"), DType::F16, &[5120]),
+                header(&format!("{dense}.svh"), DType::F16, &[1280]),
+                header(&format!("{dense}.mul1"), DType::I32, &[]),
+            ];
+            let err = derive_storage_map(&dense_headers).unwrap_err().to_string();
+            assert!(err.contains("outside routed experts"), "{dense}: {err}");
+        }
+
+        // MCG w=40 stays refused even on a routed expert.
+        let mut mcg_headers = headers;
+        mcg_headers[3].name = format!("{stem}.mcg");
+        let err = derive_storage_map(&mcg_headers).unwrap_err().to_string();
+        assert!(err.contains("last dim 40"), "{err}");
+    }
+
+    #[test]
+    fn exllamav3_v171_avg_bits_and_original_quantization_config_validate() {
+        let mia_min = serde_json::json!({
+            "quant_method": "exl3",
+            "version": "1.7.1",
+            "head_bits": 6,
+            "calibration": {"rows": 283, "cols": 4096},
+            "out_scales": "auto",
+            "codebook": "mul1",
+            "original_quantization_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4"
+            },
+            "mtp_bits": 4,
+            "avg_bits": 2.92
+        });
+        check_quantization_config(&mia_min).unwrap();
+        let mut mia_max = mia_min.clone();
+        mia_max["mtp_bits"] = serde_json::json!(3);
+        mia_max["avg_bits"] = serde_json::json!(2.53);
+        check_quantization_config(&mia_max).unwrap();
+
+        // Both bits and avg_bits agreeing is valid; disagreeing fails closed.
+        let mut both_equal = mia_min.clone();
+        both_equal["bits"] = serde_json::json!(2.92);
+        check_quantization_config(&both_equal).unwrap();
+
+        let mut conflict = mia_min.clone();
+        conflict["bits"] = serde_json::json!(3.0);
+        let err = check_quantization_config(&conflict).unwrap_err().to_string();
+        assert!(err.contains("avg_bits") && err.contains("disagrees"), "{err}");
+
+        // Missing both bits and avg_bits fails closed.
+        let mut missing = mia_min.clone();
+        missing.as_object_mut().unwrap().remove("avg_bits");
+        assert!(check_quantization_config(&missing).is_err());
+
+        // Out-of-range avg_bits and non-object original_quantization_config fail closed.
+        let mut bad_rate = mia_min.clone();
+        bad_rate["avg_bits"] = serde_json::json!(0.5);
+        assert!(check_quantization_config(&bad_rate).is_err());
+        let mut bad_orig = mia_min;
+        bad_orig["original_quantization_config"] = serde_json::json!("fp8");
+        let err = check_quantization_config(&bad_orig).unwrap_err().to_string();
+        assert!(err.contains("original_quantization_config"), "{err}");
+    }
 }

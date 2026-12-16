@@ -566,7 +566,11 @@ mod tests {
                     let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
                     assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
                 } else if codebook == "mul1" && routed == FITQ_T2P5 {
-                    check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap();
+                    let mul1_storage: Exl3StorageMap = storage
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Exl3Module { codebook: Exl3Codebook::Mul1, ..v.clone() }))
+                        .collect();
+                    check_gptqmodel_manifest(&compact, &other, &mul1_storage, 1).unwrap();
                 }
             }
         }
@@ -685,5 +689,92 @@ mod tests {
         native_head["lm_head"] = Value::from(false);
         native_head["head_bits"] = Value::from(16);
         check_header_widths(&native_head, &missing_head, 2).unwrap();
+    }
+
+    #[test]
+    fn exllamav3_v171_mia_min_and_max_manifests_normalize_avg_bits_and_head() {
+        use crate::formats::exl3_storage::EXL3_K2P5;
+        let mul1 = |bits| Exl3Module {
+            codebook: Exl3Codebook::Mul1,
+            bits,
+            input_features: 128,
+            output_features: 128,
+            tensors: BTreeMap::new(),
+        };
+        let orig = serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+        });
+        for (rate, mtp_bits, l0_bits) in [(2.92, 4usize, 3usize), (2.53, 3usize, EXL3_K2P5)] {
+            let compact = serde_json::json!({
+                "quant_method": "exl3",
+                "version": "1.7.1",
+                "head_bits": 6,
+                "calibration": {"rows": 283, "cols": 4096},
+                "out_scales": "auto",
+                "codebook": "mul1",
+                "original_quantization_config": orig,
+                "mtp_bits": mtp_bits,
+                "avg_bits": rate,
+            });
+            let manifest = serde_json::json!({
+                "quant_method": "exl3",
+                "version": "1.7.1",
+                "bits": rate,
+                "head_bits": 6,
+                "calibration": {"rows": 283, "cols": 4096},
+                "out_scales": "auto",
+                "codebook": "mul1",
+                "original_quantization_config": orig,
+                "mtp_bits": mtp_bits,
+                "tensor_storage": true,
+            });
+            check_exllamav3_manifest(&compact, &manifest).unwrap();
+
+            let derived: Exl3StorageMap = BTreeMap::from([
+                ("layers.0.attn.wq_a".into(), mul1(5)),
+                ("layers.2.attn.indexer.wq_b".into(), mul1(6)),
+                ("layers.0.ffn.experts.0.w1".into(), mul1(l0_bits)),
+                ("layers.18.ffn.experts.0.w1".into(), mul1(EXL3_K2P5)),
+                ("mtp.0.ffn.experts.0.w1".into(), mul1(mtp_bits)),
+                ("mtp.0.attn.wq_a".into(), mul1(mtp_bits)),
+                ("mtp.2.markov_head.markov_w1".into(), mul1(mtp_bits)),
+                ("head".into(), mul1(6)),
+            ]);
+            check_header_widths(&compact, &derived, 40).unwrap();
+            check_header_widths(&manifest, &derived, 40).unwrap();
+
+            // `head` disagrees with `head_bits: 6` if stored at K5.
+            let mut wrong_head = derived.clone();
+            wrong_head.get_mut("head").unwrap().bits = 5;
+            let err = check_header_widths(&compact, &wrong_head, 40).unwrap_err().to_string();
+            assert!(err.contains("head_bits=6") && err.contains("head"), "{err}");
+
+            // `markov_head` / `confidence_head` are NOT vocabulary heads; drift reports `mtp_bits`.
+            let mut wrong_markov = derived.clone();
+            wrong_markov.get_mut("mtp.2.markov_head.markov_w1").unwrap().bits = 6;
+            let err = check_header_widths(&compact, &wrong_markov, 40).unwrap_err().to_string();
+            assert!(err.contains(&format!("mtp_bits={mtp_bits}")) && err.contains("markov_w1"), "{err}");
+
+            // Disagreement between config.json avg_bits and quantization_config.json bits fails closed.
+            let mut rate_drift = manifest.clone();
+            rate_drift["bits"] = serde_json::json!(rate + 0.1);
+            let err = check_exllamav3_manifest(&compact, &rate_drift).unwrap_err().to_string();
+            assert!(err.contains("disagree at bits"), "{err}");
+
+            // Disagreement on original_quantization_config or mtp_bits fails closed.
+            let mut mtp_drift = manifest.clone();
+            mtp_drift["mtp_bits"] = serde_json::json!(mtp_bits + 1);
+            assert!(check_exllamav3_manifest(&compact, &mtp_drift).unwrap_err().to_string().contains("mtp_bits"));
+        }
+
+        // Exact vocabulary head matcher checks: never false-match `markov_head` / `confidence_head`.
+        assert!(head("head") && head("model.head") && head("lm_head") && head("model.lm_head") && head("output"));
+        assert!(!head("mtp.2.markov_head") && !head("mtp.2.markov_head.markov_w1")
+            && !head("mtp.2.confidence_head") && !head("mtp.2.confidence_head.proj")
+            && !head("layers.0.attn.q_head"));
     }
 }

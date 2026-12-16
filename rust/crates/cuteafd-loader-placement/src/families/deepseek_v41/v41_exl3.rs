@@ -1807,6 +1807,284 @@ mod tests {
         }
     }
 
+    /// Compact fixture derived verbatim from Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-{v3-2.9bpw,2xRTX-PRO-6000}
+    /// metadata: `model_type: "deepseek_v41"`, `version: "1.7.1"`, `codebook: "mul1"`, `head_bits: 6`,
+    /// `avg_bits` in `config.json` vs `bits` in `quantization_config.json`, `original_quantization_config`,
+    /// `CheckpointNative` (`layers.{L}.ffn.experts.{E}.{w1,w3,w2}` + `mtp.{S}.ffn.experts.{E}.{w1,w3,w2}`),
+    /// K5/K6 core, K6 `head`, and `mtp_bits` K4 (MIN) / K3 (MAX) MTP experts + dense + markov_head.
+    fn mia_v41_fixture(
+        avg_bits: f64,
+        mtp_bits: usize,
+        backbone_bits: impl Fn(usize) -> usize,
+    ) -> (Value, Value, cuteafd_loader_io::RoutedExpertShape, Vec<SafetensorsTensorMetadata>) {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            trellis_bytes, trellis_width, EXL3_K2P5, EXL3_MUL1_MULTIPLIER,
+        };
+        let orig = serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+        });
+        let qcfg = serde_json::json!({
+            "quant_method": "exl3",
+            "version": "1.7.1",
+            "head_bits": 6,
+            "calibration": {"rows": 283, "cols": 4096},
+            "out_scales": "auto",
+            "codebook": "mul1",
+            "original_quantization_config": orig,
+            "mtp_bits": mtp_bits,
+            "avg_bits": avg_bits,
+        });
+        let config = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "text_config": {"num_hidden_layers": 2},
+            "quantization_config": qcfg,
+        });
+        let shape = cuteafd_loader_io::RoutedExpertShape {
+            first_layer: 0,
+            layers: 2,
+            experts: 3,
+            topk: 2,
+            draft_stages: 2,
+            draft_experts: 2,
+            hidden: 256,
+            intermediate: 256,
+            activation: cuteafd_core::ExpertActivation::SiluUnclamped,
+        };
+        let mut headers = Vec::new();
+        let mut storage = serde_json::Map::new();
+        let mut push_mul1 = |stem: String, input: usize, output: usize, bits: usize| {
+            let w = trellis_width(bits);
+            let t_shape = vec![input / 16, output / 16, w];
+            let t_bytes = trellis_bytes(input, output, bits) as u64;
+            let entries = [
+                ("trellis", cuteafd_core::DType::I16, t_shape.clone(), t_bytes, "torch.int16", "int16"),
+                ("suh", cuteafd_core::DType::F16, vec![input], (input * 2) as u64, "torch.float16", "float16"),
+                ("svh", cuteafd_core::DType::F16, vec![output], (output * 2) as u64, "torch.float16", "float16"),
+                ("mul1", cuteafd_core::DType::I32, vec![], 4, "torch.int32", "int32"),
+            ];
+            let mut stored = serde_json::Map::new();
+            for (suffix, dtype, dims, bytes, dt, tdt) in entries {
+                let name = format!("{stem}.{suffix}");
+                headers.push(SafetensorsTensorMetadata {
+                    name: name.clone(),
+                    dtype,
+                    shape: dims.clone(),
+                    byte_offset: 0,
+                    byte_length: bytes,
+                });
+                stored.insert(name, serde_json::json!({
+                    "shape": dims, "n_bytes": bytes, "dtype": dt, "torch_dtype": tdt,
+                }));
+            }
+            let declared_bits = if bits == EXL3_K2P5 { serde_json::json!(2.5) } else { serde_json::json!(bits) };
+            storage.insert(stem, serde_json::json!({
+                "stored_tensors": stored,
+                "quant_format": "exl3",
+                "bits_per_weight": declared_bits,
+                "mul1_multiplier": EXL3_MUL1_MULTIPLIER,
+            }));
+        };
+        for layer in 0..shape.layers {
+            let bits = backbone_bits(layer);
+            for expert in 0..shape.experts {
+                for proj in ["w1", "w3", "w2"] {
+                    push_mul1(format!("layers.{layer}.ffn.experts.{expert}.{proj}"), 256, 256, bits);
+                }
+            }
+        }
+        for stage in 0..shape.draft_stages {
+            for expert in 0..shape.draft_experts {
+                for proj in ["w1", "w3", "w2"] {
+                    push_mul1(format!("mtp.{stage}.ffn.experts.{expert}.{proj}"), 256, 256, mtp_bits);
+                }
+            }
+            push_mul1(format!("mtp.{stage}.attn.wq_a"), 256, 128, mtp_bits);
+        }
+        push_mul1("mtp.1.markov_head.markov_w1".into(), 256, 128, mtp_bits);
+        push_mul1("layers.0.attn.wq_a".into(), 256, 128, 5);
+        push_mul1("layers.0.attn.indexer.wq_b".into(), 256, 128, 6);
+        push_mul1("head".into(), 256, 256, 6);
+
+        let mut full = qcfg.clone();
+        full.as_object_mut().unwrap().remove("avg_bits");
+        full["bits"] = serde_json::json!(avg_bits);
+        full["tensor_storage"] = Value::Object(storage);
+        (config, full, shape, headers)
+    }
+
+    #[test]
+    fn mia_deepseek_v41_min_and_max_decouple_backbone_k2p53_and_draft_k34() {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            tile_bytes, Exl3Codebook, EXL3_K2P5, EXL3_MUL1_MULTIPLIER,
+        };
+        let min_bits = |layer: usize| if layer == 0 { 3 } else { EXL3_K2P5 };
+        let max_bits = |_layer: usize| EXL3_K2P5;
+        let cases: [(&str, f64, usize, &dyn Fn(usize) -> usize); 2] = [
+            ("mia-min", 2.92, 4, &min_bits),
+            ("mia-max", 2.53, 3, &max_bits),
+        ];
+        for (label, avg_bits, mtp_bits, backbone_fn) in cases {
+            let (config, full, shape, headers) = mia_v41_fixture(avg_bits, mtp_bits, backbone_fn);
+            for (maps, preferred) in [
+                (&[("quantization_config.json", &full)][..], &[][..]),
+                (&[("quantization_config.json", &full)][..], &[3, 4][..]),
+                (&[][..], &[][..]),
+            ] {
+                let parsed = read_publication(&config, maps, shape, &headers, preferred).unwrap();
+                assert_eq!(parsed.naming, V41Exl3Naming::CheckpointNative, "{label}");
+                assert_eq!(parsed.codebook(), Exl3Codebook::Mul1, "{label}");
+                assert_eq!((parsed.experts.draft_stages, parsed.experts.draft_experts), (2, 2), "{label}");
+                assert_eq!(parsed.decoder_tiers(), &[EXL3_K2P5, 3], "{label} preferred={preferred:?}");
+                assert_eq!(parsed.draft_decoder_tiers(), &[3, 4], "{label} preferred={preferred:?}");
+                assert_eq!(parsed.tiers_for(false), &[EXL3_K2P5, 3], "{label}");
+                assert_eq!(parsed.tiers_for(true), &[3, 4], "{label}");
+                assert_eq!(parsed.package_name("v41"), "exl3-v41-k2p53-mul1", "{label}");
+                assert_eq!(parsed.draft_package_name("v41_dspark"), "exl3-v41_dspark-k34-mul1", "{label}");
+
+                // Backbone K=2.5 layer residency uses tile_bytes(25) == 80 (never 25 * 32) and no FITQ row scales.
+                let buf_bytes = |plan: &crate::V41Exl3Residency, name: &str| {
+                    plan.buffers.iter().find(|b| b.name == name).unwrap().bytes
+                };
+                let bb1 = parsed.residency(crate::V41Exl3Layer::Backbone(1), 2, 0).unwrap();
+                assert_eq!(bb1.tiers, vec![EXL3_K2P5, 3], "{label}");
+                assert_eq!(bb1.experts, 3, "{label}");
+                assert!(bb1.buffers.iter().all(|b| !b.name.contains("fitq_srow")), "{label}");
+                let expected_k2p5_proj = (256 / 16) * (128 / 16) * tile_bytes(EXL3_K2P5);
+                assert_eq!(expected_k2p5_proj, 16 * 8 * 80);
+                assert_eq!(buf_bytes(&bb1, "tier0_w13"), 3 * 2 * expected_k2p5_proj, "{label}");
+                assert_eq!(buf_bytes(&bb1, "tier0_w2"), 3 * expected_k2p5_proj, "{label}");
+                assert_eq!(buf_bytes(&bb1, "tier1_w13"), 0, "{label}");
+                assert_eq!(buf_bytes(&bb1, "tier1_w2"), 0, "{label}");
+                let trellis_load = bb1.loads.iter().find(|l| l.tensor.ends_with(".trellis")).unwrap();
+                assert_eq!(trellis_load.bytes, expected_k2p5_proj, "{label}");
+                assert_eq!(bb1.trellis_marker(trellis_load).unwrap().unwrap().1, EXL3_MUL1_MULTIPLIER as u32, "{label}");
+                assert_eq!(
+                    parsed.resident_arena_bytes(crate::V41Exl3Layer::Backbone(1), 2, 0, false).unwrap(),
+                    bb1.device_arena_layout().unwrap().1 as u64,
+                    "{label}"
+                );
+
+                // Backbone L0: K3 on MIN, K2.5 on MAX.
+                let bb0 = parsed.residency(crate::V41Exl3Layer::Backbone(0), 2, 0).unwrap();
+                assert_eq!(bb0.tiers, vec![EXL3_K2P5, 3], "{label}");
+                if label == "mia-min" {
+                    let expected_k3_proj = (256 / 16) * (128 / 16) * tile_bytes(3);
+                    assert_eq!(buf_bytes(&bb0, "tier0_w13"), 0, "{label}");
+                    assert_eq!(buf_bytes(&bb0, "tier1_w13"), 3 * 2 * expected_k3_proj, "{label}");
+                    assert_eq!(buf_bytes(&bb0, "tier1_w2"), 3 * expected_k3_proj, "{label}");
+                }
+                assert_eq!(
+                    parsed.resident_arena_bytes(crate::V41Exl3Layer::Backbone(0), 2, 0, false).unwrap(),
+                    bb0.device_arena_layout().unwrap().1 as u64,
+                    "{label}"
+                );
+
+                // Draft dSpark stage residency uses [3, 4] and draft_experts == 2 at both TP1 and TP2.
+                for world in [1usize, 2] {
+                    let ds = parsed.residency(crate::V41Exl3Layer::Dspark(0), world, 0).unwrap();
+                    assert_eq!(ds.tiers, vec![3, 4], "{label} TP{world}");
+                    assert_eq!(ds.experts, 2, "{label} TP{world}");
+                    let shard_w = 256 / world;
+                    let expected_draft_proj = (256 / 16) * (shard_w / 16) * tile_bytes(mtp_bits);
+                    let (active, empty) = if mtp_bits == 3 { (0, 1) } else { (1, 0) };
+                    assert_eq!(buf_bytes(&ds, &format!("tier{active}_w13")), 2 * 2 * expected_draft_proj, "{label} TP{world}");
+                    assert_eq!(buf_bytes(&ds, &format!("tier{active}_w2")), 2 * expected_draft_proj, "{label} TP{world}");
+                    assert_eq!(buf_bytes(&ds, &format!("tier{empty}_w13")), 0, "{label} TP{world}");
+                    assert_eq!(buf_bytes(&ds, &format!("tier{empty}_w2")), 0, "{label} TP{world}");
+                    assert_eq!(
+                        parsed.resident_arena_bytes(crate::V41Exl3Layer::Dspark(0), world, 0, false).unwrap(),
+                        ds.device_arena_layout().unwrap().1 as u64,
+                        "{label} TP{world}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mul1_k2p5_negative_contracts_and_tier_sorting_fail_closed() {
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, EXL3_K2P5};
+        // 1. Direct decoder_family sorting: effective bits 2.5 < 3.0 ([25, 3], never [3, 25] or [25, 26]).
+        let proj = |name: &str, codebook: Exl3Codebook, bits: usize| (name.to_owned(), V41Exl3Projection {
+            input_rotation: 128,
+            name: name.to_owned(),
+            kind: V41Exl3ProjectionKind::Gate,
+            codebook,
+            bits,
+            input_features: 256,
+            output_features: 256,
+        });
+        let uniform_k2p5 = BTreeMap::from([proj("a", Exl3Codebook::Mul1, EXL3_K2P5)]);
+        assert_eq!(decoder_family(&uniform_k2p5).unwrap(), vec![EXL3_K2P5, 3]);
+        assert_eq!(decoder_family_preferring(&uniform_k2p5, &[4, 5]).unwrap(), vec![EXL3_K2P5, 3]);
+        let mixed_k2p5_k3 = BTreeMap::from([
+            proj("a", Exl3Codebook::Mul1, 3),
+            proj("b", Exl3Codebook::Mul1, EXL3_K2P5),
+        ]);
+        assert_eq!(decoder_family(&mixed_k2p5_k3).unwrap(), vec![EXL3_K2P5, 3]);
+        // Draft preferred [3, 4] maps both uniform K3 and uniform K4 to [3, 4].
+        assert_eq!(decoder_family_preferring(&BTreeMap::from([proj("a", Exl3Codebook::Mul1, 3)]), &[3, 4]).unwrap(), vec![3, 4]);
+        assert_eq!(decoder_family_preferring(&BTreeMap::from([proj("a", Exl3Codebook::Mul1, 4)]), &[3, 4]).unwrap(), vec![3, 4]);
+
+        // 2. MCG with K2.5 fails closed; MUL1 mixing K2.5 with K2 or K4 fails closed.
+        let mcg_k2p5 = BTreeMap::from([proj("a", Exl3Codebook::Mcg, EXL3_K2P5)]);
+        assert!(decoder_family(&mcg_k2p5).unwrap_err().to_string().contains("MUL1 or FITQ"));
+        for bad_other in [2usize, 4] {
+            let mixed_bad = BTreeMap::from([
+                proj("a", Exl3Codebook::Mul1, EXL3_K2P5),
+                proj("b", Exl3Codebook::Mul1, bad_other),
+            ]);
+            assert!(decoder_family(&mixed_bad).unwrap_err().to_string().contains("pairs with K3 only"), "K{bad_other}");
+        }
+
+        // 3. Full Mia manifest rejects mismatched avg_bits vs bits, MCG w=40, and >2 tiers within one scope.
+        let (config, mut bad_full, shape, headers) = mia_v41_fixture(2.92, 4, |l| if l == 0 { 3 } else { EXL3_K2P5 });
+        bad_full["bits"] = serde_json::json!(2.53);
+        let err = format!("{:#}", read_publication(&config, &[("quantization_config.json", &bad_full)], shape, &headers, &[]).unwrap_err());
+        assert!(err.contains("disagree at bits"), "{err}");
+
+        let (mut mcg_cfg, _, mcg_shape, mut mcg_headers) = mia_v41_fixture(2.53, 3, |_| EXL3_K2P5);
+        mcg_cfg["quantization_config"]["codebook"] = serde_json::json!("mcg");
+        for h in &mut mcg_headers {
+            if let Some(stem) = h.name.strip_suffix(".mul1") {
+                h.name = format!("{stem}.mcg");
+            }
+        }
+        let err = format!("{:#}", read_publication(&mcg_cfg, &[], mcg_shape, &mcg_headers, &[]).unwrap_err());
+        assert!(err.contains("last dim 40"), "{err}");
+
+        // 3 distinct integer tiers within backbone still fail closed (>2 tiers).
+        let (cfg3, _, shape3, mut h3) = mia_v41_fixture(2.92, 4, |l| if l == 0 { 2 } else { 3 });
+        for h in &mut h3 {
+            if h.name == "layers.1.ffn.experts.0.w1.trellis" {
+                h.shape[2] = 64; // K4 inside backbone already holding K2 + K3
+                h.byte_length = 16 * 16 * 64 * 2;
+            }
+        }
+        let err = format!("{:#}", read_publication(&cfg3, &[], shape3, &h3, &[]).unwrap_err());
+        assert!(err.contains("3 expert tiers (2 supported)"), "{err}");
+
+        // 3 distinct integer tiers within draft still fail closed (>2 tiers).
+        let (mut cfg3d, _, shape3d, mut h3d) = mia_v41_fixture(2.92, 4, |_| EXL3_K2P5);
+        cfg3d["quantization_config"].as_object_mut().unwrap().remove("mtp_bits");
+        for h in &mut h3d {
+            if h.name == "mtp.0.ffn.experts.0.w1.trellis" {
+                h.shape[2] = 32; // K2
+                h.byte_length = 16 * 16 * 32 * 2;
+            } else if h.name == "mtp.0.ffn.experts.1.w1.trellis" {
+                h.shape[2] = 48; // K3 alongside K4 on remaining draft projections
+                h.byte_length = 16 * 16 * 48 * 2;
+            }
+        }
+        let err = format!("{:#}", read_publication(&cfg3d, &[], shape3d, &h3d, &[]).unwrap_err());
+        assert!(err.contains("3 expert tiers (2 supported)"), "{err}");
+    }
+
 }
 
 #[cfg(test)]

@@ -4482,26 +4482,49 @@ mod bits_tests {
     /// tables written before the `bits` key keep resolving as K6.
     #[test]
     fn row_policy_selects_trellis_width_and_k6_tables_default() {
-        let entry = |bits: Option<u64>, program: &str| {
+        let entry = |bits: Option<u64>, codebook: &str, program: &str| {
             let mut p = serde_json::json!({"shape":program,"input_features":4096,"output_features":12288,
-                "sharded_side":1,"codebook":"mcg","native_program":program,"native_input":"in","output_program":"out"});
+                "sharded_side":1,"codebook":codebook,"native_program":program,"native_input":"in","output_program":"out"});
             if let Some(bits) = bits { p["bits"] = serde_json::json!(bits); }
             p
         };
-        let family = serde_json::json!({"abi_version":1,"row_policies":[entry(None,"q"), entry(Some(4),"mtp_q"), entry(Some(8),"q_k8")]});
+        let family = serde_json::json!({"abi_version":1,"row_policies":[
+            entry(None,"mcg","q"),
+            entry(Some(4),"mcg","mtp_q"),
+            entry(Some(8),"mcg","q_k8"),
+            entry(Some(3),"mul1","mtp_q_k3"),
+            entry(Some(5),"mul1","core_q_k5"),
+        ]});
         let k6 = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,6,"mcg").unwrap();
         let k4 = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,4,"mcg").unwrap();
         assert_eq!((k6.bits, k6.shape.as_str(), k4.bits, k4.shape.as_str()), (6, "q", 4, "mtp_q"));
         let k8 = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,8,"mcg").unwrap();
         assert_eq!((k8.bits, k8.shape.as_str()), (8, "q_k8"));
+        let k3 = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,3,"mul1").unwrap();
+        let k5 = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,5,"mul1").unwrap();
+        assert_eq!((k3.bits, k3.shape.as_str(), k5.bits, k5.shape.as_str()), (3, "mtp_q_k3", 5, "core_q_k5"));
         let error = DenseTrellisPolicy::from_geometry_metadata(&family,4096,12288,1,5,"mcg").unwrap_err();
         assert!(error.to_string().contains("K5"), "{error}");
+
         let k4_geometry = DenseTrellisGeometry { input: 4096, output: 12288, bits: 4, side: 1, rows: 64,
             input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::Bf16 };
         // Workspace depends only on K/N/rows; payload extents scale with width.
-        assert_eq!(k4_geometry.workspace().unwrap(), DenseTrellisGeometry { bits: 6, ..k4_geometry }.workspace().unwrap());
-        assert_eq!(k4_geometry.workspace().unwrap(), DenseTrellisGeometry { bits: 8, ..k4_geometry }.workspace().unwrap());
-        assert!(DenseTrellisGeometry { bits: 7, ..k4_geometry }.workspace().is_err());
+        let expected = k4_geometry.workspace().unwrap();
+        for bits in [3, 4, 5, 6, 8] {
+            assert_eq!(DenseTrellisGeometry { bits, ..k4_geometry }.workspace().unwrap(), expected, "K{bits}");
+            assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_ok(), "mul1 K{bits}");
+        }
+        // Unsupported widths fail closed in both geometry workspace and row-policy validation.
+        for bits in [0, 1, 2, 7, 9, 25] {
+            assert!(DenseTrellisGeometry { bits, ..k4_geometry }.workspace().is_err(), "workspace K{bits}");
+            assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err(), "policy K{bits}");
+        }
+        // FITQ dense stays strictly on K4/K6/K8 and fused_program stays K8-only.
+        assert!(DenseTrellisPolicy::parse(&entry(Some(3), "fitq_t4", "p")).is_err());
+        assert!(DenseTrellisPolicy::parse(&entry(Some(5), "fitq_t6", "p")).is_err());
+        let mut fused_k5 = entry(Some(5), "mul1", "p");
+        fused_k5["fused_program"] = serde_json::json!("fused");
+        assert!(DenseTrellisPolicy::parse(&fused_k5).is_err());
     }
 }
 

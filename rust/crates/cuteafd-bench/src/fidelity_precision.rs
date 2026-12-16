@@ -956,6 +956,54 @@ mod tests {
     }
 
     #[test]
+    fn exl3_v171_avg_bits_maps_mia_min_and_max_below_three_bpw() {
+        let orig = json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+        });
+        for (avg_bits, mtp_bits) in [(2.92, 4), (2.53, 3)] {
+            let config = json!({
+                "model_type": "deepseek_v41",
+                "quantization_config": {
+                    "quant_method": "exl3",
+                    "version": "1.7.1",
+                    "head_bits": 6,
+                    "calibration": {"rows": 283, "cols": 4096},
+                    "out_scales": "auto",
+                    "codebook": "mul1",
+                    "original_quantization_config": orig,
+                    "mtp_bits": mtp_bits,
+                    "avg_bits": avg_bits
+                }
+            });
+            let p = config_precision(&config).unwrap();
+            assert_eq!(p.format, "exl3");
+            assert_eq!(p.expert_bpw, avg_bits);
+            assert_eq!(p.tier, Tier::Low);
+            assert_eq!((p.tier_top1_min, p.tier_kl_max), (0.90, 0.08));
+        }
+        // Matching bits + avg_bits passes; conflicting bits vs avg_bits or missing both fails closed.
+        let agreeing = config_precision(&json!({
+            "quantization_config": {"quant_method": "exl3", "bits": 2.92, "avg_bits": 2.92}
+        }))
+        .unwrap();
+        assert_eq!((agreeing.expert_bpw, agreeing.tier), (2.92, Tier::Low));
+        assert!(matches!(
+            config_precision(&json!({
+                "quantization_config": {"quant_method": "exl3", "bits": 3, "avg_bits": 2.92}
+            })),
+            Err(Error::Invalid(msg)) if msg.contains("conflicting EXL3 bits")
+        ));
+        assert!(matches!(
+            config_precision(&json!({"quantization_config": {"quant_method": "exl3"}})),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn qwen4_moe_original_and_fp8_sibling_precision_bars() {
         // Numeric config policy unit test, not a reference or publication.
         let original = config_precision(&json!({"model_type":"qwen4_moe"})).unwrap();
@@ -1216,6 +1264,16 @@ mod tests {
                 "deepseek-ai/DeepSeek-V4-Flash-0731",
                 8.0,
                 "deepseek-ai/DeepSeek-V4-Flash-0731",
+            ),
+            (
+                "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
+                2.92,
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+            ),
+            (
+                "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
+                2.53,
+                "deepseek-ai/DeepSeek-V4.1-Flash",
             ),
         ] {
             let Some(path) = crate::fidelity_match::local_snapshot(&hub, model) else {

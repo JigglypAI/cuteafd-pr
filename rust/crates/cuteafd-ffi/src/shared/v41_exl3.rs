@@ -561,4 +561,26 @@ mod info_tests {
             assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{index}");
         }
     }
+
+    #[test]
+    fn native_info_accepts_v41_mul1_k2p53_backbone_and_k34_dspark() {
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        // Backbone: hidden=5120, TP2=1152 / TP6=384, experts=384, topk=6, tiers=[25, 3].
+        for width in [1152u32, 384] {
+            let words = [2, 5120, width, 384, 16, 6, 2, 44, 18, 7, 3, 25, 3, 0, 0, 2];
+            let info = V41Exl3Info::from_words_for_geometry(words, geometry).unwrap();
+            assert_eq!((info.intermediate, info.experts, info.topk, info.bits), (width as usize, 384, 6, [25, 3, 0, 0]));
+        }
+        // dSpark: hidden=5120, TP1=2304 / TP2=1152, experts=128, topk=3, tiers=[3, 4].
+        for width in [2304u32, 1152] {
+            let words = [2, 5120, width, 128, 16, 3, 2, 44, 18, 7, 3, 3, 4, 0, 0, 2];
+            let info = V41Exl3Info::from_words_for_geometry(words, geometry).unwrap();
+            assert_eq!((info.intermediate, info.experts, info.topk, info.bits), (width as usize, 128, 3, [3, 4, 0, 0]));
+        }
+        // Misordered [3, 25], bogus synthesized [25, 26], or invalid [25, 4] fail closed.
+        for bad in [[3u32, 25], [25, 26], [25, 4]] {
+            let words = [2, 5120, 1152, 384, 16, 6, 2, 44, 18, 7, 3, bad[0], bad[1], 0, 0, 2];
+            assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{bad:?}");
+        }
+    }
 }
