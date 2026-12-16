@@ -662,6 +662,18 @@ fn contains_status_token(haystack: &str, needle: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Launches report a raw CUDA code through the shared conversion, whose text carries it.
+    #[test]
+    fn converted_cuda_codes_keep_their_capture_and_memory_meaning() {
+        for context in ["EXL3 core launch", "EXL3 sum launch", "EXL3 route launch"] {
+            for code in 1..1000 {
+                let error = cuteafd_ffi::cuda_status_to_result(context, code).unwrap_err();
+                assert_eq!(is_capture_specific_recording_error(&error), (900..=908).contains(&code), "{error:#}");
+                assert_eq!(is_reserve_exhaustion_error(&error), code == 2, "{error:#}");
+            }
+        }
+    }
+
     #[test]
     fn sections_never_retain_single_node_or_unknown_topology() {
         assert!(!retain(0, true));
