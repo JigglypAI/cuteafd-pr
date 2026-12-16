@@ -104,6 +104,7 @@ pub fn transports_bytes(decode_rows: u64, lanes: u64, rows: u64, ranks: usize, s
     format: cuteafd_core::SparkReplyFormat) -> Result<u64> {
     ensure!((1..=4).contains(&slots), "invalid V4.1 prefill slots");
     ensure!((1..=2).contains(&lanes), "invalid V4.1 decode lanes");
+    ensure!((1..=4096).contains(&decode_rows) && (1..=4096).contains(&rows), "invalid V4.1 transport rows");
     let outputs = slots as u64 * rows * 5120 * 2;
     if ranks == 0 { return Ok(lanes * decode_rows * 5120 * 2 + outputs); }
     let lanes = lanes * transport_bytes(decode_rows, ranks)?;

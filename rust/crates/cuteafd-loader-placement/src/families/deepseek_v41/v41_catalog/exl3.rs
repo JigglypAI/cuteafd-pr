@@ -89,7 +89,8 @@ impl Stored {
         let meta = cuteafd_loader_io::read_safetensors_metadata(path)?.into_iter().find(|meta| meta.name == name)
             .with_context(|| format!("{} lacks {name}", path.display()))?;
         let width = if dtype == DType::F16 { 2 } else { 1 };
-        ensure!(meta.dtype == dtype && meta.shape.len() == 2 && meta.byte_length as usize == meta.shape.iter().product::<usize>() * width,
+        let bytes = meta.shape.iter().try_fold(width, |bytes: usize, &side| bytes.checked_mul(side));
+        ensure!(meta.dtype == dtype && meta.shape.len() == 2 && bytes == Some(meta.byte_length as usize),
             "{name} in {} is {:?} {:?} in {} bytes", path.display(), meta.dtype, meta.shape, meta.byte_length);
         Ok(Self { file: File::open(path)?, offset: meta.byte_offset, meta })
     }
