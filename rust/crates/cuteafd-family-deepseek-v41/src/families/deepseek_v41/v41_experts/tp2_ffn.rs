@@ -141,6 +141,8 @@ pub struct Storage<'a> {
     unit: u32,
     layers: usize,
     shared_layers: usize,
+    /// The routed halves read BF16 rows rather than the router's FP8 K32 rows.
+    bf16_input: bool,
 }
 impl<'a> Storage<'a> {
     pub fn storage_bytes(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32, nvfp4: bool) -> Result<usize> {
@@ -162,8 +164,8 @@ impl<'a> Storage<'a> {
             "invalid TP2 FFN reserve/unit");
         let shared_layers = shared[0].len().min(shared[1].len());
         let execution = Execution::new(routed, shared, layers, unit, rows, modules)?;
-        let streams = execution.streams.clone();
-        Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(execution), streams, rows, unit, layers, shared_layers }))
+        let (streams, bf16_input) = (execution.streams.clone(), execution.routed.uses_bf16_input());
+        Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(execution), streams, rows, unit, layers, shared_layers, bf16_input }))
     }
 }
 pub struct Wave<'a> {
@@ -193,6 +195,7 @@ impl<'a> Wave<'a> {
         self.window = window; Ok(())
     }
     pub fn contains(&self, layer: usize) -> bool { layer < self.storage.layers }
+    pub fn uses_bf16_input(&self) -> bool { self.storage.bf16_input }
     #[cfg(test)]
     pub fn window(&self) -> &crate::shared::memory::row_window::RowWindow { &self.window }
     pub fn contains_shared(&self, layer: usize) -> bool { layer < self.storage.shared_layers }

@@ -310,6 +310,8 @@ impl<'a> LocalExpertWave<'a> {
             }
     }
 
+    /// Whether the experts read BF16 rows rather than the router's FP8 K32 rows.
+    pub fn uses_bf16_input(&self) -> bool { self.input_format == LocalInputFormat::Bf16 }
     pub fn select_input(
         &self,
         rows: u32,

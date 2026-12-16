@@ -90,6 +90,15 @@ fn backbone_and_drafter_weights_keep_their_own_tier_slots() -> Result<()> {
 }
 
 #[test]
+fn rtx_experts_refuse_a_router_that_leaves_their_rows_unwritten() {
+    super::check_router_rows(false, false).unwrap(); // MXFP4 and EXL3
+    super::check_router_rows(true, true).unwrap(); // NVFP4
+    let error = super::check_router_rows(true, false).unwrap_err().to_string();
+    assert!(error.contains("router writes BF16") && error.contains("read FP8 K32"), "{error}");
+    assert!(super::check_router_rows(false, true).is_err());
+}
+
+#[test]
 fn local_lane_prices_the_installed_package_and_refuses_a_missing_one() -> Result<()> {
     let (catalog, root) = (catalog(), tempfile::tempdir()?);
     let package = exl3_package(root.path(), &catalog, 1)?;

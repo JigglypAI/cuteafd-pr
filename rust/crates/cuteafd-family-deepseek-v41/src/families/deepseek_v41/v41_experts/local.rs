@@ -87,6 +87,7 @@ impl<'a> LocalExpertWave<'a> {
                 && routed.rows == shared.rows,
             "local router and shared expert binding differ"
         );
+        super::check_router_rows(routed.request_nvfp4(), self.0.uses_bf16_input())?;
         Ok([
             self.0
                 .select_input(routed.rows, routed.input, routed.expert_input)?,

@@ -41,6 +41,15 @@ pub fn exl3_draft_package(root: &std::path::Path, catalog: &cuteafd_loader_place
     Ok(exl3::aot_package_layout(root, &manifest.draft_package_name("v41_dspark"), rtx_layout(cards)?))
 }
 
+/// Experts and router must agree on the input rows: a router that sends BF16 leaves its FP8 K32
+/// rows unwritten, and experts reading those would run on stale data.
+pub fn check_router_rows(router_bf16: bool, experts_bf16: bool) -> Result<()> {
+    let name = |bf16| if bf16 { "BF16" } else { "FP8 K32" };
+    ensure!(router_bf16 == experts_bf16, "V4.1 router writes {} expert rows but the RTX experts read {}",
+        name(router_bf16), name(experts_bf16));
+    Ok(())
+}
+
 /// The dSpark stage FFN on a native expert wave: the drafter's router and
 /// shared expert are family code, the routed experts the shared execution.
 pub trait DraftExpertExecution {
