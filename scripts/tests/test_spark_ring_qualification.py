@@ -191,3 +191,20 @@ def test_installed_step5_arena_ids_bind_rank_layer_order_and_push_costs():
     ]:
         with pytest.raises(ValueError, match=reason):
             rings.step_arenas(dict(arenas=[arenas[0] | change, *arenas[1:]], peaks=peaks), roles)
+
+
+@pytest.mark.parametrize("family", rings.CARDS)
+def test_repin_refused_before_staging(tmp_path, monkeypatch, family):
+    config = rings.ROOT / rings.card(family)["config"]
+    read = Path.read_text
+    replacement = rings.PINS["glm5" if family != "glm5" else "step5"][1]
+
+    def repinned(path, *args, **kwargs):
+        text = read(path, *args, **kwargs)
+        return text.replace(rings.PINS[family][1], replacement) if path == config else text
+
+    monkeypatch.setattr(Path, "read_text", repinned)
+    dest = tmp_path / "stage"
+    with pytest.raises(ValueError, match="checkpoint pin or view changed"):
+        rings.stage(dest, family, "default", "codex-stage", "codex-slot", mode="launch")
+    assert not dest.exists()

@@ -5225,3 +5225,20 @@ def test_spark_process_override_reaches_every_expert_worker(tmp_path, reserve, f
         for line in lines:
             assert line.count("--spark-reserve") == 1 and f"--spark-reserve {reserve}" in line, line
             assert line.count("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=67108864") == 1, line
+
+
+@pytest.mark.parametrize("key", ["CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES"])
+def test_spark_ring_profile_rejects_v41_before_early_dispatch(tmp_path, key):
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash", "PROFILE=transport-timing\n", extra_env={key: "2"})
+    assert result.returncode == 2, result.stderr
+    assert f"{key} is unsupported for deepseek_v41 transport profiling" in result.stderr
+    assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
+
+
+def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        "PROFILE=transport-timing\n", extra_env={"CUTEAFD_VERBS_HOST_RING_DEPTH": "2"})
+    assert result.returncode == 2, result.stderr
+    assert "require a Qwen4 MoE EXL3 checkpoint" in result.stderr
+    assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr

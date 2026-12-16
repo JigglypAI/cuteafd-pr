@@ -28,6 +28,16 @@ CARDS = {
                   "1f56af0c3032367e6b4befddf2ff4a000e7fe2b96a403fef635eee065993ff05"),
 }
 
+# Bind each CheckpointIdentity above to its selected release before any WIP
+# action. A refreshed config and gate matrix alone must not reuse old controls.
+PINS = {
+    "glm5_flash": ("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "original"),
+    "glm5": ("wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", "original"),
+    "mimo_v2": ("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "2479e2d0029eca9a34cc7e7f55a121925f81908e", "original"),
+    "step5": ("wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "original"),
+    "qwen4_moe": ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC", "2d68fa3fd0121564a6088a4d7509b4aa888bc577", "k6-compact"),
+}
+
 
 def require(ok, reason):
     if not ok:
@@ -138,6 +148,8 @@ def card(family):
     config = (ROOT / entry["config"]).read_text()
     pinned = dict(line.split("=", 1) for line in config.splitlines() if re.match("^[A-Z_]+=", line))
     require(re.fullmatch("[a-f0-9]{40}", pinned["MODEL_REVISION"]), "unpinned checkpoint")
+    require((pinned["MODEL_ID"], pinned["MODEL_REVISION"], pinned.get("CORE_VIEW", "original")) == PINS[family],
+            "checkpoint pin or view changed; refresh installed ring controls")
     for key in ("MODEL_ID", "MODEL_REVISION", "CORE_VIEW"):
         require(values.get(key, pinned.get(key)) == pinned.get(key), f"changed {key}")
     if family in ("glm5", "glm5_flash"):

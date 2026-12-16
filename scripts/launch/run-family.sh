@@ -1598,6 +1598,21 @@ case "$family" in
   *) [[ "$core_view" == original ]] || release_die "CORE_VIEW=$core_view is unsupported for $family" ;;
 esac
 
+# Only for explicit transport diagnostics. Keep the Docker plan, coordinator
+# and remote workers on the same geometry, including the dry deployment plan.
+ring_profile_env=()
+if [[ ",$(get PROFILE)," == *,transport-timing,* ]]; then
+  for key in CUTEAFD_VERBS_HOST_RING_DEPTH CUTEAFD_VERBS_HOST_RING_SLOT_BYTES; do
+    value="${!key-}"
+    [[ -n "${value//[[:space:]]/}" ]] || continue
+    case "$family" in
+      glm5|glm5_flash|mimo_v2|step5|qwen4_moe) ;;
+      *) release_die "$key is unsupported for $family transport profiling" ;;
+    esac
+    ring_profile_env+=(-e "$key=$value")
+  done
+fi
+
 [[ "$family" == deepseek_v41 || "$family" == deepseek_v4 || "$(get TP2_DSPARK_EXPERTS off)" != on ]] ||
   release_die "TP2_DSPARK_EXPERTS requires V4/V4.1, two selected RTX GPUs and dSpark"
 if [[ "$family" == deepseek_v41 ]]; then
@@ -1652,22 +1667,9 @@ esac
 [[ -z "$family" || "$family" == "$detected" ]] ||
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"
-# Only for explicit transport diagnostics. Keep the Docker plan, coordinator
-# and remote workers on the same geometry, including the dry deployment plan.
-ring_profile_env=()
-if [[ ",$(get PROFILE)," == *,transport-timing,* ]]; then
-  for key in CUTEAFD_VERBS_HOST_RING_DEPTH CUTEAFD_VERBS_HOST_RING_SLOT_BYTES; do
-    value="${!key-}"
-    [[ -n "${value//[[:space:]]/}" ]] || continue
-    case "$family" in
-      glm5|glm5_flash|mimo_v2|step5) ;;
-      qwen4_moe)
-        jq -e '.quantization_config.quant_method == "exl3"' "$snapshot/$selected_config" >/dev/null ||
-          release_die "$key requires a Qwen4 MoE EXL3 checkpoint" ;;
-      *) release_die "$key is unsupported for $family transport profiling" ;;
-    esac
-    ring_profile_env+=(-e "$key=$value")
-  done
+if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
+  jq -e '.quantization_config.quant_method == "exl3"' "$snapshot/$selected_config" >/dev/null ||
+    release_die "Spark ring overrides require a Qwen4 MoE EXL3 checkpoint"
 fi
 # The checkpoint's own family names its deployment plan; Mistral Large 4 runs
 # the GLM 5.3 engine (serve-glm, its keys and lanes) as the engine's ml4 variant. Two GPUs:
