@@ -623,7 +623,7 @@ pub fn adopt_measured(
 fn install_measurements(facts: &mut Facts, measured: &[MeasuredOccupancy]) {
     facts.allocations.retain(|a| !a.id.starts_with("v41.measured."));
     // The measured backing rounds the live small requests and the cache's own together.
-    // Its unattributed part holds the driver's slabs of every stream but the KV bank's.
+    // Its unattributed part holds the driver's slabs of every stream open by then.
     facts.allowances.retain(|a| !a.source.starts_with(SUB_MIB_POOL_GROUP) && !a.source.starts_with(super::streams::STREAM_SLABS));
     facts.allocation_granularity.retain(|a| !a.id.starts_with(KV_OWNERS));
     // Zero is a measurement too: an owner with no bytes is not a charge.
@@ -3536,6 +3536,9 @@ impl V41Recipe<'_> {
     fn stream_slabs(&self, streams: &super::streams::ServingStreams, onboard: usize, encoder: Option<usize>)
         -> Result<Vec<Component>, Refusal> {
         use cuteafd_loader_plan::plan::encoder::EncoderKind;
+        if streams.gpus != self.gpus || streams.vision.is_some_and(|gpu| gpu >= self.gpus || encoder.is_some()) {
+            return Err(invalid("V4.1 streams differ from the recipe's GPUs or vision tower"));
+        }
         let encoders = match encoder {
             None => vec![(None, None)],
             Some(variable) => self.encoders.iter().enumerate().map(|(option, encoder)| (Some(Choice { variable, option }),

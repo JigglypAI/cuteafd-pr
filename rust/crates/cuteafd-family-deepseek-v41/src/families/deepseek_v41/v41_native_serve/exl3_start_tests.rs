@@ -417,7 +417,7 @@ fn exl3_starts_pass_admission() -> Result<()> {
 /// 16 MiB on RTX 0, because the plan knew neither the driver's rounding nor its stream slabs.
 #[test]
 fn a_fixed_pool_short_of_the_driver_s_backing_is_refused_before_loading() -> Result<()> {
-    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::STREAM_SLABS;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{LATE_STREAM_SLABS, STREAM_SLABS};
     use cuteafd_loader_placement::placement::planner::{Location, Refusal};
     const POOL: usize = 262_144;
     let home = tempfile::tempdir()?;
@@ -430,7 +430,8 @@ fn a_fixed_pool_short_of_the_driver_s_backing_is_refused_before_loading() -> Res
     let backing = (0..2).map(|gpu| {
         let here = Location::coordinator(gpu);
         facts.allocation_granularity.iter().filter(|tail| tail.location == here).map(|tail| tail.bytes().unwrap()).sum::<u64>()
-            + facts.allowances.iter().filter(|owner| owner.location == here && owner.source.starts_with(STREAM_SLABS))
+            + facts.allowances.iter().filter(|owner| owner.location == here
+                && [STREAM_SLABS, LATE_STREAM_SLABS].iter().any(|group| owner.source.starts_with(group)))
                 .map(|owner| owner.bytes).sum::<u64>()
     }).min().unwrap();
     assert!(backing > 16 << 20, "{backing}");

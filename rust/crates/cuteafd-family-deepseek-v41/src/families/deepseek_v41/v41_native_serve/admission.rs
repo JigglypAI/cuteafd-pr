@@ -2494,9 +2494,9 @@ mod admission_tests {
                     let kv = items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Kv).map(|item| item.bytes as usize).sum::<usize>();
                     assert!(kv >= bytes);
                     // The driver's rounding and stream slabs.
-                    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{KV_STREAM_SLABS, STREAM_SLABS};
+                    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{LATE_STREAM_SLABS, STREAM_SLABS};
                     let backing = items.iter().filter(|item| [ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP,
-                        STREAM_SLABS, KV_STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
+                        STREAM_SLABS, LATE_STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
                         .map(|item| item.bytes as usize).sum::<usize>();
                     let reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41") as usize
                         + graph_reserves[gpu];

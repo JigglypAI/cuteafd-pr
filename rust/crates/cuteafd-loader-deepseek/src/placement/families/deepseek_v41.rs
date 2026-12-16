@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn stream_slabs_follow_the_chosen_tower_and_expert_split() -> anyhow::Result<()> {
         use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
-        use super::streams::{ServingStreams, Solved, KV_STREAM_SLABS, STREAM_SLABS};
+        use super::streams::{ServingStreams, Solved, LATE_STREAM_SLABS, STREAM_SLABS};
         let config = config();
         let (mut seen, mut charged) = (0, std::collections::BTreeSet::new());
         for ranks in [1usize, 2] {
@@ -630,7 +630,7 @@ mod tests {
                     let vision = match kinds[admitted.solved.decisions.encoder.unwrap()] {
                         EncoderKind::Rtx { gpu } => Some(gpu), _ => None };
                     let slabs = admitted.solved.facts.allowances.iter().filter(|owner| owner.source.starts_with(STREAM_SLABS)
-                        || owner.source.starts_with(KV_STREAM_SLABS)).map(|owner| (owner.source.clone(), owner.bytes)).collect::<Vec<_>>();
+                        || owner.source.starts_with(LATE_STREAM_SLABS)).map(|owner| (owner.source.clone(), owner.bytes)).collect::<Vec<_>>();
                     let wanted = streams.allowances(Solved::new(count, 40, vision))?.into_iter()
                         .map(|owner| (owner.source, owner.bytes)).collect::<Vec<_>>();
                     assert_eq!(slabs, wanted, "{ranks} RTX {sparks} Sparks {count} layers {kinds:?}");

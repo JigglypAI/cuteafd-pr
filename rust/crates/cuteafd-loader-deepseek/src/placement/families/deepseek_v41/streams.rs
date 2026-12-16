@@ -6,8 +6,8 @@ use super::admission::Opaque;
 
 /// Allowance of the driver's stream slabs; a measured start replaces it.
 pub const STREAM_SLABS: &str = "v41/driver-stream-slabs";
-/// What the KV bank's streams add to them. The bank opens after the measurement, which keeps this allowance.
-pub const KV_STREAM_SLABS: &str = "v41/kv-stream-slabs";
+/// What the streams opened after that measurement add to them: the KV bank's and the host cache's. It keeps this one.
+pub const LATE_STREAM_SLABS: &str = "v41/late-stream-slabs";
 /// Snapshot streams of the KV bank, on GPU 0.
 const KV_STREAMS: u64 = 3;
 
@@ -95,14 +95,16 @@ impl ServingStreams {
         let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
             location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
             source: format!("{group}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
-            physical: false,
+            // The driver holds them whatever `GPU_RESERVE` says.
+            physical: true,
         };
         let mut out = Vec::new();
         for (gpu, live) in self.live(solved).into_iter().enumerate() {
-            let before = live - if gpu == 0 { KV_STREAMS } else { 0 };
+            let late = (if gpu == 0 { KV_STREAMS } else { 0 }) + 2 * u64::from(self.host_cache);
+            let before = live - late;
             let (measured, all) = (cuda_stream_slab_bytes(before)?, cuda_stream_slab_bytes(live)?);
             out.push(owner(gpu, measured, STREAM_SLABS, before));
-            if all > measured { out.push(owner(gpu, all - measured, KV_STREAM_SLABS, live)); }
+            if all > measured { out.push(owner(gpu, all - measured, LATE_STREAM_SLABS, live)); }
         }
         Ok(out)
     }
@@ -137,11 +139,28 @@ mod tests {
         assert_eq!(total(ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() }, ALL_LOCAL), 203);
         assert_eq!(total(ServingStreams { draft_lanes: 1, host_cache: false, ..exl3_min() }, MIXED), 87);
         assert_eq!(total(official_max(), MIXED), 235);
-        // Before its KV bank exists, that start had 54 and 62 MiB outside the ledger.
-        let slabs = |group: &str| official_max().allowances(MIXED).unwrap().iter()
-            .filter(|owner| owner.source.starts_with(group)).map(|owner| owner.bytes >> 20).collect::<Vec<_>>();
-        assert_eq!(slabs(STREAM_SLABS), [54, 62]);
-        assert_eq!(slabs(KV_STREAM_SLABS), [2]);
+    }
+
+    /// The measurement sees the slabs of the streams open by then; the KV bank's three on GPU 0 and the host cache's
+    /// two per GPU come later.
+    #[test]
+    fn streams_opened_after_the_measurement_keep_their_own_slabs() {
+        let slabs = |streams: ServingStreams, solved| [STREAM_SLABS, LATE_STREAM_SLABS].map(|group| {
+            let owners = streams.allowances(solved).unwrap();
+            assert!(owners.iter().all(|owner| owner.physical));
+            (0..streams.gpus).map(|gpu| owners.iter().filter(|owner| owner.location == Location::coordinator(gpu as u8)
+                && owner.source.starts_with(group)).map(|owner| owner.bytes >> 20).sum()).collect::<Vec<u64>>()
+        });
+        // Measured on 2026-12-15 before the KV bank existed: 54 and 62 MiB outside the ledger, no local host cache.
+        assert_eq!(slabs(official_max(), MIXED), [vec![54, 62], vec![2, 0]]);
+        // 100 and 103 live streams, 95 and 101 of them at the measurement.
+        let drafting = ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() };
+        assert_eq!(drafting.live(ALL_LOCAL), [100, 103]);
+        assert_eq!(slabs(drafting, ALL_LOCAL), [vec![48, 50], vec![2, 2]]);
+        assert_eq!(slabs(exl3_max(), ALL_LOCAL), [vec![44, 42], vec![2, 0]]);
+        // 73 and 85 live streams, 68 and 80 at the measurement.
+        assert_eq!(slabs(exl3_min(), ALL_REMOTE), [vec![34], vec![2]]);
+        assert_eq!(slabs(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), [vec![40], vec![2]]);
     }
 
     /// Only split drafter experts open peer streams on GPU 0: three per drafting lane.
