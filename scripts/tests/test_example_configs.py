@@ -29,7 +29,7 @@ STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)(?:-(?:fp8|n
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-exl3-k4-mc-fitq",
+                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-exl3-k4-mc-fitq", "glm53-flash-fitqp-k4-mc",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
@@ -95,6 +95,7 @@ CHECKPOINTS = {
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
+    "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
     "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1": {**QWEN, "quantization_config": {"quant_method": "exl3"}},
@@ -830,13 +831,14 @@ QWEN4_MOE_FITQP_K3 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC"
 QWEN4_MOE_FITQP_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC"
 KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
 KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
-GLMF_FITQ = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ"
+GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 V9_RETIREMENTS = {
     "kimi-k3-max",
     "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
     "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
     "v41-flash-strided-min", "v41-flash-strided-max",
+    "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max",
 }
 V9_RETIRED_CELLS = {
     ("kimi_k3", "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6"),
@@ -852,7 +854,7 @@ POST_V7 = {
     ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
     ("qwen4_moe", QWEN4_MOE_FITQP_K4), ("qwen4_moe", QWEN4_MOE_FITQP_K3),
     ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
-    ("glm5_flash", GLMF_FITQ),
+    ("glm5_flash", GLMF_FITQP),
 }
 
 
@@ -1479,6 +1481,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
     elif name.startswith(("glm53-flash-exl3-k4-mc-mul1-", "glm53-flash-exl3-k4-mc-fitq-")):
         expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-").replace("k4-mc-fitq-", "k4-mc-"))
+    elif name.startswith("glm53-flash-fitqp-k4-mc-"):
+        expected = keys(EXAMPLES / name.replace("fitqp-k4-mc-", "exl3-k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
     elif name.startswith(("glm53-exl3-k4-mc-", "step5-exl3-k4-mc-", "muse-spark-exl3-k4-mc-")):
@@ -1500,6 +1504,7 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
         ("glm53-flash-exl3-k4-mc-fitq-", "GLM-5.3-Flash-EXL3-K4-MC-FITQ",
          "5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b", "glm5_flash"),
+        ("glm53-flash-fitqp-k4-mc-", "GLM-5.3-Flash-FITQp-K4-MC", pinned_revision(GLMF_FITQP), "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
         ("glm53-flash-", "GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "glm5_flash"),
@@ -1708,9 +1713,9 @@ def pinned_revision(model: str) -> str:
     return revision
 
 
-@pytest.mark.parametrize("model", [QWEN4_MOE_FITQP_K2, QWEN4_MOE_FITQP_K3, QWEN4_MOE_FITQP_K4])
+@pytest.mark.parametrize("model", [QWEN4_MOE_FITQP_K2, QWEN4_MOE_FITQP_K3, QWEN4_MOE_FITQP_K4, GLMF_FITQP])
 def test_fitqp_configs_pin_one_published_commit(model: str) -> None:
-    # #875: the revision of the public upload, in place of REPLACE-ME-FITQp-K<n>-revision.
+    # #875: the revision of the public upload, in place of the REPLACE-ME revision.
     assert re.fullmatch("[0-9a-f]{40}", pinned_revision(model)), model
 
 
@@ -2033,9 +2038,9 @@ def test_glmf_mc_comparison_keeps_compact_modes_supplementary() -> None:
     assert not any(entry["set"].get("MODEL_ID") == old_model for entry in release["entries"])
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == old_model for row in published["cells"])
-    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 and FITQ K8 carry the family.
+    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 and FITQp (#875) carry the family.
     assert not any(row["checkpoint"] == config["MODEL_ID"] for row in published["cells"])
-    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1, GLMF_FITQ}
+    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1, GLMF_FITQP}
     for size in ("min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glmf-mc-k8-compact-{size}")
         report = json.loads((ROOT / retired["report"] / "report.json").read_text())
