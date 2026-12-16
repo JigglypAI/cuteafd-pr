@@ -86,9 +86,9 @@ All of it is with FP8 KV unless the table says otherwise. "Sparks" means every r
 | FP8 | original | 1 and 2 RTX; `i4m` and `i4mr` KV on 1 RTX | DFlash2 on 1 and 2 RTX (also `i4mr`), and 1 RTX with 1 or 6 Sparks; native MTP on 1 and 2 RTX, and 1 RTX with 1 to 6 Sparks | 1 and 2 RTX |
 | MUL1-K4, FITQ-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX | 1 RTX; `original` on 2 RTX | 1 RTX; `original` and `k6-compact` on 2 RTX |
 | FITQ-K4 with Sparks | `k6-compact`, `original` | `k6-compact` with exact prefill on 1 RTX with 1, 2 or 4 Sparks; `original` with INT8 prefill on 1 RTX with 2 Sparks | not measured | not measured |
-| FITQp K4 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; with exact prefill also 1 RTX with 1, 2 or 4 Sparks | 1 and 2 RTX | 1 and 2 RTX |
+| FITQp K4 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; 1 RTX with 4 Sparks; with exact prefill also 1 RTX with 1 or 2 Sparks | 1 and 2 RTX | 1 and 2 RTX |
 | FITQp K3 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX | 1 and 2 RTX | 1 and 2 RTX |
-| FITQp K2 | `k6-compact` | 1 RTX (also `k8-compact`); with exact prefill also 1 RTX with 1 Spark | not measured | not measured |
+| FITQp K2 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; 1 RTX with 2 or 4 Sparks; with exact prefill also 1 RTX with 1 Spark | not measured | not measured |
 | MCG-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX; `original` on 1 RTX with 1, 2 or 4 Sparks | 1 RTX; `original` on 2 RTX | 1 RTX; `original` on 2 RTX |
 | FITQ K2, K3, MUL1 K2 | `k6-compact` | 1 and 2 RTX | not measured | 1 and 2 RTX |
 
@@ -109,7 +109,7 @@ differently in steps that short ([why](#engineering-summary)), which is the like
 adds is not known.
 
 Measured is not the same as within the limit: all three K2 quants are over the KL limit for their size. MUL1 K2 and
-FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 on the larger Standard set, against 0.08. The
+FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 to 0.094 on the larger Standard set, against 0.08. The
 README shows quality and speed of the release cards.
 
 **v9 release intent (#327, #719, #875):** 1× RTX and 2× RTX, both with zero Sparks,
@@ -318,8 +318,23 @@ runs FITQp K2/K3 routed prefill above 128 rows on them, and `FITQ_PREFILL=exact`
 ([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8
 against exact on FITQp K2 and K3 (`k6-compact`, Standard-v2 generated rows, 2,752-row units): KL
 increase at most 0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX +
-1 Spark (#830). On 2 RTX, K3 with int8 has a KL of 0.047 in the quick check; K2 there and both quants on
-2 or 4 Sparks are not measured with int8. The k23q2 package has no
+1 Spark (#830). On 2 RTX, K3 with int8 has a KL of 0.047 in the quick check; on 2 or 4 Sparks it is not
+measured with int8. Int8 on the other layouts, for K2 and K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384
+rows each for decode and prefill, 2026-12-16):
+
+| Quant and layout | KL, decode / prefill | Top-1, decode / prefill | KL change against exact (upper 95%), decode / prefill |
+|---|---|---|---|
+| K2, 2 RTX | 0.0937 / 0.0892 | 89.6% / 90.4% | +0.0007 (0.0016) / +0.0003 (0.0020) |
+| K2, 1 RTX + 2 Sparks | 0.0938 / 0.0885 | 89.5% / 90.2% | +0.0008 (0.0026) / −0.0004 (0.0009) |
+| K2, 1 RTX + 4 Sparks | 0.0927 / 0.0874 | 89.5% / 90.4% | −0.0003 (0.0008) / −0.0015 (0.0003) |
+| K4, 2 RTX | 0.0176 / 0.0171 | 95.5% / 95.6% | +0.0002 (0.0009) / −0.0002 (0.0004) |
+| K4, 1 RTX + 4 Sparks | 0.0173 / 0.0176 | 95.7% / 95.8% | −0.0001 (0.0004) / +0.0003 (0.0008) |
+
+The 2 RTX rows compare with exact prefill on 1 RTX, the Spark rows with exact prefill on 1 RTX + 1 Spark in the same
+step size. All five are within the limit for the change, 0.005 at K2 and 0.0025 at K4. K2 itself misses its own limits
+(KL 0.08, top-1 90%) on every layout, as it does with exact prefill.
+
+The k23q2 package has no
 INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
 qualification). Both need a
 SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales
