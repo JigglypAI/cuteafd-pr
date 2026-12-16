@@ -1,8 +1,11 @@
-//! Capture-compatible top-3 native draft experts and ordered rank-pair reduction.
-//! Unlike backbone owner reduction, each route sums ranks in FP32 and rounds to
-//! BF16 before the top-3 sum and optional shared contribution.
+//! Capture-compatible top-3 draft experts and ordered rank-pair reduction.
+//! Unlike backbone owner reduction, each native route sums ranks in FP32 and rounds to
+//! BF16 before the top-3 sum and optional shared contribution. EXL3 experts sum their
+//! routes in the kernel, so their FP32 token sums reduce as the backbone's do: the
+//! ranks in FP32, one rounding to BF16, then the shared contribution.
 pub mod pair;
 pub mod rank;
+pub mod whole;
 
 /// Checkpoint draft shape and caller-selected owner rank (not a physical GPU id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +40,15 @@ impl Layout {
         ]
     }
     pub fn route_bytes(self) -> usize {
-        self.geometry.topk as usize * self.geometry.hidden as usize * 4
+        self.geometry.topk as usize * self.token_bytes()
+    }
+    /// One FP32 token sum.
+    pub fn token_bytes(self) -> usize {
+        self.geometry.hidden as usize * 4
+    }
+    /// A rank's routed contribution to one row, as it crosses to the owner.
+    fn partial_bytes(self, exl3: bool) -> usize {
+        if exl3 { self.token_bytes() } else { self.route_bytes() }
     }
 }
 
@@ -64,6 +75,7 @@ mod tests {
         assert!(l.validate().is_ok());
         assert_eq!(l.input_bytes(), [5280, 12, 12]);
         assert_eq!(l.route_bytes(), 3 * 5120 * 4);
+        assert_eq!([l.partial_bytes(false), l.partial_bytes(true)], [3 * 5120 * 4, 5120 * 4]);
         l.owner = 0;
         assert!(l.validate().is_ok());
         l.owner = 2;

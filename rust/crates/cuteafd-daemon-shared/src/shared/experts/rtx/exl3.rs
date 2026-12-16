@@ -878,6 +878,10 @@ impl<'a> Exl3Tp2<'a> {
     pub(super) fn allocation(&self) -> &Allocation<'a> {
         self.output.as_ref().expect("initialized EXL3 output")
     }
+    /// The FP32 token sums of the last `rows`-row enqueue.
+    pub(super) fn output_rows(&self, rows: usize) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer { bytes: rows * self.geometry.hidden as usize * 4, ..self.allocation().buffer }
+    }
     pub(super) fn execution_device(&self) -> Device<'a> {
         self.device
     }
