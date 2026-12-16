@@ -52,7 +52,7 @@ fn layer_of(name: &str) -> Option<usize> {
         .and_then(|tail| tail.split('.').next()?.parse().ok())
 }
 
-fn mtp(name: &str, backbone_layers: usize) -> bool {
+pub fn mtp(name: &str, backbone_layers: usize) -> bool {
     // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter.
     name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("model.dfly_layers.")
         || name.contains(".mtp.") || layer_of(name).is_some_and(|layer| layer >= backbone_layers)
@@ -284,7 +284,7 @@ fn check_gptqmodel_manifest_with_role(
     } else if manifest["codebook"] == "mul1" {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v))
             || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5),
-            "EXL3 MUL1 base bits must be an integer in 2..5 or 2.5");
+            "EXL3 MUL1 base bits must be an integer in 2..5 or 2.5, not {}", manifest["bits"]);
     } else {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v)),
             "EXL3 base bits must be an integer in 2..5");
@@ -379,8 +379,10 @@ pub fn check_exllamav3_manifest(compact: &Value, manifest: &Value) -> Result<()>
     // ExLlamaV3 v1.7.1 writes `"avg_bits"` in `config.json` and `"bits"` in
     // `quantization_config.json`; normalize those two rate keys while failing closed
     // whenever their numeric rates disagree or either side is malformed.
-    let compact_rate = declared_exl3_rate(compact_object)?;
-    let manifest_rate = declared_exl3_rate(manifest).context("EXL3 storage map bits")?;
+    let compact_rate = declared_exl3_rate("config.json quantization_config", compact_object)
+        .map_err(anyhow::Error::msg)?;
+    let manifest_rate = declared_exl3_rate("quantization_config.json", manifest)
+        .map_err(anyhow::Error::msg)?;
     ensure!(
         compact_rate == manifest_rate,
         "compact/full EXL3 metadata disagree at bits ({compact_rate} vs {manifest_rate})"
@@ -565,6 +567,9 @@ mod tests {
                 if routed == 6 || (codebook == "mcg" && routed == FITQ_T2P5) {
                     let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
                     assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
+                    if codebook == "mul1" {
+                        assert!(error.to_string().contains("not 6"), "{codebook} K{routed}: {error}");
+                    }
                 } else if codebook == "mul1" && routed == FITQ_T2P5 {
                     let mul1_storage: Exl3StorageMap = storage
                         .iter()
@@ -740,8 +745,8 @@ mod tests {
                 ("layers.0.ffn.experts.0.w1".into(), mul1(l0_bits)),
                 ("layers.18.ffn.experts.0.w1".into(), mul1(EXL3_K2P5)),
                 ("mtp.0.ffn.experts.0.w1".into(), mul1(mtp_bits)),
+                ("mtp.0.main_proj".into(), mul1(mtp_bits)),
                 ("mtp.0.attn.wq_a".into(), mul1(mtp_bits)),
-                ("mtp.2.markov_head.markov_w1".into(), mul1(mtp_bits)),
                 ("head".into(), mul1(6)),
             ]);
             check_header_widths(&compact, &derived, 40).unwrap();
@@ -753,17 +758,23 @@ mod tests {
             let err = check_header_widths(&compact, &wrong_head, 40).unwrap_err().to_string();
             assert!(err.contains("head_bits=6") && err.contains("head"), "{err}");
 
-            // `markov_head` / `confidence_head` are NOT vocabulary heads; drift reports `mtp_bits`.
-            let mut wrong_markov = derived.clone();
-            wrong_markov.get_mut("mtp.2.markov_head.markov_w1").unwrap().bits = 6;
-            let err = check_header_widths(&compact, &wrong_markov, 40).unwrap_err().to_string();
-            assert!(err.contains(&format!("mtp_bits={mtp_bits}")) && err.contains("markov_w1"), "{err}");
+            // MTP dense module drift reports `mtp_bits`.
+            let mut wrong_mtp = derived.clone();
+            wrong_mtp.get_mut("mtp.0.main_proj").unwrap().bits = 6;
+            let err = check_header_widths(&compact, &wrong_mtp, 40).unwrap_err().to_string();
+            assert!(err.contains(&format!("mtp_bits={mtp_bits}")) && err.contains("main_proj"), "{err}");
 
             // Disagreement between config.json avg_bits and quantization_config.json bits fails closed.
             let mut rate_drift = manifest.clone();
             rate_drift["bits"] = serde_json::json!(rate + 0.1);
             let err = check_exllamav3_manifest(&compact, &rate_drift).unwrap_err().to_string();
             assert!(err.contains("disagree at bits"), "{err}");
+
+            // Malformed rate in quantization_config.json blames quantization_config.json, never config.json.
+            let mut bad_manifest_rate = manifest.clone();
+            bad_manifest_rate["bits"] = serde_json::json!(99);
+            let err = check_exllamav3_manifest(&compact, &bad_manifest_rate).unwrap_err().to_string();
+            assert!(err.starts_with("quantization_config.json.bits=99") && !err.contains("config.json quantization_config"), "{err}");
 
             // Disagreement on original_quantization_config or mtp_bits fails closed.
             let mut mtp_drift = manifest.clone();

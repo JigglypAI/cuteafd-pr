@@ -969,33 +969,37 @@ pub fn verify_storage_map(
 
 /// Extracts the checkpoint-wide EXL3 rate from `"bits"` and/or `"avg_bits"` (exllamav3 v1.7.1
 /// writes `"avg_bits"` in `config.json` and `"bits"` in `quantization_config.json`), failing
-/// closed if missing, non-numeric, outside `1..=8`, or if both keys are present and disagree.
-pub(crate) fn declared_exl3_rate(
+/// closed if missing, `null`, non-numeric, outside `1..=8`, or if both keys are present and
+/// disagree. `source` names the owning metadata source for error messages.
+pub fn declared_exl3_rate(
+    source: &str,
     object: &serde_json::Map<String, Value>,
-) -> Result<f64, Exl3StorageError> {
-    let config = |key: &str, value: &Value, reason: &str| Exl3StorageError::Config {
-        key: key.to_owned(),
-        value: value.to_string(),
-        reason: reason.to_owned(),
-    };
-    let valid_rate = |key: &str, value: &Value| {
+) -> Result<f64, String> {
+    declared_exl3_rate_parts(object)
+        .map_err(|(key, value, reason)| format!("{source}.{key}={value}: {reason}"))
+}
+
+fn declared_exl3_rate_parts(
+    object: &serde_json::Map<String, Value>,
+) -> Result<f64, (&'static str, String, &'static str)> {
+    let valid_rate = |key: &'static str, value: &Value| {
         value
             .as_f64()
             .filter(|v| v.is_finite() && (1.0..=8.0).contains(v))
-            .ok_or_else(|| config(key, value, "EXL3 bits must be a number in 1..=8"))
+            .ok_or_else(|| (key, value.to_string(), "EXL3 bits must be a number in 1..=8"))
     };
     match (object.get("bits"), object.get("avg_bits")) {
         (Some(bits), Some(avg)) => {
             let b = valid_rate("bits", bits)?;
             let a = valid_rate("avg_bits", avg)?;
             if b != a {
-                return Err(config("avg_bits", avg, "EXL3 avg_bits disagrees with bits"));
+                return Err(("avg_bits", avg.to_string(), "EXL3 avg_bits disagrees with bits"));
             }
             Ok(b)
         }
         (Some(bits), None) => valid_rate("bits", bits),
         (None, Some(avg)) => valid_rate("avg_bits", avg),
-        (None, None) => Err(config("bits", &Value::Null, "EXL3 bits must be a number in 1..=8")),
+        (None, None) => Err(("bits", Value::Null.to_string(), "EXL3 bits must be a number in 1..=8")),
     }
 }
 
@@ -1014,7 +1018,11 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
     if method != "exl3" {
         return Err(config("quant_method", method, "not an EXL3 checkpoint"));
     }
-    declared_exl3_rate(object)?;
+    declared_exl3_rate_parts(object).map_err(|(key, value, reason)| Exl3StorageError::Config {
+        key: key.to_owned(),
+        value,
+        reason: reason.to_owned(),
+    })?;
     for (key, value) in object {
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
