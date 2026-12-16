@@ -2,6 +2,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -305,7 +307,9 @@ def test_chain_tasks_saves_every_turn_and_honours_the_deadline(tmp_path, monkeyp
     bench = load()
     bodies = chain_server(bench, monkeypatch, [{"calls": [{"id": "a", "name": "list_dir", "arguments": '{"path": "."}'}]}])
     clock = iter([0.0, 1.0, 2.0, 100.0, 101.0])
-    monkeypatch.setattr(bench.time, "monotonic", lambda: next(clock))
+    # Only the bench sees this clock. The process's own also serves other threads, which would take its values.
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: next(clock), perf_counter=time.perf_counter,
+                                                       time=time.time))
     out = tmp_path / "chain.json"
     seen = []
     original = out.write_text

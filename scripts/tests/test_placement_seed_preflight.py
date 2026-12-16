@@ -826,7 +826,8 @@ def test_producer_rejects_partial_inventory_even_if_digest_matches(fleet, monkey
 @pytest.mark.parametrize('finish', [999, 1301])
 def test_producer_refuses_expired_observation(fleet, monkeypatch, finish):
     clock = iter([1000, finish])
-    monkeypatch.setattr(gate.time, 'time', lambda: next(clock))
+    # Only the gate sees this clock: other threads read the process's own and would take its values.
+    monkeypatch.setattr(gate, 'time', SimpleNamespace(time=lambda: next(clock)))
     with pytest.raises(ValueError, match='stale collection'):
         gate.collect(fleet[0], ATTEMPT)
 
