@@ -985,6 +985,7 @@ mod tests {
 
     #[test]
     fn checked_mxfp8_dispatch_separates_quantization_from_sibling_projections() -> anyhow::Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         use crate::native_library_lifetime_fixture::Fixture;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -1089,6 +1090,7 @@ mod tests {
 
     #[test]
     fn mxfp8_binds_live_twins_as_a_validated_pair_and_never_falls_back() -> anyhow::Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         use crate::native_library_lifetime_fixture::Fixture;
         const LINEAR: &str = "exlr8_dense_mxfp8_k128_n32_s1_a8";
         const QUANT: &str = "exlr8_dense_quant_k128_bf16_a8";

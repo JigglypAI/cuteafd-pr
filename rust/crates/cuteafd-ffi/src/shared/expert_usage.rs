@@ -440,6 +440,7 @@ mod tests {
     use super::*;
     #[test]
     fn retained_usage_receipts_are_canonical_physical_backings_on_reversed_devices() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         use crate::native_library_lifetime_fixture::Fixture;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -496,6 +497,7 @@ mod tests {
 
     #[test]
     fn usage_fixture_tallies_and_snapshots_real_rows_and_rejects_invalid_arguments() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         use crate::native_library_lifetime_fixture::Fixture;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -529,6 +531,7 @@ mod tests {
 
     #[test]
     fn extent_only_usage_snapshot_retires_actual_counter_planes() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         use crate::native_library_lifetime_fixture::Fixture;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
