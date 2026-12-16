@@ -25,8 +25,9 @@ pub struct V41Exl3Info {
     pub sum_scalars: usize,
 }
 
-/// Tier pairs whose widths are FITQ code keys, in the exporter's tier order (`FITQ_SYAV_T2P5_BITS` and
-/// `FITQ_Q_BITS` in `export_b12x_exl3_aot.py`): t2p5/t3, and the Q3 and Q2 codes at K2/K3.
+/// Tier pairs whose widths include non-integer code keys, in the exporter's tier order:
+/// half-rate K=2.5/K=3 (`[25, 3]`, shared by FITQ `t2p5/t3` and ExLlamaV3 MUL1 `K=2.5/K=3`),
+/// and FITQ Q3/Q2 codes at K2/K3 (`FITQ_Q_BITS` in `export_b12x_exl3_aot.py`).
 const CODE_KEY_TIERS: [[u32; 2]; 3] = [[25, 3], [1032, 1033], [1022, 1023]];
 
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128

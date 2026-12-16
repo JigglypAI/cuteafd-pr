@@ -180,6 +180,33 @@ fn target_bpw(v: &Value, values: &mut Vec<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Normalizes ExLlamaV3 `bits` and `avg_bits` (v1.7.1 writes `"avg_bits"` in `config.json`),
+/// failing closed whenever both are present and disagree or neither provides a valid number.
+fn exl3_declared_bpw(q: &Value) -> Result<f64> {
+    let bits = q
+        .get("bits")
+        .filter(|v| !v.is_null())
+        .map(number)
+        .transpose()?;
+    let avg_bits = q
+        .get("avg_bits")
+        .filter(|v| !v.is_null())
+        .map(number)
+        .transpose()?;
+    match (bits, avg_bits) {
+        (Some(bits), Some(avg)) => {
+            if !bits.is_finite() || !avg.is_finite() || (bits - avg).abs() > 1e-9 {
+                return Err(Error::Invalid(format!(
+                    "conflicting EXL3 bits ({bits}) and avg_bits ({avg})"
+                )));
+            }
+            Ok(bits)
+        }
+        (Some(rate), None) | (None, Some(rate)) => Ok(rate),
+        (None, None) => number(&q["bits"]),
+    }
+}
+
 fn config_precision(config: &Value) -> Result<Precision> {
     let q = config
         .get("text_config")
@@ -228,7 +255,7 @@ fn config_precision(config: &Value) -> Result<Precision> {
             let bpw = targets
                 .first()
                 .copied()
-                .map_or_else(|| number(&q["bits"]), Ok)?;
+                .map_or_else(|| exl3_declared_bpw(q), Ok)?;
             if targets
                 .iter()
                 .any(|v| !v.is_finite() || (v - bpw).abs() > 1e-9)

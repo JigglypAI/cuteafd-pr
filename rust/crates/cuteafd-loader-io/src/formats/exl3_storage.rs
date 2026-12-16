@@ -1,7 +1,7 @@
 //! EXL3 storage maps, read from the checkpoint itself.
 //!
 //! exllamav3 stores a quantized linear `M` (`K` inputs, `N` outputs) as
-//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; FITQ t2p5: `[K/16, N/16, 40]`), the unpacked input/output
+//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ t2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
 //! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ format 2 stores them as
 //! `[K/R, R]` and `[N/R, R]`, `R` the width of the Hadamard blocks of that side, and its storage
 //! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]), and a
@@ -143,10 +143,18 @@ pub const FITQ_SPLIT_TIERS: [usize; 2] = [4, 6];
 /// The routed-expert decoder tiers of FITQ's monolithic SyAv family (t2, t3; #619): one
 /// package decodes both widths. A checkpoint's routed widths all fall in one family.
 pub const FITQ_SYAV_TIERS: [usize; 2] = [2, 3];
-/// FITQ t2p5's width key (#631): its code id, 10 x its 2.5 bits per weight (integer codes
-/// keep id = K <= 8, so ids never collide). Its `.fitq` marker holds 25 and its trellis
-/// tile is 40 int16 (80 bytes); byte sizes come from [`trellis_width`], never `key / 8`.
-pub const FITQ_T2P5: usize = 25;
+/// Width key for 2.5-bpw half-rate trellis tiles (`w = 40` int16 = 80 bytes/tile),
+/// 10 x its 2.5 bits per weight (integer codes keep key = K <= 8, so keys never collide).
+/// Used by both FITQ `t2p5` (`.fitq` marker holds 25, native name `"fitq_t2p5"`) and
+/// ExLlamaV3 half-rate `MUL1 K=2.5` (`.mul1` marker holds [`EXL3_MUL1_MULTIPLIER`],
+/// native name `"mul1"`). Always distinguish the two by `(Exl3Codebook, bits)`.
+/// Byte sizes come from [`trellis_width`] / [`tile_bytes`], never `key / 8`.
+pub const EXL3_K2P5: usize = 25;
+/// FITQ t2p5's width key (#631), equal to [`EXL3_K2P5`].
+pub const FITQ_T2P5: usize = EXL3_K2P5;
+/// The routed-expert decoder tiers of an ExLlamaV3 half-rate MUL1 K=2.5 checkpoint
+/// (`exl3-<family>-k2p53-mul1`): K=2.5 (key 25) then K=3, ordered by effective rate.
+pub const MUL1_K2P5_TIERS: [usize; 2] = [EXL3_K2P5, 3];
 /// The routed-expert decoder tiers of a FITQ SyAv checkpoint whose routed widths include
 /// t2p5 (#631): t2p5 then t3, a uniform t2p5 checkpoint leaving t3 empty. One package
 /// (`exl3-<family>-k2p53-fitq`) decodes both; t2 beside t2p5 is refused.
@@ -245,9 +253,10 @@ pub fn fitq_q_unit_factors(file: &str, bytes: &[u8]) -> anyhow::Result<BTreeMap<
 }
 
 /// The int16 values per 16x16 trellis tile of a `bits`-keyed module (the trellis's last
-/// dimension, 16 x its bits per weight): 40 for FITQ t2p5, `16 * bits` otherwise.
+/// dimension, 16 x its bits per weight): 40 for half-rate K=2.5 (FITQ t2p5 / MUL1 K2.5),
+/// `16 * bits` otherwise.
 pub const fn trellis_width(bits: usize) -> usize {
-    if bits == FITQ_T2P5 { 40 } else if fitq_shares_width(bits) { 16 * (bits % 10) } else { 16 * bits }
+    if bits == EXL3_K2P5 { 40 } else if fitq_shares_width(bits) { 16 * (bits % 10) } else { 16 * bits }
 }
 
 /// The stored bytes of one 16x16 trellis tile of a `bits`-keyed module.
@@ -258,27 +267,31 @@ pub const fn trellis_bytes(k: usize, n: usize, bits: usize) -> usize {
     (k / 16) * (n / 16) * tile_bytes(bits)
 }
 
-/// The integer bits per weight of a dense core's width key (4, 6 or 8): what `core_bits`, the core
-/// views and the dense program manifests state, beside the code's name.
-pub const fn core_width(bits: usize) -> usize { trellis_width(bits) / 16 }
+/// The integer bits per weight of a dense core's width key (3, 4, 5, 6 or 8): what `core_bits`,
+/// the core views and the dense program manifests state, beside the code's name. Returns 0 for
+/// fractional widths (`EXL3_K2P5`) so callers never silently truncate 2.5 to 2.
+pub const fn core_width(bits: usize) -> usize {
+    let width = trellis_width(bits);
+    if width % 16 == 0 { width / 16 } else { 0 }
+}
 
 /// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):
-/// 2.5 for FITQ t2p5, the integer otherwise.
+/// 2.5 for half-rate K=2.5, the integer otherwise.
 pub fn bits_per_weight(bits: usize) -> f64 {
     trellis_width(bits) as f64 / 16.0
 }
 
-/// A width key as a package and label tag: `2p5` for FITQ t2p5, `q3k2` for a FITQ Q code,
+/// A width key as a package and label tag: `2p5` for half-rate K=2.5, `q3k2` for a FITQ Q code,
 /// `q4k6` for the second 6-bit code, the integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
-    if bits == FITQ_T2P5 { "2p5".into() } else if fitq_shares_width(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
+    if bits == EXL3_K2P5 { "2p5".into() } else if fitq_shares_width(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
     else { bits.to_string() }
 }
 
 /// Whether a JSON `bits_per_weight` (or base `bits`) declares the width key `bits`: the
-/// integer K for integer codes, the number 2.5 for FITQ t2p5 only.
+/// integer K for integer codes, the number 2.5 for half-rate K=2.5 (FITQ t2p5 / MUL1 K2.5).
 pub fn declares_bits(value: &Value, bits: usize) -> bool {
-    if bits == FITQ_T2P5 { value.as_f64() == Some(bits_per_weight(bits)) }
+    if bits == EXL3_K2P5 { value.as_f64() == Some(bits_per_weight(bits)) }
     else if fitq_shares_width(bits) { value.as_u64() == Some((bits % 10) as u64) }
     else { value.as_u64() == Some(bits as u64) }
 }
@@ -473,13 +486,16 @@ pub fn exl3_module<'a>(
     if trellis.dtype != DType::I16 {
         return Err(malformed("trellis", format!("trellis dtype {} (expected i16)", dtype_label(&trellis.dtype))));
     }
-    // FITQ t2p5 (#631) stores 40 int16 per tile, 2.5 bits per weight: only a `.fitq` module
-    // takes that width, keyed [`FITQ_T2P5`]; every other width is 16 x an integer K.
-    let bits = if fitq && *packed == trellis_width(FITQ_T2P5) {
-        FITQ_T2P5
+    // Half-rate 2.5 bpw stores 40 int16 per tile (80 bytes): supported for FITQ t2p5 (#631)
+    // and ExLlamaV3 half-rate MUL1 K=2.5, both keyed [`EXL3_K2P5`] (25) and distinguished
+    // by `(codebook, bits)`. MCG and any other codebook fail closed on last-dim 40; every
+    // other width is 16 x an integer K.
+    let half_rate_codebook = matches!(codebook, Exl3Codebook::Fitq | Exl3Codebook::Mul1);
+    let bits = if half_rate_codebook && *packed == trellis_width(EXL3_K2P5) {
+        EXL3_K2P5
     } else if *packed == 0 || packed % 16 != 0 || !(1..=8).contains(&(packed / 16)) {
         return Err(malformed("trellis", format!(
-            "trellis last dim {packed} is not 16 x bits for 1..=8 bits (or 40, FITQ t2p5)")));
+            "trellis last dim {packed} is not 16 x bits for 1..=8 bits (or 40, FITQ t2p5 / MUL1 K2.5)")));
     } else {
         packed / 16
     };
@@ -498,6 +514,11 @@ pub fn exl3_module<'a>(
     if fitq && matches!(bits, 2 | FITQ_T2P5 | 3) && !super::exl3_contract::routed(stem) {
         return Err(unsupported("fitq", &format!(
             "EXL3 FITQ codebook at K{label} outside routed experts (dense FITQ defines t4, t6 and plain8)")));
+    }
+    // Half-rate MUL1 K=2.5 decodes in routed-expert kernels only: dense MUL1 supports K3/K4/K5/K6/K8.
+    if codebook == Exl3Codebook::Mul1 && bits == EXL3_K2P5 && !super::exl3_contract::routed(stem) {
+        return Err(unsupported("mul1",
+            "EXL3 MUL1 codebook at K2p5 outside routed experts (dense MUL1 supports K3/K4/K5/K6/K8)"));
     }
     let mut tensors = BTreeMap::new();
     tensors.insert("trellis".to_owned(), Exl3StoredTensor { dtype: DType::I16, shape: trellis.shape.clone() });
@@ -946,6 +967,38 @@ pub fn verify_storage_map(
     Ok(())
 }
 
+/// Extracts the checkpoint-wide EXL3 rate from `"bits"` and/or `"avg_bits"` (exllamav3 v1.7.1
+/// writes `"avg_bits"` in `config.json` and `"bits"` in `quantization_config.json`), failing
+/// closed if missing, non-numeric, outside `1..=8`, or if both keys are present and disagree.
+pub(crate) fn declared_exl3_rate(
+    object: &serde_json::Map<String, Value>,
+) -> Result<f64, Exl3StorageError> {
+    let config = |key: &str, value: &Value, reason: &str| Exl3StorageError::Config {
+        key: key.to_owned(),
+        value: value.to_string(),
+        reason: reason.to_owned(),
+    };
+    let valid_rate = |key: &str, value: &Value| {
+        value
+            .as_f64()
+            .filter(|v| v.is_finite() && (1.0..=8.0).contains(v))
+            .ok_or_else(|| config(key, value, "EXL3 bits must be a number in 1..=8"))
+    };
+    match (object.get("bits"), object.get("avg_bits")) {
+        (Some(bits), Some(avg)) => {
+            let b = valid_rate("bits", bits)?;
+            let a = valid_rate("avg_bits", avg)?;
+            if b != a {
+                return Err(config("avg_bits", avg, "EXL3 avg_bits disagrees with bits"));
+            }
+            Ok(b)
+        }
+        (Some(bits), None) => valid_rate("bits", bits),
+        (None, Some(avg)) => valid_rate("avg_bits", avg),
+        (None, None) => Err(config("bits", &Value::Null, "EXL3 bits must be a number in 1..=8")),
+    }
+}
+
 /// Checks the `config.json` `quantization_config` of an EXL3 checkpoint
 /// without a storage map: the keys exllamav3 (and GPTQModel) define must name
 /// the layout this build runs. Unknown keys are publisher annotations
@@ -961,10 +1014,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
     if method != "exl3" {
         return Err(config("quant_method", method, "not an EXL3 checkpoint"));
     }
-    let bits = object.get("bits").unwrap_or(&Value::Null);
-    if !bits.as_f64().is_some_and(|bits| bits.is_finite() && (1.0..=8.0).contains(&bits)) {
-        return Err(config("bits", bits, "EXL3 bits must be a number in 1..=8"));
-    }
+    declared_exl3_rate(object)?;
     for (key, value) in object {
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
@@ -980,6 +1030,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
             "per_module_metadata" => matches!(value.as_str(), Some("quantize_config.json:tensor_storage" | "quantize_config.k6.json:tensor_storage" | "quantize_config.k8.json:tensor_storage")),
             "pack_dtype" => value == "int32",
             "head_bits" => value.as_f64().is_some_and(|bits| bits > 0.0),
+            "original_quantization_config" => value.is_object(),
             "tensor_storage" => false,
             _ => true,
         };
@@ -987,6 +1038,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
             let reason = match key.as_str() {
                 "codebook" => "this build runs the MCG, MUL1 or FITQ codebook",
                 "tensor_storage" => "an inline storage map belongs in quantize_config.json",
+                "original_quantization_config" => "original_quantization_config must be an object",
                 FITQ_FORMAT_KEY => "this build reads format 2 of codebook fitq (absent: 1.0)",
                 _ => "unsupported EXL3 storage contract",
             };
@@ -1313,14 +1365,13 @@ mod tests {
         let error = parse_storage_metadata(std::path::Path::new("quantize_config.json"),
             &serde_json::to_vec(&serde_json::json!({"tensor_storage": {stem: t2_entry}})).unwrap(), Some(&t2)).unwrap_err();
         assert!(format!("{error:#}").contains("bits_per_weight 2.5"), "{error:#}");
-        // A 40-int16 tile is FITQ's alone: MCG and MUL1 refuse it as a width.
-        for marker in ["mcg", "mul1"] {
-            let mut other = projection(stem, 256, 512, FITQ_T2P5, &[]);
-            other[3].name = format!("{stem}.{marker}");
-            let error = derive_storage_map(&other).unwrap_err();
-            assert!(matches!(&error, Exl3StorageError::Malformed { tensor, .. } if tensor == &format!("{stem}.trellis")), "{error}");
-            assert!(error.to_string().contains("last dim 40"), "{error}");
-        }
+        // A 40-int16 tile is accepted for FITQ t2p5 and ExLlamaV3 half-rate MUL1 K=2.5,
+        // and refused for MCG.
+        let mut mcg_40 = projection(stem, 256, 512, FITQ_T2P5, &[]);
+        mcg_40[3].name = format!("{stem}.mcg");
+        let error = derive_storage_map(&mcg_40).unwrap_err();
+        assert!(matches!(&error, Exl3StorageError::Malformed { tensor, .. } if tensor == &format!("{stem}.trellis")), "{error}");
+        assert!(error.to_string().contains("last dim 40"), "{error}");
         // A short tile (byte length for another width) fails closed.
         let mut short = fitq_projection(stem, 256, 512, FITQ_T2P5);
         short[0].byte_length -= 2;

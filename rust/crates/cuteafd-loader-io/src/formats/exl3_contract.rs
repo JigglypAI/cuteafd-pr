@@ -1,6 +1,6 @@
 //! Optional EXL3 publication metadata cross-checks. Tensor headers own storage;
 //! declared core, vocabulary and MTP widths only verify that derived inventory.
-use super::exl3_storage::{check_quantization_config, Exl3StorageMap};
+use super::exl3_storage::{check_quantization_config, declared_exl3_rate, Exl3StorageMap};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -32,8 +32,13 @@ pub fn check_native_quantization_config(quant: &Value) -> Result<()> {
 }
 
 fn head(name: &str) -> bool {
-    // Mistral consolidated checkpoints name the vocabulary head `output`.
-    name == "lm_head" || name.ends_with(".lm_head") || name == "output"
+    // Mistral consolidated checkpoints name the vocabulary head `output`;
+    // DeepSeek V4.1 native checkpoints name it `head`.
+    name == "lm_head"
+        || name.ends_with(".lm_head")
+        || name == "head"
+        || name.ends_with(".head")
+        || name == "output"
 }
 
 pub fn routed(name: &str) -> bool {
@@ -59,12 +64,12 @@ fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {
 }
 
 /// A routed-expert width (`expert_bits`, `expert_bits_by_layer`) as its width key: an
-/// integer K, or 2.5 (FITQ t2p5, key [`FITQ_T2P5`](super::exl3_storage::FITQ_T2P5)) in a
-/// `fitq` publication only.
-fn routed_bits(key: &str, value: &Value, fitq: bool) -> Result<usize> {
-    use super::exl3_storage::{declares_bits, FITQ_T2P5};
-    if fitq && declares_bits(value, FITQ_T2P5) {
-        return Ok(FITQ_T2P5);
+/// integer K, or 2.5 (width key [`EXL3_K2P5`](super::exl3_storage::EXL3_K2P5)) in a
+/// `fitq` or `mul1` publication only.
+fn routed_bits(key: &str, value: &Value, allows_k2p5: bool) -> Result<usize> {
+    use super::exl3_storage::{declares_bits, EXL3_K2P5};
+    if allows_k2p5 && declares_bits(value, EXL3_K2P5) {
+        return Ok(EXL3_K2P5);
     }
     bits(key, value, 8)
 }
@@ -112,13 +117,13 @@ fn check_header_widths_with_role(
     }
     // Routed experts: `expert_bits_by_layer` overrides `expert_bits` per target layer.
     if quant.get("expert_bits").is_some() || quant.get("expert_bits_by_layer").is_some() {
-        let fitq = quant.get("codebook").and_then(Value::as_str) == Some("fitq");
-        let base = quant.get("expert_bits").map(|v| routed_bits("expert_bits", v, fitq)).transpose()?;
+        let allows_k2p5 = matches!(quant.get("codebook").and_then(Value::as_str), Some("fitq" | "mul1"));
+        let base = quant.get("expert_bits").map(|v| routed_bits("expert_bits", v, allows_k2p5)).transpose()?;
         let by_layer = match quant.get("expert_bits_by_layer") {
             None => BTreeMap::new(),
             Some(map) => map.as_object().context("EXL3 expert_bits_by_layer must be an object")?.iter()
                 .map(|(layer, v)| Ok((layer.parse::<usize>().with_context(||
-                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?, routed_bits("expert_bits_by_layer", v, fitq)?)))
+                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?, routed_bits("expert_bits_by_layer", v, allows_k2p5)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?,
         };
         for (name, module) in derived.iter().filter(|(name, _)| routed(name) && !mtp(name, backbone_layers)) {
@@ -268,14 +273,18 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    // Base bits is the routed-expert width. MCG/MUL1 routed decoders cover K2..K5;
-    // FITQ routed experts are its SyAv t2/t2p5/t3 and split t4/t6 codes (the plain8 code
-    // is core-only). 2.5 (t2p5, #631) is the only non-integer width, and FITQ's only.
+    // Base bits is the routed-expert width. MCG routed decoders cover integer K2..K5;
+    // MUL1 routed decoders cover K2..K5 plus half-rate 2.5; FITQ routed experts are its
+    // SyAv t2/t2p5/t3 and split t4/t6 codes (the plain8 code is core-only).
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
         ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v))
             || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::FITQ_T2P5),
             "EXL3 FITQ base bits must be 2, 2.5, 3, 4 or 6 (the routed t2/t2p5/t3/t4/t6 codes), not {}", manifest["bits"]);
+    } else if manifest["codebook"] == "mul1" {
+        ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v))
+            || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5),
+            "EXL3 MUL1 base bits must be an integer in 2..5 or 2.5");
     } else {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v)),
             "EXL3 base bits must be an integer in 2..5");
@@ -367,9 +376,23 @@ fn check_gptqmodel_manifest_with_role(
 pub fn check_exllamav3_manifest(compact: &Value, manifest: &Value) -> Result<()> {
     let manifest = manifest.as_object().context("EXL3 storage map must be an object")?;
     let compact_object = compact.as_object().context("missing compact EXL3 config")?;
+    // ExLlamaV3 v1.7.1 writes `"avg_bits"` in `config.json` and `"bits"` in
+    // `quantization_config.json`; normalize those two rate keys while failing closed
+    // whenever their numeric rates disagree or either side is malformed.
+    let compact_rate = declared_exl3_rate(compact_object)?;
+    let manifest_rate = declared_exl3_rate(manifest).context("EXL3 storage map bits")?;
+    ensure!(
+        compact_rate == manifest_rate,
+        "compact/full EXL3 metadata disagree at bits ({compact_rate} vs {manifest_rate})"
+    );
     for key in compact_object.keys().chain(manifest.keys()) {
-        ensure!(key == "tensor_storage" || manifest.get(key) == compact_object.get(key),
-            "compact/full EXL3 metadata disagree at {key}");
+        if matches!(key.as_str(), "tensor_storage" | "bits" | "avg_bits") {
+            continue;
+        }
+        ensure!(
+            manifest.get(key) == compact_object.get(key),
+            "compact/full EXL3 metadata disagree at {key}"
+        );
     }
     ensure!(!compact_object.contains_key("tensor_storage"), "config.json carries an inline tensor_storage");
     check_quantization_config(compact)?;
@@ -534,13 +557,16 @@ mod tests {
             expert["expert_bits"] = declared.clone();
             check_gptqmodel_manifest(&compact, &expert, &storage, 1).unwrap();
             assert_eq!(bits_per_weight(routed), declared.as_f64().unwrap());
-            // The cap is per codebook: MCG/MUL1 stay integer K2..K5; FITQ has no other routed code.
+            // The cap is per codebook: MCG stays integer K2..K5; MUL1 adds half-rate 2.5
+            // (still rejecting K6); FITQ has t2/t2p5/t3/t4/t6.
             for codebook in ["mcg", "mul1"] {
                 let mut other = manifest.clone();
                 other["codebook"] = codebook.into();
-                if routed == 6 || routed == FITQ_T2P5 {
+                if routed == 6 || (codebook == "mcg" && routed == FITQ_T2P5) {
                     let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
                     assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
+                } else if codebook == "mul1" && routed == FITQ_T2P5 {
+                    check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap();
                 }
             }
         }
