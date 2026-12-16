@@ -335,9 +335,10 @@ struct Core<'a> {
 pub struct LingExecution<'a> {
     /// Declared first: executables are destroyed before the operands they captured.
     graphs: Option<JoinedGraphs<'a>>,
+    /// Before `core`: RTX experts that failed to record their completion drain its rank streams on Drop.
+    experts: RoutedExperts<'a>,
     core: Core<'a>,
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
-    experts: RoutedExperts<'a>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
     unit_rows: Vec<Option<UnitRows>>,
@@ -1311,6 +1312,14 @@ mod tests {
         assert!(at("self.drain()") < at("clear_drained()") && at("clear_drained()") < at("finish_terminal(true)"));
         let shutdown = source.split("    fn shutdown(&mut self)").nth(1).unwrap().split("\n    fn ").next().unwrap();
         assert!(shutdown.contains("self.terminal.retire()") && shutdown.contains("self.terminal.finish(result)"));
+    }
+
+    #[test]
+    fn experts_drop_before_the_rank_streams() {
+        // An execution needs weights and kernels the CPU fixture has not: read its drop order.
+        let fields = include_str!("execution.rs").split("pub struct LingExecution<").nth(1).unwrap().split("\n}").next().unwrap();
+        let at = |field: &str| fields.find(field).unwrap_or_else(|| panic!("{field} in {fields}"));
+        assert!(at("\n    graphs: ") < at("\n    experts: ") && at("\n    experts: ") < at("\n    core: "));
     }
 
     #[test]

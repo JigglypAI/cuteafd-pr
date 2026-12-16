@@ -130,7 +130,7 @@ impl<E: CompletionEvent> RankCompletion<E> {
         }
     }
     /// As after a launch on `stream` whose completion record failed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn fail_record_for_test(&mut self, stream: *mut c_void) {
         self.failed_record_stream = Some(stream as usize);
     }

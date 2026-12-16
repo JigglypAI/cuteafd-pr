@@ -30,7 +30,7 @@ use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
-use crate::shared::experts::rtx::exl3::Exl3Tp2;
+use crate::shared::experts::rtx::exl3::{Exl3Lane, Exl3Tp2};
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
 use crate::shared::experts::staging::RouteStaging;
 use crate::shared::launch_grid::Fp8QuantizeGrid;
@@ -877,7 +877,8 @@ struct RankRuntime<'a> {
     bf16_add: Bf16Add<'a>,
     f32_add: F32Add<'a>,
     quantize_grid: Fp8QuantizeGrid,
-    onboarded_experts: RefCell<Option<Exl3Tp2<'a>>>,
+    /// The lane keeps `stream` for these experts, which drop after the rank's own handles.
+    onboarded_experts: RefCell<Option<Exl3Lane<'a>>>,
     /// A BMS launch's writer and seal on this rank (RFC #402).
     bms: Option<Rc<BmsRank<'a>>>,
     /// The `*_live` twins bucketed sections launch (#648); empty unless buckets resolved active,
@@ -887,6 +888,13 @@ struct RankRuntime<'a> {
     narrow: Option<F32Bf16Narrow<'a>>,
     /// Live pitched row copy of the bucketed native `kv_a` (bound only when buckets are active).
     row_copy: Option<DeviceRowCopy<'a>>,
+}
+
+impl Drop for RankRuntime<'_> {
+    fn drop(&mut self) {
+        // The stream may outlive this rank's storage: drain before any of it is released.
+        self.stream.drain_or_abort("Hy4 rank");
+    }
 }
 
 impl<'a> RankRuntime<'a> {
@@ -2307,6 +2315,7 @@ impl<'a> Hy4Engine<'a> {
             let bf16_add = device.run(|| device.library.bf16_add())?;
             let f32_add = device.run(|| device.library.f32_add())?;
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
+            let onboarded = onboarded_experts[rank].take().map(|experts| Exl3Lane::new(experts, &stream));
             ranks.push(RankRuntime {
                 graphs: Hy4Graphs::new(),
                 device,
@@ -2322,7 +2331,7 @@ impl<'a> Hy4Engine<'a> {
                 bf16_add,
                 f32_add,
                 quantize_grid,
-                onboarded_experts: RefCell::new(onboarded_experts[rank].take()),
+                onboarded_experts: RefCell::new(onboarded),
                 bms: None,
                 live: LivePrograms::default(),
                 narrow: None,
@@ -6533,6 +6542,21 @@ fn build_hy4_spark_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn onboarded_experts_outlive_a_failed_completion_record() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::experts::rtx::exl3::assert_drains_before_stream_destruction;
+        // A rank needs programs and weights the CPU fixture has not. This drops its experts after
+        // its stream handles, as the rank's field order does on one RTX.
+        let _: for<'r, 'a> fn(&'r RankRuntime<'a>) -> &'r RefCell<Option<Exl3Lane<'a>>> = |rank| &rank.onboarded_experts;
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let experts = Exl3Lane::new(Exl3Tp2::failed_record_for_test(device, stream.raw)?, &stream);
+        assert_drains_before_stream_destruction(&fixture, (stream, experts))
+    }
+
     #[test]
     fn hy4_graph_boundary_uses_event_cycles_without_host_drain() {
         let source = include_str!("execution.rs")
