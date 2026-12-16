@@ -985,18 +985,22 @@ pub(super) fn with_runtime<T>(
     ))?;
     let onboarded = admitted.placement.onboard_layers;
     let active_sparks = admitted.spark.spark_ranks;
-    for warning in (cuteafd_loader_ergo::plan::families::ergo::measured::ServingCell {
-        config: &checkpoint.config,
-        core: checkpoint.core_view(),
-        rtx: gpus,
-        sparks: active_sparks,
-        drafted: req.draft.is_some(),
-        kv,
-        prefill_replies: policy.prefill,
-    })
-    .unmeasured()
-    {
-        warning.emit();
+    // The reserve census measures graphs; only a served layout reports what is unmeasured.
+    if !req.graph_reserve_census {
+        use cuteafd_loader_ergo::plan::families::ergo::measured::{ExpertMath, ServingCell};
+        let cell = ServingCell {
+            config: &checkpoint.config,
+            core: checkpoint.core_view(),
+            rtx: gpus,
+            sparks: active_sparks,
+            drafted: req.draft.is_some(),
+            kv,
+            replies: policy,
+            experts: ExpertMath::selected(native, active_sparks),
+        };
+        for warning in cell.unmeasured() {
+            warning.emit();
+        }
     }
     ensure!(
         onboarded <= cfg.routed_layers()

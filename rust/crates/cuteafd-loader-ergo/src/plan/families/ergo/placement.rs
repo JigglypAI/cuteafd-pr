@@ -666,7 +666,8 @@ pub(super) fn layout(
                 sparks: active_sparks,
                 drafted,
                 kv: opts.ergo_kv,
-                prefill_replies: partial_policy.prefill,
+                replies: partial_policy,
+                experts: super::measured::ExpertMath::selected(native, active_sparks),
             };
             for warning in cell.unmeasured() {
                 // The note reaches a plan's output; `plan` logs the warning only with RUST_LOG set.

@@ -15,10 +15,10 @@ Amazon Ergo (`ergo`) runs from two checkpoints:
   [MC checkpoints](../mc-checkpoints.md#reply-reference-sidecar)), computed
   once from `Amazon-FMR/Ergo-bf16`. The vendor MXFP4 release has none.
 
-Release images serve both through `./run.sh` on one or two RTX with six Sparks, at every core view. Other Spark
-counts fit some layouts, but a release image carries the EXL3 package for six Sparks only; the rest need a
-`./wip.sh` build. A layout without Sparks is planned for size only and does not launch. Where a result is missing for a
-layout, the launch prints an `[UNQUALIFIED_WORK]` line that names it
+Release images serve both through `./run.sh` on one or two RTX, at every core view, wherever the layout fits: MXFP4 on
+four or six Sparks, EXL3 on one, two, four, six, seven or eight. Only the `grouped` EXL3 backend needs six Sparks; the
+other counts use `rank`, whose programs are in the same image. A layout without Sparks is planned for size only and does
+not launch. Where a result is missing for a layout, the launch prints an `[UNQUALIFIED_WORK]` line that names it
 ([What has been measured](#what-has-been-measured)).
 
 ## Architecture
@@ -200,16 +200,24 @@ EXL3-K4-MC.
 
 ## What has been measured
 
-All on six Sparks.
+All on six Sparks, with `bf16` decode replies and `fp8` rows sent to the experts. MXFP4 ran with
+`ERGO_EXPERT_ACTIVATIONS=a8` and EXL3 with `ERGO_SPARK_EXL3=grouped`, except where the table names another value.
 
 | Settings | Fidelity | Drafts equal plain decoding (ten prompts) | Prefix cache |
 |---|---|---|---|
 | Today's defaults: `i8` KV; prefill replies `i8` on MXFP4, `i6` with `mean` on EXL3 | MXFP4 and `k6-compact` on 1 and 2 RTX | the same layouts | MXFP4 on 1 and 2 RTX; `k6-compact` on 1 RTX |
 | `fp8` KV, EXL3 `i6` with `mean` prefill replies | `k8-compact` and `k6-compact` on 1 RTX | not measured | not measured |
 | `fp8` KV, `i8` prefill replies | MXFP4 and `k8-compact` on 1 and 2 RTX; the other core views on 2 RTX | the same layouts | the same layouts, except `original` |
+| `fp8` KV, `bf16` prefill replies | MXFP4 and `k8-compact` on 1 RTX | not measured | `k8-compact` on 1 RTX |
+| `fp8` KV, `bf16` prefill replies, `a4` | MXFP4 on 1 RTX | the same layout | the same layout |
+| `fp8` KV, `i8` or `bf16` prefill replies, `rank` | `k8-compact` on 1 and 2 RTX | the same layouts | `k8-compact` on 2 RTX |
 
-MXFP4 and `k8-compact` on 1 RTX are also measured with `fp8` KV and `bf16` prefill replies. Everything else lacks at
-least one of the three and runs with a warning. Prefill speed is measured up to 64K tokens.
+Everything else lacks at least one of the three and runs with a warning. That includes every other decode reply format
+and `ERGO_EXPERT_INPUT=bf16`. Prefill speed is measured up to 64K tokens.
+
+The warnings do not look at the drafter's own settings. Every result with a drafter used `DRAFT_KV_CACHE=fp8`, and those
+from 2026-12-12 on also the FP8 drafter body. `DRAFT_KV_CACHE=bf16` or `i8` and `SPECULATOR_FP8=off` are not measured at
+today's defaults.
 
 The results for today's defaults are from 2026-12-16. Two checks cover the prefix cache. The first compares restored
 rows with the saved ones byte for byte, and it ran on all four layouts. It passes on three. For `k6-compact` on 2

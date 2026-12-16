@@ -837,8 +837,8 @@ Per-slot state is charged for all 64 decode slots, not the default concurrency.
 Amazon Ergo (`ergo`; see [Ergo](models/ergo.md)) supports native MXFP4
 (`Amazon-FMR/Ergo`) and EXL3 K4 MUL1 MC (`wrldsuksgo2mars/Ergo-EXL3-K4-MC`)
 checkpoints with matching AOT exports (`CUTEAFD_ENABLE_ERGO_AOT=ON`,
-`CUTEAFD_WIP_ERGO_AOT=ON` for WIP builds; release images carry them, with the
-EXL3 package for six Sparks). Coordinator exports
+`CUTEAFD_WIP_ERGO_AOT=ON` for WIP builds; release images carry them; the
+`grouped` EXL3 package is for six Sparks). Coordinator exports
 carry `ergo_attention`, `ergo_mxfp4`, `ergo_exl3`, `ergo_tp` and
 `dense_trellis_k6`; Spark exports carry `ergo_mxfp4` and `ergo_exl3`.
 `./run.sh` launches a layout that fits with native Spark expert
@@ -878,9 +878,9 @@ independently accept `bf16` or `fp8` (`i4` is refused; chosen from the #521
 Standard-v2 paired comparison in [Ergo](models/ergo.md) where `i8` beat `fp8`
 by −0.0050 decode KL and −0.0158 prefill KL / +0.84 pp prefill top-1 with
 −1.2% `dspark` pool and −1.6% 8K prefill; `i8` improves decode without bringing
-it inside the absolute 0.05 KL / 96% confident top-1 bars, and the default
-flip also applies to the unmeasured vendor MXFP4 checkpoint and 2 RTX
-topologies). `ATTENTION_PLACEMENT`
+it inside the absolute 0.05 KL / 96% confident top-1 bars. That comparison ran
+on EXL3 with 1 RTX; MXFP4 and 2 RTX were measured with `i8` later, see
+[What has been measured](models/ergo.md#what-has-been-measured)). `ATTENTION_PLACEMENT`
 accepts `auto` or `heads` (`context` and `layers` are refused). `EMBEDDING`
 defaults to automatic GPU/host admission when unset and accepts explicit `gpu`
 or `host`. `DECODE_ROWS` accepts `auto` (64) or a positive integer up to 128
