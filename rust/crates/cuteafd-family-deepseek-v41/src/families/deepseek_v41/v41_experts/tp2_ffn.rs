@@ -3,6 +3,7 @@ use crate::families::deepseek_v41::v41_backbone_shared::tp2::{
     Wave as SharedWave, Weights as SharedWeights,
 };
 use crate::shared::experts::rtx::{
+    exl3::Exl3Tp2,
     native::NativeTp2,
     pair::{OwnerInputs, OwnerPair, OwnerPolicy, OwnerWeights},
 };
@@ -51,6 +52,26 @@ pub fn load_routed_weights<'a>(
         output,
     )?
     .map(OwnerWeights::Native))
+}
+
+/// [`load_routed_weights`] for an EXL3 checkpoint's halves, run by `package`.
+pub fn load_exl3_routed_weights<'a>(
+    devices: [Device<'a>; 2],
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    package: &std::path::Path,
+    layers: usize,
+    capacity: u32,
+    budgets: [usize; 2],
+) -> Result<[OwnerWeights<'a>; 2]> {
+    let OwnerPolicy::Exl3 { selection, .. } = OwnerPolicy::exl3(package) else { unreachable!() };
+    let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+    let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::A16;
+    let workspace = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize, capacity as usize,
+        cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection, Exl3Tp2::input_format_for(geometry), prefill)?;
+    let budgets = [budgets[0].checked_add(workspace).context("TP2 EXL3 load budget overflow")?,
+        budgets[1].checked_add(workspace).context("TP2 EXL3 load budget overflow")?];
+    Ok(Exl3Tp2::load_pair_weights(devices, catalog, geometry, [package; 2], (0..layers).collect(),
+        capacity as usize, budgets, selection, prefill)?.map(OwnerWeights::Exl3))
 }
 
 /// [`load_routed_weights`] over native halves a push group delivered.
@@ -123,10 +144,14 @@ pub struct Storage<'a> {
 }
 impl<'a> Storage<'a> {
     pub fn storage_bytes(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32, nvfp4: bool) -> Result<usize> {
+        Self::storage_bytes_for(library, rows, unit, OwnerPolicy::native(library, nvfp4)?)
+    }
+    /// [`Self::storage_bytes`] of the routed halves `policy` loads ([`OwnerPolicy::exl3`] for EXL3).
+    pub fn storage_bytes_for(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
+        policy: OwnerPolicy<'_>) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid TP2 FFN storage geometry");
-        Ok(OwnerPair::device_bytes_for(library, unit, cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
-                OwnerPolicy::native(library, nvfp4)?)?
+        Ok(OwnerPair::device_bytes_for(library, unit, cuteafd_core::ExpertGeometry::DEEPSEEK_V41, policy)?
             + crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit)?
             + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
     }

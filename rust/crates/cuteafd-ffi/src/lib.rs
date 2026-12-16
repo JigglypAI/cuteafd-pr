@@ -2571,6 +2571,10 @@ impl NativeLibrary {
     /// Startup provenance hashes this file; it is never an admission input.
     pub fn loaded_path(&self) -> &Path { &self.loaded_path }
 
+    /// The directory of the requested library, where its packages (`exl3/<package>`) are
+    /// installed; the host-ISA variant in [`Self::loaded_path`] may sit below it.
+    pub fn artifact_root(&self) -> &Path { &self.artifact_root }
+
     /// Path of the standalone `libcuteafd_kernels.so` handle pinned by this library, if loaded.
     #[cfg(test)]
     pub(crate) fn kernels_path(&self) -> Option<std::path::PathBuf> {
