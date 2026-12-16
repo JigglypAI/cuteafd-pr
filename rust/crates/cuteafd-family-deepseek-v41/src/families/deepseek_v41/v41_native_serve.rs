@@ -10,6 +10,10 @@ pub mod scores;
 use scores::RetainedScores;
 pub mod prefix;
 pub mod admission;
+#[cfg(test)]
+mod exl3_reference_tests;
+#[cfg(test)]
+mod exl3_start_tests;
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;
@@ -497,6 +501,29 @@ fn ensure_inactive_spark_engram_admission_with(
     }
 }
 
+/// The checkpoint a launch serves, with the Engram source of an EXL3 one. The quant's own projections are not
+/// loaded, so the source's must hold the same values.
+fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
+    anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
+        exl3::SPARK_ENGRAM_UNSUPPORTED);
+    if let Some(source) = engram_source(&catalog) {
+        exl3::check_engram_projections(catalog.selected_view().context("V4.1 EXL3 catalog has no view")?)?;
+        tracing::info!(checkpoint = %args.snapshot.display(), engram_source = source.label(), "V4.1 Engram tables come from a second checkpoint");
+        cuteafd_bench::context::set_resolved("engram-source", &source.label());
+    }
+    if let Some(warning) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::unmeasured_exl3_graphs(
+        &catalog, args.rtx_gpus as usize, args.decode_graphs) { warning.emit(); }
+    Ok(catalog)
+}
+
+/// The second checkpoint `catalog`'s Engram tables come from.
+fn engram_source(catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Option<&cuteafd_loader_placement::plan::checkpoint::Companion> {
+    catalog.selected_view().and_then(|view| view.companion())
+}
+
 /// The Engram pipeline both V4.1 layouts serve: host staging for
 /// the prefill units and the decode lanes (admitted against host
 /// memory), the admitted scale or whole-table preload (or wired Spark
@@ -604,8 +631,7 @@ fn worker(
     let decode_rows = args.resolved_decode_rows();
     super::graph_policy::set_prefill_rows(args.prefill_batch_tokens)?;
     super::graph_policy::set_decode_rows(decode_rows)?;
-    let mut catalog = cuteafd_loader_placement::read_official_v41_catalog(&args.snapshot,
-    )?;
+    let mut catalog = open_catalog(&args)?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
     cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41",
         if args.dspark { "dspark" } else { "off" }))?;
@@ -619,7 +645,7 @@ fn worker(
     let slots = admitted.waves;
     admission::startup_phase(&lib, "v41/before native preload", device_total)?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib, &[lib.cuda_get_device()?], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-        admission::preload(&lib, capacity, 1, catalog.nvfp4().is_some())?;
+        admission::preload(&lib, capacity, 1, crate::families::deepseek_v41::v41_experts::ExpertFormat::of(&catalog))?;
         // This measured window loads every runtime-registered native module
         // (#1554, #1600), so first-use module growth in a decode lane, a
         // prefill slot or the drafter is never an untracked post-baseline
@@ -651,22 +677,23 @@ fn worker(
     use crate::shared::experts::rtx::{dense, push::PushPolicy};
     let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
     push_policy.plan(|| {
-        use crate::families::deepseek_v41::v41_tensors::{fp8_head, Fp8Head};
-        ensure!(fp8_head() != Fp8Head::Draft,
+        use crate::families::deepseek_v41::v41_tensors::{head_mode, Fp8Head};
+        ensure!(head_mode(&catalog) != Fp8Head::Draft,
             "V4.1 required push does not support Draft vocabulary mode");
         Ok(())
     })?;
     let embedding = admission::embedding_placement(args.embedding_placement, device_total);
+    let head = super::v41_tensors::head_mode(&catalog);
     let target_arenas = super::weight_layout::TargetArenas::new(&lib,
         super::weight_layout::target_layout(&catalog, None,
-            embedding == crate::shared::memory::EmbedPlacement::Gpu,
-            super::v41_tensors::fp8_head(), false, false)?)?;
+            embedding == crate::shared::memory::EmbedPlacement::Gpu, head, false, false)?, head)?;
     let arena = Some(target_arenas.get(lib.cuda_get_device()?)?);
     let programs = super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let recorder = dense::Recorder::start(push_policy == PushPolicy::Required)?;
     let weights = BackboneLaneWeights::load_in_with_programs(
         &lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas), programs.as_ref(),
     )?;
+    weights.check_expert_rows(crate::families::deepseek_v41::v41_experts::ExpertFormat::of(&catalog))?;
     let producers = CacheProducerWeights::load_in_with_programs(
         &lib, &catalog, 16 << 20, None, Some(&target_arenas), programs.as_ref(),
     )?;
@@ -778,7 +805,7 @@ fn worker(
         .map(|_| slot_passes[0].new_prompt_storage(&lib)).collect::<Result<Vec<_>>>())?;
     // Plan == runtime (WP6): the slot set and decode lanes are exactly the
     // planner's charges, nothing retained beyond them.
-    admission::verify_target_charges(&lib, &args.native_lib, &[lib.cuda_get_device()?], decode_rows, lanes, reserve as u64,
+    admission::verify_target_charges(&lib, &catalog, &args.native_lib, &[lib.cuda_get_device()?], decode_rows, lanes, reserve as u64,
         capacity, slots, args.concurrency)?;
     admission::startup_phase(&lib, "v41/workspace:prefill-slots", device_total)?;
     let protocol_v2_timing = protocol_v2_timing();
@@ -816,7 +843,7 @@ fn worker(
     }
     let recorder = dense::Recorder::start(records.is_some())?;
     let draft_weights = if args.dspark {
-        Some(crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_width(
+        Some(crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_programs(
             &lib,
             &catalog,
             capacity,
@@ -825,6 +852,7 @@ fn worker(
             32 * 1024 * 1024 * 1024,
             16 * 1024 * 1024,
             cuteafd_core::MAX_DSPARK_PROPOSALS,
+            programs.as_ref(),
         )?)
     } else {
         None
@@ -852,7 +880,7 @@ fn worker(
     let snapshot_slots = pool.prefix_mark_slots;
     let prefix_arenas = prefix::Arenas::new(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-        draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?;
+        draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?.with_engram_source(engram_source(&catalog));
     let snapshot_bytes = prefix::Arenas::device_bytes(snapshot_slots, draft.is_some())?;
     tracing::info!(snapshot_slots, snapshot_bytes, "snapshot arenas reserved before serving");
     admission::startup_phase(&lib, "v41/prefix-snapshots", device_total)?;
@@ -872,14 +900,23 @@ fn worker(
     let local_layers = pool.placement.onboard_layers;
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, local::LocalExpertWave};
-    let budgets = (0..local_layers).map(|layer| ExpertWeights::plan(&lib, &catalog,
-        ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
+    // Routed EXL3 experts run their own package and always load through the mount (#887).
+    let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
+        lib.artifact_root(), &catalog, 1)).transpose()?;
+    let budgets = (0..local_layers).map(|layer| {
+        let layer = ExpertLayer::BackboneFull { layer };
+        if exl3.is_some() { crate::shared::experts::exl3::Exl3Weights::plan(&catalog, layer) }
+            else { ExpertWeights::plan(&lib, &catalog, layer) }
+    }).collect::<Result<Vec<_>>>()?;
     let selected = budgets.iter().enumerate().map(|(layer, budget)|
         (ExpertLayer::BackboneFull { layer }, budget.resident_bytes)).collect::<Vec<_>>();
     let resident_bytes = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 local expert resident bytes overflow")?;
     let decode_expert_capacity = decode_expert_capacity(decode_rows)?;
-    let lane_bytes = |rows: u32| LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some());
+    let lane_bytes = |rows: u32| match &exl3 {
+        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows),
+        None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
+    };
     let (per_slot, per_decode) = if local_layers > 0 { (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?) }
         else { (0, 0) };
     let admitted_experts = pool.placement.expert_ranges[0];
@@ -887,6 +924,8 @@ fn worker(
         per_slot * slots + per_decode * usize::from(lanes) + budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0)
     } else { 0 };
     ensure!(expected as u64 <= admitted_experts.peak_bytes, "runtime local owners exceed shared admission");
+    // The coordinator's push group carries native experts only.
+    let (push_selected, push_resident) = if exl3.is_some() { (&[][..], 0) } else { (&selected[..], resident_bytes) };
     let spark_plan = admission::plan_sparks(
         &args,
         &catalog,
@@ -904,7 +943,7 @@ fn worker(
         );
         coordinator_push::plan_whole(&args.snapshot, &catalog,
             crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-            records.as_ref().context("V4.1 required dense push records")?, &selected, expert_world)
+            records.as_ref().context("V4.1 required dense push records")?, push_selected, expert_world)
     })?;
     let (coordinator, ranks) = match coordinator {
         Some((planned, ranks)) => (Some(planned), ranks),
@@ -913,7 +952,7 @@ fn worker(
     let mut spark_admission = spark_plan.map(|plan| plan.start_with(&args.peers, ranks)).transpose()?;
     let mut pushed = coordinator.map(|planned| planned.receive(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-        &catalog, &selected, resident_bytes)).transpose()?;
+        &catalog, push_selected, push_resident)).transpose()?;
     vocabulary.finish_push()?;
     // Owners serve only after the whole group (vision weights included) committed.
     vision_push.commit()?;
@@ -927,7 +966,21 @@ fn worker(
     if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
         let local_started = Instant::now();
         tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
-        if local_layers > 0 {
+        if let Some(package) = exl3.as_ref().filter(|_| local_layers > 0) {
+            let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
+            let weights_budget = usize::try_from(admitted_experts.peak_bytes)?
+                .checked_sub(per_slot * slots + per_decode * usize::from(lanes))
+                .context("local EXL3 lanes exceed their admission")?;
+            let weights = LocalExpertWave::load_exl3_weights(device, &catalog, package, local_layers, aot_capacity,
+                weights_budget)?;
+            for (_, transport) in &mut prefill_slots.slots {
+                transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot, None)?)?;
+            }
+            for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
+                transport.install_local(LocalExpertWave::new_exl3(&weights, package, decode_expert_capacity, per_decode,
+                    None)?)?;
+            }
+        } else if local_layers > 0 {
             let loaded = match pushed.take() {
                 Some(weights) => weights,
                 None => {
@@ -1089,7 +1142,7 @@ fn worker(
     if draft.is_some() {
         crate::shared::draft::report::publish(drafter_report(0, &[inventory.gpus[0].device], &pool.solved)?);
     }
-    admission::publish_provenance(&args, &inventory, &pool)?;
+    admission::publish_provenance(&args, &catalog, &inventory, &pool)?;
     admission::log_runtime_base(&lib, &pool)?;
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");

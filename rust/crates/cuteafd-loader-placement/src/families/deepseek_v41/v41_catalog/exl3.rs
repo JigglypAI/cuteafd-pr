@@ -82,6 +82,82 @@ pub fn with_engram_source(view: CheckpointView, explicit: Option<&Path>) -> Resu
     view.with_companion(companion, |name| engram_tensor(&layers, name, "wkv."))
 }
 
+/// One stored tensor, read by position.
+struct Stored { file: File, offset: u64, meta: SafetensorsTensorMetadata }
+impl Stored {
+    fn open(path: &Path, name: &str, dtype: DType) -> Result<Self> {
+        let meta = cuteafd_loader_io::read_safetensors_metadata(path)?.into_iter().find(|meta| meta.name == name)
+            .with_context(|| format!("{} lacks {name}", path.display()))?;
+        let width = if dtype == DType::F16 { 2 } else { 1 };
+        let bytes = meta.shape.iter().try_fold(width, |bytes: usize, &side| bytes.checked_mul(side));
+        ensure!(meta.dtype == dtype && meta.shape.len() == 2 && bytes == Some(meta.byte_length as usize),
+            "{name} in {} is {:?} {:?} in {} bytes", path.display(), meta.dtype, meta.shape, meta.byte_length);
+        Ok(Self { file: File::open(path)?, offset: meta.byte_offset, meta })
+    }
+    fn read(&self, start: usize, bytes: usize) -> Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let mut out = vec![0; bytes];
+        self.file.read_exact_at(&mut out, self.offset + start as u64).with_context(|| format!("reading {}", self.meta.name))?;
+        Ok(out)
+    }
+}
+
+/// E4M3 without infinities; its one NaN code per sign is refused.
+fn e4m3(code: u8) -> Option<f64> {
+    let (exponent, fraction) = (i32::from(code >> 3 & 15), f64::from(code & 7));
+    if code & 0x7f == 0x7f { return None; }
+    let magnitude = if exponent == 0 { fraction / 8.0 * 2f64.powi(-6) } else { (1.0 + fraction / 8.0) * 2f64.powi(exponent - 7) };
+    Some(if code & 0x80 == 0 { magnitude } else { -magnitude })
+}
+
+fn f16(bits: u16) -> Option<f64> {
+    let (exponent, fraction) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+    if exponent == 31 { return None; }
+    let magnitude = if exponent == 0 { fraction * 2f64.powi(-24) } else { (1.0 + fraction / 1024.0) * 2f64.powi(exponent - 15) };
+    Some(if bits & 0x8000 == 0 { magnitude } else { -magnitude })
+}
+
+/// Whether `stored` is `value` rounded to F16, subnormals flushed or not.
+fn rounds_to(value: f64, stored: f64) -> bool {
+    (value - stored).abs() <= (value.abs() * 2f64.powi(-11)).max(2f64.powi(-25))
+        || stored == 0.0 && value.abs() < 2f64.powi(-14)
+}
+
+/// The quantization stores its Engram projections in F16 and this build runs the source's FP8 ones: both must be
+/// the same matrix. Reads both, about 0.9 GB.
+pub fn check_engram_projections(view: &CheckpointView) -> Result<()> {
+    use rayon::prelude::*;
+    const BLOCK: usize = 32;
+    let Some(companion) = view.companion() else { return Ok(()) };
+    for (name, shard) in view.replaced() {
+        let scale = format!("{}.scale", name.strip_suffix(".weight").with_context(|| format!("{name} is not a projection"))?);
+        let source = |name: &str, dtype| Stored::open(Path::new(companion.tensors().get(name)
+            .with_context(|| format!("{} lacks {name}", companion.label()))?), name, dtype);
+        let (own, weight, scale) = (Stored::open(&view.snapshot().join(shard), name, DType::F16)?,
+            source(name, DType::F8E4M3)?, source(&scale, DType::F8E8M0)?);
+        let [rows, columns] = weight.meta.shape[..] else { unreachable!("opened as a matrix") };
+        ensure!(own.meta.shape == weight.meta.shape && rows % BLOCK == 0 && columns % BLOCK == 0
+            && scale.meta.shape == [rows / BLOCK, columns / BLOCK], "{name}: shapes {:?}, {:?} and {:?} differ from one projection",
+            own.meta.shape, weight.meta.shape, scale.meta.shape);
+        let blocks = columns / BLOCK;
+        (0..rows / BLOCK).into_par_iter().try_for_each(|block| -> Result<()> {
+            let own = own.read(block * BLOCK * columns * 2, BLOCK * columns * 2)?;
+            let weight = weight.read(block * BLOCK * columns, BLOCK * columns)?;
+            let scales = scale.read(block * blocks, blocks)?.into_iter().map(|code|
+                (code != 255).then(|| 2f64.powi(i32::from(code) - 127))).collect::<Vec<_>>();
+            for (index, (stored, &code)) in own.chunks_exact(2).zip(&weight).enumerate() {
+                let value = e4m3(code).zip(scales[index % columns / BLOCK]).map(|(value, scale)| value * scale);
+                let stored = f16(u16::from_le_bytes([stored[0], stored[1]]));
+                ensure!(value.zip(stored).is_some_and(|(value, stored)| rounds_to(value, stored)),
+                    "{TABLES}: {name}[{}, {}] is {stored:?} in {} but {value:?} in {}; this checkpoint was not quantized with that \
+                    source", block * BLOCK + index / columns, index % columns, view.snapshot().display(), companion.label());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn default_engram_snapshot(checkpoint: &Path) -> Result<PathBuf> {
     // A hub snapshot is HF_HOME/hub/models--ORG--NAME/snapshots/REVISION.
     let home = hub_source(checkpoint).and_then(|_| checkpoint.ancestors().nth(4)).map(Path::to_path_buf);
@@ -137,6 +213,31 @@ pub(super) fn open_spark_catalog(snapshot: &Path, role: &str) -> Result<Official
         .map(|tensor| V41Tensor { shard: tensor.shard, metadata: tensor.meta, placement: V41TensorPlacement::BackboneExl3 })
         .collect();
     Ok(catalog(view, config, tensors, manifest, BTreeMap::new()))
+}
+
+/// A role that reads only tensors an EXL3 checkpoint stores as the official one does, such as the vision tower:
+/// opens just their shards and needs no Engram source. A role that needs a quantized matrix is refused.
+pub(super) fn open_native_role(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool) -> Result<OfficialV41Catalog> {
+    let view = CheckpointView::select(snapshot, CoreView::Original)?;
+    let checkpoint = Checkpoint::open_view_for_spark_role(&view, role, |name| needed(official_name(name)))?;
+    ensure!(checkpoint.missing_shards.is_empty(), "{role} needs readable shards: {:?}", checkpoint.missing_shards);
+    let config = exl3_config(&checkpoint.config, None)?;
+    let mut expected = expected_tensors()?;
+    expected.retain(|name, _| needed(name));
+    let mut tensors = Vec::with_capacity(expected.len());
+    for CheckpointTensor { shard, meta } in &checkpoint.tensors {
+        let Some(spec) = expected.remove(official_name(&meta.name)) else { continue };
+        validate_tensor(meta, &stored_as(&spec, meta))?;
+        let metadata = SafetensorsTensorMetadata { name: official_name(&meta.name).to_owned(), ..meta.clone() };
+        tensors.push(V41Tensor { shard: shard.clone(), placement: v41_tensor_placement(&metadata.name), metadata });
+    }
+    ensure!(expected.is_empty(), "{role}: this EXL3 checkpoint does not store {} as the official one does",
+        expected.keys().take(8).map(String::as_str).collect::<Vec<_>>().join(", "));
+    tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    Ok(OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
+        reader: Default::default(), exl3_arena_bytes: Default::default(),
+        format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: v41_routed_shape(&config), config: Some(config),
+        tensors, exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None })
 }
 
 /// The one place that admits routed-expert storage: codebook, widths and the package tiers of the
@@ -386,6 +487,61 @@ mod tests {
         let catalog = read_official_v41_catalog(&snapshot).unwrap();
         let bias = &catalog.tensor("layers.7.ffn.gate.bias_vl").unwrap().metadata;
         assert_eq!((&bias.dtype, resident_dtype(bias), bias.byte_length, resident_bytes(bias)), (&DType::F16, DType::F32, 768, 1536));
+    }
+
+    #[test]
+    fn engram_projections_must_be_the_quantized_ones() {
+        use std::os::unix::fs::FileExt;
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        let view = with_engram_source(CheckpointView::select(&snapshot, CoreView::Original).unwrap(), None).unwrap();
+        assert_eq!(view.replaced().keys().collect::<Vec<_>>(), ["layers.1.engram.wkv.weight", "layers.14.engram.wkv.weight"]);
+        let name = "layers.14.engram.wkv.weight";
+        let source = |name: &str| Path::new(&view.companion().unwrap().tensors()[name]).to_path_buf();
+        let write = |path: &Path, name: &str, at: u64, bytes: &[u8]| {
+            let meta = cuteafd_loader_io::read_safetensors_metadata(path).unwrap().into_iter().find(|meta| meta.name == name).unwrap();
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().write_all_at(bytes, meta.byte_offset + at).unwrap();
+        };
+        check_engram_projections(&view).unwrap();
+        // Row 33, column 70 lies in scale block (1, 2): -1.125 x 2^2.
+        let at = 33 * 6144 + 70;
+        write(&source(name), name, at, &[0xb9]);
+        write(&source("layers.14.engram.wkv.scale"), "layers.14.engram.wkv.scale", 192 + 2, &[129]);
+        let error = check_engram_projections(&view).unwrap_err().to_string();
+        assert!(error.contains("layers.14.engram.wkv.weight[33, 70] is Some(0.0)") && error.contains("Some(-4.5)"), "{error}");
+        let own = snapshot.join(&view.replaced()[name]);
+        write(&own, name, at * 2, &0xc480u16.to_le_bytes());
+        check_engram_projections(&view).unwrap();
+        // One F16 step beside it is another value.
+        write(&own, name, at * 2, &0xc481u16.to_le_bytes());
+        assert!(check_engram_projections(&view).is_err());
+        // A header that gives the matrix fewer bytes than its shape needs is refused before it is read.
+        write(&own, name, at * 2, &0xc480u16.to_le_bytes());
+        let mut header = vec![0; 8];
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&own).unwrap();
+        file.read_exact_at(&mut header, 0).unwrap();
+        header = vec![0; u64::from_le_bytes(header.try_into().unwrap()) as usize];
+        file.read_exact_at(&mut header, 8).unwrap();
+        let mut entries: serde_json::Value = serde_json::from_slice(&header).unwrap();
+        let end = entries[name]["data_offsets"][1].as_u64().unwrap();
+        entries[name]["data_offsets"][1] = (end - 2).into();
+        let mut short = serde_json::to_vec(&entries).unwrap();
+        assert!(short.len() <= header.len());
+        short.resize(header.len(), b' ');
+        file.write_all_at(&short, 8).unwrap();
+        let error = check_engram_projections(&view).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("bytes"), "{error}");
+        assert!(rounds_to(2f64.powi(-15), 0.0) && !rounds_to(2f64.powi(-14), 0.0) && e4m3(0x7f).is_none() && f16(0x7c00).is_none());
+    }
+
+    /// The published checkpoints against the pinned source.
+    #[test]
+    #[ignore = "requires V4.1 EXL3 CUTEAFD_SNAPSHOT in a hub cache with its Engram source"]
+    fn published_engram_projections_match_their_source() {
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT").unwrap());
+        let view = with_engram_source(CheckpointView::select(&snapshot, CoreView::Original).unwrap(), None).unwrap();
+        assert_eq!(view.replaced().len(), 2);
+        check_engram_projections(&view).unwrap();
     }
 
     #[test]

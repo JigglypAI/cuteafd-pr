@@ -25,6 +25,12 @@ fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity:
     Ok(model)
 }
 
+/// The checkpoint as the Spark workers open it: without an Engram source, which their identity must not name.
+pub(super) fn worker_view(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    Ok(CheckpointView::select(&args.snapshot, CoreView::Original)?)
+}
+
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     catalog: &cuteafd_loader_placement::OfficialV41Catalog, local_layers: usize,
@@ -43,8 +49,7 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         return Ok(None);
     }
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
-    let mut admission = spark_admission(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
-        &args.snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?, catalog, local_layers, args.peers.len(), capacity, slots,
+    let mut admission = spark_admission(&worker_view(args)?, catalog, local_layers, args.peers.len(), capacity, slots,
         args.resolved_decode_lanes(), args.resolved_decode_rows())?;
     if spark_engram_active {
         let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
@@ -220,12 +225,12 @@ pub(super) fn scoped<T>(scope: &str, component: &str, build: impl FnOnce() -> Re
 /// planner charges (`NativePrograms::target`). A retained temporary or an
 /// unmodelled owner fails startup instead of silently shrinking the pool.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, native_lib: &std::path::Path, gpus: &[i32],
+pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path, gpus: &[i32],
     decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize, concurrency: u32) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{snapshot, Space};
     let manifest = families::deepseek_v41::owners::native_manifest(native_lib, "V41_FP8_AOT.json")?;
-    let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?;
-    let head_mode = crate::families::deepseek_v41::v41_tensors::fp8_head();
+    let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?.with_core(catalog.exl3_core(), false)?;
+    let head_mode = crate::families::deepseek_v41::v41_tensors::head_mode(catalog);
     let window_batch = gpus.len() == 1 && super::BackboneExecution::window_batch_enabled();
     let ranks = gpus.len();
     let lanes = programs.decode_lanes(u64::from(decode_rows), lanes, ranks, head_mode, window_batch)?;
@@ -316,16 +321,15 @@ pub(super) fn admit_startup(
     let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
     // The checkpoint must still be a supported native backbone; its retained
     // device weights are charged as the exact arenas serving allocates.
-    resident::resident_headers(&config, catalog.tensors().iter().map(|tensor| &tensor.metadata), ranks, false)
-        .context("unsupported V4.1 native backbone residency")?;
+    resident::catalog_weights(catalog, &config, ranks, false).context("unsupported V4.1 native backbone residency")?;
     let gpu_embedding = embedding_placement(args.embedding_placement, total) == crate::shared::memory::EmbedPlacement::Gpu;
     let target_layout = crate::families::deepseek_v41::weight_layout::target_layout(catalog,
         (ranks == 2).then(crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder),
-        gpu_embedding, crate::families::deepseek_v41::v41_tensors::fp8_head(),
+        gpu_embedding, crate::families::deepseek_v41::v41_tensors::head_mode(catalog),
         ranks == 2 && args.tp2_query_projection, ranks == 2 && args.tp2_output_projection)?;
     let weights = owners::target_arena_demands(&target_layout);
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
-    let programs = owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?;
+    let programs = owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?.with_core(catalog.exl3_core(), args.dspark)?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
     let shape = super::AdmittedPrefill::resolve(args)?;
     let passes = shape.waves;
@@ -333,7 +337,7 @@ pub(super) fn admit_startup(
     let decode_rows = args.resolved_decode_rows();
     let mut target = programs.target(u64::from(decode_rows), lanes, shape.reserve_rows() as u64,
         u64::from(capacity), ranks, passes, u64::from(args.concurrency),
-        crate::families::deepseek_v41::v41_tensors::fp8_head(),
+        crate::families::deepseek_v41::v41_tensors::head_mode(catalog),
         ranks == 1 && BackboneExecution::window_batch_enabled())?;
     if ranks == 1 { validate_engram_rows(&target, shape.reserve_rows(), decode_rows as usize, lanes)?; }
     // Test builds retain the materialized query reference buffer; production
@@ -344,7 +348,7 @@ pub(super) fn admit_startup(
             format!("lane {lane} test query reference"), u64::from(capacity) * 65536, Basis::Formula));
     }
     let mut startup = if ranks == 1 { vec![owners::vocabulary_load_phase(&target_layout.ranks[0],
-        crate::families::deepseek_v41::v41_tensors::fp8_head())?] } else { Vec::new() };
+        crate::families::deepseek_v41::v41_tensors::head_mode(catalog))?] } else { Vec::new() };
     ensure!(args.resolved_prefix_entries() <= 128, "invalid retained-turn limit");
     let slots = super::prefix::Arenas::slots_for(args) as u64;
     let mut target_owners = owners::TargetOwners::new(weights, target, ranks,
@@ -383,7 +387,12 @@ pub(super) fn admit_startup(
         .context("invalid local expert capacity")?;
     let experts = expert_demands(lib, catalog, expert_rows, ranks)?;
     let workspace = if ranks == 1 { local_workspace(lib, catalog, args, expert_rows)? } else {
-        let lane = |rows, unit| crate::families::deepseek_v41::v41_experts::tp2_ffn::Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some());
+        use crate::families::deepseek_v41::v41_experts::{exl3_package, tp2_ffn::Storage};
+        let exl3 = catalog.exl3().map(|_| exl3_package(lib.artifact_root(), catalog, 2)).transpose()?;
+        let lane = |rows, unit| match &exl3 {
+            Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit),
+            None => Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some()),
+        };
         (lane(shape.reserve_rows() as u32, capacity)? + usize::from(lanes) * lane(decode_rows, decode_rows)?) as u64
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
@@ -426,7 +435,7 @@ pub(super) fn admit_startup(
         }
         #[cfg(test)]
         {
-            resolve_with_owners(
+            resolve_with_owners_with_catalog(
                 args,
                 &memory,
                 experts,
@@ -438,6 +447,7 @@ pub(super) fn admit_startup(
                 &startup,
                 draft.as_ref(),
                 preweight_context,
+                catalog,
             )
         }
     }
@@ -684,7 +694,12 @@ pub(super) fn local_workspace(
         return Ok(0);
     }
     use crate::families::deepseek_v41::v41_experts::local::LocalExpertWave;
-    let lane = |rows: u32| LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some());
+    let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
+        lib.artifact_root(), catalog, 1)).transpose()?;
+    let lane = |rows: u32| match &exl3 {
+        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows),
+        None => LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some()),
+    };
     // One local expert wave per prefill slot at the unit, one per decode lane
     // at decode width.
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
@@ -1224,7 +1239,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     let mut blas = families::deepseek_v41::owners::blas_owners(
         ranks,
         crate::shared::target_head::TargetHead::configured().blas_head(
-            !crate::families::deepseek_v41::v41_tensors::fp8_head().target(),
+            !crate::families::deepseek_v41::v41_tensors::head_mode(catalog).target(),
         ),
         draft.is_some(),
     )?;
@@ -1535,8 +1550,19 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     })
 }
 
+/// The served layout and the checkpoints it reads; `engram_source` only where the tables come from a second one.
+pub(super) fn provenance_layout(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    ranks: usize) -> serde_json::Value {
+    let mut layout = serde_json::json!({"snapshot": args.snapshot, "ranks": ranks, "concurrency": args.concurrency,
+        "context": args.max_context_tokens, "prefill_rows": args.prefill_batch_tokens,
+        "attention": format!("{:?}", args.tp2_attention), "dspark": args.dspark,
+        "spark_world": args.peers.len()});
+    if let Some(source) = super::engram_source(catalog) { layout["engram_source"] = source.label().into(); }
+    layout
+}
+
 /// Publish identity only after measured-pool adoption has finalized owners.
-pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
+pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     inventory: &crate::shared::inventory::RuntimeInventory, admitted: &Admitted) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
@@ -1554,10 +1580,7 @@ pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
             "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": crate::shared::BUILD_TOOLCHAIN, "native_sha256": hash(&args.native_lib)?,
             "programs_sha256": programs_hash, "programs_hash_method": "sha256 canonical serde_json manifest",
-            "layout": {"snapshot": args.snapshot, "ranks": inventory.gpus.len(), "concurrency": args.concurrency,
-                "context": args.max_context_tokens, "prefill_rows": args.prefill_batch_tokens,
-                "attention": format!("{:?}", args.tp2_attention), "dspark": args.dspark,
-                "spark_world": args.peers.len()},
+            "layout": provenance_layout(args, catalog, inventory.gpus.len()),
             "devices": inventory.gpus, "onboard_layers": admitted.solved.decisions.onboard_layers,
             "prefill": admitted.solved.decisions.prefill,
             "decode_graphs": args.decode_graphs,
@@ -1575,7 +1598,8 @@ pub(super) fn expert_demands(
     rows: u32,
     ranks: usize,
 ) -> Result<Vec<ExpertCost>> {
-    let stored = {
+    // EXL3 layers size from their own payload; the native slab width is unused.
+    let stored = if catalog.exl3().is_some() { 0 } else {
         let info = match (ranks, catalog.nvfp4().is_some()) {
             (1, false) => lib.v41_local_expert_info(rows)?,
             (1, true) => lib.v41_nvfp4_local_expert_info(rows)?,
@@ -1771,10 +1795,12 @@ pub(super) fn preload(
     lib: &cuteafd_ffi::NativeLibrary,
     rows: u32,
     ranks: usize,
-    nvfp4: bool,
+    format: crate::families::deepseek_v41::v41_experts::ExpertFormat,
 ) -> Result<()> {
     use super::*;
-    if !nvfp4 {
+    let nvfp4 = format.is_nvfp4();
+    // EXL3 experts bind their own package when their owners are built.
+    if !nvfp4 && !format.is_exl3() {
         let capacity = if ranks == 1 {
             cuteafd_core::coordinator_programs::v41_aot_rows(rows).context("expert capacity")?
         } else {
@@ -1804,7 +1830,7 @@ pub(super) fn preload(
             lib.v41_fp8_matrix_plan(rows, k, n)?;
         }
     }
-    {
+    if !format.is_exl3() {
         let capacity = if ranks == 1 {
             cuteafd_core::coordinator_programs::v41_aot_rows(rows).context("expert capacity")?
         } else {
