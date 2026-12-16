@@ -471,10 +471,10 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 else if shape.mtp { "mtp" } else { "off" },
             kv: opts.qwen_kv,
             fitq_prefill: opts.fitq_prefill,
-            vision: report.encoder.as_ref()
-                .is_some_and(|encoder| encoder.kind != cuteafd_loader_plan::plan::encoder::EncoderKind::Off),
+            vision: report.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
         };
         for warning in cell.unmeasured() {
+            // The note reaches a plan's output; `plan` logs the warning only with RUST_LOG set.
             notes.push(warning.format());
             report.unqualified_work_warnings.push(warning);
         }

@@ -2247,14 +2247,14 @@ impl Opened {
         // Golden trials size graphs; only a served layout reports what is unmeasured.
         if graph_census_trial_cap.is_none() {
             for warning in (cuteafd_loader_qwen4::plan::families::qwen4_moe::measured::ServingCell {
-                config: &serde_json::from_slice(&std::fs::read(args.snapshot.join("config.json"))?)?,
+                config: &self.checkpoint.config,
                 core: args.core_view,
                 rtx: plan.devices.len(),
                 sparks: plan.shape.sparks,
                 speculator: if draft_config.is_some() { "dflash2" } else if plan.mtp { "mtp" } else { "off" },
                 kv: args.kv_format,
                 fitq_prefill: args.fitq_prefill,
-                vision: plan.encoder.is_some(),
+                vision: plan.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
             }).unmeasured() {
                 warning.emit();
             }
