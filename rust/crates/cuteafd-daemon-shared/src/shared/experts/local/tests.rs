@@ -42,18 +42,46 @@ fn local_geometry_rejects_unsupported_native_abi_before_planning() {
     }
 }
 
+/// One `exl3-v41-k2p53-mul1/rtx-tp1` export per shipped capacity; scratch grows with the rows.
+fn write_v41_k2p53_package(package: &Path) -> Result<()> {
+    for capacity in cuteafd_core::EXL3_CAPACITIES {
+        let directory = package.join(format!("m{capacity}"));
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "sparkinfer_revision": "test", "codebook": "mul1", "bits": [25, 3],
+            "hidden": 5120, "intermediate": 2304, "experts": 384, "top_k": 6, "capacity": capacity,
+            "decode_capacity": capacity <= 128, "tile": [64, 128, 64, 128], "swiglu_limit": 10.0, "direct": false,
+            "output_dtype": "fp32", "route_block": 8, "trellis_lut": {"bytes": 32}, "buffers": {
+                "scratch": {"allocation": "scratch", "dtype": "f32", "bytes": capacity * 64, "zero_on_create": false},
+                "workspace": {"allocation": "workspace", "dtype": "torch.int32", "bytes": 128, "zero_on_create": true}}
+        }))?)?;
+    }
+    Ok(())
+}
+
+/// Routed EXL3 lanes run the shared whole-layer owner (#887): its m80 ladder, and the bytes the
+/// planner prices (package workspace, FP32 token sums), plus this lane's finished BF16 rows.
 #[test]
-fn shared_local_exl3_retains_exact_capacity_set() -> Result<()> {
-    for rows in 1..=64 {
-        let expected = if rows == 1 { vec![1] } else { vec![1, 16, 64] };
-        assert_eq!(LocalExpertWave::exl3_capacities(rows)?, expected);
+fn local_exl3_lane_is_the_shared_whole_layer_owner() -> Result<()> {
+    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Workspace};
+    let g = ExpertGeometry::DEEPSEEK_V41;
+    let root = tempfile::tempdir()?;
+    let package = root.path().join("exl3/exl3-v41-k2p53-mul1/rtx-tp1");
+    write_v41_k2p53_package(&package)?;
+    for (rows, capacities) in [(1, &[1u32][..]), (16, &[1, 16, 80]), (64, &[1, 16, 80]),
+        (256, &[1, 16, 80, 128, 256]), (4096, &[1, 16, 80, 128, 256, 1024, 2048, 2752, 4096])] {
+        let directories = capacities.iter().map(|c| package.join(format!("m{c}"))).collect::<Vec<_>>();
+        let workspace = Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
+        assert_eq!(LocalExpertWave::exl3_device_bytes(&package, rows, g)?,
+            workspace + rows as usize * 5120 * (4 + 2), "rows={rows}");
     }
-    for rows in [256, 1024, 4096] {
-        assert_eq!(LocalExpertWave::exl3_capacities(rows)?, vec![1, 16, 64, u64::from(rows)]);
-    }
-    for rows in [0, 65, 2048, 2752, 4097] {
-        assert!(LocalExpertWave::exl3_capacities(rows).is_err());
-    }
+    // A package that cannot serve the lane is refused, never replaced by another capacity.
+    std::fs::remove_dir_all(package.join("m80"))?;
+    LocalExpertWave::exl3_device_bytes(&package, 1, g)?;
+    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&package, 64, g).unwrap_err()).contains("m80"));
+    let absent = root.path().join("exl3/exl3-v41-k2p53-mul1/rtx-tp9");
+    assert!(format!("{:#}", LocalExpertWave::exl3_device_bytes(&absent, 1, g).unwrap_err())
+        .contains("exl3-v41-k2p53-mul1"));
     Ok(())
 }
 
@@ -135,4 +163,24 @@ fn native_local_and_tp2_freeze_decode_recipe_selection() -> Result<()> {
         assert!(ExpertReductionPlan::new(&no_wide, 64).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn local_exl3_lane_outlives_a_failed_completion_record() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::assert_drains_before_stream_destruction;
+    let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+    let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let execution = Exl3Tp2::failed_record_for_test(device, stream.raw)?;
+    let lane = LocalExpertWave {
+        stream,
+        backend: Backend::Exl3(Some(execution)),
+        output: DeviceAllocation::new(&library, 16, crate::shared::memory::TEST)?,
+        reducer: library.v41_local_expert_reducer()?,
+        capacity: 1,
+        input_format: LocalInputFormat::Fp8K32,
+        geometry: ExpertGeometry::DEEPSEEK_V41,
+    };
+    assert_drains_before_stream_destruction(&fixture, lane)
 }

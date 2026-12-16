@@ -644,8 +644,21 @@ impl Manifest {
             down_svh: a8 || fused || syav_ws_a16_tail,
         })
     }
+    /// SparkInfer compiles MUL1 K2.5 for its cooperative A16 kernel only and refuses
+    /// the other two by these names; an export claiming one of them never loads.
+    fn check_mul1_k2p5_kernel(&self) -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5;
+        if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 && self.bits.contains(&EXL3_K2P5) {
+            ensure!(self.activations.as_deref() != Some("a8"),
+                "mul1 k2p5 (key 25) has no INT8 (A8) kernel; its prefill is A16 on the cooperative kernel");
+            ensure!(!self.warp_specialized,
+                "mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only, \
+                 but this EXL3 export is warp-specialized");
+        }
+        Ok(())
+    }
     fn validate_native_contract(&self) -> Result<()> {
-        self.codebook()?;
+        self.check_mul1_k2p5_kernel()?;
         self.fitq_ws_a8()?;
         self.fused_sum()?;
         self.fc2_dtype()?;
@@ -3042,6 +3055,39 @@ mod tests {
         let mut mcg = manifest(&[2, 3]);
         mcg.as_object_mut().unwrap().remove("codebook");
         assert!(serde_json::from_value::<Manifest>(mcg).unwrap().validate_native_contract().is_err());
+    }
+
+    /// MUL1 K2.5 exists as a cooperative A16 kernel only (#887): every other export of
+    /// it is refused by name, and the neighbouring tiers and codebooks are untouched.
+    #[test]
+    fn mul1_k2p5_exports_run_on_the_cooperative_a16_kernel_only() {
+        let check = |codebook: Option<&str>, bits: &[usize], keys: &[(&str, serde_json::Value)]| {
+            let mut manifest = serde_json::json!({
+                "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
+                "hidden":5120,"intermediate":2304,"experts":384,"capacity":4096,"top_k":6,
+                "bits":bits,"swiglu_limit":10.0,"direct":false,"route_block":32,"sms":188,
+                "blocks_per_sm":1,"buffers":{},"objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
+            });
+            if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
+            for (key, value) in keys { manifest[*key] = value.clone(); }
+            serde_json::from_value::<Manifest>(manifest).unwrap()
+                .validate_native_contract().map_err(|error| format!("{error:#}"))
+        };
+        let (ws, a8) = (("warp_specialized", true.into()), ("activations", "a8".into()));
+        for tiers in [&[25, 3][..], &[25]] {
+            check(Some("mul1"), tiers, &[]).unwrap();
+            check(Some("mul1"), tiers, &[("activations", "a16".into())]).unwrap();
+            let error = check(Some("mul1"), tiers, std::slice::from_ref(&ws)).unwrap_err();
+            assert!(error.contains("mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only"), "{error}");
+            for keys in [&[a8.clone()][..], &[a8.clone(), ws.clone()]] {
+                let error = check(Some("mul1"), tiers, keys).unwrap_err();
+                assert!(error.contains("mul1 k2p5 (key 25) has no INT8 (A8) kernel"), "{error}");
+            }
+        }
+        // Warp-specialized A16 stays what it was for every other tier and codebook.
+        for (codebook, tiers) in [(Some("mul1"), &[3, 4][..]), (None, &[3, 4]), (Some("fitq"), &[4, 6])] {
+            check(codebook, tiers, std::slice::from_ref(&ws)).unwrap();
+        }
     }
 
     #[test]

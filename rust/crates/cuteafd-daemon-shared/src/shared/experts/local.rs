@@ -1,9 +1,10 @@
 //! One lane's local routed-expert scratch; both lanes share immutable weights.
-use super::exl3::{
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3Workspace},
-    Exl3Weights,
-};
+use super::exl3::execution::Exl3Modules;
 use super::layer::{ExpertLayer, ExpertWeights};
+use super::rtx::{
+    exl3::{Exl3Tp2, Exl3Tp2Weights},
+    ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy, RtxShard,
+};
 use super::ExpertReductionPlan;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -64,11 +65,9 @@ enum Backend<'a> {
         _scratch: DeviceAllocation<'a>,
         weights: Rc<Vec<ExpertWeights<'a>>>,
     },
-    Exl3 {
-        states: Vec<Exl3Execution<'a>>,
-        reduction_plan: Exl3ReductionPlan,
-        layers: usize,
-    },
+    /// The shared whole-layer owner: its package ladder, scratch and FP32 token sums.
+    /// Present until this wave's Drop.
+    Exl3(Option<Exl3Tp2<'a>>),
 }
 pub struct LocalExpertWave<'a> {
     // Drain before scratch, weights or output can be released on any exit.
@@ -79,6 +78,22 @@ pub struct LocalExpertWave<'a> {
     capacity: u32,
     input_format: LocalInputFormat,
     geometry: ExpertGeometry,
+}
+impl Drop for LocalExpertWave<'_> {
+    fn drop(&mut self) {
+        // Native lanes retire by field order alone. An EXL3 owner that failed to record its
+        // completion drains this stream itself, so it retires while the stream still exists,
+        // after the reduction reading its output.
+        if let Backend::Exl3(execution) = &mut self.backend {
+            let library = self.stream.library;
+            if library.is_quarantined_after_failed_drain() { return; }
+            // SAFETY: this owner retains the stream and every buffer its work names.
+            crate::shared::decode_graph::fatal_drain(
+                unsafe { library.cuda_stream_synchronize(self.stream.raw) }.map_err(anyhow::Error::from),
+                "local EXL3 expert wave Drop");
+            drop(execution.take());
+        }
+    }
 }
 impl<'a> LocalExpertWave<'a> {
     fn require_geometry(geometry: ExpertGeometry) -> Result<()> {
@@ -101,11 +116,6 @@ impl<'a> LocalExpertWave<'a> {
         let mut capacities: Vec<_> = cuteafd_core::V41_DECODE_CAPACITIES.map(|n| n as u32).into_iter().filter(|&c| c < capacity).collect();
         capacities.push(capacity);
         Ok(capacities)
-    }
-    fn exl3_capacities(capacity: u32) -> Result<Vec<u64>> {
-        // Retain the local owner's exact prefill set and canonical wide decode.
-        let capacity = if capacity > 1 && capacity < cuteafd_core::V41_VERIFY_ROWS as u32 { cuteafd_core::V41_VERIFY_ROWS as u32 } else { capacity };
-        Ok(Self::capacities(capacity)?.into_iter().map(u64::from).collect())
     }
     pub fn device_bytes(
         library: &NativeLibrary,
@@ -244,113 +254,49 @@ impl<'a> LocalExpertWave<'a> {
             geometry,
         })
     }
-    pub fn exl3_device_bytes(
-        directory: &Path,
-        capacity: u32,
-        geometry: ExpertGeometry,
-        epilogue: Exl3Epilogue,
-    ) -> Result<usize> {
+    /// The package's workspace and FP32 token sums ([`Exl3Tp2::whole_workspace_bytes`], the
+    /// planner's `exl3_workspace`), then this lane's finished BF16 rows.
+    pub fn exl3_device_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry) -> Result<usize> {
         Self::require_geometry(geometry)?;
-        let directories: Vec<_> = Self::exl3_capacities(capacity)?
-            .into_iter()
-            .map(|c| directory.join(format!("m{c}")))
-            .collect();
-        Exl3ReductionPlan::new(&directories)?;
-        Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, epilogue)?
+        Exl3Tp2::whole_workspace_bytes(package, capacity as usize, geometry, RtxSelectionPolicy::CanonicalDecode)?
             .checked_add(capacity as usize * geometry.row_bytes() as usize)
             .context("local EXL3 workspace overflow")
     }
-    /// Trusted native package; all modules are bound before request processing.
-    pub unsafe fn new_exl3(
-        library: &'a NativeLibrary,
-        weights: Rc<Vec<Exl3Weights<'a>>>,
-        directory: &Path,
+    /// One serialized lane of complete EXL3 experts on the weights' device, which must be
+    /// current. `modules` were loaded by [`Exl3Tp2::preload_whole_modules`] for `capacity`.
+    pub fn new_exl3(
+        weights: &Exl3Tp2Weights<'a>,
+        package: &Path,
         capacity: u32,
         budget: usize,
         geometry: ExpertGeometry,
-        epilogue: Exl3Epilogue,
+        modules: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
-        // SAFETY: forwards the trusted native package and lane lifetime contract.
-        unsafe { Self::new_exl3_with_modules(library, weights, directory, capacity, budget, geometry, epilogue, None) }
-    }
-
-    /// # Safety
-    /// Trusted package; preloaded modules are exclusive to this serialized lane.
-    pub unsafe fn new_exl3_with_modules(
-        library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
-        directory: &Path, capacity: u32, budget: usize, geometry: ExpertGeometry,
-        epilogue: Exl3Epilogue, modules: Option<Vec<Exl3Modules<'a>>>,
-    ) -> Result<Self> {
-        Self::require_geometry(geometry)?;
+        let workspace = Self::exl3_device_bytes(package, capacity, geometry)?;
+        ensure!(workspace <= budget, "local EXL3 workspace exceeds budget");
+        let device = weights.device();
+        let library = device.library;
+        ensure!(library.cuda_get_device()? == device.id, "local EXL3 lane is built off its weights' device");
         ensure!(
-            !weights.is_empty() && weights.len() <= geometry.layers as usize,
-            "local EXL3 requires resident layers"
-        );
-        for (layer, weight) in weights.iter().enumerate() {
-            ensure!(
-                matches!(weight.layout.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(index) if index == layer)
-                    && weight.layout.world == 1
-                    && weight.layout.rank == 0,
-                "local EXL3 layer ownership differs"
-            );
-        }
-        ensure!(
-            Self::exl3_device_bytes(directory, capacity, geometry, epilogue)? <= budget,
-            "local EXL3 workspace exceeds budget"
+            !weights.layers().is_empty() && weights.layers().iter().copied().eq(0..weights.layers().len())
+                && weights.layers().len() <= geometry.layers as usize,
+            "local EXL3 requires the leading resident layers"
         );
         let stream = LoadStream {
             library,
             raw: library.cuda_stream_create()?,
         };
-        let mut states = Vec::new();
-        let capacities = Self::exl3_capacities(capacity)?;
-        let directories: Vec<_> = capacities
-            .iter()
-            .map(|c| directory.join(format!("m{c}")))
-            .collect();
-        let reduction_plan = Exl3ReductionPlan::new(&directories)?;
-        let arena = Exl3Workspace::new(library, &directories, epilogue)?;
-        let modules = match modules {
-            Some(modules) => modules,
-            None => directories.iter().map(|path| {
-                // SAFETY: the caller trusts the native package.
-                unsafe { Exl3Modules::load(library, path, Exl3InputFormat::Fp8K32) }
-            }).collect::<Result<Vec<_>>>()?,
-        };
-        ensure!(modules.len() == capacities.len(), "local EXL3 preload capacity count differs");
-        for (c, modules) in capacities.into_iter().zip(modules) {
-            // SAFETY: each state owns its modules and serializes on the lane stream.
-            let state = unsafe {
-                Exl3Execution::with_modules(library, weights.clone(), modules, epilogue, Some(arena.clone()))?
-            };
-            ensure!(
-                state.capacity() == c as usize && state.output_element_bytes() == 4,
-                "local EXL3 requires matching capacity and FP32 output"
-            );
-            states.push(state);
-        }
+        let execution = weights.with_max_rows(capacity as usize)?.execution_with_modules(modules)?;
+        let output = capacity as usize * geometry.row_bytes() as usize;
         ensure!(
-            arena.bytes()
-                + states
-                    .iter()
-                    .map(|state| state.workspace_bytes())
-                    .sum::<usize>()
-                + capacity as usize * geometry.row_bytes() as usize
-                == Self::exl3_device_bytes(directory, capacity, geometry, epilogue)?,
-            "local EXL3 shared workspace plan mismatch"
+            execution.shard() == RtxShard::Whole && execution.workspace_bytes() + output == workspace,
+            "local EXL3 lane differs from its admitted workspace"
         );
         Ok(Self {
             stream,
-            backend: Backend::Exl3 {
-                states,
-                reduction_plan,
-                layers: weights.len(),
-            },
+            backend: Backend::Exl3(Some(execution)),
             input_format: LocalInputFormat::Fp8K32,
-            output: DeviceAllocation::new(
-                library,
-                capacity as usize * geometry.row_bytes() as usize, Tag::workspace("experts/local-output")
-            )?,
+            output: DeviceAllocation::new(library, output, Tag::workspace("experts/local-output"))?,
             reducer: library.v41_local_expert_reducer()?,
             capacity,
             geometry,
@@ -360,10 +306,12 @@ impl<'a> LocalExpertWave<'a> {
         layer
             < match &self.backend {
                 Backend::Full { weights, .. } => weights.len(),
-                Backend::Exl3 { layers, .. } => *layers,
+                Backend::Exl3(execution) => execution.as_ref().map_or(0, |execution| execution.layers().len()),
             }
     }
 
+    /// Whether the experts read BF16 rows rather than the router's FP8 K32 rows.
+    pub fn uses_bf16_input(&self) -> bool { self.input_format == LocalInputFormat::Bf16 }
     pub fn select_input(
         &self,
         rows: u32,
@@ -452,24 +400,22 @@ impl<'a> LocalExpertWave<'a> {
                 }
             }
             match &mut self.backend {
-                Backend::Exl3 { states, reduction_plan, .. } => {
-                    let index = reduction_plan.execution_index(rows as usize, rows as usize,
-                        states.iter().map(|s| s.capacity()))?;
-                    let state = &mut states[index];
-                    let values = unsafe {
-                        state.launch_layer(
+                Backend::Exl3(execution) => {
+                    let execution = execution.as_mut().context("local EXL3 owner is retired")?;
+                    // SAFETY: the caller retains complete inputs; this lane's stream has no peer
+                    // exchange to abort, and the rank output is reduced on it before its next use.
+                    unsafe {
+                        execution.enqueue(
                             layer,
-                            [inputs[0], inputs[1], inputs[2]],
                             rows as usize,
+                            ExpertInput::Fp8K32(inputs[0].ptr),
+                            Routes { ids: inputs[1].ptr, weights: inputs[2].ptr },
                             self.stream.raw,
-                        )?
-                    };
-                    unsafe {
+                            &mut || {},
+                        )?;
                         crate::shared::memory::chain::join(self.stream.library, self.stream.raw)?;
-                    }
-                    unsafe {
                         self.reducer.finish(
-                            values.ptr.cast(),
+                            execution.output().cast(),
                             shared.ptr.cast(),
                             self.output.buffer.ptr.cast(),
                             rows,

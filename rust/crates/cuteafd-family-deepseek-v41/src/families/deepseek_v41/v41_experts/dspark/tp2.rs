@@ -1,5 +1,10 @@
-//! Native TP2 draft expert ownership and graph integration.
-use crate::shared::experts::rtx::draft::{rank, pair, Layout};
+//! Routed draft expert ownership and graph integration: native halves on both cards,
+//! and EXL3 experts whole on the drafter's card or split over both.
+use crate::shared::experts::{
+    exl3::execution::Exl3Prefill,
+    layer::ExpertLayer,
+    rtx::{draft::{rank, pair, whole, Layout}, exl3::{Exl3Tp2, Exl3Tp2Weights}, RtxSelectionPolicy},
+};
 pub(super) const LAYOUT: Layout = Layout {
     geometry: cuteafd_core::ExpertGeometry { hidden: 5120, experts: 128, topk: 3, intermediate: 2304, layers: 3, activation: cuteafd_core::ExpertActivation::SiluClamp10 },
     stages: 3, owner: 1,
@@ -11,13 +16,64 @@ pub(super) use crate::shared::experts::rtx::draft::rank::Weights;
 use super::{DsparkRouter, DsparkSharedFfn, DsparkWeights};
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, Stream};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use std::{ffi::c_void, rc::Rc};
+use cuteafd_loader_placement::OfficialV41Catalog;
+use std::{ffi::c_void, path::{Path, PathBuf}, rc::Rc};
+
+/// Draft waves share the target's canonical decode arithmetic: every width up to 128 rows
+/// runs a capacity reducing like m1, so the live member count never changes the result.
+const EXL3_SELECTION: RtxSelectionPolicy = RtxSelectionPolicy::CanonicalDecode;
+
+/// EXL3 experts of all three stages, one shard per card, run by `package`.
+pub(super) struct Exl3Experts<'a> {
+    ranks: Vec<Exl3Tp2Weights<'a>>,
+    package: PathBuf,
+}
+impl<'a> Exl3Experts<'a> {
+    pub fn cards(&self) -> usize { self.ranks.len() }
+    pub fn package(&self) -> &Path { &self.package }
+    pub fn layers(cards: usize, rank: usize) -> [ExpertLayer; 3] {
+        [0, 1, 2].map(|stage| if cards == 1 { ExpertLayer::Dspark { stage } } else { ExpertLayer::DsparkTp2 { stage, rank } })
+    }
+    /// One card's arena of all three stages and its largest transient load staging.
+    pub fn residency(catalog: &OfficialV41Catalog, device: i32, cards: usize, rank: usize) -> Result<(usize, usize)> {
+        let layers = Self::layers(cards, rank);
+        let arena = crate::shared::experts::weight_layout::layout(device, "exl3",
+            crate::shared::experts::exl3::regions(catalog, layers)?)?.bytes();
+        let staging = layers.into_iter().try_fold(0usize, |largest, layer|
+            Ok::<_, anyhow::Error>(largest.max(crate::shared::experts::exl3::planned_residency(catalog, layer)?.packing_scratch_bytes())))?;
+        Ok((arena, staging))
+    }
+    /// `devices` in rank order; `max_rows` is the widest draft lane.
+    pub fn load(devices: &[Device<'a>], catalog: &OfficialV41Catalog, package: &Path, max_rows: u32) -> Result<Self> {
+        let cards = devices.len();
+        let ranks = devices.iter().enumerate().map(|(rank, &device)| {
+            let layers = Self::layers(cards, rank);
+            let arena = device.run(|| crate::shared::experts::exl3::arena(device, catalog, layers))?;
+            let regions = layers.map(|layer| crate::shared::experts::weight_layout::name(layer, 0));
+            Exl3Tp2Weights::draft_regions(device, catalog, LAYOUT.geometry, package, rank, cards, &regions,
+                max_rows as usize, EXL3_SELECTION, &arena)
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Self { ranks, package: package.to_owned() })
+    }
+    /// One rank's EXL3 workspace and FP32 token sums for one stage of one lane.
+    fn workspace(package: &Path, capacity: u32) -> Result<usize> {
+        let geometry = LAYOUT.geometry;
+        Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize, capacity as usize,
+            cuteafd_core::Exl3RowPolicy::for_geometry(geometry), EXL3_SELECTION,
+            Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16)
+    }
+}
+
+enum Routed<'a> {
+    Pair(pair::Pair<'a>),
+    Whole(whole::Whole<'a>),
+}
 
 /// One stage in one lane. The containing chain owns its external capture stream.
 pub(super) struct RoutedWave<'w, 'a> {
-    pair: pair::Pair<'a>,
+    routed: Routed<'a>,
     inputs: [Allocation<'a>;3],
     shared: Allocation<'a>,
     owner: &'w DsparkWeights<'a>,
@@ -27,20 +83,49 @@ pub(super) struct RoutedWave<'w, 'a> {
 impl<'w,'a> RoutedWave<'w,'a> {
     pub fn device_bytes(library:&NativeLibrary,capacity:u32)->Result<[usize;2]> {
         let mut bytes=pair::Pair::device_bytes(library,capacity,LAYOUT)?;
-        bytes[1]+=capacity as usize*(10240*2+12*2);
+        bytes[1]+=Self::root_bytes(capacity);
+        Ok(bytes)
+    }
+    /// BF16 rows, routes and the shared expert's rows on the drafter's card.
+    fn root_bytes(capacity:u32)->usize {capacity as usize*(10240*2+12*2)}
+    /// `[peer, drafter]` bytes of one stage's EXL3 wave; a single card has no peer.
+    pub fn exl3_device_bytes(package:&Path,capacity:u32,cards:usize)->Result<[usize;2]> {
+        ensure!(matches!(cards,1|2),"draft EXL3 experts run on one or two cards");
+        let workspace=Exl3Experts::workspace(package,capacity)?;
+        let mut bytes=if cards==2 {pair::Pair::exl3_device_bytes(workspace,capacity,LAYOUT)?}
+            else {[0,whole::Whole::device_bytes(workspace,capacity,LAYOUT)?]};
+        bytes[1]+=Self::root_bytes(capacity);
         Ok(bytes)
     }
     pub fn new(owner:&'w DsparkWeights<'a>,weights:[Rc<Weights<'a>>;2],stage:usize,capacity:u32)->Result<Self> {
         ensure!(stage<3 && owner.library.cuda_get_device()?==1,"draft TP2 transformer must reside on RTX1");
-        let device=Device {library:owner.library,id:1};
-        Ok(Self {pair:pair::Pair::new(weights,capacity,LAYOUT)?,
+        Self::over(owner,Routed::Pair(pair::Pair::new(weights,capacity,LAYOUT)?),stage,capacity)
+    }
+    pub fn new_exl3(owner:&'w DsparkWeights<'a>,experts:&Exl3Experts<'a>,stage:usize,capacity:u32)->Result<Self> {
+        let device=owner.standalone.device;
+        ensure!(stage<3 && owner.library.cuda_get_device()?==device.id
+            && experts.ranks.last().is_some_and(|rank|rank.device().id==device.id),"draft EXL3 stage or drafter card differs");
+        let routed=match &experts.ranks[..] {
+            [whole]=>Routed::Whole(whole::Whole::new(whole,None,capacity,LAYOUT)?),
+            [left,right]=>Routed::Pair(pair::Pair::new_exl3([left,right],[None,None],capacity,LAYOUT)?),
+            _=>anyhow::bail!("draft EXL3 experts run on one or two cards"),
+        };
+        Self::over(owner,routed,stage,capacity)
+    }
+    fn over(owner:&'w DsparkWeights<'a>,routed:Routed<'a>,stage:usize,capacity:u32)->Result<Self> {
+        let device=owner.standalone.device;
+        Ok(Self {routed,
             inputs:[Allocation::new(device,capacity as usize*10240,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?],
             shared:Allocation::new(device,capacity as usize*10240,Tag::drafter_workspace("v41/draft-tp2"))?,owner,stage,capacity})
     }
-    pub fn peer_stream(&self)->Rc<Stream<'a>> {self.pair.peer_stream()}
-    pub fn synchronize(&self)->Result<()> {let root=self.owner.standalone.drain();let peer=self.pair.drain_peer();root.and(peer)}
+    pub fn peer_stream(&self)->Option<Rc<Stream<'a>>> {match &self.routed {Routed::Pair(pair)=>Some(pair.peer_stream()),Routed::Whole(_)=>None}}
+    pub fn synchronize(&self)->Result<()> {
+        let root=self.owner.standalone.drain();
+        let peer=match &self.routed {Routed::Pair(pair)=>pair.drain_peer(),Routed::Whole(_)=>Ok(())};
+        root.and(peer)
+    }
     pub fn inputs(&self)->[CuteafdDeviceBuffer;3] {self.inputs.each_ref().map(|a|a.buffer)}
-    pub fn output(&self)->CuteafdDeviceBuffer {self.pair.output()}
+    pub fn output(&self)->CuteafdDeviceBuffer {match &self.routed {Routed::Pair(pair)=>pair.output(),Routed::Whole(whole)=>whole.output()}}
     /// Caller retains/drains external stream and destroys captured graphs first.
     pub unsafe fn enqueue(&mut self,router:&mut DsparkRouter<'_, '_>,shared:&mut DsparkSharedFfn<'_, '_>,rows:u32,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=self.capacity && router.matches_stage(self.owner,self.stage)
@@ -49,8 +134,54 @@ impl<'w,'a> RoutedWave<'w,'a> {
         unsafe {
             router.enqueue(inputs,rows as usize,stream)?;
             shared.enqueue(inputs[0],self.shared.buffer,rows,stream)?;
-            self.pair.enqueue(self.stage,rows,inputs,Some(self.shared.buffer),stream)
+            match &mut self.routed {
+                Routed::Pair(pair)=>pair.enqueue(self.stage,rows,inputs,Some(self.shared.buffer),stream),
+                Routed::Whole(whole)=>whole.enqueue(self.stage,rows,inputs,self.shared.buffer,stream),
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod exl3_tests {
+    use super::*;
+    use crate::families::deepseek_v41::v41_experts::{exl3_draft_package, exl3_tests::{catalog, write_package}};
+
+    /// The terms the planner prices per stage and lane (#887): W = package workspace with its
+    /// FP32 token sums; wire rows 5280 B, BF16 rows 10240 B, routes 2 x 12 B.
+    #[test]
+    fn exl3_draft_wave_prices_its_shards_and_exchange() -> Result<()> {
+        let (catalog, root) = (catalog(), tempfile::tempdir()?);
+        let packages = [1, 2].map(|cards| exl3_draft_package(root.path(), &catalog, cards).unwrap());
+        let missing = format!("{:#}", RoutedWave::exl3_device_bytes(&packages[0], 80, 1).unwrap_err());
+        assert!(missing.contains("exl3-v41_dspark-k34-mul1"), "{missing}");
+        write_package(&packages[0], [3, 4], 128, 3, 2304)?;
+        write_package(&packages[1], [3, 4], 128, 3, 1152)?;
+        for capacity in [1u32, 80, 128, 448] {
+            let rows = capacity as usize;
+            let root_rows = rows * (2 * 10240 + 2 * 12);
+            let whole = Exl3Experts::workspace(&packages[0], capacity)?;
+            assert_eq!(RoutedWave::exl3_device_bytes(&packages[0], capacity, 1)?,
+                [0, whole + rows * (5280 + 10240) + root_rows]);
+            let half = Exl3Experts::workspace(&packages[1], capacity)?;
+            assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?,
+                [half + rows * (5280 + 24), half + rows * (5280 + 20480 + 10240 + 10240) + root_rows]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_draft_arena_holds_all_three_stages_of_one_shard() -> Result<()> {
+        let catalog = catalog();
+        let (whole, _) = Exl3Experts::residency(&catalog, 0, 1, 0)?;
+        let halves = [0, 1].map(|rank| Exl3Experts::residency(&catalog, rank as i32, 2, rank).unwrap().0);
+        for (arena, cards, rank) in [(whole, 1, 0), (halves[0], 2, 0), (halves[1], 2, 1)] {
+            let stages = crate::shared::experts::exl3::regions(&catalog, Exl3Experts::layers(cards, rank))?;
+            assert_eq!(stages.len(), 3);
+            assert!(arena >= stages.iter().map(|(_, bytes)| bytes).sum::<usize>());
+        }
+        assert!(halves.iter().all(|&half| half < whole && half > whole / 3), "{whole} {halves:?}");
+        Ok(())
     }
 }
 

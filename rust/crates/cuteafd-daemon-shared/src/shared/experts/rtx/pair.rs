@@ -1145,11 +1145,17 @@ pub struct OwnerInputs<'s, 'a> {
 }
 
 struct OwnerRank<'a> {
-    // Streams drain before launch owners and immutable weights are released.
-    stream: crate::shared::memory::device::Stream<'a>,
     ready: crate::shared::memory::device::Event<'a>,
     timing: Option<[crate::shared::memory::device::Event<'a>; 2]>,
     execution: OwnerExecution<'a>,
+    // Last: an execution that failed to record its completion drains this stream itself.
+    stream: crate::shared::memory::device::Stream<'a>,
+}
+impl Drop for OwnerRank<'_> {
+    fn drop(&mut self) {
+        // Launch owners and immutable weights are released only after their work.
+        self.stream.drain_or_abort("owner expert rank");
+    }
 }
 
 /// The loader and admission share the same arithmetic/output selection.
@@ -1181,6 +1187,14 @@ impl<'p> OwnerPolicy<'p> {
     pub fn exl3(package: &'p std::path::Path) -> Self {
         Self::Exl3 { package, selection: super::RtxSelectionPolicy::CanonicalDecode }
     }
+    /// The widest partial a rank of this policy hands its owner. Native kernels may
+    /// publish one plane per route at some capacities; EXL3 always sums per token.
+    fn widest_partial(self, geometry: cuteafd_core::ExpertGeometry) -> super::PartialLayout {
+        match self {
+            Self::Native { .. } => super::PartialLayout::Routes { topk: geometry.topk as usize },
+            Self::Exl3 { .. } => super::PartialLayout::Tokens,
+        }
+    }
 }
 
 pub struct OwnerPair<'a> {
@@ -1205,12 +1219,12 @@ impl<'a> OwnerPair<'a> {
                     super::exl3::Exl3Tp2::input_format_for(geometry),
                     crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
         };
-        Self::allocation_sizes(backend, capacity, geometry)?.into_iter()
+        Self::allocation_sizes(backend, capacity, geometry, policy.widest_partial(geometry))?.into_iter()
             .try_fold(0usize, |sum, n| sum.checked_add(n).context("owner arena overflow"))
     }
     fn allocation_sizes(backend: [usize; 2], capacity: u32,
-        geometry: cuteafd_core::ExpertGeometry) -> Result<[usize; 4]> {
-        let reduce = super::combine::OwnerReduce::allocation_sizes(capacity, geometry)?;
+        geometry: cuteafd_core::ExpertGeometry, widest: super::PartialLayout) -> Result<[usize; 4]> {
+        let reduce = super::combine::OwnerReduce::allocation_sizes(capacity, geometry, widest)?;
         Ok([backend[0], backend[1], reduce[0], reduce[1]])
     }
 
@@ -1247,6 +1261,12 @@ impl<'a> OwnerPair<'a> {
                 && weights[0].uses_bf16_input() == weights[1].uses_bf16_input(),
             "owner pair layer/input contract differs"
         );
+        let widest = match (&weights[0], &weights[1]) {
+            (OwnerWeights::Native(_), OwnerWeights::Native(_)) =>
+                super::PartialLayout::Routes { topk: geometry.topk as usize },
+            (OwnerWeights::Exl3(_), OwnerWeights::Exl3(_)) => super::PartialLayout::Tokens,
+            _ => anyhow::bail!("owner pair mixes native and EXL3 ranks"),
+        };
         let mut make_rank = |rank: usize| -> Result<OwnerRank<'a>> {
             let execution = weights[rank].execution(modules[rank].take())?;
             ensure!(
@@ -1274,12 +1294,14 @@ impl<'a> OwnerPair<'a> {
                     super::Combine::OwnerReduce { owner: 0 },
                     max_rows,
                     geometry,
+                    widest,
                 )?,
                 super::combine::OwnerReduce::new(
                     devices,
                     super::Combine::OwnerReduce { owner: 1 },
                     max_rows,
                     geometry,
+                    widest,
                 )?,
             ],
             ranks: [make_rank(0)?, make_rank(1)?],
@@ -1541,6 +1563,19 @@ mod tests {
     }
 
     #[test]
+    fn owner_rank_outlives_a_failed_completion_record() -> anyhow::Result<()> {
+        use crate::shared::{experts::rtx::exl3::{assert_drains_before_stream_destruction, Exl3Tp2},
+            memory::device::{Device, Event, Stream}};
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let execution = super::OwnerExecution::Exl3(Exl3Tp2::failed_record_for_test(device, stream.raw)?);
+        let rank = super::OwnerRank { stream, ready: Event::new(device)?, timing: None, execution };
+        assert_drains_before_stream_destruction(&fixture, rank)
+    }
+
+    #[test]
     fn whole_executor_binds_nonzero_native_f32_and_bf16_prefixes() -> anyhow::Result<()> {
         use super::*;
         struct Backend(PartialDtype, super::super::PartialLayout);
@@ -1619,14 +1654,17 @@ mod tests {
                     else { NativeOutputPolicy::TokenSums });
                 let partial = unit as usize * 5120 * if nvfp4 { 12 } else if sums { 4 } else { 24 };
                 let native = NativeTp2::allocation_sizes(12345, geometry, unit as usize, output, nvfp4)?;
-                let requests = OwnerPair::allocation_sizes(native, unit, geometry)?;
+                let requests = OwnerPair::allocation_sizes(native, unit, geometry,
+                    OwnerPolicy::native_for(nvfp4, sums).widest_partial(geometry))?;
                 assert_eq!(requests, [12345, partial, unit as usize * 5120 * 6 * 4, unit as usize * 5120 * 2]);
                 assert_eq!(requests.into_iter().sum::<usize>(), 12345 + partial + unit as usize * 133120);
             }
             let exl3 = OwnerPolicy::exl3(std::path::Path::new("fixture"));
             assert!(matches!(exl3, OwnerPolicy::Exl3 { selection: RtxSelectionPolicy::CanonicalDecode, .. }));
-            let requests = OwnerPair::allocation_sizes([67890, unit as usize * 5120 * 4], unit, geometry)?;
-            assert_eq!(requests.into_iter().sum::<usize>(), 67890 + unit as usize * 153600);
+            let requests = OwnerPair::allocation_sizes([67890, unit as usize * 5120 * 4], unit, geometry,
+                exl3.widest_partial(geometry))?;
+            // Rank sums, one staged peer plane and the BF16 result.
+            assert_eq!(requests, [67890, unit as usize * 20480, unit as usize * 20480, unit as usize * 10240]);
         }
         Ok(())
     }

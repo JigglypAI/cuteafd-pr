@@ -32,7 +32,7 @@ use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
-use std::rc::Rc;
+use std::{path::{Path, PathBuf}, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
 mod expert_backend;
 mod tp2;
@@ -84,14 +84,32 @@ impl DsparkBudget {
 enum ExpertStages<'a> {
     Tp2([Rc<tp2::Weights<'a>>;2]),
     Full([ExpertWeights<'a>; 3]),
+    Exl3(tp2::Exl3Experts<'a>),
 }
 /// Which routed-expert backend a dSpark drafter executes, without its weights.
 #[derive(Clone, Copy)]
-pub enum DraftExpertKind {
+pub enum DraftExpertKind<'p> {
     /// Native BF16 experts, whole on the drafter's GPU.
     Full,
     /// `--tp2-dspark-experts`: native halves on both RTX.
     Tp2,
+    /// EXL3 experts run by `package`: whole on the drafter's GPU, or halves on both RTX.
+    Exl3 { package: &'p Path, cards: usize },
+}
+impl<'p> DraftExpertKind<'p> {
+    /// The backend this checkpoint drafts with; `package` is [`draft_package`]'s answer for it.
+    fn select(package: &'p Option<PathBuf>, tp2_experts: bool) -> Self {
+        match package {
+            Some(package) => Self::Exl3 { package, cards: 1 + usize::from(tp2_experts) },
+            None if tp2_experts => Self::Tp2,
+            None => Self::Full,
+        }
+    }
+}
+/// The EXL3 package drafting this checkpoint, or `None` for native experts.
+fn draft_package(library: &NativeLibrary, catalog: &OfficialV41Catalog, tp2_experts: bool) -> Result<Option<PathBuf>> {
+    catalog.exl3().map(|_| super::exl3_draft_package(library.artifact_root(), catalog, 1 + usize::from(tp2_experts)))
+        .transpose()
 }
 
 /// Weight-free sizing of every dSpark owner. Loaded weights size through the
@@ -101,7 +119,7 @@ pub enum DraftExpertKind {
 pub struct DsparkShape<'library> {
     pub library: &'library NativeLibrary,
     pub width: usize,
-    pub experts: DraftExpertKind,
+    pub experts: DraftExpertKind<'library>,
 }
 
 impl DsparkShape<'_> {
@@ -110,6 +128,7 @@ impl DsparkShape<'_> {
             DraftExpertKind::Tp2 => Ok(tp2::RoutedWave::device_bytes(self.library, capacity)?[1]),
             DraftExpertKind::Full => ExpertWeights::plan_execution(ExpertLayer::Dspark { stage: 0 },
                 self.library, capacity, capacity, false)?.total(),
+            DraftExpertKind::Exl3 { package, cards } => Ok(tp2::RoutedWave::exl3_device_bytes(package, capacity, cards)?[1]),
         }
     }
     pub fn ffn_bytes(&self, capacity: u32) -> Result<usize> {
@@ -132,10 +151,14 @@ impl DsparkShape<'_> {
             .context("dSpark chain budget overflow")
     }
     pub fn peer_chain_bytes(&self, requests: u32) -> Result<usize> {
-        if let DraftExpertKind::Tp2 = self.experts {
-            let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.width)?;
-            tp2::RoutedWave::device_bytes(self.library, capacity)?[0].checked_mul(3).context("draft TP2 peer chain overflow")
-        } else { Ok(0) }
+        if let DraftExpertKind::Full | DraftExpertKind::Exl3 { cards: 1, .. } = self.experts { return Ok(0); }
+        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.width)?;
+        let peer = match self.experts {
+            DraftExpertKind::Full => 0,
+            DraftExpertKind::Tp2 => tp2::RoutedWave::device_bytes(self.library, capacity)?[0],
+            DraftExpertKind::Exl3 { package, cards } => tp2::RoutedWave::exl3_device_bytes(package, capacity, cards)?[0],
+        };
+        peer.checked_mul(3).context("draft TP2 peer chain overflow")
     }
 }
 
@@ -190,22 +213,23 @@ impl<'a> PreparedDspark<'a> {
 
 impl<'library> DsparkWeights<'library> {
     fn full_expert(&self, stage: usize) -> Option<&ExpertWeights<'library>> {
-        match &self.experts { ExpertStages::Full(weights) => weights.get(stage), ExpertStages::Tp2(_) => None }
+        match &self.experts { ExpertStages::Full(weights) => weights.get(stage), ExpertStages::Tp2(_) | ExpertStages::Exl3(_) => None }
     }
     /// The weight-free sizing view of these loaded weights.
-    pub fn shape(&self) -> DsparkShape<'library> {
+    pub fn shape(&self) -> DsparkShape<'_> {
         DsparkShape { library: self.library, width: self.draft_width, experts: match &self.experts {
             ExpertStages::Tp2(_) => DraftExpertKind::Tp2,
             ExpertStages::Full(_) => DraftExpertKind::Full,
+            ExpertStages::Exl3(experts) => DraftExpertKind::Exl3 { package: experts.package(), cards: experts.cards() },
         } }
     }
     fn expert_bytes(&self, capacity: u32) -> Result<usize> { self.shape().expert_bytes(capacity) }
     fn expert_wave(&self, stage: usize, capacity: u32) -> Result<DraftExperts<'_, 'library>> {
         ensure!(stage < 3, "invalid dSpark expert stage");
         match &self.experts {
-            ExpertStages::Tp2(weights) => Ok(DraftExperts::Tp2(tp2::RoutedWave::new(self,weights.clone(),stage,capacity)?)),
+            ExpertStages::Tp2(weights) => Ok(DraftExperts::Routed(tp2::RoutedWave::new(self,weights.clone(),stage,capacity)?)),
             ExpertStages::Full(weights) => Ok(DraftExperts::Full(weights[stage].execution_external(capacity, capacity, self.expert_bytes(capacity)?)?)),
-
+            ExpertStages::Exl3(experts) => Ok(DraftExperts::Routed(tp2::RoutedWave::new_exl3(self,experts,stage,capacity)?)),
         }
     }
     pub fn peer_chain_bytes(&self,requests:u32)->Result<usize> { self.shape().peer_chain_bytes(requests) }
@@ -224,24 +248,32 @@ impl<'library> DsparkWeights<'library> {
         catalog: &OfficialV41Catalog,
         capacity: u32,
     ) -> Result<DsparkBudget> {
-        Self::plan_with_width(library, catalog, capacity, 5)
+        Self::plan_with_width(library, catalog, capacity, 5, false)
     }
+    /// The drafter GPU's owners. Native plans always size whole experts here and
+    /// `tp2_experts` callers replace them; EXL3 plans size this GPU's own shard.
     fn plan_with_width(library: &NativeLibrary, catalog: &OfficialV41Catalog,
-        capacity: u32, width: usize) -> Result<DsparkBudget> {
+        capacity: u32, width: usize, tp2_experts: bool) -> Result<DsparkBudget> {
         ensure!(matches!(width, 5 | 7), "draft width must be five or seven");
-        let mut expert_resident_bytes = 0usize;
-        let mut load_staging_bytes = 0usize;
-        for stage in 0..3 {
-            let budget = ExpertWeights::plan(library, catalog, ExpertLayer::Dspark { stage })?;
-            expert_resident_bytes = expert_resident_bytes
-                .checked_add(budget.resident_bytes)
-                .context("dSpark expert residency overflow")?;
-            load_staging_bytes = load_staging_bytes.max(budget.device_staging_bytes);
+        let package = draft_package(library, catalog, tp2_experts)?;
+        let experts = DraftExpertKind::select(&package, package.is_some() && tp2_experts);
+        let (mut expert_resident_bytes, mut load_staging_bytes) = (0usize, 0usize);
+        if let DraftExpertKind::Exl3 { cards, .. } = experts {
+            (expert_resident_bytes, load_staging_bytes) =
+                tp2::Exl3Experts::residency(catalog, library.cuda_get_device()?, cards, cards - 1)?;
+        } else {
+            for stage in 0..3 {
+                let budget = ExpertWeights::plan(library, catalog, ExpertLayer::Dspark { stage })?;
+                expert_resident_bytes = expert_resident_bytes
+                    .checked_add(budget.resident_bytes)
+                    .context("dSpark expert residency overflow")?;
+                load_staging_bytes = load_staging_bytes.max(budget.device_staging_bytes);
+            }
         }
         let padding = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?.padding_bytes();
         let auxiliary_resident_bytes = NativeRtxTensors::plan(catalog, &Self::auxiliary_names(catalog))?
             .checked_add(padding).context("dSpark arena padding overflow")?;
-        let execution_bytes_per_wave = ExpertWeights::plan_execution(ExpertLayer::Dspark { stage: 0 }, library, capacity, capacity, false)?.total()?
+        let execution_bytes_per_wave = DsparkShape { library, width, experts }.expert_bytes(capacity)?
             .checked_mul(3)
             .context("dSpark stage workspace overflow")?;
         Ok(DsparkBudget {
@@ -278,7 +310,7 @@ impl<'library> DsparkWeights<'library> {
         let (resident, runtime, staging) = Self::serving_bytes(library, catalog, context_capacity, decode_rows, requests, lanes, width)?;
         // `load_serving_with_width` plans at the full request batch; its check is weights-only.
         let capacity = DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1, width)?;
-        let budget = Self::plan_with_width(library, catalog, capacity, width)?;
+        let budget = Self::plan_with_width(library, catalog, capacity, width, false)?;
         let peak = budget.load_bound()?;
         Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory {
             resident: resident as u64,
@@ -304,20 +336,15 @@ impl<'library> DsparkWeights<'library> {
         use cuteafd_loader_placement::placement::Demand;
         let (lanes, lane_requests) = draft_lanes(requests, lanes)?;
         let capacity = DsparkAttentionWave::projection_capacity_with_width(lane_requests, width)?;
-        let experts = if tp2_experts { DraftExpertKind::Tp2 } else { DraftExpertKind::Full };
+        let package = draft_package(library, catalog, tp2_experts)?;
+        let experts = DraftExpertKind::select(&package, tp2_experts);
         let shape = DsparkShape { library, width, experts };
-        let budget = Self::plan_with_width(library, catalog, capacity, width)?;
+        let budget = Self::plan_with_width(library, catalog, capacity, width, tp2_experts)?;
         // Weights on GPU1 (auxiliary, packed scales, grouped outputs, experts or
         // their GPU1 half) and, under TP2, the GPU0 half.
         // The loaders' exact weights-only load bound (`DsparkBudget::load_bound`).
         let (resident, peer_half, staging, loading_experts, loader_peak) = if tp2_experts {
-            let (mut half, mut stage) = ([0usize; 2], [0usize; 2]);
-            for rank in 0..2 { for stage_index in 0..3 {
-                let plan = crate::shared::memory::device::Device { library, id: rank as i32 }.run(|| ExpertWeights::plan(library, catalog,
-                    ExpertLayer::DsparkTp2 { stage: stage_index, rank }))?;
-                half[rank] += plan.resident_bytes;
-                stage[rank] = stage[rank].max(plan.device_staging_bytes);
-            }}
+            let (half, stage) = Self::expert_halves(library, catalog)?;
             let mut root = budget;
             root.expert_resident_bytes = half[1];
             root.load_staging_bytes = root.load_staging_bytes.max(stage[1]);
@@ -358,7 +385,7 @@ impl<'library> DsparkWeights<'library> {
         context_capacity: u32, decode_rows: u32, requests: u32, lanes: u8, width: usize) -> Result<(usize, usize, usize)> {
         let (lanes, members) = draft_lanes(requests, lanes)?;
         let capacity = DsparkAttentionWave::projection_capacity_with_width(members, width)?;
-        let budget = Self::plan_with_width(library, catalog, capacity, width)?;
+        let budget = Self::plan_with_width(library, catalog, capacity, width, false)?;
         let chain = [budget.execution_bytes_per_wave, budget.shared_execution_bytes_per_wave,
             budget.router_bytes_per_wave, budget.hc_bytes_per_wave,
             DsparkAttentionWave::device_bytes_with_width(library, members, width)?.checked_mul(3).context("draft attention overflow")?,
@@ -418,25 +445,42 @@ impl<'library> DsparkWeights<'library> {
         let (budget, _) = Self::tp2_budget(library, catalog, capacity, budgets, width)?;
         let devices = [crate::shared::memory::device::Device { library, id: 0 },
             crate::shared::memory::device::Device { library, id: 1 }];
-        let weights=tp2::Weights::load_pair(devices,catalog,budgets,tp2::LAYOUT)?;
-        Self::load_with_experts(library,catalog,capacity,waves,budgets[1],pinned_staging_bytes,width,Some((weights,budget)))
+        let experts = match draft_package(library, catalog, true)? {
+            Some(package) => ExpertStages::Exl3(tp2::Exl3Experts::load(&devices, catalog, &package, capacity)?),
+            None => ExpertStages::Tp2(tp2::Weights::load_pair(devices,catalog,budgets,tp2::LAYOUT)?),
+        };
+        Self::load_with_experts(library,catalog,capacity,waves,budgets[1],pinned_staging_bytes,width,Some((experts,budget)))
+    }
+
+    /// Resident bytes and largest transient staging of each GPU's expert half.
+    fn expert_halves(library: &NativeLibrary, catalog: &OfficialV41Catalog) -> Result<([usize; 2], [usize; 2])> {
+        let (mut resident, mut staging) = ([0usize; 2], [0usize; 2]);
+        for rank in 0..2 {
+            let device = crate::shared::memory::device::Device { library, id: rank as i32 };
+            if catalog.exl3().is_some() {
+                (resident[rank], staging[rank]) = tp2::Exl3Experts::residency(catalog, device.id, 2, rank)?;
+                continue;
+            }
+            for stage in 0..3 {
+                let plan = device.run(|| ExpertWeights::plan(library, catalog, ExpertLayer::DsparkTp2 { stage, rank }))?;
+                resident[rank] = resident[rank].checked_add(plan.resident_bytes).context("draft TP2 residency overflow")?;
+                staging[rank] = staging[rank].max(plan.device_staging_bytes);
+            }
+        }
+        Ok((resident, staging))
     }
 
     fn tp2_budget(library: &NativeLibrary, catalog: &OfficialV41Catalog, capacity: u32,
         budgets: [usize; 2], width: usize) -> Result<(DsparkBudget, [usize; 2])> {
         ensure!(library.cuda_get_device()?==1,"TP2 dSpark transformer belongs on RTX1");
-        let devices=[crate::shared::memory::device::Device {library,id:0},crate::shared::memory::device::Device {library,id:1}];
-        let mut budget=Self::plan_with_width(library,catalog,capacity,width)?;
-        let mut resident=[0usize;2];let mut staging=[0usize;2];
-        for rank in 0..2 { for stage in 0..3 {
-            let plan=devices[rank].run(||ExpertWeights::plan(library,catalog,ExpertLayer::DsparkTp2 {stage,rank}))?;
-            resident[rank]=resident[rank].checked_add(plan.resident_bytes).context("draft TP2 residency overflow")?;
-            staging[rank]=staging[rank].max(plan.device_staging_bytes);
-        }}
-        let workspace=tp2::RoutedWave::device_bytes(library,capacity)?;
+        let mut budget=Self::plan_with_width(library,catalog,capacity,width,true)?;
+        let (resident,staging)=Self::expert_halves(library,catalog)?;
         budget.expert_resident_bytes=resident[1];
         budget.load_staging_bytes=budget.load_staging_bytes.max(staging[1]);
-        budget.execution_bytes_per_wave=workspace[1].checked_mul(3).context("draft TP2 workspace overflow")?;
+        if catalog.exl3().is_none() {
+            budget.execution_bytes_per_wave=tp2::RoutedWave::device_bytes(library,capacity)?[1]
+                .checked_mul(3).context("draft TP2 workspace overflow")?;
+        }
 
         let root_peak=budget.load_bound()?;
         let peer_peak=resident[0].checked_add(staging[0]).context("draft TP2 peer budget overflow")?;
@@ -450,6 +494,7 @@ impl<'library> DsparkWeights<'library> {
     pub fn prepare_serving_tp2(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         requests: u32, lanes: u8, budgets: [usize; 2], pinned_staging_bytes: usize, width: usize)
         -> Result<PreparedDspark<'library>> {
+        ensure!(catalog.exl3().is_none(), "pushed draft halves are native MXFP4; EXL3 drafters load from the checkpoint");
         let capacity = DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1, width)?;
         let (budget, resident) = Self::tp2_budget(library, catalog, capacity, budgets, width)?;
         Self::prepare_auxiliary(library, catalog, budgets[1], pinned_staging_bytes, width, budget, resident[1])
@@ -474,8 +519,8 @@ impl<'library> DsparkWeights<'library> {
     }
     fn load_with_experts(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         capacity:u32,waves:usize,device_budget:usize,pinned_staging_bytes:usize,width:usize,
-        tp2:Option<([Rc<tp2::Weights<'library>>;2],DsparkBudget)>)->Result<Self> {
-        let budget = if let Some((_,budget))=&tp2 {*budget} else {Self::plan_with_width(library, catalog, capacity, width)?};
+        loaded:Option<(ExpertStages<'library>,DsparkBudget)>)->Result<Self> {
+        let budget = if let Some((_,budget))=&loaded {*budget} else {Self::plan_with_width(library, catalog, capacity, width, false)?};
         let _ = waves;
         ensure!(
             budget.load_bound()? <= device_budget,
@@ -486,9 +531,13 @@ impl<'library> DsparkWeights<'library> {
             "dSpark auxiliary pinned staging must be 1 byte through 64 MiB"
         );
         let mut resident = 0usize;
-        let experts = if let Some((weights,_))=tp2 {
-            resident=weights[1].resident_bytes();
-            ExpertStages::Tp2(weights)
+        let experts = if let Some((experts,_))=loaded {
+            resident=match &experts { ExpertStages::Tp2(weights) => weights[1].resident_bytes(), _ => budget.expert_resident_bytes };
+            experts
+        } else if let Some(package) = draft_package(library, catalog, false)? {
+            resident=budget.expert_resident_bytes;
+            let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
+            ExpertStages::Exl3(tp2::Exl3Experts::load(&[device], catalog, &package, capacity)?)
         } else {
             let mut weights = Vec::with_capacity(3);
             for stage in 0..3 {
