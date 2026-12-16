@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -720,11 +721,15 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
             container_name="test-c",
             pidfile="/tmp/test-c.pid",
         )
-        times = iter([0.0, 0.1, 1.0, 5.0])
+        # Only the runner sees this clock: the process's own one also serves other threads, which
+        # would take its values, and the wait would never end.
+        now = [0.0]
+        clock = types.SimpleNamespace(
+            monotonic=lambda: now[0], sleep=lambda _seconds: now.__setitem__(0, now[0] + 1.0)
+        )
         stderr_buf = io.StringIO()
         with (
-            mock.patch.object(runner.time, "monotonic", side_effect=lambda: next(times, 99.0)),
-            mock.patch.object(runner.time, "sleep", return_value=None),
+            mock.patch.object(runner, "time", clock),
             mock.patch.object(
                 runner.subprocess,
                 "run",
