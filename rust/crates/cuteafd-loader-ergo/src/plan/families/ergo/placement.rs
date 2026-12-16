@@ -656,11 +656,25 @@ pub(super) fn layout(
             // serve-ergo's coordinator and `expertd-native` Spark workers run
             // this layout: the native world and header recipe were admitted
             // above (`NativeSparkFormat`, `checkpoint_ergo_native_recipe`), the
-            // same checks both roles repeat at startup. WIP launch only: the
-            // family stays Planned, so release readiness remains refused.
+            // same checks both roles repeat at startup.
             report.native_serving_admitted = true;
+            let checkpoint = input.checkpoint();
+            let cell = super::measured::ServingCell {
+                config: &checkpoint.config,
+                core: checkpoint.core_view(),
+                rtx: gpus,
+                sparks: active_sparks,
+                drafted,
+                kv: opts.ergo_kv,
+                prefill_replies: partial_policy.prefill,
+            };
+            for warning in cell.unmeasured() {
+                // The note reaches a plan's output; `plan` logs the warning only with RUST_LOG set.
+                memory.notes.push(warning.format());
+                report.unqualified_work_warnings.push(warning);
+            }
         } else {
-            let blocker = "sizing-only layout: Ergo serving without Spark expert ranks has no qualified launch path (not launchable in this build)";
+            let blocker = "sizing-only layout: Ergo serving without Spark expert ranks has no launch path (not launchable in this build)";
             memory.notes.push(blocker.into());
             report.hints.push(cuteafd_loader_plan::plan::Hint {
                 what: blocker.into(),

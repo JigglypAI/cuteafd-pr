@@ -614,7 +614,10 @@ impl PlanReport {
 
     fn launchable(&self, wip: bool) -> bool {
         let planned = wip && self.runtime == Some(RuntimeStatus::Planned) && self.native_serving_admitted;
+        // A layout sized without a serving path (Ergo without Sparks) never launches.
+        let sizing_only = self.sizing_admitted && !self.native_serving_admitted;
         (self.runtime != Some(RuntimeStatus::Planned) || planned)
+            && !sizing_only
             && self.family.is_some()
             && self.config_error.is_none()
             && self.missing_shards.is_empty()

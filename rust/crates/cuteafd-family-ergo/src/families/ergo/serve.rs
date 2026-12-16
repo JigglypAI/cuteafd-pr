@@ -985,6 +985,19 @@ pub(super) fn with_runtime<T>(
     ))?;
     let onboarded = admitted.placement.onboard_layers;
     let active_sparks = admitted.spark.spark_ranks;
+    for warning in (cuteafd_loader_ergo::plan::families::ergo::measured::ServingCell {
+        config: &checkpoint.config,
+        core: checkpoint.core_view(),
+        rtx: gpus,
+        sparks: active_sparks,
+        drafted: req.draft.is_some(),
+        kv,
+        prefill_replies: policy.prefill,
+    })
+    .unmeasured()
+    {
+        warning.emit();
+    }
     ensure!(
         onboarded <= cfg.routed_layers()
             && (active_sparks == req.peers.len() || active_sparks == 0),

@@ -1,4 +1,4 @@
-"""Release images carry the Qwen4 MoE ProgramKit and the expert packages of its cards (#875)."""
+"""Release images carry the Qwen4 MoE ProgramKit and the expert packages of the Qwen4 MoE and Ergo cards (#875)."""
 import hashlib
 import importlib.util
 import json
@@ -75,13 +75,13 @@ def test_kit_contract_is_the_packagers_inventory(release, packager):
 
 @pytest.fixture(scope="module")
 def grown(release, tmp_path_factory):
-    """The release scope before the FITQ and MUL1 entries, with the FITQ ones, and as it ships."""
+    """The release scope before the FITQ and MUL1 entries, with the FITQ ones, as it ships, and without Ergo."""
     payload = json.loads(MATRIX.read_text())
     folder = tmp_path_factory.mktemp("matrix") / "scripts/bench"
     folder.mkdir(parents=True)
     folder.joinpath("release-smoke-v6.json").write_bytes(MATRIX.with_name("release-smoke-v6.json").read_bytes())
     scopes = []
-    for left_out in (("-fitq-", "-k45-mul1-"), ("-k45-mul1-",), ()):
+    for left_out in (("-fitq-", "-moe-k45-mul1-"), ("-moe-k45-mul1-",), (), ("ergo-",)):
         entries = [entry for entry in payload["export_only_entries"] if not any(key in entry["name"] for key in left_out)]
         matrix = folder / MATRIX.name
         matrix.write_text(json.dumps({**payload, "export_only_entries": entries}))
@@ -117,7 +117,7 @@ def test_release_scope_adds_only_the_fitq_packages(release, grown):
 
 
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
-    changed, wanted = _added(release, *grown[1:])
+    changed, wanted = _added(release, *grown[1:3])
     package = "qwen4moe:exl3-k45-mul1"
     assert changed == {
         "EXPERT_FAMILIES": ({package}, set()),
@@ -127,6 +127,23 @@ def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
     spark, dual = (wanted[f"qwen4-moe-k45-mul1-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
     assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
     assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
+
+
+def test_release_scope_adds_only_ergo_for_its_four_cards(release, grown):
+    changed, wanted = _added(release, grown[3], grown[2])
+    package = "ergo:exl3-k45-mul1"
+    assert changed == {
+        "ERGO_AOT": ({"ON"}, {"OFF"}),
+        "EXPERT_FAMILIES": ({package}, set()),
+        "GENERIC_SPARK_COUNTS": ({"ergo:exl3=6"}, set()),
+    }
+    assert set(wanted) == {f"ergo-{quant}-export-{size}" for quant in ("mxfp4", "k45-mul1") for size in ("min", "max")}
+    for name, entry in wanted.items():
+        # The K4 package runs on the Sparks only; MXFP4 needs no package beside PROGRAMS.json.
+        spark = [package] if "k45" in name else []
+        assert (entry["experts"], entry["spark_experts"]) == ([], spark)
+        assert entry["spark_count"] == 6 and entry["dual"] == name.endswith("-max")
+        assert {"ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp"} <= set(entry["programs"])
 
 
 def test_publication_requirements_derive_the_kit_contract_from_the_revision(release):
