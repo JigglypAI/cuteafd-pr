@@ -5784,7 +5784,7 @@ mod measured_adoption_tests {
                     None,
                 )
             })?;
-            let captured = Arc::try_unwrap(events).unwrap().into_inner().unwrap();
+            let captured = std::mem::take(&mut *events.lock().unwrap());
             Ok((facts, captured))
         };
 
@@ -5849,7 +5849,7 @@ mod measured_adoption_tests {
             cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&emitted)), || {
                 warning.emit();
             });
-            let evs = Arc::try_unwrap(emitted).unwrap().into_inner().unwrap();
+            let evs = std::mem::take(&mut *emitted.lock().unwrap());
             assert_eq!(evs.len(), 1, "expected 1 warning on emit for {expected_cell}: {evs:?}");
             assert_eq!(evs[0].target, UNQUALIFIED_WORK_TARGET);
             assert_eq!(evs[0].level, Level::WARN);

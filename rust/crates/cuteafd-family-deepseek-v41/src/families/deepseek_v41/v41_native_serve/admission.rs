@@ -4828,7 +4828,8 @@ mod admission_tests {
             cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&events)), || {
                 f();
             });
-            Arc::try_unwrap(events).unwrap().into_inner().unwrap()
+            let seen = std::mem::take(&mut *events.lock().unwrap());
+            seen
         };
 
         let fp8_dir = tempfile::tempdir()?;
@@ -5484,7 +5485,8 @@ mod admission_tests {
             cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&events)), || {
                 f();
             });
-            Arc::try_unwrap(events).unwrap().into_inner().unwrap()
+            let seen = std::mem::take(&mut *events.lock().unwrap());
+            seen
         };
 
         let dir = tempfile::tempdir()?;
@@ -5698,7 +5700,8 @@ mod admission_tests {
             cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&cells)), || {
                 f();
             });
-            Arc::try_unwrap(cells).unwrap().into_inner().unwrap()
+            let seen = std::mem::take(&mut *cells.lock().unwrap());
+            seen
         };
 
         let dir = tempfile::tempdir()?;
