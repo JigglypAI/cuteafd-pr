@@ -279,20 +279,36 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
         assert [m['capacity'] for m in row['manifests']] == list(ext.CAPACITIES)
         assert row['source']['compute'] == [12, 1] and row['source']['sms'] == 48
 
-    # Merge into a copy of real spark_slot_census.json: existing rows stay identical, idempotent.
+    # Real spark_slot_census.json carries the 9 measured SM121/48 deepseek_v41:exl3 MUL1 rows
+    # matching the pinned SparkInfer revision, and merging replaces only those rows idempotently.
     real_census = ROOT / 'rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json'
     base_rows = json.loads(real_census.read_text())
+    pinned_rev = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())['revision']
+    real_v41 = [row for row in base_rows if ext._is_v41_exl3_row(row)]
+    assert [(r['width'], r['compact']) for r in real_v41] == [
+        (256, False), (384, False), (512, False), (640, False), (768, False), (1152, False),
+        (384, True), (512, True), (640, True),
+    ]
+    for row in real_v41:
+        assert row['sparkinfer_revision'] == pinned_rev
+        assert [m['capacity'] for m in row['manifests']] == list(ext.CAPACITIES)
+        m1 = next(m for m in row['manifests'] if m['capacity'] == 1)
+        m16 = next(m for m in row['manifests'] if m['capacity'] == 16)
+        assert m1['tile'] == m16['tile'] == ext._canonical_m1_tile(row['width'], row['compact'])
+
+    non_v41 = [row for row in base_rows if not ext._is_v41_exl3_row(row)]
     copy_path = tmp_path / 'spark_slot_census.json'
     copy_path.write_bytes(real_census.read_bytes())
     assert ext.main(['--export-dir', str(ord_dir), '--export-dir', str(cmp_dir),
                      '--census', str(copy_path), '--write']) == 0
-    merged = json.loads(copy_path.read_text())
-    assert merged[:len(base_rows)] == base_rows
-    assert len(merged) == len(base_rows) + 9
-    # Second write replaces deepseek_v41:exl3 rows cleanly without duplicating them.
+    first_bytes = copy_path.read_bytes()
+    merged = json.loads(first_bytes)
+    assert merged[:len(non_v41)] == non_v41
+    assert len(merged) == len(non_v41) + 9
+    # Second write replaces deepseek_v41:exl3 rows cleanly without duplicating them or reformatting.
     assert ext.main(['--export-dir', str(ord_dir), '--export-dir', str(cmp_dir),
                      '--census', str(copy_path), '--write']) == 0
-    assert json.loads(copy_path.read_text()) == merged
+    assert copy_path.read_bytes() == first_bytes
 
     # Fail-closed rejections: widened m16 tile, wrong compute, wrong sms, missing widths.
     for label, kwargs, pattern in (

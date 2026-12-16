@@ -158,6 +158,52 @@ def merge_census(census_path: Path, new_rows: list[dict]) -> list[dict]:
     return [*kept, *new_rows]
 
 
+def _is_v41_exl3_row(row: dict) -> bool:
+    return (row.get("family") == "deepseek_v41" and row.get("format") == "exl3"
+            and row.get("codebook") == "mul1")
+
+
+def write_census(census_path: Path, new_rows: list[dict]) -> list[dict]:
+    """Merge deepseek_v41:exl3 rows as compact single-line entries without reformatting prior rows."""
+    raw = census_path.read_text(encoding="utf-8")
+    existing = json.loads(raw)
+    merged = merge_census(census_path, new_rows)
+    lines = raw.splitlines()
+    # Preserve existing formatting verbatim when replacing only trailing compact rows or appending.
+    if lines and lines[-1].strip() == "]":
+        body = lines[:-1]
+        while body:
+            candidate = body[-1].strip().rstrip(",")
+            if candidate.startswith("{") and candidate.endswith("}"):
+                try:
+                    parsed = json.loads(candidate)
+                except json.JSONDecodeError:
+                    break
+                if isinstance(parsed, dict) and _is_v41_exl3_row(parsed):
+                    body.pop()
+                    continue
+            break
+        prefix_body = [*body[:-1], body[-1].rstrip().rstrip(",")] if body else []
+        prefix_text = "\n".join(prefix_body) + "\n]\n"
+        try:
+            prefix_rows = json.loads(prefix_text)
+        except json.JSONDecodeError:
+            prefix_rows = None
+        if prefix_rows is not None and not any(_is_v41_exl3_row(r) for r in prefix_rows):
+            if body and not body[-1].rstrip().endswith(","):
+                body[-1] = body[-1].rstrip() + ","
+            formatted = [
+                json.dumps(row, separators=(",", ":")) + ("," if idx + 1 < len(new_rows) else "")
+                for idx, row in enumerate(new_rows)
+            ]
+            out = "\n".join([*body, *formatted, "]"]) + "\n"
+            if json.loads(out) == merged:
+                census_path.write_text(out, encoding="utf-8")
+                return merged
+    census_path.write_text(json.dumps(merged, indent=1) + "\n", encoding="utf-8")
+    return merged
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-dir", type=Path, action="append", required=True,
@@ -175,8 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     rows = collect_rows(args.export_dir, require_all_widths=not args.partial_widths,
                         source_method=args.source_method)
     if args.write:
-        merged = merge_census(args.census, rows)
-        args.census.write_text(json.dumps(merged, indent=1) + "\n", encoding="utf-8")
+        merged = write_census(args.census, rows)
         print(f"Wrote {len(rows)} deepseek_v41:exl3 rows into {args.census} (total {len(merged)} rows)")
     else:
         print(json.dumps([
