@@ -2409,13 +2409,14 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let request_registered_span_bytes = request_ring.registered_span_bytes;
         let response_registered_span_bytes = response_ring.registered_span_bytes;
         let peer = addr.to_string();
-        let bootstrap_timeout = bootstrap_control_timeout(config.timeout);
+        let control_timeout = bootstrap_control_timeout(config.timeout);
         let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
         let (endpoint, stream, mut reader, start) = open_verbs_control_after_local_prepare(
             addr,
             &peer,
             Some(routed_local_ip),
-            bootstrap_timeout,
+            config.timeout,
+            control_timeout,
             || {
                 let mut endpoint = if retain_final_response {
                     NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
@@ -3177,13 +3178,14 @@ fn verbs_host_protocol_v2_roundtrip_blocking(
         crate::verbs_host_capabilities().preferred_alignment,
     )?;
     let peer = addr.to_string();
-    let bootstrap_timeout = bootstrap_control_timeout(config.timeout);
+    let control_timeout = bootstrap_control_timeout(config.timeout);
     let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
     let (endpoint, _stream, mut reader, start) = open_verbs_control_after_local_prepare(
         addr,
         &peer,
         Some(routed_local_ip),
-        bootstrap_timeout,
+        config.timeout,
+        control_timeout,
         || {
             NativeRdmaEndpoint::create_from_wire_bytes_on_device(
                 Arc::clone(&library),
@@ -4230,12 +4232,13 @@ impl VerbsHostMappedRdmaRing {
                 (device, Some(local_ip))
             }
         };
-        let bootstrap_timeout = bootstrap_control_timeout(transport.timeout);
+        let control_timeout = bootstrap_control_timeout(transport.timeout);
         let (endpoint, stream, mut reader, _start) = open_verbs_control_after_local_prepare(
             peer_addr,
             peer,
             routed_local_ip,
-            bootstrap_timeout,
+            transport.timeout,
+            control_timeout,
             || {
                 NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
                     Arc::clone(&library),
@@ -4858,11 +4861,17 @@ fn connect_control_stream_addr(
 /// Deferring `TcpStream::connect_timeout` until after `prepare_local` finishes
 /// guarantees the Spark worker's control-plane classifier never accepts an idle
 /// TCP socket while the coordinator is pinning/registering large RDMA rings.
+///
+/// `connect_timeout` bounds only the TCP connect handshake (`config.timeout`, e.g.
+/// 5 s default so unreachable peers fail fast), while `control_timeout` sets
+/// post-connect `read_timeout` / `write_timeout` (e.g.
+/// [`bootstrap_control_timeout`] with a 60 s floor for `Ready`).
 fn open_verbs_control_after_local_prepare<T, M, F, B>(
     peer_addr: SocketAddr,
     peer_label: &str,
     routed_local_ip: Option<IpAddr>,
-    timeout: Duration,
+    connect_timeout: Duration,
+    control_timeout: Duration,
     prepare_local: F,
     build_start: B,
 ) -> Result<(T, TcpStream, BufReader<TcpStream>, M)>
@@ -4873,8 +4882,8 @@ where
 {
     let local = prepare_local()?;
     let start = build_start(&local)?;
-    let mut stream = connect_control_stream_addr(peer_addr, peer_label, timeout)?;
-    configure_control_stream(&stream, timeout)?;
+    let mut stream = connect_control_stream_addr(peer_addr, peer_label, connect_timeout)?;
+    configure_control_stream(&stream, control_timeout)?;
     if let Some(expected_local_ip) = routed_local_ip {
         ensure_control_local_ip_matches_route(peer_addr, expected_local_ip, &stream)?;
     }
@@ -5161,10 +5170,12 @@ fn default_control_timeout() -> Duration {
     Duration::from_secs(60)
 }
 
-/// Control-plane bootstrap timeout floor: gives the remote Spark worker at least
-/// `default_control_timeout()` (60 s) to allocate/pin/register its own RDMA rings
-/// even when the caller uses `TcpTransportConfig::default()` (`5 s`), while
-/// honoring longer explicit timeouts (e.g. 120 s).
+/// Post-connect control-plane bootstrap timeout floor (`read_timeout` /
+/// `write_timeout` for the `Ready` handshake): gives the remote Spark worker at
+/// least `default_control_timeout()` (60 s) to allocate/pin/register its own
+/// RDMA rings even when the caller uses `TcpTransportConfig::default()` (`5 s`),
+/// while honoring longer explicit timeouts (e.g. 120 s). TCP connect itself uses
+/// the caller's `config.timeout` directly.
 fn bootstrap_control_timeout(requested: Duration) -> Duration {
     requested.max(default_control_timeout())
 }
@@ -5458,6 +5469,7 @@ mod persistent_tests {
                 &peer_addr.to_string(),
                 Some(crate::fabric::route_source(peer_addr)?),
                 Duration::from_secs(5),
+                bootstrap_control_timeout(Duration::from_secs(5)),
                 || {
                     prep_started_tx.send(()).unwrap();
                     release_prep_rx.recv().unwrap();
@@ -5524,6 +5536,7 @@ mod persistent_tests {
             &peer_addr.to_string(),
             None,
             Duration::from_secs(5),
+            bootstrap_control_timeout(Duration::from_secs(5)),
             || bail!("injected local ring registration failure"),
             |_| unreachable!("start builder must not run when prepare_local fails"),
         )
@@ -5558,6 +5571,7 @@ mod persistent_tests {
             &closed_addr.to_string(),
             None,
             Duration::from_secs(2),
+            bootstrap_control_timeout(Duration::from_secs(2)),
             move || Ok(DropWitness(dropped_for_prepare)),
             |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
         )
@@ -5588,6 +5602,7 @@ mod persistent_tests {
 
     #[test]
     fn bootstrap_control_timeout_enforces_60s_floor_and_preserves_longer_timeouts() {
+        assert_eq!(TcpTransportConfig::default().timeout, Duration::from_secs(5));
         assert_eq!(
             bootstrap_control_timeout(TcpTransportConfig::default().timeout),
             Duration::from_secs(60)
@@ -5597,9 +5612,264 @@ mod persistent_tests {
             Duration::from_secs(60)
         );
         assert_eq!(
+            bootstrap_control_timeout(Duration::from_millis(100)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
             bootstrap_control_timeout(Duration::from_secs(120)),
             Duration::from_secs(120)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_stalled_loopback_listener() -> Result<(socket2::Socket, TcpStream, SocketAddr)> {
+        // Keep Linux's single listen(0) accept slot full so the next TCP connect stalls
+        // and exercises `connect_timeout` without touching any external network.
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
+        socket.listen(0)?;
+        let addr = socket
+            .local_addr()?
+            .as_socket()
+            .context("stalled loopback listener address")?;
+        let queued = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+        Ok((socket, queued, addr))
+    }
+
+    fn assert_fast_tcp_connect_timeout(started: Instant, error: &anyhow::Error) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "TCP connect waited {:?}; expected fast connect timeout instead of 60s bootstrap floor: {error:#}",
+            started.elapsed()
+        );
+        assert!(
+            error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|io_err| io_err.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut in TCP connect error chain, got: {error:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_verbs_control_separates_tcp_connect_timeout_from_bootstrap_ready_floor() -> Result<()> {
+        // 1. Stalled TCP connect must obey `connect_timeout` (150 ms) rather than the 60 s control floor.
+        let (_stalled_sock, _queued, stalled_addr) = bind_stalled_loopback_listener()?;
+        let connect_timeout = Duration::from_millis(150);
+        let control_timeout = bootstrap_control_timeout(connect_timeout);
+        assert_eq!(control_timeout, Duration::from_secs(60));
+        let started = Instant::now();
+        let err = open_verbs_control_after_local_prepare(
+            stalled_addr,
+            &stalled_addr.to_string(),
+            None,
+            connect_timeout,
+            control_timeout,
+            || Ok(()),
+            |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
+        )
+        .unwrap_err();
+        assert_fast_tcp_connect_timeout(started, &err);
+
+        // 2. Once TCP connects, read/write timeouts must keep the 60 s floor (surviving a 150 ms Ready delay > 50 ms connect timeout).
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let peer_addr = listener.local_addr()?;
+        let server_join = thread::spawn(move || -> Result<()> {
+            let (mut server, _) = listener.accept()?;
+            configure_control_stream(&server, Duration::from_secs(5))?;
+            let mut reader = BufReader::new(server.try_clone()?);
+            let start = read_control_value(&mut reader)?;
+            assert_eq!(start["message"], "protocol_v2_persistent_start");
+            thread::sleep(Duration::from_millis(150));
+            write_control(&mut server, &serde_json::json!({ "message": "protocol_v2_persistent_ready" }))?;
+            Ok(())
+        });
+        let short_connect = Duration::from_millis(50);
+        let ((), stream, mut reader, _) = open_verbs_control_after_local_prepare(
+            peer_addr,
+            &peer_addr.to_string(),
+            None,
+            short_connect,
+            bootstrap_control_timeout(short_connect),
+            || Ok(()),
+            |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
+        )?;
+        assert_eq!(stream.read_timeout()?, Some(Duration::from_secs(60)));
+        assert_eq!(stream.write_timeout()?, Some(Duration::from_secs(60)));
+        let ready = read_control_value(&mut reader)?;
+        assert_eq!(ready["message"], "protocol_v2_persistent_ready");
+        drop(reader);
+        drop(stream);
+        server_join.join().unwrap()?;
+
+        // 3. Explicit longer timeout (120 s) must be preserved for post-connect I/O too.
+        let listener_long = TcpListener::bind(("127.0.0.1", 0))?;
+        let long_addr = listener_long.local_addr()?;
+        let long_join = thread::spawn(move || -> Result<()> {
+            let (server, _) = listener_long.accept()?;
+            configure_control_stream(&server, Duration::from_secs(5))?;
+            let mut reader = BufReader::new(server);
+            let _ = read_control_value(&mut reader)?;
+            Ok(())
+        });
+        let long_timeout = Duration::from_secs(120);
+        let ((), long_stream, _, _) = open_verbs_control_after_local_prepare(
+            long_addr,
+            &long_addr.to_string(),
+            None,
+            long_timeout,
+            bootstrap_control_timeout(long_timeout),
+            || Ok(()),
+            |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
+        )?;
+        assert_eq!(long_stream.read_timeout()?, Some(Duration::from_secs(120)));
+        assert_eq!(long_stream.write_timeout()?, Some(Duration::from_secs(120)));
+        drop(long_stream);
+        long_join.join().unwrap()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bootstrap_paths_use_config_timeout_for_tcp_connect_and_60s_floor_for_ready() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_BOOTSTRAP_TIMEOUT_SPLIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "verbs::persistent_tests::bootstrap_paths_use_config_timeout_for_tcp_connect_and_60s_floor_for_ready",
+                    "--nocapture",
+                ])
+                .env("CUTEAFD_RDMA_BOND_BALANCE", "off")
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_qp_faults(&library, 0, 0)?;
+        set_verbs_host_native_library_path(fixture.module_path().to_path_buf())?;
+        crate::fabric::install_loopback_fixture_port("fixture", std::net::Ipv4Addr::LOCALHOST);
+
+        let fast_config = TcpTransportConfig {
+            timeout: Duration::from_millis(150),
+            max_frame_bytes: 64 << 20,
+            timing: false,
+        };
+        let shape = crate::SparkSessionShape::new(64, 6144, 8, ExpertV2Dtype::Bf16)?;
+
+        // 1. VerbsHostProtocolV2PersistentClientSession::connect_local must fail fast on TCP connect timeout.
+        let (_s1, _q1, stalled_addr1) = bind_stalled_loopback_listener()?;
+        crate::worker_selection::seal_test_single_endpoint(stalled_addr1)?;
+        let terminal_owner = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let err = match VerbsHostProtocolV2PersistentClientSession::connect_local(
+            stalled_addr1,
+            &fast_config,
+            &shape,
+            0,
+            None,
+            None,
+            Some(Arc::clone(&terminal_owner)),
+            0,
+            Some(64),
+            Some(0),
+        ) {
+            Ok(_) => bail!("connect_local against stalled socket unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert_fast_tcp_connect_timeout(started, &err);
+        assert!(
+            !terminal_owner.load(Ordering::Acquire),
+            "clean teardown on connect timeout must not mark terminal_owner failed"
+        );
+        let reacquired = crate::worker_selection::reserve_peer_endpoint(
+            stalled_addr1,
+            &shape,
+            Some(64),
+            Some(0),
+        )?
+        .context("expected sealed endpoint 0 credit to be returned after connect timeout")?;
+        assert_eq!(reacquired.index(), 0);
+        drop(reacquired);
+
+        // 2. verbs_host_protocol_v2_roundtrip_blocking must fail fast on TCP connect timeout.
+        let (_s2, _q2, stalled_addr2) = bind_stalled_loopback_listener()?;
+        let started = Instant::now();
+        let err = verbs_host_protocol_v2_roundtrip_blocking(
+            stalled_addr2,
+            persistent_chunk_request(1),
+            fast_config.clone(),
+        )
+        .unwrap_err();
+        assert_fast_tcp_connect_timeout(started, &err);
+
+        // 3. VerbsHostMappedRdmaRing::connect must fail fast on TCP connect timeout.
+        let (_s3, _q3, stalled_addr3) = bind_stalled_loopback_listener()?;
+        let started = Instant::now();
+        let err = match VerbsHostMappedRdmaRing::connect(
+            &stalled_addr3.to_string(),
+            &fast_config,
+            VerbsHostMappedRdmaRingConfig::new(8192, 2)?,
+        ) {
+            Ok(_) => bail!("mapped ring connect against stalled socket unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert_fast_tcp_connect_timeout(started, &err);
+
+        // 4. connect_local must still enforce the 60 s floor when waiting for Ready after TCP connects.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let delayed_addr = listener.local_addr()?;
+        crate::worker_selection::seal_test_single_endpoint(delayed_addr)?;
+        let server_join = thread::spawn(move || -> Result<()> {
+            let (mut server, _) = listener.accept()?;
+            configure_control_stream(&server, Duration::from_secs(5))?;
+            let mut reader = BufReader::new(server.try_clone()?);
+            let start = read_control_value(&mut reader)?;
+            assert_eq!(start["message"], "protocol_v2_persistent_start");
+            thread::sleep(Duration::from_millis(300));
+            write_control(
+                &mut server,
+                &serde_json::json!({
+                    "message": "protocol_v2_bootstrap_error",
+                    "error": "delayed ready floor verified"
+                }),
+            )?;
+            Ok(())
+        });
+        let err = match VerbsHostProtocolV2PersistentClientSession::connect_local(
+            delayed_addr,
+            &fast_config,
+            &shape,
+            0,
+            None,
+            None,
+            None,
+            0,
+            Some(64),
+            Some(0),
+        ) {
+            Ok(_) => bail!("connect_local unexpectedly succeeded after bootstrap error frame"),
+            Err(err) => err,
+        };
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("waiting for protocol_v2_persistent_ready")
+                && err_msg.contains("delayed ready floor verified"),
+            "expected Ready wait to survive 300 ms (> 150 ms connect timeout) under 60 s floor, got: {err_msg}"
+        );
+        server_join.join().unwrap()?;
+        Ok(())
     }
 
     #[test]
@@ -5631,6 +5901,7 @@ mod persistent_tests {
             &peer_addr.to_string(),
             Some(stale_route),
             Duration::from_secs(5),
+            bootstrap_control_timeout(Duration::from_secs(5)),
             move || Ok(DropWitness(dropped_for_prepare)),
             |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
         )
