@@ -830,7 +830,7 @@ mod scratch_admission_tests {
             let mut head=ProjectionScratchLayout::new(7168,163840,64)?;
             head.rows=rows;
             layout.merge(&head)?;
-            assert_eq!(layout.bytes()?,expected);
+            assert_eq!(layout.bytes()?,expected+cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN);
             assert_eq!(layout.bytes()? - body,204_832_768);
             assert_eq!(layout.extents["partial"],293_601_280);
         }

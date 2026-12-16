@@ -92,6 +92,37 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
         };
         let decode = exact(DECODE_ROWS.min(total))?;
         for rows in [1, 4, 8, DECODE_ROWS].into_iter().filter(|&rows| rows <= total) { run("decode", rows, EXACT_BAR, &decode, false)?; }
+        // Rows taken from the launch before, rows rotated beside the routed experts' mix, and the live programs give the
+        // bits of a launch that rotates for itself.
+        let (mixed, header) = (Allocation::new(device, total * k * 2, TEST)?, Allocation::new(device, 16, TEST)?);
+        let launch = |rows: usize, step: InputStep, live: Option<usize>| -> Result<Vec<u8>> {
+            let mut actual = vec![0u8; live.unwrap_or(rows) * n * bytes];
+            device.run(|| {
+                library.copy_h2d(output.buffer, &vec![0xffu8; output.buffer.bytes])?;
+                let header = live.map(|live| {
+                    let value = cuteafd_ffi::DecodeStepHeader::new(live, rows, false)?;
+                    let words = [value.live_rows, value.bucket_rows, value.flags, value.stripe2_live_rows];
+                    library.copy_h2d(header.buffer, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())?;
+                    anyhow::Ok(cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?)
+                }).transpose()?;
+                program.local_from(rows, input.buffer, &weights, &decode, step, output.buffer, header, stream.raw)?;
+                stream.copy_d2h(&mut actual, Buffer { bytes: live.unwrap_or(rows) * n * bytes, ..output.buffer })
+            })?;
+            Ok(actual)
+        };
+        for rows in [1, 4, 8, DECODE_ROWS].into_iter().filter(|&rows| rows <= total && program.local_rotates_first(rows, false)) {
+            let alone = launch(rows, InputStep::Rotate, None)?;
+            ensure!(launch(rows, InputStep::Reuse, None)? == alone, "{stem}: reused rows at {rows}");
+            if program.has_input_mix() {
+                ensure!(launch(rows, InputStep::RotateAndMix(mixed.buffer), None)? == alone, "{stem}: mixing launch at {rows}");
+            }
+            let bucket = DECODE_ROWS.min(total);
+            if program.local_rotates_first(bucket, true) {
+                ensure!(launch(bucket, InputStep::Rotate, Some(rows))? == alone, "{stem}: live launch at {rows} of {bucket}");
+                ensure!(launch(bucket, InputStep::Reuse, Some(rows))? == alone, "{stem}: live reuse at {rows} of {bucket}");
+            }
+            println!("{stem} {book} rotation {} shared input at rows={rows}: equal bits", projection.rotation);
+        }
         if total > DECODE_ROWS {
             run("A16 prefill", total, EXACT_BAR, &exact(total)?, false)?;
             if let Some(bytes) = program.program.a8_scratch_bytes() {

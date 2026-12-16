@@ -583,7 +583,7 @@ mod tests {
         assert!(!storage.owners.contains_key("partial"));
         assert_eq!(storage.route_offsets["partial"], 0);
         assert_eq!(storage.owners["route arena"], layout.extents["partial"]);
-        assert_eq!(layout.bytes()?, layout.extents.values().sum::<usize>());
+        assert_eq!(layout.bytes()?, layout.extents.values().sum::<usize>() + ROTATED_ALIGN);
         assert!(layout.merge(&ProjectionScratchLayout::new(6144, 640, 64)?).is_err());
         Ok(())
     }

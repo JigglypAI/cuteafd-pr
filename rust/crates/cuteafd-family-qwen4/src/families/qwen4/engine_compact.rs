@@ -171,7 +171,7 @@ impl<'a> Qwen4Engine<'a> {
             let Some(rank) = self.compact.as_ref().and_then(|c| c.ranks.get(self.state_map.layers[index].owner)) else { continue };
             let Backend::Trellis(projections) = &rank.backend else { continue };
             let class = |name: &&str| layer.trellis_projections().find(|(n, _)| n == name)
-                .filter(|(_, weights)| projections.get(&key(weights)).is_some_and(|p| p.local_is_chain(1)))
+                .filter(|(_, weights)| projections.get(&key(weights)).is_some_and(|p| p.local_rotates_first(1, false)))
                 .and_then(|(_, weights)| rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied());
             for group in SAME_INPUT { reused += reused_rotations(&group.iter().map(class).collect::<Vec<_>>()); }
             premix_shared += usize::from(rank.premixed.contains(&index) && self.gate_mixes(rank, layer, true, 1));
@@ -403,10 +403,10 @@ impl<'a> Qwen4Engine<'a> {
         Ok(self.routed_premix(owner, index, rows)?.map(|premix| premix.rows))
     }
 
-    /// Whether the shared expert's gate launches as the exact chain, with an input program that can store the mix.
+    /// Whether the shared expert's gate rotates its rows in BF16 with an input program that can also store the mix.
     fn gate_mixes(&self, rank: &Rank<'_>, layer: &Qwen4Layer<'_>, decode: bool, rows: usize) -> bool {
         let (Backend::Trellis(projections), Ok(SplitWeights::Trellis(gate))) = (&rank.backend, layer.split("shared.gate")) else { return false };
-        projections.get(&key(gate)).is_some_and(|p| (decode || !p.has_a8()) && p.local_is_chain(rows) && p.has_input_mix())
+        projections.get(&key(gate)).is_some_and(|p| (decode || !p.has_a8()) && p.local_rotates_first(rows, false) && p.has_input_mix())
     }
 
     fn routed_premix(&self, owner: usize, index: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
@@ -436,7 +436,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// `held`: the input step whose rows of this same `input` the slot's scratch holds. Returns the one it holds
-    /// afterwards; a fused launch may overlay those rows with its own scratch.
+    /// afterwards: none after a launch that rotates inside its core.
     #[allow(clippy::too_many_arguments)]
     fn compact_linear_after(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, name: &str, input: *mut c_void,
         output: *mut c_void, rows: usize, held: Option<Held<'_>>, mix: Option<Buffer>) -> Result<Option<Held<'_>>> {
@@ -467,7 +467,7 @@ impl<'a> Qwen4Engine<'a> {
         // FITQ A8 prefill: chosen by phase (the prefill slot), never by row count.
         let a8 = !w.decode && projection.has_a8();
         let program = if a8 { policy.a8_input_program.as_deref() }
-            else { Some(policy.native_input.as_str()).filter(|_| projection.local_is_chain(rows)) };
+            else { Some(policy.native_input.as_str()).filter(|_| projection.local_rotates_first(rows, false)) };
         let step = rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied().zip(program);
         let reuse = step.is_some() && step == held;
         if a8 {
@@ -479,7 +479,7 @@ impl<'a> Qwen4Engine<'a> {
                 None if reuse => InputStep::Reuse,
                 None => InputStep::Rotate,
             };
-            projection.local_from(rows, input, weights, &slot.projection, input_step, output, self.execution_stream())?;
+            projection.local_from(rows, input, weights, &slot.projection, input_step, output, None, self.execution_stream())?;
         }
         Ok(step)
     }

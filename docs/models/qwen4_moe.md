@@ -369,18 +369,20 @@ before. Any other value is refused. In format 2 every matrix states its own widt
 shared and routed gate / up and the LM head. Their other inputs (`o_proj`, `out_proj`, `down_proj`) and
 all outputs rotate in 128. A width without an installed program is refused by name.
 
-- Core: only the input step differs. The wide programs (`trellis_input_k2048_r2048_bf16`, its INT8 prefill
-  form `trellis_input_k2048_r2048_<code>_a8`, and the fused K8 programs named `..._r2048_...`) stand beside
-  the 128-wide ones and share their core and output programs.
+- Core: only the input step differs. The wide programs (`trellis_input_k2048_r2048_bf16` and its INT8 prefill
+  form `trellis_input_k2048_r2048_<code>_a8`) stand beside the 128-wide ones and share their core and output
+  programs. The fused K8 programs named `..._k8_fused_prerotated` read the rows they leave; the head's
+  `..._r2048_..._k8_fused` rotates its own.
 - Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
   `expert_reply_exl3_input_mix_h2048_r2048`, then runs the unchanged expert kernels. The expert packages
   are the same for both formats.
 - Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and `index_qk`;
   the shared gate and up) rotate them once in the split decode chain, in either format, and in format 2 also
-  in INT8 prefill. Fused K8 programs rotate inside the launch and do not share.
+  in INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not
+  share.
 - Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
   launch also writes their mix (`trellis_input_k2048_r2048_mix_bf16`), so the owner launches none of its own.
-  Layers on Sparks, INT8 prefill and the fused K8 decode keep the separate mix.
+  Layers on Sparks and INT8 prefill keep the separate mix.
 
 Nothing here has an option. Each launch logs one line, `Qwen4 trellis input rotations`, with the widths in
 use, the number of wide core matrices, the routed layers with a mix, whether the rotation is shared, and how

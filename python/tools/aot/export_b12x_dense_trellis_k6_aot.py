@@ -484,6 +484,14 @@ def _a8_policy(name, book, bits, shared=None, rotation=None):
             "a8_program": f"trellis_{name}_{book}{width}_a8_prequant"}
 
 
+def _wide_fused(name, book, rotation, shared):
+    """Name and extra parameters of the fused K8 program of a wide policy: one that rotates its own rows for a matrix
+    that shares them with none (`WIDE_ALONE`), else one that takes the rows the input program rotated for all."""
+    if _wide_is("alone", name, 8, shared):
+        return f"trellis_{name}_r{rotation}_{book}_k8_fused", {"rotation": rotation}
+    return f"trellis_{name}_{book}_k8_fused_prerotated", {"prerotated": True}
+
+
 def _codebooks(name, bits=6, shared=None):
     """Codebooks of `name` at `bits`; `shared` (see `shared_codebooks`) widens an owner
     of a geometry other selected families also use."""
@@ -519,7 +527,7 @@ def row_policies(families=("kimik3",)):
                     **({"input_mix_program": f"trellis_input_k{k}_r{rotation}_mix_bf16"}
                        if _wide_is("mix", name, bits, shared) else {}),
                     output_program=f"trellis_output_n{n}_{output_dtype(k, n, side)}",
-                    **({"fused_program": f"trellis_{name}_r{rotation}_{book}_k8_fused"} if has_fused else {}),
+                    **({"fused_program": _wide_fused(name, book, rotation, shared)[0]} if has_fused else {}),
                     **_a8_policy(name, book, bits, shared, rotation)))
             result.append(dict(shape=name, input_features=k, output_features=n,
                 sharded_side=side, codebook=book,
@@ -683,9 +691,9 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
             result.append((f"trellis_{name}_{codebook}_k8_fused", "trellis_linear_fused", params,
                            partial(compile_trellis_linear_fused_aot, **params)))
             if rotation := wide_input(name, 8, codebook, shared):
-                wide = dict(params, rotation=rotation)
-                result.append((f"trellis_{name}_r{rotation}_{codebook}_k8_fused", "trellis_linear_fused", wide,
-                               partial(compile_trellis_linear_fused_aot, **wide)))
+                stem, extra = _wide_fused(name, codebook, rotation, shared)
+                wide = dict(params, **extra)
+                result.append((stem, "trellis_linear_fused", wide, partial(compile_trellis_linear_fused_aot, **wide)))
             if (k, n, side) in INKLING_TARGET_F32_GEOMETRIES:
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
@@ -738,9 +746,11 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
     Deduplicates against ``shapes_for(families)`` matched by ``_key(item)`` so shared
     geometries (e.g. ``step5_q`` = ``glmf_dense_gate_up``, ``step5_o_tp2`` =
     ``glmf_dense_down_tp2``, ``ernie55f_hca_o`` = ``glmf_kda_o``) emit the exact
-    legacy ``fused_program`` stem plus ``_live`` with matching codebooks.
+    legacy ``fused_program`` stem plus ``_live`` with matching codebooks. Where a wide matrix takes
+    rotated rows, the input programs that store them come along as ``*_live`` too.
     """
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
 
     built = tuple(f for f in families if f != "ergo")
     glmf_keys = {_key(item): WIDE_INPUTS["glmf"].get(item[0]) for item in shapes_for(("glmf",)) if _bits(item) == 8}
@@ -767,9 +777,21 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
                            partial(compile_trellis_linear_fused_aot, **params)))
             # A geometry shared with another family is exported in that family's width too, which no GLM Flash graph runs.
             if (rotation := wide_input(name, 8, codebook, shared)) and rotation == glmf_keys[_key(item)]:
-                wide = dict(params, rotation=rotation)
-                result.append((f"trellis_{name}_r{rotation}_{codebook}_k8_fused_live", "trellis_linear_fused", wide,
+                stem, extra = _wide_fused(name, codebook, rotation, shared)
+                wide = dict(params, **extra)
+                result.append((f"{stem}_live", "trellis_linear_fused", wide,
                                partial(compile_trellis_linear_fused_aot, **wide)))
+                if "prerotated" not in extra:
+                    continue
+                ingress = dict(features=k, input_dtype="bf16", max_rows=max_rows, rotation=rotation, output_dtype="bf16",
+                               live_rows=True)
+                mixes = [{}, {"mix": True}] if _wide_is("mix", name, 8, shared) else [{}]
+                for mix in mixes:
+                    stem = f"trellis_input_k{k}_r{rotation}{'_mix' if mix else ''}_bf16_live"
+                    if stem not in seen:
+                        seen.add(stem)
+                        result.append((stem, "trellis_input", {**ingress, **mix},
+                                       partial(compile_trellis_input_aot, **ingress, **mix)))
     return result
 
 

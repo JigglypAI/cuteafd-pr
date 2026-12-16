@@ -369,7 +369,7 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
 def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(monkeypatch, families):
     """The families share one worklist, and a family's live twins are picked from it by width and op alone. The wide
     inputs of Qwen4 MoE (exact-row graphs only) and GLM Flash must add nothing to the twins of the families built
-    beside them: the only wide live programs are GLM Flash's own fused K8 ones."""
+    beside them: the only wide live programs are GLM Flash's own fused K8 ones and the inputs whose rows they read."""
     def worklist(wide):
         with _isolated_aot_env(monkeypatch, dense_fitq=True, fused_fitq=True, fitq_a8=True, wide=wide) as (aot, live):
             work = [("dense_trellis_k6", *item) for item in aot.programs(families=families, input_dtype="bf16")]
@@ -377,7 +377,9 @@ def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(
             # GLM Flash's own widths: a geometry it shares with Qwen4 MoE is also built in that family's width.
             key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("rotation"))
             own = {key(p) for p in aot.row_policies(("glmf",)) if "rotation" in p}
-            fused = {p["fused_program"] for p in aot.row_policies(families) if key(p) in own and "fused_program" in p}
+            fused = {name for p in aot.row_policies(families) if key(p) in own and "fused_program" in p
+                     for name in (p["fused_program"], *([p[k] for k in ("native_input", "input_mix_program") if k in p]
+                                                        if p["fused_program"].endswith("_prerotated") else []))}
             return {f"{family}_{suffix}": params for family, suffix, _op, params, _ in work}, fused
 
     (plain, _), (wide, glmf_fused) = worklist(False), worklist(True)
@@ -389,8 +391,8 @@ def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(
     live = {name for name in added if name.endswith("_live") or wide[name].get("live_rows")}
     assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused} if "glmf" in families else set())
     assert live or "glmf" not in families
-    # The shared A8 cores read rows that are already rotated and quantized, so they state no rotation.
-    assert all(name.endswith("_a8_prequant") or wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
+    # The cores that read rows another program rotated state no rotation.
+    assert all(name.endswith("_a8_prequant") or wide[name].get("prerotated") or wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
     assert {name: wide[name] for name in plain} == plain
 
 
@@ -489,6 +491,10 @@ def test_every_fused_k8_live_emitter_matches_row_policies_and_fused_geometry(
                 and (p["input_features"], p["output_features"], p["sharded_side"], 8) in fam_keys
             }
             actual = {}
+            # GLM Flash's fused cores over rotated rows come with the live inputs that store them.
+            inputs = {suffix for suffix, op, params, _ in items if op == "trellis_input" and params["rotation"] == 4096}
+            assert bool(inputs) == (label == "glmf" and any(params.get("prerotated") for _, _, params, _ in items))
+            items = [item for item in items if item[0] not in inputs]
             for suffix, op, params, build in items:
                 assert op == "trellis_linear_fused", (label, suffix, op)
                 _validate_trellis_entry(op, params, geometry_fn, fused_geometry_fn, f"{label}:{suffix}")

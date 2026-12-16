@@ -463,6 +463,7 @@ pub(super) mod tests {
                 epsilon: 1e-5, bytes, predictor: false, kernel_rows: unit };
             let owner_layout = cuteafd_loader_placement::formats::head::native_private_scratch(native.shape, unit)?;
             assert_eq!(owner_layout.rows, unit);
+            let private_scratch = private_scratch + cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN as u64;
             assert_eq!(owner_layout.packed_bytes()? as u64, private_scratch);
             assert_eq!(plan.immutable_bytes(), (H * 4 + core_bytes) as u64 + private_scratch);
             assert_eq!(plan.workspace_bytes(), (logits * H * 4 + logits.min(64) * V * 4 + (4 << 20)) as u64);

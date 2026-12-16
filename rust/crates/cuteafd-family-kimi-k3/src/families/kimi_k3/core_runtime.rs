@@ -906,7 +906,7 @@ mod runtime_layout_tests {
         let other=ProjectionLayout{rows:64,extents:BTreeMap::from([("rotated",512),("partial",2048),
             ("table",8),("accumulator",1024)])};
         shared.merge(&other)?;
-        assert_eq!(shared.bytes()?,512+8+1024+4096);
+        assert_eq!(shared.bytes()?,512+cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN+8+1024+4096);
         let once=shared.clone();shared.merge(&other)?;assert_eq!(shared,once);
         assert!(shared.merge(&ProjectionLayout{rows:63,..other}).is_err());
         Ok(())

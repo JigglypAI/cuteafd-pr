@@ -775,17 +775,18 @@ impl<'a> Projection<'a> {
     }
     /// Whether a chain launch can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
     pub fn has_input_mix(&self)->bool { self.program.has_input_mix() }
-    /// Whether [`Self::local`] at `rows` leaves its rotated rows in the scratch, for [`InputStep::Reuse`].
-    pub fn local_is_chain(&self,rows:usize)->bool { self.program.local_is_chain(rows) }
+    /// Whether [`Self::local_from`] at `rows` has an input step of its own, which leaves the rotated rows in the scratch
+    /// for [`InputStep::Reuse`]. `live`: for a launch with a step header.
+    pub fn local_rotates_first(&self,rows:usize,live:bool)->bool { self.program.local_rotates_first(rows,live) }
     pub fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {
-        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,stream)
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,None,stream)
     }
-    /// [`Self::local`] with its input step chosen by the caller. For [`InputStep::Reuse`], the preceding launch on this
+    /// [`Self::local_live`] with its input step chosen by the caller. For [`InputStep::Reuse`], the preceding launch on this
     /// scratch rotated the same `input` with the same signs, width and program, and nothing has written the scratch since.
     #[allow(clippy::too_many_arguments)]
     pub fn local_from(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        step:InputStep,output:Buffer,stream:*mut c_void)->Result<()> {
+        step:InputStep,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
@@ -795,7 +796,7 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
-        self.program.local_from(rows,b,step,output,stream)?;Ok(())
+        self.program.local_from(rows,b,step,output,step_header,stream)?;Ok(())
     }
     /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
@@ -829,16 +830,7 @@ impl<'a> Projection<'a> {
     }
     pub fn local_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
-        ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
-        let policy=self.program.policy();
-        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
-            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
-        ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
-        ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
-            "trellis projection and resident weight geometry/width/codebook differ");
-        let b=scratch.buffers(input,weights);
-        self.program.local_live(rows,b,output,step_header,stream)?;Ok(())
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,step_header,stream)
     }
     /// Rank-local core + `H128/svh` egress for an input-split projection whose
     /// caller sums each rank's BF16 partial through a later FFN exchange.
@@ -1242,11 +1234,11 @@ mod upload_tests {
                 assert_eq!(got, expect, "side={side} out={out_dtype} fused={with_fused} rows={rows}");
                 // Rows rotated by an equal input step: the chain without `I`; refused wherever the chain does not run.
                 let chain = side == 1 && expect == "ICO";
-                assert_eq!(projection.local_is_chain(rows), chain, "side={side} fused={with_fused} rows={rows}");
+                assert_eq!(projection.local_rotates_first(rows, false), chain, "side={side} fused={with_fused} rows={rows}");
                 if side == 1 {
                     let before = fixture.events()?.len();
                     let dst = if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer };
-                    let shared = projection.local_from(rows, clear(input.buffer), &weights, &scratch, InputStep::Reuse, clear(dst), std::ptr::null_mut());
+                    let shared = projection.local_from(rows, clear(input.buffer), &weights, &scratch, InputStep::Reuse, clear(dst), None, std::ptr::null_mut());
                     let got: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
                     assert_eq!((shared.is_ok(), got.as_str()), (chain, if chain { "CO" } else { "" }), "fused={with_fused} rows={rows}");
                 }

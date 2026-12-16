@@ -1692,13 +1692,15 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
 @pytest.mark.parametrize("wide", [False, True])
 def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families, wide):
     """Multi-family deduplication must emit {fused_program}_live matching row_policies(families). With wide FITQ
-    inputs in the pin, that includes GLM Flash's own widths and leaves out Qwen4 MoE's."""
+    inputs in the pin, that includes GLM Flash's own widths, with the input programs whose rows the fused ones read, and
+    leaves out Qwen4 MoE's."""
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_dense_fitq=wide,
         supports_dense_fitq_q4k6=wide, supports_fused_fitq=wide, supports_wide_rotation=wide))
-    trellis_mod = _Compilers("b12x.integration.cuteafd.trellis_linear")
     package = sys.modules["b12x.integration.cuteafd"]
-    monkeypatch.setattr(package, "trellis_linear", trellis_mod, raising=False)
-    monkeypatch.setitem(sys.modules, trellis_mod.__name__, trellis_mod)
+    for mod_name in ("trellis_linear", "trellis_transform"):
+        trellis_mod = _Compilers(f"b12x.integration.cuteafd.{mod_name}")
+        monkeypatch.setattr(package, mod_name, trellis_mod, raising=False)
+        monkeypatch.setitem(sys.modules, trellis_mod.__name__, trellis_mod)
     import export_b12x_dense_trellis_k6_aot as dense_aot
 
     glmf_keys = {dense_aot._key(item) for item in dense_aot.shapes_for(("glmf",)) if dense_aot._bits(item) == 8}
@@ -1715,13 +1717,19 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         )
     live = dense_aot.glmf_fused_k8_live_programs(families=families)
     actual = {}
+    inputs = {stem: params for stem, op, params, _ in live if op == "trellis_input"}
+    assert set(inputs) == ({"trellis_input_k4096_r4096_bf16_live", "trellis_input_k4096_r4096_mix_bf16_live"} if wide else set())
     for stem, op, params, thunk in live:
+        if stem in inputs:
+            assert params["live_rows"] is True and params["rotation"] == 4096 and thunk()[3] == params
+            continue
         assert op == "trellis_linear_fused"
         assert params["live_rows"] is True
         assert thunk()[3]["live_rows"] is True
         actual[stem] = (params["input_features"], params["output_features"], params["sharded_side"], params["codebook"])
     assert actual == expected
-    assert any(params.get("rotation") for _, _, params, _ in live) == wide
+    assert any(params.get("rotation") and stem not in inputs for stem, _, params, _ in live) == wide
+    assert any(params.get("prerotated") for _, _, params, _ in live) == wide
     # When step5 and ernie55f precede glmf, shared geometries take their canonical stems; the
     # owner exports every selected family's codebooks (ERNIE's MUL1-only hca_o also carries the
     # MCG that GLM Flash's kda_o needs; review #2008).

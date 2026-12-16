@@ -95,19 +95,19 @@ split (`o_proj`, `down_proj`) and all outputs rotate in 128. A width without an 
 by name.
 
 - Core: only the input step differs. The wide programs (`trellis_input_k4096_r4096_bf16`,
-  `trellis_input_k1536_r512_bf16`, the INT8 prefill form `trellis_input_k4096_r4096_<code>_a8`, and the fused
-  K8 and live programs named `..._r4096_...` or `..._r512_...`) stand beside the 128-wide ones and share their
-  core and output programs.
+  `trellis_input_k1536_r512_bf16` and the INT8 prefill form `trellis_input_k4096_r4096_<code>_a8`) stand
+  beside the 128-wide ones and share their core and output programs. The fused K8 programs named
+  `..._k8_fused_prerotated` read the rows they leave; `..._r512_..._k8_fused` (`q_b`) and the head's
+  `..._r4096_..._k8_fused` rotate their own. Live graphs use the `_live` twins of the same programs.
 - Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
   `expert_reply_exl3_input_mix_h4096_r4096`, then runs the unchanged expert kernels. The expert packages are
   the same for both formats.
 - Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
   dense or shared gate and up) rotate them once in the K6 chain, in either format, and in format 2 also in
-  INT8 prefill. Fused K8 programs rotate inside the launch and do not share.
+  INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not share.
 - Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
   launch also writes their mix (`trellis_input_k4096_r4096_mix_bf16`). These experts then read the BF16 rows
-  directly. Experts on a Spark, in INT8 prefill and beside the fused K8 decode read the rows rounded to FP8
-  first, so the same expert gets slightly different input depending on where and in which phase it runs.
+  directly. Experts on a Spark and in INT8 prefill read the rows rounded to FP8 first, so the same expert gets slightly different input depending on where and in which phase it runs.
   Within decode, the input of a row never depends on the number of rows or on graph capture.
 
 Nothing here has an option. Each launch logs one line, `GLM Flash trellis input rotations`, with the widths

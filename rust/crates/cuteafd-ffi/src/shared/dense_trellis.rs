@@ -27,6 +27,8 @@ const STATIC_CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales"
 const OUTPUT: &[&str] = &["input", "svh", "output"];
 const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output"];
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
+/// A fused program that reads rows an input program rotated, in place of `x` and `suh`.
+const FUSED_ROTATED: &[&str] = &["rotated", "payload", "svh", "scratch", "output"];
 const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
 const A8_INPUT: &[&str] = &["x", "suh", "scratch"];
 const A8_PREQUANT: &[&str] = &["payload", "scratch", "output"];
@@ -148,6 +150,33 @@ struct FusedProgram<'a> {
     program: Program<'a>,
     max_rows: usize,
     raw_f32: bool,
+    /// It reads the rows an input program leaves in `rotated`: the exact chain's, or `live_input` for a live twin.
+    prerotated: bool,
+    live_input: Option<Program<'a>>,
+}
+
+fn prerotated(spec: &ProgramSpec) -> bool { spec.geometry["prerotated_input"].as_bool() == Some(true) }
+
+fn fused_pointers(raw_f32: bool, prerotated: bool) -> &'static [&'static str] {
+    if raw_f32 { FUSED_RAW } else if prerotated { FUSED_ROTATED } else { FUSED_EGRESS }
+}
+
+/// Binds the live twin `name` of `base`, with the live twin of `input` where it reads rotated rows.
+fn bind_fused_live<'a>(programs: &'a Programs<'a>, name: &str, base: &FusedProgram<'a>, input: &ProgramSpec,
+    max_rows: usize) -> Result<FusedProgram<'a>> {
+    let live_input = if base.prerotated { Some(bind_live_input(programs, input, max_rows)?) } else { None };
+    Ok(FusedProgram { program: programs.program(name, &with_live_pointer(fused_pointers(base.raw_f32, base.prerotated)))?,
+        max_rows, raw_f32: base.raw_f32, prerotated: base.prerotated, live_input })
+}
+
+/// The live twin of the input program `exact`, for at least `rows` rows.
+fn bind_live_input<'a>(programs: &'a Programs<'a>, exact: &ProgramSpec, rows: usize) -> Result<Program<'a>> {
+    let name = crate::live_program_name(&exact.name);
+    let live = programs.spec(&name)?;
+    crate::validate_live_twin(exact, live, &[])?;
+    if (live.capacity_rows as usize) < rows { return Err(DenseTrellisError::Invalid("live input program row capacity")); }
+    let pointers: &[&str] = if exact.pointers.len() == INPUT_MIX.len() { INPUT_MIX } else { INPUT };
+    Ok(programs.program(&name, &with_live_pointer(pointers))?)
 }
 
 /// Rows a single compiled non-fused live trellis core twin supports
@@ -306,12 +335,12 @@ impl<'a> DenseTrellis<'a> {
             Some(name) => {
                 let spec = programs.spec(name)?;
                 let max_rows = validate_fused_manifest(spec, geometry, codebook)?;
-                let raw_f32 = geometry.side == 2;
-                let pointers = if raw_f32 { FUSED_RAW } else { FUSED_EGRESS };
+                let (raw_f32, prerotated) = (geometry.side == 2, prerotated(spec));
                 workspace.fused = Some(fused_scratch_bytes(
                     geometry.rows.min(max_rows), geometry.input, geometry.output,
                 )?);
-                Some(FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 })
+                Some(FusedProgram { program: programs.program(name, fused_pointers(raw_f32, prerotated))?, max_rows, raw_f32,
+                    prerotated, live_input: None })
             }
             None => None,
         };
@@ -345,13 +374,8 @@ impl<'a> DenseTrellis<'a> {
                 let live_max_rows = validate_fused_live_manifest(
                     live_spec, base.program.spec(), geometry, codebook, base.max_rows,
                 )?;
-                let pointers = if base.raw_f32 { FUSED_RAW } else { FUSED_EGRESS };
-                let live_ptrs = with_live_pointer(pointers);
-                trellis.fused_live = Some(FusedProgram {
-                    program: programs.program(&live_name, &live_ptrs)?,
-                    max_rows: live_max_rows,
-                    raw_f32: base.raw_f32,
-                });
+                let live = bind_fused_live(programs, &live_name, base, trellis.input.spec(), live_max_rows)?;
+                trellis.fused_live = Some(live);
             }
         }
         trellis.unfused_live = load_unfused_live(programs, names)?;
@@ -461,7 +485,7 @@ impl<'a> DenseTrellis<'a> {
     pub fn fused_local(&self, rows: usize, input: Buffer, payload: Buffer, suh: Buffer, svh: Buffer,
         scratch: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
         self.rows(rows)?;
-        let fused = self.fused.as_ref().filter(|f| !f.raw_f32 && rows <= f.max_rows)
+        let fused = self.fused.as_ref().filter(|f| !f.raw_f32 && !f.prerotated && rows <= f.max_rows)
             .ok_or(DenseTrellisError::Invalid("fused local program unavailable for live rows"))?;
         let g = self.geometry;
         buffers("fused", &[
@@ -482,6 +506,38 @@ impl<'a> DenseTrellis<'a> {
                 stream,
             )?;
         }
+        Ok(())
+    }
+
+    /// Checks every operand of [`Self::fused_rotated`], before its input step launches.
+    fn check_fused_rotated(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>) -> Result<()> {
+        let g = self.geometry;
+        buffers("fused_rotated", &[
+            ("rotated", b.rotated, rows * g.input * 2),
+            ("payload", b.payload, self.payload_bytes()),
+            ("svh", b.svh, g.output * 2),
+            ("scratch", b.fused, fused_scratch_bytes(rows, g.input, g.output)?),
+            ("output", output, rows * g.output * g.output_dtype.bytes()),
+        ])?;
+        let operands = [b.rotated, b.payload, b.svh, b.fused, output];
+        disjoint(&operands)?;
+        if let Some(header) = step_header { validate_step_header("fused_rotated", header, b.rotated.device_id, &operands)?; }
+        Ok(())
+    }
+
+    /// Fused K8 decode + split-K/H128-egress of the rows an input step left in `b.rotated`.
+    fn fused_rotated(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
+        self.check_fused_rotated(rows, b, output, step_header)?;
+        let fused = if step_header.is_some() { &self.fused_live } else { &self.fused }.as_ref()
+            .filter(|f| f.prerotated && rows <= f.max_rows)
+            .ok_or(DenseTrellisError::Invalid("fused program over rotated rows unavailable for live rows"))?;
+        let mut pointers = vec![b.rotated.ptr, b.payload.ptr, b.svh.ptr, b.fused.ptr, output.ptr];
+        if let Some(header) = step_header { pointers.push(header.live_rows_ptr().cast_mut().cast()); }
+        // SAFETY: shape/device/extents and nonaliasing checked; caller keeps every allocation and
+        // stream live through completion and graph replay.
+        unsafe { fused.program.launch(&pointers, &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)], stream)?; }
         Ok(())
     }
 
@@ -522,7 +578,7 @@ impl<'a> DenseTrellis<'a> {
             return self.fused_local(rows, input, payload, suh, svh, scratch, output, stream);
         };
         self.rows(rows)?;
-        let fused = self.fused_live.as_ref().filter(|f| !f.raw_f32 && rows <= f.max_rows)
+        let fused = self.fused_live.as_ref().filter(|f| !f.raw_f32 && !f.prerotated && rows <= f.max_rows)
             .ok_or(DenseTrellisError::Invalid("live fused local program unavailable for bucket rows"))?;
         let g = self.geometry;
         buffers("fused_live", &[
@@ -1053,7 +1109,10 @@ fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook
         return Err(DenseTrellisError::Invalid("fused K8 capacity_rows"));
     }
     let live_rows = spec.geometry["live_rows"].as_bool().unwrap_or(false);
-    let mut expected_pointers: Vec<&str> = if g.side == 2 { FUSED_RAW } else { FUSED_EGRESS }.to_vec();
+    if prerotated(spec) && (g.side == 2 || spec.geometry.get("rotation").is_some()) {
+        return Err(DenseTrellisError::Invalid("fused K8 program over rotated rows states a rotation or a split input"));
+    }
+    let mut expected_pointers: Vec<&str> = fused_pointers(g.side == 2, prerotated(spec)).to_vec();
     if live_rows {
         expected_pointers.push("live_rows_ptr");
     }
@@ -1090,7 +1149,8 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
     if live_max_rows != base_max_rows {
         return Err(DenseTrellisError::Invalid("fused K8 _live capacity differs from base"));
     }
-    if program_rotation(&live_spec.geometry) != program_rotation(&base_spec.geometry) {
+    if program_rotation(&live_spec.geometry) != program_rotation(&base_spec.geometry)
+        || prerotated(live_spec) != prerotated(base_spec) {
         return Err(DenseTrellisError::Invalid("fused K8 _live input rotation differs from base"));
     }
     if parse_decode_route_thresholds(live_spec)? != parse_decode_route_thresholds(base_spec)? {
@@ -1716,7 +1776,7 @@ mod tests {
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
             let native = DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], None, g, "mul1").unwrap();
-            let d = DenseTrellisDispatch { native, policy: policy.clone(), input_mix: None, a8: None };
+            let d = DenseTrellisDispatch { native, policy: policy.clone(), input_mix: None, input_mix_live: None, a8: None };
             assert_eq!(d.live_covers(TrellisRoute::Local, 64), with_input);
             assert_eq!(d.missing_live(TrellisRoute::Local, 64).contains(&"in_live".to_string()), !with_input);
         }
@@ -1761,7 +1821,7 @@ mod tests {
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
             test(DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1")
-                .map(|native| DenseTrellisDispatch { native, policy: policy.clone(), input_mix: None, a8: None }));
+                .map(|native| DenseTrellisDispatch { native, policy: policy.clone(), input_mix: None, input_mix_live: None, a8: None }));
         };
         let base = || vec![input(false), core(false), output(false), fused(false)];
 
@@ -1890,7 +1950,7 @@ mod tests {
         let mut d_base = DenseTrellisDispatch {
             native: DenseTrellis::load_with_fused_base_only(&programs, ["in", "core", "out"], Some("fused"), g, "mul1").unwrap(),
             policy: policy.clone(),
-            input_mix: None, a8: None,
+            input_mix: None, input_mix_live: None, a8: None,
         };
         let bind_issues = d_base.bind_live(&programs, TrellisRoute::Core, &[64], true);
         assert!(
@@ -2227,9 +2287,9 @@ impl DenseTrellisPolicy {
         }
         Ok(())
     }
-    /// A program that rotates this policy's input does so in the policy's blocks.
+    /// A program that rotates this policy's input does so in the policy's blocks. One that reads rotated rows states none.
     fn check_rotation(&self, spec: &ProgramSpec) -> Result<()> {
-        if program_rotation(&spec.geometry) != Some(self.rotation) {
+        if !prerotated(spec) && program_rotation(&spec.geometry) != Some(self.rotation) {
             return Err(DenseTrellisError::Invalid("program input rotation differs from its row policy"));
         }
         Ok(())
@@ -2354,6 +2414,7 @@ impl DenseTrellisPolicy {
 pub struct DenseTrellisDispatch<'a> {
     native: DenseTrellis<'a>, policy: DenseTrellisPolicy,
     input_mix: Option<Program<'a>>,
+    input_mix_live: Option<Program<'a>>,
     a8: Option<A8Route<'a>>,
 }
 /// How a launch comes by its rotated rows ([`DenseTrellisDispatch::local_from`]).
@@ -2488,7 +2549,9 @@ impl<'a> DenseTrellisDispatch<'a> {
             fused_name,
             DenseTrellisGeometry{input:policy.input,output:policy.output,bits:policy.bits,side:policy.side,rows,
                 input_dtype:TrellisDType::Bf16,output_dtype},&policy.codebook)?;
-        Ok(Self {native,input_mix:Self::bind_input_mix(programs,&policy)?,policy,a8:None})
+        let mut dispatch=Self {native,input_mix:Self::bind_input_mix(programs,&policy)?,input_mix_live:None,policy,a8:None};
+        dispatch.bind_input_mix_live(programs)?;
+        Ok(dispatch)
     }
     /// Resolve only exact-row base programs without probing, validating, or loading optional
     /// `*_live` twins. Call [`Self::bind_live`] during bucket admission when live graphs activate.
@@ -2513,7 +2576,15 @@ impl<'a> DenseTrellisDispatch<'a> {
             },
             &policy.codebook,
         )?;
-        Ok(Self { native, input_mix: Self::bind_input_mix(programs, &policy)?, policy, a8: None })
+        Ok(Self { native, input_mix: Self::bind_input_mix(programs, &policy)?, input_mix_live: None, policy, a8: None })
+    }
+    /// A live graph over rotated rows mixes for the routed experts wherever the exact one does.
+    fn bind_input_mix_live(&mut self, programs: &'a Programs<'a>) -> Result<()> {
+        let Some(live) = self.native.fused_live.as_ref().filter(|live| live.prerotated) else { return Ok(()) };
+        if let Some(mix) = self.input_mix.as_ref().filter(|_| self.input_mix_live.is_none()) {
+            self.input_mix_live = Some(bind_live_input(programs, mix.spec(), live.max_rows)?);
+        }
+        Ok(())
     }
     fn bind_input_mix(programs: &'a Programs<'a>, policy: &DenseTrellisPolicy) -> Result<Option<Program<'a>>> {
         policy.input_mix_program.as_deref().map(|name| {
@@ -2583,7 +2654,6 @@ impl<'a> DenseTrellisDispatch<'a> {
                         issues.push(format!("{live_name} (capacity {} below required bucket {max_b})", live.max_rows));
                     }
                 } else {
-                    let pointers = if base.raw_f32 { FUSED_RAW } else { FUSED_EGRESS };
                     match programs.spec_optional(&live_name) {
                         Ok(None) => issues.push(live_name),
                         Err(err) => issues.push(format!("{live_name} (spec error: {err:#})")),
@@ -2599,16 +2669,13 @@ impl<'a> DenseTrellisDispatch<'a> {
                                 if let Some(max_b) = max_fused_bucket.filter(|&b| b > live_max_rows) {
                                     issues.push(format!("{live_name} (capacity {live_max_rows} below required bucket {max_b})"));
                                 } else {
-                                    let live_ptrs = with_live_pointer(pointers);
-                                    match programs.program(&live_name, &live_ptrs) {
-                                        Ok(program) => {
-                                            self.native.fused_live = Some(FusedProgram {
-                                                program,
-                                                max_rows: live_max_rows,
-                                                raw_f32: base.raw_f32,
-                                            });
-                                        }
+                                    match bind_fused_live(programs, &live_name, base, self.native.input.spec(), live_max_rows) {
+                                        Ok(live) => self.native.fused_live = Some(live),
                                         Err(err) => issues.push(format!("{live_name} (load failed: {err:#})")),
+                                    }
+                                    if let Err(err) = self.bind_input_mix_live(programs) {
+                                        self.native.fused_live = None;
+                                        issues.push(format!("{live_name} (input mix load failed: {err:#})"));
                                     }
                                 }
                             }
@@ -2746,7 +2813,7 @@ impl<'a> DenseTrellisDispatch<'a> {
             [&policy.native_input, &policy.native, &policy.output_program],
             DenseTrellisGeometry { input:policy.input, output:policy.output, bits:policy.bits,
                 side:policy.side, rows, input_dtype:TrellisDType::Bf16, output_dtype }, &policy.codebook)?;
-        Ok(Self { native, policy, input_mix: None, a8: None })
+        Ok(Self { native, policy, input_mix: None, input_mix_live: None, a8: None })
     }
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
@@ -2906,45 +2973,10 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.native.unfused_core_live(rows, b.input, b.suh, b.rotated, b.pointer_table, b.payload,
             b.scales, b.partial, b.accumulator, header, stream)
     }
-    /// Full local projection (side=1): single fused K8 decode launch when available
-    /// and within fused row capacity, otherwise the 3-program chain.
+    /// Full local projection (side=1): the fused K8 decode program within its row capacity, otherwise
+    /// the 3-program chain.
     pub fn local(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
-        self.native.rows(rows)?;
-        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
-        if self.native.can_fused_local(rows) {
-            return self.native.fused_local(rows, b.input, b.payload, b.suh, b.svh, b.fused, output, stream);
-        }
-        self.core(rows, b, stream)?;
-        self.output(rows, b.accumulator, b.svh, output, stream)
-    }
-    /// Whether [`Self::local`] runs `rows` as the three-program chain, which leaves the rotated rows in `b.rotated`.
-    pub fn local_is_chain(&self, rows: usize) -> bool {
-        self.policy.side != 2 && !self.native.static_prefill && !self.native.can_fused_local(rows)
-    }
-    /// Whether a launch can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
-    pub fn has_input_mix(&self) -> bool { self.input_mix.is_some() }
-    /// [`Self::local`] with its input step chosen by the caller. Every step leaves the rows in `b.rotated` and
-    /// `b.scales`, with the same bits, so the result has the bits of [`Self::local`].
-    pub fn local_from(&self, rows: usize, b: DenseTrellisBuffers, step: InputStep, output: Buffer,
-        stream: *mut c_void) -> Result<()> {
-        if matches!(step, InputStep::Rotate) { return self.local(rows, b, output, stream); }
-        self.native.rows(rows)?;
-        if !self.local_is_chain(rows) { return Err(DenseTrellisError::Invalid("rotated rows need the unfused local chain")); }
-        disjoint(&[b.rotated, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator])?;
-        buffers("rotated rows", &[("rotated", b.rotated, rows*self.policy.input*2)])?;
-        if let InputStep::RotateAndMix(mixed) = step {
-            let program = self.input_mix.as_ref().ok_or(DenseTrellisError::Invalid("input mix program not bound"))?;
-            let k = self.policy.input;
-            buffers("input mix", &[("input", b.input, rows*k*2), ("suh", b.suh, k*2), ("mixed", mixed, rows*k*2),
-                ("scales", b.scales, self.workspace().block_scales)])?;
-            disjoint(&[b.input, b.suh, b.rotated, mixed, b.scales])?;
-            // SAFETY: extents, devices and nonaliasing checked; the caller keeps every buffer and the
-            // stream live through completion and graph replay.
-            unsafe { program.launch(&[b.input.ptr, b.suh.ptr, b.rotated.ptr, mixed.ptr, b.scales.ptr],
-                &[Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)], stream)?; }
-        }
-        self.native.core(rows, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator, stream)?;
-        self.output(rows, b.accumulator, b.svh, output, stream)
+        self.local_from(rows, b, InputStep::Rotate, output, None, stream)
     }
     /// Zero-waste step-header variant of [`Self::local`]: `None` dispatches exact-row [`Self::local`];
     /// `Some(header)` validates ALL operands (including egress `svh`/`output` and all 16 header
@@ -2952,17 +2984,69 @@ impl<'a> DenseTrellisDispatch<'a> {
     /// `rows > 128`, device mismatch, or header overlap — never silently falling through to exact-row.
     pub fn local_live(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer,
         step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
-        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
-        let Some(header) = step_header else {
-            return self.local(rows, b, output, stream);
-        };
+        self.local_from(rows, b, InputStep::Rotate, output, step_header, stream)
+    }
+    /// Whether [`Self::local_from`] at `rows` has an input step of its own, which leaves the rotated rows in `b.rotated`:
+    /// the three-program chain, and a fused program over rotated rows. `live`: for a launch with a step header.
+    pub fn local_rotates_first(&self, rows: usize, live: bool) -> bool {
+        if self.policy.side == 2 || self.native.static_prefill { return false; }
+        if live { return self.native.fused_live.as_ref().is_some_and(|f| f.prerotated && rows <= f.max_rows); }
+        self.native.fused.as_ref().is_none_or(|f| f.prerotated || rows > f.max_rows)
+    }
+    /// Whether an input step can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
+    pub fn has_input_mix(&self) -> bool { self.input_mix.is_some() }
+    /// [`Self::local_live`] with its input step chosen by the caller, where [`Self::local_rotates_first`]. Every step
+    /// leaves the rows in `b.rotated`, and an exact one also writes `b.scales`, with the same bits, so the result has
+    /// the bits of [`Self::local_live`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_from(&self, rows: usize, b: DenseTrellisBuffers, step: InputStep, output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
         self.native.rows(rows)?;
-        if self.native.can_fused_local(rows) {
-            return self.native.fused_local_live(rows, b.input, b.payload, b.suh, b.svh, b.fused, output,
-                Some(header), stream);
+        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
+        let (fused, rotate) = (self.native.can_fused_local(rows), matches!(step, InputStep::Rotate));
+        let rotates_first = self.local_rotates_first(rows, step_header.is_some());
+        if !rotates_first && !rotate { return Err(DenseTrellisError::Invalid("this route has no input step to share")); }
+        if !rotates_first || (rotate && !fused) {
+            return match (fused, step_header) {
+                (true, header) => self.native.fused_local_live(rows, b.input, b.payload, b.suh, b.svh, b.fused, output, header, stream),
+                (false, Some(header)) => self.native.unfused_local_live(rows, b.input, b.suh, b.rotated, b.pointer_table,
+                    b.payload, b.scales, b.partial, b.accumulator, b.svh, output, header, stream),
+                (false, None) => { self.core(rows, b, stream)?; self.output(rows, b.accumulator, b.svh, output, stream) }
+            };
         }
-        self.native.unfused_local_live(rows, b.input, b.suh, b.rotated, b.pointer_table, b.payload,
-            b.scales, b.partial, b.accumulator, b.svh, output, header, stream)
+        if fused { self.native.check_fused_rotated(rows, b, output, step_header)?; }
+        else {
+            disjoint(&[b.rotated, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator])?;
+            buffers("rotated rows", &[("rotated", b.rotated, rows*self.policy.input*2)])?;
+        }
+        self.input_step(rows, b, step, step_header, stream)?;
+        if fused { return self.native.fused_rotated(rows, b, output, step_header, stream); }
+        self.native.core(rows, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator, stream)?;
+        self.output(rows, b.accumulator, b.svh, output, stream)
+    }
+    /// Leaves the rotated rows in `b.rotated`, unless the launch before did.
+    fn input_step(&self, rows: usize, b: DenseTrellisBuffers, step: InputStep,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
+        let k = self.policy.input;
+        let live = step_header.and(self.native.fused_live.as_ref()).and_then(|f| f.live_input.as_ref());
+        let (program, mixed) = match step {
+            InputStep::Reuse => return Ok(()),
+            InputStep::Rotate => (if step_header.is_some() { live } else { Some(&self.native.input) }, None),
+            InputStep::RotateAndMix(mixed) =>
+                (if step_header.is_some() { &self.input_mix_live } else { &self.input_mix }.as_ref(), Some(mixed)),
+        };
+        let program = program.ok_or(DenseTrellisError::Invalid("input program not bound"))?;
+        buffers("input step", &[("input", b.input, rows*k*2), ("suh", b.suh, k*2), ("rotated", b.rotated, rows*k*2),
+            ("mixed", mixed.unwrap_or(b.rotated), rows*k*2), ("scales", b.scales, self.workspace().block_scales)])?;
+        let operands: Vec<Buffer> = [b.input, b.suh, b.rotated].into_iter().chain(mixed).chain([b.scales]).collect();
+        disjoint(&operands)?;
+        if let Some(header) = step_header { validate_step_header("input_step_live", header, b.input.device_id, &operands)?; }
+        let pointers: Vec<*mut c_void> = operands.iter().map(|b| b.ptr)
+            .chain(step_header.map(|header| header.live_rows_ptr().cast_mut().cast())).collect();
+        // SAFETY: extents, devices and nonaliasing checked; the caller keeps every buffer and the
+        // stream live through completion and graph replay.
+        unsafe { program.launch(&pointers, &[Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)], stream)?; }
+        Ok(())
     }
     pub fn output(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         stream: *mut c_void) -> Result<()> { self.native.output(rows,accumulator,svh,output,stream) }
@@ -3008,9 +3092,6 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn has_a8(&self) -> bool { self.a8.is_some() }
     /// Capacity scratch the bound A8 program needs.
     pub fn a8_scratch_bytes(&self) -> Option<usize> { self.a8.as_ref().map(|a| a.scratch) }
-    /// Whether the A8 scratch keeps the quantized input rows after a launch, for another matrix's
-    /// `reuse` ([`Self::core_a8`]). A program that quantizes for itself is never followed by one that reads them.
-    pub fn a8_shares_input(&self) -> bool { self.a8.as_ref().is_some_and(|a| a.input.is_some()) }
     /// A8 prefill F32 core: the input rotated and quantized to INT8 per (row, K128), then one IMMA GEMM into the
     /// accumulator the exact core writes (FITQ row scales applied). K-split callers reduce it before egress
     /// exactly as after [`Self::core`]. `reuse`: the launch before this one on `b.a8` quantized the same rows with

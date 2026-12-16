@@ -690,10 +690,10 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=True)
     for families, (programs, policies, live) in expected.items():
         wide_programs, wide_policies, wide_live = parts(module, families)
-        is_wide = lambda p: "rotation" in p[2] or p[1] == "trellis_linear_fitq_a8_prequant"
+        is_wide = lambda p: "rotation" in p[2] or "prerotated" in p[2] or p[1] == "trellis_linear_fitq_a8_prequant"
         assert [p[:3] for p in wide_programs if not is_wide(p)] == [p[:3] for p in programs]
         assert [p for p in wide_policies if "rotation" not in p] == policies
-        assert [p[:3] for p in wide_live if "rotation" not in p[2]] == [p[:3] for p in live]
+        assert [p[:3] for p in wide_live if not is_wide(p)] == [p[:3] for p in live]
         wide = [p for p in wide_policies if "rotation" in p]
         added = {p[0]: p[2] for p in wide_programs if is_wide(p)}
         names = {p[0] for p in wide_programs}
@@ -713,8 +713,11 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
             # The routed experts read the rows of the shared gate and up: N 512 (Qwen4 MoE), 2048 and 1024 on two GPUs.
             assert ("input_mix_program" in p) == ((k, p["output_features"]) in ((2048, 512), (4096, 2048), (4096, 1024)))
             for key in keys:
-                if key in p and not (key == "a8_program" and "a8_input_program" in p):
+                if key in p and not (key == "a8_program" and "a8_input_program" in p) and (key != "fused_program" or head or alone):
                     assert added[p[key]]["rotation"] == rotation
+            if "fused_program" in p and not head and not alone:
+                assert p["fused_program"].endswith("_k8_fused_prerotated")
+                assert added[p["fused_program"]]["prerotated"] is True and "rotation" not in added[p["fused_program"]]
             if "input_mix_program" in p:
                 assert added[p["input_mix_program"]] == {**added[p["native_input"]], "mix": True}
             if "a8_input_program" in p:
@@ -729,11 +732,13 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
             assert all(narrow.get(key) != p[key] for key in keys if key in p)
             assert {p["native_program"], p["output_program"]} <= names
         assert set(added) == {p[key] for p in wide for key in keys if key in p}
-        # Of the wide fused programs, only those of GLM Flash's own widths have live twins.
-        twins = {p[0]: p[2] for p in wide_live if "rotation" in p[2]}
+        # Of the wide fused programs, only those of GLM Flash's own widths have live twins, with the inputs they read.
+        twins = {p[0]: p[2] for p in wide_live if is_wide(p)}
         own = _wide_rows("glmf", module) if "glmf" in families else {}
-        assert twins == {f"{p['fused_program']}_live": {**added[p["fused_program"]], "live_rows": True} for p in wide if "fused_program" in p
-                         and (p["input_features"], p["output_features"], p["sharded_side"], p["bits"]) in own}
+        names = {p[key] for p in wide if "fused_program" in p
+                 and (p["input_features"], p["output_features"], p["sharded_side"], p["bits"]) in own
+                 for key in ("fused_program", *(("native_input", "input_mix_program") if "prerotated" in p["fused_program"] else ())) if key in p}
+        assert twins == {f"{name}_live": {**added[name], "live_rows": True} for name in names}
 
 
 @pytest.mark.parametrize("fitq", [False, True])
