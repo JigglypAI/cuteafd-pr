@@ -609,6 +609,9 @@ def check_inventory(root, role, wanted, symbols=None):
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')
+                if entry['family'] == 'deepseek_v41' and 'dense_trellis_k6' in entry['programs']:
+                    require(scopes_module(Path(__file__).resolve().parents[2]).v41_exl3_dense_manifest_ok(manifest),
+                            'PROGRAMS.json lacks the V4.1 EXL3 dense trellis programs and scope')
                 if entry['context_split']:
                     context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'

@@ -48,7 +48,7 @@ def _dense():
 def test_dense_union_and_package_owners():
     dense, families = _dense()
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 11 and len(dense.shapes_for(families)) == 261
+    assert len(families) == 12 and len(dense.shapes_for(families)) == 289
     assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 70
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     widened = {p["codebook"]: p for p in recipe["row_policies"] if p["shape"] == "glm_q_b_tp2"}
@@ -63,8 +63,10 @@ def test_dense_union_and_package_owners():
         packages.update({k23, k23 + "-fitq", k23 + "-mul1"})
     if (q3 := "exl3/exl3-qwen4moe-k23q3-fitq") in assigned:
         packages.add(q3)
-    assert len(assigned) == 27 + len(packages)
+    assert len(assigned) == 29 + len(packages)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
+    assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
+    assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
 
 
 def _archive(root, digest):

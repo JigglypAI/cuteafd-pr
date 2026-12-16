@@ -756,9 +756,10 @@ def test_shared_geometries_export_every_selected_familys_codebooks(monkeypatch, 
 
 
 def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch):
-    """#887 Mia DS4.1 dense EXL3: 38 MUL1-only shapes across K6/K5 backbone and K4/K3 MTP,
-    F32 LM head (129280 / TP2 64640), BF16 shared_w2 TP2 (1152x5120 s2), zero K8 clones,
-    and zero drift on all existing dense trellis families."""
+    """#887 Mia DS4.1 dense EXL3: 28 exact MUL1-only shapes across K6/K5 backbone and
+    TP1-only K4/K3 MTP (keeping only the 3 shipped TP2 splits: head, shared_gate_up K5,
+    shared_down K5), F32 LM head (129280 / TP2 64640), BF16 shared_down TP2 (1152x5120 s2),
+    zero K8 clones, and zero drift on all existing dense trellis families."""
     module = load_exporter(monkeypatch)
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
@@ -771,24 +772,28 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
     monkeypatch.setitem(sys.modules, transforms.__name__, transforms)
 
     v41_shapes = module["V41_SHAPES"]
-    assert len(v41_shapes) == 38
+    assert len(v41_shapes) == 28
     assert module["shapes_for"](("v41",)) == v41_shapes
     by_bits = {}
     for item in v41_shapes:
         by_bits.setdefault(module["_bits"](item), []).append(item)
-    assert {b: len(items) for b, items in by_bits.items()} == {6: 3, 5: 11, 4: 12, 3: 12}
+    assert {b: len(items) for b, items in by_bits.items()} == {6: 3, 5: 9, 4: 8, 3: 8}
+    # Only the 3 shipped TP2 dense splits exist (no unused attention TP2 or MTP TP2).
+    assert sorted(item[0] for item in v41_shapes if item[0].endswith("_tp2")) == [
+        "v41_head_tp2", "v41_shared_down_tp2", "v41_shared_gate_up_tp2",
+    ]
 
     policies = module["row_policies"](("v41",))
-    assert len(policies) == 38
+    assert len(policies) == 28
     assert all(p["codebook"] == "mul1" for p in policies)
     assert {p.get("bits", 6) for p in policies} == {3, 4, 5, 6}
-    # LM head (TP1 129280, TP2 64640) outputs F32; shared_w2 TP2 (1152x5120 s2) outputs BF16.
+    # LM head (TP1 129280, TP2 64640) outputs F32; shared_down TP2 (1152x5120 s2) outputs BF16.
     by_shape = {(p["shape"], p.get("bits", 6)): p for p in policies}
     assert by_shape[("v41_head", 6)]["output_program"] == "trellis_output_n129280_f32"
     assert by_shape[("v41_head_tp2", 6)]["output_program"] == "trellis_output_n64640_f32"
     assert by_shape[("v41_indexer_q_b", 6)]["native_program"] == "trellis_v41_indexer_q_b_mul1"
     assert by_shape[("v41_q_a", 5)]["native_program"] == "trellis_v41_q_a_mul1_k5"
-    assert by_shape[("v41_o_b_tp2", 5)]["sharded_side"] == 1
+    assert by_shape[("v41_shared_gate_up_tp2", 5)]["sharded_side"] == 1
     assert by_shape[("v41_shared_down_tp2", 5)]["sharded_side"] == 2
     assert by_shape[("v41_shared_down_tp2", 5)]["output_program"] == "trellis_output_n5120_bf16"
     assert by_shape[("v41_mtp_main_proj", 4)]["native_program"] == "trellis_v41_mtp_main_proj_mul1_k4"
@@ -806,19 +811,28 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
     assert after_policies[:len(before_policies)] == before_policies
     assert after_policies[len(before_policies):] == policies
 
-    # Cross-check against real Mia HF snapshots when mounted in the test environment.
+
+def test_v41_dense_trellis_matches_real_mia_checkpoints_bijectively(monkeypatch):
+    """Verify exact 28 == 28 bijection between V41_SHAPES and the union of both real Mia HF
+    snapshots (skip explicitly when local snapshots are not mounted)."""
     hub = Path("/mnt/sparknest/hf-home/hub")
-    v41_keys = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
-                for p in policies}
-    for repo_dir in (
+    repo_dirs = (
         "models--Mia-AiLab--DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
         "models--Mia-AiLab--DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
-    ):
+    )
+    snap_configs = []
+    for repo_dir in repo_dirs:
         snaps = sorted((hub / repo_dir / "snapshots").glob("*")) if (hub / repo_dir / "snapshots").is_dir() else []
         if not snaps or not (snaps[0] / "quantization_config.json").is_file():
-            continue
-        qcfg = json.loads((snaps[0] / "quantization_config.json").read_text())
-        storage = qcfg["tensor_storage"]
+            pytest.skip(f"Mia HF snapshot not mounted locally: {repo_dir}")
+        snap_configs.append((repo_dir, snaps[0] / "quantization_config.json"))
+
+    module = load_exporter(monkeypatch)
+    v41_keys = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
+                for p in module["row_policies"](("v41",))}
+    union_seen = set()
+    for repo_dir, cfg_path in snap_configs:
+        storage = json.loads(cfg_path.read_text())["tensor_storage"]
         seen_dense = set()
         for name, entry in storage.items():
             if ".experts." in name or not isinstance(entry, dict) or entry.get("quant_format") != "exl3":
@@ -830,11 +844,13 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
             assert stored[f"{name}.trellis"]["shape"] == [k // 16, n // 16, 16 * bits], (repo_dir, name)
             codebook = "mul1" if f"{name}.mul1" in stored else "mcg"
             seen_dense.add((k, n, 1, bits, codebook))
-            # Check TP2-sharded dense shapes matching Rust v41_projection_tp2 & v41_backbone_shared/tp2.
-            if (name == "head"
-                    or name.endswith((".attn.wq_b", ".wo_b", ".shared_experts.w1", ".shared_experts.w3"))):
+            # Only backbone head + backbone shared_experts ship TP2 dense splits (MTP is TP1 on GPU0).
+            if name == "head" or (
+                name.startswith("layers.") and name.endswith((".shared_experts.w1", ".shared_experts.w3"))
+            ):
                 seen_dense.add((k, n // 2, 1, bits, codebook))
-            elif name.endswith(".shared_experts.w2"):
+            elif name.startswith("layers.") and name.endswith(".shared_experts.w2"):
                 seen_dense.add((k // 2, n, 2, bits, codebook))
         assert seen_dense, repo_dir
-        assert seen_dense <= v41_keys, (repo_dir, sorted(seen_dense - v41_keys))
+        union_seen |= seen_dense
+    assert union_seen == v41_keys and len(v41_keys) == 28

@@ -270,43 +270,38 @@ ERGO_SHAPES = (
     ("ergo_dense_down_tp2", 16384, 8192, 2),
     ("ergo_lm_head", 8192, 262144, 1),
 )
-# DeepSeek V4.1 Flash Mia EXL3 (#887): MUL1 codebook only (no MCG/FITQ, no K8 clones).
+# DeepSeek V4.1 Flash Mia EXL3 (#887): MUL1 codebook only (no MCG/FITQ, no K8 clones,
+# no *_live twins — V4.1 runs exact-row projections inside bucketed decode graphs).
 # Backbone head (129280 / TP2 64640, F32 output) and indexer.wq_b are K6; backbone core
-# attention (wq_a, wkv, wq_b, 8x wo_a.slice, wo_b) and shared_experts are K5 (with TP2
-# output-sharded wq_b/wo_b/shared_w1/w3 and input-sharded shared_w2); MTP 0..2 dense
-# (main_proj, attention, shared_experts) ship at K4 (MIN 2.9bpw) and K3 (MAX 2xRTX).
+# attention (TP1: wq_a, wkv, wq_b, 8x wo_a.slice, wo_b) and shared_experts (TP1 + TP2:
+# output-sharded w1/w3 and input-sharded w2) are K5; MTP 0..2 dense (TP1-only on GPU0:
+# main_proj, attention, shared_experts) ship at K4 (MIN 2.9bpw) and K3 (MAX 2xRTX).
 _V41_MTP_DENSE = (
     ("v41_mtp_main_proj", 15360, 5120, 1),
     ("v41_mtp_q_a", 5120, 1280, 1),
     ("v41_mtp_kv", 5120, 512, 1),
     ("v41_mtp_q_b", 1280, 32768, 1),
-    ("v41_mtp_q_b_tp2", 1280, 16384, 1),
     ("v41_mtp_o_a_slice", 4096, 1024, 1),
     ("v41_mtp_o_b", 8192, 5120, 1),
-    ("v41_mtp_o_b_tp2", 8192, 2560, 1),
     ("v41_mtp_shared_gate_up", 5120, 2304, 1),
-    ("v41_mtp_shared_gate_up_tp2", 5120, 1152, 1),
     ("v41_mtp_shared_down", 2304, 5120, 1),
-    ("v41_mtp_shared_down_tp2", 1152, 5120, 2),
 )
 V41_SHAPES = (
     # Backbone K6
     ("v41_head", 5120, 129280, 1),
     ("v41_head_tp2", 5120, 64640, 1),
     ("v41_indexer_q_b", 1280, 4096, 1),
-    # Backbone K5
+    # Backbone K5 (attention TP1 + shared experts TP1/TP2)
     ("v41_q_a", 5120, 1280, 1, 5),
     ("v41_kv", 5120, 512, 1, 5),
     ("v41_q_b", 1280, 32768, 1, 5),
-    ("v41_q_b_tp2", 1280, 16384, 1, 5),
     ("v41_o_a_slice", 4096, 1024, 1, 5),
     ("v41_o_b", 8192, 5120, 1, 5),
-    ("v41_o_b_tp2", 8192, 2560, 1, 5),
     ("v41_shared_gate_up", 5120, 2304, 1, 5),
     ("v41_shared_gate_up_tp2", 5120, 1152, 1, 5),
     ("v41_shared_down", 2304, 5120, 1, 5),
     ("v41_shared_down_tp2", 1152, 5120, 2, 5),
-    # MTP 0..2 K4 (MIN) and K3 (MAX)
+    # MTP 0..2 TP1-only K4 (MIN) and K3 (MAX)
     *((*shape, 4) for shape in _V41_MTP_DENSE),
     *((*shape, 3) for shape in _V41_MTP_DENSE),
 )

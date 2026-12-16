@@ -2280,11 +2280,17 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'exl3/exl3-glm-k45', 'exl3/exl3-glmf-k34', 'exl3/exl3-kimik3-k23',
             'exl3/exl3-step5-k46', 'exl3/exl3-muse-k45', 'exl3/exl3-ml4-k45',
             'exl3/exl3-qwen4-k45', 'exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1',
-            'exl3/exl3-ernie55f-k45-mul1',
+            'exl3/exl3-ernie55f-k45-mul1', 'exl3/exl3-v41-k2p53-mul1', 'exl3/exl3-v41_dspark-k34-mul1',
             'fp8/fp8-mimop', 'fp8/fp8-mimof'} <= names
-    for pkg in ('exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1', 'exl3/exl3-ernie55f-k45-mul1'):
+    for pkg, expected_bits in (
+        ('exl3/exl3-hy4f-k45-mul1', '4,5'),
+        ('exl3/exl3-hy4-k45-mul1', '4,5'),
+        ('exl3/exl3-ernie55f-k45-mul1', '4,5'),
+        ('exl3/exl3-v41-k2p53-mul1', '25,3'),
+        ('exl3/exl3-v41_dspark-k34-mul1', '3,4'),
+    ):
         job = next(extra for name, _, extra in jobs if name == pkg)
-        assert job[job.index('--bits') + 1] == '4,5'
+        assert job[job.index('--bits') + 1] == expected_bits
         assert job[job.index('--codebook') + 1] == 'mul1'
     assert set(publisher.V41_MANIFESTS) <= names
     for name, exporter, extra in jobs:
@@ -2308,7 +2314,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
             'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
-    assert set(('hy4f', 'hy4', 'ernie55f')) <= set(dense_fams)
+    assert set(('hy4f', 'hy4', 'ernie55f', 'v41')) <= set(dense_fams)
     assert args[args.index('--exlr8-role') + 1] == 'coordinator'
     assert len(names) == len(jobs)
 
