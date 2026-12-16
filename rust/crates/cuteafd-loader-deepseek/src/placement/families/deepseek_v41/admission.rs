@@ -41,6 +41,9 @@ pub struct Owner {
     /// An immutable weight arena: `bytes` and `resident` are its physical
     /// extent B, charged once with its single SM120 tail (no per-tensor payload).
     pub arena: Option<(cuteafd_loader_placement::serving_capacity::WeightArenaLayout, MemoryKind)>,
+    /// Every device allocation behind `bytes`, so the plan charges the driver's rounding of each; empty when the
+    /// owner is not listed.
+    pub requests: Vec<u64>,
 }
 
 impl Owner {
@@ -66,7 +69,14 @@ impl Owner {
             deferred: false,
             lifetime: Lifetime::RESIDENT,
             arena: None,
+            requests: Vec::new(),
         }
+    }
+
+    /// `count` equal device allocations make up this owner.
+    pub fn split(self, count: u64) -> Self {
+        assert!(count > 0 && self.bytes % count == 0, "{}: {} B in {count} equal allocations", self.group, self.bytes);
+        Self { requests: vec![self.bytes / count; count as usize], ..self }
     }
 
     /// An owner already resident in the serving sample: ledger only.
@@ -110,6 +120,7 @@ impl Owner {
                 ItemLifetime::PostReadyReserve => Lifetime { first: Phase::Ready, last: Phase::Growth },
             },
             arena: None,
+            requests: demand.requests.clone(),
         }
     }
 }
@@ -173,6 +184,9 @@ pub fn exl3_graphs_measured_serially(catalog: &cuteafd_loader_placement::Officia
 pub const CONTEXT_OWNER: &str = "CUDA context";
 pub const MODULE_OWNER: &str = "module images";
 pub const RUNTIME_OWNERS: [&str; 2] = [CONTEXT_OWNER, MODULE_OWNER];
+/// What the native library's modules take on each SM120 card before any weight loads. Over 150 V4.1 samples from
+/// 13 to 16 December 2026 all had exactly this, on one and two RTX, for MXFP4 and EXL3, with and without the drafter (#899).
+pub const MODULE_BYTES: u64 = 82 << 20;
 
 /// Whether GPU_RESERVE replaces optional runtime-growth owners. Sampled
 /// physical occupancy remains protected in every reserve mode.
@@ -246,11 +260,18 @@ pub fn untracked_ready_owners(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
     }
     total = total.checked_add(facts.table_bytes_at(location, Phase::Ready)?)
         .ok_or(Refusal::Overflow("V4.1 Ready page tables"))?;
-    for owner in facts.allocation_granularity.iter().filter(|owner| owner.location == location) {
-        total = total.checked_add(owner.bytes()?).ok_or(Refusal::Overflow("V4.1 untracked arena tail"))?;
-    }
-    Ok(total)
+    total.checked_add(pre_pool_tails(facts, gpu)?).ok_or(Refusal::Overflow("V4.1 untracked arena tail"))
 }
+
+/// The planned driver rounding of one GPU's allocations that exist before the KV pool does.
+pub fn pre_pool_tails(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
+    facts.allocation_granularity.iter().filter(|tail| tail.location == Location::coordinator(gpu)
+        && tail.lifetime.contains(Phase::Ready, facts.phase_order) && !tail.id.starts_with(KV_OWNERS))
+        .try_fold(0u64, |sum, tail| sum.checked_add(tail.bytes()?).ok_or(Refusal::Overflow("V4.1 planned tails")))
+}
+
+/// Ids of the pool's own owners and tails.
+const KV_OWNERS: &str = "v41.kv.";
 
 /// The charged runtime base `runtime_base_check` sums into `predicted`. Live
 /// samples include modules in context_bytes; offline component allocations
@@ -333,6 +354,7 @@ fn owner_components(prefix: &str, owners: &[Owner], maximum: u64) -> Result<Vec<
                 maximum,
             );
             out.push(component);
+            out.extend(request_list_tail(&id, owner.location, owner.lifetime, owner.requests.clone(), maximum)?);
         }
         if owner.resident > 0 {
             let backing = Allocation::buffer(
@@ -444,102 +466,35 @@ pub fn cache_owners(
     if tails > 4096 || (replicated && ranks != 2) {
         return Err(invalid("invalid V4.1 cache admission shape"));
     }
-    let mut units = geometry
-        .ranks
-        .iter()
-        .map(|rank| rank.persistent_unit_bytes)
-        .collect::<Vec<_>>();
-    if replicated {
-        units[0] += 2 * 256 * 288;
-        units[1] += 3 * 256 * 288;
-    }
-    // At one group each source table is still linear; subtracting its entries
-    // from the allocator total isolates fixed windows and compressor carry.
-    let first = crate::serving_capacity::deepseek_v41_cache_bytes(config, ranks, slots, 1, replicated)
-        .map_err(|error| invalid(&error.to_string()))?;
-    let mut out = vec![Vec::new(); ranks];
-    let sources = if ranks == 1 { vec![(3u64, 1u64)] } else { vec![(3, 0), (0, 1)] };
-    for (gpu, &(c2, c1)) in sources.iter().enumerate() {
-        let replica = if replicated {
-            if gpu == 0 { (0, 1) } else { (3, 0) }
-        } else {
-            (0, 0)
-        };
-        let mut entries = 0u64;
-        for (count, ratio) in [(c2 + replica.0, 1u64), (c1 + replica.1, 2)] {
-            if count == 0 {
-                continue;
+    crate::serving_capacity::deepseek_v41_cache_requests(geometry.ranks.len(), slots, replicated).into_iter()
+        .enumerate().map(|(gpu, requests)| {
+            let location = Location::coordinator(gpu as u8);
+            let owner = |id: String, bytes, group: &str|
+                Allocation::buffer(id, location, bytes, Lifetime::TARGET, Category::Kv, group);
+            let fixed = requests.iter().filter(|request| request.pages.is_none())
+                .flat_map(|request| vec![request.bytes; request.count as usize]).collect::<Vec<_>>();
+            let bytes = fixed.iter().sum();
+            let id = format!("v41.kv.fixed.{gpu}");
+            let mut out = vec![byte_component(owner(id.clone(), bytes,
+                "window state, table headers and compressor carry"), ByteCurve::fixed(bytes, maximum), maximum)?];
+            out.extend(request_list_tail(&id, location, Lifetime::TARGET, fixed, maximum)?);
+            // Each page table and record plane is one allocation over the pool and the private tails.
+            for (index, request) in requests.iter().enumerate() {
+                let Some((ratio, most)) = request.pages else { continue };
+                let per_group = request.count.checked_mul(request.bytes).and_then(|n| n.checked_mul(ratio))
+                    .ok_or(Refusal::Overflow("V4.1 cache group"))?;
+                let cap = (most / ratio).min(maximum.saturating_add(tails)).max(1);
+                let mut curve = bounded_curve(per_group, tails, cap, maximum)?;
+                for piece in &mut curve.0 {
+                    piece.granularity = SM120_ALLOCATION_GRANULARITY_BYTES;
+                    piece.backings = request.count;
+                }
+                out.push(byte_component(owner(format!("v41.kv.paged.{gpu}.{index}"), per_group,
+                    if most == u64::MAX { "records with active and retained tails" } else { "source page tables" }),
+                    curve, maximum)?);
             }
-            let per_unit = count
-                .checked_mul(slots)
-                .and_then(|n| n.checked_mul(ratio))
-                .and_then(|n| n.checked_mul(4))
-                .ok_or(Refusal::Overflow("V4.1 source page table"))?;
-            entries = entries
-                .checked_add(per_unit)
-                .ok_or(Refusal::Overflow("V4.1 source page table"))?;
-            let cap = (4096 / ratio).min(maximum.saturating_add(tails));
-            let owner = Allocation::buffer(
-                format!("v41.kv.tables.{gpu}.{count}x{ratio}"),
-                Location::coordinator(gpu as u8),
-                per_unit,
-                Lifetime::TARGET,
-                Category::Kv,
-                "source page tables",
-            );
-            let curve = bounded_curve(per_unit, tails, cap.max(1), maximum)?;
-            out[gpu].push(byte_component(owner, curve, maximum)?);
-        }
-        let fixed = first[gpu]
-            .checked_sub(units[gpu])
-            .and_then(|n| n.checked_sub(entries))
-            .ok_or_else(|| invalid("V4.1 fixed cache extent underflow"))?;
-        let records = Allocation::buffer(
-            format!("v41.kv.records.{gpu}"),
-            Location::coordinator(gpu as u8),
-            units[gpu],
-            Lifetime::TARGET,
-            Category::Kv,
-            "records",
-        );
-        out[gpu].push(byte_component(
-            records,
-            ByteCurve::linear(units[gpu], units[gpu], maximum),
-            maximum,
-        )?);
-        let fixed_owner = Allocation::buffer(
-            format!("v41.kv.fixed.{gpu}"),
-            Location::coordinator(gpu as u8),
-            fixed,
-            Lifetime::TARGET,
-            Category::Kv,
-            "window state, table headers and compressor carry",
-        );
-        out[gpu].push(byte_component(
-            fixed_owner,
-            ByteCurve::fixed(fixed, maximum),
-            maximum,
-        )?);
-        let tail = units[gpu]
-            .checked_mul(tails)
-            .ok_or(Refusal::Overflow("V4.1 tail extent"))?;
-        if tail > 0 {
-            let owner = Allocation::buffer(
-                format!("v41.kv.tails.{gpu}"),
-                Location::coordinator(gpu as u8),
-                tail,
-                Lifetime::TARGET,
-                Category::Kv,
-                "active and retained COW tails",
-            );
-            out[gpu].push(byte_component(
-                owner,
-                ByteCurve::fixed(tail, maximum),
-                maximum,
-            )?);
-        }
-    }
-    Ok(out)
+            Ok(out)
+        }).collect()
 }
 
 pub const KV_PLANE_ALIGNMENT: &str = "dmabuf KV plane alignment";
@@ -629,7 +584,12 @@ pub fn adopt_measured(
         .checked_add(retained_turns.checked_mul(2).ok_or(Refusal::Overflow("V4.1 retained turns"))?)
         .ok_or(Refusal::Overflow("V4.1 private tails"))?;
     let maximum = maximum_pool_tokens.div_ceil(plan.pool_page_rows);
-    let owners = cache_owners(config, gpus, slots, tails, replicated, maximum)?;
+    // The measurement prices every cache request itself, so the owners return to their requested bytes.
+    let mut owners = cache_owners(config, gpus, slots, tails, replicated, maximum)?;
+    for components in &mut owners {
+        components.retain(|component| !matches!(component.kind, ComponentKind::AllocationGranularity(_)));
+        for piece in components.iter_mut().flat_map(|component| &mut component.bytes.0) { piece.granularity = 1; }
+    }
     let limits = plan.facts.allocations.iter().filter(|a| a.group == KV_PLANE_ALIGNMENT)
         .map(|a| (a.location, a.bytes)).collect::<Vec<_>>();
     refit_pool(plan, &owners, tails, |facts, groups, logical| {
@@ -662,6 +622,10 @@ pub fn adopt_measured(
 
 fn install_measurements(facts: &mut Facts, measured: &[MeasuredOccupancy]) {
     facts.allocations.retain(|a| !a.id.starts_with("v41.measured."));
+    // The measured backing rounds the live small requests and the cache's own together.
+    // Its unattributed part holds the driver's slabs of every stream open by then.
+    facts.allowances.retain(|a| !a.source.starts_with(SUB_MIB_POOL_GROUP) && !a.source.starts_with(super::streams::STREAM_SLABS));
+    facts.allocation_granularity.retain(|a| !a.id.starts_with(KV_OWNERS));
     // Zero is a measurement too: an owner with no bytes is not a charge.
     for occupant in measured {
         let location = Location::coordinator(occupant.gpu);
@@ -943,13 +907,14 @@ pub fn upgrade_prefix_mark_owners(
             && owner.group == "target snapshot arenas"
     }) {
         existing.bytes = target_bytes;
+        existing.requests = vec![target_bytes];
     } else if delta_target > 0 {
         owners.push(Owner::charged(
             0,
             Category::Prefix,
             "target snapshot arenas",
             delta_target,
-        ));
+        ).split(1));
     }
     if ranks == 2 && delta_target > 0 {
         for phase in startup.iter_mut() {
@@ -2981,6 +2946,8 @@ pub struct V41Recipe<'a> {
     pub layers: Vec<usize>,
     pub arena_peak: Vec<[u64; 2]>,
     pub arena_resident: Vec<[u64; 2]>,
+    /// The expert waves' allocations on each GPU, part of every nonempty prefix's peak.
+    pub workspace: Vec<u64>,
     pub encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
     /// The bundled tower's exact arena (`weight_layout::vision_layout_from_headers`),
     /// charged wherever an encoder option places it (Managed has no SM120 tail).
@@ -2994,6 +2961,7 @@ pub struct V41Recipe<'a> {
     /// Every always-active physical owner except KV and the routed-expert arena.
     pub owners: Vec<Case<Vec<Component>>>,
     pub opaques: Vec<Opaque>,
+    pub streams: Option<super::streams::ServingStreams>,
 }
 
 impl V41Recipe<'_> {
@@ -3164,7 +3132,8 @@ pub struct ProductionInput<'a> {
     pub onboard_minimum: usize,
     pub onboard_counts: Option<Vec<usize>>,
     pub experts: Vec<ExpertCost>,
-    pub workspace: u64,
+    /// The expert waves' device allocations on each GPU.
+    pub workspace: Vec<u64>,
     /// Every retained physical owner except KV and the routed-expert arena.
     pub owners: Vec<Owner>,
     /// Weight arenas (target ranks, serving vision tower). Each replaces the one
@@ -3177,6 +3146,8 @@ pub struct ProductionInput<'a> {
     pub startup: Vec<Owner>,
     /// Post-ready reserves that are not allocator receipts.
     pub allowances: Vec<Opaque>,
+    /// The server's CUDA streams, whose slabs follow the solve's choices.
+    pub streams: Option<super::streams::ServingStreams>,
     pub draft: Option<DraftInventory>,
     /// Future native borrowers above the sample, including a local media thread.
     pub blas: Vec<serving::BlasOwners>,
@@ -3291,9 +3262,11 @@ impl<'a> ProductionInput<'a> {
         {
             return Err(invalid("invalid local expert prefix profile"));
         }
+        let workspace = self.workspace.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+            .ok_or(Refusal::Overflow("V4.1 expert workspace"))?;
         let mut arenas = Vec::with_capacity(routed + 1);
         for count in 0..=routed {
-            arenas.push(arena(count, self.gpus, &self.experts, self.workspace)?);
+            arenas.push(arena(count, self.gpus, &self.experts, workspace)?);
         }
         let expert_usage = self.expert_usage.then(|| expert_usage_geometry(self.config)).transpose()?;
         let mut recipe = V41Recipe {
@@ -3310,6 +3283,8 @@ impl<'a> ProductionInput<'a> {
             layers: (0..routed).collect(),
             arena_peak: arenas.iter().map(|(peak, _)| *peak).collect(),
             arena_resident: arenas.iter().map(|(_, resident)| *resident).collect(),
+            workspace: self.workspace.into_iter().filter(|&bytes| bytes > 0).collect(),
+            streams: self.streams,
             encoders: self.encoders,
             vision_arena: None,
             media_cache_bytes: self.media_cache_bytes,
@@ -3426,9 +3401,10 @@ pub fn draft_owners(draft: &DraftInventory, gpus: usize) -> Result<Vec<Owner>, R
             .ok_or_else(|| invalid("dSpark dense arena exceeds its retained weights"))?;
         owners.push(Owner::arena(home, dense.clone(), MemoryKind::DrafterWeights));
     }
-    if experts > 0 { owners.push(Owner::weights(home, Category::Drafter, "dSpark experts", experts)); }
+    let arenas = draft.expert_arenas.max(1);
+    if experts > 0 { owners.push(Owner::weights(home, Category::Drafter, "dSpark experts", experts).split(arenas)); }
     if draft.marks > 0 {
-        owners.push(Owner::charged(home, Category::Prefix, "dSpark marks", draft.marks));
+        owners.push(Owner::charged(home, Category::Prefix, "dSpark marks", draft.marks).split(1));
     }
     if draft.peer_half > 0 {
         owners.push(Owner::weights(
@@ -3436,7 +3412,7 @@ pub fn draft_owners(draft: &DraftInventory, gpus: usize) -> Result<Vec<Owner>, R
             Category::Drafter,
             "dSpark TP2 expert half",
             draft.peer_half,
-        ));
+        ).split(arenas));
     }
     owners.extend(draft.runtime.iter().map(Owner::from_demand));
     Ok(owners)
@@ -3555,6 +3531,35 @@ impl Domains<'_> {
     }
 }
 
+impl V41Recipe<'_> {
+    /// The stream slabs of every combination of choices that opens the same streams, active under its choices alone.
+    fn stream_slabs(&self, streams: &super::streams::ServingStreams, onboard: usize, encoder: Option<usize>)
+        -> Result<Vec<Component>, Refusal> {
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
+        if streams.gpus != self.gpus || streams.vision.is_some_and(|gpu| gpu >= self.gpus || encoder.is_some()) {
+            return Err(invalid("V4.1 streams differ from the recipe's GPUs or vision tower"));
+        }
+        let encoders = match encoder {
+            None => vec![(None, None)],
+            Some(variable) => self.encoders.iter().enumerate().map(|(option, encoder)| (Some(Choice { variable, option }),
+                match encoder.kind { EncoderKind::Rtx { gpu } => Some(gpu), _ => None })).collect(),
+        };
+        let mut solved = BTreeMap::<_, Vec<Vec<Choice>>>::new();
+        for (option, &count) in self.counts.iter().enumerate() {
+            for (encoder, vision) in &encoders {
+                solved.entry(super::streams::Solved::new(count, self.layers.len(), *vision)).or_default()
+                    .push(std::iter::once(Choice { variable: onboard, option }).chain(*encoder).collect());
+            }
+        }
+        let mut out = Vec::new();
+        for (solved, clauses) in solved {
+            out.extend(opaque_components(&streams.allowances(solved)?, self.maximum_pages).into_iter().map(|component|
+                Component { activation: Activation { clauses: clauses.clone() }, ..component }));
+        }
+        Ok(out)
+    }
+}
+
 impl Recipe for V41Recipe<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         if !(1..=2).contains(&self.gpus)
@@ -3653,6 +3658,12 @@ impl Recipe for V41Recipe<'_> {
                         false,
                         self.maximum_pages,
                     ));
+                    // The waves' buffers, one arena of every loaded layer, and the staging it loads through.
+                    let mut requests = self.workspace.clone();
+                    let staging = peak - resident - requests.iter().sum::<u64>();
+                    requests.extend([resident, staging].into_iter().filter(|&bytes| bytes > 0));
+                    components.extend(request_list_tail(&format!("v41.experts.{option}.{rank}"),
+                        Location::coordinator(rank as u8), Lifetime::RESIDENT, requests, self.maximum_pages)?);
                 }
                 if resident > 0 {
                     let backing = Allocation::buffer(
@@ -3677,12 +3688,14 @@ impl Recipe for V41Recipe<'_> {
                 component
             }));
         }
+        let mut encoder_choice = None;
         let mut blas = self.blas.clone();
         // Encoder candidates are finite; the shared solve picks the first that
         // fits every phase and never runs again to choose a topology.
         if !self.encoders.is_empty() {
             use cuteafd_loader_plan::plan::encoder::EncoderKind;
             let variable = contract.variables.len();
+            encoder_choice = Some(variable);
             contract
                 .variables
                 .push(Variable::Encoder(self.encoders.iter().map(cuteafd_loader_plan::plan::encoder::EncoderPlacement::vision_on).collect()));
@@ -3767,6 +3780,12 @@ impl Recipe for V41Recipe<'_> {
                                 ByteCurve::fixed(bytes, self.maximum_pages),
                             ));
                         }
+                        if matches!(location.device, Device::Coordinator(_)) {
+                            let listed = super::resident::vision_scratch_requests();
+                            let requests = if listed.iter().sum::<u64>() == bytes { listed } else { vec![bytes] };
+                            components.extend(request_list_tail(&owner.id, location, owner.lifetime, requests,
+                                self.maximum_pages)?);
+                        }
                         components.push(Component::allocation(
                             owner,
                             ByteCurve::fixed(bytes, self.maximum_pages),
@@ -3797,6 +3816,9 @@ impl Recipe for V41Recipe<'_> {
                 }
             }
         }
+        if let Some(streams) = &self.streams {
+            contract.components.extend(self.stream_slabs(streams, onboard, encoder_choice)?);
+        }
         for (arch, coordinator) in [("sm_120", true), ("sm_121", false)] {
             let borrowers = blas.iter().filter(|owner| matches!(owner.location.device,
                 Device::Coordinator(_)) == coordinator).cloned().collect::<Vec<_>>();
@@ -3820,6 +3842,7 @@ impl Recipe for V41Recipe<'_> {
         )? {
             contract.components.extend(components);
         }
+        contract.add_small_request_pool();
         Ok(contract)
     }
 }

@@ -12,7 +12,7 @@ use crate::families::deepseek_v41::{
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
-use cuteafd_loader_deepseek::{placement::families::deepseek_v41::{owners::NativePrograms, resident::Fp8Head},
+use cuteafd_loader_deepseek::{placement::families::deepseek_v41::{owners::{sparse64, NativePrograms}, resident::Fp8Head},
     serving_capacity::v41_workspace};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::{CoreSplit,
@@ -133,6 +133,14 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
         }
     }
     report.check();
+    // Admission lists the same allocations through it, so a recipe file it cannot read stops the start.
+    std::fs::remove_file(root.join("V41_FP8_AOT.json"))?;
+    let home = tempfile::tempdir()?;
+    let catalog = catalog(home.path(), V41_EXL3_MAX, false)?;
+    let (reserve, unit, slots, decode, lanes) = SHAPES[0];
+    let error = admission::verify_expert_charges(&catalog, &root.join("libcuteafd_native.so"), 188, 2, unit, slots,
+        u64::from(reserve), decode, lanes, 0).unwrap_err();
+    assert!(format!("{error:#}").starts_with("V4.1 expert workspaces of the plan: "), "{error:#}");
     Ok(())
 }
 
@@ -179,6 +187,16 @@ fn allocated<T>(gpus: &[i32], build: impl FnOnce() -> Result<T>) -> Result<Vec<u
     let bytes = live().into_iter().zip(before).map(|(after, before)| after - before).collect();
     drop(value);
     Ok(bytes)
+}
+
+/// The device requests `build` holds, rounded as the driver backs them.
+fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Result<(usize, u64)> {
+    use cuteafd_ffi::memory_ledger::{owner, snapshot, Space};
+    let value = { let _owner = owner(label); build()? };
+    let rows = snapshot().rows.into_iter().filter(|row| row.key.owner == Some(label) && row.key.space == Space::Device)
+        .map(|row| (row.allocations, row.bytes as u64)).collect::<Vec<_>>();
+    drop(value);
+    Ok(rows.into_iter().fold((0, 0), |sum, row| (sum.0 + row.0, sum.1 + row.1)))
 }
 
 impl<'a> Owners<'a> {
@@ -281,6 +299,21 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
             }
             if dspark {
                 fixture.extent_only(&library)?;
+                library.cuda_set_device(0)?;
+                // The plan rounds each allocation by itself, so its list must hold as many as the owners make.
+                for (reserve, unit, slots, decode, _) in SHAPES {
+                    let plan = plan.prefill_slots(reserve.into(), unit.into(), decode.into(), 1, slots, 16, Fp8Head::Exl3, false)?;
+                    let requests = &plan.iter().find(|demand| demand.group == "prefill slots lane").context("lane")?.requests;
+                    let (count, bytes) = requested("exl3-start-test-lane", || Ok((
+                        [(); 2].map(|()| crate::families::deepseek_v41::v41_hc::HcStorage::new(&library, reserve as usize)),
+                        owners.query.storage(unit, &[0])?, owners.output.storage(reserve, unit)?,
+                        BackboneSharedStorage::new_for(&owners.shared, reserve, unit)?, BackboneRouterStorage::new(&library, reserve, unit)?)))?;
+                    // The fixture has no sparse attention. Test builds keep one extra BF16 query-B plane per row.
+                    let sparse = sparse64(unit.into(), decode.into());
+                    let case = format!("{} lane at {reserve} rows in units of {unit}", quant.name);
+                    report.equal(format!("{case}: allocations"), count - 1, (requests.len() - sparse.len()) as u64);
+                    report.equal(format!("{case}: bytes"), bytes as usize - unit as usize * 65536, requests.iter().sum::<u64>() - sparse.iter().sum::<u64>());
+                }
                 owners.check_allocations(&library, &catalog, &dense, &mut report)?;
             }
         }
@@ -298,9 +331,9 @@ fn unlinked_transports_pass_the_start_check() -> Result<()> {
     for (_, unit, slots, decode, lanes) in SHAPES {
         let waves = || -> Result<Vec<_>> { (0..lanes).map(|_| decode).chain((0..slots).map(|_| unit))
             .map(|rows| NativeTp4Wave::unlinked(&library, rows)).collect() };
-        let plan = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports_bytes(decode.into(), lanes.into(),
+        let plan = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports(decode.into(), lanes.into(),
             unit.into(), 0, slots, cuteafd_core::SparkReplyFormat::Bf16)?;
-        assert_eq!(allocated(&[0], waves)?, [plan as usize]);
+        assert_eq!(allocated(&[0], waves)?, [plan.iter().sum::<u64>() as usize]);
         // Prefill borrows slot 0's link for every long prompt; here it lends none.
         let mut slot = NativeTp4Wave::unlinked(&library, unit)?;
         let link = slot.take_link();
@@ -328,13 +361,21 @@ fn start_args(quant: V41Exl3Quant, snapshot: &std::path::Path, library: &std::pa
 
 /// Startup admission as both workers call it, for one snapshot and the start its quant is published for.
 fn admit_start(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool) -> Result<admission::Admitted> {
+    admit_start_on(quant, snapshot, dspark, None, if quant.name == "max" { 101_970_345_984 } else { 34_190_917_632 })
+}
+
+/// The same with a fixed pool, on cards of `card` bytes.
+fn admit_start_on(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool, pool: Option<usize>, card: usize) -> Result<admission::Admitted> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     let root = library.artifact_root().to_owned();
     let args = start_args(quant, snapshot, &root.join("libcuteafd_native.so"), dspark)?;
+    let args = match pool {
+        Some(tokens) => crate::cli::NativeServeArgs { pool_tokens: Some(tokens as u64), max_context_tokens: 32768, ..args },
+        None => args,
+    };
     let ranks = args.rtx_gpus as usize;
     // The cards' own sizes; the launcher resolves the weight budget to the same.
-    let card = if ranks == 1 { 34_190_917_632 } else { 101_970_345_984 };
     for gpu in 0..ranks { fixture.configure_memory(&library, gpu as i32, card)?; }
     let mut catalog = super::open_catalog(&args)?;
     cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog,
@@ -369,6 +410,35 @@ fn exl3_starts_pass_admission() -> Result<()> {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+    Ok(())
+}
+
+/// Job 22263: MAX with the drafter and a fixed pool of 262,144 tokens passed the plan, loaded, and then missed
+/// 16 MiB on RTX 0, because the plan knew neither the driver's rounding nor its stream slabs.
+#[test]
+fn a_fixed_pool_short_of_the_driver_s_backing_is_refused_before_loading() -> Result<()> {
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{LATE_STREAM_SLABS, STREAM_SLABS};
+    use cuteafd_loader_placement::placement::planner::{Location, Refusal};
+    const POOL: usize = 262_144;
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+    let admitted = admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), 101_970_345_984)?;
+    let facts = &admitted.solved.facts;
+    let tightest = |budget: &str| admitted.solved.phases.iter().filter(|row| row.budget == budget)
+        .map(|row| row.available - row.owned - row.opaque).min().unwrap();
+    let spare = tightest("rtx0").min(tightest("rtx1"));
+    let backing = (0..2).map(|gpu| {
+        let here = Location::coordinator(gpu);
+        facts.allocation_granularity.iter().filter(|tail| tail.location == here).map(|tail| tail.bytes().unwrap()).sum::<u64>()
+            + facts.allowances.iter().filter(|owner| owner.location == here
+                && [STREAM_SLABS, LATE_STREAM_SLABS].iter().any(|group| owner.source.starts_with(group)))
+                .map(|owner| owner.bytes).sum::<u64>()
+    }).min().unwrap();
+    assert!(backing > 16 << 20, "{backing}");
+    let card = 101_970_345_984 - spare as usize;
+    assert_eq!(admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), card)?.placement.pool_tokens, POOL as u64);
+    let refused = admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), card - (16 << 20)).err().context("16 MiB short")?;
+    assert!(refused.chain().any(|cause| matches!(cause.downcast_ref::<Refusal>(), Some(Refusal::Capacity { .. }))), "{refused:#}");
     Ok(())
 }
 

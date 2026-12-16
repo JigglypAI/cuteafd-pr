@@ -2562,7 +2562,7 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                             u64::from(report.decode_rows), report.decode_lanes).unwrap();
                         let cost = if gpus == 1 { costs[0].whole } else { costs[0].half[device.index as usize] };
                         assert_eq!(cost.resident, packed(gpus as u64));
-                        assert_eq!(local.bytes, cost.resident + cost.staging + workspace);
+                        assert_eq!(local.bytes, cost.resident + cost.staging + workspace.iter().sum::<u64>());
                     }
                     _ => {}
                 }
@@ -5848,8 +5848,16 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
     let handles = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
         .filter(|item| item.group.starts_with("cuBLAS handles:")).map(|item| item.bytes).sum::<u64>();
     assert_eq!(handles(&local.devices[0]) - handles(&off.devices[0]), 64 << 20);
-    assert_eq!(local.devices[0].used_bytes() - off.devices[0].used_bytes(),
-        local_tower + vision_b + vision_tail + (64 << 20));
+    use cuteafd_loader_placement::placement::planner::{independent_backing_slack, ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::{resident::vision_scratch_requests, streams::{LATE_STREAM_SLABS, STREAM_SLABS}};
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, names: &[&str]| device.items.iter()
+        .filter(|item| names.iter().any(|name| item.group.starts_with(name))).map(|item| item.bytes).sum::<u64>();
+    let tails = |device| group(device, &[ALLOCATION_GRANULARITY_GROUP]);
+    assert_eq!(tails(&local.devices[0]) - tails(&off.devices[0]),
+        vision_tail + independent_backing_slack(vision_scratch_requests()).unwrap());
+    let owned = |device: &cuteafd_core::memory_layout::DeviceLayout|
+        device.used_bytes() - group(device, &[ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP, STREAM_SLABS, LATE_STREAM_SLABS]);
+    assert_eq!(owned(&local.devices[0]) - owned(&off.devices[0]), local_tower + vision_b + (64 << 20));
     assert_eq!(auto.pool_tokens, off.pool_tokens);
     assert_eq!(local.pool_tokens, off.pool_tokens);
     use cuteafd_core::memory_layout::Category;
@@ -6048,15 +6056,15 @@ fn v41_prefill_reserve_is_the_largest_that_fits_never_shrunk_for_kv() {
         .map(|item| item.bytes).sum::<u64>();
     let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(31 << 30, None);
     assert_eq!(bytes("CUDA context"), arch.context_bytes);
-    let modules = bytes("V4.1 selected native modules");
-    assert!(modules >= 34 << 20);
+    let modules = bytes("V4.1 native modules");
+    assert_eq!(modules, cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::MODULE_BYTES);
     let blas = bytes("cuBLAS handles:") + bytes("BLAS device initialization");
     assert_eq!(blas, 66 << 20);
     assert_eq!(bytes("graph reserve"), cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(1, 0, compact.decode_lanes, 64, true,
         cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap().bytes);
     assert_eq!(bytes("native LoadedCode estimate"), 0);
     let retired = (2u64 << 30) + arch.cublas_bytes - modules - blas;
-    eprintln!("V4.1 synthetic 31 GiB: selected modules {modules}, named BLAS {blas}, retired mixed allowance delta {retired} B; one graph reserve");
+    eprintln!("V4.1 synthetic 31 GiB: modules {modules}, named BLAS {blas}, retired mixed allowance delta {retired} B; one graph reserve");
     // Less physical capacity still refuses rather than shrinking the reserve.
     let limited = PlanOptions { decode_rows: Some(64), layout: Some(layout::LayoutOptions {
         rtx_bytes: vec![28 << 30], ..layout.clone() }), ..sparks(4) };
@@ -8234,8 +8242,8 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
 
 /// Regression for #801 Review #2864 I1: V4.1 converts SM120 cuBLAS handles and
 /// BLAS initialization through `serving::blas_occupancy`, so both coordinator
-/// GPUs must retain them (plus offline CUDA context & selected native modules)
-/// under `GPU_RESERVE=0` and non-zero `GPU_RESERVE`.
+/// GPUs must retain them (plus offline CUDA context & native modules and
+/// the driver's stream slabs, #899) under `GPU_RESERVE=0` and non-zero `GPU_RESERVE`.
 #[test]
 fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_override() {
     use cuteafd_core::memory_policy::MemoryPolicy;
@@ -8265,13 +8273,19 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
         (handles, init)
     };
     let context_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> u64 {
-        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 selected native modules")
+        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 native modules")
+            .map(|i| i.bytes).sum()
+    };
+    let slab_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> u64 {
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{LATE_STREAM_SLABS, STREAM_SLABS};
+        items.iter().filter(|i| i.group.starts_with(STREAM_SLABS) || i.group.starts_with(LATE_STREAM_SLABS))
             .map(|i| i.bytes).sum()
     };
     for gpu in 0..2 {
         let (handles, init) = blas_bytes(&base_devices[gpu].items);
         assert!(handles >= 64 << 20 && init == 2 << 20, "gpu{gpu}: baseline BLAS ({handles}, {init})");
         assert!(context_bytes(&base_devices[gpu].items) > 0, "gpu{gpu}: baseline offline context+modules");
+        assert!(slab_bytes(&base_devices[gpu].items) >= 40 << 20, "gpu{gpu}: baseline stream slabs");
     }
     for reserve in [0u64, 256 << 20] {
         let overridden = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
@@ -8282,7 +8296,9 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
             assert_eq!(blas_bytes(&devices[gpu].items), blas_bytes(&base_devices[gpu].items),
                 "gpu{gpu} GPU_RESERVE={reserve}: SM120 cuBLAS handles & BLAS init must persist");
             assert_eq!(context_bytes(&devices[gpu].items), context_bytes(&base_devices[gpu].items),
-                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & selected native modules must persist");
+                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & native modules must persist");
+            assert_eq!(slab_bytes(&devices[gpu].items), slab_bytes(&base_devices[gpu].items),
+                "gpu{gpu} GPU_RESERVE={reserve}: driver stream slabs must persist");
         }
     }
 }

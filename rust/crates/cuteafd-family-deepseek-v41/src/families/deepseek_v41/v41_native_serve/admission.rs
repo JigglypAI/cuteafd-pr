@@ -274,19 +274,18 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
 /// charge (`expert_inventory`: slot arenas at the unit, each of the `lanes`
 /// decode lanes at its width) equals what serve admits and allocates
 /// (`exact`, from the native library's own plans and the TP2 owner policy).
+/// Returns the allocations behind it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
-    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<()> {
-    let directory = native_lib.parent().context("native library has no directory")?;
-    let programs = [directory.join("PROGRAMS.json"), directory.join("../share/PROGRAMS.json"),
-        directory.join("../../share/PROGRAMS.json")].into_iter().find(|path| path.is_file())
-        .context("missing PROGRAMS.json beside the native library or in its share directory")?;
-    let (_, planned) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
-        slots, reserve, u64::from(decode_rows), lanes)?;
+    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<Vec<u64>> {
+    let programs = families::deepseek_v41::owners::native_manifest_path(native_lib, "PROGRAMS.json")?;
+    let (_, requests) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
+        slots, reserve, u64::from(decode_rows), lanes).context("V4.1 expert workspaces of the plan")?;
+    let planned = requests.iter().sum::<u64>();
     tracing::info!(planned, exact, ranks, unit, slots, reserve, "V4.1 expert workspaces: plan == runtime");
     ensure!(planned == exact, "V4.1 expert workspaces: planned {planned} B per GPU, serve admits {exact} B ({:+} B)",
         exact as i64 - planned as i64);
-    Ok(())
+    Ok(requests)
 }
 
 /// Startup admission runs before any weight payload or device owner.
@@ -329,7 +328,10 @@ pub(super) fn admit_startup(
         ranks == 2 && args.tp2_query_projection, ranks == 2 && args.tp2_output_projection)?;
     let weights = owners::target_arena_demands(&target_layout);
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
-    let programs = owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?.with_core(catalog.exl3_core(), args.dspark)?;
+    let sms = u32::try_from(lib.sm_count()?)?;
+    let programs = owners::NativePrograms::new(&manifest, sms)?.with_core(catalog.exl3_core(), args.dspark)?;
+    // The plan's recipes read the program list and what is installed beside it.
+    let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
     let shape = super::AdmittedPrefill::resolve(args)?;
     let passes = shape.waves;
@@ -352,7 +354,7 @@ pub(super) fn admit_startup(
     ensure!(args.resolved_prefix_entries() <= 128, "invalid retained-turn limit");
     let slots = super::prefix::Arenas::slots_for(args) as u64;
     let mut target_owners = owners::TargetOwners::new(weights, target, ranks,
-        owners::transports_bytes(u64::from(decode_rows), u64::from(lanes), u64::from(capacity), args.peers.len(), passes, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false))?, slots)?;
+        owners::transports(u64::from(decode_rows), u64::from(lanes), u64::from(capacity), args.peers.len(), passes, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false))?, slots)?;
     let draft = if args.dspark {
         let draft_marks = super::prefix::Arenas::draft_mark_bytes(usize::try_from(slots)?)?;
         let mut draft = if ranks == 1 {
@@ -365,6 +367,18 @@ pub(super) fn admit_startup(
                     args.tp2_dspark_experts, 64640, draft_marks))?
         };
         draft.marks = draft_marks as u64;
+        // The runtime prices the drafter's totals; the plan's recipe also knows every allocation behind them.
+        let listed = families::deepseek_v41::draft_runtime(catalog, &programs, &recipes, u64::from(capacity),
+            u64::from(decode_rows), u64::from(args.concurrency), u64::from(lanes), ranks,
+            crate::families::deepseek_v41::v41_tensors::head_mode(catalog), args.tp2_dspark_experts)
+            .context("V4.1 drafter allocations of the plan")?;
+        let totals = |demands: &[Demand]| (0..ranks).map(|gpu| demands.iter()
+            .filter(|demand| usize::from(demand.gpu) == gpu).map(|demand| demand.bytes).sum::<u64>()).collect::<Vec<_>>();
+        let (planned, runtime) = (totals(&listed), totals(&draft.runtime));
+        if planned == runtime { draft.runtime = listed; } else {
+            tracing::warn!(?planned, ?runtime,
+                "the plan's drafter differs from the runtime's; the rounding of its allocations is adopted after loading");
+        }
         startup.extend(target_owners.draft_load_phases(&draft)?);
         Some(draft)
     } else { None };
@@ -375,9 +389,10 @@ pub(super) fn admit_startup(
         let arena = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
             catalog.tensors().iter().map(|tensor| &tensor.metadata))?;
         let device = crate::families::deepseek_v41::v41_vision::VisionRuntime::device_bytes(catalog, 9216)? as u64;
-        let scratch = device.checked_sub(arena.bytes() as u64).context("vision scratch underflow")?;
+        let scratch = resident::vision_scratch_requests();
+        ensure!(device.checked_sub(arena.bytes() as u64) == Some(scratch.iter().sum()), "vision scratch differs from its plan");
         target_owners.add_vision(owners::arena_demand(0, &arena))?;
-        target_owners.add_vision(Demand::new(0, Category::Workspace, "vision scratch", scratch, Basis::Formula))?;
+        target_owners.add_vision(Demand::listed(0, Category::Workspace, "vision scratch", scratch, Basis::Formula))?;
         weight_arenas.push(arena);
     }
     let fixed_demands = target_owners.fixed;
@@ -394,6 +409,10 @@ pub(super) fn admit_startup(
             None => Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some()),
         };
         (lane(shape.reserve_rows() as u32, capacity)? + usize::from(lanes) * lane(decode_rows, decode_rows)?) as u64
+    };
+    let workspace = if workspace == 0 { Vec::new() } else {
+        verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
+            decode_rows, lanes, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.
@@ -770,7 +789,7 @@ pub(super) fn resolve_with_owners(
         args,
         memory,
         experts,
-        workspace,
+        Some(workspace).filter(|&bytes| bytes > 0).into_iter().collect(),
         deferred,
         minimum,
         owners,
@@ -791,7 +810,7 @@ fn resolve_with_owners_with_catalog(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
-    workspace: u64,
+    workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
@@ -826,7 +845,7 @@ pub(super) fn resolve_with_owners_for_host_with_catalog(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
-    workspace: u64,
+    workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
@@ -862,7 +881,7 @@ fn resolve_with_owners_for_host_with_catalog_policy(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
-    workspace: u64,
+    workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
@@ -898,7 +917,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
-    workspace: u64,
+    workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
@@ -940,7 +959,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
-    workspace: u64,
+    workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
     owners: &[Demand],
@@ -1321,6 +1340,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         owners_vec.extend(host.owners.clone());
         let mut allowances_vec = allowances.clone();
         allowances_vec.extend(host.estimates.clone());
+        let lanes = u64::from(args.resolved_decode_lanes());
         let input = ProductionInput {
             blas: blas.clone(),
             expert_usage,
@@ -1336,11 +1356,18 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             onboard_minimum: minimum,
             onboard_counts: None,
             experts: experts.clone(),
-            workspace,
+            workspace: workspace.clone(),
             owners: owners_vec,
             weight_arenas: weight_arenas.to_vec(),
             startup: startup_vec,
             allowances: allowances_vec,
+            streams: Some(families::deepseek_v41::streams::ServingStreams {
+                gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, sparks: !args.peers.is_empty(),
+                draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
+                draft_pair: args.tp2_dspark_experts,
+                vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(0),
+                host_cache: host.prefix_bytes > 0, expert_usage,
+            }),
             draft: draft_opt,
             encoders: Vec::new(),
             media_cache_bytes: 0,
@@ -1514,16 +1541,13 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         groups as u64,
         args.tp2_attention,
     )?;
-    for (gpu, &bytes) in exact.iter().enumerate() {
-        ensure!(
-            placement.items[gpu]
-                .iter()
-                .filter(|i| i.category == Category::Kv)
-                .map(|i| i.bytes)
-                .sum::<u64>()
-                == bytes,
-            "shared V4.1 cache demand differs from allocator"
-        );
+    let requests = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_requests(
+        ranks, args.concurrency as u64, args.tp2_attention);
+    for (gpu, (requests, &bytes)) in requests.iter().zip(&exact).enumerate() {
+        let charged = placement.items[gpu].iter().filter(|i| i.category == Category::Kv).map(|i| i.bytes).sum::<u64>();
+        let planned = requests.iter().try_fold(0u64, |sum, request| Ok::<_, planner::Refusal>(sum + request.planned(groups as u64)?))?;
+        ensure!(charged == planned && requests.iter().map(|r| r.count * r.at(groups as u64)).sum::<u64>() == bytes,
+            "shared V4.1 cache demand differs from allocator");
     }
     cuteafd_bench::context::set_resolved("kv-pool-size", &(groups * (5 * 256 * 356)).to_string());
     let prefix_mark_slots = super::prefix::Arenas::slots_for_decision(args, &host_cache_decision);
@@ -1728,12 +1752,7 @@ pub(super) fn adopt_measured_pool(
             .context("V4.1 tracked bytes overflow")?;
         let rounding = ledger.granularity.get(&(Space::Device, device)).copied().unwrap_or_default();
         let facts = &admitted.solved.facts;
-        let arenas = facts.allocation_granularity.iter()
-            .filter(|a| a.location == planner::Location::coordinator(gpu as u8)
-                && a.lifetime.contains(planner::Phase::Ready, facts.phase_order))
-            .try_fold(0u64, |sum, a| -> Result<u64> {
-                sum.checked_add(a.bytes()?).context("V4.1 arena backing overflow")
-            })?;
+        let arenas = families::deepseek_v41::admission::pre_pool_tails(facts, gpu as u8)?;
         let backing = backing::additional(rounding, arenas, &[])?;
         let named = untracked_ready_owners(facts, gpu as u8)?;
         let unattributed = used
@@ -1876,7 +1895,7 @@ mod admission_tests {
                         * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(reserve * 5120 * 2)?);
                     let runtime = 2 * NativeTp4Wave::device_bytes_for(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS, ranks)?
                         + slots * rows as usize * 5120 * 2 + prefill;
-                    assert_eq!(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports_bytes(u64::from(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS), 2, u64::from(rows), ranks, slots, format)?, runtime as u64,
+                    assert_eq!(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports(u64::from(crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS), 2, u64::from(rows), ranks, slots, format)?.iter().sum::<u64>(), runtime as u64,
                         "{format}: {slots} x {rows} rows on {ranks} ranks");
                 }
             }
@@ -2004,7 +2023,7 @@ mod admission_tests {
                 // The startup validators accept the planner's own target list.
                 if ranks == 1 { validate_engram_rows(&target, 512, owners::DECODE_LANE_ROWS as usize, 2)?; }
                 let fixed = owners::TargetOwners::new(weights, target, ranks,
-                    2 * owners::transport_bytes(256, 4)?, 42)?.fixed;
+                    vec![2 * owners::transport_bytes(256, 4)?], 42)?.fixed;
                 let (experts, workspace) = families::deepseek_v41::expert_inventory(
                     &catalog, &manifest, 256, ranks, 188, 2, 512, owners::DECODE_LANE_ROWS, 2)?;
                 // Deliberately synthetic pre-weight inventory, independent of
@@ -2031,7 +2050,7 @@ mod admission_tests {
                         super::super::AdmittedPrefill::resolve(&args)?;
                         super::super::attention_plan(&args)?;
                         embedding_placement(args.embedding_placement, memory[0].1);
-                        resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                        resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace.clone(),
                             &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &[], None, &[], &catalog)
                     })?;
                     assert!(admitted.placement.pool_tokens >= 262_144);
@@ -2061,12 +2080,12 @@ mod admission_tests {
                     }
                     let over = [Demand::new(0, Category::Staging, "synthetic load overflow",
                         (80 << 30) + 1, Basis::Exact)];
-                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace.clone(),
                         &vec![0; ranks], usize::from(ranks == 2), &fixed, &[], &over, None, &[], &catalog).is_err());
                     let mut missing_owner = fixed.clone();
                     missing_owner.push(Demand::new(0, Category::Workspace,
                         "synthetic owner overflow", 80 << 30, Basis::Exact));
-                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace,
+                    assert!(resolve_with_owners_with_catalog(&args, &memory, experts.clone(), workspace.clone(),
                         &vec![0; ranks], usize::from(ranks == 2), &missing_owner, &[], &[], None, &[], &catalog).is_err());
                 }
             }
@@ -2121,6 +2140,7 @@ mod admission_tests {
                 resident: 8 << 30,
                 runtime: (0..ranks).map(|gpu| Demand::new(gpu as u8,
                     Category::Workspace, "draft runtime", 64 << 20, Basis::Exact)).collect(),
+                expert_arenas: 1,
                 marks: 32 << 20,
                 peer_half: if ranks == 2 { 512 << 20 } else { 0 },
                 // Staging is not a retained owner or a complete startup phase.
@@ -2469,6 +2489,15 @@ mod admission_tests {
                 .iter()
                 .enumerate()
                 .map(|(gpu, &bytes)| {
+                    use cuteafd_loader_placement::placement::planner::{ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP};
+                    let items = &admitted.placement.items[gpu];
+                    let kv = items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Kv).map(|item| item.bytes as usize).sum::<usize>();
+                    assert!(kv >= bytes);
+                    // The driver's rounding and stream slabs.
+                    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{LATE_STREAM_SLABS, STREAM_SLABS};
+                    let backing = items.iter().filter(|item| [ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP,
+                        STREAM_SLABS, LATE_STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
+                        .map(|item| item.bytes as usize).sum::<usize>();
                     let reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41") as usize
                         + graph_reserves[gpu];
                     let blas = admitted.placement.items[gpu].iter().filter(|item|
@@ -2478,7 +2507,7 @@ mod admission_tests {
                     let mappings = admitted.placement.items[gpu].iter()
                         .filter(|item| item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
                         .map(|item| item.bytes as usize).sum::<usize>();
-                    (bytes + reserve + deferred[gpu] as usize + usage_bytes + blas + mappings, total)
+                    (kv + backing + reserve + deferred[gpu] as usize + usage_bytes + blas + mappings, total)
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -2689,7 +2718,7 @@ mod admission_tests {
         let spark6_args = make_spark6();
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         let resolve_cached = |a: &crate::cli::NativeServeArgs| {
-            resolve_with_owners_with_catalog(a, &memory, no_experts(), 0, &[0], 0, &[], &[], &[], None, &[], &catalog)
+            resolve_with_owners_with_catalog(a, &memory, no_experts(), Vec::new(), &[0], 0, &[], &[], &[], None, &[], &catalog)
         };
         let admitted_local_hc = resolve_cached(&spark6_args)?;
         assert_eq!(admitted_local_hc.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
@@ -2887,7 +2916,7 @@ mod admission_tests {
                 &tight_auto,
                 &memory,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -2926,7 +2955,7 @@ mod admission_tests {
             &spark6_args,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -3003,7 +3032,7 @@ mod admission_tests {
             &preloaded_auto,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -3030,7 +3059,7 @@ mod admission_tests {
             &unpreloaded_auto,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -3173,7 +3202,7 @@ mod admission_tests {
                         &a,
                         &memory,
                         no_experts(),
-                        0,
+                        Vec::new(),
                         &[0],
                         0,
                         &[],
@@ -3222,7 +3251,7 @@ mod admission_tests {
                 &spark_hc_auto,
                 &memory,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -3263,7 +3292,7 @@ mod admission_tests {
                 &spark_hc_explicit,
                 &memory,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -3294,7 +3323,7 @@ mod admission_tests {
                 &preloaded_auto,
                 &memory,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -3664,7 +3693,7 @@ mod admission_tests {
             mode,
             true,
         )?;
-        let transport = families::deepseek_v41::owners::transports_bytes(
+        let transport = families::deepseek_v41::owners::transports(
             u64::from(decode_rows),
             u64::from(decode_lanes),
             u64::from(prefill_rows),
@@ -3698,7 +3727,7 @@ mod admission_tests {
             decode_lanes,
         )?;
         let arch_ctx = cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None, None)?[0].module_bytes();
+        let mod_bytes = families::deepseek_v41::admission::MODULE_BYTES;
         let preweight_used = arch_ctx + mod_bytes + cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total)];
 
@@ -3806,7 +3835,7 @@ mod admission_tests {
                     &daemon_args,
                     &memory,
                     experts.clone(),
-                    workspace,
+                    workspace.clone(),
                     &[0],
                     0,
                     &target_owners.fixed,
@@ -4151,7 +4180,7 @@ mod admission_tests {
             &a,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -4306,7 +4335,7 @@ mod admission_tests {
             &a,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -4362,7 +4391,7 @@ mod admission_tests {
             &a,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -4433,7 +4462,7 @@ mod admission_tests {
                     &a,
                     &memory,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &deferred,
                     usize::from(rtx_gpus == 2),
                     &[],
@@ -4650,7 +4679,7 @@ mod admission_tests {
             &a,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -4747,7 +4776,7 @@ mod admission_tests {
             &conflict_args,
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0],
             0,
             &[],
@@ -4906,7 +4935,7 @@ mod admission_tests {
                                 &a,
                                 &memory,
                                 no_experts(),
-                                0,
+                                Vec::new(),
                                 &deferred,
                                 0,
                                 &[],
@@ -5304,7 +5333,7 @@ mod admission_tests {
             &make_args(crate::cli::EngramPlacementArg::Auto, 0.0),
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0, 0],
             0,
             &[],
@@ -5325,7 +5354,7 @@ mod admission_tests {
             &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0, 0],
             0,
             &[],
@@ -5358,7 +5387,7 @@ mod admission_tests {
             &make_args(crate::cli::EngramPlacementArg::Auto, 8.0),
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0, 0],
             0,
             &[],
@@ -5393,7 +5422,7 @@ mod admission_tests {
             &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
             &memory,
             no_experts(),
-            0,
+            Vec::new(),
             &[0, 0],
             0,
             &[],
@@ -5506,7 +5535,7 @@ mod admission_tests {
                     &a,
                     &memory,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &deferred,
                     0,
                     &[],
@@ -5841,7 +5870,7 @@ mod admission_tests {
             mode,
             false,
         )?;
-        let transport = families::deepseek_v41::owners::transports_bytes(
+        let transport = families::deepseek_v41::owners::transports(
             u64::from(decode_rows),
             u64::from(decode_lanes),
             u64::from(prefill_rows),
@@ -5872,12 +5901,8 @@ mod admission_tests {
         )?;
         let arch_ctx =
             cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None, None)?;
         let gpu_reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
-        let preweight_used: Vec<u64> = modules
-            .iter()
-            .map(|m| arch_ctx + m.module_bytes() + gpu_reserve)
-            .collect();
+        let preweight_used = [arch_ctx + families::deepseek_v41::admission::MODULE_BYTES + gpu_reserve; 2];
         let memory: Vec<(usize, usize)> = preweight_used
             .iter()
             .map(|&used| (rtx_total - usize::try_from(used).unwrap(), rtx_total))
@@ -5938,7 +5963,7 @@ mod admission_tests {
             &daemon_args,
             &memory,
             experts,
-            workspace,
+            workspace.clone(),
             &[0, 0],
             1,
             &target_owners.fixed,
@@ -6028,7 +6053,7 @@ mod admission_tests {
                 &a,
                 &memory,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -6315,7 +6340,7 @@ mod admission_tests {
                     &a,
                     &memory_2rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0, 0],
                     0,
                     &[],
@@ -6392,7 +6417,7 @@ mod admission_tests {
                 &a_32g,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &[],
@@ -6423,7 +6448,7 @@ mod admission_tests {
                     &local_short,
                     &memory_2rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0, 0],
                     0,
                     &[],
@@ -6444,7 +6469,7 @@ mod admission_tests {
                 &a_32g,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &[],
@@ -6473,7 +6498,7 @@ mod admission_tests {
                 &a_raptor_band,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &[],
@@ -6522,7 +6547,7 @@ mod admission_tests {
         )?;
         spacious_policy.scoped(|| -> Result<()> {
             for (label, onboard, experts, workspace) in [
-                ("fixed-onboard", LocalLayers::Count(0), no_experts(), 0u64),
+                ("fixed-onboard", LocalLayers::Count(0), no_experts(), Vec::new()),
                 ("auto-onboard-refine", LocalLayers::Auto, experts_2rtx.clone(), workspace_2rtx),
             ] {
                 let a = make_6spark_args(onboard, HostBudget::Bytes(32u64 << 30));
@@ -6538,7 +6563,7 @@ mod admission_tests {
                                 &a,
                                 &memory_2rtx,
                                 experts,
-                                workspace,
+                                workspace.clone(),
                                 &[0, 0],
                                 0,
                                 &[],
@@ -6762,7 +6787,7 @@ mod admission_tests {
                 &band_1x4,
                 &memory_1rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -6785,7 +6810,7 @@ mod admission_tests {
                 &band_1x4,
                 &memory_1rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -6819,7 +6844,7 @@ mod admission_tests {
                     &auto_1x4,
                     &memory_1rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0],
                     0,
                     &[],
@@ -6845,7 +6870,7 @@ mod admission_tests {
                 &explicit_1x4,
                 &memory_1rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0],
                 0,
                 &[],
@@ -6879,7 +6904,7 @@ mod admission_tests {
                     &a,
                     &memory_2rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0, 0],
                     0,
                     &[],
@@ -6916,7 +6941,7 @@ mod admission_tests {
                 &a,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &[],
@@ -6940,7 +6965,7 @@ mod admission_tests {
                     &a,
                     &memory_2rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0, 0],
                     0,
                     &[],
@@ -6963,7 +6988,7 @@ mod admission_tests {
                 &explicit_spark,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &[],
@@ -7161,7 +7186,7 @@ mod admission_tests {
                 &a_32g,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &base_mark_owner,
@@ -7296,7 +7321,7 @@ mod admission_tests {
                 &a_32g,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &base_mark_owner,
@@ -7350,7 +7375,7 @@ mod admission_tests {
                 &a_explicit,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &base_mark_owner,
@@ -7442,7 +7467,7 @@ mod admission_tests {
                 &a_32g,
                 &memory_2rtx,
                 no_experts(),
-                0,
+                Vec::new(),
                 &[0, 0],
                 0,
                 &base_mark_owner,
@@ -7578,7 +7603,7 @@ mod admission_tests {
                     &a,
                     &memory_2rtx,
                     no_experts(),
-                    0,
+                    Vec::new(),
                     &[0, 0],
                     0,
                     &base_mark_owner,

@@ -102,7 +102,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }).collect::<Vec<_>>();
     let mut waste = Vec::new();
     let mut notes = vec![format!("resolved context {} tokens (checkpoint {})", shape.context_tokens, shape.checkpoint_context),
-        "Native module residency: selected V41_FP8_AOT projection exports, estimated separately from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
+        "Native module residency: one measured allowance for every V4.1 start, separate from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {
@@ -128,7 +128,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let spark_ranks = report.placement.spark_ranks();
     // The decode lanes' links, further slots' reduce outputs and the one prefill link.
-    let transport = v41::owners::transports_bytes(decode_rows, u64::from(lanes),
+    let transport = v41::owners::transports(decode_rows, u64::from(lanes),
         rows, spark_ranks, slots, options.resolved_spark_reply_format(false))?;
     let mut fixed = fixed;
     if options.drafter_bytes > 0 {
@@ -142,42 +142,30 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|
             sum.checked_add(owner.bytes).context("V4.1 draft weight budget overflow"))?;
-        // The drafter always loads its full native block; DRAFT_LENGTH only caps what is verified.
-        let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
         let dense = v41::weight_layout::draft_layout(catalog)?;
         let draft_marks = v41::resident::draft_prefix_arena_bytes(marks)?;
-        let requests = shape.concurrency;
+        // DRAFT_LENGTH only caps what is verified; the drafter loads its full native block.
+        let runtime = v41::draft_runtime(catalog, &programs, manifest, rows, decode_rows, shape.concurrency,
+            u64::from(lanes), ranks, mode, options.tp2_dspark_experts)?;
         if exl3 {
-            // Their own package sizes the experts; they load through registered host pages, with no
-            // device staging.
-            let capacity = v41::owners::draft_capacity(requests, u64::from(lanes), width)?;
-            let arenas = v41::exl3_draft_arenas(catalog, manifest, capacity, options.tp2_dspark_experts)?;
+            // The experts load through registered host pages, with no device staging.
             let whole = exl3_draft_expert_bytes(catalog, 1, 0)?;
-            let mut draft = DraftInventory { resident: bytes, marks: draft_marks, dense: Some(dense),
-                loading_experts: [whole, 0], loader_peak: [bytes, 0], ..Default::default() };
+            let mut draft = DraftInventory { resident: bytes, runtime, marks: draft_marks, dense: Some(dense),
+                loading_experts: [whole, 0], loader_peak: [bytes, 0], expert_arenas: 1, ..Default::default() };
             if options.tp2_dspark_experts {
-                draft.runtime = programs.dspark_tp2_over(arenas, rows, decode_rows, requests, u64::from(lanes), width, mode)?;
                 let [peer, home] = [exl3_draft_expert_bytes(catalog, 2, 0)?, exl3_draft_expert_bytes(catalog, 2, 1)?];
                 draft.resident = bytes.checked_sub(whole).context("V4.1 draft resident underflow")? + home;
                 draft.peer_half = peer;
                 draft.loading_experts = [home, peer];
                 draft.loader_peak = [draft.resident, peer];
-            } else {
-                draft.runtime = programs.dspark_over(arenas.whole, rows, decode_rows, requests, u64::from(lanes), width, ranks, mode)?;
             }
             return Ok(draft);
         }
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("V41_EXPERT_AOT.json"))
-            .context("missing V4.1 dSpark coordinator allocation manifest")?)?;
         let staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::Dspark { stage: 0, expert: 0 })?.staging_bytes() as u64;
-        let mut draft = DraftInventory { resident: bytes, runtime: programs.dspark(&manifest, rows, decode_rows, requests, u64::from(lanes), width, ranks,
-            mode)?, marks: draft_marks,
+        let mut draft = DraftInventory { resident: bytes, runtime, marks: draft_marks,
             staging: [staging, 0], loading_experts: [3 * native_expert_bytes(128, 5120, 2304), 0],
-            loader_peak: [bytes, 0], dense: Some(dense), ..Default::default() };
+            loader_peak: [bytes, 0], dense: Some(dense), expert_arenas: 3, ..Default::default() };
         if options.tp2_dspark_experts {
-            let halves = serde_json::from_slice(&std::fs::read(directory.join("V41_EXPERT_WORKSPACES/mxfp4_dspark_tp2.json"))
-                .context("missing V4.1 TP2 dSpark allocation manifest")?)?;
-            draft.runtime = programs.dspark_tp2(&manifest, &halves, rows, decode_rows, shape.concurrency, u64::from(lanes), width, mode)?;
             let resident = if catalog.mxfp4_scale_codes() {
                 native_expert_bytes(128, 5120, 1152)
             } else { v41::resident_bytes(5120, 1152, 128, false)? } * 3;
@@ -213,12 +201,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
-    let draft_rows = dspark.then(|| v41::owners::draft_rows(shape.concurrency, u64::from(lanes)));
-    let package: Option<serde_json::Value> = if exl3 {
+    if exl3 {
         let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        Some(serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", manifest.display()))?)
-    } else { None };
-    let modules = programs.modules(decode_rows, rows, ranks, draft_rows, package.as_ref())?;
+        programs.require_trellis_programs(&serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", manifest.display()))?)?;
+    }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
         let arch = ArchContext::coordinator(total, None);
@@ -226,11 +213,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         devices[gpu].capacity_bytes = ceiling;
         devices[gpu].items.clear();
         cards.push((total, ceiling));
-        for (bytes, basis, source) in [
-            (arch.context_bytes, Basis::Calibrated, "CUDA context"),
-            (modules[gpu].module_bytes(), Basis::Estimated, "V4.1 selected native modules"),
-        ] {
-            reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis,
+        for (bytes, source) in [(arch.context_bytes, "CUDA context"), (admission::MODULE_BYTES, "V4.1 native modules")] {
+            reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
                 lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
         }
         reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
@@ -356,11 +340,17 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             onboard_minimum,
             onboard_counts: onboard.layers(40).map(|layers| vec![layers]),
             experts: experts.clone(),
-            workspace,
+            workspace: workspace.clone(),
             owners: owners_vec,
             weight_arenas: target_layout.ranks.clone(),
             startup: startup_vec,
             allowances: allowances_vec,
+            streams: Some(v41::streams::ServingStreams {
+                gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, sparks: spark_ranks > 0,
+                draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
+                draft_pair: options.tp2_dspark_experts, vision: None,
+                host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
+            }),
             draft: draft_opt,
             encoders: Vec::new(),
             media_cache_bytes: 0,
@@ -659,7 +649,8 @@ mod tests {
     /// The recipe's KV decomposition is the allocator's own total at every
     /// pool size, and the pool extent stays inside the indexable group domain.
     #[test]
-    fn cache_owners_equal_the_allocator_total_at_every_pool_page() -> Result<()> {
+    fn cache_owners_charge_the_backing_of_every_allocation_at_every_pool_page() -> Result<()> {
+        use cuteafd_loader_placement::placement::planner::sm120_request_backing;
         let config: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))?;
         for ranks in [1usize, 2] {
@@ -669,9 +660,14 @@ mod tests {
                 for pages in 1..=maximum {
                     let expected = crate::serving_capacity::deepseek_v41_cache_bytes(
                         &config, ranks, 1, pages + tails, false)?;
-                    let charged = owners.iter().flatten()
-                        .map(|component| component.bytes.at(pages).unwrap()).sum::<u64>();
-                    assert_eq!(charged, expected.iter().sum::<u64>(), "ranks {ranks} tails {tails} pages {pages}");
+                    for (gpu, requests) in crate::serving_capacity::deepseek_v41_cache_requests(ranks, 1, false).iter().enumerate() {
+                        let sum = |bytes: &dyn Fn(u64) -> u64| requests.iter()
+                            .map(|request| request.count * bytes(request.at(pages + tails))).sum::<u64>();
+                        assert_eq!(sum(&|bytes| bytes), expected[gpu]);
+                        let charged = owners[gpu].iter().map(|component| component.bytes.at(pages).unwrap()).sum::<u64>();
+                        assert_eq!(charged, sum(&|bytes| sm120_request_backing(bytes).unwrap()),
+                            "ranks {ranks} gpu {gpu} tails {tails} pages {pages}");
+                    }
                 }
             }
         }
@@ -699,10 +695,10 @@ mod tests {
                 config: &config, gpus: 2, context: 512, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512 * 64), 512)).unwrap(),
                 prefill: PrefillShape { rows: 64, waves: 1 }, concurrency: 1, retained_turns: 0,
                 replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-                experts: vec![expert; 40], workspace: 0,
+                experts: vec![expert; 40], workspace: Vec::new(),
                 owners: vec![Owner::charged(0, Category::Weights, "backbone", 2 * gib),
                     Owner::charged(1, Category::Weights, "backbone", 2 * gib)],
-                weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), draft: None, encoders: Vec::new(),
+                weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None, draft: None, encoders: Vec::new(),
                 media_cache_bytes: 0, resident_weight_limit: limit,
                 spark_reply_formats: Default::default(), operation: Operation::Serving, budgets,
             };
@@ -741,9 +737,9 @@ mod tests {
             config: &config, gpus: 2, context: 512, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512 * 64), 512)).unwrap(),
             prefill: PrefillShape { rows: 64, waves: 1 }, concurrency: 1, retained_turns: 0,
             replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-            experts: vec![expert; 40], workspace: 0,
+            experts: vec![expert; 40], workspace: Vec::new(),
             owners: vec![Owner::weights(0, Category::Weights, "backbone", 2 * gib)],
-            weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), draft: None, encoders: Vec::new(),
+            weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None, draft: None, encoders: Vec::new(),
             media_cache_bytes: 0, resident_weight_limit: 0, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
         };
