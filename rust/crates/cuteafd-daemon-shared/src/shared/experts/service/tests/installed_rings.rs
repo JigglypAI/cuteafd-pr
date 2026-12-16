@@ -211,7 +211,7 @@ fn check_profiled_deployment() -> Result<()> {
     let decode = u32::try_from(plan["decode_rows"].as_u64().context("decode")?)?;
     assert_eq!(decode, 64);
     let options = LayoutOptions {
-        prefill_unit_rows: Some(unit), decode_lanes: 1,
+        prefill_unit_rows: Some(u64::from(unit)), decode_lanes: 1,
         prefill_waves: plan["prefill_waves"].as_u64().context("waves")?.try_into()?,
         ..Default::default()
     };
