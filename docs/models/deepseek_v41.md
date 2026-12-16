@@ -196,6 +196,9 @@ checkpoint was scored on the same rows in its 2026-12-14 cards:
 - Both quants pass. Their limits are those for less than 3 bits per weight.
 - MIN ran with every expert layer on the Sparks (`RTX_EXPERT_LAYERS=0`).
 - Not measured: INT8 prefill, more than one request at a time, and the new K5 kernels.
+- Prefill runs at 16 bits. [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) asks for INT8 prefill of the
+  routed experts and is refused until the expert package has the programs for it (#898). The drafter always runs
+  at 16 bits.
 
 ## EXL3 memory
 

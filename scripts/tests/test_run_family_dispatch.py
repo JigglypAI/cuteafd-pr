@@ -1436,12 +1436,18 @@ exec python3 -c "$code" "$@"
     deployment_stub.write_text(inspect.getsource(fake_resolved_settings) + "\n" + """import json, os, re, subprocess, sys
 args = sys.argv[1:]
 def check_exl3_prefill(request):
-    # Request::check_checkpoint for the families that take the key: only FITQ experts have int8 prefill.
-    if request == "int8" and (json.loads(os.environ["STUB_CHECKPOINT"]).get("quantization_config") or {}).get("codebook") != "fitq":
+    # Request::check_checkpoint for the families that take the key: V4.1's MUL1 experts, FITQ ones elsewhere.
+    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    codebook = "mul1" if checkpoint.get("model_type") == "deepseek_v41" else "fitq"
+    if request == "int8" and (checkpoint.get("quantization_config") or {}).get("codebook") != codebook:
         print("Error: test/model: EXL3_PREFILL=int8 needs int8 prefill programs", file=sys.stderr)
         sys.exit(2)
 if "--resolve-settings-only" in args:
     from pathlib import Path
+    if "--exl3-prefill" in args:
+        check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
+        print(json.dumps(dict(speculator="off")))
+        sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if "/run/cuteafd-p3d-kv-check.config" in args:
@@ -3008,6 +3014,42 @@ def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, 
     assert len(workers) == 2, result.stderr
     for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'auto'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
+
+
+@pytest.mark.parametrize("codebook,value", [("mul1", None), ("mul1", "auto"), ("mul1", "int8"), ("mul1", "exact"), (None, "int8")])
+def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codebook, value):
+    config = {"model_type": "deepseek_v41"}
+    if codebook:
+        config["quantization_config"] = {"quant_method": "exl3", "codebook": codebook}
+    keys = "SPARK_COUNT=2\nVISION=off\n" + (f"EXL3_PREFILL={value}\n" if value else "")
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    result = _family_launch_result(tmp_path, config, "test/v41-exl3", keys, extra_args=("--wip", "v41-int8-test"),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    if not codebook:
+        assert result.returncode != 0 and "EXL3_PREFILL=int8 needs int8 prefill programs" in result.stderr, result.stderr
+        assert "serve-native " not in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert (f"--exl3-prefill {value}" in plan) == (value in ("int8", "exact")) == ("--exl3-prefill" in plan), plan
+    assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
+
+
+@pytest.mark.parametrize("exl3", [False, True])
+def test_v41_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, exl3):
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    config = {"model_type": "deepseek_v41"}
+    if exl3:
+        config["quantization_config"] = {"quant_method": "exl3", "codebook": "mul1"}
+    result = _family_launch_result(tmp_path, config, "test/v41-exl3", "SPARK_COUNT=2\nVISION=off\nEXL3_PREFILL=int8\n",
+                                   restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    stopped = "bash -s -- h0 cuteafd-spark-expert-h0-" in result.stderr  # release_stop_remote_containers
+    assert stopped == exl3 and bool(_deployment_plans(result)) == exl3, result.stderr
+    if exl3:
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode != 0 and "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

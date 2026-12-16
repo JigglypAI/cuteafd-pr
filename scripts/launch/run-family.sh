@@ -178,11 +178,11 @@ case "$fp8_prefill" in
     done ;;
 esac
 export CUTEAFD_FP8_PREFILL="$fp8_prefill"
-# EXL3_PREFILL (GLM Flash and Qwen4 MoE EXL3 checkpoints): auto (default) runs int8 prefill where the package
-# has it, which is FITQ: the dense core of the compact trellis views, and the routed experts' prefill units
-# above 128 rows on the FITQ WS A8 exports, on the RTX lanes (2-RTX TP2 and the 1-RTX whole layer) and on the
-# Spark workers, which run the mode the coordinator's plan seals into their selection. int8 refuses a package
-# without those exports; exact keeps A16 everywhere. Decode stays exact.
+# EXL3_PREFILL (GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints): auto (default) runs int8 prefill where its
+# quality is checked, which is FITQ: the dense core of the compact trellis views, and the routed experts'
+# prefill units above 128 rows on the package's A8 exports. int8 asks for it, also for V4.1's MUL1 experts, and
+# refuses a package without those exports; exact prefills at 16 bits. The coordinator's plan seals the mode into
+# the Spark workers' selection. Decode stays exact.
 fitq_prefill="$(get EXL3_PREFILL auto)"
 case "$fitq_prefill" in auto|int8|exact) ;; *) release_die "EXL3_PREFILL must be auto, int8 or exact" ;; esac
 # The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
@@ -1044,6 +1044,13 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
+# A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
+# the old workers gone, refuses a package without the programs.
+if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then
+  docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
+    --resolve-settings-only --speculator off "${exl3_prefill_plan_args[@]}" >/dev/null ||
+    release_die "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped"
+fi
 if ((restart && !dry_run)); then
   release_stop_services "$coordinator" "$spark_prefix"
   ((restart_all == 0)) || release_stop_all_worker_containers
