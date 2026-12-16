@@ -108,6 +108,7 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                     Some(std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
                         .ok_or_else(|| anyhow::anyhow!("ERNIE N8 test requires gate placement PROGRAMS.json"))?))
                 }
+                else if family == "ergo" { Some(testing::write_ergo_installed_inventory(root.path())) }
                 else { None };
             let options = PlanOptions {
                 // This topology fixture publishes owned-MLA programs, not Context kernels.
@@ -325,9 +326,15 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
                 let ledger = report.phase_ledger.as_ref().expect("Inkling joint physical ledger");
                 assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
-            } else if family == "hy4" {
-                // Hy4's shared endpoint owns one retained device intake plane
-                // per rank. Its host ledger projects host/pinned owners only.
+            } else if matches!(family, "hy4" | "ergo") {
+                // The shared endpoint owns one retained device intake plane per rank.
+                // The host ledger projects host/pinned owners only.
+                let intake = if family == "ergo" {
+                    // Ergo returns one record per routed expert; a package without a reply reference sends i8.
+                    let record = cuteafd_loader_ergo::families::ergo::replies::PartialFormat::I8.row_bytes(hidden as usize) as u64;
+                    let topk = catalog.routed_experts().geometry()?.topk as u64;
+                    8 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(waves * rows * topk * record)?
+                } else { intake };
                 let planes = deployment.memory_layout.devices.iter()
                     .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
                     .flat_map(|device| &device.items)
@@ -335,7 +342,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                         && item.category == cuteafd_core::memory_layout::Category::Transport)
                     .map(|item| item.bytes).sum::<u64>();
                 assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
-                let ledger = report.phase_ledger.as_ref().expect("Hy4 joint physical ledger");
+                let ledger = report.phase_ledger.as_ref().expect("joint physical ledger");
                 assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
             } else if family != "kimik3" {
                 let host = report.host_ledger.as_ref().expect("full host intake ledger");

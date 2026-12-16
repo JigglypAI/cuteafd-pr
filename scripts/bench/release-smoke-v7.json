@@ -91,6 +91,26 @@
       }
     },
     {
+      "name": "ergo-mxfp4-export-min",
+      "family": "ergo",
+      "config": "examples/configs/ergo-mxfp4-min.config"
+    },
+    {
+      "name": "ergo-mxfp4-export-max",
+      "family": "ergo",
+      "config": "examples/configs/ergo-mxfp4-max.config"
+    },
+    {
+      "name": "ergo-k45-mul1-export-min",
+      "family": "ergo",
+      "config": "examples/configs/ergo-exl3-k4-mc-min.config"
+    },
+    {
+      "name": "ergo-k45-mul1-export-max",
+      "family": "ergo",
+      "config": "examples/configs/ergo-exl3-k4-mc-max.config"
+    },
+    {
       "name": "glmf-fitq-k4-export-min",
       "family": "glm5_flash",
       "config": "examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config"

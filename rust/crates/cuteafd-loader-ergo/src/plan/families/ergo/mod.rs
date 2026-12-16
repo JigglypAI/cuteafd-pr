@@ -17,6 +17,7 @@ use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::format, plan::format::QuantOperand, plan::names::indexed};
 use cuteafd_loader_plan::{plan::family::*, plan::spec::*};
 
+pub mod measured;
 mod placement;
 #[cfg(test)]
 mod tests;
@@ -343,7 +344,7 @@ impl Family for Ergo {
     }
 
     fn runtime(&self) -> RuntimeStatus {
-        RuntimeStatus::Planned
+        RuntimeStatus::Serving
     }
 
     fn prefill_limits(&self) -> cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits {
