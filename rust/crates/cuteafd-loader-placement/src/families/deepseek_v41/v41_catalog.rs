@@ -70,6 +70,13 @@ pub fn v41_routed_shape(config: &OfficialV41Config) -> RoutedExpertShape {
         activation: cuteafd_core::ExpertActivation::SiluClamp10,
     }
 }
+#[derive(Debug, Default)]
+struct SparkLayerBytes {
+    arenas: Vec<u64>,
+    // Per rank. The three buffers are independently reused across layers.
+    mount: BTreeMap<usize, [u64; 3]>,
+}
+
 #[derive(Debug)]
 pub struct OfficialV41Catalog {
     source: CatalogSource,
@@ -82,7 +89,7 @@ pub struct OfficialV41Catalog {
     snapshot: PathBuf,
     tensors: Vec<V41Tensor>,
     exl3: Option<crate::V41Exl3Manifest>,
-    exl3_arena_bytes: std::sync::Mutex<BTreeMap<(usize, usize), Vec<u64>>>,
+    exl3_arena_bytes: std::sync::Mutex<BTreeMap<(usize, usize), SparkLayerBytes>>,
     nvfp4: Option<crate::V41Nvfp4Contract>,
     fp8: Option<crate::formats::fp8_experts::Fp8ExpertTensors>,
 }
@@ -319,10 +326,36 @@ impl OfficialV41Catalog {
     /// Reuse each layer's validated rank costs across admission candidates.
     pub fn exl3_spark_arena_bytes(&self, layer: usize, world: usize) -> Result<Vec<u64>> {
         let mut cache = self.exl3_arena_bytes.lock().expect("catalog arena cache poisoned");
-        if let Some(bytes) = cache.get(&(layer, world)) { return Ok(bytes.clone()); }
+        if let Some(bytes) = cache.get(&(layer, world)) { return Ok(bytes.arenas.clone()); }
         let manifest = self.exl3().context("Spark EXL3 budget needs EXL3 headers")?;
         let bytes = manifest.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer), world, true)?;
-        cache.insert((layer, world), bytes.clone());
+        cache.insert((layer, world), SparkLayerBytes { arenas: bytes.clone(), ..Default::default() });
+        Ok(bytes)
+    }
+
+    /// Device packing, pinned upload and pageable reads on one Spark.
+    /// Cache the header walk alongside the arena for repeated candidate solves.
+    pub fn exl3_spark_mount_bytes(&self, layer: usize, world: usize, rank: usize) -> Result<[u64; 3]> {
+        use cuteafd_loader_io::{EXL3_READ_BANKS, EXL3_READ_SCRATCH_FACTOR, EXPERT_READ_LANES, EXPERT_READ_WINDOW_BYTES};
+        self.exl3_spark_arena_bytes(layer, world)?;
+        let mut cache = self.exl3_arena_bytes.lock().expect("catalog arena cache poisoned");
+        let entry = cache.get_mut(&(layer, world)).context("missing Spark EXL3 arena")?;
+        ensure!(rank < entry.arenas.len(), "invalid Spark EXL3 rank");
+        if let Some(bytes) = entry.mount.get(&rank) { return Ok(*bytes); }
+        let plan = self.exl3_spark_residency(crate::V41Exl3Layer::Backbone(layer), world, rank)?;
+        let projections = if plan.buffers.iter().any(|b| b.name == "gate_suh") { 3 } else { 2 };
+        let jobs = projections * plan.loads_per_projection();
+        ensure!(plan.loads.len() == plan.experts * jobs, "EXL3 staging inventory mismatch");
+        let upload = plan.loads.chunks_exact(jobs)
+            .map(|group| group.iter().map(|load| load.bytes).sum::<usize>())
+            .chain(plan.buffers.iter().map(|b| b.initial_words.len() * 4)).max().unwrap_or(0);
+        let read = plan.scratch_bytes(self)?.checked_mul(EXL3_READ_SCRATCH_FACTOR)
+            .context("EXL3 scratch overflow")?.max(EXPERT_READ_WINDOW_BYTES);
+        let readers = EXPERT_READ_LANES * EXL3_READ_BANKS;
+        let bytes = [u64::try_from(plan.packing_scratch_bytes())?,
+            u64::try_from(upload.checked_mul(readers).context("EXL3 pinned overflow")?)?,
+            u64::try_from(read.checked_mul(readers).context("EXL3 read overflow")?)?];
+        entry.mount.insert(rank, bytes);
         Ok(bytes)
     }
 

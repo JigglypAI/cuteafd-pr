@@ -191,9 +191,10 @@ fn check_profiled_deployment() -> Result<()> {
     assert_eq!(target["sparkinfer_revision"], worker_programs["sparkinfer_revision"]);
     assert_eq!(plan["wip_launchable"], true);
     let family = plan["family"].as_str().context("family")?;
+    let unit = u32::try_from(plan["prefill_unit_rows"].as_u64().context("prefill")?)?;
     let (geometry, world, capacities) = match family {
-        "glm5" => (ExpertGeometry::GLM5, 4, vec![64, 2752]),
-        "glm5_flash" => (ExpertGeometry::GLM5_FLASH, 2, vec![2752]),
+        "glm5" => (ExpertGeometry::GLM5, 4, vec![64, unit]),
+        "glm5_flash" => (ExpertGeometry::GLM5_FLASH, 2, vec![unit]),
         "mimo_v2" => (ExpertGeometry::MIMO_V2_FLASH, 2, vec![64, 2752]),
         "step5" => (ExpertGeometry::STEP5, 3, vec![2752]),
         _ => anyhow::bail!("unexpected deployment {family}"),
@@ -206,11 +207,11 @@ fn check_profiled_deployment() -> Result<()> {
     cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run alone"))?;
     assert_eq!(plan["spark_expert_world"], world);
     assert_eq!(plan["decode_lanes"], 1);
-    assert_eq!(plan["prefill_unit_rows"], 2752);
+    assert!(unit == 2752 || (unit == 64 && matches!(family, "glm5" | "glm5_flash")));
     let decode = u32::try_from(plan["decode_rows"].as_u64().context("decode")?)?;
     assert_eq!(decode, 64);
     let options = LayoutOptions {
-        prefill_unit_rows: Some(2752), decode_lanes: 1,
+        prefill_unit_rows: Some(unit), decode_lanes: 1,
         prefill_waves: plan["prefill_waves"].as_u64().context("waves")?.try_into()?,
         ..Default::default()
     };
@@ -316,8 +317,11 @@ fn check_profiled_deployment() -> Result<()> {
             let total = items.iter().map(|i| i["bytes"].as_u64().unwrap()).sum::<u64>();
             assert!(total <= device["worker_budget_bytes"].as_u64().context("worker budget")?);
             let planned = total.checked_sub(process).context("missing process owner")?;
-            let excess = items.iter().filter(|i| i["group"] == "MiMo mount staging above serve")
+            let excess = items.iter().filter(|i| i["group"] == "MiMo mount staging above serve"
+                || i["group"] == "GLM mount staging above serve")
                 .map(|i| i["bytes"].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(excess, peak.load_peak.saturating_sub(peak.serve_peak) as u64);
+            if unit == 64 { assert!(excess > 0, "small GLM mount must dominate serve"); }
             assert_eq!(planned - excess, peak.serve_peak as u64);
             assert_eq!(planned, exact as u64, "{family} rank={rank} load={} serve={} staging={staging} pinned={pinned} scratch={scratch}",
                 peak.load_peak, peak.serve_peak);

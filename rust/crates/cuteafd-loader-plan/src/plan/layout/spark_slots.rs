@@ -822,7 +822,7 @@ pub fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, f
 /// the buffered units, through the same owner sum the worker uses.
 pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanInput,
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
-    device.items.retain(|item| item.group != "execution owners" && item.group != "execution staging");
+    device.items.retain(|item| !matches!(item.group.as_str(), "execution owners" | "execution staging" | "GLM mount staging above serve"));
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
     if input.expert_catalog()?.exlr8_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         let limit = pmul_unit_limit(working, device.index as usize)?;
@@ -839,11 +839,15 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
         let catalog = input.expert_catalog()?;
         let shape = catalog.routed_experts();
         let mut resident = 0u64;
+        let mut mount = [0u64; 3];
         for &layer in &working.spark_layers {
             if layer < shape.first_layer { continue; }
             let arenas = catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?;
             resident = resident.checked_add(*arenas.get(rank).context("GLM Spark arena rank")?)
                 .context("GLM Spark EXL3 arena overflow")?;
+            for (peak, bytes) in mount.iter_mut().zip(catalog.exl3_spark_mount_bytes(layer, working.spark_ranks, rank)?) {
+                *peak = (*peak).max(bytes);
+            }
         }
         anyhow::ensure!(resident > 0, "GLM Spark rank has no selected EXL3 layers");
         let weights = device.items.iter_mut().find(|i| i.group == "routed_expert")
@@ -853,7 +857,21 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
         // The EXL3 execution plan already retains wire, route and output
         // planes. Only the independent exchange and endpoint owners remain.
         device.items.retain(|i| !matches!(i.group.as_str(), "expert waves" | "expert intake"));
-        return charge_owners(device, executions, owner_bytes(input, working, family, rank)?);
+        charge_owners(device, executions, owner_bytes(input, working, family, rank)?)?;
+        // load_exl3 checks the mount fallback even for push. The arena and
+        // runtime are common to both phases, so compare only disjoint owners.
+        let load = mount.into_iter().try_fold(0u64, u64::checked_add).context("GLM mount staging overflow")?;
+        let serve = device.items.iter().filter(|i| matches!(i.group.as_str(),
+            "execution owners" | "execution staging" | "host expert exchange" | "expert row indices"
+            | "endpoint response prefixes" | "rdma rings"))
+            .try_fold(0u64, |n, i| n.checked_add(i.bytes)).context("GLM serve owners overflow")?;
+        if load > serve {
+            let [packing, pinned, read] = mount;
+            device.items.push(Item::new(Category::Reserved, "GLM mount staging above serve",
+                format!("load only: {packing} packing + {pinned} pinned + {read} read scratch; {serve} reused at serve"),
+                load - serve, Basis::Formula).with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve));
+        }
+        return Ok(());
     }
     // Only width-keyed package censuses verified against the worker's
     // allocations qualify. Legacy backends can report scratch with no I/O.
