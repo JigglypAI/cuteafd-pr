@@ -49,8 +49,9 @@ Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`: `local` / `mmap classic
 on min, `spark` on max; host-budget-driven `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
-Full EXL3 quants of 1214: [min](../../examples/configs/v41-flash-1214-exl3-min.config) ·
-[max](../../examples/configs/v41-flash-1214-exl3-max.config); see [EXL3 memory](#exl3-memory).
+Full EXL3 quants of 1214: [min, 2.9 bpw](../../examples/configs/v41-flash-1214-exl3-min.config) ·
+[max, 2.5 bpw](../../examples/configs/v41-flash-1214-exl3-max.config); see [EXL3 fidelity](#exl3-fidelity)
+and [EXL3 memory](#exl3-memory). Min and max name the hardware: the min quant has more bits.
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).
 Its U8 rows contain 256 FP8 weight bytes followed by eight UE8M0 scale bytes.
 Three row-range parts per layer form one shared mapped row space;
@@ -176,6 +177,23 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | `HOST_CACHE_PLACEMENT` | `auto` (prefers coordinator-local pinned RAM whenever host admission fits `HOST_CACHE_BYTES` — local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free: earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately; promotes to Spark `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits after protecting `ENGRAM_PLACEMENT=auto`, all Spark peers share one coordinator RDMA endpoint, and every GPU passes `GpuLandingProbe::usable()`, emitting `[UNQUALIFIED_WORK]` `area="host_cache_placement"`) | Prefix-cache host tier placement (`auto`, `local`, `spark`). Explicit `local`/`spark` and `auto -> local` keep 2 device staging marks; `auto -> spark` reserves the full host-off device mark count (at least 2) so on live Spark setup or attach failure under `auto` (before Spark commit or after confirmed all-rank Spark cleanup), startup falls back cleanly to `off` (no host tier, retaining full GPU prefix snapshots, republishing `host-cache-placement=off`). Explicit `spark` preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`) and fails closed without Sparks, RDMA, usable GPUDirect dma-buf, sufficient Spark RAM, or live commit. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
 
+## EXL3 fidelity
+
+The two full EXL3 quants against the published reference of official 1214, Standard-v2 generated rows (11,463 for decode,
+10,647 for prefill), no drafter, 2026-12-16. Bits per weight (bpw) are those of the routed experts. The official MXFP4
+checkpoint was scored on the same rows in its 2026-12-14 cards:
+
+| Checkpoint | Layout | KL, decode / prefill | Top-1, decode / prefill | Limits, KL / top-1 |
+| --- | --- | --- | --- | --- |
+| MIN, 2.9 bpw (`1214-EXL3-v3-2.9bpw`) | 1 RTX + 2 Sparks | 0.0155 / 0.0175 | 95.6% / 95.5% | 0.08 / 90% |
+| MAX, 2.5 bpw (`1214-EXL3-2xRTX-PRO-6000`) | 2 RTX | 0.0210 / 0.0229 | 95.1% / 95.0% | 0.08 / 90% |
+| Official 1214 | 1 RTX + 3 Sparks | 0.0080 / 0.0083 | 97.0% / 96.9% | 0.03 / 95% |
+| Official 1214 | 2 RTX + 6 Sparks | 0.0078 / 0.0084 | 97.1% / 96.9% | 0.03 / 95% |
+
+- Both quants pass. Their limits are those for less than 3 bits per weight.
+- MIN ran with every expert layer on the Sparks (`RTX_EXPERT_LAYERS=0`).
+- Not measured: INT8 prefill, more than one request at a time, and the new K5 kernels.
+
 ## EXL3 memory
 
 Plans for the two full EXL3 quants, with vision and the dSpark drafter on. Both have started on this
@@ -183,10 +201,10 @@ hardware and answered one request at a time; RTX memory was within 0.3 GiB of th
 
 | Config | Device | Capacity | Used without the KV pool | Free | KV pool |
 | --- | --- | ---: | ---: | ---: | ---: |
-| min, 32 GB card | RTX | 31.80 GiB | 23.32 GiB | 8.48 GiB | 10,065,920 tokens |
+| MIN (2.9 bpw), 32 GB card | RTX | 31.80 GiB | 23.32 GiB | 8.48 GiB | 10,065,920 tokens |
 | | Spark 0 (vision) | 115.50 GiB | 99.90 GiB | 15.60 GiB | |
 | | Spark 1 | 115.50 GiB | 97.17 GiB | 18.33 GiB | |
-| max | RTX 0 | 94.97 GiB | 93.76 GiB | 1.21 GiB | 2,031,104 tokens |
+| MAX (2.5 bpw) | RTX 0 | 94.97 GiB | 93.76 GiB | 1.21 GiB | 2,031,104 tokens |
 | | RTX 1 | 94.97 GiB | 92.65 GiB | 2.32 GiB | |
 
 - **RTX figures** use the workspaces of the RTX export. The decode graph reserve is still the one
