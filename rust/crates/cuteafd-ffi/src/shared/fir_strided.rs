@@ -77,6 +77,7 @@ mod tests {
     /// until its twin is bound (never falling back), then dispatches the `*_live` twin.
     #[test]
     fn live_launch_binds_the_twin_and_never_falls_back() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
