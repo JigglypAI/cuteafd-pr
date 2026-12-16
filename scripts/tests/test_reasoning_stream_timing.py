@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,7 +32,8 @@ def test_completion_token_timing_includes_reasoning(thinking, monkeypatch):
     stream = b''.join(b'data: ' + json.dumps(event).encode() + b'\n' for event in events) + b'data: [DONE]\n'
     monkeypatch.setattr(api, 'open_request', lambda *args, **kwargs: io.BytesIO(stream))
     timer = iter(ticks)
-    monkeypatch.setattr(api.time, 'perf_counter', lambda: next(timer))
+    # Only the module sees this clock: other threads read the process's own and would take its values.
+    monkeypatch.setattr(api, 'time', SimpleNamespace(perf_counter=lambda: next(timer)))
     result = api.stream_case('unused', {})
     assert result['first_content_seconds'] == 4
     assert result['first_output_seconds'] == (1 if thinking else 4)
@@ -50,7 +52,7 @@ def test_reasoning_budget_exhaustion_is_a_complete_stream_not_an_answer(monkeypa
     raw = b''.join(b'data: ' + json.dumps(event).encode() + b'\n' for event in events) + b'data: [DONE]\n'
     monkeypatch.setattr(api, 'open_request', lambda *args, **kwargs: io.BytesIO(raw))
     timer = iter([0, 1, 5, 6, 7])
-    monkeypatch.setattr(api.time, 'perf_counter', lambda: next(timer))
+    monkeypatch.setattr(api, 'time', SimpleNamespace(perf_counter=lambda: next(timer)))
     result = api.stream_case('unused', {})
     assert result['text'] == '' and result['reasoning']
     assert result['first_content_seconds'] is None
