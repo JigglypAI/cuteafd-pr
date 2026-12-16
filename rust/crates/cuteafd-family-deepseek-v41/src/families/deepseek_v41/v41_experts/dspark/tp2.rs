@@ -90,6 +90,7 @@ impl<'w,'a> RoutedWave<'w,'a> {
     fn root_bytes(capacity:u32)->usize {capacity as usize*(10240*2+12*2)}
     /// `[peer, drafter]` bytes of one stage's EXL3 wave; a single card has no peer.
     pub fn exl3_device_bytes(package:&Path,capacity:u32,cards:usize)->Result<[usize;2]> {
+        ensure!(matches!(cards,1|2),"draft EXL3 experts run on one or two cards");
         let workspace=Exl3Experts::workspace(package,capacity)?;
         let mut bytes=if cards==2 {pair::Pair::exl3_device_bytes(workspace,capacity,LAYOUT)?}
             else {[0,whole::Whole::device_bytes(workspace,capacity,LAYOUT)?]};
