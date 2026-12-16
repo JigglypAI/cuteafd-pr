@@ -730,12 +730,17 @@ mod tests {
                 library.get::<unsafe extern "C" fn() -> *const c_char>(b"fixture_failure_file")?() as usize
             };
             let weak = Arc::downgrade(&library);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
                     let mut bytes = [0u8; 512];
-                    assert_eq!(attempted_tag(file as *const c_char, &mut bytes), (None, None, false));
+                    // The lookup never waits for the registry: another test's library
+                    // load makes it report nothing. Ask again until it reaches the module.
+                    while entered.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+                        assert_eq!(attempted_tag(file as *const c_char, &mut bytes), (None, None, false));
+                        std::thread::yield_now();
+                    }
                 });
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while entered.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
