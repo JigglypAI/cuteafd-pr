@@ -232,12 +232,14 @@ mod tests {
             Combine::OwnerReduce { owner: 0 },
             capacity as u32,
             cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            PartialLayout::Routes { topk: 6 },
         )?;
         let mut lane1 = OwnerReduce::new(
             [d0, d1],
             Combine::OwnerReduce { owner: 1 },
             capacity as u32,
             cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            PartialLayout::Routes { topk: 6 },
         )?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         for (rows, token_sums, va, vb) in [

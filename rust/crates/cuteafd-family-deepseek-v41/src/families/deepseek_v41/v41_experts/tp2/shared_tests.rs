@@ -350,6 +350,7 @@ fn shared_native_v41_byte_exact() -> Result<()> {
         Combine::OwnerReduce { owner: 0 },
         capacity as u32,
         cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        PartialLayout::Routes { topk: 6 },
     )?;
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut failed_atomic = Vec::new();

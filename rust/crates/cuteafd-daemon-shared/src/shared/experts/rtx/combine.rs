@@ -396,9 +396,21 @@ pub struct OwnerReduce<'a> {
 }
 
 impl<'a> OwnerReduce<'a> {
+    /// Peer staging planes per row of the widest partial these ranks hand over.
+    fn staged_planes(geometry: cuteafd_core::ExpertGeometry, widest: PartialLayout) -> Result<usize> {
+        match widest {
+            PartialLayout::Tokens => Ok(1),
+            PartialLayout::Routes { topk } => {
+                ensure!(topk == geometry.topk as usize, "owner route planes differ from admitted geometry");
+                Ok(topk)
+            }
+        }
+    }
+
     pub fn workspace_bytes(
         capacity: u32,
         geometry: cuteafd_core::ExpertGeometry,
+        widest: PartialLayout,
     ) -> Result<usize> {
         V41Tp2ExpertReducer::require_owner_geometry(geometry)?;
         ensure!(
@@ -406,12 +418,13 @@ impl<'a> OwnerReduce<'a> {
             "invalid owner reduction capacity"
         );
         Ok(usize::try_from(cuteafd_loader_deepseek::placement::families::deepseek_v41::owner_workspace(
-            capacity as u64, geometry.hidden as u64, geometry.topk as u64)?)?)
+            capacity as u64, geometry.hidden as u64, Self::staged_planes(geometry, widest)? as u64)?)?)
     }
 
-    pub(super) fn allocation_sizes(capacity: u32, geometry: cuteafd_core::ExpertGeometry) -> Result<[usize; 2]> {
-        Self::workspace_bytes(capacity, geometry)?;
-        Ok([capacity as usize * geometry.hidden as usize * geometry.topk as usize * 4,
+    pub(super) fn allocation_sizes(capacity: u32, geometry: cuteafd_core::ExpertGeometry,
+        widest: PartialLayout) -> Result<[usize; 2]> {
+        Self::workspace_bytes(capacity, geometry, widest)?;
+        Ok([capacity as usize * geometry.hidden as usize * Self::staged_planes(geometry, widest)? * 4,
             capacity as usize * geometry.hidden as usize * 2])
     }
 
@@ -420,8 +433,9 @@ impl<'a> OwnerReduce<'a> {
         policy: Combine,
         capacity: u32,
         geometry: cuteafd_core::ExpertGeometry,
+        widest: PartialLayout,
     ) -> Result<Self> {
-        Self::workspace_bytes(capacity, geometry)?;
+        Self::workspace_bytes(capacity, geometry, widest)?;
         let Combine::OwnerReduce { owner } = policy else {
             anyhow::bail!("owner reducer requires explicit OwnerReduce policy")
         };
@@ -432,7 +446,7 @@ impl<'a> OwnerReduce<'a> {
             "invalid owner reduction devices"
         );
         let local = devices[owner as usize];
-        let [staging_bytes, output_bytes] = Self::allocation_sizes(capacity, geometry)?;
+        let [staging_bytes, output_bytes] = Self::allocation_sizes(capacity, geometry, widest)?;
         Ok(Self {
             transfer: PeerTransfer::new(devices[1 - owner as usize], local)?,
             local_ready: Event::new(local)?,
@@ -481,6 +495,7 @@ impl<'a> OwnerReduce<'a> {
             * self.geometry.hidden as usize
             * columns
             * if dtype == PartialDtype::F32 { 4 } else { 2 };
+        ensure!(bytes <= self.staging.buffer.bytes, "owner reduction partial exceeds its admitted staging");
         ensure!(
             local.device.id == self.output.device.id
                 && local.buffer.bytes >= bytes
@@ -833,10 +848,15 @@ mod owner_tests {
     #[test]
     fn owner_workspace_matches_native_abi_and_rejects_unsupported_geometry() -> Result<()> {
         let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let routes = PartialLayout::Routes { topk: 6 };
         assert_eq!(
-            OwnerReduce::workspace_bytes(16, geometry)?,
+            OwnerReduce::workspace_bytes(16, geometry, routes)?,
             16 * 5120 * (6 * 4 + 2)
         );
+        // Ranks that only ever sum per token stage one plane, not one per route.
+        assert_eq!(OwnerReduce::workspace_bytes(16, geometry, PartialLayout::Tokens)?, 16 * 5120 * (4 + 2));
+        assert_eq!(OwnerReduce::allocation_sizes(16, geometry, PartialLayout::Tokens)?, [16 * 5120 * 4, 16 * 5120 * 2]);
+        assert!(OwnerReduce::workspace_bytes(16, geometry, PartialLayout::Routes { topk: 3 }).is_err());
         for unsupported in [
             ExpertGeometry::DEEPSEEK_V4_FLASH,
             ExpertGeometry::GLM5,
@@ -845,10 +865,10 @@ mod owner_tests {
                 ..geometry
             },
         ] {
-            assert!(OwnerReduce::workspace_bytes(16, unsupported).is_err());
+            assert!(OwnerReduce::workspace_bytes(16, unsupported, PartialLayout::Tokens).is_err());
         }
-        assert!(OwnerReduce::workspace_bytes(0, geometry).is_err());
-        assert!(OwnerReduce::workspace_bytes(4097, geometry).is_err());
+        assert!(OwnerReduce::workspace_bytes(0, geometry, routes).is_err());
+        assert!(OwnerReduce::workspace_bytes(4097, geometry, routes).is_err());
         Ok(())
     }
 }
