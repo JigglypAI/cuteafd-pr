@@ -2,8 +2,13 @@
 
 > **Fidelity correction (#844).** Historical non-BMS Quick and Standard scores
 > used prefill-shaped waves for the rows labeled decode with dSpark enabled.
-> This includes both 2026-12-05 cards (min and max). Native decode fidelity
-> remains pending a Standard-v2 hardware run with the corrected scorer.
+> This includes both 2026-12-05 cards (min and max).
+> The corrected scorer passed Standard-v2 on the minimum configuration.
+
+On 2026-12-16, the minimum configuration (one RTX, three Sparks, dSpark)
+passed both Standard-v2 generated-row checks at `dc88a458cf29` (#21834).
+Native decode scored 12,679 rows (KL 0.0386840, top-1 94.2346%).
+Prefill scored 12,080 rows (KL 0.0218027, top-1 94.3626%).
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
