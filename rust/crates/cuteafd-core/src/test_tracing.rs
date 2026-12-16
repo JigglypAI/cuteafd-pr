@@ -101,6 +101,10 @@ where
 /// Run `f` with `subscriber` installed as this thread's default dispatcher,
 /// preventing `tracing-core`'s single-dispatcher interest-cache race across
 /// parallel test threads.
+///
+/// Another thread rebuilding the interest cache can still hold `subscriber` for a
+/// moment after this returns: read what it collected through its lock, never with
+/// `Arc::try_unwrap`.
 pub fn with_default<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T
 where
     S: Subscriber + Send + Sync + 'static,
