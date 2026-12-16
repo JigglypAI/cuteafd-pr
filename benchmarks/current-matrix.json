@@ -14,6 +14,30 @@
       }
     },
     {
+      "family": "deepseek_v41",
+      "checkpoint": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (Mia DS4.1 EXL3 MUL1 2.9 bpw, simulated 32 GiB RTX via GPU_MEMORY_CAP=31.8GiB + 2 Sparks, companion Engram)"
+      },
+      "2rtx": {
+        "status": "na",
+        "reason": "1x RTX 32 GiB min card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 for 2x RTX)"
+      }
+    },
+    {
+      "family": "deepseek_v41",
+      "checkpoint": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
+      "1rtx": {
+        "status": "na",
+        "reason": "2x RTX PRO 6000 max card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw for 1x RTX)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "Pending v9 card (Mia DS4.1 EXL3 MUL1 2.53 bpw, 2x RTX PRO 6000, 0 Sparks, companion Engram)"
+      }
+    },
+    {
       "family": "deepseek_v4",
       "checkpoint": "wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1",
       "1rtx": {

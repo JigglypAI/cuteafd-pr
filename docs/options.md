@@ -379,8 +379,11 @@ its FP8 original has no quantized core. Plain checkpoints support only
 `original`, including checkpoints that previously accepted Flash `fp8-compact`.
 GLM 5.3 MC (`2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e`) and Step-5 MC
 (`aedda90d25bd02bb6520bcaf88e06e6c9bc932c4`) support `original`,
-`k8-compact` and `k6-compact`. Their release cards select `original`;
-compact-view performance and Standard fidelity are pending #1906.
+`k8-compact` and `k6-compact`. Their v7/v8 release cards use `k8-compact`
+and standard v9+ MC main release cards select `k6-compact` (while unset
+`CORE_VIEW` remains `original` for plain-checkpoint compatibility); MC
+original min/max, all three max core views and all three min Standard
+fidelity views are measured (#1906).
 With the v52e coordinator exports, GLM and Step-5 execute whole-core
 `fp8-compact` as an explicit quality-affecting opt-in. Max-card measurements
 and generated-row quality costs are in the optional-levers table; absolute

@@ -147,6 +147,16 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top">pending<br><sub>Pending v9 card (official 1214 MXFP4, 2x RTX + 6 Sparks, ENGRAM_PLACEMENT=auto spark)</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (Mia DS4.1 EXL3 MUL1 2.9 bpw, simulated 32 GiB RTX via GPU_MEMORY_CAP=31.8GiB + 2 Sparks, companion Engram)</sub></td>
+<td width="27%" valign="top">n/a<br><sub>1x RTX 32 GiB min card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 for 2x RTX)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000</sub><br><sub></sub></td>
+<td width="27%" valign="top">n/a<br><sub>2x RTX PRO 6000 max card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw for 1x RTX)</sub></td>
+<td width="27%" valign="top">pending<br><sub>Pending v9 card (Mia DS4.1 EXL3 MUL1 2.53 bpw, 2x RTX PRO 6000, 0 Sparks, companion Engram)</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/deepseek_v4.md"><b>DeepSeek V4</b></a><br><sub>wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1</sub><br><sub>exl3-k2</sub></td>
 <td width="27%" valign="top">n/a<br><sub>—</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max/card.svg"><img src="benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max/card.svg" alt="wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
