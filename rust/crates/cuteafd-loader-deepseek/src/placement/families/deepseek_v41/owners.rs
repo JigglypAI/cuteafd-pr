@@ -6,6 +6,7 @@ use cuteafd_core::memory_layout::{Basis, Category, ItemLifetime};
 use serde_json::Value;
 use cuteafd_loader_placement::{placement::Demand, placement::ProgramSet};
 use super::resident::Fp8Head;
+use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
 
 const BLAS: u64 = 4 << 20;
 const VOCAB: u64 = 129280;
@@ -263,21 +264,71 @@ pub fn draft_rows(concurrency: u64, lanes: u64) -> u64 {
 pub struct NativePrograms<'a> {
     manifest: &'a Value,
     sms: u32,
+    /// EXL3 matrices by the official `(inputs, outputs)` a stage projects: every distinct module
+    /// that runs it. Their scratch and programs replace the FP8 ones.
+    trellis: std::collections::BTreeMap<(u64, u64), Vec<CoreWeightLayout>>,
 }
 
 impl<'a> NativePrograms<'a> {
     pub fn new(manifest: &'a Value, sms: u32) -> Result<Self> {
         ensure!(sms > 0, "V4.1 native plans require physical SM count");
-        Ok(Self { manifest, sms })
+        Ok(Self { manifest, sms, trellis: Default::default() })
+    }
+
+    /// Run the matrices in `core` as EXL3; every other projection stays FP8. Without the `drafter` its modules
+    /// need neither scratch nor programs.
+    pub fn with_core(mut self, core: &super::weight_layout::CoreModules, drafter: bool) -> Result<Self> {
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::core_layout;
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+        for module in core.values().filter(|module| drafter || !module.stem.starts_with("mtp.")) {
+            let [n, k] = module.shape.map(|extent| extent as u64);
+            let mut add = |key, ranks| -> Result<()> {
+                let layout = core_layout(module, 0, ranks)?;
+                let layouts = self.trellis.entry(key).or_default();
+                if !layouts.iter().any(|seen| (seen.shape, seen.side, seen.bits, seen.codebook)
+                    == (layout.shape, layout.side, layout.bits, layout.codebook)) { layouts.push(layout); }
+                Ok(())
+            };
+            // A grouped matrix runs its groups in turn over one scratch set.
+            add(if module.stem.contains(".slice.") { (8 * k, 8 * n) } else { (k, n) }, 1)?;
+            // The drafter's dense modules run whole on the decoder card; only its routed experts have halves.
+            if module.stem.starts_with("mtp.") { continue; }
+            match module.split {
+                CoreSplit::Output => add((k, n / 2), 2)?,
+                CoreSplit::Input => add((k / 2, n), 2)?,
+                CoreSplit::Whole if module.stem == "head" => add((k, n / 2), 2)?,
+                CoreSplit::Whole => {}
+            }
+        }
+        Ok(self)
+    }
+
+    fn trellis_scratch(&self, rows: u64, k: u64, n: u64) -> Result<Option<u64>> {
+        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+        self.trellis.get(&(k, n)).map(|layouts| layouts.iter().try_fold(0u64, |most, layout|
+            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_bytes()? as u64)))).transpose()
     }
 
     pub fn scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
+        if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8(self.manifest, &[(k, n)], rows, self.sms)?.scratch
             .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
                 .context("V4.1 projection arena overflow"))
     }
 
+    /// Planes around the eight EXL3 groups of `wo_a` (`v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES`): the rotated
+    /// BF16 rows, which the FP8 kernel rotates itself, then one group's gathered input and its output.
+    fn grouped_output_staging(&self, rows: u64) -> u64 {
+        if self.trellis.contains_key(&(32768, 8192)) { rows * (32768 + 4096 + 1024) * 2 } else { 0 }
+    }
+
+    /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
+    pub(super) fn fp8_only(&self, k: u64, n: u64, bytes: u64) -> u64 {
+        if self.trellis.contains_key(&(k, n)) { 0 } else { bytes }
+    }
+
     pub fn decode_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
+        if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
             .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
                 .context("V4.1 decode projection arena overflow"))
@@ -286,15 +337,26 @@ impl<'a> NativePrograms<'a> {
     /// Selected native projection modules, not the all-family PROGRAMS.json.
     /// Each selected variant loads quantization and GEMM; grouped queries also
     /// load their RoPE quantizer. The shared module formula includes fixed CUDA
-    /// kernels, but no BLAS residency or graph executables.
+    /// kernels, but no BLAS residency or graph executables. `package` is the program manifest an
+    /// EXL3 checkpoint's matrices resolve their programs in.
     pub fn modules(&self, decode_rows: u64, unit: u64, ranks: usize,
-        draft_rows: Option<u64>) -> Result<Vec<ProgramSet>> {
+        draft_rows: Option<u64>, package: Option<&Value>) -> Result<Vec<ProgramSet>> {
         ensure!(matches!(ranks, 1 | 2), "invalid V4.1 module owners");
+        let trellis = self.trellis_programs(package)?;
         let target = [(5120, 1280), (1280, 32768), (32768, 8192),
             (8192, 5120), (5120, 512), (1280, 4096)];
         (0..ranks).map(|rank| {
             let mut selected = std::collections::BTreeSet::new();
             let mut add = |rows, matrices: &[(u64, u64)], decode: bool| -> Result<()> {
+                let mut native = Vec::new();
+                for matrix in matrices {
+                    match trellis.get(matrix) {
+                        Some(programs) => selected.extend(programs.iter().cloned()),
+                        None => native.push(*matrix),
+                    }
+                }
+                let matrices = native.as_slice();
+                if matrices.is_empty() { return Ok(()); }
                 let plans = if decode {
                     ProgramSet::v41_fp8_decode(self.manifest, matrices, rows, self.sms)?
                 } else {
@@ -312,6 +374,8 @@ impl<'a> NativePrograms<'a> {
                 }
                 Ok(())
             };
+            let vocabulary = (5120, VOCAB / ranks as u64);
+            if trellis.contains_key(&vocabulary) { add(decode_rows, &[vocabulary], true)?; }
             for (rows, decode) in [(decode_rows, true), (unit, false)] {
                 add(rows, &target, decode)?;
                 if rank == 0 { add(rows, &[(6144, 25600)], decode)?; }
@@ -329,9 +393,33 @@ impl<'a> NativePrograms<'a> {
         }).collect()
     }
 
+    /// The dense EXL3 programs of every matrix. One error names every geometry the package lacks.
+    fn trellis_programs(&self, package: Option<&Value>) -> Result<std::collections::BTreeMap<(u64, u64), Vec<String>>> {
+        use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        if self.trellis.is_empty() { return Ok(Default::default()); }
+        let package = package.context("V4.1 EXL3 matrices need the program manifest (PROGRAMS.json)")?;
+        let (mut programs, mut missing) = (std::collections::BTreeMap::new(), Vec::new());
+        for (key, layouts) in &self.trellis {
+            let names: &mut Vec<String> = programs.entry(*key).or_default();
+            for layout in layouts {
+                let [n, k] = layout.shape;
+                let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
+                let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
+                match validate_package_geometry_bits(package, k, n, side, layout.bits, layout.codebook.marker(), 4096, dtype) {
+                    Ok(found) => names.extend(found),
+                    Err(error) => missing.push(format!("{k}x{n} K{} {}{} ({error})", layout.width(), layout.codebook.marker(),
+                        if side == 2 { " input half" } else { "" })),
+                }
+            }
+        }
+        ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
+        Ok(programs)
+    }
+
     fn shared_ffn(&self, rows: u64) -> Result<u64> {
         Ok(self.scratch(rows, 5120, 2304)? + self.scratch(rows, 2304, 5120)?
-            + rows * 2304 * 6 + 4)
+            + rows * 2304 * 6 + self.fp8_only(5120, 2304, 4))
     }
 
     fn projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
@@ -378,6 +466,7 @@ impl<'a> NativePrograms<'a> {
     /// Scratch of one projection through `mode`'s resident copy of the vocabulary.
     pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64) -> Result<u64> {
         match mode {
+            Fp8Head::Exl3 => self.trellis_scratch(rows, 5120, n)?.context("missing EXL3 vocabulary module"),
             Fp8Head::Packed => self.packed_vocabulary_scratch(rows, n),
             _ => self.vocabulary_scratch(rows, n),
         }
@@ -404,8 +493,9 @@ impl<'a> NativePrograms<'a> {
                 rank as u8, Category::Workspace, format!("prefill slots {group}"), bytes, Basis::Formula));
             let placed = ranks == 2;
             // LaneStorage (WP7): HC boundaries, query, output, shared, sparse, router.
-            let query = 4 + u * 81160 + self.scratch(u, 5120, 1280)? + self.scratch(u, 1280, 32768)?;
-            let output = 4 + r * 92424 + self.scratch(u, 32768, 8192)? + self.scratch(u, 8192, 5120)?;
+            let query = self.fp8_only(5120, 1280, 4) + u * 81160 + self.scratch(u, 5120, 1280)? + self.scratch(u, 1280, 32768)?;
+            let output = self.fp8_only(32768, 8192, 4) + r * 92424 + self.scratch(u, 32768, 8192)? + self.scratch(u, 8192, 5120)?
+                + self.grouped_output_staging(u);
             let shared = if placed { 0 } else { self.shared_ffn(u)? + r * 20480 };
             let sparse = sparse64(u, decode_rows);
             add(&mut out, "lane", 2 * crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64
@@ -431,7 +521,7 @@ impl<'a> NativePrograms<'a> {
             // Index lane (query, source selection, reindex follower on source 20's GPU).
             let owns_index = !placed || [2usize, 8, 14, 20, 24, 28, 32, 36].iter().any(|&l| v41_attention_gpu(l) == rank);
             if owns_index {
-                let index_query = COMPRESSOR_WORKSPACE + self.scratch(u, 1280, 4096)? + 4 + u * 23560;
+                let index_query = COMPRESSOR_WORKSPACE + self.scratch(u, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + u * 23560;
                 let [selection, retained_follower] = index_selection_storage_bytes(r, u)?;
                 let follower = if !placed || v41_attention_gpu(20) == rank { retained_follower } else { 0 };
                 add(&mut out, "index", index_query + selection + follower);
@@ -492,10 +582,11 @@ impl<'a> NativePrograms<'a> {
             for lane in 0..lanes {
                 let add = |out: &mut Vec<Demand>, group: &str, bytes| out.push(Demand::new(
                     rank as u8, Category::Workspace, format!("lane {lane} {group}"), bytes, Basis::Formula));
-                let query = 4 + rows * (10240 + 2560 + 2560 + 65536 + 8 + 256)
+                let query = self.fp8_only(5120, 1280, 4) + rows * (10240 + 2560 + 2560 + 65536 + 8 + 256)
                     + self.decode_scratch(rows, 5120, 1280)? + self.scratch(rows, 1280, 32768)?;
-                let output = 4 + rows * (65536 + 16384 + 10240 + 8 + 256)
-                    + self.scratch(rows, 32768, 8192)? + self.scratch(rows, 8192, 5120)?;
+                let output = self.fp8_only(32768, 8192, 4) + rows * (65536 + 16384 + 10240 + 8 + 256)
+                    + self.scratch(rows, 32768, 8192)? + self.scratch(rows, 8192, 5120)?
+                    + self.grouped_output_staging(rows);
                 let sparse = rows * (64 * 2048 + 88)
                     + rows * (10 * 64 * 514 * 4 + 120);
                 let shared = if ranks == 1 { self.shared_ffn(rows)? + rows * 20480 } else { 0 };
@@ -518,7 +609,7 @@ impl<'a> NativePrograms<'a> {
                     add(&mut out, "window batch table", window_batch_bytes(rows)?);
                 }
                 let index_rows = rows;
-                let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + 4 + index_rows * 23560;
+                let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + index_rows * 23560;
                 let topk = 16384u64.div_ceil(2 * 512) * 512 * 8 * 2;
                 let blocks = 2048u64.div_ceil(2 * 2048) * 2048 * 8 * 2;
                 let selection = index_rows * (48 + 8 + 8 + 16384 * 8 + 16384 * 4
@@ -548,28 +639,25 @@ impl<'a> NativePrograms<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn dspark(&self, experts: &Value, rows: u64, decode_rows: u64, requests: u64, lanes: u64, width: u64,
         ranks: usize, head_mode: Fp8Head) -> Result<Vec<Demand>> {
+        let capacity = draft_capacity(requests, lanes, width)?;
+        let whole = DraftArenas::native_whole(native_draft_scratch(experts, capacity)?, capacity);
+        self.dspark_over(whole, rows, decode_rows, requests, lanes, width, ranks, head_mode)
+    }
+
+    /// [`Self::dspark`] whose routed experts own `expert` bytes per stage ([`DraftArenas::whole`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_over(&self, expert: u64, rows: u64, decode_rows: u64, requests: u64, lanes: u64, width: u64,
+        ranks: usize, head_mode: Fp8Head) -> Result<Vec<Demand>> {
         ensure!((1..=4096).contains(&rows) && (1..=cuteafd_core::V41_VOCAB_ROWS as u64).contains(&decode_rows)
             && (1..=cuteafd_core::V41_MAX_REQUESTS as u64).contains(&requests)
             && matches!(lanes, 1 | 2)
             && matches!(width, 5 | 7) && matches!(ranks, 1 | 2), "invalid V4.1 draft owners");
-        ensure!(experts["role"].as_str() == Some("coordinator"), "dSpark expert manifest role mismatch");
-        ensure!(experts["input_format"].as_str() == Some("bf16"),
-            "dSpark owner inventory requires the native BF16 coordinator input");
-        for (key, expected) in [("hidden", 5120), ("intermediate", 2304),
-            ("kernel_intermediate", 2304), ("experts", 128), ("topk", 3)] {
-            ensure!(experts["geometry"][key].as_u64() == Some(expected), "dSpark expert geometry mismatch: {key}");
-        }
         let members = cuteafd_core::v41_draft_members(requests.div_ceil(lanes) as usize, width as usize) as u64;
         let live = members * width;
-        let capacity = if live <= 16 { 16 } else if live <= 40 { 40 } else if live <= cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64 { cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64 } else { cuteafd_core::V41_DRAFT_WIDE_ROWS as u64 };
-        let variants = experts["variants"].as_array().context("missing dSpark expert variants")?;
-        let matching: Vec<_> = variants.iter().filter(|v|
-            v.get("requested_rows").unwrap_or(&v["capacity_rows"]).as_u64() == Some(capacity)).collect();
-        ensure!(matching.len() == 1, "missing or duplicate dSpark expert capacity {capacity}");
-        let expert = matching[0]["core_scratch_nbytes"].as_u64().context("missing dSpark expert scratch")?
-            + capacity * (10240 + 3 * 8 + 2 * 10240);
+        let capacity = draft_capacity(requests, lanes, width)?;
         let output = self.projection(capacity, 8192, 5120)?
-            + self.scratch(capacity, 32768, 8192)? + 4 + capacity * (65536 + 256);
+            + self.scratch(capacity, 32768, 8192)? + self.fp8_only(32768, 8192, 4) + capacity * (65536 + 256)
+            + self.grouped_output_staging(capacity);
         let attention = live * (1024 + 8) + cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64 + output
             + self.projection(capacity, 5120, 1280)?
             + self.projection(capacity, 1280, 32768)?
@@ -605,7 +693,8 @@ impl<'a> NativePrograms<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_tp2(&self, experts: &Value, halves: &Value, rows: u64, decode_rows: u64, requests: u64, lanes: u64,
         width: u64, head_mode: Fp8Head) -> Result<Vec<Demand>> {
-        let mut out = self.dspark(experts, rows, decode_rows, requests, lanes, width, 2, head_mode)?;
+        let capacity = draft_capacity(requests, lanes, width)?;
+        let full = native_draft_scratch(experts, capacity)?;
         ensure!(halves["role"] == "dspark_tp2" && halves["input_format"] == "fp8_k32",
             "invalid V4.1 TP2 draft expert manifest role/input");
         for (key, expected) in [("hidden", 5120), ("intermediate", 1152),
@@ -613,10 +702,6 @@ impl<'a> NativePrograms<'a> {
             ensure!(halves["geometry"][key].as_u64() == Some(expected),
                 "V4.1 TP2 draft expert geometry mismatch: {key}");
         }
-        let live = cuteafd_core::v41_draft_members(requests.div_ceil(lanes) as usize, width as usize) as u64 * width;
-        let capacity = if live <= 16 { 16 } else if live <= 40 { 40 }
-            else if live <= cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64 { cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64 }
-            else { cuteafd_core::V41_DRAFT_WIDE_ROWS as u64 };
         let cover = [1u64, 16, 80, 256, 1024, 4096].into_iter().find(|&c| c >= capacity)
             .context("V4.1 TP2 draft capacity out of range")?;
         let variants = halves["variants"].as_array().context("missing V4.1 TP2 draft variants")?;
@@ -627,19 +712,72 @@ impl<'a> NativePrograms<'a> {
             scratch = scratch.max(matching[0]["core_scratch_nbytes"].as_u64()
                 .context("missing V4.1 TP2 draft scratch")?);
         }
-        let variants = experts["variants"].as_array().context("missing dSpark expert variants")?;
-        let full = variants.iter().find(|v| v.get("requested_rows").unwrap_or(&v["capacity_rows"]).as_u64() == Some(capacity))
-            .context("missing full dSpark capacity")?["core_scratch_nbytes"].as_u64()
-            .context("missing full dSpark scratch")? + capacity * (10240 + 3 * 8 + 2 * 10240);
-        let peer = scratch + capacity * (5280 + 12 + 12);
-        let home = scratch + capacity * (5280 + 3 * 5120 * 4 + 10240 + 2 * 10240 + 24);
+        self.dspark_tp2_over(DraftArenas::native_tp2([full, scratch], capacity), rows, decode_rows, requests, lanes, width, head_mode)
+    }
+
+    /// [`Self::dspark_tp2`] over the expert arenas `experts`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_tp2_over(&self, experts: DraftArenas, rows: u64, decode_rows: u64, requests: u64, lanes: u64,
+        width: u64, head_mode: Fp8Head) -> Result<Vec<Demand>> {
+        let DraftArenas { whole, halves: [peer, home] } = experts;
+        let mut out = self.dspark_over(whole, rows, decode_rows, requests, lanes, width, 2, head_mode)?;
         for demand in out.iter_mut().filter(|d| d.group == "dSpark request lanes") {
             demand.bytes = if demand.gpu == 0 { demand.bytes + lanes * 3 * peer }
-                else { demand.bytes.checked_sub(lanes * 3 * full).context("V4.1 full draft owner underflow")?
+                else { demand.bytes.checked_sub(lanes * 3 * whole).context("V4.1 full draft owner underflow")?
                     + lanes * 3 * home };
         }
         Ok(out)
     }
+}
+
+/// Device bytes one draft stage's routed experts own at a compiled capacity: kernel scratch and planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftArenas {
+    /// Whole experts on the decoder card.
+    pub whole: u64,
+    /// `[peer, decoder]` of the TP2 halves; zero when the experts are whole.
+    pub halves: [u64; 2],
+}
+impl DraftArenas {
+    /// EXL3 experts at `rows` compiled rows. `whole` and `half` are the bytes one card's experts own: the package
+    /// workspace and one FP32 sum per token (`Exl3Tp2::workspace_bytes_for_selection`). The planes around them are the
+    /// FP8 K32 input and routes; the decoder card adds its BF16 rows, and with halves both replies and their sum.
+    /// The planner and the drafter's runtime budget both price from here.
+    pub fn exl3(whole: u64, half: Option<u64>, rows: u64) -> Self {
+        const WIRE_AND_ROUTES: u64 = 5280 + 3 * 8;
+        Self { whole: whole + rows * (WIRE_AND_ROUTES + 10240 + 2 * 10240),
+            halves: half.map_or([0; 2], |half| [half + rows * WIRE_AND_ROUTES,
+                half + rows * (WIRE_AND_ROUTES + 3 * 5120 * 4)]) }
+    }
+    fn native_whole(scratch: u64, rows: u64) -> u64 { scratch + rows * (10240 + 3 * 8 + 2 * 10240) }
+    fn native_tp2([full, half]: [u64; 2], rows: u64) -> Self {
+        Self { whole: Self::native_whole(full, rows), halves: [half + rows * (5280 + 12 + 12),
+            half + rows * (5280 + 3 * 5120 * 4 + 10240 + 2 * 10240 + 24)] }
+    }
+}
+
+/// The compiled draft capacity one lane's live rows select.
+pub fn draft_capacity(requests: u64, lanes: u64, width: u64) -> Result<u64> {
+    ensure!(requests > 0 && matches!(lanes, 1 | 2) && matches!(width, 5 | 7), "invalid V4.1 draft owners");
+    let live = cuteafd_core::v41_draft_members(requests.div_ceil(lanes) as usize, width as usize) as u64 * width;
+    let (legacy, wide) = (cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64, cuteafd_core::V41_DRAFT_WIDE_ROWS as u64);
+    Ok([16, 40, legacy].into_iter().find(|&rows| live <= rows).unwrap_or(wide))
+}
+
+/// Kernel scratch of the native MXFP4 draft experts at `capacity`.
+fn native_draft_scratch(experts: &Value, capacity: u64) -> Result<u64> {
+    ensure!(experts["role"].as_str() == Some("coordinator"), "dSpark expert manifest role mismatch");
+    ensure!(experts["input_format"].as_str() == Some("bf16"),
+        "dSpark owner inventory requires the native BF16 coordinator input");
+    for (key, expected) in [("hidden", 5120), ("intermediate", 2304),
+        ("kernel_intermediate", 2304), ("experts", 128), ("topk", 3)] {
+        ensure!(experts["geometry"][key].as_u64() == Some(expected), "dSpark expert geometry mismatch: {key}");
+    }
+    let variants = experts["variants"].as_array().context("missing dSpark expert variants")?;
+    let matching: Vec<_> = variants.iter().filter(|v|
+        v.get("requested_rows").unwrap_or(&v["capacity_rows"]).as_u64() == Some(capacity)).collect();
+    ensure!(matching.len() == 1, "missing or duplicate dSpark expert capacity {capacity}");
+    matching[0]["core_scratch_nbytes"].as_u64().context("missing dSpark expert scratch")
 }
 
 #[cfg(test)]
@@ -692,12 +830,12 @@ mod tests {
     fn selected_native_modules_follow_devices_capacities_and_draft_home() -> Result<()> {
         let manifest = manifest();
         let programs = NativePrograms::new(&manifest, 188)?;
-        let target = programs.modules(DECODE_LANE_ROWS, 256, 2, None)?;
+        let target = programs.modules(DECODE_LANE_ROWS, 256, 2, None, None)?;
         assert!(target[0].names.iter().any(|name| name.contains("6144_25600")));
         assert!(!target[1].names.iter().any(|name| name.contains("6144_25600")));
         assert!(target.iter().all(|set| set.names.iter().any(|name| name.contains("5120_1152"))));
         assert!(target.iter().all(|set| !set.names.iter().any(|name| name.contains("_4096/"))));
-        let draft = programs.modules(DECODE_LANE_ROWS, 256, 2, Some(80))?;
+        let draft = programs.modules(DECODE_LANE_ROWS, 256, 2, Some(80), None)?;
         assert_eq!(target[0], draft[0]);
         assert!(draft[1].names.iter().any(|name| name.contains("15360_5120")));
         assert!(draft[1].names.len() > target[1].names.len());
@@ -705,6 +843,93 @@ mod tests {
             assert_eq!(set.names.len(), set.names.iter().collect::<std::collections::BTreeSet<_>>().len());
             assert!(set.scratch.is_empty());
         }
+        Ok(())
+    }
+
+    /// The planes per row around an EXL3 stage's experts, as the drafter's owners allocate them (#887 WS5a).
+    #[test]
+    fn exl3_draft_arenas_add_the_drafter_planes_to_each_card() {
+        for rows in [1, 80, 128, 448] {
+            let whole = DraftArenas::exl3(7_000, None, rows);
+            assert_eq!((whole.whole, whole.halves), (7_000 + rows * 36_024, [0; 2]));
+            assert_eq!(DraftArenas::exl3(7_000, Some(5_000), rows).halves, [5_000 + rows * 5_304, 5_000 + rows * 66_744]);
+        }
+    }
+
+    /// Eight EXL3 groups of `wo_a` add their staging at the unit on every lane, slot and draft stage.
+    #[test]
+    fn grouped_exl3_output_charges_its_staging_planes() -> Result<()> {
+        use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
+        let manifest = manifest();
+        let core = (0..8).map(|group| {
+            let stem = format!("layers.0.attn.wo_a.slice.{group}");
+            (stem.clone(), CoreProjection { stem, shape: [1024, 4096], stored_outputs: 1024, bits: 5,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split: CoreSplit::Whole, source_bytes: 0 })
+        }).collect();
+        let native = NativePrograms::new(&manifest, 188)?;
+        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
+        let delta = |rows: u64| -> Result<u64> {
+            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 - native.scratch(rows, 32768, 8192)? - 4) };
+        for ranks in [1, 2] {
+            let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
+            let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
+            let draft = |programs: &NativePrograms| programs.dspark_over(0, 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            for rank in 0..ranks as u8 {
+                assert_eq!(owner(&lanes(&exl3)?, rank, "lane 0 backbone"), owner(&lanes(&native)?, rank, "lane 0 backbone") + delta(64)?);
+                assert_eq!(owner(&slots(&exl3)?, rank, "prefill slots lane"), owner(&slots(&native)?, rank, "prefill slots lane") + delta(256)?);
+            }
+            let decoder = ranks as u8 - 1;
+            assert_eq!(owner(&draft(&exl3)?, decoder, "dSpark request lanes"),
+                owner(&draft(&native)?, decoder, "dSpark request lanes") + 3 * delta(draft_capacity(16, 1, 5)?)?);
+        }
+        Ok(())
+    }
+
+    /// The FP8 kernels' `alpha` scalars go with their kernels; the window and the drafter's projections keep theirs.
+    #[test]
+    fn exl3_matrices_own_no_alpha() -> Result<()> {
+        use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
+        let manifest = manifest();
+        let core = [("attn.wq_a", [1280, 5120], CoreSplit::Whole), ("attn.wq_b", [32768, 1280], CoreSplit::Whole),
+            ("attn.indexer.wq_b", [4096, 1280], CoreSplit::Whole), ("ffn.shared_experts.w1", [2304, 5120], CoreSplit::Output),
+            ("ffn.shared_experts.w2", [5120, 2304], CoreSplit::Input)].into_iter().map(|(name, shape, split)| {
+            let stem = format!("layers.0.{name}");
+            (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits: 5,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
+        }).collect::<super::super::weight_layout::CoreModules>();
+        // The drafter's projections pad their scratch inside an arena; its shared FFN allocates it plainly.
+        let ffn = core.iter().filter(|(stem, _)| stem.contains(".ffn.")).map(|(stem, module)| (stem.clone(), module.clone())).collect();
+        let native = NativePrograms::new(&manifest, 188)?;
+        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
+        let exl3_ffn = NativePrograms::new(&manifest, 188)?.with_core(&ffn, true)?;
+        // What the owners of `matrices` shrink by beside their kernels' scratch.
+        let saved = |rows: u64, native_bytes: u64, exl3_bytes: u64, matrices: &[(u64, u64)]| -> Result<i64> {
+            matrices.iter().try_fold(native_bytes as i64 - exl3_bytes as i64, |left, &(k, n)|
+                Ok(left + exl3.scratch(rows, k, n)? as i64 - native.scratch(rows, k, n)? as i64)) };
+        let (query, shared, index) = ([(5120, 1280), (1280, 32768)], [(5120, 2304), (2304, 5120)], [(1280, 4096)]);
+        for ranks in [1, 2] {
+            let lane = if ranks == 1 { [query, shared].concat() } else { query.to_vec() };
+            let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
+            let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
+            let draft = |programs: &NativePrograms| programs.dspark_over(0, 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            for rank in 0..ranks as u8 {
+                for (rows, group, demands) in [(64, "lane 0", [lanes(&native)?, lanes(&exl3)?]),
+                    (256, "prefill slots", [slots(&native)?, slots(&exl3)?])] {
+                    let bytes = |group: &str| [0, 1].map(|format| owner(&demands[format], rank, group));
+                    let [fp8, trellis] = bytes(&format!("{group} {}", if rows == 64 { "backbone" } else { "lane" }));
+                    // Decode lanes plan the narrow query matrix apart; its scratch is the FP8 one's alone.
+                    let decode = if rows == 64 { native.scratch(64, 5120, 1280)? as i64 - native.decode_scratch(64, 5120, 1280)? as i64 } else { 0 };
+                    assert_eq!(saved(rows, fp8, trellis, &lane)? + decode, 4 * lane.len() as i64 / 2, "{ranks} RTX {group}");
+                    let [fp8, trellis] = bytes(&format!("{group} index"));
+                    assert_eq!(saved(rows, fp8, trellis, &index)?, 4, "{ranks} RTX {group} index");
+                }
+            }
+            let rows = draft_capacity(16, 1, 5)?;
+            let [fp8, trellis] = [&native, &exl3_ffn].map(|programs| owner(&draft(programs).unwrap(), ranks as u8 - 1, "dSpark request lanes"));
+            assert_eq!(saved(rows, fp8, trellis, &shared.repeat(3))?, 3 * 4, "{ranks} RTX drafter");
+        }
+        assert_eq!(exl3.fp8_only(5120, 1152, 16), 0);
+        assert_eq!(native.fp8_only(5120, 1152, 16), 16);
         Ok(())
     }
 
