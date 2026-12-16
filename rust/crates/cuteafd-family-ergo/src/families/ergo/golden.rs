@@ -383,6 +383,13 @@ fn default_prefix_args(entries: usize) -> PrefixArgs {
     prefix
 }
 
+fn golden_prefix_setup(resume: bool) -> (usize, PrefixArgs) {
+    let max_sequences = if resume { 2 } else { 1 };
+    let mut prefix = default_prefix_args(if resume { 4 } else { 0 });
+    prefix.resolve_entries(max_sequences);
+    (max_sequences, prefix)
+}
+
 fn run_published<'r, 'a>(
     args: &GoldenArgs,
     cfg: &ErgoConfig,
@@ -396,7 +403,7 @@ fn run_published<'r, 'a>(
     kv: ErgoKvFormats,
 ) -> Result<()> {
     let prefix_args = default_prefix_args(0);
-    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, adapter.geometry().slots)?;
     let vocab = cfg.vocab_size;
     let started = Instant::now();
     let mut all_records = Vec::new();
@@ -632,7 +639,7 @@ fn run_raw_window<'r, 'a>(
     tokens: &[u32],
 ) -> Result<()> {
     let prefix_args = default_prefix_args(0);
-    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, adapter.geometry().slots)?;
     let vocab = cfg.vocab_size;
     let mut placement = cache
         .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement {
@@ -716,8 +723,13 @@ fn run_resume_check<'r, 'a>(
     tokens: &[u32],
 ) -> Result<()> {
     ensure!(args.resume_rows > 0, "--resume-rows must be positive");
-    let prefix_args = default_prefix_args(4);
-    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let (expected_lanes, prefix_args) = golden_prefix_setup(true);
+    let lanes = adapter.geometry().slots;
+    ensure!(
+        lanes == expected_lanes,
+        "Ergo resume check requires {expected_lanes} sequence slots, got {lanes}"
+    );
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, lanes)?;
     let decode_graphs = args.decode_graphs();
     let vocab = cfg.vocab_size;
 
@@ -837,7 +849,7 @@ fn run_dump_taps<'r, 'a>(
     record: &super::draft::TapRecord,
     dir: &Path,
 ) -> Result<()> {
-    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), 1)?;
+    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), adapter.geometry().slots)?;
     let mut placement = cache
         .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement { slot: 0, pages, len: 0 })?
         .placement;
@@ -900,7 +912,7 @@ fn run_draft_oracle<'r, 'a>(
     let layers = TAP_LAYERS.iter()
         .map(|l| read_bytes(&golden.join(format!("layer{l:02}.bin")), tokens.len() * row))
         .collect::<Result<Vec<_>>>()?;
-    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), 1)?;
+    let (family, mut cache) = adapter.prefix_cache(&default_prefix_args(0), adapter.geometry().slots)?;
     let placement = cache
         .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement { slot: 0, pages, len: 0 })?
         .placement;
@@ -994,9 +1006,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         None => None,
     };
     let prefill = args.prefill()?;
-    let max_sequences = if args.resume_at.is_empty() { 1 } else { 2 };
-    let mut prefix = default_prefix_args(if args.resume_at.is_empty() { 0 } else { 4 });
-    prefix.resolve_entries(max_sequences);
+    let (max_sequences, prefix) = golden_prefix_setup(!args.resume_at.is_empty());
 
     let req = RuntimeRequest {
         snapshot: &args.snapshot,
@@ -1018,7 +1028,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         graph_reserve_census: false,
         prefix: &prefix,
         embed_placement: args.embed_placement,
-        mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),
+        mark_slots: None,
         device_sampling: false,
         draft: args.draft.as_deref().map(|snapshot| super::draft::DraftArgs {
             snapshot,
@@ -1160,6 +1170,123 @@ mod tests {
             &["--draft", "/d", "--draft-oracle", "/o", "--decode"],
         ] {
             assert!(parse(refused).is_err(), "{refused:?} must refuse");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn golden_mark_slots_match_between_admission_and_prefix_cache() -> Result<()> {
+        use crate::families::ergo::prefix::{ErgoPrefix, RankCache};
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_engine::prefix::{MarkSlot, PrefixFamily as _};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        for gpu in 0..2 {
+            fixture.configure_memory(&library, gpu, 8 << 30)?;
+        }
+
+        // Guard against reverting RuntimeRequest to mark_slots: Some(4) or run_resume_check to lanes = 1.
+        let golden_src = include_str!("golden.rs").split("\n#[cfg(test)]").next().unwrap();
+        let req_block = golden_src
+            .split("let req = RuntimeRequest {")
+            .nth(1)
+            .and_then(|s| s.split("with_runtime(").next())
+            .context("RuntimeRequest block missing in golden.rs")?;
+        assert!(
+            req_block.contains("mark_slots: None,"),
+            "ergo-golden RuntimeRequest must leave mark_slots: None"
+        );
+        let resume_fn = golden_src
+            .split("fn run_resume_check<")
+            .nth(1)
+            .and_then(|s| s.split("\n/// ").next())
+            .context("run_resume_check missing in golden.rs")?;
+        assert!(
+            resume_fn.contains("let lanes = adapter.geometry().slots;")
+                && resume_fn.contains("adapter.prefix_cache(&prefix_args, lanes)?"),
+            "run_resume_check must pass admitted lanes (= max_sequences) to prefix_cache"
+        );
+        let serve_src = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(
+            serve_src.contains("let mark_slots = req.mark_slots.unwrap_or_else(|| {"),
+            "serve.rs admission mark_slots derivation changed"
+        );
+
+        for gpus in [1usize, 2] {
+            for sliding in [
+                GqaRowServingLayout::I8,
+                GqaRowServingLayout::Fp8,
+                GqaRowServingLayout::Bf16,
+            ] {
+                let cache_layout = ErgoCacheLayout::with_formats(&cfg, gpus, sliding, sliding)?;
+                let admitted_mark_bytes = fit::total_mark_bytes(&cfg, gpus, sliding) as usize;
+
+                for (resume, expected_slots) in [(false, 0usize), (true, 10usize)] {
+                    let (max_sequences, prefix) = golden_prefix_setup(resume);
+                    // Mirrors serve.rs::with_runtime (`req.mark_slots = None`).
+                    let mark_slots: Option<usize> = None;
+                    let admitted_slots = mark_slots.unwrap_or_else(|| {
+                        prefix.mark_rule(max_sequences).slots(admitted_mark_bytes)
+                    });
+                    assert_eq!(admitted_slots, expected_slots, "gpus={gpus} {sliding:?} resume={resume}");
+                    if resume {
+                        assert_ne!(admitted_slots, 4, "must not undercharge to legacy Some(4)");
+                    }
+
+                    let mut streams = Vec::with_capacity(gpus);
+                    let mut rank_caches = Vec::with_capacity(gpus);
+                    let mut readers = Vec::with_capacity(gpus);
+                    for gpu in 0..gpus {
+                        let device = crate::shared::memory::device::Device {
+                            library: &library,
+                            id: gpu as i32,
+                        };
+                        let stream = crate::shared::memory::device::Stream::new(device)?;
+                        rank_caches.push(RankCache::allocate(
+                            device,
+                            &cfg,
+                            &cache_layout,
+                            max_sequences,
+                            1,
+                        )?);
+                        readers.push(vec![crate::shared::prefix::Reader {
+                            device: device.id,
+                            stream: stream.raw,
+                        }]);
+                        streams.push(stream);
+                    }
+
+                    let (family, cache) = ErgoPrefix::create_cache(
+                        &cfg,
+                        &rank_caches,
+                        readers,
+                        &prefix,
+                        max_sequences,
+                        1024,
+                        0,
+                        None,
+                    )?;
+                    let allocated_slots = cache.stats().mark_slots;
+                    assert_eq!(
+                        admitted_slots, allocated_slots,
+                        "admission ({admitted_slots}) and prefix_cache ({allocated_slots}) disagree for gpus={gpus} {sliding:?} resume={resume}"
+                    );
+                    if allocated_slots > 0 {
+                        let segs = family.mark_segments(MarkSlot(0));
+                        assert_eq!(segs.len(), gpus);
+                        let per_slot_bytes: usize = segs.iter().map(|s| s.bytes).sum();
+                        assert_eq!(per_slot_bytes, admitted_mark_bytes);
+                    }
+                    drop(cache);
+                    drop(family);
+                    drop(rank_caches);
+                    drop(streams);
+                }
+            }
         }
         Ok(())
     }
