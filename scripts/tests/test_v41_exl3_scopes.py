@@ -179,6 +179,96 @@ def test_release_scope_derive_and_requirements_for_v41_exl3(tmp_path, monkeypatc
             sys.modules['_pinned_sparkinfer'] = saved
 
 
+def test_checked_in_release_matrix_derives_v41_exl3_and_glmf_fitqp(tmp_path):
+    """#868/#887: checked-in release-smoke-v7.json --scope all includes Mia V4.1 EXL3
+    packages, Spark TP2..8 counts, all 28 dense-trellis programs, and FITQp GLMF configs."""
+    rel = _load('v41_exl3_release_scope_checked_in', ROOT / 'scripts/build/release-scope.py')
+    matrix = ROOT / 'scripts/bench/release-smoke-v7.json'
+    payload = json.loads(matrix.read_text())
+    export_only = {entry['name']: entry for entry in payload['export_only_entries']}
+    assert export_only['glmf-fitq-k4-export-min']['config'] == 'examples/configs/glm53-flash-fitqp-k4-mc-min.config'
+    assert export_only['glmf-fitq-k4-export-max']['config'] == 'examples/configs/glm53-flash-fitqp-k4-mc-max.config'
+
+    derived, _ = rel.derive(ROOT, matrix, scope='all', environ={})
+    experts = set(filter(None, derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')))
+    counts = set(filter(None, derived['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'].split(';')))
+    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1', 'glmf:exl3-k46-fitq'} <= experts
+    assert {f'v41:exl3={w}' for w in range(2, 9)} <= counts
+    assert {'glmf:fitq=2', 'glmf:fitq=4', 'glmf:fitq=8'} <= counts
+    assert not any(item.startswith('v41_dspark') for item in counts)
+
+    reqs = {r['name']: r for r in rel.requirements(ROOT, matrix, scope='all')}
+    assert reqs['v41-flash-1214-exl3-export-min']['programs'] == ['dense_trellis_k6']
+    assert reqs['v41-flash-1214-exl3-export-min']['experts'] == ['v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1']
+    assert reqs['v41-flash-1214-exl3-export-min']['spark_experts'] == ['v41:exl3-k2p53-mul1']
+    assert reqs['v41-flash-1214-exl3-export-min']['spark_layouts'] == {'v41:exl3-k2p53-mul1': ['tp2-rank0', 'tp2-rank1']}
+    assert reqs['v41-flash-1214-exl3-export-max']['programs'] == ['dense_trellis_k6']
+    assert reqs['v41-flash-1214-exl3-export-max']['experts'] == ['v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1']
+    assert reqs['v41-flash-1214-exl3-export-max']['spark_experts'] == []
+    assert reqs['v41-flash-1214-exl3-export-max']['spark_layouts'] == {}
+
+    # Check that check_inventory() enforces v41_exl3_dense_manifest_ok on the derived V4.1 EXL3 entry.
+    wip = _load('v41_exl3_wip_manifest_checked_in', ROOT / 'scripts/lib/wip_aot_scopes.py')
+    sys.path.insert(0, str(ROOT / 'python/tools/lib'))
+    try:
+        from types import ModuleType
+        import hashlib
+        saved = sys.modules.get('_pinned_sparkinfer')
+        sys.modules['_pinned_sparkinfer'] = ModuleType('_pinned_sparkinfer')
+        dense = _load('v41_dense_for_checked_in', ROOT / 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py')
+        policies = dense.row_policies(('v41',))
+        program_entries = [
+            {'name': f'dense_trellis_k6_{p[member]}', 'family': 'dense_trellis_k6'}
+            for p in policies for member in ('native_program', 'native_input', 'output_program')
+        ]
+        manifest = {
+            'programs': program_entries,
+            'families': {'dense_trellis_k6': {'architectures': ['glm', 'v41'], 'row_policies': policies}},
+        }
+        assert wip.v41_exl3_dense_manifest_ok(manifest)
+
+        # Build a minimal coordinator inventory matching v41-flash-1214-exl3-export-max.
+        inv = tmp_path / 'inv'
+        share, lib = inv / 'share', inv / 'lib'
+        (share / 'V41_EXPERT_WORKSPACES').mkdir(parents=True)
+        for name in ('V41_EXPERT_AOT.json', 'V41_FP8_AOT.json', 'V41_EXPERT_WORKSPACES/mxfp4_rtx_backbone.json',
+                     'V41_EXPERT_WORKSPACES/mxfp4_rtx_tp2.json'):
+            (share / name).write_text(json.dumps({'variants': [1]}))
+        (share / 'PROGRAMS.json').write_text(json.dumps(manifest))
+        for pkg, layouts in (
+            ('exl3/exl3-v41-k2p53-mul1', ('rtx-tp1', 'rtx-tp2')),
+            ('exl3/exl3-v41_dspark-k34-mul1', ('rtx-tp1', 'rtx-tp2')),
+        ):
+            pkg_dir = lib / pkg
+            pkg_dir.mkdir(parents=True)
+            files = {}
+            for layout in layouts:
+                so = pkg_dir / layout / 'lib.so'
+                so.parent.mkdir(parents=True, exist_ok=True)
+                so.write_bytes(b'so')
+                files[f'{layout}/lib.so'] = {'bytes': 2, 'sha256': hashlib.sha256(b'so').hexdigest()}
+            (pkg_dir / 'manifest.json').write_text(json.dumps({
+                'schema': 'cuteafd.exl3-package.v1',
+                'role': 'coordinator',
+                'variants': [{'directory': f'{layout}/m1'} for layout in layouts],
+                'files': files,
+            }))
+        max_entry = reqs['v41-flash-1214-exl3-export-max']
+        rel.check_inventory(inv, 'coordinator', [max_entry], symbols=set())
+        (share / 'PROGRAMS.json').write_text(json.dumps({
+            'programs': [p for p in program_entries if p['name'] != 'dense_trellis_k6_trellis_v41_mtp_main_proj_mul1_k3'],
+            'families': manifest['families'],
+        }))
+        with pytest.raises(ValueError, match='V4.1 EXL3 dense trellis programs'):
+            rel.check_inventory(inv, 'coordinator', [max_entry], symbols=set())
+    finally:
+        sys.path.pop(0)
+        if saved is None:
+            sys.modules.pop('_pinned_sparkinfer', None)
+        else:
+            sys.modules['_pinned_sparkinfer'] = saved
+
+
 def test_placement_catalog_owns_v41_dspark_and_export_jobs_include_v41_exl3():
     sys.path.insert(0, str(ROOT / 'scripts/lib'))
     try:
