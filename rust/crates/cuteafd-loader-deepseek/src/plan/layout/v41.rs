@@ -102,7 +102,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }).collect::<Vec<_>>();
     let mut waste = Vec::new();
     let mut notes = vec![format!("resolved context {} tokens (checkpoint {})", shape.context_tokens, shape.checkpoint_context),
-        "Native module residency: selected V41_FP8_AOT projection exports, estimated separately from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
+        "Native module residency: one measured allowance for every V4.1 start, separate from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {
@@ -325,14 +325,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         owners_vec.extend(host_facts.owners.clone());
         let mut allowances_vec = reserves.clone();
         allowances_vec.extend(host_facts.estimates.clone());
-        allowances_vec.extend(v41::streams::ServingStreams {
-            gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, spark_links: spark_ranks > 0,
-            local_experts: !matches!(onboard, Onboard::Layers(0)),
-            draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
-            vision: candidate_encoders.iter().any(|encoder|
-                matches!(encoder.kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { .. })),
-            host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
-        }.allowances()?);
         let mut prepared = ProductionInput {
             blas: blas.clone(),
             expert_usage: options.expert_usage,
@@ -353,6 +345,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             weight_arenas: target_layout.ranks.clone(),
             startup: startup_vec,
             allowances: allowances_vec,
+            streams: Some(v41::streams::ServingStreams {
+                gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, sparks: spark_ranks > 0,
+                draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
+                draft_pair: options.tp2_dspark_experts, vision: None,
+                host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
+            }),
             draft: draft_opt,
             encoders: Vec::new(),
             media_cache_bytes: 0,
@@ -700,7 +698,7 @@ mod tests {
                 experts: vec![expert; 40], workspace: Vec::new(),
                 owners: vec![Owner::charged(0, Category::Weights, "backbone", 2 * gib),
                     Owner::charged(1, Category::Weights, "backbone", 2 * gib)],
-                weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), draft: None, encoders: Vec::new(),
+                weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None, draft: None, encoders: Vec::new(),
                 media_cache_bytes: 0, resident_weight_limit: limit,
                 spark_reply_formats: Default::default(), operation: Operation::Serving, budgets,
             };
@@ -741,7 +739,7 @@ mod tests {
             replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
             experts: vec![expert; 40], workspace: Vec::new(),
             owners: vec![Owner::weights(0, Category::Weights, "backbone", 2 * gib)],
-            weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), draft: None, encoders: Vec::new(),
+            weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None, draft: None, encoders: Vec::new(),
             media_cache_bytes: 0, resident_weight_limit: 0, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
         };

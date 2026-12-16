@@ -274,17 +274,18 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
 /// charge (`expert_inventory`: slot arenas at the unit, each of the `lanes`
 /// decode lanes at its width) equals what serve admits and allocates
 /// (`exact`, from the native library's own plans and the TP2 owner policy).
+/// Returns the allocations behind it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
-    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<()> {
+    sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8, exact: u64) -> Result<Vec<u64>> {
     let programs = families::deepseek_v41::owners::native_manifest_path(native_lib, "PROGRAMS.json")?;
-    let (_, planned) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
-        slots, reserve, u64::from(decode_rows), lanes)?;
-    let planned = planned.iter().sum::<u64>();
+    let (_, requests) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
+        slots, reserve, u64::from(decode_rows), lanes).context("V4.1 expert workspaces of the plan")?;
+    let planned = requests.iter().sum::<u64>();
     tracing::info!(planned, exact, ranks, unit, slots, reserve, "V4.1 expert workspaces: plan == runtime");
     ensure!(planned == exact, "V4.1 expert workspaces: planned {planned} B per GPU, serve admits {exact} B ({:+} B)",
         exact as i64 - planned as i64);
-    Ok(())
+    Ok(requests)
 }
 
 /// Startup admission runs before any weight payload or device owner.
@@ -329,8 +330,8 @@ pub(super) fn admit_startup(
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
     let sms = u32::try_from(lib.sm_count()?)?;
     let programs = owners::NativePrograms::new(&manifest, sms)?.with_core(catalog.exl3_core(), args.dspark)?;
-    // The plan's workspace recipes sit beside this manifest.
-    let recipes = owners::native_manifest_path(&args.native_lib, "V41_FP8_AOT.json")?;
+    // The plan's recipes read the program list and what is installed beside it.
+    let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
     let shape = super::AdmittedPrefill::resolve(args)?;
     let passes = shape.waves;
@@ -369,13 +370,14 @@ pub(super) fn admit_startup(
         // The runtime prices the drafter's totals; the plan's recipe also knows every allocation behind them.
         let listed = families::deepseek_v41::draft_runtime(catalog, &programs, &recipes, u64::from(capacity),
             u64::from(decode_rows), u64::from(args.concurrency), u64::from(lanes), ranks,
-            crate::families::deepseek_v41::v41_tensors::head_mode(catalog), args.tp2_dspark_experts);
+            crate::families::deepseek_v41::v41_tensors::head_mode(catalog), args.tp2_dspark_experts)
+            .context("V4.1 drafter allocations of the plan")?;
         let totals = |demands: &[Demand]| (0..ranks).map(|gpu| demands.iter()
             .filter(|demand| usize::from(demand.gpu) == gpu).map(|demand| demand.bytes).sum::<u64>()).collect::<Vec<_>>();
-        match listed {
-            Ok(listed) if totals(&listed) == totals(&draft.runtime) => draft.runtime = listed,
-            other => tracing::warn!(listed = ?other.map(|listed| totals(&listed)), runtime = ?totals(&draft.runtime),
-                "V4.1 admission cannot list the drafter's allocations; their rounding is adopted after loading"),
+        let (planned, runtime) = (totals(&listed), totals(&draft.runtime));
+        if planned == runtime { draft.runtime = listed; } else {
+            tracing::warn!(?planned, ?runtime,
+                "the plan's drafter differs from the runtime's; the rounding of its allocations is adopted after loading");
         }
         startup.extend(target_owners.draft_load_phases(&draft)?);
         Some(draft)
@@ -409,15 +411,8 @@ pub(super) fn admit_startup(
         (lane(shape.reserve_rows() as u32, capacity)? + usize::from(lanes) * lane(decode_rows, decode_rows)?) as u64
     };
     let workspace = if workspace == 0 { Vec::new() } else {
-        match families::deepseek_v41::expert_inventory(catalog, &recipes, u64::from(capacity), ranks, sms, passes,
-            shape.reserve_rows() as u64, u64::from(decode_rows), lanes) {
-            Ok((_, listed)) if listed.iter().sum::<u64>() == workspace => listed,
-            other => {
-                tracing::warn!(listed = ?other.map(|(_, listed)| listed.iter().sum::<u64>()), workspace,
-                    "V4.1 admission cannot list the expert waves' allocations; their rounding is adopted after loading");
-                vec![workspace]
-            }
-        }
+        verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
+            decode_rows, lanes, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.
@@ -1346,13 +1341,6 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         let mut allowances_vec = allowances.clone();
         allowances_vec.extend(host.estimates.clone());
         let lanes = u64::from(args.resolved_decode_lanes());
-        allowances_vec.extend(families::deepseek_v41::streams::ServingStreams {
-            gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, spark_links: !args.peers.is_empty(),
-            local_experts: !matches!(onboard, Onboard::Layers(0)),
-            draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
-            vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()),
-            host_cache: host.prefix_bytes > 0, expert_usage,
-        }.allowances()?);
         let input = ProductionInput {
             blas: blas.clone(),
             expert_usage,
@@ -1373,6 +1361,13 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             weight_arenas: weight_arenas.to_vec(),
             startup: startup_vec,
             allowances: allowances_vec,
+            streams: Some(families::deepseek_v41::streams::ServingStreams {
+                gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, sparks: !args.peers.is_empty(),
+                draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
+                draft_pair: args.tp2_dspark_experts,
+                vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(0),
+                host_cache: host.prefix_bytes > 0, expert_usage,
+            }),
             draft: draft_opt,
             encoders: Vec::new(),
             media_cache_bytes: 0,
@@ -2499,8 +2494,9 @@ mod admission_tests {
                     let kv = items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Kv).map(|item| item.bytes as usize).sum::<usize>();
                     assert!(kv >= bytes);
                     // The driver's rounding and stream slabs.
+                    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{KV_STREAM_SLABS, STREAM_SLABS};
                     let backing = items.iter().filter(|item| [ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP,
-                        cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
+                        STREAM_SLABS, KV_STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
                         .map(|item| item.bytes as usize).sum::<usize>();
                     let reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41") as usize
                         + graph_reserves[gpu];

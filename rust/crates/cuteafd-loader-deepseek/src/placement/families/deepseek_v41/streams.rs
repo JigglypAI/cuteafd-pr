@@ -6,35 +6,62 @@ use super::admission::Opaque;
 
 /// Allowance of the driver's stream slabs; a measured start replaces it.
 pub const STREAM_SLABS: &str = "v41/driver-stream-slabs";
+/// What the KV bank's streams add to them. The bank opens after the measurement, which keeps this allowance.
+pub const KV_STREAM_SLABS: &str = "v41/kv-stream-slabs";
+/// Snapshot streams of the KV bank, on GPU 0.
+const KV_STREAMS: u64 = 3;
 
-/// What decides how many streams a server holds at Ready.
+/// What decides how many streams a server holds at Ready, beside the solver's choices in [`Solved`].
 #[derive(Debug, Clone, Copy)]
 pub struct ServingStreams {
     pub gpus: usize,
     pub decode_lanes: u64,
     /// Prefill units in flight; each has its own pass over one shared storage set.
     pub prefill_slots: u64,
-    pub spark_links: bool,
-    pub local_experts: bool,
+    /// Spark peers, which get links once a routed layer stays with them.
+    pub sparks: bool,
     /// Decode lanes that draft, 0 without a drafter.
     pub draft_lanes: u64,
-    /// Vision tower on GPU 0.
-    pub vision: bool,
+    /// The drafter's experts run as TP2 (`--tp2-dspark-experts`), with three peer streams per drafting lane.
+    pub draft_pair: bool,
+    /// GPU of a vision tower that is no candidate of the solve.
+    pub vision: Option<usize>,
     /// Prefix host cache in coordinator memory.
     pub host_cache: bool,
     pub expert_usage: bool,
 }
 
+/// The solver's choices that open streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Solved {
+    /// Routed layers run on RTX.
+    pub local: bool,
+    /// Routed layers stay on the Sparks.
+    pub remote: bool,
+    /// GPU of the chosen vision tower.
+    pub vision: Option<usize>,
+}
+
+impl Solved {
+    pub fn new(onboard: usize, routed: usize, vision: Option<usize>) -> Self {
+        Self { local: onboard > 0, remote: onboard < routed, vision }
+    }
+}
+
 impl ServingStreams {
     /// Live streams per GPU at Ready.
-    pub fn live(&self) -> Vec<u64> {
+    pub fn live(&self, solved: Solved) -> Vec<u64> {
+        let mut live = self.without_media(solved);
+        for gpu in self.vision.into_iter().chain(solved.vision) { live[gpu] += 1; }
+        live
+    }
+
+    fn without_media(&self, solved: Solved) -> Vec<u64> {
         let (lanes, slots, drafts) = (self.decode_lanes, self.prefill_slots, self.draft_lanes);
         // Own and prefill links: each decode lane's, and one for all prefill slots.
-        let links = if self.spark_links { lanes + 1 } else { 0 };
+        let links = if self.sparks && solved.remote { lanes + 1 } else { 0 };
         // Per GPU: usage snapshots, host cache store and restore.
         let each = u64::from(self.expert_usage) + 2 * u64::from(self.host_cache);
-        // GPU 0 also has the vision tower and the KV bank's three snapshot streams.
-        let first = u64::from(self.vision) + 3;
         if self.gpus == 1 {
             // Embedding, backbone 7 (mHC 2, query, output, shared, router, sparse), index 2, taps, Engram gates 2.
             let storage = 1 + 7 + 2 + 1 + 2;
@@ -43,10 +70,10 @@ impl ServingStreams {
             // The slots share windows 2, one compressor and the Engram planes; each has its batch, Engram 2, head 2, chain.
             let (shared, slot) = (storage + 2 + 1 + 1, 1 + 2 + 2 + 1);
             // Each lane's and slot's expert transport, with a local expert wave on it.
-            let transports = (lanes + slots) * (1 + u64::from(self.local_experts));
+            let transports = (lanes + slots) * (1 + u64::from(solved.local));
             // Three windows of 3; main context, chain and terminal per lane.
             let drafter = if drafts > 0 { 9 + 3 * drafts } else { 0 };
-            return vec![lanes * decode + shared + slots * slot + transports + links + drafter + each + first];
+            return vec![lanes * decode + shared + slots * slot + transports + links + drafter + each + KV_STREAMS];
         }
         // Backbone 6 (shared experts run as TP2) and index 2 on both. GPU 0: embedding, Engram gates 2. GPU 1: taps.
         let storage = [6 + 2 + 1 + 2, 6 + 2 + 1];
@@ -56,20 +83,28 @@ impl ServingStreams {
         let slot = [2 + 2 + 1 + 2, 2 + 7];
         // One TP2 expert set per decode lane and one for the slots: execution, shared, routed, reduce, transfer.
         let tp2 = 5 * (lanes + 1);
-        // GPU 1: windows 9, per lane main context, chain, terminal and head 2. GPU 0 per lane: head, three expert peers.
-        let drafter = if drafts > 0 { [4 * drafts, 9 + 5 * drafts] } else { [0, 0] };
-        vec![lanes * decode[0] + shared[0] + slots * slot[0] + tp2 + drafter[0] + each + first,
+        // GPU 1: windows 9, per lane main context, chain, terminal and head 2. GPU 0 per lane: head, and three peers
+        // of split experts.
+        let drafter = if drafts > 0 { [(1 + 3 * u64::from(self.draft_pair)) * drafts, 9 + 5 * drafts] } else { [0, 0] };
+        vec![lanes * decode[0] + shared[0] + slots * slot[0] + tp2 + drafter[0] + each + KV_STREAMS,
             lanes * decode[1] + shared[1] + slots * slot[1] + tp2 + drafter[1] + each + lanes + slots + links]
     }
 
-    /// The slabs as allowances of the plan.
-    pub fn allowances(&self) -> Result<Vec<Opaque>, Refusal> {
-        self.live().into_iter().enumerate().map(|(gpu, live)| Ok(Opaque {
-            location: Location::coordinator(gpu as u8), bytes: cuda_stream_slab_bytes(live)?, basis: Basis::Calibrated,
-            lifetime: Lifetime::RESIDENT,
-            source: format!("{STREAM_SLABS}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
+    /// The slabs as allowances of a plan with these choices.
+    pub fn allowances(&self, solved: Solved) -> Result<Vec<Opaque>, Refusal> {
+        let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
+            location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
+            source: format!("{group}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
             physical: false,
-        })).collect()
+        };
+        let mut out = Vec::new();
+        for (gpu, live) in self.live(solved).into_iter().enumerate() {
+            let before = live - if gpu == 0 { KV_STREAMS } else { 0 };
+            let (measured, all) = (cuda_stream_slab_bytes(before)?, cuda_stream_slab_bytes(live)?);
+            out.push(owner(gpu, measured, STREAM_SLABS, before));
+            if all > measured { out.push(owner(gpu, all - measured, KV_STREAM_SLABS, live)); }
+        }
+        Ok(out)
     }
 }
 
@@ -77,24 +112,56 @@ impl ServingStreams {
 mod tests {
     use super::*;
 
+    const ALL_LOCAL: Solved = Solved { local: true, remote: false, vision: None };
+    const ALL_REMOTE: Solved = Solved { local: false, remote: true, vision: None };
+    const MIXED: Solved = Solved { local: true, remote: true, vision: None };
+
+    fn exl3_min() -> ServingStreams {
+        ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, sparks: true, draft_lanes: 0, draft_pair: false,
+            vision: None, host_cache: true, expert_usage: true }
+    }
+    fn exl3_max() -> ServingStreams {
+        ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false, vision: Some(0), ..exl3_min() }
+    }
+    fn official_max() -> ServingStreams {
+        ServingStreams { gpus: 2, decode_lanes: 2, draft_lanes: 2, draft_pair: true, host_cache: false, ..exl3_min() }
+    }
+
     /// `stream_census` of starts on 2026-12-15 and 12-16 (#899).
     #[test]
     fn counts_match_the_census_of_real_starts() {
-        let exl3_min = ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, spark_links: true,
-            local_experts: false, draft_lanes: 0, vision: false, host_cache: true, expert_usage: true };
-        let exl3_max = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, spark_links: false,
-            local_experts: true, vision: true, ..exl3_min };
-        let official = ServingStreams { local_experts: true, draft_lanes: 1, host_cache: false, ..exl3_min };
-        let total = |streams: ServingStreams| streams.live().iter().sum::<u64>();
-        assert_eq!(total(exl3_min), 73);
-        assert_eq!(total(ServingStreams { draft_lanes: 1, ..exl3_min }), 85);
-        assert_eq!(total(exl3_max), 176);
-        assert_eq!(total(ServingStreams { draft_lanes: 2, ..exl3_max }), 203);
-        assert_eq!(total(official), 87);
-        let official_max = ServingStreams { gpus: 2, decode_lanes: 2, draft_lanes: 2, ..official };
-        assert_eq!(total(official_max), 235);
+        let total = |streams: ServingStreams, solved| streams.live(solved).iter().sum::<u64>();
+        assert_eq!(total(exl3_min(), ALL_REMOTE), 73);
+        assert_eq!(total(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), 85);
+        assert_eq!(total(exl3_max(), ALL_LOCAL), 176);
+        assert_eq!(total(ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() }, ALL_LOCAL), 203);
+        assert_eq!(total(ServingStreams { draft_lanes: 1, host_cache: false, ..exl3_min() }, MIXED), 87);
+        assert_eq!(total(official_max(), MIXED), 235);
         // Before its KV bank exists, that start had 54 and 62 MiB outside the ledger.
-        let live = official_max.live();
-        assert_eq!([live[0] - 3, live[1]].map(|n| cuda_stream_slab_bytes(n).unwrap() >> 20), [54, 62]);
+        let slabs = |group: &str| official_max().allowances(MIXED).unwrap().iter()
+            .filter(|owner| owner.source.starts_with(group)).map(|owner| owner.bytes >> 20).collect::<Vec<_>>();
+        assert_eq!(slabs(STREAM_SLABS), [54, 62]);
+        assert_eq!(slabs(KV_STREAM_SLABS), [2]);
+    }
+
+    /// Only split drafter experts open peer streams on GPU 0: three per drafting lane.
+    #[test]
+    fn whole_drafter_experts_open_no_peer_streams() {
+        let (split, whole) = (official_max().live(MIXED),
+            ServingStreams { draft_pair: false, ..official_max() }.live(MIXED));
+        assert_eq!([split[0] - whole[0], split[1] - whole[1]], [6, 0]);
+    }
+
+    #[test]
+    fn each_choice_of_the_solve_opens_its_own_streams() {
+        let min = exl3_min();
+        // One transport per slot and lane gets a local wave; the links of one lane and the slots go with the last remote layer.
+        assert_eq!(min.live(MIXED)[0] - min.live(ALL_REMOTE)[0], 4);
+        assert_eq!(min.live(MIXED)[0] - min.live(ALL_LOCAL)[0], 2);
+        for gpu in 0..2 {
+            let mut live = official_max().live(MIXED);
+            live[gpu] += 1;
+            assert_eq!(official_max().live(Solved { vision: Some(gpu), ..MIXED }), live);
+        }
     }
 }

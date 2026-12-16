@@ -75,6 +75,7 @@ impl Owner {
 
     /// `count` equal device allocations make up this owner.
     pub fn split(self, count: u64) -> Self {
+        assert!(count > 0 && self.bytes % count == 0, "{}: {} B in {count} equal allocations", self.group, self.bytes);
         Self { requests: vec![self.bytes / count; count as usize], ..self }
     }
 
@@ -622,7 +623,7 @@ pub fn adopt_measured(
 fn install_measurements(facts: &mut Facts, measured: &[MeasuredOccupancy]) {
     facts.allocations.retain(|a| !a.id.starts_with("v41.measured."));
     // The measured backing rounds the live small requests and the cache's own together.
-    // Its unattributed part holds the driver's stream slabs.
+    // Its unattributed part holds the driver's slabs of every stream but the KV bank's.
     facts.allowances.retain(|a| !a.source.starts_with(SUB_MIB_POOL_GROUP) && !a.source.starts_with(super::streams::STREAM_SLABS));
     facts.allocation_granularity.retain(|a| !a.id.starts_with(KV_OWNERS));
     // Zero is a measurement too: an owner with no bytes is not a charge.
@@ -2960,6 +2961,7 @@ pub struct V41Recipe<'a> {
     /// Every always-active physical owner except KV and the routed-expert arena.
     pub owners: Vec<Case<Vec<Component>>>,
     pub opaques: Vec<Opaque>,
+    pub streams: Option<super::streams::ServingStreams>,
 }
 
 impl V41Recipe<'_> {
@@ -3144,6 +3146,8 @@ pub struct ProductionInput<'a> {
     pub startup: Vec<Owner>,
     /// Post-ready reserves that are not allocator receipts.
     pub allowances: Vec<Opaque>,
+    /// The server's CUDA streams, whose slabs follow the solve's choices.
+    pub streams: Option<super::streams::ServingStreams>,
     pub draft: Option<DraftInventory>,
     /// Future native borrowers above the sample, including a local media thread.
     pub blas: Vec<serving::BlasOwners>,
@@ -3279,7 +3283,8 @@ impl<'a> ProductionInput<'a> {
             layers: (0..routed).collect(),
             arena_peak: arenas.iter().map(|(peak, _)| *peak).collect(),
             arena_resident: arenas.iter().map(|(_, resident)| *resident).collect(),
-            workspace: self.workspace,
+            workspace: self.workspace.into_iter().filter(|&bytes| bytes > 0).collect(),
+            streams: self.streams,
             encoders: self.encoders,
             vision_arena: None,
             media_cache_bytes: self.media_cache_bytes,
@@ -3526,6 +3531,32 @@ impl Domains<'_> {
     }
 }
 
+impl V41Recipe<'_> {
+    /// The stream slabs of every combination of choices that opens the same streams, active under its choices alone.
+    fn stream_slabs(&self, streams: &super::streams::ServingStreams, onboard: usize, encoder: Option<usize>)
+        -> Result<Vec<Component>, Refusal> {
+        use cuteafd_loader_plan::plan::encoder::EncoderKind;
+        let encoders = match encoder {
+            None => vec![(None, None)],
+            Some(variable) => self.encoders.iter().enumerate().map(|(option, encoder)| (Some(Choice { variable, option }),
+                match encoder.kind { EncoderKind::Rtx { gpu } => Some(gpu), _ => None })).collect(),
+        };
+        let mut solved = BTreeMap::<_, Vec<Vec<Choice>>>::new();
+        for (option, &count) in self.counts.iter().enumerate() {
+            for (encoder, vision) in &encoders {
+                solved.entry(super::streams::Solved::new(count, self.layers.len(), *vision)).or_default()
+                    .push(std::iter::once(Choice { variable: onboard, option }).chain(*encoder).collect());
+            }
+        }
+        let mut out = Vec::new();
+        for (solved, clauses) in solved {
+            out.extend(opaque_components(&streams.allowances(solved)?, self.maximum_pages).into_iter().map(|component|
+                Component { activation: Activation { clauses: clauses.clone() }, ..component }));
+        }
+        Ok(out)
+    }
+}
+
 impl Recipe for V41Recipe<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         if !(1..=2).contains(&self.gpus)
@@ -3654,12 +3685,14 @@ impl Recipe for V41Recipe<'_> {
                 component
             }));
         }
+        let mut encoder_choice = None;
         let mut blas = self.blas.clone();
         // Encoder candidates are finite; the shared solve picks the first that
         // fits every phase and never runs again to choose a topology.
         if !self.encoders.is_empty() {
             use cuteafd_loader_plan::plan::encoder::EncoderKind;
             let variable = contract.variables.len();
+            encoder_choice = Some(variable);
             contract
                 .variables
                 .push(Variable::Encoder(self.encoders.iter().map(cuteafd_loader_plan::plan::encoder::EncoderPlacement::vision_on).collect()));
@@ -3779,6 +3812,9 @@ impl Recipe for V41Recipe<'_> {
                     contract.components.push(component);
                 }
             }
+        }
+        if let Some(streams) = &self.streams {
+            contract.components.extend(self.stream_slabs(streams, onboard, encoder_choice)?);
         }
         for (arch, coordinator) in [("sm_120", true), ("sm_121", false)] {
             let borrowers = blas.iter().filter(|owner| matches!(owner.location.device,

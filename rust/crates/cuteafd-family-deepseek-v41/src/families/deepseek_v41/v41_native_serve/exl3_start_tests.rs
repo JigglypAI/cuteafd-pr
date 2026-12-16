@@ -133,6 +133,14 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
         }
     }
     report.check();
+    // Admission lists the same allocations through it, so a recipe file it cannot read stops the start.
+    std::fs::remove_file(root.join("V41_FP8_AOT.json"))?;
+    let home = tempfile::tempdir()?;
+    let catalog = catalog(home.path(), V41_EXL3_MAX, false)?;
+    let (reserve, unit, slots, decode, lanes) = SHAPES[0];
+    let error = admission::verify_expert_charges(&catalog, &root.join("libcuteafd_native.so"), 188, 2, unit, slots,
+        u64::from(reserve), decode, lanes, 0).unwrap_err();
+    assert!(format!("{error:#}").starts_with("V4.1 expert workspaces of the plan: "), "{error:#}");
     Ok(())
 }
 

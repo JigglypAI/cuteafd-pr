@@ -131,7 +131,7 @@ mod tests {
                     whole_supported: true, spark_ok: true }; 40], workspace: Vec::new(),
                 owners: if draft { vec![] } else { vec![admission::Owner::from_demand(&demand)] },
                 weight_arenas: if draft { vec![] } else { vec![layout.clone()] },
-                startup: vec![], allowances: vec![],
+                startup: vec![], allowances: vec![], streams: None,
                 draft: draft.then(|| DraftInventory { resident: layout.bytes() as u64,
                     dense: Some(layout.clone()), ..Default::default() }),
                 encoders: vec![], media_cache_bytes: 0, resident_weight_limit: u64::MAX,

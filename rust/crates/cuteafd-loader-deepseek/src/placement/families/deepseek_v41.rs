@@ -521,7 +521,7 @@ mod tests {
             config, gpus: ranks, context, pool: cuteafd_loader_placement::placement::prepare_pool(crate::plan::testing::pool_facts(&vec![total; ranks], context, pool, 512, &slopes)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency, retained_turns: turns,
             replicated, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-            experts, workspace: Vec::new(), owners, weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
+            experts, workspace: Vec::new(), owners, weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None,
             draft, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
@@ -543,7 +543,7 @@ mod tests {
                     pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(4096), 512)).unwrap(), prefill: PrefillShape { rows: 128, waves: 1 },
                     concurrency: 1, retained_turns: 0, replicated: false, spark_ranks: 4,
                     onboard_minimum: 0, onboard_counts: None, experts: vec![cost(ranks); 40],
-                    workspace: Vec::new(), owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
+                    workspace: Vec::new(), owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), streams: None,
                     draft: None, encoders: Vec::new(), media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
                     operation: Operation::Serving,
@@ -595,6 +595,54 @@ mod tests {
         }
     }
 
+    /// A plan charges the streams of the tower and the expert split it chose, not of every candidate (#899).
+    #[test]
+    fn stream_slabs_follow_the_chosen_tower_and_expert_split() -> anyhow::Result<()> {
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
+        use super::streams::{ServingStreams, Solved, KV_STREAM_SLABS, STREAM_SLABS};
+        let config = config();
+        let (mut seen, mut charged) = (0, std::collections::BTreeSet::new());
+        for ranks in [1usize, 2] {
+            let streams = ServingStreams { gpus: ranks, decode_lanes: 2, prefill_slots: 3, sparks: true, draft_lanes: 2,
+                draft_pair: ranks == 2, vision: None, host_cache: true, expert_usage: true };
+            let kinds = [EncoderKind::Rtx { gpu: 0 }, EncoderKind::Spark { rank: 0 }, EncoderKind::Off];
+            for first in 0..kinds.len() {
+                for (sparks, count) in [(4, 0), (4, 7), (4, 40), (0, 40)] {
+                    let mut kinds = kinds.to_vec();
+                    kinds.rotate_left(first);
+                    if sparks == 0 { kinds.retain(|kind| !matches!(kind, EncoderKind::Spark { .. })); }
+                    let encoders = kinds.iter().cloned().map(|kind| EncoderPlacement {
+                        replicas: if matches!(kind, EncoderKind::Spark { .. }) { vec![1] } else { vec![] },
+                        kind, weights: 0, scratch: 333, reason: "stream proof".into(), shortfall: 0 }).collect();
+                    let streams = ServingStreams { sparks: sparks > 0, ..streams };
+                    let prepared = ProductionInput {
+                        blas: Vec::new(), expert_usage: false, config: &config, gpus: ranks, context: 512,
+                        pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
+                        prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0, replicated: false,
+                        spark_ranks: sparks, onboard_minimum: 0, onboard_counts: None, experts: vec![cost(ranks); 40],
+                        workspace: Vec::new(), owners: vec![], weight_arenas: vec![], startup: vec![], allowances: vec![],
+                        streams: Some(streams), draft: None, encoders, media_cache_bytes: 0, resident_weight_limit: u64::MAX,
+                        spark_reply_formats: Default::default(), operation: Operation::Serving,
+                        budgets: admission::live_budgets(&vec![(96 << 30, 96 << 30, 96 << 30); ranks], &vec![64 << 30; sparks])?,
+                    }.prepare()?;
+                    let admitted = prepared.admit(production_request(512, Some(512), Onboard::Layers(count),
+                        PrefillShape { rows: 128, waves: 1 }, Operation::Serving, u64::MAX, Default::default()))?;
+                    let vision = match kinds[admitted.solved.decisions.encoder.unwrap()] {
+                        EncoderKind::Rtx { gpu } => Some(gpu), _ => None };
+                    let slabs = admitted.solved.facts.allowances.iter().filter(|owner| owner.source.starts_with(STREAM_SLABS)
+                        || owner.source.starts_with(KV_STREAM_SLABS)).map(|owner| (owner.source.clone(), owner.bytes)).collect::<Vec<_>>();
+                    let wanted = streams.allowances(Solved::new(count, 40, vision))?.into_iter()
+                        .map(|owner| (owner.source, owner.bytes)).collect::<Vec<_>>();
+                    assert_eq!(slabs, wanted, "{ranks} RTX {sparks} Sparks {count} layers {kinds:?}");
+                    seen += 1;
+                    charged.insert(wanted);
+                }
+            }
+        }
+        assert!(seen == 24 && charged.len() > 6, "{seen} {}", charged.len());
+        Ok(())
+    }
+
     #[test]
     fn all_onboarded_experts_allow_a_budgeted_spark_tower() {
         use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
@@ -604,7 +652,7 @@ mod tests {
             expert_usage: false, config: &config, gpus: 2, context: 32768, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(32768, Some(32768), 512)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
             replicated: false, spark_ranks: 1, onboard_minimum: 0, onboard_counts: None,
-            experts: vec![cost(2); 40], workspace: Vec::new(), owners: vec![], weight_arenas: Vec::new(), startup: vec![], allowances: vec![],
+            experts: vec![cost(2); 40], workspace: Vec::new(), owners: vec![], weight_arenas: Vec::new(), startup: vec![], allowances: vec![], streams: None,
             draft: None, encoders: vec![EncoderPlacement { kind: EncoderKind::Spark { rank: 0 },
                 weights: 123456, scratch: 654321, replicas: vec![], reason: "tower only".into(), shortfall: 0 }],
             media_cache_bytes: 0, resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
@@ -652,7 +700,7 @@ mod tests {
                     prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
                     replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
                     experts: vec![cost(ranks); 40], workspace: Vec::new(), owners: vec![], weight_arenas: vec![],
-                    startup: vec![], allowances: vec![], draft: None, encoders, media_cache_bytes: 0,
+                    startup: vec![], allowances: vec![], streams: None, draft: None, encoders, media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
                     operation: Operation::Serving,
                     budgets: admission::live_budgets(&vec![(96 << 30, 96 << 30, 96 << 30); ranks],
@@ -821,7 +869,7 @@ mod tests {
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
             replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
             experts: vec![cost(2); 40], workspace: Vec::new(), owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(),
-            allowances: Vec::new(), draft: None, encoders: Vec::new(), media_cache_bytes: 0,
+            allowances: Vec::new(), streams: None, draft: None, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
         };
