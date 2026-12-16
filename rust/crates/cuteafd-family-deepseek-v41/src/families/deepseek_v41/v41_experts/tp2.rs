@@ -49,13 +49,12 @@ mod tests {
                 id: 1,
             },
         ];
-        let weights = super::super::tp2_ffn::load_routed_weights(
-            devices,
-            &catalog,
-            1,
-            capacity,
-            [4_000_000_000; 2],
-        )?;
+        let weights = if catalog.exl3().is_some() {
+            let package = super::super::exl3_package(lib.artifact_root(), &catalog, 2)?;
+            super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &package, 1, capacity, [4_000_000_000; 2])?
+        } else {
+            super::super::tp2_ffn::load_routed_weights(devices, &catalog, 1, capacity, [4_000_000_000; 2])?
+        };
         let mut first = OwnerPair::new(
             weights.clone(),
             capacity,
@@ -205,6 +204,84 @@ mod tests {
         );
         assert_eq!(lib.cuda_get_device()?, 0);
         eprintln!("surviving lane after peer lane drop passed");
+        Ok(())
+    }
+
+    /// Whole EXL3 experts on one RTX and their two halves must compute the same layer, at every
+    /// capacity the rows select.
+    #[test]
+    #[ignore = "requires EXL3 CUTEAFD_SNAPSHOT, CUTEAFD_NATIVE_LIB with rtx-tp1 and rtx-tp2 packages and two GPUs"]
+    fn exl3_whole_and_split_experts_agree_on_changing_rows() -> Result<()> {
+        use crate::shared::experts::local::LocalExpertWave;
+        const CAPACITY: u32 = 256;
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        // SAFETY: operator-selected trusted native library, retained through all owners.
+        let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        lib.cuda_set_device(0)?;
+        let devices = [0, 1].map(|id| Device { library: &lib, id });
+        let [one, two] = [1, 2].map(|cards| super::super::exl3_package(lib.artifact_root(), &catalog, cards));
+        let (one, two) = (one?, two?);
+        let whole = super::super::local::LocalExpertWave::load_exl3_weights(devices[0], &catalog, &one, 1, CAPACITY, 8_000_000_000)?;
+        let mut whole = LocalExpertWave::new_exl3(&whole, &one, CAPACITY,
+            LocalExpertWave::exl3_device_bytes(&one, CAPACITY, geometry)?, geometry, None)?;
+        let halves = super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &two, 1, CAPACITY, [4_000_000_000; 2])?;
+        let mut halves = OwnerPair::new(halves, CAPACITY, geometry, false)?;
+        let rows = CAPACITY as usize;
+        let inputs = devices.map(|device| -> Result<_> {
+            let buffer = |bytes| Allocation::new(device, rows * bytes, crate::shared::memory::TEST);
+            Ok(([buffer(5280)?, buffer(24)?, buffer(24)?], Stream::new(device)?))
+        });
+        let [left, right] = inputs;
+        let inputs = [left?, right?];
+        let shared = Allocation::new(devices[0], rows * 10240, crate::shared::memory::TEST)?;
+        lib.copy_h2d(shared.buffer, &vec![0; rows * 10240])?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        for (seed, rows) in [1usize, 3, 16, 17, 80, 128, 129, 256, 1].into_iter().enumerate() {
+            let mut wire = vec![0u8; rows * 5280];
+            for (row, bytes) in wire.chunks_exact_mut(5280).enumerate() {
+                for (i, value) in bytes[..5120].iter_mut().enumerate() {
+                    let mixed = (row * 5120 + i).wrapping_mul(2654435761).wrapping_add(seed * 97) >> 7;
+                    *value = (0x28 + (mixed % 24) as u8) | ((mixed >> 5) as u8 & 1) << 7;
+                }
+                bytes[5120..].fill(127);
+            }
+            let ids = (0..rows * 6).flat_map(|i| (((i / 6 * 37 + i % 6 * 61 + seed) % 384) as i32).to_ne_bytes()).collect::<Vec<_>>();
+            let routing = (0..rows * 6).flat_map(|i| (0.05 + (i % 6) as f32 * 0.04).to_ne_bytes()).collect::<Vec<_>>();
+            for (rank, (buffers, _)) in inputs.iter().enumerate() {
+                for (buffer, data) in buffers.iter().zip([&wire, &ids, &routing]) {
+                    devices[rank].run(|| lib.copy_h2d(buffer.buffer, data))?;
+                }
+            }
+            let views = |rank: usize| [5280, 24, 24].into_iter().zip(&inputs[rank].0).map(|(width, buffer)|
+                CuteafdDeviceBuffer { bytes: rows * width, ..buffer.buffer }).collect::<Vec<_>>();
+            let local = views(0);
+            // SAFETY: every input stays unmodified until both results are copied back.
+            let (expected, actual) = unsafe {
+                let expected = whole.execute_buffers(0, rows as u32, [local[0], local[1], local[2]],
+                    CuteafdDeviceBuffer { bytes: rows * 10240, ..shared.buffer })?;
+                let sides = [views(0), views(1)];
+                let actual = runtime.block_on(halves.execute(0, rows as u32, 0, std::array::from_fn(|rank| OwnerInputs {
+                    input: sides[rank][0], ids: sides[rank][1], weights: sides[rank][2], producer: &inputs[rank].1 })))?;
+                (expected, actual)
+            };
+            let [expected, actual] = [expected, actual].map(|buffer| -> Result<Vec<f32>> {
+                let mut bytes = vec![0; rows * 10240];
+                ensure!(buffer.bytes == bytes.len(), "expert output extent differs");
+                lib.copy_d2h_quiescent(&mut bytes, buffer)?;
+                Ok(bytes.chunks_exact(2).map(|v| f32::from_bits(u32::from(u16::from_ne_bytes([v[0], v[1]])) << 16)).collect())
+            });
+            let (expected, actual) = (expected?, actual?);
+            let (mut error, mut norm) = (0f64, 0f64);
+            for (&a, &b) in actual.iter().zip(&expected) {
+                ensure!(a.is_finite() && b.is_finite(), "nonfinite expert output");
+                error += f64::from(a - b).powi(2);
+                norm += f64::from(b).powi(2);
+            }
+            let relative = (error / norm.max(f64::MIN_POSITIVE)).sqrt();
+            eprintln!("EXL3 whole/split rows={rows} relative_l2={relative:.7}");
+            ensure!(norm > 0. && relative < 0.005, "split EXL3 experts differ at rows={rows}: relative L2 {relative}");
+        }
         Ok(())
     }
 
