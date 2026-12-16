@@ -376,9 +376,21 @@ WIDE_INPUTS = {"qwen4moe": {"qwen4moe_qkv": 2048, "qwen4moe_gdn_z": 2048, "qwen4
                         "glmf_shared_gate_up": 4096, "glmf_shared_gate_up_tp2": 4096, "glmf_lm_head": 4096}}
 
 
+# Wide shapes whose launch reads rows no other matrix reads: they rotate (and quantize) for themselves. The matrices of
+# every other wide shape read one layer's rows together, so their programs take rows that one launch prepared for all.
+WIDE_ALONE = frozenset({"qwen4moe_lm_head", "glmf_q_b", "glmf_q_b_tp2", "glmf_lm_head"})
+# The shared experts' gate and up: the launch that rotates their rows also stores the mix the routed experts read.
+WIDE_ROUTED_MIX = frozenset({"qwen4moe_kv_shared_gate_up", "glmf_shared_gate_up", "glmf_shared_gate_up_tp2"})
+
+
 def wide_input(name, bits, book, shared):
     """The wider input rotation also exported for the geometry owner `name` with `book`, or None."""
     return (shared or {}).get("wide", {}).get((name, bits)) if book.startswith("fitq") else None
+
+
+def _wide_is(kind, name, bits, shared):
+    """Whether a selected family lists the geometry of owner `name` in `WIDE_ALONE` ("alone") or `WIDE_ROUTED_MIX` ("mix")."""
+    return (name, bits) in (shared or {}).get(kind, ())
 
 
 def shared_codebooks(families):
@@ -404,7 +416,12 @@ def shared_codebooks(families):
     wide = {(owners[_key(item)], _bits(item)): WIDE_INPUTS[family][item[0]]
             for family in built if family in WIDE_INPUTS and _wide_rotation()
             for item in shapes_for((family,)) if item[0] in WIDE_INPUTS[family]}
-    return {**result, "wide": wide} if wide else result
+    if not wide:
+        return result
+    listed = {kind: frozenset((owners[_key(item)], _bits(item)) for family in built if family in WIDE_INPUTS
+                              for item in shapes_for((family,)) if item[0] in names)
+              for kind, names in (("alone", WIDE_ALONE), ("mix", WIDE_ROUTED_MIX))}
+    return {**result, "wide": wide, **listed}
 
 
 def _sparkinfer_capabilities_module():
@@ -439,8 +456,8 @@ def _fitq_a8():
 
 
 # FITQ A8 (INT8 IMMA) prefill (#491): every FITQ core projection except the LM head gets one fused
-# H128 + A8 program. A8 scratch offsets are fixed by the compiled row capacity. The shared-input
-# ingress + prequantized GEMM ABIs are a measured follow-up, not exported here.
+# H128 + A8 program. A8 scratch offsets are fixed by the compiled row capacity. Wide matrices that read
+# the same rows (all but `WIDE_ALONE`) take rows one input program rotated and quantized for all of them (#872).
 FITQ_A8_MAX_ROWS = 4096
 
 
@@ -457,8 +474,14 @@ def _a8_books(name, bits, shared=None):
 def _a8_policy(name, book, bits, shared=None, rotation=None):
     if book not in _a8_books(name, bits, shared):
         return {}
-    stem = name if rotation is None else f"{name}_r{rotation}"
-    return {"a8_program": f"trellis_{stem}_{book}{'_k8' if bits == 8 else ''}_a8"}
+    width = "_k8" if bits == 8 else ""
+    if rotation is None:
+        return {"a8_program": f"trellis_{name}_{book}{width}_a8"}
+    if _wide_is("alone", name, bits, shared):
+        return {"a8_program": f"trellis_{name}_r{rotation}_{book}{width}_a8"}
+    features = next(item[1] for shapes in FAMILY_SHAPES.values() for item in shapes if item[0] == name)
+    return {"a8_input_program": f"trellis_input_k{features}_r{rotation}_{book}_a8",
+            "a8_program": f"trellis_{name}_{book}{width}_a8_prequant"}
 
 
 def _codebooks(name, bits=6, shared=None):
@@ -493,6 +516,8 @@ def row_policies(families=("kimik3",)):
                     **({} if bits == 6 else {"bits": bits}),
                     native_program=f"trellis_{name}_{book}{_suffix(item)}",
                     native_input=f"trellis_input_k{k}_r{rotation}_bf16",
+                    **({"input_mix_program": f"trellis_input_k{k}_r{rotation}_mix_bf16"}
+                       if _wide_is("mix", name, bits, shared) else {}),
                     output_program=f"trellis_output_n{n}_{output_dtype(k, n, side)}",
                     **({"fused_program": f"trellis_{name}_r{rotation}_{book}_k8_fused"} if has_fused else {}),
                     **_a8_policy(name, book, bits, shared, rotation)))
@@ -619,6 +644,10 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
         params = dict(features=k, input_dtype="bf16", max_rows=max_rows, rotation=rotation, **ingress_dtype)
         result.append((f"trellis_input_k{k}_r{rotation}_bf16", "trellis_input", params,
                        partial(compile_trellis_input_aot, **params)))
+        if any(item[1] == k and _wide_is("mix", item[0], _bits(item), shared) for item in shapes):
+            mix = dict(params, mix=True)
+            result.append((f"trellis_input_k{k}_r{rotation}_mix_bf16", "trellis_input", mix,
+                           partial(compile_trellis_input_aot, **mix)))
     for n, dtype in sorted({(item[2], output_dtype(*item[1:4], f32_outputs))
                             for item in shapes}):
         params = dict(features=n, output_dtype=dtype, max_rows=max_rows)
@@ -671,12 +700,14 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
 
 
 def fitq_a8_programs(shapes, shared=None):
-    """The fused H128 + A8 prefill program `_a8_policy` names for each FITQ projection."""
+    """The A8 prefill programs `_a8_policy` names for each FITQ projection."""
     pairs = [(item, _a8_books(item[0], _bits(item), shared)) for item in shapes]
     if not any(books for _, books in pairs):
         return []
-    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
-    result = []
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_input_a8_aot, compile_trellis_linear_a8_prequant_aot, compile_trellis_linear_h128_a8_aot,
+    )
+    result, inputs = [], {}
     for item, books in pairs:
         name, k, n, side = item[:4]
         bits = _bits(item)
@@ -685,11 +716,20 @@ def fitq_a8_programs(shapes, shared=None):
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
             result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
-            if rotation := wide_input(name, bits, book, shared):
+            if not (rotation := wide_input(name, bits, book, shared)):
+                continue
+            policy = _a8_policy(name, book, bits, shared, rotation)
+            if "a8_input_program" not in policy:
                 wide = dict(params, rotation=rotation)
-                result.append((_a8_policy(name, book, bits, shared, rotation)["a8_program"],
-                               "trellis_linear_fitq_h128_a8", wide, partial(compile_trellis_linear_h128_a8_aot, **wide)))
-    return result
+                result.append((policy["a8_program"], "trellis_linear_fitq_h128_a8", wide,
+                               partial(compile_trellis_linear_h128_a8_aot, **wide)))
+                continue
+            ingress = dict(features=k, codebook=book, max_rows=FITQ_A8_MAX_ROWS, rotation=rotation)
+            inputs.setdefault(policy["a8_input_program"], (policy["a8_input_program"], "trellis_input_fitq_a8", ingress,
+                                                           partial(compile_trellis_input_a8_aot, **ingress)))
+            result.append((policy["a8_program"], "trellis_linear_fitq_a8_prequant", params,
+                           partial(compile_trellis_linear_a8_prequant_aot, **params)))
+    return [*inputs.values(), *result]
 
 
 def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):

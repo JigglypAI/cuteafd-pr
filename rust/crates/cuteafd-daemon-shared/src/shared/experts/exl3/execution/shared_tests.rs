@@ -158,8 +158,9 @@ fn shared_capacity_scratch_matches_private_and_graph_replay() -> Result<()> {
 }
 
 /// A wide layer gives the same token sums wherever its rows are mixed (#843): into the arena's unused token output with
-/// the caller's own output or, for a separate sum, without one, and in place for rows of one launch. The caller's rows
-/// stay as they are unless it gave them away, and a core that sums as it goes refuses the arena's output.
+/// the caller's own output or, for a separate sum, without one, in place for rows of one launch, and by a launch before
+/// the experts. The caller's rows stay as they are unless it gave them away, and a core that sums as it goes refuses the
+/// arena's output.
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT (FITQ format 2), CUTEAFD_EXL3_AOT (its TP1 BF16 package) and one CUDA GPU"]
 fn wide_layers_mix_beside_the_callers_rows_or_in_place() -> Result<()> {
@@ -212,11 +213,17 @@ fn wide_layers_mix_beside_the_callers_rows_or_in_place() -> Result<()> {
             }
         }
         ensure!(read(inputs[0].buffer)? == hidden, "{name}: the caller's rows changed");
+        let premix = execution.premix(0)?.with_context(|| format!("{name}: no plane for mixed rows"))?;
+        ensure!(premix.rows.bytes >= rows * h * 2 && premix.rows.ptr != inputs[0].buffer.ptr, "{name}: the plane for mixed rows");
         execution.own_input_rows();
+        ensure!(execution.premix(0)?.is_none(), "{name}: rows mixed in place have no plane");
         // SAFETY: as above; these rows are given away.
         ensure!(read(unsafe { execution.launch_layer_into(0, buffers(), rows, stream.raw, own.buffer)? })? == expected,
             "{name}: rows mixed in place differ");
         ensure!(read(inputs[0].buffer)? != hidden, "{name}: the rows were not mixed in place");
+        // SAFETY: as above; the input buffer now holds the mixed rows.
+        ensure!(read(unsafe { execution.launch_mixed_into(0, buffers(), rows, stream.raw, own.buffer)? })? == expected,
+            "{name}: rows that came in mixed differ");
         eprintln!("{name}: {rows} rows, all ways equal");
     }
     ensure!(fused_cores > 0, "no program of this package sums in its core");

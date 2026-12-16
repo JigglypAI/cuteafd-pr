@@ -487,7 +487,9 @@ def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=False, wi
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
     fake.compile_trellis_linear_fused_aot = lambda **params: params
-    fake.compile_trellis_linear_h128_a8_aot = lambda **params: params
+    for name in ("h128_a8", "a8_prequant"):
+        setattr(fake, f"compile_trellis_linear_{name}_aot", lambda **params: params)
+    fake.compile_trellis_input_a8_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     transforms = ModuleType("b12x.integration.cuteafd.trellis_transform")
     transforms.compile_trellis_input_aot = lambda **params: params
@@ -676,7 +678,9 @@ def _wide_rows(family, module):
 def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
     """A pinned tree with wide input rotations adds one policy per wide FITQ core geometry of Qwen4 MoE (2048) and GLM
     Flash (4096, 512), also where another family's name owns the geometry, with its input, fused K8 (and live twin) and A8
-    programs. Every other export and policy is unchanged."""
+    programs. Matrices that read the same rows take A8 rows of one shared input program, and the shared experts' input
+    has a twin that also stores the routed experts' mix. Every other export and policy is unchanged."""
+    keys = ("native_input", "input_mix_program", "fused_program", "a8_input_program", "a8_program")
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
     glmf_build = _glmf_build(monkeypatch)
     builds = (("qwen4moe",), ("glmf",), glmf_build, glmf_build + ("qwen4moe",), ("qwen4moe", "glmf"))
@@ -686,11 +690,12 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=True)
     for families, (programs, policies, live) in expected.items():
         wide_programs, wide_policies, wide_live = parts(module, families)
-        assert [p[:3] for p in wide_programs if "rotation" not in p[2]] == [p[:3] for p in programs]
+        is_wide = lambda p: "rotation" in p[2] or p[1] == "trellis_linear_fitq_a8_prequant"
+        assert [p[:3] for p in wide_programs if not is_wide(p)] == [p[:3] for p in programs]
         assert [p for p in wide_policies if "rotation" not in p] == policies
         assert [p[:3] for p in wide_live if "rotation" not in p[2]] == [p[:3] for p in live]
         wide = [p for p in wide_policies if "rotation" in p]
-        added = {p[0]: p[2] for p in wide_programs if "rotation" in p[2]}
+        added = {p[0]: p[2] for p in wide_programs if is_wide(p)}
         names = {p[0] for p in wide_programs}
         assert len(names) == len(wide_programs) and all(p["codebook"].startswith("fitq") for p in wide)
         rows = [_wide_rows(family, module) for family in families if family in ("qwen4moe", "glmf")]
@@ -703,16 +708,27 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
             k, rotation = p["input_features"], p["rotation"]
             assert p["native_input"] == f"trellis_input_k{k}_r{rotation}_bf16"
             assert ("fused_program" in p) == (p.get("bits", 6) == 8)
-            assert ("a8_program" in p) == (p["output_features"] not in (248320, 154880))
-            for key in ("native_input", "fused_program", "a8_program"):
-                assert key not in p or added[p[key]]["rotation"] == rotation
+            head, alone = p["output_features"] in (248320, 154880), k == 1536
+            assert ("a8_program" in p) == (not head) and ("a8_input_program" in p) == (not head and not alone)
+            # The routed experts read the rows of the shared gate and up: N 512 (Qwen4 MoE), 2048 and 1024 on two GPUs.
+            assert ("input_mix_program" in p) == ((k, p["output_features"]) in ((2048, 512), (4096, 2048), (4096, 1024)))
+            for key in keys:
+                if key in p and not (key == "a8_program" and "a8_input_program" in p):
+                    assert added[p[key]]["rotation"] == rotation
+            if "input_mix_program" in p:
+                assert added[p["input_mix_program"]] == {**added[p["native_input"]], "mix": True}
+            if "a8_input_program" in p:
+                a8 = {"codebook": p["codebook"], "max_rows": 4096}
+                assert added[p["a8_input_program"]] == {"features": k, "rotation": rotation, **a8}
+                assert added[p["a8_program"]] == {"input_features": k, "output_features": p["output_features"], **a8,
+                    "bits": p.get("bits", 6), "sharded_side": p["sharded_side"], "input_dtype": "bf16"}
             # The core and the egress are the 128 policy's own programs.
             (narrow,) = [q for q in policies if all(q.get(key) == p.get(key) for key in (
                 "input_features", "output_features", "sharded_side", "codebook", "bits"))]
             assert (narrow["native_program"], narrow["output_program"]) == (p["native_program"], p["output_program"])
-            assert all(narrow[key] != p[key] for key in ("native_input", "fused_program", "a8_program") if key in p)
+            assert all(narrow.get(key) != p[key] for key in keys if key in p)
             assert {p["native_program"], p["output_program"]} <= names
-        assert set(added) == {p[key] for p in wide for key in ("native_input", "fused_program", "a8_program") if key in p}
+        assert set(added) == {p[key] for p in wide for key in keys if key in p}
         # Of the wide fused programs, only those of GLM Flash's own widths have live twins.
         twins = {p[0]: p[2] for p in wide_live if "rotation" in p[2]}
         own = _wide_rows("glmf", module) if "glmf" in families else {}

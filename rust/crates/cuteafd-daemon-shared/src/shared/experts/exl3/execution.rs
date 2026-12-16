@@ -2027,6 +2027,43 @@ impl<'a> Exl3Execution<'a> {
         stream: *mut c_void,
         output: CuteafdDeviceBuffer,
     ) -> Result<CuteafdDeviceBuffer> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.launch_rows_into(layer, inputs, false, rows, stream, output) }
+    }
+
+    /// [`Self::launch_layer_into`] of rows that already carry the layer's input mix ([`Self::premix`]):
+    /// `inputs[0]` holds them as BF16 whatever this execution's input format.
+    ///
+    /// # Safety
+    /// As [`Self::launch_layer_into`]; the mixed rows stay unchanged until the core has read them.
+    pub unsafe fn launch_mixed_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
+        stream: *mut c_void, output: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.launch_rows_into(layer, inputs, true, rows, stream, output) }
+    }
+
+    /// [`Self::launch_mixed_into`] the arena's token output.
+    ///
+    /// # Safety
+    /// As [`Self::launch_layer`]; the mixed rows stay unchanged until the core has read them.
+    pub unsafe fn launch_mixed(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
+        stream: *mut c_void) -> Result<CuteafdDeviceBuffer> {
+        let output = self.output.context("EXL3 execution has no weighted token output")?;
+        // SAFETY: forwarded caller contract.
+        unsafe { self.launch_mixed_into(layer, inputs, rows, stream, output) }
+    }
+
+    /// Where a caller may store the mixed rows of `layer` for [`Self::launch_mixed_into`]: the plane this
+    /// execution would mix them into. `None` for a 128-wide layer, and where the rows are the caller's own.
+    pub fn premix(&self, layer: usize) -> Result<Option<super::Premix>> {
+        let Some(mix) = self.layers.get(layer).context("EXL3 layer is not bound")?.mix else { return Ok(None) };
+        if self.row_addresses { return Ok(None); }
+        let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
+        Ok(self.wire.as_ref().map(|plane| plane.buffer).or(mixer.plane).map(|rows| super::Premix { mix, rows }))
+    }
+
+    unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], mixed: bool, rows: usize,
+        stream: *mut c_void, output: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
         let mut inputs = inputs;
         let mut output = output;
         ensure!(!self.row_addresses, "EXL3 segment programs launch only merged waves");
@@ -2040,7 +2077,7 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 execution on wrong device"
         );
         for (buffer, bytes) in inputs.iter().zip([
-            rows * if self.wire_rows { self.hidden + self.hidden / 32 } else { self.hidden * 2 },
+            rows * if self.wire_rows && !mixed { self.hidden + self.hidden / 32 } else { self.hidden * 2 },
             rows * self.topk * 4,
             rows * self.topk * 4,
         ]) {
@@ -2060,13 +2097,20 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 output buffer contract mismatch"
         );
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
-        if let Some(decoded) = &self.wire {
-            self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded.buffer, rows, stream)?;
-            inputs[0] = decoded.buffer;
-        }
-        if let Some(mix) = binding.mix {
-            let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
-            inputs[0] = mixer.launch(mix, inputs[0], rows, binding.core_output_slot.map(|_| output), stream)?;
+        let core_output = binding.core_output_slot.map(|_| output);
+        if mixed {
+            ensure!(binding.mix.is_some(), "an EXL3 layer without an input mix got mixed rows");
+            inputs[0] = mixed_rows(None, inputs[0], rows * self.hidden * 2, core_output)?;
+        } else {
+            if let Some(decoded) = &self.wire {
+                self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?
+                    .decode(inputs[0], decoded.buffer, rows, stream)?;
+                inputs[0] = decoded.buffer;
+            }
+            if let Some(mix) = binding.mix {
+                let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
+                inputs[0] = mixer.launch(mix, inputs[0], rows, core_output, stream)?;
+            }
         }
         if let Some(routes) = &self.modules.owner.routes {
             self.route_pointers[0] = inputs[1].ptr;

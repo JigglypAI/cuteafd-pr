@@ -130,8 +130,27 @@ pub struct InputMix {
 impl InputMix {
     pub const PROGRAM_PREFIX: &'static str = cuteafd_loader_placement::INPUT_MIX_PREFIX;
 
+    /// Whether `signs`, `[hidden]` FP16 on this layer's device, are the mix's. Reads both at start-up: no queued work
+    /// writes them.
+    pub fn same_signs(&self, library: &NativeLibrary, signs: CuteafdDeviceBuffer) -> Result<bool> {
+        if signs.bytes != self.signs.bytes || signs.device_id != self.signs.device_id { return Ok(false); }
+        let [mut mine, mut theirs] = [vec![0u8; signs.bytes], vec![0u8; signs.bytes]];
+        library.copy_d2h_quiescent(&mut mine, self.signs)?;
+        library.copy_d2h_quiescent(&mut theirs, signs)?;
+        Ok(mine == theirs)
+    }
+
     /// The exported program that applies it to rows of `hidden` values.
     fn program(hidden: usize, rotation: usize) -> String { cuteafd_loader_placement::input_mix_program(hidden, rotation) }
+}
+
+/// A layer's input mix for another launch to take over: one that rotates the same rows with the same signs stores
+/// their mix in `rows` on the way. The experts then read [`super::rtx::ExpertInput::Mixed`] and launch no mix.
+#[derive(Debug, Clone, Copy)]
+pub struct Premix {
+    pub mix: InputMix,
+    /// Exclusive to these rows until the experts have read them.
+    pub rows: CuteafdDeviceBuffer,
 }
 
 enum ArenaOwner<'a> {

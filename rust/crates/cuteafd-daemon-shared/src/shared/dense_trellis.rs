@@ -3,9 +3,9 @@ use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, exl3_module, tile_bytes, trellis_bytes, Exl3Codebook}};
-use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::ProjectionScratchLayout};
+use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::{ProjectionScratchLayout, ROTATED_ALIGN}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
-    dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy,
+    dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy, InputStep,
         TrellisDType, GroupedWorkspace, GROUPS}};
 use std::{collections::BTreeMap, ffi::c_void};
 use crate::shared::memory::Tag;
@@ -346,6 +346,7 @@ impl ProjectionLayout {
                 (name, 0)
             };
             let region = &owner_regions[owner];
+            let offset = if name == "rotated" { rotated_offset(backing.buffer.ptr as usize + region.start) } else { offset };
             Ok((name, crate::shared::prefix::view(backing.buffer, region.start + offset, bytes)?))
         }).collect::<Result<BTreeMap<_, _>>>()?;
         if let Some(&table_bytes)=self.extents.get("table") {
@@ -365,6 +366,9 @@ impl ProjectionLayout {
         for (&name,&bytes) in &self.extents {
             let buffer=if let Some(&offset)=storage.route_offsets.get(name) {
                 crate::shared::prefix::view(owners["route arena"].buffer,offset,bytes)?
+            } else if name=="rotated" {
+                let owner=owners[name].buffer;
+                crate::shared::prefix::view(owner,rotated_offset(owner.ptr as usize),bytes)?
             } else {owners[name].buffer};
             buffers.insert(name,buffer);
         }
@@ -376,6 +380,8 @@ impl ProjectionLayout {
         Ok(ProjectionScratch{_owners:owners,buffers,rows:self.rows})
     }
 }
+/// From the start of the rotated rows' owner to their own ([`ROTATED_ALIGN`]).
+fn rotated_offset(owner:usize)->usize { owner.next_multiple_of(ROTATED_ALIGN)-owner }
 pub struct ProjectionScratch<'a> {
     pub _owners:BTreeMap<&'static str,Allocation<'a>>,
     pub buffers:BTreeMap<&'static str,Buffer>,pub rows:usize,
@@ -525,7 +531,12 @@ mod retained_tests {
                 let (owner, offset) = storage.route_offsets.get(name).map_or((name, 0), |&o| ("route arena", o));
                 let region = owner_regions[owner];
                 let view = scratch.buffers[name];
-                assert_eq!(view.ptr as usize - backing.ptr as usize, region.start + offset);
+                let start = region.start + offset;
+                if name == "rotated" {
+                    assert!((start..start + ROTATED_ALIGN).contains(&(view.ptr as usize - backing.ptr as usize)));
+                    assert_eq!(view.ptr as usize % ROTATED_ALIGN, 0);
+                } else { assert_eq!(view.ptr as usize - backing.ptr as usize, start); }
+                assert!(view.ptr as usize - backing.ptr as usize + bytes <= region.end);
                 assert_eq!(view.bytes, bytes);
                 assert_eq!(view.ptr as usize % 256, 0);
                 assert!(region.end <= backing.bytes);
@@ -747,34 +758,34 @@ impl<'a> Projection<'a> {
         Ok(())
     }
     /// Prefill-only FITQ A8 form of [`Self::core`]: the same F32 accumulator (K-split
-    /// callers reduce it before egress), from one fused H128 + INT8 IMMA launch.
+    /// callers reduce it before egress) from the rows rotated, quantized to INT8 and multiplied with IMMA.
     pub fn core_a8(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         stream:*mut c_void)->Result<Buffer> {
         self.check_a8(rows,weights,scratch)?;
-        let b=scratch.buffers(input,weights);self.program.core_a8(rows,b,stream)?;Ok(b.accumulator)
+        let b=scratch.buffers(input,weights);self.program.core_a8(rows,b,false,stream)?;Ok(b.accumulator)
     }
-    /// Prefill-only FITQ A8 form of [`Self::local`] (side 1): A8 core then the exact egress.
+    /// Prefill-only FITQ A8 form of [`Self::local`] (side 1): A8 core then the exact egress. `reuse`: the preceding A8
+    /// launch on this scratch quantized the same `input` rows ([`input_classes`]), so this one reads them.
+    #[allow(clippy::too_many_arguments)]
     pub fn local_a8(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        output:Buffer,stream:*mut c_void)->Result<()> {
+        reuse:bool,output:Buffer,stream:*mut c_void)->Result<()> {
         self.check_a8(rows,weights,scratch)?;
         ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
-        self.program.local_a8(rows,scratch.buffers(input,weights),output,stream)?;Ok(())
+        self.program.local_a8(rows,scratch.buffers(input,weights),reuse,output,stream)?;Ok(())
     }
-    /// Whether [`Self::local`] at `rows` leaves its rotated rows in the scratch, for [`Self::local_rotated`].
+    /// Whether a chain launch can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
+    pub fn has_input_mix(&self)->bool { self.program.has_input_mix() }
+    /// Whether [`Self::local`] at `rows` leaves its rotated rows in the scratch, for [`InputStep::Reuse`].
     pub fn local_is_chain(&self,rows:usize)->bool { self.program.local_is_chain(rows) }
     pub fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {
-        self.local_from(rows,input,weights,scratch,output,false,stream)
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,stream)
     }
-    /// [`Self::local`] without its input step: the preceding [`Self::local`] on this scratch rotated the same `input`
-    /// with the same signs, width and program, and nothing has written the scratch since.
-    pub fn local_rotated(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        output:Buffer,stream:*mut c_void)->Result<()> {
-        self.local_from(rows,input,weights,scratch,output,true,stream)
-    }
+    /// [`Self::local`] with its input step chosen by the caller. For [`InputStep::Reuse`], the preceding launch on this
+    /// scratch rotated the same `input` with the same signs, width and program, and nothing has written the scratch since.
     #[allow(clippy::too_many_arguments)]
-    fn local_from(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        output:Buffer,rotated:bool,stream:*mut c_void)->Result<()> {
+    pub fn local_from(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        step:InputStep,output:Buffer,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
@@ -784,8 +795,7 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
-        if rotated { self.program.local_rotated(rows,b,output,stream)?; } else { self.program.local(rows,b,output,stream)?; }
-        Ok(())
+        self.program.local_from(rows,b,step,output,stream)?;Ok(())
     }
     /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
@@ -1236,7 +1246,7 @@ mod upload_tests {
                 if side == 1 {
                     let before = fixture.events()?.len();
                     let dst = if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer };
-                    let shared = projection.local_rotated(rows, clear(input.buffer), &weights, &scratch, clear(dst), std::ptr::null_mut());
+                    let shared = projection.local_from(rows, clear(input.buffer), &weights, &scratch, InputStep::Reuse, clear(dst), std::ptr::null_mut());
                     let got: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
                     assert_eq!((shared.is_ok(), got.as_str()), (chain, if chain { "CO" } else { "" }), "fused={with_fused} rows={rows}");
                 }

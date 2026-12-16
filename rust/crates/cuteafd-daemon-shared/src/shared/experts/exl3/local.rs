@@ -13,7 +13,7 @@ use crate::shared::experts::exl3::{
     execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
-use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
+use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::ExpertInput};
 use crate::shared::memory::{DeviceAllocation, Tag};
 
 /// Expert kernel scratch bound per launch capacity.
@@ -594,7 +594,7 @@ impl<'a> LocalExperts<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         // SAFETY: this instance retains its private output through every queued reader.
-        unsafe { self.run_into(layer, rows, wire, ids, weights, shared, self.output.buffer.ptr, stream) }
+        unsafe { self.run_into(layer, rows, ExpertInput::Fp8K32(wire), ids, weights, shared, self.output.buffer.ptr, stream) }
     }
 
     /// Runs layer `layer`'s experts for `rows` decode/verify rows, chunking Native MXFP4
@@ -636,7 +636,7 @@ impl<'a> LocalExperts<'a> {
                 self.run_into(
                     layer,
                     chunk,
-                    wire.cast::<u8>().add(start * wire_row_bytes).cast(),
+                    ExpertInput::Fp8K32(wire.cast::<u8>().add(start * wire_row_bytes).cast()),
                     ids.cast::<u8>().add(start * route_row_bytes).cast(),
                     weights.cast::<u8>().add(start * route_row_bytes).cast(),
                     shared.cast::<u8>().add(start * bf16_row_bytes).cast(),
@@ -649,13 +649,23 @@ impl<'a> LocalExperts<'a> {
         Ok(())
     }
 
-    /// As `run`, reducing directly into the consumer's output instead of copying it later.
+    /// The input mix of backbone layer `layer` at `rows` rows, for a launch before [`Self::run_into`] to take over
+    /// (see [`super::Premix`]).
+    pub fn premix(&self, layer: usize, rows: usize) -> Result<Option<super::Premix>> {
+        let Backend::Exl3 { executions, row_policy, reduction_plan, stages, layers } = &self.backend else { return Ok(None) };
+        let selected = reduction_plan.execution_index(rows, row_policy.required_capacity(rows),
+            executions.iter().map(|e| e.capacity()))?;
+        executions[selected].premix(exl3_index(layers, *stages, LocalLayer::Backbone(layer))?)
+    }
+
+    /// As `run`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
+    /// rows, or the rows [`Self::premix`] asked for.
     ///
     /// # Safety
     /// The `run` input contract applies; `out` holds `rows * hidden` BF16 elements,
     /// is disjoint from `shared`, and remains live through all queued consumers.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_into(&mut self, layer: LocalLayer, rows: usize, wire: *mut c_void,
+    pub unsafe fn run_into(&mut self, layer: LocalLayer, rows: usize, input: ExpertInput,
         ids: *mut c_void, weights: *mut c_void, shared: *mut c_void, out: *mut c_void,
         stream: *mut c_void) -> Result<()> {
         let (backbone_ids, layers, stages, states, reduction_plan) = match &mut self.backend {
@@ -670,8 +680,13 @@ impl<'a> LocalExperts<'a> {
                     ptr, bytes, device_id: self.device, ..Default::default()
                 };
                 let h = cuteafd_core::expert_geometry().hidden as usize;
+                let (hidden, mixed) = match input {
+                    ExpertInput::Fp8K32(wire) => (buffer(wire, rows * (h + h / 32)), false),
+                    ExpertInput::Mixed(mixed) => (buffer(mixed, rows * h * 2), true),
+                    ExpertInput::Bf16(_) => anyhow::bail!("local EXL3 experts take FP8 wire rows"),
+                };
                 let inputs = [
-                    buffer(wire, rows * (h + h / 32)),
+                    hidden,
                     buffer(ids, rows * self.topk * 4),
                     buffer(weights, rows * self.topk * 4),
                 ];
@@ -679,12 +694,14 @@ impl<'a> LocalExperts<'a> {
                 // live until it drains; the execution's arena is exclusive to
                 // this stream.
                 unsafe {
-                    let values = execution.launch_layer(index, inputs, rows, stream)?;
+                    let values = if mixed { execution.launch_mixed(index, inputs, rows, stream)? }
+                        else { execution.launch_layer(index, inputs, rows, stream)? };
                     return self.reducer.finish(values.ptr.cast(), shared.cast(), out.cast(),
                         rows as u32, true, stream);
                 }
             }
         };
+        let ExpertInput::Fp8K32(wire) = input else { anyhow::bail!("native local experts take FP8 wire rows") };
         let resident = match layer {
             LocalLayer::Backbone(n) => layers.get(resident_index(backbone_ids, n)?),
             LocalLayer::Stage(n) => stages.get(n),

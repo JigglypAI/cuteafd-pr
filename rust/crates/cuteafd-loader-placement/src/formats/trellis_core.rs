@@ -156,6 +156,10 @@ pub struct ProjectionStorageLayout {
     pub route_offsets: BTreeMap<&'static str, usize>,
 }
 
+/// Where the rotated rows start: a core launch of 13 to 16 rows runs up to a sixth slower when they start inside a
+/// 64 KiB page. Their owner carries this much slack, since a device allocation is only 256-byte aligned.
+pub const ROTATED_ALIGN: usize = 64 << 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionScratchLayout {
     pub extents: BTreeMap<&'static str, usize>,
@@ -265,6 +269,9 @@ impl ProjectionScratchLayout {
     }
     pub fn storage(&self) -> Result<ProjectionStorageLayout> {
         let mut owners = self.extents.clone();
+        if let Some(rotated) = owners.get_mut("rotated") {
+            *rotated = rotated.checked_add(ROTATED_ALIGN).context("dense trellis rotated extent overflow")?;
+        }
         if !owners.contains_key("partial") {
             let static_chain = owners.len() == 4 && ["rotated", "table", "scales", "static accumulator"]
                 .iter().all(|name| owners.get(name).is_some_and(|bytes| *bytes > 0))

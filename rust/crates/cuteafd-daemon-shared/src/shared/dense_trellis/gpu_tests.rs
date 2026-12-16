@@ -80,7 +80,7 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
             let mut actual = vec![0u8; rows * n * bytes];
             device.run(|| {
                 library.copy_h2d(output.buffer, &vec![0xffu8; output.buffer.bytes])?;
-                if int8 { program.local_a8(rows, input.buffer, &weights, scratch, output.buffer, stream.raw)?; }
+                if int8 { program.local_a8(rows, input.buffer, &weights, scratch, false, output.buffer, stream.raw)?; }
                 else { program.local(rows, input.buffer, &weights, scratch, output.buffer, stream.raw)?; }
                 stream.copy_d2h(&mut actual, Buffer { bytes: rows * n * bytes, ..output.buffer })
             })?;

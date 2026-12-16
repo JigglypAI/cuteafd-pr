@@ -389,7 +389,8 @@ def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(
     live = {name for name in added if name.endswith("_live") or wide[name].get("live_rows")}
     assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused} if "glmf" in families else set())
     assert live or "glmf" not in families
-    assert all(wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
+    # The shared A8 cores read rows that are already rotated and quantized, so they state no rotation.
+    assert all(name.endswith("_a8_prequant") or wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
     assert {name: wide[name] for name in plain} == plain
 
 

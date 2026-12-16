@@ -141,6 +141,8 @@ impl CoreCharges {
                 fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, weight.rotation, is_head));
             }
             programs.extend(resolved);
+            programs.extend(cuteafd_ffi::dense_trellis::validate_package_input_mix(manifest, weight.shape[1], weight.shape[0],
+                side, weight.width(), book, weight.rotation)?);
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, weight.shape[1], weight.shape[0],
@@ -149,7 +151,7 @@ impl CoreCharges {
                         ({book} K{} N{} side {side}, input rotation {}); use placement inputs exported with the A8 ABI or set FITQ_PREFILL=exact",
                         weight.stem, weight.shape[1], weight.shape[0], weight.rotation))?;
                 a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, weight.rotation), bundle.scratch);
-                programs.insert(bundle.program);
+                programs.extend(bundle.programs);
             }
         }
         let entries = manifest["programs"].as_array().context("Flash K6 manifest programs")?;

@@ -1019,6 +1019,10 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
             .buffer
             .ptr
     }
+    fn premix(&self, layer: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
+        let executions = self.executions.as_ref().context("uninitialized EXL3 rank")?;
+        executions[self.execution_index(rows)?].premix(super::resident_index(&self.layers, layer)?)
+    }
     unsafe fn enqueue(
         &mut self,
         layer: usize,
@@ -1056,7 +1060,9 @@ impl Exl3Tp2<'_> {
                 self.layers.contains(&layer) && (1..=self.max_rows).contains(&rows),
                 "EXL3 TP2 layer/rows not resident"
             );
+            let mixed = matches!(input, ExpertInput::Mixed(_));
             let (hidden, row_bytes) = match (Self::input_format_for(self.geometry), input) {
+                (_, ExpertInput::Mixed(ptr)) => (ptr, self.geometry.hidden as usize * 2),
                 (Exl3InputFormat::Fp8K32, ExpertInput::Fp8K32(ptr)) =>
                     (ptr, self.geometry.hidden as usize * 33 / 32),
                 (Exl3InputFormat::Bf16, ExpertInput::Bf16(ptr)) =>
@@ -1084,13 +1090,9 @@ impl Exl3Tp2<'_> {
                 let execution = &mut executions[selected];
                 // SAFETY: caller owns rank-local inputs and exclusive stream/arena/output use through completion.
                 unsafe {
-                    execution.launch_layer_into(
-                        super::resident_index(&self.layers, layer)?,
-                        inputs,
-                        rows,
-                        stream,
-                        output,
-                    )
+                    let index = super::resident_index(&self.layers, layer)?;
+                    if mixed { execution.launch_mixed_into(index, inputs, rows, stream, output) }
+                    else { execution.launch_layer_into(index, inputs, rows, stream, output) }
                 }
             })
         })();

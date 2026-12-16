@@ -351,7 +351,8 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
             for name in [policy.native_input, policy.native, policy.output_program] {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
-            for name in [policy.fused_program, policy.fused_f32_program, policy.a8_program].into_iter().flatten() {
+            for name in [policy.fused_program, policy.fused_f32_program, policy.input_mix_program, policy.a8_program,
+                policy.a8_input_program].into_iter().flatten() {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
             if let Some(grouped) = cuteafd_ffi::dense_trellis::GroupedPolicy::parse(value)? {

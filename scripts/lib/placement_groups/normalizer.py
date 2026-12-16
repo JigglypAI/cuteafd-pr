@@ -121,8 +121,8 @@ def split(scope, manifest, revision, tree, dense=None):
         if not dense or any(canonical(header[k]) != canonical(v) for k, v in dense.items()):
             raise ValueError("dense catalog differs from the shared recipe")
         for row in dense["row_policies"]:
-            for field in ("native_program", "native_input", "output_program", "a8_program", "fused_program",
-                          "fused_f32_program"):
+            for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
+                          "a8_input_program", "fused_program", "fused_f32_program"):
                 if field in row and "dense_trellis_k6_" + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
