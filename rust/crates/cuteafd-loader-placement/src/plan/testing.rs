@@ -224,8 +224,24 @@ fn mimo_common(h: usize, vocab: usize) -> Vec<Tensor> {
     ]
 }
 
-/// Every tensor serve-mimo stages for `mimo_flash_config` (one expert per layer).
+// Mount admission reads every routed projection, including the last expert.
+fn mimo_expert_headers(out: &mut Vec<Tensor>, count: usize, h: usize,
+    projection: fn(&str, usize, usize) -> Vec<Tensor>) {
+    for expert in 0..count {
+        for (proj, n, k) in [("gate_proj", 2048, h), ("up_proj", 2048, h), ("down_proj", h, 2048)] {
+            out.extend(projection(&format!("model.layers.1.mlp.experts.{expert}.{proj}"), n, k));
+        }
+    }
+}
+
+/// Every tensor serve-mimo stages for `mimo_flash_config`.
 pub fn mimo_flash_tensors() -> Vec<Tensor> {
+    let mut out = mimo_flash_backbone();
+    mimo_expert_headers(&mut out, 256, 4096, |name, n, k| fp8(name, n, k, None));
+    out
+}
+
+fn mimo_flash_backbone() -> Vec<Tensor> {
     let h = 4096;
     let mut out = mimo_common(h, 64);
     for layer in 0..2 {
@@ -247,9 +263,6 @@ pub fn mimo_flash_tensors() -> Vec<Tensor> {
             out.push(t(format!("{p}.self_attn.attention_sink_bias"), "BF16", &[64]));
             out.push(t(format!("{p}.mlp.gate.weight"), "F32", &[256, h]));
             out.push(t(format!("{p}.mlp.gate.e_score_correction_bias"), "F32", &[256]));
-            out.extend(fp8(&format!("{p}.mlp.experts.0.gate_proj"), 2048, h, None));
-            out.extend(fp8(&format!("{p}.mlp.experts.0.up_proj"), 2048, h, None));
-            out.extend(fp8(&format!("{p}.mlp.experts.0.down_proj"), h, 2048, None));
         }
     }
     out
@@ -271,18 +284,16 @@ pub fn mimo_flash_mopd_config() -> Value {
 
 /// TP4 fused QKV: full has one KV head per shard; SWA has two.
 pub fn mimo_flash_mopd_tensors() -> Vec<Tensor> {
-    let mut out = mimo_flash_tensors();
+    let mut out = mimo_flash_backbone();
     out.retain(|(name, ..)| !["q_proj", "k_proj", "v_proj"].iter()
-        .any(|proj| name.contains(&format!("self_attn.{proj}."))) && !name.contains(".experts."));
+        .any(|proj| name.contains(&format!("self_attn.{proj}."))));
     for layer in 0..2 {
         let (rows, scales) = if layer == 0 { (13568, 108) } else { (14848, 116) };
         out.extend(fp8(&format!("model.layers.{layer}.self_attn.qkv_proj"), rows, 4096, Some(scales)));
     }
     let router = out.iter_mut().find(|(name, ..)| name == "model.layers.1.mlp.gate.weight").unwrap();
     router.1 = "BF16";
-    for (proj, n, k) in [("gate_proj", 2048, 4096), ("up_proj", 2048, 4096), ("down_proj", 4096, 2048)] {
-        out.extend(mxfp4(&format!("model.layers.1.mlp.experts.0.{proj}"), n, k));
-    }
+    mimo_expert_headers(&mut out, 256, 4096, mxfp4);
     out
 }
 
@@ -325,11 +336,9 @@ pub fn mimo_pro_tensors() -> Vec<Tensor> {
             out.push(t(format!("{p}.self_attn.attention_sink_bias"), "BF16", &[128]));
             out.push(t(format!("{p}.mlp.gate.weight"), "BF16", &[384, h]));
             out.push(t(format!("{p}.mlp.gate.e_score_correction_bias"), "F32", &[384]));
-            out.extend(mxfp4(&format!("{p}.mlp.experts.0.gate_proj"), 2048, h));
-            out.extend(mxfp4(&format!("{p}.mlp.experts.0.up_proj"), 2048, h));
-            out.extend(mxfp4(&format!("{p}.mlp.experts.0.down_proj"), h, 2048));
         }
     }
+    mimo_expert_headers(&mut out, 384, h, mxfp4);
     out
 }
 
