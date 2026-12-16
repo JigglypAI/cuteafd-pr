@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -234,6 +235,7 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
         "_sparkinfer_capabilities",
         types.SimpleNamespace(
             require_routed_mul1=lambda: called.append("mul1"),
+            require_routed_mul1_k2p5=lambda: called.append("mul1-k2p5"),
             require_routed_fitq=lambda: called.append("fitq"),
             require_routed_fitq_ws_a8=lambda: called.append("fitq-a8"),
         ),
@@ -269,6 +271,52 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
     with pytest.raises(BeforeNativeSetup):
         export(tmp_path, **fitq)
     assert called == ["fitq"]
+    called.clear()
+
+    # MUL1 int8 prefill (#898): packed prefill capacities only. Whether the pin compiles the pair is its compiler's answer.
+    mul1 = dict(intermediate=2304, experts=384, capacity=1024, bits=(3, 4), routing="packed", route_block=64,
+                codebook="mul1", activations="a8")
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **mul1, warp_specialized=True)
+    assert called == ["mul1"]
+    called.clear()
+    for options in ({**mul1, "capacity": 128}, {**mul1, "compact_weights": True}, {**mul1, "routing": "direct"},
+                    {**mul1, "codebook": "mcg"}, {**mul1, "token_major_rotation": True}):
+        with pytest.raises(ValueError, match="A8"):
+            export(tmp_path, **options)
+    called.clear()
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **{**mul1, "bits": (25, 3)})
+    assert called == ["mul1", "mul1-k2p5"]
+    with pytest.raises(ValueError, match="no warp-specialized A16"):
+        export(tmp_path, **{**mul1, "bits": (25, 3), "activations": "a16"}, warp_specialized=True)
+
+
+def test_exl3_mul1_a8_form_is_read_from_the_program(monkeypatch):
+    """#898: the engine runs the row-leaving form only. A core that sums by itself is refused by the exporter."""
+    import types
+
+    path = ROOT / "python/tools/aot/export_b12x_exl3_aot.py"
+    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)
+                and n.name == "mul1_a8_form")
+    namespace = {"re": re}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    launch = types.SimpleNamespace(fitq_ws_a8_fused_reduce=False)
+    buffers = types.SimpleNamespace(ws_a8_contract=None)
+    layouts = {"fc2": {"dtype": "torch.float16"}}
+    core = {"label": "v41_exl3_core", "parameters": ["cuteafd_Kernel_Module_t *module", "void *topk_weights_ptr",
+                                                      "cuteafd_Tensor_fc2_t *fc2", "int32_t active_m"]}
+    total = {"label": "v41_exl3_sum", "parameters": ["void *fc2_ptr", "void *output_ptr"]}
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", types.SimpleNamespace(MUL1_A8_FORM="fc2_rows"))
+    form = namespace["mul1_a8_form"]
+    assert form(launch, buffers, layouts, [core, total]) == "fc2_rows"
+    summing = {**core, "parameters": [*core["parameters"], "void *output_ptr", "int32_t accum_shift"]}
+    for arguments in ((launch, buffers, layouts, [summing, total]), (launch, buffers, layouts, [core]),
+                      (types.SimpleNamespace(fitq_ws_a8_fused_reduce=True), buffers, layouts, [core, total]),
+                      (launch, types.SimpleNamespace(ws_a8_contract=object()), layouts, [core, total]),
+                      (launch, buffers, {"fc2": {"dtype": "torch.int32"}}, [core, total])):
+        with pytest.raises(ValueError, match="not of the fc2_rows form"):
+            form(*arguments)
 
 
 def _script(path, name):

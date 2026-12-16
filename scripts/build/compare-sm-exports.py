@@ -984,6 +984,14 @@ def _export_exl3(extra, output, compute=None):
                                                    capacity=rows, bits=bits)
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, **a8_options(role, default_options))
+            elif (hasattr(package, "mul1_a8_export")
+                  and package.mul1_a8_export(geometry, codebook, bits, compact, rows)):
+                # V4.1's MUL1 K2.5 / K3 prefill siblings (#898), where this tree's SparkInfer builds them.
+                a8_options = package.mul1_a8_options(default_options, geometry=geometry, role=role, width=width,
+                                                     capacity=rows)
+                if package.mul1_a8_refusal(export, width, experts, rows, topk, dtype, a8_options) is None:
+                    recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
+                                          topk, dtype, **a8_options)
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(

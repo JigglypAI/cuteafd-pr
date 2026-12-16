@@ -2658,8 +2658,10 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
         )
 
 
-def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
-    """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks."""
+@pytest.mark.parametrize("a8", [False, True])
+def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path, a8):
+    """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks, with the pin's int8
+    prefill kernel (#898) and without."""
     opt_in = {name: (exporter, args) for name, exporter, args in compare_sm.opt_in_jobs("all")}
     expected_opt_in = {
         "v41-dense-trellis",
@@ -2679,6 +2681,9 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
     package = _fitq_package()
     fake_caps = SimpleNamespace(require_routed_mul1=lambda: None, require_routed_mul1_k2p5=lambda: None)
     monkeypatch.setattr(package, "_sparkinfer_capabilities_module", lambda: fake_caps)
+    refusal = None if a8 else "no INT8 kernel"
+    monkeypatch.setattr(package, "mul1_a8_refusal", lambda *_: refusal)
+    monkeypatch.setattr(package, "ask_mul1_a8", lambda _compute, programs: [refusal] * len(programs))
 
     for job_name, compute in (
         ("exl3-v41-k2p53-mul1", (12, 0)),
@@ -2712,10 +2717,12 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
         if "k2p53" in job_name:
             for _, construction in recorded:
                 _, _, rows, *_, opts = json.loads(construction)
-                assert not opts.get("warp_specialized")
+                int8 = opts.get("activations") == "a8"
+                assert bool(opts.get("warp_specialized")) == int8 and (not int8 or a8)
                 assert not opts.get("wire_input")
                 assert not opts.get("row_addresses")
-                assert opts.get("route_block", 8) == (64 if rows >= 1024 else 8)
+                small = package.ws_route_block("v41", "spark" if compute == (12, 1) else "coordinator", 0, rows) if int8 else 8
+                assert opts.get("route_block", 8) == (64 if rows >= 1024 else small)
 
 
 

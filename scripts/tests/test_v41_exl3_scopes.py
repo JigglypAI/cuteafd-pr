@@ -414,3 +414,52 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
     with pytest.raises(ValueError, match='incomplete V4.1 EXL3 width census'):
         ext.collect_rows([ord_dir], require_all_widths=True)
 
+
+def test_v41_exl3_spark_census_takes_int8_prefill_siblings_whole(tmp_path):
+    """#898: a profile with `m<capacity>-a8` siblings records all of them as `a8_manifests`, in the one form the
+    engine runs; profiles without any keep their row as it was."""
+    ext = _load('v41_exl3_census_extract', ROOT / 'scripts/build/extract-v41-exl3-spark-census.py')
+
+    def write(base: Path, profile: str, width: int, capacity: int, a8: bool, **fields):
+        meta = {'sparkinfer_revision': 'a' * 40, 'compute': [12, 1], 'sms': 48, 'hidden': 5120, 'intermediate': width,
+                'experts': 384, 'top_k': 6, 'capacity': capacity, 'output_dtype': 'bf16', 'bits': [25, 3],
+                'codebook': 'mul1', 'direct': False, 'route_block': 64 if a8 or capacity >= 1024 else 8,
+                'buffers': dict.fromkeys(('rotation_gate', 'fc1_scratch', 'fc2_scratch', 'workspace'), {}),
+                **({'activations': 'a8', 'a8_form': 'fc2_rows', 'warp_specialized': True} if a8 else {}), **fields}
+        dest = base / profile / (f'm{capacity}-a8' if a8 else f'm{capacity}')
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / 'v41_exl3.json').write_text(json.dumps(meta))
+
+    def profile(base: Path, name: str, width: int, a8: bool):
+        for capacity in ext.CAPACITIES:
+            write(base, name, width, capacity, False)
+        for capacity in ext.A8_CAPACITIES if a8 else ():
+            write(base, name, width, capacity, True)
+
+    good = tmp_path / 'good'
+    profile(good, 'tp2-width1152', 1152, True)
+    profile(good, 'tp6-width384', 384, False)
+    narrow, wide = ext.collect_rows([good], require_all_widths=False)
+    assert 'a8_manifests' not in narrow and narrow['width'] == 384
+    assert [m['capacity'] for m in wide['a8_manifests']] == [256, 1024, 2048, 2752, 4096]
+    assert all(m['activations'] == 'a8' for m in wide['a8_manifests'])
+    assert [m['capacity'] for m in wide['manifests']] == list(ext.CAPACITIES)
+    for label, capacity, fields, pattern in (
+        ('fused', 256, {'a8_form': 'fused'}, "fc2_rows form, got 'a8' 'fused'"),
+        ('unnamed', 256, {'a8_form': None}, 'fc2_rows form'),
+        ('mislabeled', 1024, {'activations': 'a16'}, 'must be packed-route A8'),
+        ('direct', 1024, {'direct': True}, 'must be packed-route A8'),
+    ):
+        bad = tmp_path / label
+        profile(bad, 'tp2-width1152', 1152, True)
+        write(bad, 'tp2-width1152', 1152, capacity, True, **fields)
+        with pytest.raises(ValueError, match=pattern):
+            ext.collect_rows([bad], require_all_widths=False)
+    # One sibling alone, or any on compact storage, is refused.
+    for label, name, width in (('partial', 'tp2-width1152', 1152), ('compact', 'tp4-compact-width640', 640)):
+        bad = tmp_path / label
+        profile(bad, name, width, False)
+        write(bad, name, width, 256, True)
+        with pytest.raises(ValueError, match='missing capacity manifest' if label == 'partial' else 'no int8 prefill'):
+            ext.collect_rows([bad], require_all_widths=False)
+

@@ -84,6 +84,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     required = set()
     required_segments = set()
     q_twins = {}
+    mul1_twins = {}
     required_fp32, shipped_fp32 = set(), set()
     required_partial, shipped_partial = set(), set()
     seen = set()
@@ -106,9 +107,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if manifest['geometry'] == 'v41_dspark' or package_codebook == 'mul1':
             check_codebook(manifest['geometry'], package_codebook, meta['bits'], manifest['role'])
         if mul1_k2p5(package_codebook, meta['bits']) and (
-                meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'
+                (meta.get('warp_specialized') and meta.get('activations', 'a16') != 'a8')
                 or meta.get('input_format', 'bf16') != 'bf16' or meta.get('row_addresses')):
-            raise ValueError(f'EXL3 MUL1 K=2.5 exports are cooperative A16 BF16-input only: {directory}')
+            raise ValueError(f'EXL3 MUL1 K=2.5 exports are cooperative A16 or A8 prefill, BF16-input only: {directory}')
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
             q = fitq_q('fitq', meta['bits'])
@@ -323,7 +324,17 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                 or 'fc2_split_rows' not in (meta.get('fitq_ws_a8') or {})
                                 or not (meta.get('segment_geometry') or {}).get('fitq_a8')):
             raise ValueError(f'EXL3 invalid FITQ merged-wave A8 contract: {directory}')
-        if (not segments and a8 != (schedule == 'a8')) or (a8 and (
+        # The MUL1 sibling (#898) has its own contract: the form, and no FITQ record.
+        mul1_a8 = a8 and meta.get('codebook') == 'mul1'
+        if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
+                meta['a8_form'] != MUL1_A8_FORM or 'fitq_ws_a8' in meta
+                or manifest['geometry'] not in MUL1_K2P5_GEOMETRIES or not mul1_k2p5('mul1', meta['bits'])
+                or manifest['role'] not in FITQ_WS_A8_ROLES
+                or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
+                or meta['capacity'] <= 128 or meta.get('descriptor_rows', 3) != 3
+                or meta.get('direct') is not False or meta.get('decode_schedule') is not None)):
+            raise ValueError(f'EXL3 invalid MUL1 A8 contract: {directory}')
+        if (not segments and a8 != (schedule == 'a8')) or (a8 and not mul1_a8 and (
                 manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
@@ -331,6 +342,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
                 or not meta['fitq_ws_a8'].get('exclusive_owner'))):
             raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
+        if mul1_k2p5(package_codebook, meta['bits']) and meta['capacity'] > 128 and meta.get('descriptor_rows', 3) == 3:
+            mul1_twins.setdefault('a8' if a8 else 'a16', set()).add((directory.split('/', 1)[0], meta['capacity']))
         # SM121 FITQ WS A16 cores that finalize the exact top-k sum in FC2 (#647)
         # ship without a sum object; every other export ships core and sum.
         fused = meta.get('fitq_ws_a16_fused_sum')
@@ -369,6 +382,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         for key, pair in q_twins.items():
             if pair.get('a16') != pair.get('a8'):
                 raise ValueError(f'EXL3 FITQ Q prefill requires matched A16 and A8 siblings: {key}')
+    # Likewise MUL1 (#898): the plan takes int8 for a whole package or not at all.
+    if 'a8' in mul1_twins and (unmatched := mul1_twins['a8'] ^ mul1_twins.get('a16', set())):
+        raise ValueError(f'EXL3 MUL1 A8 prefill requires matched A16 and A8 siblings: {sorted(unmatched)}')
     if missing := required_segments - seen:
         raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
     # Only validated row-addressed programs count: a schedule sibling named
@@ -529,13 +545,14 @@ FITQ_SYAV_BITS = [2, 3]
 # MC-FITQ t2p5 routed experts (#631): width key 25 (FITQ's code id, 10 x 2.5 bits per
 # weight; 40-int16 tiles) beside t3, in that tier order. Qwen4 MoE only, on the cooperative
 # kernel alone: no warp-specialized prefill and no FITQ WS A8 siblings (routed prefill runs
-# A16, so FITQ_PREFILL does not apply).
+# A16, so EXL3_PREFILL=int8 is refused).
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
-# beside K=3, in that tier order. DeepSeek V4.1 only, on the cooperative A16 kernel alone:
-# no warp-specialized prefill, no A8, no wire input, and no row-address segments (uneven Spark
-# worlds keep cooperative A16 compact companions).
+# beside K=3, in that tier order. DeepSeek V4.1 only. A16 runs the cooperative kernel alone: no
+# warp-specialized prefill, no wire input, and no row-address segments (uneven Spark worlds keep
+# cooperative A16 compact companions). Int8 prefill siblings follow once the pin has their kernel
+# (`mul1_a8_export`, #898).
 MUL1_K2P5 = 25
 MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 MUL1_K2P5_GEOMETRIES = frozenset({'v41'})
@@ -558,12 +575,12 @@ def fitq_cooperative_only(codebook: str, bits, role: str) -> bool:
 
 
 def mul1_k2p5(codebook: str, bits) -> bool:
-    """Whether a package decodes MUL1 half-rate K=2.5 beside K=3 (cooperative A16 exports only)."""
+    """Whether a package decodes MUL1 half-rate K=2.5 beside K=3 (its A16 exports are cooperative only)."""
     return codebook == 'mul1' and list(bits) == MUL1_K2P5_BITS
 
 
 def cooperative_only_export(codebook: str, bits, role: str) -> bool:
-    """Whether a package holds cooperative A16 exports only (no WS prefill, no A8, no segments)."""
+    """Whether a package's A16 exports are cooperative only (no WS prefill, no segments)."""
     return fitq_cooperative_only(codebook, bits, role) or mul1_k2p5(codebook, bits)
 
 
@@ -1163,7 +1180,7 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
 
     FITQ warp-specialized prefill capacities of every coordinator and Spark
     layout (#587): decode capacities stay A16 exact, and the routed int8 path
-    runs only when FITQ_PREFILL=int8 selects these siblings. Additive; the A16
+    runs only when EXL3_PREFILL selects these siblings. Additive; the A16
     export of the same capacity is unchanged. FITQ SyAv t2/t3 packages (#629) and
     the Spark Q packages (#830) take them like t4/t6.
     """
@@ -1171,6 +1188,73 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
             or not options.get('warp_specialized')):
         return False
     return _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8()
+
+
+def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, capacity: int) -> bool:
+    """Whether a capacity gets the MUL1 int8 prefill sibling `m<c>-a8` (#898) from a pin that can build it
+    (`mul1_a8_refusal`).
+
+    DeepSeek V4.1's routed K2.5 / K3 experts only, on the coordinator and on the Spark layouts with
+    ordinary storage, above the decode capacities. V4.1's drafter (`v41_dspark`) prefills more than
+    128 rows at a time but stays exact, so its package never gets one.
+    Additive: the A16 export of the same capacity is unchanged.
+    """
+    return geometry in MUL1_K2P5_GEOMETRIES and mul1_k2p5(codebook, bits) and not compact and capacity > 128
+
+
+def mul1_a8_options(options: dict, *, geometry: str, role: str, width: int, capacity: int) -> dict:
+    """Export options of the MUL1 `m<c>-a8` sibling of an export with `options`: the same geometry with INT8
+    activations on the warp-specialized kernel, the only one SparkInfer runs INT8 prefill on. The cooperative
+    A16 kernel's route block and input rotation do not carry over."""
+    return {**{key: value for key, value in options.items() if key != 'token_major_rotation'}, 'activations': 'a8',
+            'warp_specialized': True, 'route_block': ws_route_block(geometry, role, width, capacity)}
+
+
+def mul1_a8_refusal(export, width: int, experts: int, capacity: int, topk: int, dtype: str, options: dict) -> str | None:
+    """Why the pinned SparkInfer cannot build this K2.5 / K3 int8 program, or None when it can.
+
+    Its own compile entry answers, for the very options the package would build, without compiling (#898): no
+    marker that somebody has to keep in step. A refused K2.5 / K3 program counts as "not in this pin" only while
+    the same options build the K3 / K4 pair; otherwise the options are wrong, and the build fails.
+    """
+    def ask(bits):
+        return export(Path('unused'), width, experts, capacity, bits, 'auto', topk, dtype, ask_only=True,
+                      **options)['refusal']
+    refusal = ask(tuple(MUL1_K2P5_BITS))
+    if refusal is not None and (other := ask((3, 4))) is not None:
+        raise ValueError(f'the MUL1 int8 prefill options of width {width}, {capacity} rows are not valid '
+                         f'for any pair: K2.5 / K3: {refusal}; K3 / K4: {other}')
+    return refusal
+
+
+def _mul1_a8_refusals(compute, programs) -> list[str | None]:
+    """`mul1_a8_refusal` of each program, in a worker process of its own (the compile target is per process)."""
+    _pinned_sparkinfer_module()
+    from b12x._lib.aot_target import describe_target
+    describe_target(tuple(compute))
+    from export_b12x_exl3_aot import export
+    return [mul1_a8_refusal(export, *program) for program in programs]
+
+
+def ask_mul1_a8(compute, programs) -> list[str | None]:
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'),
+                             initializer=init_variant_worker) as pool:
+        return pool.submit(_mul1_a8_refusals, compute, programs).result()
+
+
+def without_unbuildable_mul1_a8(pending: list[tuple], compute) -> list[tuple]:
+    """`pending` without its MUL1 int8 siblings when the pinned SparkInfer cannot build them: all or none."""
+    siblings = [item for item in pending if item[5].get('activations') == 'a8' and item[5].get('codebook') == 'mul1']
+    if not siblings:
+        return pending
+    refusals = ask_mul1_a8(compute, [item[:6] for item in siblings])
+    if not any(refusals):
+        return pending
+    if not all(refusals):
+        raise ValueError('SparkInfer builds only some of the MUL1 int8 prefill programs: ' + '; '.join(
+            f'width {item[0]} m{item[2]}: {refusal or "ok"}' for item, refusal in zip(siblings, refusals)))
+    print(f'EXL3 variants: no MUL1 int8 prefill in this SparkInfer pin: {refusals[0]}', flush=True)
+    return [item for item in pending if item not in siblings]
 
 
 # RTX layouts whose prefill exports read one SUH for every expert and decode each
@@ -1456,6 +1540,10 @@ EXL3_FUSED_SUM_OBJECTS = ('v41_exl3_core',)
 def export_objects(meta: dict) -> tuple[str, ...]:
     """The object labels an export must ship, by its own fused-sum record."""
     return EXL3_FUSED_SUM_OBJECTS if meta.get('fitq_ws_a16_fused_sum') else EXL3_OBJECTS
+
+
+# `_sparkinfer_capabilities.MUL1_A8_FORM`, restated: package checks never import the source pin.
+MUL1_A8_FORM = 'fc2_rows'
 
 
 def _pinned_sparkinfer_module():
@@ -1856,7 +1944,7 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
 
 def fitq_segment_a8_options(options: dict) -> dict | None:
     """The `m8192-segments-a8` twin of a FITQ merged-wave program: the Spark `m<c>-a8`
-    sibling options (shared FC1 rotation, dynamic tiles), so a FITQ_PREFILL=int8
+    sibling options (shared FC1 rotation, dynamic tiles), so an EXL3_PREFILL=int8
     merged wave runs the arithmetic of its members' singleton A8 launches."""
     if not fitq_ws_a8_export('spark', '', 'fitq', False, options):
         return None
@@ -2043,6 +2131,9 @@ def build(args: argparse.Namespace) -> None:
                     exports.append(('a8', fitq_ws_a8_options(
                         args.role, default_options, geometry=geometry, width=width,
                         capacity=capacity, bits=args.bits)))
+                elif mul1_a8_export(geometry, codebook, args.bits, compact, capacity):
+                    exports.append(('a8', mul1_a8_options(
+                        default_options, geometry=geometry, role=args.role, width=width, capacity=capacity)))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
@@ -2056,6 +2147,7 @@ def build(args: argparse.Namespace) -> None:
                 if codebook == 'fitq' and (a8 := fitq_segment_a8_options(segment_options)) is not None:
                     pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', a8,
                                     destinations, 'segments-a8', None))
+        pending = without_unbuildable_mul1_a8(pending, expected_compute)
         from _export_jobs import export_jobs
         jobs = min(export_jobs(), len(pending))
         print(f'EXL3 variants: {len(pending)} independent exports, {jobs} workers', flush=True)

@@ -5,7 +5,8 @@ Reads real `v41_exl3.json` manifests emitted by `compare-sm-exports.py --_worker
 (`exl3-v41-k2p53-spark-mul1` and `exl3-compact-v41-k2p53-mul1`) or a built Spark
 `exl3-v41-k2p53-mul1` package directory, verifies every SM121/48 invariant (all 9
 capacities, `m16` canonical tile match, MUL1 `[25, 3]` cooperative A16 contract,
-verbatim buffer manifests), and writes or merges the resulting rows into
+verbatim buffer manifests, and for a package with int8 prefill the `m<capacity>-a8` sibling of every
+prefill capacity as `a8_manifests`, #898), and writes or merges the resulting rows into
 `rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json`.
 
 Never synthesizes buffer sizes: fails closed unless real SM121/48 export manifests
@@ -22,6 +23,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CENSUS = ROOT / "rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json"
 CAPACITIES = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+A8_CAPACITIES = tuple(capacity for capacity in CAPACITIES if capacity > 128)
+A8_FORM = "fc2_rows"  # `_sparkinfer_capabilities.MUL1_A8_FORM`
 REQUIRED_ORDINARY_WIDTHS = (256, 384, 512, 640, 768, 1152)
 REQUIRED_COMPACT_WIDTHS = (384, 512, 640)
 _PROFILE_RE = re.compile(r"^tp([1-8])-(compact-)?(width\d+|rank\d+)$")
@@ -34,7 +37,8 @@ def _canonical_m1_tile(width: int, compact: bool) -> list[int]:
     return [64, tile_n, 64, tile_n]
 
 
-def _validate_manifest(meta: dict, *, width: int, compact: bool, capacity: int, path: Path) -> None:
+def _validate_manifest(meta: dict, *, width: int, compact: bool, capacity: int, path: Path,
+                       a8: bool = False) -> None:
     if meta.get("compute") != [12, 1]:
         raise ValueError(f"{path}: expected SM121 compute [12, 1], got {meta.get('compute')!r}")
     if meta.get("sms") != 48:
@@ -47,10 +51,15 @@ def _validate_manifest(meta: dict, *, width: int, compact: bool, capacity: int, 
         raise ValueError(f"{path}: expected MUL1 [25, 3], got codebook={meta.get('codebook')!r} bits={meta.get('bits')!r}")
     if meta.get("output_dtype") != "bf16" or meta.get("input_format", "bf16") != "bf16":
         raise ValueError(f"{path}: expected BF16 Spark I/O, got out={meta.get('output_dtype')!r} in={meta.get('input_format', 'bf16')!r}")
-    if meta.get("warp_specialized") or meta.get("activations", "a16") != "a16" or meta.get("row_addresses"):
+    if a8:
+        if (meta.get("activations") != "a8" or meta.get("a8_form") != A8_FORM or meta.get("row_addresses")
+                or meta.get("direct") is not False):
+            raise ValueError(f"{path}: MUL1 K=2.5 int8 prefill manifests must be packed-route A8 of the {A8_FORM} "
+                             f"form, got {meta.get('activations', 'a16')!r} {meta.get('a8_form')!r}")
+    elif meta.get("warp_specialized") or meta.get("activations", "a16") != "a16" or meta.get("row_addresses"):
         raise ValueError(f"{path}: MUL1 K=2.5 Spark manifests must be cooperative A16 without segments")
     expected_block = 64 if capacity >= 1024 else 8
-    if meta.get("route_block", 8) != expected_block:
+    if not a8 and meta.get("route_block", 8) != expected_block:
         raise ValueError(f"{path}: expected route_block={expected_block}, got {meta.get('route_block', 8)!r}")
     expected_contract = (7, 3) if compact else (3, 2)
     actual_contract = (meta.get("descriptor_rows", 3), meta.get("native_info_version", 2))
@@ -70,7 +79,7 @@ def _validate_manifest(meta: dict, *, width: int, compact: bool, capacity: int, 
 def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
                  source_method: str | None = None) -> list[dict]:
     """Collect deduplicated `(width, compact)` census rows from real SM121/48 export dirs."""
-    grouped: dict[tuple[int, bool], dict[int, dict]] = {}
+    grouped: dict[tuple[int, bool], dict[tuple[int, bool], dict]] = {}
     profiles_by_key: dict[tuple[int, bool], set[str]] = {}
     revisions: set[str] = set()
 
@@ -82,24 +91,26 @@ def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
             if not match:
                 continue
             compact = bool(match.group(2))
-            for cap in CAPACITIES:
-                manifest_path = profile_dir / f"m{cap}" / "v41_exl3.json"
+            has_a8 = any((profile_dir / f"m{cap}-a8").exists() for cap in CAPACITIES)
+            if has_a8 and compact:
+                raise ValueError(f"{profile_dir}: compact V4.1 storage has no int8 prefill")
+            for cap, a8 in [*((cap, False) for cap in CAPACITIES), *((cap, True) for cap in A8_CAPACITIES if has_a8)]:
+                manifest_path = profile_dir / (f"m{cap}-a8" if a8 else f"m{cap}") / "v41_exl3.json"
                 if not manifest_path.is_file():
                     raise ValueError(f"missing capacity manifest: {manifest_path}")
                 meta = json.loads(manifest_path.read_text(encoding="utf-8"))
                 width = meta.get("intermediate")
                 if not isinstance(width, int) or width <= 0 or width % 128 != 0:
                     raise ValueError(f"{manifest_path}: invalid intermediate width {width!r}")
-                _validate_manifest(meta, width=width, compact=compact, capacity=cap, path=manifest_path)
+                _validate_manifest(meta, width=width, compact=compact, capacity=cap, path=manifest_path, a8=a8)
                 revisions.add(meta["sparkinfer_revision"])
                 key = (width, compact)
                 profiles_by_key.setdefault(key, set()).add(profile_dir.name)
                 bucket = grouped.setdefault(key, {})
-                if cap in bucket and bucket[cap] != meta:
+                if bucket.setdefault((cap, a8), meta) != meta:
                     raise ValueError(
                         f"divergent v41_exl3.json for width={width} compact={compact} m{cap} ({manifest_path})"
                     )
-                bucket[cap] = meta
 
     if not grouped:
         raise ValueError("no SM121/48 v41 EXL3 profile directories found")
@@ -123,7 +134,8 @@ def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
         widths = sorted(w for w, c in grouped if c == compact)
         for width in widths:
             bucket = grouped[(width, compact)]
-            manifests = [bucket[cap] for cap in CAPACITIES]
+            manifests = [bucket[cap, False] for cap in CAPACITIES]
+            a8_manifests = [bucket[cap, True] for cap in A8_CAPACITIES if (cap, True) in bucket]
             label = f"compact-width{width}" if compact else f"width{width}"
             rows.append({
                 "package": f"exl3-v41-k2p53-mul1/{label}",
@@ -143,6 +155,8 @@ def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
                     "profiles": sorted(profiles_by_key[(width, compact)]),
                 },
                 "manifests": manifests,
+                # Only with int8 prefill, so every other row keeps its bytes.
+                **({"a8_manifests": a8_manifests} if a8_manifests else {}),
             })
     return rows
 
@@ -225,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote {len(rows)} deepseek_v41:exl3 rows into {args.census} (total {len(merged)} rows)")
     else:
         print(json.dumps([
-            {k: v for k, v in row.items() if k != "manifests"} | {"manifest_capacities": [m["capacity"] for m in row["manifests"]]}
+            {k: v for k, v in row.items() if k not in ("manifests", "a8_manifests")} | {"manifest_capacities": [m["capacity"] for m in row["manifests"]],
+             "a8_manifest_capacities": [m["capacity"] for m in row.get("a8_manifests", [])]}
             for row in rows
         ], indent=2))
     return 0
