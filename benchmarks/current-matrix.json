@@ -159,7 +159,7 @@
     },
     {
       "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
       "1rtx": {
         "status": "pending",
         "reason": "Pending v9 card (K6 compact, 1x RTX, 0 Sparks)"
@@ -171,7 +171,7 @@
     },
     {
       "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
       "1rtx": {
         "status": "pending",
         "reason": "Pending v9 card (K6 compact, 1x RTX, 0 Sparks)"
@@ -812,7 +812,7 @@
     },
     {
       "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
       "spark_ranks": 1,
       "1rtx_spark": {
         "status": "pending",
@@ -821,7 +821,7 @@
     },
     {
       "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
       "spark_ranks": 1,
       "1rtx_spark": {
         "status": "pending",

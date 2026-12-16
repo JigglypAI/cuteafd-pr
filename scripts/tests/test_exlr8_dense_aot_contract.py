@@ -1095,11 +1095,9 @@ def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_pat
             {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in ('trellis', 'fitq', 'fitq_srow')}}))
         return values
 
-    k3, k4 = (f'qwen4-35b-a3b-{name}-1rtx-1spark.config' for name in ('fitq-k3-mc', 'exl3-k4-mc-fitq'))
-    for config, release, package in ((k3, 'FITQ-K3', 'k23-fitq'), (k3, 'FITQp-K3', 'k23q3-fitq'),
-                                     (k3, 'FITQp-K2', 'k23q3-fitq'), (k4, 'FITQ-K4', 'k46-fitq'),
-                                     (k4, 'FITQp-K4', 'k46-fitq')):
-        values = load_cfg_index_only(config, MODEL_ID=f'wrldsuksgo2mars/Qwen4-35B-A3B-{release}-MC')
+    for release, package in (('FITQ-K3', 'k23-fitq'), ('FITQp-K3', 'k23q3-fitq'), ('FITQp-K2', 'k23q3-fitq'),
+                             ('FITQ-K4', 'k46-fitq'), ('FITQp-K4', 'k46-fitq')):
+        values = load_cfg_index_only('qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config', MODEL_ID=f'wrldsuksgo2mars/Qwen4-35B-A3B-{release}-MC')
         family, scopes = aot.config_scopes(values)
         assert family == 'qwen4_moe'
         assert scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == f'qwen4moe:exl3-{package}', release

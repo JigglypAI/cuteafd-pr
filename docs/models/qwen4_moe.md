@@ -112,9 +112,9 @@ Measured is not the same as within the limit: all three K2 quants are over the K
 FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 on the larger Standard set, against 0.08. The
 README shows quality and speed of the release cards.
 
-**v9 release intent (#327, #719):** 1× RTX and 2× RTX, both with zero Sparks,
+**v9 release intent (#327, #719, #875):** 1× RTX and 2× RTX, both with zero Sparks,
 across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k6-compact`
-multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQ-K4-MC` and `FITQ-K3-MC`), plus
+multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQp-K4-MC` and `FITQp-K3-MC`), plus
 a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` and a one-time v9
 RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
 `RTX_EXPERT_LAYERS=0`) across all four checkpoints.
@@ -182,7 +182,9 @@ blocks reuse a bounded set of captured graphs.
 ## MC quants (#610)
 
 Three multi-core quants of the BF16 original:
-`wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC`, `-MUL1-K4-MC` and `-FITQ-K4-MC`.
+`wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC`, `-MUL1-K4-MC` and `-FITQp-K4-MC`.
+The FITQ cards and starting configs use the FITQp checkpoints (#875); the earlier
+`-FITQ-K4-MC`, `-FITQ-K3-MC` and `-FITQ-K2-MC` (FITQ format 1.0) still load.
 Routed experts are uniform K4 EXL3 (MCG, MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
 `exl3-qwen4moe-k45`, `exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`
@@ -193,9 +195,9 @@ with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-max.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-max.config)).
-Every MC quant keeps the MTP module in source BF16, its routed experts as two
+[FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-max.config)).
+The `original` view keeps the MTP module in source BF16, its routed experts as two
 fused stacks (`mtp.layers.0.mlp.experts.gate_up_proj` and `down_proj`), which have
 no engine path: native MTP is refused by name, so use the default external
 DFlash2 drafter or `SPECULATOR=off` (#615). `QWEN4_MOE_PREFIX_DRAFT=on` keeps the
@@ -235,16 +237,16 @@ Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
 onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, for the
 one-time v9 RTX-vs-Spark comparison:
 [MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
-[FITQ-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config),
-[FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config)),
+[FITQp-K4](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config),
+[FITQp-K3](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config)),
 1 RTX + 2 Sparks (`original`:
 [MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-2spark.config))
+[FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config))
 and 2 RTX + 4 Sparks (`original`:
 [MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
-[FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
+[FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
 DFlash2 drafter has not been measured with EXL3 experts on Sparks. 1 RTX + 1 Spark (TP1, width
 512) matches 1 RTX local 10/10 byte-exact on greedy C1 prompts and identically on
@@ -254,7 +256,7 @@ rank's partial reply to BF16 before coordinator reduction, so greedy outputs are
 not byte-exact with TP1 RTX-only, while generated-row fidelity passes within
 noise (MCG TP2 decode KL 0.016743 / top-1 95.40%, prefill KL 0.017118 / top-1
 95.76%; MCG TP4 decode KL 0.017383 / top-1 95.45%, prefill KL 0.017182 / top-1
-95.84%; FITQ `FITQ_PREFILL=int8` TP2 decode KL 0.017060 / top-1 95.37%, prefill
+95.84%; `FITQ-K4-MC` `FITQ_PREFILL=int8` TP2 decode KL 0.017060 / top-1 95.37%, prefill
 KL 0.016961 / top-1 95.88%; #691). MCG/MUL1 K2 and FITQ t2p5 stay RTX-only:
 their packages have no Spark layouts yet (#630, #631), and the planner and WIP
 build scope refuse Spark ranks for them by name.
@@ -273,11 +275,12 @@ routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
 [max](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-max.config),
 [MUL1-K2](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-max.config),
-[FITQ-K2](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-max.config),
-[FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config) /
-[1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config)).
+[FITQp-K2](../../examples/configs/qwen4-35b-a3b-fitqp-k2-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitqp-k2-mc-max.config),
+[FITQp-K3](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-max.config) /
+[1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config)). The FITQp configs run
+the `exl3-qwen4moe-k23q3-fitq` package described below.
 
 FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code:
 `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2P5-MC`. Its `.fitq` marker holds the code
@@ -368,7 +371,7 @@ use, the number of wide core matrices, the routed layers with a mix, and whether
 and `#726` wired `qwen4moe:exl3-k23-fitq` into the planner (`plan/experts.rs`),
 SM121 Spark slot census (`spark_slot_census.json`), and WIP build scope
 (`wip_aot_scopes.py`) on the same even worlds as FITQ t4/t6 (TP1, TP2, TP4; no
-compact storage), unlocking the `FITQ-K3-MC` 1× RTX + 1 Spark comparison config.
+compact storage).
 MCG/MUL1 K2 (`qwen4moe:exl3-k23`, `qwen4moe:exl3-k23-mul1`) and FITQ t2p5
 (`qwen4moe:exl3-k2p53-fitq`, #631) remain RTX-only and are refused on Spark ranks
 by name.
