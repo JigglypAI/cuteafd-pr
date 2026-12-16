@@ -171,7 +171,7 @@ pub enum PrewarmOutcome {
     /// aborting remaining keys or ranks.
     KeyDeclined,
     /// Confirmed bank/reserve capacity refusal (`cache_ticket` returned `None`,
-    /// `GraphCacheEager`, or `CUTEAFD_STATUS_ALLOCATION_FAILED`). Stops further
+    /// `GraphCacheEager`, or refused GPU memory). Stops further
     /// prewarm captures on this rank's bank only.
     ReserveExhausted,
 }
@@ -632,12 +632,8 @@ fn is_small_graph_capture(error: &anyhow::Error) -> bool {
 }
 
 fn is_reserve_exhaustion_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<cuteafd_ffi::GraphCacheEager>()
-            || cause
-                .downcast_ref::<cuteafd_ffi::NativeStatusError>()
-                .is_some_and(|native| native.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)
-    })
+    cuteafd_ffi::is_gpu_memory_refusal(error)
+        || error.chain().any(|cause| cause.is::<cuteafd_ffi::GraphCacheEager>())
 }
 
 fn is_capture_invalidated_error(error: &anyhow::Error) -> bool {
@@ -711,6 +707,18 @@ fn contains_status_token(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Launches report a raw CUDA code through the shared conversion, whose text carries it.
+    #[test]
+    fn converted_cuda_codes_keep_their_capture_and_memory_meaning() {
+        for context in ["EXL3 core launch", "EXL3 sum launch", "EXL3 route launch"] {
+            for code in 1..1000 {
+                let error = cuteafd_ffi::cuda_status_to_result(context, code).unwrap_err();
+                assert_eq!(is_capture_specific_recording_error(&error), (900..=908).contains(&code), "{error:#}");
+                assert_eq!(is_reserve_exhaustion_error(&error), code == 2, "{error:#}");
+            }
+        }
+    }
 
     #[test]
     fn sections_never_retain_single_node_or_unknown_topology() {

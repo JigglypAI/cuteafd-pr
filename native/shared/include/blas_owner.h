@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -14,6 +15,12 @@
 #include <unordered_map>
 
 namespace cuteafd {
+// For launches that return a raw cudaError_t: refused memory stays recognizable as such, and any
+// other cuBLAS failure is its own number, negated.
+inline int32_t raw_cuda_status(cublasStatus_t status) {
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return cudaErrorMemoryAllocation;
+  return status == CUBLAS_STATUS_SUCCESS ? 0 : -int32_t(status);
+}
 // One pool per host execution thread/device: no concurrent handle mutation.
 // Streams/plans retain private workspaces for graph pointer stability. Every
 // GEMM rebinds stream BEFORE workspace (SetStream resets it), math and atomics.

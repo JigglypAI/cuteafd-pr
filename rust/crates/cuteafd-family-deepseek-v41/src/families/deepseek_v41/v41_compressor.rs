@@ -1034,17 +1034,10 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
             // Capture records proposal kernels only, without execution/commit.
             let Some(mut ticket) = self.retained_graphs.cache_ticket(&(row, state.owner),
                 super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, row as u32), None) else { continue };
-            unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
-            let queued = unsafe { self.enqueue(state, row) };
-            let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
-            match (queued, captured) {
-                (Ok(()), Ok((graph, nodes, width, spans, _))) => self.insert_graph(graph, row, state.owner, ticket, nodes as u64, width, spans)?,
-                (Err(error), Ok((graph, ..))) => {
-                    unsafe { library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+            let captured = unsafe { crate::shared::decode_graph::capture(library, stream, &mut ticket,
+                || self.enqueue(state, row)) }?;
+            if let Some((graph, nodes, width, spans, _)) = captured {
+                self.insert_graph(graph, row, state.owner, ticket, nodes as u64, width, spans)?;
             }
             crate::shared::decode_graph::device::observe_device(library, self.storage.input.buffer.device_id)?;
         }
@@ -1095,19 +1088,11 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
             let ticket = if *capture { self.retained_graphs.cache_ticket(&(prepared.rows, state.owner),
                 super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, prepared.rows as u32), None) } else { None };
             if let Some(mut ticket) = ticket {
-                unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?; }
-                let queued = unsafe { self.enqueue(state, prepared.rows) };
-                let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
-                match (queued, captured) {
-                    (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                        self.insert_graph(graph, prepared.rows, state.owner, ticket, nodes as u64, width, spans)?;
-                    }
-                    (Err(error), Ok((graph, ..))) => {
-                        unsafe { self.stream().library.cuda_graph_exec_destroy(graph)?; }
-                        return Err(error);
-                    }
-                    (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                    (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+                // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+                let captured = unsafe { crate::shared::decode_graph::capture(self.stream().library, self.stream().raw, &mut ticket,
+                    || self.enqueue(state, prepared.rows)) }?;
+                if let Some((graph, nodes, width, spans, _)) = captured {
+                    self.insert_graph(graph, prepared.rows, state.owner, ticket, nodes as u64, width, spans)?;
                 }
                 // Eager proposal is complete. Capture records future work without
                 // committing cache state; publish the existing result below.
@@ -1220,23 +1205,11 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
                 self.ready = Some(prepared);
                 return Ok(());
             };
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?;
-        }
-        let launched = unsafe { self.enqueue(state, prepared.rows) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                self.insert_graph(graph, prepared.rows, state.owner, ticket, nodes as u64, width, spans)?;
-            }
-            (Err(error), Ok((graph, ..))) => {
-                unsafe {
-                    self.stream().library.cuda_graph_exec_destroy(graph)?;
-                }
-                return Err(error);
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-            (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+        // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(self.stream().library, self.stream().raw, &mut ticket,
+            || self.enqueue(state, prepared.rows)) }?;
+        if let Some((graph, nodes, width, spans, _)) = captured {
+            self.insert_graph(graph, prepared.rows, state.owner, ticket, nodes as u64, width, spans)?;
         }
         self.ready = Some(prepared);
         Ok(())
@@ -1481,13 +1454,12 @@ mod cold_capture_tests {
         .collect()
     }
 
-    /// Regression test for #2914: when `CompressorWave::capture` hits the
-    /// `is_small_graph` eager-fallback arm (which also handles `GraphCacheEager`
-    /// after a rejected donor update under tight reserve), `execute_query` must
-    /// keep `ready` published so `output`, `index_proposal` and `validate_batch`
-    /// succeed and match an eager `execute` reference.
+    /// Regression test for #2914 and #894: when `CompressorWave::capture` gets no
+    /// graph (too small, a rejected donor update, or no GPU memory for it),
+    /// `execute_query` must keep `ready` published so `output`, `index_proposal`
+    /// and `validate_batch` succeed and match an eager `execute` reference.
     #[test]
-    fn execute_query_publishes_ready_output_on_is_small_graph_fallback() -> Result<()> {
+    fn execute_query_publishes_ready_output_without_a_graph() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -1531,29 +1503,124 @@ mod cold_capture_tests {
             // Eager reference via direct `execute`.
             let mut reference = weights.wave(16, usize::MAX)?;
             library.copy_h2d(reference.input(), &input_bytes)?;
+            let ran = fixture.ran_operations(&library)?;
             // SAFETY: CPU fixture owns initialized inputs for this call.
             let expected = unsafe {
                 let output = reference.execute(&state, &chunks)?;
                 read_output_bytes(&library, &output)?
             };
-            assert!(expected[0].iter().any(|&b| b != 0));
+            let step = fixture.ran_operations(&library)? - ran;
+            assert!(step > 0 && expected[0].iter().any(|&b| b != 0));
 
-            // `execute_query` -> `capture` -> `is_small_graph` eager fallback.
-            let mut wave = weights.wave(16, usize::MAX)?;
-            wave.retained_graphs.attach_device_for_test(synth_device, 100, site("Compressor.2914.eager"))?;
-            synth_device -= 1;
-            fixture.configure_capture(&library, cuteafd_ffi::CUTEAFD_STATUS_GRAPH_TOO_SMALL)?;
-            // SAFETY: CPU fixture owns initialized query/cache operands for this call.
-            let result = unsafe { wave.execute_query(&state, &chunks, &query) };
-            fixture.configure_capture(&library, 0)?;
-            let actual = read_output_bytes(&library, &result?)?;
-            assert!(wave.ready.is_some(), "ready must stay published after is_small_graph fallback");
-            assert!(wave.selected_graph().is_none(), "eager fallback must not retain a graph");
-            assert_eq!(actual, expected, "eager fallback output differs from eager reference on layer {layer}");
-            wave.validate_batch(&state, &chunks)?;
-            for lease in leases {
-                assert_eq!(wave.index_proposal(&state, lease)?.source_layer, layer);
+            // `execute_query` -> `capture` -> eager fallback: a graph too small to keep, and #894's
+            // out of memory at begin, while recording, at the end and while instantiating.
+            for status in [cuteafd_ffi::CUTEAFD_STATUS_GRAPH_TOO_SMALL, 13, 14,
+                cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, 15] {
+                let mut wave = weights.wave(16, usize::MAX)?;
+                wave.retained_graphs.attach_device_for_test(synth_device, 100, site("Compressor.2914.eager"))?;
+                synth_device -= 1;
+                for attempt in 0..3 {
+                    // Memory is back for the later attempts: the key must still not be captured.
+                    fixture.configure_capture(&library, if attempt == 0 { status } else { 0 })?;
+                    let ran = fixture.ran_operations(&library)?;
+                    // SAFETY: CPU fixture owns initialized query/cache operands for this call.
+                    let result = unsafe { wave.execute_query(&state, &chunks, &query) };
+                    fixture.configure_capture(&library, 0)?;
+                    let context = format!("layer {layer}, status {status}, attempt {attempt}");
+                    let actual = read_output_bytes(&library, &result.context(context.clone())?)?;
+                    assert_eq!(fixture.ran_operations(&library)? - ran, step, "{context}: the step runs once");
+                    assert!(wave.ready.is_some(), "{context}: ready must stay published");
+                    assert!(wave.selected_graph().is_none(), "{context}: no graph may be retained");
+                    assert_eq!(actual, expected, "{context}: output differs from the eager reference");
+                    wave.retained_graphs.cache_measured(0);
+                }
+                wave.validate_batch(&state, &chunks)?;
+                for lease in leases {
+                    assert_eq!(wave.index_proposal(&state, lease)?.source_layer, layer);
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// #894 on a real GPU: a V4.1 step whose capture finds no GPU memory gives the same output
+    /// without a graph, and is captured once the memory is back. Synthetic weights.
+    #[test]
+    #[ignore = "fills one whole CUDA GPU; requires CUTEAFD_NATIVE_LIB and the card's lock, not under WSL"]
+    fn execute_query_survives_a_gpu_without_memory_for_its_graph() -> Result<()> {
+        use crate::shared::decode_graph::{device, exhaustion::ExhaustedGpu};
+        use crate::shared::memory::device::Device;
+        let path = std::env::var_os("CUTEAFD_NATIVE_LIB").context("CUTEAFD_NATIVE_LIB is not set")?;
+        let library = cuteafd_ffi::test_support::load_sealed_library(std::path::Path::new(&path))?;
+        library.cuda_set_device(0)?;
+        // Otherwise the cache sees that the GPU is full and does not try the capture.
+        device::set_physical_floor(Some("0".into()))?;
+        let bf16 = |count: usize, value: &dyn Fn(usize) -> f32| -> Vec<u8> {
+            (0..count).flat_map(|i| ((value(i).to_bits() >> 16) as u16).to_ne_bytes()).collect()
+        };
+        for layer in [2usize, 20] {
+            let weights = CompressorWeights::fixture(&library, layer)?;
+            let mut filled = Ok(());
+            weights.visit("", &mut |name, buffer| {
+                let values = bf16(buffer.bytes / 2, &|i| if name.contains("norm") { 1.0 } else { ((i * 37 % 61) as f32 - 30.0) / 1024.0 });
+                if filled.is_ok() { filled = library.copy_h2d(buffer, &values); }
+            });
+            filled?;
+            let mut state = CompressorState::new(&library, layer, 4, 8, usize::MAX)?;
+            let chunks = (0..4).map(|slot| Ok(CompressorChunk {
+                lease: state.begin_request(slot, 101 + slot as u64)?, position: 0, tokens: 2,
+            })).collect::<Result<Vec<_>>>()?;
+            let tokens: Vec<u64> = chunks.iter().flat_map(|c| c.position..c.position + u64::from(c.tokens)).collect();
+            let input = bf16(tokens.len() * 5120, &|i| ((i * 29 % 127) as f32 - 63.0) / 64.0);
+            let hidden = DeviceAllocation::new(&library, input.len(), crate::shared::memory::TEST)?;
+            library.copy_h2d(hidden.buffer, &input)?;
+            let query = AttentionQueryOutput::for_test(layer, hidden.buffer, &tokens)?;
+            let mut reference = weights.wave(16, usize::MAX)?;
+            library.copy_h2d(reference.input(), &input)?;
+            // SAFETY: initialized inputs, and every owner outlives its wave's queued work.
+            let expected = unsafe { read_output_bytes(&library, &reference.execute(&state, &chunks)?)? };
+            assert!(expected[0].iter().any(|&byte| byte != 0));
+
+            let attached = || -> Result<CompressorWave<'_, '_>> {
+                let mut wave = weights.wave(16, usize::MAX)?;
+                wave.retained_graphs.attach(&library, 0, 1 << 30, Site { name: "Compressor.894.full", cycle: Cycle::Decode,
+                    preference: Preference::Capture, bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: false })?;
+                Ok(wave)
+            };
+            // Returns whether the wave holds a graph, and how many proposals the step prepared.
+            let run = |wave: &mut CompressorWave<'_, '_>, what: &str| -> Result<(bool, u64)> {
+                let before = reserve_source_snapshot()?;
+                // SAFETY: as above; the query's rows are complete.
+                let output = unsafe { wave.execute_query(&state, &chunks, &query) }.with_context(|| what.to_owned())?;
+                assert_eq!(read_output_bytes(&library, &output)?, expected, "layer {layer}, {what}: output");
+                device::observe_device(&library, 0)?;
+                Ok((wave.selected_graph().is_some(), reserve_source_snapshot()? - before))
+            };
+            let eager = |wave: &CompressorWave<'_, '_>| wave.retained_graphs.device_snapshot_for_test()
+                .map_or(0, |cache| cache.cycles.values().map(|cycle| cycle.eager_runs).sum::<u64>());
+
+            let (mut roomy, mut wave) = (attached()?, attached()?);
+            let (graph, once) = run(&mut roomy, "with free memory")?;
+            assert!(graph, "a GPU with free memory captures this step");
+            run(&mut roomy, "replayed")?;
+
+            let full = ExhaustedGpu::fill(Device { library: &library, id: 0 })?;
+            let before = eager(&wave);
+            let (graph, prepared) = run(&mut wave, "on a full GPU")?;
+            assert!(!graph, "the capture found memory on a full GPU, so this run proves nothing");
+            assert_eq!(eager(&wave), before, "the cache admitted this capture, so the GPU refused it");
+            assert_eq!(prepared, once, "the step runs once, as it does beside a capture that succeeds");
+            assert!(!run(&mut wave, "again on a full GPU")?.0);
+            assert_eq!(eager(&wave), before + 1, "the refused key waits");
+
+            drop(full);
+            let mut steps = 1;
+            while !run(&mut wave, "after the memory came back")?.0 {
+                steps += 1;
+                ensure!(steps <= 300, "the refused key was never captured again");
+            }
+            run(&mut wave, "replayed after the memory came back")?;
+            println!("PASS layer {layer}: refused, ran once without a graph, captured again after {steps} steps");
         }
         Ok(())
     }

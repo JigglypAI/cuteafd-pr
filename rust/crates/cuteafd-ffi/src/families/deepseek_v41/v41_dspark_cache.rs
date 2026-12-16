@@ -90,8 +90,7 @@ impl V41DsparkCache<'_> {
         self.validate_ernie(source, writes, ring, source_rows)?;
         let status = unsafe { (self.launch)(source.ptr.cast(), writes.ptr.cast(), ring.buffer.ptr.cast(),
             source_rows as i32, ring.slots as i32, stream) };
-        ensure!(status == 0, "native dSpark cache CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("native dSpark cache", status)
     }
     /// # Safety
     /// Source is normalized and rotated finite BF16 KV. All compiled request-bank
@@ -133,8 +132,7 @@ impl V41DsparkCache<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native dSpark cache CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("native dSpark cache", status)
     }
 }
 
@@ -164,6 +162,27 @@ mod tests {
         // The CPU fixture has the writer only: the missing matching reader must
         // fail capability resolution rather than bind FP8 or claim readiness.
         assert!(lib.require_ernie_draft_ring(layout).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_launches_keep_raw_cuda_codes_tagged() -> Result<()> {
+        unsafe extern "C" fn fail(_: *const u16, _: *const V41KvWrite, _: *mut u8, _: i32, _: i32,
+            _: *mut c_void) -> i32 { 98 }
+        let library = crate::tests::draft_failure_library()?;
+        let layout = DsparkRingKvLayout::Fp8;
+        let writer = V41DsparkCache { _library: &library, launch: fail, layout, sized_bank: true };
+        // Disjoint fake extents: the fake launch never reads them.
+        let buffer = |index: usize| CuteafdDeviceBuffer { ptr: (index << 32) as *mut c_void, bytes: 1 << 31,
+            device_id: 0, flags: 0 };
+        let ring = DsparkRingView { buffer: CuteafdDeviceBuffer { bytes: layout.slot_bytes(), ..buffer(3) },
+            layout, slots: 1 };
+        let stream = std::ptr::null_mut();
+        // SAFETY: the fake launch ignores every operand.
+        unsafe {
+            crate::tests::assert_raw_cuda_failure(writer.launch_ernie(buffer(1), buffer(2), ring, 1, stream));
+            crate::tests::assert_raw_cuda_failure(writer.launch(buffer(1), buffer(2), ring.buffer, 1, 1, stream));
+        }
         Ok(())
     }
 }

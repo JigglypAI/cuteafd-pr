@@ -54,7 +54,7 @@ type Kv = unsafe extern "C" fn(*const c_void, *const c_void, *const i32, *const 
     *mut c_void, i32, i32, *mut c_void) -> i32;
 
 pub struct DraftAttention<'a> {
-    lib: &'a NativeLibrary,
+    _library: &'a NativeLibrary,
     heads: usize,
     layout: DsparkRingKvLayout,
     attend: Attend,
@@ -76,7 +76,7 @@ impl NativeLibrary {
         // SAFETY: ABI is fixed in draft_kv.cu. The caller retains the mapped source and final destination.
         let status = unsafe { self.lib.get::<Transpose>(b"cuteafd_ernie55_markov_transpose")?(
             src, dst.ptr, first as i32, rows as i32, stream) };
-        self.status_to_result("ERNIE Markov transpose", status)
+        crate::cuda_status_to_result("ERNIE Markov transpose", status)
     }
 
     /// Check the installed native image without initializing a CUDA kernel.
@@ -102,8 +102,8 @@ impl NativeLibrary {
             let init = self.lib.get::<unsafe extern "C" fn(i32) -> i32>(init)?;
             let attend = *self.lib.get(attend)?;
             let kv = *self.lib.get(b"cuteafd_ernie55_draft_kv")?;
-            self.status_to_result("ERNIE draft attention initialization", init(heads as i32))?;
-            Ok(DraftAttention { lib: self, heads, layout, attend, kv })
+            crate::cuda_status_to_result("ERNIE draft attention initialization", init(heads as i32))?;
+            Ok(DraftAttention { _library: self, heads, layout, attend, kv })
         }
     }
 }
@@ -129,7 +129,7 @@ impl DraftAttention<'_> {
         // SAFETY: extents and output disjointness are checked; caller retains device storage.
         let status = unsafe { (self.kv)(projection.ptr, weight.ptr, positions.ptr.cast(),
             phase.ptr.cast(), out.ptr, rows as i32, phase_rows as i32, stream) };
-        self.lib.status_to_result("ERNIE draft KV", status)
+        crate::cuda_status_to_result("ERNIE draft KV", status)
     }
 
     /// # Safety
@@ -151,7 +151,7 @@ impl DraftAttention<'_> {
         // SAFETY: native launch additionally checks alignment. Caller owns access through drain.
         let status = unsafe { (self.attend)(query.ptr, ring.buffer.ptr, draft.ptr, sink.ptr,
             windows.ptr.cast(), out.ptr, members as i32, slots as i32, self.heads as i32, stream) };
-        self.lib.status_to_result("ERNIE draft attention", status)
+        crate::cuda_status_to_result("ERNIE draft attention", status)
     }
 }
 
@@ -180,6 +180,29 @@ mod tests {
             if requests <= 16 {
                 assert_eq!(waves.len(), 1);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn draft_launches_keep_raw_cuda_codes_tagged() -> Result<()> {
+        unsafe extern "C" fn attend(_: *const c_void, _: *const c_void, _: *const c_void, _: *const c_void,
+            _: *const DraftWindow, _: *mut c_void, _: i32, _: i32, _: i32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn kv(_: *const c_void, _: *const c_void, _: *const i32, _: *const f32,
+            _: *mut c_void, _: i32, _: i32, _: *mut c_void) -> i32 { 98 }
+        let library = crate::tests::draft_failure_library()?;
+        let layout = DsparkRingKvLayout::Fp8;
+        let draft = DraftAttention { _library: &library, heads: 64, layout, attend, kv };
+        // Disjoint fake extents: the fake launches never read them.
+        let buffer = |index: usize| Buffer { ptr: (index << 32) as *mut c_void, bytes: 1 << 31, device_id: 0, flags: 0 };
+        let ring = DsparkRingView { buffer: Buffer { bytes: layout.slot_bytes(), ..buffer(2) }, layout, slots: 1 };
+        let stream = std::ptr::null_mut();
+        // SAFETY: the fake launches ignore every operand.
+        unsafe {
+            crate::tests::assert_raw_cuda_failure(draft.kv(buffer(1), buffer(2), buffer(3), buffer(4), buffer(5),
+                1, 1, stream));
+            crate::tests::assert_raw_cuda_failure(draft.attend(buffer(1), ring, buffer(3), buffer(4), buffer(5),
+                buffer(6), 1, 1, stream));
         }
         Ok(())
     }

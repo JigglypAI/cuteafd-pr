@@ -34,6 +34,32 @@ type RouterLive =
 type Embed =
     unsafe extern "C" fn(*const f32, *const u32, *mut f32, usize, usize, usize, *mut c_void) -> i32;
 
+/// The sigmoid router's selector. Its entry points return raw CUDA codes.
+struct RouterSelect {
+    exact: Router,
+    /// Absent from older libraries (#300).
+    live: Option<RouterLive>,
+}
+
+impl RouterSelect {
+    /// # Safety
+    /// As [`CoreOps::route_live`]; `b` is already validated.
+    unsafe fn launch(&self, b: &RouteBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact selector.
+        let status = unsafe {
+            if live_rows_ptr.is_null() {
+                (self.exact)(b.scores.ptr.cast(), b.bias.ptr.cast(), b.ids.ptr.cast(), b.weights.ptr.cast(),
+                    b.rows as i32, stream)
+            } else {
+                let live = self.live.context("native library lacks cuteafd_ergo_router_select_live")?;
+                live(b.scores.ptr.cast(), b.bias.ptr.cast(), b.ids.ptr.cast(), b.weights.ptr.cast(),
+                    b.rows as i32, live_rows_ptr, stream)
+            }
+        };
+        crate::cuda_status_to_result("Ergo sigmoid router", status)
+    }
+}
+
 pub struct CoreOps<'a> {
     library: &'a NativeLibrary,
     bf16: DraftProjections<'a>,
@@ -41,10 +67,9 @@ pub struct CoreOps<'a> {
     head: Option<DraftProjections<'a>>,
     embedding: Embed,
     relu_squared: ReluSquared,
-    router: Router,
+    router: RouterSelect,
     /// Zero-waste entry points (#300), absent from older libraries.
     relu_squared_live: Option<ReluSquaredLive>,
-    router_live: Option<RouterLive>,
     pub pre_norm: Norm<'a>,
     post_norm: Norm<'a>,
     gate: ResidualGate<'a>,
@@ -143,9 +168,8 @@ impl<'a> CoreOps<'a> {
             head,
             embedding,
             relu_squared,
-            router,
+            router: RouterSelect { exact: router, live: router_live },
             relu_squared_live,
-            router_live,
             pre_norm: Norm::load(programs, NormKind::Pre)?,
             post_norm: Norm::load(programs, NormKind::Post)?,
             gate: ResidualGate::load(programs)?,
@@ -421,21 +445,7 @@ impl<'a> CoreOps<'a> {
             self.f32.launch_live(
                 b.x.ptr, b.gate.ptr, b.scores, b.rows, HIDDEN, EXPERTS, live_rows_ptr, stream,
             )?;
-            let rc = if live_rows_ptr.is_null() {
-                (self.router)(
-                    b.scores.ptr.cast(),
-                    b.bias.ptr.cast(),
-                    b.ids.ptr.cast(),
-                    b.weights.ptr.cast(),
-                    b.rows as i32,
-                    stream,
-                )
-            } else {
-                let live = self.router_live.context("native library lacks cuteafd_ergo_router_select_live")?;
-                live(b.scores.ptr.cast(), b.bias.ptr.cast(), b.ids.ptr.cast(), b.weights.ptr.cast(),
-                    b.rows as i32, live_rows_ptr, stream)
-            };
-            self.library.status_to_result("Ergo sigmoid router", rc)
+            self.router.launch(b, live_rows_ptr, stream)
         }
     }
 
@@ -809,6 +819,27 @@ impl<'a> AttentionOps<'a> {
         unsafe {
             self.swa_post.launch_live(post, live_rows_ptr, stream)?;
             self.swa.launch_live(&batch, live_rows_ptr, stream)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_launches_keep_raw_cuda_codes_tagged() {
+        unsafe extern "C" fn exact(_: *mut f32, _: *const f32, _: *mut u32, _: *mut f32, _: i32,
+            _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn live(_: *mut f32, _: *const f32, _: *mut u32, _: *mut f32, _: i32, _: *const u32,
+            _: *mut c_void) -> i32 { 98 }
+        let router = RouterSelect { exact, live: Some(live) };
+        let none = Buffer::default();
+        let batch = RouteBatch { rows: 1, x: none, gate: none, bias: none, scores: none, ids: none, weights: none };
+        let rows = 1u32;
+        for live_rows in [std::ptr::null(), &raw const rows] {
+            // SAFETY: the fake selectors ignore every operand.
+            crate::tests::assert_raw_cuda_failure(unsafe { router.launch(&batch, live_rows, std::ptr::null_mut()) });
         }
     }
 }

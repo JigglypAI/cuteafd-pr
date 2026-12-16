@@ -85,12 +85,8 @@ impl ErnieTargetOps<'_> {
         let bytes = rows * width * 2;
         check(rows, out, bytes, &[(gate, bytes), (up, bytes)])?;
         // SAFETY: validated extents and caller's stream order.
-        ensure!(
-            unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, stream) }
-                == 0,
-            "ERNIE SiTU launch"
-        );
-        Ok(())
+        let status = unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, stream) };
+        crate::cuda_status_to_result("ERNIE SiTU", status)
     }
     /// # Safety
     /// Routed and shared outputs are complete BF16 (after any rank meet
@@ -114,8 +110,7 @@ impl ErnieTargetOps<'_> {
             (self.moe_post)(routed.ptr, shared.ptr, residual.ptr, post.ptr, comb.ptr,
                 out.ptr, rows as i32, stream)
         };
-        ensure!(status == 0, "ERNIE fused MoE post-mix launch: CUDA status {status}");
-        Ok(())
+        crate::cuda_status_to_result("ERNIE fused MoE post-mix", status)
     }
 
     /// # Safety
@@ -136,11 +131,8 @@ impl ErnieTargetOps<'_> {
             &[(sum, rows * 2048 * 4), (weight, 2048 * 2)],
         )?;
         // SAFETY: validated extents and caller's stream order.
-        ensure!(
-            unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, stream) } == 0,
-            "ERNIE latent norm launch"
-        );
-        Ok(())
+        let status = unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, stream) };
+        crate::cuda_status_to_result("ERNIE latent norm", status)
     }
 }
 
@@ -200,6 +192,39 @@ mod tests {
         assert!(live_header(Buffer { device_id: 1, ..b(0, 16) }, out, 64).is_err());
         assert!(live_header(b(0, 8), out, 64).is_err());
     }
+
+    #[test]
+    fn target_launches_keep_raw_cuda_codes_tagged() -> Result<()> {
+        unsafe extern "C" fn situ(_: *const c_void, _: *const c_void, _: *mut c_void, _: i32, _: i32,
+            _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn latent(_: *const c_void, _: *const c_void, _: *mut c_void, _: i32,
+            _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn moe_post(_: *const c_void, _: *const c_void, _: *const c_void, _: *const c_void,
+            _: *const c_void, _: *mut c_void, _: i32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn situ_live(_: *const c_void, _: *const c_void, _: *mut c_void, _: i32, _: i32,
+            _: *const u32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn latent_live(_: *const c_void, _: *const c_void, _: *mut c_void, _: i32,
+            _: *const u32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn moe_post_live(_: *const c_void, _: *const c_void, _: *const c_void, _: *const c_void,
+            _: *const c_void, _: *mut c_void, _: i32, _: *const u32, _: *mut c_void) -> i32 { 98 }
+        let library = crate::tests::draft_failure_library()?;
+        let ops = ErnieTargetOps { _library: &library, situ, latent, moe_post };
+        let live = ErnieTargetOpsLive { _library: &library, situ: situ_live, latent: latent_live, moe_post: moe_post_live };
+        // Disjoint fake extents: the fake launches never read them.
+        let b = |index: usize| Buffer { ptr: (index << 32) as *mut c_void, bytes: 1 << 31, device_id: 0, flags: 0 };
+        let header = Buffer { bytes: 16, ..b(9) };
+        let stream = std::ptr::null_mut();
+        // SAFETY: the fake launches ignore every operand.
+        unsafe {
+            crate::tests::assert_raw_cuda_failure(ops.situ(b(1), b(2), b(3), 1, 1024, stream));
+            crate::tests::assert_raw_cuda_failure(ops.latent_norm(b(1), b(2), b(3), 1, stream));
+            crate::tests::assert_raw_cuda_failure(ops.moe_post(b(1), b(2), b(3), b(4), b(5), b(6), 1, stream));
+            crate::tests::assert_raw_cuda_failure(live.situ(b(1), b(2), b(3), 1, 1024, header, stream));
+            crate::tests::assert_raw_cuda_failure(live.latent_norm(b(1), b(2), b(3), 1, header, stream));
+            crate::tests::assert_raw_cuda_failure(live.moe_post(b(1), b(2), b(3), b(4), b(5), b(6), 1, header, stream));
+        }
+        Ok(())
+    }
 }
 
 type SituLive = unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void,
@@ -258,9 +283,8 @@ impl ErnieTargetOpsLive<'_> {
         check(rows, out, bytes, &[(gate, bytes), (up, bytes)])?;
         let live = live_header(header, out, bytes)?;
         // SAFETY: checked extents, caller retains operands and orders header upload.
-        ensure!(unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, live, stream) } == 0,
-            "ERNIE live SiTU launch");
-        Ok(())
+        let status = unsafe { (self.situ)(gate.ptr, up.ptr, out.ptr, rows as i32, width as i32, live, stream) };
+        crate::cuda_status_to_result("ERNIE live SiTU", status)
     }
     /// # Safety
     /// Same header/stream lifetime contract as situ, with complete F32 sum.
@@ -269,9 +293,9 @@ impl ErnieTargetOpsLive<'_> {
         ensure!(rows <= 4096, "ERNIE live latent rows");
         check(rows, out, rows * 2048 * 2, &[(sum, rows * 2048 * 4), (weight, 2048 * 2)])?;
         let live = live_header(header, out, rows * 2048 * 2)?;
-        ensure!(unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, live, stream) } == 0,
-            "ERNIE live latent norm launch");
-        Ok(())
+        // SAFETY: as above.
+        let status = unsafe { (self.latent)(sum.ptr, weight.ptr, out.ptr, rows as i32, live, stream) };
+        crate::cuda_status_to_result("ERNIE live latent norm", status)
     }
     /// # Safety
     /// Complete sum/retained operands and ordered header as above.
@@ -280,8 +304,9 @@ impl ErnieTargetOpsLive<'_> {
         stream: *mut c_void) -> Result<()> {
         check_moe_post(rows, routed, shared, residual, post, comb, out)?;
         let live = live_header(header, out, rows * 4096 * 2 * 4)?;
-        ensure!(unsafe { (self.moe_post)(routed.ptr, shared.ptr, residual.ptr, post.ptr,
-            comb.ptr, out.ptr, rows as i32, live, stream) } == 0, "ERNIE live MoE post launch");
-        Ok(())
+        // SAFETY: as above.
+        let status = unsafe { (self.moe_post)(routed.ptr, shared.ptr, residual.ptr, post.ptr,
+            comb.ptr, out.ptr, rows as i32, live, stream) };
+        crate::cuda_status_to_result("ERNIE live MoE post", status)
     }
 }

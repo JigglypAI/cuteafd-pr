@@ -2495,28 +2495,52 @@ impl DeviceCache {
         Ok(())
     }
 
-    pub(super) fn source_capture_failed(&mut self, id: u64, small: Option<usize>) {
-        if let Some(request) = self.update_requests.remove(&id) {
-            // End/begin failures precede any update. Settle through the ordinary
-            // miss accounting, without retaining a source-only reservation.
-            self.take_native(id);
-            let counters = self.counters.entry(request.site.cycle).or_default();
-            counters.misses += 1;
-            counters.eager_runs += 1;
-            counters.eager_other += 1;
-            let counters = self.site_counters(request.site.name, request.site.cycle, request.identity.bank);
-            counters.misses += 1; counters.eager_runs += 1; counters.eager_other += 1;
-            if small.is_some() {
-                if let Some(old) = self.identities.get(&request.identity).copied() { self.forget(old); }
-                self.identities.insert(request.identity.clone(), id);
-                self.records.insert(id, Record { token: None, last_used: None, identity: request.identity, cycle: request.site.cycle,
-                    bytes: 0, estimate: 0, list: None, previous: None, next: None, pinned: false,
-                    pending_destroy: false, pending_capture: false, frequent: false, nodes: 0,
-                    node_rate: 1, graph_rate: 0, parallel_width: 0, spans_devices: request.site.spans_devices,
-                    oom: None, oom_warned: false, permanently_eager: false, signature: None,
-                    stats: KeyStats::new(self.clock_ms), accounted: Inventory::default() });
-            }
-        }
+    /// `small` is the node count of a source too small to keep; `refused` means the GPU had no
+    /// memory for it. Returns true for the key's first memory warning while it is retained.
+    pub(super) fn source_capture_failed(&mut self, id: u64, small: Option<usize>, refused: bool) -> bool {
+        let Some(request) = self.update_requests.remove(&id) else { return false };
+        // End/begin failures precede any update. Settle through the ordinary
+        // miss accounting, without retaining a source-only reservation.
+        self.take_native(id);
+        let counters = self.counters.entry(request.site.cycle).or_default();
+        counters.misses += 1;
+        counters.eager_runs += 1;
+        counters.eager_other += 1;
+        let counters = self.site_counters(request.site.name, request.site.cycle, request.identity.bank);
+        counters.misses += 1; counters.eager_runs += 1; counters.eager_other += 1;
+        if small.is_none() && !refused { return false; }
+        self.insert_empty(id, request.identity, request.site.cycle, request.site.spans_devices);
+        refused && self.cool_down(id)
+    }
+
+    /// A record without an executable for `identity`, replacing its old one but keeping what that
+    /// one learned: the topology, and whether a memory warning was already logged.
+    fn insert_empty(&mut self, id: u64, identity: Identity, cycle: Cycle, spans_devices: bool) {
+        let old = self.identities.get(&identity).copied();
+        let (signature, oom_warned) = old.map_or((None, false), |old|
+            (self.records[&old].signature.clone(), self.records[&old].oom_warned));
+        if let Some(old) = old { self.forget(old); }
+        self.identities.insert(identity.clone(), id);
+        self.records.insert(id, Record { token: None, last_used: None, identity, cycle,
+            bytes: 0, estimate: 0, list: None, previous: None, next: None, pinned: false,
+            pending_destroy: false, pending_capture: false, frequent: false, nodes: 0,
+            node_rate: 1, graph_rate: 0, parallel_width: 0, spans_devices,
+            oom: None, oom_warned, permanently_eager: false, signature,
+            stats: KeyStats::new(self.clock_ms), accounted: Inventory::default() });
+    }
+
+    /// A re-keyed donor whose upload found no memory: retire it and cool the key down.
+    /// Returns true for the key's first memory warning while it is retained.
+    pub(super) fn updated_oom(&mut self, id: u64) -> bool {
+        let Some(record) = self.records.get(&id) else { return false };
+        let (identity, cycle, spans_devices) = (record.identity.clone(), record.cycle, record.spans_devices);
+        let (signature, oom_warned) = (record.signature.clone(), record.oom_warned);
+        self.remove_drained(&[id]);
+        self.insert_empty(id, identity, cycle, spans_devices);
+        // Retiring the executable forgot its record, so there was nothing left to carry over.
+        let record = self.records.get_mut(&id).expect("inserted graph identity");
+        (record.signature, record.oom_warned) = (signature, oom_warned);
+        self.cool_down(id)
     }
 
     pub(super) fn hit_token(&mut self, id: u64) -> Arc<HitToken> {
@@ -2723,9 +2747,12 @@ impl DeviceCache {
                 return None;
             }
         };
-        if let Some(old) = self.identities.get(&request.identity).copied() {
+        // The warning belongs to the key, not to the donor's executable.
+        let oom_warned = self.identities.get(&request.identity).copied().is_some_and(|old| {
+            let warned = self.records[&old].oom_warned;
             self.forget(old);
-        }
+            warned
+        });
         self.remove_donor_candidate(donor);
         self.unlink(donor);
         let mut native = self.take_native(donor).unwrap();
@@ -2743,6 +2770,7 @@ impl DeviceCache {
         record.cycle = request.site.cycle;
         record.pinned = request.pinned;
         record.spans_devices = request.site.spans_devices;
+        record.oom_warned = oom_warned;
         record.last_used = Some(self.lanes[self.bank_lane(request.identity.bank)].index);
         record.previous = None; record.next = None; record.list = None;
         let native_nodes = record.stats.native_nodes;
@@ -3100,6 +3128,15 @@ impl DeviceCache {
         self.pools.live_nodes = self.pools.live_nodes.saturating_sub(record.nodes);
         self.pools.live_execs = self.pools.live_execs.saturating_sub(1);
         record.pending_capture = false;
+        let warn = self.cool_down(id);
+        if self.measurement_failed { self.unmeasured = self.records.values().any(|r| r.pending_capture); }
+        warn
+    }
+
+    /// Run `id` without a graph for the next misses, as a ghost that keeps the exact key.
+    /// Returns true for its first memory warning.
+    fn cool_down(&mut self, id: u64) -> bool {
+        let record = self.records.get_mut(&id).expect("retained graph identity");
         record.pinned = false;
         record.oom = Some(OomBackoff { remaining: OOM_RETRY_MISSES, level: self.level,
             recovery_generation: self.recovery_generation });
@@ -3111,7 +3148,6 @@ impl DeviceCache {
         self.push(id, ghost);
         self.sync_inventory(id);
         self.trim_ghosts();
-        if self.measurement_failed { self.unmeasured = self.records.values().any(|r| r.pending_capture); }
         warn
     }
 
@@ -4095,7 +4131,7 @@ mod tests {
         let (mut cache, _) = aged_update_fixture(2, false);
         let identity = key(2);
         let id = cache.update_ticket(identity.clone(), site(Preference::Capture), None, false).unwrap();
-        cache.source_capture_failed(id, Some(2));
+        cache.source_capture_failed(id, Some(2), false);
         cache.capture_too_small(id, 2);
         assert!(cache.records[&id].permanently_eager);
         for _ in 0..10 {
@@ -4300,6 +4336,33 @@ mod tests {
         assert_eq!(cache.counters[&Cycle::Decode].evictions, 0);
         let _ = cache.miss(key(1), site(Preference::Capture), None, false);
         assert!(cache.counters[&Cycle::Decode].misses >= 2);
+    }
+
+    /// #894: a donor whose upload finds no memory leaves the key what it learned, and the donor's
+    /// own warning does not count for the key.
+    #[test]
+    fn a_donor_without_memory_for_its_upload_keeps_the_keys_signature_and_warning() {
+        for donor_warned in [false, true] {
+            let (mut cache, donor) = aged_update_fixture(2, false);
+            cache.records.get_mut(&donor).unwrap().oom_warned = donor_warned;
+            for first in [true, false] {
+                let id = update_request(&mut cache, key(2));
+                let exec = 200 + usize::from(first);
+                assert_eq!(cache.finish_update(id, |_| Ok(true), |_| Ok(exec), |_| panic!()), Some(exec));
+                assert_eq!(cache.updated_oom(id), first, "one warning per key");
+                let record = &cache.records[&id];
+                assert_eq!(record.signature.as_deref(), Some(&[3, 7, 11][..]));
+                assert!(record.oom.is_some() && record.oom_warned);
+                if !first { break }
+                // Another cold donor for the same key.
+                (cache.soft.limit, cache.charged) = (1000, 0);
+                let donor = capture(&mut cache, 3, false);
+                cache.records.get_mut(&donor).unwrap().oom_warned = donor_warned;
+                cache.register_native(donor, 102, vec![3, 7, 11]);
+                for _ in 0..2 { cache.begin_lane(0); cache.complete_lane(0); }
+                (cache.soft.limit, cache.charged) = (10, 10);
+            }
+        }
     }
 
     #[test]

@@ -864,6 +864,7 @@ __global__ __launch_bounds__(128) void linear_lossless_bf16_m1_kernel(
 }
 
 cuteafd_status_t status_from_cublas(cublasStatus_t status) {
+  if (status == CUBLAS_STATUS_ALLOC_FAILED) return CUTEAFD_STATUS_ALLOCATION_FAILED;
   return status == CUBLAS_STATUS_SUCCESS ? CUTEAFD_STATUS_OK : CUTEAFD_STATUS_INTERNAL_ERROR;
 }
 
