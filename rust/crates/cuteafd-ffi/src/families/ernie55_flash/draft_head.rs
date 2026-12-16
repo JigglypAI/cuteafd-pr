@@ -49,7 +49,7 @@ impl HeadShard {
 }
 
 pub struct DraftHead<'a> {
-    lib: &'a NativeLibrary,
+    _library: &'a NativeLibrary,
     shard: HeadShard,
     select: Select,
     seed: Seed,
@@ -61,7 +61,7 @@ impl NativeLibrary {
     pub fn ernie_draft_head(&self, shard: HeadShard) -> Result<DraftHead<'_>> {
         // SAFETY: all four C ABIs are defined in native/families/ernie55_flash/cuda/draft_head.cu.
         unsafe {
-            Ok(DraftHead { lib: self, shard,
+            Ok(DraftHead { _library: self, shard,
                 select: *self.lib.get(b"cuteafd_ernie55_draft_select")?,
                 seed: *self.lib.get(b"cuteafd_ernie55_draft_seed")?,
                 advance: *self.lib.get(b"cuteafd_ernie55_draft_advance")?,
@@ -78,7 +78,7 @@ impl DraftHead<'_> {
         check(members, ids, self.shard.ids_for(members), &[(anchors, members * 4)])?;
         // SAFETY: all lanes of the disjoint ID matrix are initialized before subsequent peer reads.
         let status = unsafe { (self.seed)(anchors.ptr, ids.ptr, count, stream) };
-        self.lib.status_to_result("ERNIE proposal seed", status)
+        crate::cuda_status_to_result("ERNIE proposal seed", status)
     }
 
     /// # Safety
@@ -99,7 +99,7 @@ impl DraftHead<'_> {
         // SAFETY: both writable owners are disjoint from all inputs and one another.
         let status = unsafe { (self.select)(logits.ptr, lookup.ptr, w2.ptr, ranges.ptr, ts.ptr, ids.ptr,
             tiles.ptr, choices.ptr, count, pos, s.width() as i32, (s.rank * s.width()) as i32, stream) };
-        self.lib.status_to_result("ERNIE proposal select", status)
+        crate::cuda_status_to_result("ERNIE proposal select", status)
     }
     /// # Safety
     /// On TP2, the peer choices have completed their copy onto the lead device before launch.
@@ -115,7 +115,7 @@ impl DraftHead<'_> {
         // SAFETY: this wave kernel writes only the next column, after reading the preceding one.
         let status = unsafe { (self.advance)(choices.ptr, peer.map_or(std::ptr::null_mut(), |p| p.ptr),
             ids.ptr, count, pos, stream) };
-        self.lib.status_to_result("ERNIE proposal advance", status)
+        crate::cuda_status_to_result("ERNIE proposal advance", status)
     }
     /// # Safety
     /// The lead's pre-normalization head features, lookup, confidence weight, IDs and
@@ -131,7 +131,7 @@ impl DraftHead<'_> {
             (lookup, VOCAB * MARKOV * 2), (weight, (HIDDEN + MARKOV) * 2), (ids, s.ids_for(members))])?;
         // SAFETY: all disjointness and size checks precede this stream-ordered launch.
         let status = unsafe { (self.confidence)(hidden.ptr, lookup.ptr, weight.ptr, ids.ptr, output.ptr, count, pos, stream) };
-        self.lib.status_to_result("ERNIE proposal confidence", status)
+        crate::cuda_status_to_result("ERNIE proposal confidence", status)
     }
 }
 
@@ -157,6 +157,32 @@ mod tests {
             assert!(s.position(7).is_err());
         }
         assert!(HeadShard::new(2,2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_launches_keep_raw_cuda_codes_tagged() -> Result<()> {
+        unsafe extern "C" fn select(_: *mut c_void, _: *mut c_void, _: *mut c_void, _: *mut c_void, _: *mut c_void,
+            _: *mut c_void, _: *mut c_void, _: *mut c_void, _: i32, _: i32, _: i32, _: i32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn seed(_: *mut c_void, _: *mut c_void, _: i32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn advance(_: *mut c_void, _: *mut c_void, _: *mut c_void, _: i32, _: i32,
+            _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn confidence(_: *mut c_void, _: *mut c_void, _: *mut c_void, _: *mut c_void,
+            _: *mut c_void, _: i32, _: i32, _: *mut c_void) -> i32 { 98 }
+        let library = crate::tests::draft_failure_library()?;
+        let head = DraftHead { _library: &library, shard: HeadShard::new(0, 1)?, select, seed, advance, confidence };
+        // Disjoint fake extents: the fake launches never read them.
+        let buffer = |index: usize| Buffer { ptr: (index << 32) as *mut c_void, bytes: 1 << 31, device_id: 0, flags: 0 };
+        let stream = std::ptr::null_mut();
+        // SAFETY: the fake launches ignore every operand.
+        unsafe {
+            crate::tests::assert_raw_cuda_failure(head.seed(buffer(1), buffer(2), 1, stream));
+            crate::tests::assert_raw_cuda_failure(head.select(0, buffer(1), buffer(2), buffer(3), buffer(4), buffer(5),
+                buffer(6), buffer(7), buffer(8), 1, stream));
+            crate::tests::assert_raw_cuda_failure(head.advance(0, buffer(1), None, buffer(2), 1, stream));
+            crate::tests::assert_raw_cuda_failure(head.confidence(0, buffer(1), buffer(2), buffer(3), buffer(4),
+                buffer(5), 1, stream));
+        }
         Ok(())
     }
 }
