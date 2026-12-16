@@ -106,16 +106,17 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
     /// Bind all draft stages on one rank to one serialized EXL3 execution workspace.
     /// Each stage's immutable planes live in its admitted view of the enclosing draft arena.
+    /// `geometry` is the drafter's own: its expert count and top-k may differ from the target's
+    /// (V4.1), while the rows and the expert program are the target's.
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_regions(device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-        package: &Path, rank: usize, ranks: usize, regions: &[String], max_rows: usize,
+        geometry: ExpertGeometry, package: &Path, rank: usize, ranks: usize, regions: &[String], max_rows: usize,
+        selection: RtxSelectionPolicy,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
-        let geometry = catalog.routed_experts().geometry()?;
-        ensure!(geometry == expert_geometry() && matches!(ranks, 1 | 2) && rank < ranks && !regions.is_empty(),
-            "draft EXL3 rank or geometry mismatch");
+        ensure!(catalog.routed_experts().geometry()? == expert_geometry() && matches!(ranks, 1 | 2) && rank < ranks
+            && !regions.is_empty(), "draft EXL3 rank or geometry mismatch");
+        check_draft_geometry(*catalog.routed_experts(), geometry, regions.len())?;
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        // Pin draft waves (`1..=max_rows`) to one static compiled capacity so live
-        // member count never crosses reduction buckets (e.g. m80 -> m256 at 11 -> 12).
-        let selection = RtxSelectionPolicy::FixedCapacity;
         let shard = if ranks == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
         validate_shard_package(package, max_rows, row_policy, selection, geometry,
             u64::from(geometry.intermediate) / ranks as u64, Exl3Prefill::A16)?;
@@ -186,6 +187,16 @@ impl<'a> Exl3Tp2Weights<'a> {
         lane.initialize_lane_with_serial(modules, serial)?;
         Ok(lane)
     }
+}
+
+fn check_draft_geometry(checkpoint: cuteafd_loader_io::RoutedExpertShape, draft: ExpertGeometry,
+    stages: usize) -> Result<()> {
+    let target = checkpoint.geometry()?;
+    ensure!(draft.hidden == target.hidden && draft.intermediate == target.intermediate
+        && draft.activation == target.activation && draft.experts as usize == checkpoint.draft_experts
+        && (1..=target.topk).contains(&draft.topk) && stages <= checkpoint.draft_stages,
+        "draft EXL3 geometry {} over {stages} stages differs from the checkpoint's drafter", draft.key());
+    Ok(())
 }
 
 fn load_layer_pairs<T, W>(
@@ -1093,6 +1104,28 @@ mod tests {
         for geometry in [ExpertGeometry::DEEPSEEK_V41, ExpertGeometry::GLM5_FLASH,
             ExpertGeometry::STEP5, ExpertGeometry::HY4, ExpertGeometry::MUSE_SPARK, ExpertGeometry::QWEN4] {
             assert!(Exl3Tp2::input_format_for(geometry) == Exl3InputFormat::Fp8K32);
+        }
+    }
+
+    #[test]
+    fn draft_geometry_is_the_checkpoints_drafter() {
+        let shape = |g: ExpertGeometry, draft_stages, draft_experts| cuteafd_loader_io::RoutedExpertShape {
+            layers: g.layers as usize, first_layer: 0, experts: g.experts as usize, topk: g.topk as usize,
+            hidden: g.hidden as usize, intermediate: g.intermediate as usize, draft_stages, draft_experts,
+            activation: g.activation };
+        // ERNIE drafts with its target's own expert geometry.
+        let ernie = ExpertGeometry::ERNIE55_FLASH;
+        check_draft_geometry(shape(ernie, 3, ernie.experts as usize), ernie, 3).unwrap();
+        // V4.1 drafts with fewer, narrower-routed experts of the same shape.
+        let target = ExpertGeometry::DEEPSEEK_V41;
+        let checkpoint = shape(target, 3, 128);
+        let draft = ExpertGeometry { experts: 128, topk: 3, layers: 3, ..target };
+        check_draft_geometry(checkpoint, draft, 3).unwrap();
+        assert!(Exl3Tp2::input_format_for(draft) == Exl3InputFormat::Fp8K32);
+        for (wrong, stages) in [(target, 3), (draft, 4), (ExpertGeometry { hidden: 4096, ..draft }, 3),
+            (ExpertGeometry { intermediate: 1152, ..draft }, 3), (ExpertGeometry { topk: 0, ..draft }, 3),
+            (ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..draft }, 3)] {
+            assert!(check_draft_geometry(checkpoint, wrong, stages).is_err(), "{}", wrong.key());
         }
     }
 
