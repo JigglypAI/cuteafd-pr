@@ -1543,6 +1543,88 @@ mod cold_capture_tests {
         Ok(())
     }
 
+    /// #894 on a real GPU: a V4.1 step whose capture finds no GPU memory gives the same output
+    /// without a graph, and is captured once the memory is back. Synthetic weights.
+    #[test]
+    #[ignore = "fills one whole CUDA GPU; requires CUTEAFD_NATIVE_LIB and the card's lock, not under WSL"]
+    fn execute_query_survives_a_gpu_without_memory_for_its_graph() -> Result<()> {
+        use crate::shared::decode_graph::{device, exhaustion::ExhaustedGpu};
+        use crate::shared::memory::device::Device;
+        let path = std::env::var_os("CUTEAFD_NATIVE_LIB").context("CUTEAFD_NATIVE_LIB is not set")?;
+        let library = cuteafd_ffi::test_support::load_sealed_library(std::path::Path::new(&path))?;
+        library.cuda_set_device(0)?;
+        // Otherwise the cache sees that the GPU is full and does not try the capture.
+        device::set_physical_floor(Some("0".into()))?;
+        let bf16 = |count: usize, value: &dyn Fn(usize) -> f32| -> Vec<u8> {
+            (0..count).flat_map(|i| ((value(i).to_bits() >> 16) as u16).to_ne_bytes()).collect()
+        };
+        for layer in [2usize, 20] {
+            let weights = CompressorWeights::fixture(&library, layer)?;
+            let mut filled = Ok(());
+            weights.visit("", &mut |name, buffer| {
+                let values = bf16(buffer.bytes / 2, &|i| if name.contains("norm") { 1.0 } else { ((i * 37 % 61) as f32 - 30.0) / 1024.0 });
+                if filled.is_ok() { filled = library.copy_h2d(buffer, &values); }
+            });
+            filled?;
+            let mut state = CompressorState::new(&library, layer, 4, 8, usize::MAX)?;
+            let chunks = (0..4).map(|slot| Ok(CompressorChunk {
+                lease: state.begin_request(slot, 101 + slot as u64)?, position: 0, tokens: 2,
+            })).collect::<Result<Vec<_>>>()?;
+            let tokens: Vec<u64> = chunks.iter().flat_map(|c| c.position..c.position + u64::from(c.tokens)).collect();
+            let input = bf16(tokens.len() * 5120, &|i| ((i * 29 % 127) as f32 - 63.0) / 64.0);
+            let hidden = DeviceAllocation::new(&library, input.len(), crate::shared::memory::TEST)?;
+            library.copy_h2d(hidden.buffer, &input)?;
+            let query = AttentionQueryOutput::for_test(layer, hidden.buffer, &tokens)?;
+            let mut reference = weights.wave(16, usize::MAX)?;
+            library.copy_h2d(reference.input(), &input)?;
+            // SAFETY: initialized inputs, and every owner outlives its wave's queued work.
+            let expected = unsafe { read_output_bytes(&library, &reference.execute(&state, &chunks)?)? };
+            assert!(expected[0].iter().any(|&byte| byte != 0));
+
+            let attached = || -> Result<CompressorWave<'_, '_>> {
+                let mut wave = weights.wave(16, usize::MAX)?;
+                wave.retained_graphs.attach(&library, 0, 1 << 30, Site { name: "Compressor.894.full", cycle: Cycle::Decode,
+                    preference: Preference::Capture, bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: false })?;
+                Ok(wave)
+            };
+            // Returns whether the wave holds a graph, and how many proposals the step prepared.
+            let run = |wave: &mut CompressorWave<'_, '_>, what: &str| -> Result<(bool, u64)> {
+                let before = reserve_source_snapshot()?;
+                // SAFETY: as above; the query's rows are complete.
+                let output = unsafe { wave.execute_query(&state, &chunks, &query) }.with_context(|| what.to_owned())?;
+                assert_eq!(read_output_bytes(&library, &output)?, expected, "layer {layer}, {what}: output");
+                device::observe_device(&library, 0)?;
+                Ok((wave.selected_graph().is_some(), reserve_source_snapshot()? - before))
+            };
+            let eager = |wave: &CompressorWave<'_, '_>| wave.retained_graphs.device_snapshot_for_test()
+                .map_or(0, |cache| cache.cycles.values().map(|cycle| cycle.eager_runs).sum::<u64>());
+
+            let (mut roomy, mut wave) = (attached()?, attached()?);
+            let (graph, once) = run(&mut roomy, "with free memory")?;
+            assert!(graph, "a GPU with free memory captures this step");
+            run(&mut roomy, "replayed")?;
+
+            let full = ExhaustedGpu::fill(Device { library: &library, id: 0 })?;
+            let before = eager(&wave);
+            let (graph, prepared) = run(&mut wave, "on a full GPU")?;
+            assert!(!graph, "the capture found memory on a full GPU, so this run proves nothing");
+            assert_eq!(eager(&wave), before, "the cache admitted this capture, so the GPU refused it");
+            assert_eq!(prepared, once, "the step runs once, as it does beside a capture that succeeds");
+            assert!(!run(&mut wave, "again on a full GPU")?.0);
+            assert_eq!(eager(&wave), before + 1, "the refused key waits");
+
+            drop(full);
+            let mut steps = 1;
+            while !run(&mut wave, "after the memory came back")?.0 {
+                steps += 1;
+                ensure!(steps <= 300, "the refused key was never captured again");
+            }
+            run(&mut wave, "replayed after the memory came back")?;
+            println!("PASS layer {layer}: refused, ran once without a graph, captured again after {steps} steps");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires V4.1 checkpoint, AOT native library and CUDA GPU"]
     fn first_query_publishes_eager_result_with_admitted_or_denied_capture() -> Result<()> {

@@ -82,6 +82,8 @@ macro_rules! cache_attached_methods {
 mod bank;
 pub mod device;
 pub mod census;
+#[cfg(any(test, feature = "test-support"))]
+pub mod exhaustion;
 pub mod observer;
 pub mod stats;
 mod owner;
