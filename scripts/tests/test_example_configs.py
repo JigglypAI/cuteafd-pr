@@ -835,6 +835,8 @@ KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
 KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
 GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+V41_FLASH_1214_EXL3_MIN = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
+V41_FLASH_1214_EXL3_MAX = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000"
 V9_RETIREMENTS = {
     "kimi-k3-max",
     "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
@@ -851,6 +853,8 @@ V9_RETIRED_CELLS = {
 # Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 POST_V7 = {
     ("deepseek_v41", V41_FLASH_1214),
+    ("deepseek_v41", V41_FLASH_1214_EXL3_MIN),
+    ("deepseek_v41", V41_FLASH_1214_EXL3_MAX),
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
     ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
     ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
@@ -1163,7 +1167,8 @@ def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
     retired_entry = next(entry for entry in published["retired"] if entry["name"] == f"v41-flash-strided-{profile}")
     assert retired_entry["release"] == "v8.0.0"
     assert retired_entry["config"] == f"examples/configs/v41-flash-strided-{profile}.config"
-    v41_row, = [row for row in published["cells"] if row["family"] == "deepseek_v41"]
+    v41_row, = [row for row in published["cells"]
+                if (row["family"], row["checkpoint"]) == ("deepseek_v41", V41_FLASH_1214)]
     assert v41_row["checkpoint"] == V41_FLASH_1214
     assert v41_row["1rtx"]["status"] == v41_row["2rtx"]["status"] == "pending"
     gate = json.loads((ROOT / GATE_KIT).read_text())
@@ -2149,13 +2154,24 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 27
+    assert len(published["cells"]) == 29
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 27 rows, 47 active main cards (official kindlingai Kimi K1.5 is 2x RTX only: 86.4 GiB BF16+K2 core exceeds 1x RTX).
-    assert active_main == 47
+    # 29 rows, 49 active main cards:
+    # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
+    # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
+    assert active_main == 49
+    assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
+        V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
+    ]
+    mia_min, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MIN]
+    assert mia_min["1rtx"]["status"] == "pending" and "31.8GiB" in mia_min["1rtx"]["reason"]
+    assert mia_min["2rtx"]["status"] == "na"
+    mia_max, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MAX]
+    assert mia_max["1rtx"]["status"] == "na"
+    assert mia_max["2rtx"]["status"] == "pending" and "2.53 bpw" in mia_max["2rtx"]["reason"]
     kimi_exlr8, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_EXLR8_K1P5]
     assert kimi_exlr8["1rtx"]["status"] == "na" and kimi_exlr8["2rtx"]["status"] == "pending"
     kimi_mc_k1p5, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_MC_K1P5]
