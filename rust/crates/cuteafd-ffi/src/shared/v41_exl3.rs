@@ -435,7 +435,7 @@ mod info_tests {
 
     /// Every tier pair outside K2..K6 that the exporter or the packager names (`*_BITS`) is one this loader
     /// takes, and the reverse: a new pair there fails here until `CODE_KEY_TIERS` has it (#802). The
-    /// exporter exempts only the t2p5 and Q pairs from its own K2..K6 rule; another exemption fails too.
+    /// exporter exempts only the t2p5, Q, and mul1_k2p5 pairs from its own K2..K6 rule; another exemption fails too.
     #[test]
     fn code_key_tiers_are_the_exporters() {
         let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
@@ -462,7 +462,7 @@ mod info_tests {
         }
         let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
         let compact: String = exporter.split_whitespace().collect();
-        assert_eq!(compact.matches("(not(t2p5orfitq_q)andany(bnotinrange(2,7)forbinbits))").count(), 1,
+        assert_eq!(compact.matches("(not(t2p5orfitq_qormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
             "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
     }
 
