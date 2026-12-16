@@ -2534,8 +2534,12 @@ impl DeviceCache {
     pub(super) fn updated_oom(&mut self, id: u64) -> bool {
         let Some(record) = self.records.get(&id) else { return false };
         let (identity, cycle, spans_devices) = (record.identity.clone(), record.cycle, record.spans_devices);
+        let (signature, oom_warned) = (record.signature.clone(), record.oom_warned);
         self.remove_drained(&[id]);
         self.insert_empty(id, identity, cycle, spans_devices);
+        // Retiring the executable forgot its record, so there was nothing left to carry over.
+        let record = self.records.get_mut(&id).expect("inserted graph identity");
+        (record.signature, record.oom_warned) = (signature, oom_warned);
         self.cool_down(id)
     }
 
@@ -2743,9 +2747,12 @@ impl DeviceCache {
                 return None;
             }
         };
-        if let Some(old) = self.identities.get(&request.identity).copied() {
+        // The warning belongs to the key, not to the donor's executable.
+        let oom_warned = self.identities.get(&request.identity).copied().is_some_and(|old| {
+            let warned = self.records[&old].oom_warned;
             self.forget(old);
-        }
+            warned
+        });
         self.remove_donor_candidate(donor);
         self.unlink(donor);
         let mut native = self.take_native(donor).unwrap();
@@ -2763,6 +2770,7 @@ impl DeviceCache {
         record.cycle = request.site.cycle;
         record.pinned = request.pinned;
         record.spans_devices = request.site.spans_devices;
+        record.oom_warned = oom_warned;
         record.last_used = Some(self.lanes[self.bank_lane(request.identity.bank)].index);
         record.previous = None; record.next = None; record.list = None;
         let native_nodes = record.stats.native_nodes;
@@ -4328,6 +4336,33 @@ mod tests {
         assert_eq!(cache.counters[&Cycle::Decode].evictions, 0);
         let _ = cache.miss(key(1), site(Preference::Capture), None, false);
         assert!(cache.counters[&Cycle::Decode].misses >= 2);
+    }
+
+    /// #894: a donor whose upload finds no memory leaves the key what it learned, and the donor's
+    /// own warning does not count for the key.
+    #[test]
+    fn a_donor_without_memory_for_its_upload_keeps_the_keys_signature_and_warning() {
+        for donor_warned in [false, true] {
+            let (mut cache, donor) = aged_update_fixture(2, false);
+            cache.records.get_mut(&donor).unwrap().oom_warned = donor_warned;
+            for first in [true, false] {
+                let id = update_request(&mut cache, key(2));
+                let exec = 200 + usize::from(first);
+                assert_eq!(cache.finish_update(id, |_| Ok(true), |_| Ok(exec), |_| panic!()), Some(exec));
+                assert_eq!(cache.updated_oom(id), first, "one warning per key");
+                let record = &cache.records[&id];
+                assert_eq!(record.signature.as_deref(), Some(&[3, 7, 11][..]));
+                assert!(record.oom.is_some() && record.oom_warned);
+                if !first { break }
+                // Another cold donor for the same key.
+                (cache.soft.limit, cache.charged) = (1000, 0);
+                let donor = capture(&mut cache, 3, false);
+                cache.records.get_mut(&donor).unwrap().oom_warned = donor_warned;
+                cache.register_native(donor, 102, vec![3, 7, 11]);
+                for _ in 0..2 { cache.begin_lane(0); cache.complete_lane(0); }
+                (cache.soft.limit, cache.charged) = (10, 10);
+            }
+        }
     }
 
     #[test]

@@ -1143,6 +1143,43 @@ mod device_tests {
         Ok(())
     }
 
+    /// When recording and the end both fail, one error decides the result and the cooldown alike.
+    #[test]
+    fn one_error_decides_the_result_and_the_cooldown() -> anyhow::Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let budget = || anyhow::Error::from(cuteafd_core::serving_capacity::CapacityError::GpuBudgetExceeded {
+            device: 0, required: 3, budget: 2, shortfall: 1 });
+        for (case, (recorded, end, refused)) in [
+            // The budget refused memory first, whatever the end says.
+            (budget(), 5, true),
+            (budget(), cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, true),
+            // The recording failed for another reason, so it would fail again without a graph.
+            (anyhow::anyhow!("bad extent"), cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, false),
+        ].into_iter().enumerate() {
+            let mut bank = GraphBank::<u32, u32>::new();
+            bank.attach_device_for_test(-164_470 - case as i32, 100, site())?;
+            let mut ticket = bank.cache_ticket(&1, false, None).expect("a new key captures");
+            fixture.configure_capture(&library, end)?;
+            // SAFETY: the CPU fixture records no device work.
+            let captured = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || Err(recorded)) };
+            fixture.configure_capture(&library, 0)?;
+            drop(ticket);
+            bank.cache_measured(0);
+            if refused {
+                assert!(captured?.is_none(), "case {case}");
+                for _ in 0..256 { assert!(bank.cache_ticket(&1, false, None).is_none(), "case {case}: cooldown"); }
+            } else {
+                let error = captured.expect_err("the recording's error must not be hidden");
+                assert!(!cuteafd_ffi::is_gpu_memory_refusal(&error), "case {case}: {error:#}");
+                let text = format!("{error:#}");
+                assert!(text.contains("bad extent") && text.contains("status 4"), "case {case}: {text}");
+            }
+            assert!(bank.cache_ticket(&1, false, None).is_some(), "case {case}: captured again");
+        }
+        Ok(())
+    }
+
     /// #894: reusing an old executable for the key counts as a capture too. Memory refused while
     /// recording, or by the upload of the re-keyed executable, cools the new key down.
     #[test]

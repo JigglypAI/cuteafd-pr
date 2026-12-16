@@ -168,8 +168,9 @@ pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ff
             }
         }
     };
-    let refused = cuteafd_ffi::is_gpu_memory_refusal(&error);
     let error = match ended { Some(ended) => both_failed(error, ended), None => error };
+    // The ticket asks the same of the same error, so `None` and the cooldown always go together.
+    let refused = cuteafd_ffi::is_gpu_memory_refusal(&error);
     let Err(error) = ticket.capture_result::<()>(Err(error)) else { unreachable!("a failed capture stays failed") };
     if cuteafd_ffi::is_small_graph(&error) { return Ok(None); }
     // A failed end proves nothing about the other stream of a spanning capture.
@@ -183,10 +184,12 @@ pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ff
 }
 
 /// The recording's own error, unless only the failed end carries the native status that callers
-/// classify a device failure by.
+/// classify a device failure by. Refused memory counts only where it struck first: the recording's
+/// refusal is kept, and one at the end must not pass for the reason that the recording failed.
 fn both_failed(recorded: anyhow::Error, ended: anyhow::Error) -> anyhow::Error {
+    use cuteafd_ffi::is_gpu_memory_refusal as refused;
     let native = |error: &anyhow::Error| error.chain().any(|cause| cause.is::<cuteafd_ffi::NativeStatusError>());
-    if native(&ended) && !native(&recorded) { ended.context(format!("recording failed first: {recorded:#}")) }
+    if native(&ended) && !native(&recorded) && !refused(&recorded) && !refused(&ended) { ended.context(format!("recording failed first: {recorded:#}")) }
     else { recorded.context(format!("ending the capture failed too: {ended:#}")) }
 }
 
