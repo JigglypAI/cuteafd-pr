@@ -394,8 +394,8 @@ fn published_exl3_starts_pass_admission() -> Result<()> {
 /// serves from, and lands every rank's experts where the Spark itself expects them.
 fn check_spark_push(snapshot: &std::path::Path, engram: Option<std::path::PathBuf>, root: &std::path::Path) -> Result<()> {
     use crate::shared::memory::push_exl3::RankPlan;
-    let mut args = start_args(V41_EXL3_MIN, snapshot, std::path::Path::new("/unused.so"), false)?;
-    args.engram_snapshot = engram;
+    let args = crate::cli::NativeServeArgs { engram_snapshot: engram,
+        ..start_args(V41_EXL3_MIN, snapshot, std::path::Path::new("/unused.so"), false)? };
     let catalog = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::open_v41_catalog(
         &args.snapshot, args.engram_snapshot.as_deref())?;
     let admission = admission::plan_sparks(&args, &catalog, 0, 2752, false, false)?.context("a Spark admission")?;
