@@ -550,7 +550,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         report.unqualified_work_warnings.push(warning.clone());
     }
     report.engram_placement = Some(planned_engram);
-    if let Some(warning) = admission::unmeasured_exl3_graphs(catalog, ranks, options.decode_graphs) {
+    if let Some(warning) = admission::exl3_graphs_measured_serially(catalog, ranks, options.decode_graphs) {
         notes.push(warning.format());
         report.unqualified_work_warnings.push(warning);
     }

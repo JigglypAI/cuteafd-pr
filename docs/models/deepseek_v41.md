@@ -178,8 +178,8 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 
 ## EXL3 memory
 
-Plans for the two full EXL3 quants, with vision and the dSpark drafter on. Nothing here has run on
-hardware yet.
+Plans for the two full EXL3 quants, with vision and the dSpark drafter on. Both have started on this
+hardware and answered one request at a time; RTX memory was within 0.3 GiB of the plan of each start.
 
 | Config | Device | Capacity | Used without the KV pool | Free | KV pool |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -190,7 +190,10 @@ hardware yet.
 | | RTX 1 | 94.97 GiB | 92.65 GiB | 2.32 GiB | |
 
 - **RTX figures** use the workspaces of the RTX export. The decode graph reserve is still the one
-  measured on the FP8 checkpoint; EXL3 graphs are larger.
+  measured on the FP8 checkpoint: 1,286 MiB on min, 684 and 696 MiB on max. With one request at a
+  time, EXL3 graphs peaked at 936 MiB on min, and at 864 and 878 MiB on max (32K context, larger
+  reserve). On max, the shapes that don't fit run without a graph; decode speed was about the same.
+  Parallel requests are not measured yet.
 - **Spark figures** use the kernel buffers of the measured Spark export and 115.5 GiB of memory,
   about what a freshly booted Spark has available.
 - **max sets `PREFILL_BATCH_TOKENS=2048`** because 2,752 rows are 0.35 GiB short with the drafter on.

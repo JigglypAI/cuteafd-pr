@@ -513,7 +513,7 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
         tracing::info!(checkpoint = %args.snapshot.display(), engram_source = source.label(), "V4.1 Engram tables come from a second checkpoint");
         cuteafd_bench::context::set_resolved("engram-source", &source.label());
     }
-    if let Some(warning) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::unmeasured_exl3_graphs(
+    if let Some(warning) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::exl3_graphs_measured_serially(
         &catalog, args.rtx_gpus as usize, args.decode_graphs) { warning.emit(); }
     Ok(catalog)
 }
