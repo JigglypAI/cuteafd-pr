@@ -4,12 +4,22 @@
 from [Qwen 3.8 Flash Next](qwen4.md), although both use the shared Qwen
 engine and scheduler.
 
-**Status: Planned; private v9 qualification only.** The checkpoint under
-qualification is `Qwen/Qwen4-35B-A3B-FP8`, revision
-`96ea0a8503cae69ab63ba4710bce595e50d2998e`. It has BF16 core weights
-and individual E4M3 FP8 routed expert projections with FP32 128×128 block
-scales; experts execute native W8A8. Only the original core view has
-qualification evidence; compact core views are not a serving commitment.
+Release images serve it through `./run.sh` on one or two RTX, alone or with Sparks that hold the routed
+experts:
+
+- `Qwen/Qwen4-35B-A3B-FP8`, the official release: BF16 core, native FP8 experts (W8A8), DFlash2 drafts by
+  default without Sparks;
+- MUL1-K4, FITQ-K4 and FITQp K2 to K4 multi-core quants with four core views (`original`, `k8-compact`,
+  `k6-compact`, `fp8-compact`). The experts of FITQ and FITQp prefill in INT8 by default.
+
+The other quants below (MCG, MUL1 K2/K3, FITQ K2, K2.5 and K3) need a `./wip.sh` build with their expert
+package; a release image refuses them and names the package.
+
+Every layout that fits in memory and has its programs in the image runs. Where a result is missing, the launch
+prints an `[UNQUALIFIED_WORK]` line that names it; [What has been measured](#what-has-been-measured) has the list.
+
+The FP8 checkpoint is pinned at revision `96ea0a8503cae69ab63ba4710bce595e50d2998e`. It has BF16 core weights
+and individual E4M3 FP8 routed expert projections with FP32 128×128 block scales.
 
 ## Engineering summary
 
@@ -30,7 +40,8 @@ qualification evidence; compact core views are not a serving commitment.
   uncached prefill, which splits the prompt elsewhere. GDN output and state
   are bit-identical to an unsplit prefill only when every split is on a
   multiple of 16 tokens and has more than 64 rows on both sides; a tail of 64
-  rows or fewer differs even after an aligned split (#849). `PREFILL_ROWS`
+  rows or fewer differs even after an aligned split (#849). FITQ's INT8 prefill also
+  depends on the row count ([FITQ INT8 prefill](../options.md#fitq-int8-prefill)). `PREFILL_ROWS`
   moves the splits, so fidelity and A/B cards that are compared must use the
   same value.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
@@ -63,21 +74,43 @@ qualification evidence; compact core views are not a serving commitment.
   and xhigh, with the matching output parser. Bench/probe family metadata
   is distinct from Flash Next.
 
-## Qualification and limits
+## What has been measured
 
-Private bring-up (#267, job #6139) reached Ready, generated output, and
-passed one generated-row fidelity window against the official reference:
-1× RTX PRO 6000, 0 Sparks, all-local FP8 experts, FP8 GQA KV, C1,
-8192-token context, 32768-token pool, 128 prefill rows, one wave,
-MTP/vision/decode graphs off. This is one measured shape, not a release
-card or a general quality or performance claim.
+Three results count for a layout: output fidelity against the BF16 reference, speculative output that equals plain
+decoding token for token (a set of ten prompts), and prefix-cache restores that are byte-identical to the saved state.
+All of it is with FP8 KV unless the table says otherwise. "Sparks" means every routed layer is on the Sparks
+(`RTX_EXPERT_LAYERS=0`).
 
-Phase 2A (#269) is landed: shared prefill-unit execution at one wave,
-coordinator expert-slot accounting, Spark pre-weight rendezvous,
-wave-merge and guarded MTP/media plumbing. Implementation is not
-qualification. In particular, the graph census, additional KV
-formats, multi-wave prefill, MTP, bundled vision, exact prefix restores
-and broader fidelity/benchmark gates remain required before release.
+| Checkpoint | Core view | Fidelity | Drafts equal plain decoding | Prefix cache |
+|---|---|---|---|---|
+| FP8 | original | 1 and 2 RTX; `i4m` and `i4mr` KV on 1 RTX | DFlash2 on 1 and 2 RTX (also `i4mr`), and 1 RTX with 1 or 6 Sparks; native MTP on 1 and 2 RTX, and 1 RTX with 1 to 6 Sparks | 1 and 2 RTX |
+| MUL1-K4, FITQ-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX | 1 RTX; `original` on 2 RTX | 1 RTX; `original` and `k6-compact` on 2 RTX |
+| FITQ-K4 with Sparks | `k6-compact`, `original` | `k6-compact` with exact prefill on 1 RTX with 1, 2 or 4 Sparks; `original` with INT8 prefill on 1 RTX with 2 Sparks | not measured | not measured |
+| FITQp K4 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; with exact prefill also 1 RTX with 1, 2 or 4 Sparks | 1 and 2 RTX | 1 and 2 RTX |
+| FITQp K3 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX | 1 and 2 RTX | 1 and 2 RTX |
+| FITQp K2 | `k6-compact` | 1 RTX (also `k8-compact`); with exact prefill also 1 RTX with 1 Spark | not measured | not measured |
+| MCG-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX; `original` on 1 RTX with 1, 2 or 4 Sparks | 1 RTX; `original` on 2 RTX | 1 RTX; `original` on 2 RTX |
+| FITQ K2, K3, MUL1 K2 | `k6-compact` | 1 and 2 RTX | not measured | 1 and 2 RTX |
+
+Everything else lacks at least one of the three and runs with a warning. That includes image input, the other KV
+formats and every Spark layout not named here.
+
+How a prompt is cut into prefill steps is a separate question, checked on 1 RTX on 2026-12-16. FP8, and FITQp K4 at
+`k6-compact` with `FITQ_PREFILL=exact`, give the same bytes in one step and in several. With INT8 prefill, the
+default, FITQp K4 does not always: a small step rounds differently in the K6 core
+([FITQ INT8 prefill](../options.md#fitq-int8-prefill)), and from there on the rows can differ. On one fidelity text
+(512 scored rows), going from 4096 to 2752 `PREFILL_ROWS` moved the output by a mean KL of 0.0054; INT8 against
+exact prefill is 0.0088 there. Other checkpoints, 2 RTX and Sparks have not been checked.
+
+The cache column compares the restored state, not the reply after it. With FITQp K3 and K4 on 1 RTX, the second turn
+of all four test conversations got a different reply than without a cache, with K4 also under `FITQ_PREFILL=exact`.
+Only 27 to 29 tokens of it were not cached, so they prefilled in a short step. The recurrent layers round
+differently in steps that short ([why](#engineering-summary)), which is the likely reason; how much INT8 prefill
+adds is not known.
+
+Measured is not the same as within the limit: all three K2 quants are over the KL limit for their size. MUL1 K2 and
+FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 on the larger Standard set, against 0.08. The
+README shows quality and speed of the release cards.
 
 **v9 release intent (#327, #719):** 1× RTX and 2× RTX, both with zero Sparks,
 across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k6-compact`
@@ -87,7 +120,7 @@ RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
 `RTX_EXPERT_LAYERS=0`) across all four checkpoints.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
-are WIP qualification recipes. Their first release-smoke cards (dev
+are the release configurations for FP8. Their first release-smoke cards (dev
 `eea95274`, 2026-12-12, #658) are in the README results table: min
 (DFlash2) 462.2 tok/s at C1, 845.7 at C8 and 6947 tok/s 8K prefill
 (KL 0.0196, top-1 95.96%); max (DFlash2) 551.9, 1047 and 7363
@@ -100,9 +133,7 @@ the run by running `cuteafd plan --layout --json` on the sealed
 [1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
 recipe covers the one-time v9 RTX-vs-Spark expert comparison, while
 [1 RTX + 6 Sparks](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config)
-is a separate wide-TP experiment, not a v9 card target. No
-configuration here bypasses the Planned runtime status or the normal
-readiness/placement checks.
+is a separate wide-TP experiment, not a v9 card target.
 
 **External DFlash2 drafter (#551, #788, the default on 1× and 2× RTX with no
 Spark experts for both non-BMS and BMS `i4m`/`i8:i4m`/`i4mr` KV caches):**
@@ -148,9 +179,9 @@ graphs, a speculative step keeps every row count up to eight and only
 multiples of four above, dropping the deepest draft rows, so concurrent
 blocks reuse a bounded set of captured graphs.
 
-## MC quants (#610, in progress)
+## MC quants (#610)
 
-Three multi-core quants of the BF16 original, not yet published:
+Three multi-core quants of the BF16 original:
 `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC`, `-MUL1-K4-MC` and `-FITQ-K4-MC`.
 Routed experts are uniform K4 EXL3 (MCG, MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
@@ -172,14 +203,14 @@ drafter's ring marks on MC quants too, at every served view (#616). `k8-compact`
 whole core keep-list (`lm_head`; GDN `in_proj_qkv`/`in_proj_z`/`out_proj`;
 attention `q`/`k`/`v`/`index_qk`/`o_proj`; shared-expert `gate`/`up`/`down_proj`)
 as K8 or K6 trellis in the experts' codebook. Both views serve on 1 and 2 RTX
-with whole-layer attention (milestone 2, unmeasured): the shared dense trellis
+with whole-layer attention: the shared dense trellis
 programs run the keep-list between the program kit's compact-core stage programs
 (`qwen4moe_gdn_projected_m{64,128,4096}`, `qwen4moe_attn_pack`,
 `qwen4moe_attn_gate`, `qwen4moe_shared_act`, `qwen4moe_shared_gate`), and a kit
 without them refuses the view by name. `FITQ_PREFILL=int8` also runs FITQ core
 projections through their A8 prefill programs. The b|a projection and the
 shared-expert gate stay BF16. Compact views run exact-row decode graphs only and
-no native MTP. `fp8-compact` (#613, unmeasured) reads the original
+no native MTP. `fp8-compact` (#613) reads the original
 view and converts exactly that keep-list at load to row-major E4M3 with FP32
 128x128 block scales (no BF16 copy stays resident); the shared native FP8
 projections (`native_attention_n{N}_k{K}_m{64,4096}`, the F32 head at `m64`,
@@ -215,7 +246,7 @@ and 2 RTX + 4 Sparks (`original`:
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
-DFlash2 drafter is not qualified with Spark experts. 1 RTX + 1 Spark (TP1, width
+DFlash2 drafter has not been measured with EXL3 experts on Sparks. 1 RTX + 1 Spark (TP1, width
 512) matches 1 RTX local 10/10 byte-exact on greedy C1 prompts and identically on
 standard-v2 generated-row fidelity (MCG decode KL 0.017124 / top-1 95.54%,
 prefill KL 0.016732 / top-1 95.95%). Multi-rank TP2/TP4 Spark layouts round each
@@ -280,10 +311,12 @@ packages run on the RTX coordinators (cooperative A16 for decode and prefill) an
 Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode and
 warp-specialized prefill above 128 rows. They have no row-addressed segments. The k23q3 package
 ships the INT8 prefill siblings for every RTX and Spark layout, so `FITQ_PREFILL=int8` (default)
-runs FITQp K2/K3 routed prefill above 128 rows on them, and `FITQ_PREFILL=exact` keeps A16. Int8
+runs FITQp K2/K3 routed prefill above 128 rows on them, and `FITQ_PREFILL=exact` keeps A16
+([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8
 against exact on FITQp K2 and K3 (`k6-compact`, Standard-v2 generated rows, 2,752-row units): KL
 increase at most 0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX +
-1 Spark (#830). Int8 quality on 2 RTX and on 2 or 4 Sparks is not measured. The k23q2 package has no
+1 Spark (#830). On 2 RTX, K3 with int8 has a KL of 0.047 in the quick check; K2 there and both quants on
+2 or 4 Sparks are not measured with int8. The k23q2 package has no
 INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
 qualification). Both need a
 SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales

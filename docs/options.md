@@ -1550,6 +1550,36 @@ when the server has no drafter or its effective draft policy is `off`.
 | `GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS` | `200000` | positive int | Dump call cap. |
 | `GLM5_FLASH_REPLAY_RECORDS` | `auto` | `shared`, `own` | GLM Flash replay records (`auto` selects `shared` on one GPU with an automatic pool and admitted Spark experts, else `own`). |
 
+### FITQ INT8 prefill
+
+With `FITQ_PREFILL=int8`, the default, FITQ and FITQp checkpoints (GLM Flash and Qwen4 MoE) prefill with INT8
+activations in two places. Both depend on how many rows a prefill step has, so INT8 prefill is not bit-stable across
+step sizes:
+
+- The routed experts run INT8 in steps of more than 128 rows and exact A16 arithmetic in shorter ones.
+- The dense core of the `k8-compact` and `k6-compact` views runs INT8 in every prefill step. A step too small to
+  fill the GPU adds up the same products in another order, which changes the last bits.
+
+Decode and verify are always exact, so drafts on or off never change a reply. How a prompt is cut into steps can:
+
+- **Short prompts that arrive together** are packed into one larger step. The reply to a short prompt can therefore
+  differ slightly depending on what else arrives at the same moment.
+- **After a prefix-cache hit** only the rest of the prompt prefills, often in a short step. The restored state is
+  byte-identical, but the logits after it can differ from those of a fresh prefill of the whole prompt.
+- **Prompt length and `PREFILL_ROWS`** decide where a long prompt is cut and how small its last step is. Compare
+  fidelity cards only at the same `PREFILL_ROWS`.
+
+The effect is small. With FITQp K4 at `k6-compact` on 1 RTX, going from 4096 to 2752 `PREFILL_ROWS` moved the output
+by a mean KL of 0.0054 on one fidelity text (512 scored rows), against 0.0088 between INT8 and exact prefill. GLM
+Flash runs the same INT8 core programs at `k8-compact` and `k6-compact`; for it this is read from the code, not
+measured.
+
+`FITQ_PREFILL=exact` removes both dependences, at lower prefill speed. `PREFILL_PACKING=exact` avoids the first
+case, because it keeps a short prompt out of a larger step: with FITQp K4 on 1 RTX, four prompts sent together then
+all got the same 64 tokens as alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don't have
+these two dependences. On Qwen4 MoE the recurrent layers have a switch of their own at 64 rows, with every
+checkpoint and setting, so a reply after a cache hit can still differ there ([Qwen4 MoE](models/qwen4_moe.md)).
+
 ## Media
 
 | Key | Default | Values | Notes |
