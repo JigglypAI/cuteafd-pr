@@ -1,6 +1,6 @@
 //! What has been measured on hardware for Qwen4 MoE. Every feasible cell runs; one without a
 //! result warns and names it. A new result is a new value or row here.
-use cuteafd_core::unqualified_work::{unmeasured, MeasuredCells, Measurement, UnqualifiedWorkWarning};
+use cuteafd_core::unqualified_work::{checkpoint_label, unmeasured, MeasuredCells, Measurement, UnqualifiedWorkWarning};
 use cuteafd_core::GqaRowServingLayout;
 use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::fitq_prefill};
 
@@ -81,21 +81,8 @@ pub struct ServingCell<'a> {
 }
 
 impl ServingCell<'_> {
-    /// `fp8`, or the experts' codebook and bits. `fitqp` is FITQ package format 2.
-    fn checkpoint(&self) -> String {
-        let quant = &self.config["quantization_config"];
-        if quant["quant_method"] != "exl3" {
-            return "fp8".into();
-        }
-        let codebook = match quant["codebook"].as_str().unwrap_or("mcg") {
-            "fitq" if quant["fitq_format"] == 2 => "fitqp",
-            codebook => codebook,
-        };
-        format!("{codebook}-k{}", quant["bits"])
-    }
-
     fn settings(&self) -> Vec<(&'static str, String)> {
-        let checkpoint = self.checkpoint();
+        let checkpoint = checkpoint_label(&self.config["quantization_config"]);
         let fitq = checkpoint.starts_with("fitq");
         let mut settings = vec![(CHECKPOINT, checkpoint), (CORE, self.core.name().into()),
             (LAYOUT, format!("{}xRTX+{}xSpark", self.rtx, self.sparks)),
@@ -153,6 +140,18 @@ mod tests {
         let (fitq, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
         assert!(areas(&fitq, CoreView::Original, (1, 0), "dflash2").is_empty());
         assert_eq!(areas(&fitqp, CoreView::Original, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
+    }
+
+    #[test]
+    fn a_config_that_names_no_measured_checkpoint_warns() {
+        let areas = |config: Value| areas(&config, CoreView::Original, (1, 0), "dflash2");
+        let mut k4 = exl3("mul1", 4, None);
+        k4["quantization_config"]["bits"] = json!(4.0);
+        assert!(areas(k4.clone()).is_empty());
+        k4["quantization_config"].as_object_mut().unwrap().remove("bits");
+        for config in [k4, json!({}), json!({"quantization_config": {"quant_method": "modelopt"}})] {
+            assert_eq!(areas(config.clone()), ["fidelity", "prefix_cache", "lossless_speculation"], "{config}");
+        }
     }
 
     /// A misspelled key or value would silently never match.

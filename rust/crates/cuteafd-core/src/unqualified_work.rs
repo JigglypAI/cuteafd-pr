@@ -114,6 +114,24 @@ impl MeasuredCells {
     }
 }
 
+/// The name a measured row uses for a checkpoint, from its `quantization_config`: the method, or
+/// for EXL3 the routed experts' codebook and bits (`fitqp` is FITQ format 2). A missing method or
+/// bit count reads `unknown`, which no row names, so the cell warns.
+pub fn checkpoint_label(quant: &serde_json::Value) -> String {
+    match quant["quant_method"].as_str() {
+        Some("exl3") => {
+            let codebook = match quant["codebook"].as_str().unwrap_or("mcg") {
+                "fitq" if quant["fitq_format"] == 2 => "fitqp",
+                codebook => codebook,
+            };
+            // As a number: 4 and 4.0 both name k4.
+            quant["bits"].as_f64().map_or_else(|| format!("{codebook}-unknown"), |bits| format!("{codebook}-k{bits}"))
+        }
+        Some(method) => method.into(),
+        None => "unknown".into(),
+    }
+}
+
 /// One warning for each of `wanted` that no row of `measured` covers. It never refuses:
 /// the cell runs, and the warning says which result is missing.
 pub fn unmeasured(
@@ -243,6 +261,25 @@ mod tests {
         assert_eq!(captured[1].fields, captured[0].fields);
         assert_eq!(captured[1].target, UNQUALIFIED_WORK_TARGET);
         assert_eq!(captured[1].level, Some(Level::WARN));
+    }
+
+    #[test]
+    fn a_checkpoint_is_named_by_what_its_config_states() {
+        use serde_json::json;
+        for (quant, label) in [
+            (json!({"quant_method": "fp8"}), "fp8"),
+            (json!({"quant_method": "mxfp4"}), "mxfp4"),
+            (json!({"quant_method": "modelopt"}), "modelopt"),
+            (json!({}), "unknown"),
+            (serde_json::Value::Null, "unknown"),
+            (json!({"quant_method": "exl3", "bits": 4}), "mcg-k4"),
+            (json!({"quant_method": "exl3", "codebook": "mul1", "bits": 4.0}), "mul1-k4"),
+            (json!({"quant_method": "exl3", "codebook": "fitq", "bits": 2.5}), "fitq-k2.5"),
+            (json!({"quant_method": "exl3", "codebook": "fitq", "fitq_format": 2, "bits": 3}), "fitqp-k3"),
+            (json!({"quant_method": "exl3", "codebook": "mul1"}), "mul1-unknown"),
+        ] {
+            assert_eq!(checkpoint_label(&quant), label, "{quant}");
+        }
     }
 
     #[test]
