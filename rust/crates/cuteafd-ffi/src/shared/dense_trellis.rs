@@ -2474,7 +2474,7 @@ fn validate_a8_manifest(input: Option<&ProgramSpec>, spec: &ProgramSpec, policy:
         || geom["input_dtype"].as_str() != Some("bf16")
         || geom["codebook"].as_str() != Some(policy.codebook.as_str())
         // Quantized rows are rotated already, so only a program that rotates states a width.
-        || (input.is_none() && program_rotation(geom) != Some(policy.rotation))
+        || if input.is_some() { geom.get("rotation").is_some() } else { program_rotation(geom) != Some(policy.rotation) }
         || geom["max_rows"].as_u64() != Some(rows as u64)
         || geom["exact_row_cap"].as_u64() != Some(rows as u64)
         || [("abi_version", 1), ("input_features", policy.input), ("output_features", policy.output),
@@ -3023,6 +3023,12 @@ impl<'a> DenseTrellisDispatch<'a> {
         else {
             disjoint(&[b.rotated, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator])?;
             buffers("rotated rows", &[("rotated", b.rotated, rows*self.policy.input*2)])?;
+        }
+        if let InputStep::RotateAndMix(mixed) = step {
+            // The routed experts read the mix after this projection: the core must not write it, nor the mix its operands.
+            let core = if fused { vec![b.payload, b.svh, b.fused, output] }
+                else { vec![b.pointer_table, b.payload, b.partial, b.accumulator, b.svh, output] };
+            for operand in core { disjoint(&[mixed, operand])?; }
         }
         self.input_step(rows, b, step, step_header, stream)?;
         if fused { return self.native.fused_rotated(rows, b, output, step_header, stream); }
@@ -4856,6 +4862,10 @@ mod a8_tests {
             let bad = manifest(policy.clone(), programs);
             assert!(if index == 3 { mixing(&bad).is_err() } else { a8(&bad).is_err() }, "{index} {path}");
         }
+        // The core reads rotated rows, so it states no width of its own, not even the policy's.
+        let mut stray = programs.clone();
+        stray[1]["geometry"]["rotation"] = json!(4096);
+        assert!(a8(&manifest(policy.clone(), stray)).is_err());
         // Both belong to a wide rotation, and the shared input to an A8 core.
         for (key, value) in [("rotation", json!(128)), ("a8_program", json!(null))] {
             let mut policy = policy.clone();

@@ -979,6 +979,16 @@ mod tests {
                 assert_eq!(mixing[1..], got[1..], "{label} {rows} rows");
                 assert_eq!([0, 1, 2, 4].map(|i| mixing[0].1[i]), [0, 1, 2, 3].map(|i| got[0].1[i]), "{label} {rows} rows");
                 assert_eq!(mixing[0].1[3], mixed.buffer.ptr as usize, "{label} {rows} rows");
+                // Nothing launches where the first matrix's core would write over the mix, or the mix over its weights.
+                let scratch = w.core.as_ref().unwrap().scratch.projection.as_ref().unwrap();
+                let written: &[&str] = if bits == 8 { &["fused"] } else { &["partial", "accumulator"] };
+                let rows_in = |buffer: Buffer| Buffer { bytes: rows * K * 2, ..buffer };
+                for taken in written.iter().map(|name| scratch.buffers[name]).chain([outputs[0].buffer, layer0.core[qkv[0]].payload.buffer]) {
+                    fixture.record_program_launches(&library)?;
+                    let refused = engine.core_linears(0, &w, layer0, &matrices[..1], input.buffer, rows, 0, "m64", Some(rows_in(taken)));
+                    assert!(format!("{:#}", refused.unwrap_err()).contains("overlapping buffers"), "{label} {rows} rows");
+                    assert!(launches()?.is_empty(), "{label} {rows} rows");
+                }
             }
             if bits == 8 {
                 // The live twins cover the decode bucket and launch as the exact programs do, each with the step header.
