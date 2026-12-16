@@ -1895,8 +1895,7 @@ impl V41Tp2ExpertReducer<'_> {
             "TP2 reduction buffers have incompatible device or extent");
         let status = unsafe { (self.reduce)(rank0.ptr.cast(), rank1.ptr.cast(), output.ptr.cast(),
             rows, u32::from(token_sums), stream) };
-        ensure!(status == 0, "TP2 expert reduction failed with CUDA status {status}");
-        Ok(())
+        self._library.status_to_result("TP2 expert reduction", status)
     }
 }
 
@@ -1934,8 +1933,7 @@ impl V41LocalExpertReducer<'_> {
     pub unsafe fn finish(&self, routed: *const f32, shared: *const u16,
         output: *mut u16, rows: u32, token_sums: bool, stream: *mut c_void) -> Result<()> {
         let status = unsafe { (self.finish)(routed, shared, output, rows, u32::from(token_sums), stream) };
-        ensure!(status == 0, "local expert reduction failed with CUDA status {status}");
-        Ok(())
+        self._library.status_to_result("local expert reduction", status)
     }
 }
 
@@ -1967,6 +1965,24 @@ mod draft_failure_tests {
             crate::tests::assert_draft_native_failure(reducer.launch([b.ptr.cast(); 4], b.ptr.cast(),
                 b.ptr.cast(), 1, 4, 6, std::ptr::null_mut()));
             crate::tests::assert_draft_native_failure(quantizer.launch(b, b, 1, std::ptr::null_mut()));
+        }
+        // The EXL3 drafter's token-sum reducers, on one card and over a pair.
+        unsafe extern "C" fn finish(_: *const f32, _: *const u16, _: *mut u16, _: u32, _: u32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn pair(_: *const f32, _: *const f32, _: *mut u16, _: u32, _: u32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn add(_: *const u16, _: *const u16, _: *mut u16, _: usize, _: *mut c_void) -> i32 { 98 }
+        let local = V41LocalExpertReducer { _library: &library, finish, finish_bf16_routes: None };
+        let tp2 = V41Tp2ExpertReducer { _library: &library, reduce: pair, reduce_bf16_routes: None,
+            sum_routes: None, sum_routes_geometry: None };
+        let mut shared = library.bf16_add()?;
+        shared.with_launch_for_test(add);
+        let (sums, out) = (CuteafdDeviceBuffer { bytes: 20480, ..b },
+            CuteafdDeviceBuffer { ptr: 0x40000usize as *mut c_void, ..b });
+        // SAFETY: as above.
+        unsafe {
+            crate::tests::assert_draft_native_failure(local.finish(b.ptr.cast(), b.ptr.cast(), b.ptr.cast(), 1, true,
+                std::ptr::null_mut()));
+            crate::tests::assert_draft_native_failure(tp2.reduce(sums, sums, b, 1, true, std::ptr::null_mut()));
+            crate::tests::assert_draft_native_failure(shared.launch(b, b, out, 5120, std::ptr::null_mut()));
         }
         Ok(())
     }

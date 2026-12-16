@@ -55,8 +55,7 @@ impl V41Exl3Wire<'_> {
         ensure!((1..=4096).contains(&rows) && input.device_id == output.device_id, "invalid EXL3 wire extent/device");
         let status = (self.decode)(self.context.as_ptr(), input.ptr.cast(), input.bytes as u64,
             output.ptr.cast(), output.bytes as u64, rows as u32, stream);
-        ensure!(status == 0, "EXL3 wire decoding failed: {status}");
-        Ok(())
+        self._library.status_to_result("EXL3 wire decoding", status)
     }
 }
 impl Drop for V41Exl3Wire<'_> {
