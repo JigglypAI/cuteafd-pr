@@ -245,14 +245,16 @@ fn routed_fitq_q(checkpoint: &Checkpoint) -> Result<Option<usize>, ConfigError> 
     Ok(values.into_iter().next())
 }
 
-/// Whether a target routed-expert trellis header has FITQ t2p5's 40-int16 tile. Only a `.fitq`
-/// module takes that width (any other marker refuses it at operand detection). The native MTP
-/// layer's experts (`mtp.*`) are a draft stage the expert catalog leaves out of the decoder
-/// tiers, so they never select the package either (review #2590).
+/// Whether a target routed-expert trellis header has FITQ t2p5's 40-int16 tile and `.fitq`
+/// marker (half-rate MUL1 K=2.5 also uses 40-int16 tiles, so the codebook marker must match).
+/// The native MTP layer's experts (`mtp.*`) are a draft stage the expert catalog leaves out of
+/// the decoder tiers, so they never select the package either (review #2590).
 fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> bool {
     use cuteafd_loader_io::{formats::exl3_storage::trellis_width, formats::exl3_storage::FITQ_T2P5};
     checkpoint.tensors.iter().any(|tensor| tensor.meta.name.strip_suffix(".trellis")
-        .is_some_and(|stem| !stem.starts_with("mtp.") && cuteafd_loader_io::formats::exl3_contract::routed(stem))
+        .is_some_and(|stem| !stem.starts_with("mtp.")
+            && cuteafd_loader_io::formats::exl3_contract::routed(stem)
+            && checkpoint.contains_tensor(&format!("{stem}.fitq")))
         && tensor.meta.shape.last() == Some(&trellis_width(FITQ_T2P5)))
 }
 

@@ -26,7 +26,7 @@ pub struct CoreProjection {
 }
 
 impl CoreProjection {
-    /// Bits per weight (4, 6 or 8), as the views and program manifests state it.
+    /// Bits per weight (3, 4, 5, 6 or 8), as the views and program manifests state it.
     pub fn width(&self) -> usize { core_width(self.bits) }
 
     /// Payload and vectors only; the four-byte codebook marker stays on host.
@@ -76,7 +76,7 @@ pub struct CoreWeightLayout {
     pub rotation: usize,
 }
 impl CoreWeightLayout {
-    /// Bits per weight (4, 6 or 8): [`CoreProjection::width`].
+    /// Bits per weight (3, 4, 5, 6 or 8): [`CoreProjection::width`].
     pub fn width(&self) -> usize { core_width(self.bits) }
 
     /// Bytes of the `trellis` owner: the native tiles, then a FITQ shard's
@@ -130,8 +130,12 @@ impl CoreWeightLayout {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>(n/ranks,k),
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>(n,k/ranks),
         };
-        ensure!(matches!(projection.width(),4 | 6 | 8) && n>0 && k>0 && n%128==0 && k%128==0,
-            "dense trellis K4/K6/K8 local H128 geometry");
+        ensure!(
+            matches!(projection.width(), 3 | 4 | 5 | 6 | 8)
+                && cuteafd_loader_io::formats::exl3_storage::trellis_width(projection.bits) % 16 == 0
+                && n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0,
+            "dense trellis K3/K4/K5/K6/K8 local H128 geometry"
+        );
         ensure!(projection.rotation == 128 || k == projection.shape[1],
             "{}: an input split would cut its {}-wide rotation blocks", projection.stem, projection.rotation);
         let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.width())).map(|v|v/8)
@@ -318,8 +322,8 @@ impl CoreContract {
 
 /// Dense core rates are independent of the routed-expert kernel inventory.
 pub fn validate_core_width(stem: &str, bits: usize) -> Result<()> {
-    ensure!(matches!(bits, 4 | 6 | 8),
-        "{stem}: unsupported dense core width K{bits}; add dense_trellis_k6 trellis_linear K{bits} program in python/tools/aot/export_b12x_dense_trellis_k6_aot.py (supported: K4/K6/K8)");
+    ensure!(matches!(bits, 3 | 4 | 5 | 6 | 8),
+        "{stem}: unsupported dense core width K{bits}; add dense_trellis_k6 trellis_linear K{bits} program in python/tools/aot/export_b12x_dense_trellis_k6_aot.py (supported: K3/K4/K5/K6/K8)");
     Ok(())
 }
 
@@ -374,6 +378,11 @@ pub fn read_projections(
             exl3_module(&stem, &suffixes, |suffix| members.get(suffix).map(|t| &t.meta))?)]);
         if let Some(metadata) = &checkpoint.quantize_config { adopt_declared_codes(&mut module, metadata)?; }
         let module = module.remove(&stem).expect("the one module");
+        ensure!(
+            cuteafd_loader_io::formats::exl3_storage::trellis_width(module.bits) % 16 == 0,
+            "{stem}: unsupported fractional dense core width K{}",
+            bits_tag(module.bits)
+        );
         let width = core_width(module.bits);
         contract.validate_width(&stem, width)?;
         if contract.view_varying {
@@ -485,8 +494,8 @@ mod tests {
 
     #[test]
     fn header_widths_have_exact_residency_and_actionable_rejection() -> Result<()> {
-        for bits in 1..=8 {
-            if matches!(bits, 4 | 6 | 8) {
+        for bits in 1..=9 {
+            if matches!(bits, 3 | 4 | 5 | 6 | 8) {
                 validate_core_width("model.projection", bits)?;
                 let mut p = projection(256, 512, CoreSplit::Output);
                 p.bits = bits;
@@ -538,12 +547,18 @@ mod tests {
         }
         assert!(CoreWeightLayout::new(&p, TrellisSide::Output, 0, 2).is_err());
         let mut p = projection(128, 128, CoreSplit::Whole);
-        for bits in [1, 2, 3, 5, 7] {
+        for bits in [0, 1, 2, 7, 9, 25] {
             p.bits = bits;
-            assert!(CoreWeightLayout::new(&p, TrellisSide::Output, 0, 1).is_err());
+            assert!(CoreWeightLayout::new(&p, TrellisSide::Output, 0, 1).is_err(), "bits={bits}");
         }
-        p.bits = 4;
-        assert_eq!(CoreWeightLayout::new(&p, TrellisSide::Output, 0, 1)?.bytes, 128 * 128 * 4 / 8 + 256 * 2);
+        for bits in [3, 4, 5, 6, 8] {
+            p.bits = bits;
+            assert_eq!(
+                CoreWeightLayout::new(&p, TrellisSide::Output, 0, 1)?.bytes,
+                128 * 128 * bits / 8 + 256 * 2,
+                "bits={bits}"
+            );
+        }
         p.bits = 6;
         p.stored_outputs = usize::MAX & !127;
         assert!(CoreWeightLayout::new(&p, TrellisSide::Output, 0, 1).unwrap_err().to_string().contains("overflow"));

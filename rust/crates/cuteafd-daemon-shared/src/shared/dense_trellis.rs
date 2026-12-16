@@ -22,7 +22,7 @@ pub struct CoreWeightLayout {
     pub rotation: usize,
 }
 impl CoreWeightLayout {
-    /// Bits per weight (4, 6 or 8) of the width key `bits`.
+    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`.
     pub fn width(&self) -> usize { core_width(self.bits) }
     pub fn from_shared(layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout) -> Self {
         Self { stem: layout.stem, side: layout.side, rank: layout.rank, ranks: layout.ranks,
@@ -276,7 +276,7 @@ pub struct CoreWeights<'a> {
     pub rotation:usize,
 }
 impl CoreWeights<'_> {
-    /// Bits per weight (4, 6 or 8) of the width key `bits`, as program policies state it.
+    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`, as program policies state it.
     pub fn width(&self) -> usize { core_width(self.bits) }
 }
 

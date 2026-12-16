@@ -468,7 +468,7 @@ impl V41Exl3Manifest {
             cuteafd_core::ErgoSparkExl3Mode::Rank
         };
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
-            intermediate: self.experts.intermediate, experts, tiers: self.decoder_tiers.clone(),
+            intermediate: self.experts.intermediate, experts, tiers: self.tiers_for(draft).to_vec(),
             compact_layer: (ling_slice.is_none() && balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
             ling_slice, balanced, wide_input, ergo_spark_mode: effective_mode, projections })
     }
@@ -518,7 +518,7 @@ impl V41Exl3Manifest {
             "compact EXL3 residency does not carry FITQ row scales (TP{world} splits {} H128 units unevenly); \
              FITQ routed experts need an even partition", self.experts.intermediate / 128);
         ensure!(
-            matches!(self.decoder_tiers.len(), 1 | 2),
+            matches!(plan.tiers.len(), 1 | 2),
             "compact EXL3 requires a qualified 1- or 2-tier export"
         );
         let V41Exl3Layer::Backbone(index) = layer else {
@@ -647,9 +647,16 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits) || p.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5
-                        || cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits),
-                    "EXL3 projection tier outside K2..K6, FITQ t2p5 and the FITQ Q codes"
+                    (2..=6).contains(&p.bits)
+                        || (p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
+                            && matches!(
+                                p.codebook,
+                                cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
+                                    | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                            ))
+                        || (cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits)
+                            && p.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq),
+                    "EXL3 projection tier outside K2..K6, MUL1 K2.5, FITQ t2p5 and the FITQ Q codes"
                 );
                 row.push(p);
             }
@@ -672,6 +679,7 @@ impl V41Exl3Manifest {
         let is_ergo = shape.geometry()?.family() == Some("ergo");
         let ergo_unit_major = is_ergo && !ergo_spark_grouped;
         let ling_slice = self.ling_slice(layer, world, rank)?;
+        let layer_tiers = self.tiers_for(draft);
         let tiers = if ling_slice.is_some() {
             // Ling binds K4-only class banks. The K45 export accepts a zero
             // K5 extent, so its descriptor and rotation stride is just E.
@@ -681,16 +689,16 @@ impl V41Exl3Manifest {
                 && projections.iter().flatten().all(|projection| projection.bits == 4),
                 "Ergo EXL3 residency requires all expert projections K4 MUL1");
             if ergo_spark_grouped {
-                ensure!(self.decoder_tiers == [4, 5],
+                ensure!(layer_tiers == [4, 5],
                     "Ergo Spark grouped EXL3 requires [4, 5] two-decoder metadata tiers, got {:?}",
-                    self.decoder_tiers);
-                self.decoder_tiers.clone()
+                    layer_tiers);
+                layer_tiers.to_vec()
             } else {
                 vec![4]
             }
         } else {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
-            self.decoder_tiers.clone()
+            layer_tiers.to_vec()
         };
         let partition = if let Some(slice) = ling_slice { slice.range() }
             else { projections[0][0].intermediate_partition(world, rank)? };
@@ -1135,6 +1143,7 @@ pub(super) mod tests {
             codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
             // FITQ-only widths (t2p5) form no MCG family; `fitq_fixture` resolves its own.
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap_or_default(),
+            draft_decoder_tiers: None,
             projections,
             storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,

@@ -180,7 +180,362 @@ fn target_bpw(v: &Value, values: &mut Vec<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Parameter-weighted routed-backbone bpw from `tensor_storage` (streaming, no full DOM) or
+/// safetensors headers, cross-checking the checkpoint's declared rate.
+fn exl3_routed_bpw(snapshot: &Path, config: &Value, declared: f64) -> Result<(f64, String)> {
+    let text_config = config.get("text_config").unwrap_or(config);
+    let backbone_layers = text_config
+        .get("num_hidden_layers")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::Invalid("EXL3 num_hidden_layers missing".into()))?;
+
+    for file in ["quantization_config.json", "quantize_config.json"] {
+        let path = snapshot.join(file);
+        if path.is_file() {
+            if let Some(bpw) =
+                exl3_routed_bpw_from_storage_map(&path, file, backbone_layers, declared)?
+            {
+                return Ok((
+                    bpw,
+                    format!("{file}: tensor_storage routed backbone experts"),
+                ));
+            }
+        }
+    }
+
+    let bpw = exl3_routed_bpw_from_headers(snapshot, backbone_layers)?;
+    Ok((bpw, "safetensors headers: routed backbone experts".into()))
+}
+
+fn exl3_routed_bpw_from_storage_map(
+    path: &Path,
+    file: &str,
+    backbone_layers: usize,
+    declared: f64,
+) -> Result<Option<f64>> {
+    use cuteafd_loader_io::formats::{
+        exl3_contract::{mtp, routed},
+        exl3_storage::declared_exl3_rate,
+    };
+    use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+    #[derive(Deserialize)]
+    struct StoredTensorShape {
+        shape: Vec<usize>,
+    }
+    #[derive(Deserialize)]
+    struct RoutedEntry {
+        #[serde(default)]
+        quant_format: Option<Value>,
+        #[serde(default)]
+        bits_per_weight: Option<Value>,
+        #[serde(default)]
+        stored_tensors: Option<std::collections::HashMap<String, StoredTensorShape>>,
+    }
+    struct StorageStats {
+        total_tiles: u128,
+        total_width_tiles: u128,
+    }
+    struct StorageSeed {
+        file: String,
+        backbone_layers: usize,
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for StorageSeed {
+        type Value = StorageStats;
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            struct StorageVisitor {
+                file: String,
+                backbone_layers: usize,
+            }
+            impl<'de> Visitor<'de> for StorageVisitor {
+                type Value = StorageStats;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("EXL3 tensor_storage object")
+                }
+                fn visit_map<M: MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<StorageStats, M::Error> {
+                    let mut total_tiles = 0u128;
+                    let mut total_width_tiles = 0u128;
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(name) = map.next_key::<String>()? {
+                        if !routed(&name) || mtp(&name, self.backbone_layers) {
+                            let _: IgnoredAny = map.next_value()?;
+                            continue;
+                        }
+                        if !seen.insert(name.clone()) {
+                            return Err(M::Error::custom(format!(
+                                "{}: duplicate tensor_storage module {name}",
+                                self.file
+                            )));
+                        }
+                        let entry: RoutedEntry = map.next_value()?;
+                        if let Some(format) = &entry.quant_format {
+                            if format != "exl3" {
+                                return Err(M::Error::custom(format!(
+                                    "{}: {name} quant_format {format} (expected exl3)",
+                                    self.file
+                                )));
+                            }
+                        }
+                        let trellis_name = format!("{name}.trellis");
+                        let trellis = entry
+                            .stored_tensors
+                            .as_ref()
+                            .and_then(|tensors| tensors.get(&trellis_name));
+                        let Some(trellis) = trellis else {
+                            if entry.quant_format.is_some() {
+                                return Err(M::Error::custom(format!(
+                                    "{}: {name} missing {trellis_name}",
+                                    self.file
+                                )));
+                            }
+                            continue;
+                        };
+                        let [k16, n16, w] = trellis.shape.as_slice() else {
+                            return Err(M::Error::custom(format!(
+                                "{}: {trellis_name} invalid trellis shape {:?}",
+                                self.file, trellis.shape
+                            )));
+                        };
+                        if *k16 == 0 || *n16 == 0 || !(16..=128).contains(w) || *w % 8 != 0 {
+                            return Err(M::Error::custom(format!(
+                                "{}: {trellis_name} unsupported trellis shape {:?}",
+                                self.file, trellis.shape
+                            )));
+                        }
+                        let expected_bpw = (*w as f64) / 16.0;
+                        if entry
+                            .bits_per_weight
+                            .as_ref()
+                            .and_then(Value::as_f64)
+                            != Some(expected_bpw)
+                        {
+                            return Err(M::Error::custom(format!(
+                                "{}: {name} bits_per_weight {} disagrees with trellis width {w}",
+                                self.file,
+                                entry.bits_per_weight.as_ref().unwrap_or(&Value::Null)
+                            )));
+                        }
+                        let tiles = (*k16 as u128)
+                            .checked_mul(*n16 as u128)
+                            .ok_or_else(|| M::Error::custom("EXL3 parameter count overflow"))?;
+                        total_tiles = total_tiles
+                            .checked_add(tiles)
+                            .ok_or_else(|| M::Error::custom("EXL3 tile sum overflow"))?;
+                        total_width_tiles = total_width_tiles
+                            .checked_add(
+                                tiles
+                                    .checked_mul(*w as u128)
+                                    .ok_or_else(|| M::Error::custom("EXL3 weighted tile overflow"))?,
+                            )
+                            .ok_or_else(|| M::Error::custom("EXL3 weighted tile sum overflow"))?;
+                    }
+                    Ok(StorageStats {
+                        total_tiles,
+                        total_width_tiles,
+                    })
+                }
+            }
+            de.deserialize_map(StorageVisitor {
+                file: self.file,
+                backbone_layers: self.backbone_layers,
+            })
+        }
+    }
+    struct TopLevel {
+        rate_fields: serde_json::Map<String, Value>,
+        stats: Option<StorageStats>,
+    }
+    struct TopVisitor {
+        file: String,
+        backbone_layers: usize,
+    }
+    impl<'de> Visitor<'de> for TopVisitor {
+        type Value = TopLevel;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("EXL3 quantization metadata object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<TopLevel, M::Error> {
+            let mut rate_fields = serde_json::Map::new();
+            let mut stats = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "bits" | "avg_bits" => {
+                        let value: Value = map.next_value()?;
+                        if rate_fields.insert(key.clone(), value).is_some() {
+                            return Err(M::Error::custom(format!(
+                                "{}: duplicate key {key}",
+                                self.file
+                            )));
+                        }
+                    }
+                    "tensor_storage" => {
+                        if stats.is_some() {
+                            return Err(M::Error::custom(format!(
+                                "{}: duplicate tensor_storage",
+                                self.file
+                            )));
+                        }
+                        stats = Some(map.next_value_seed(StorageSeed {
+                            file: self.file.clone(),
+                            backbone_layers: self.backbone_layers,
+                        })?);
+                    }
+                    _ => {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(TopLevel { rate_fields, stats })
+        }
+    }
+
+    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let top = de
+        .deserialize_map(TopVisitor {
+            file: file.to_owned(),
+            backbone_layers,
+        })
+        .map_err(|e| Error::Invalid(format!("{file}: {e}")))?;
+    de.end()
+        .map_err(|e| Error::Invalid(format!("{file}: {e}")))?;
+    let manifest_rate = declared_exl3_rate(file, &top.rate_fields).map_err(Error::Invalid)?;
+    if manifest_rate != declared {
+        return Err(Error::Invalid(format!(
+            "{file} bits ({manifest_rate}) disagrees with config.json ({declared})"
+        )));
+    }
+    let Some(stats) = top.stats else {
+        return Ok(None);
+    };
+    if stats.total_tiles == 0 {
+        return Err(Error::Invalid(format!(
+            "{file}: tensor_storage contains no routed backbone EXL3 modules"
+        )));
+    }
+    Ok(Some(
+        (stats.total_width_tiles as f64) / (16.0 * (stats.total_tiles as f64)),
+    ))
+}
+
+fn exl3_routed_bpw_from_headers(snapshot: &Path, backbone_layers: usize) -> Result<f64> {
+    use cuteafd_loader_io::formats::exl3_contract::{mtp, routed};
+
+    let index_path = snapshot.join("model.safetensors.index.json");
+    let (shards, expected_tensors): (Vec<String>, Option<std::collections::HashSet<String>>) =
+        if index_path.is_file() {
+            #[derive(Deserialize)]
+            struct Index {
+                weight_map: std::collections::BTreeMap<String, String>,
+            }
+            let index: Index = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+            let mut shards = std::collections::BTreeSet::new();
+            let mut expected = std::collections::HashSet::new();
+            for (name, shard) in index.weight_map {
+                let Some(stem) = name.strip_suffix(".trellis") else {
+                    continue;
+                };
+                if !routed(stem) || mtp(stem, backbone_layers) {
+                    continue;
+                }
+                if shard.is_empty() || shard.contains('/') || shard.contains('\\') || shard == ".."
+                {
+                    return Err(Error::Invalid(format!(
+                        "invalid EXL3 shard filename {shard:?}"
+                    )));
+                }
+                shards.insert(shard);
+                expected.insert(name);
+            }
+            (shards.into_iter().collect(), Some(expected))
+        } else if snapshot.join("model.safetensors").is_file() {
+            (vec!["model.safetensors".into()], None)
+        } else {
+            return Err(Error::Invalid(
+                "EXL3 avg_bits requires tensor_storage or safetensors headers to compute \
+                 routed-expert bpw"
+                    .into(),
+            ));
+        };
+
+    let mut total_tiles = 0u128;
+    let mut total_width_tiles = 0u128;
+    let mut seen = std::collections::HashSet::new();
+    for shard in shards {
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&snapshot.join(&shard))
+            .map_err(|e| Error::Invalid(format!("{shard}: {e:#}")))?;
+        for header in headers {
+            let Some(stem) = header.name.strip_suffix(".trellis") else {
+                continue;
+            };
+            if !routed(stem) || mtp(stem, backbone_layers) {
+                continue;
+            }
+            if !seen.insert(header.name.clone()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate EXL3 trellis header {}",
+                    header.name
+                )));
+            }
+            if header.dtype != cuteafd_core::DType::I16 {
+                return Err(Error::Invalid(format!(
+                    "{}: expected I16 trellis, found {:?}",
+                    header.name, header.dtype
+                )));
+            }
+            let [k16, n16, w] = header.shape.as_slice() else {
+                return Err(Error::Invalid(format!(
+                    "{}: invalid trellis shape {:?}",
+                    header.name, header.shape
+                )));
+            };
+            if *k16 == 0 || *n16 == 0 || !(16..=128).contains(w) || *w % 8 != 0 {
+                return Err(Error::Invalid(format!(
+                    "{}: unsupported trellis shape {:?}",
+                    header.name, header.shape
+                )));
+            }
+            let tiles = (*k16 as u128)
+                .checked_mul(*n16 as u128)
+                .ok_or_else(|| Error::Invalid("EXL3 parameter count overflow".into()))?;
+            total_tiles = total_tiles
+                .checked_add(tiles)
+                .ok_or_else(|| Error::Invalid("EXL3 tile sum overflow".into()))?;
+            total_width_tiles = total_width_tiles
+                .checked_add(
+                    tiles
+                        .checked_mul(*w as u128)
+                        .ok_or_else(|| Error::Invalid("EXL3 weighted tile overflow".into()))?,
+                )
+                .ok_or_else(|| Error::Invalid("EXL3 weighted tile sum overflow".into()))?;
+        }
+    }
+    if let Some(expected) = expected_tensors {
+        if let Some(missing) = expected.difference(&seen).next() {
+            return Err(Error::Invalid(format!(
+                "indexed EXL3 trellis tensor {missing} missing from shard headers"
+            )));
+        }
+    }
+    if total_tiles == 0 {
+        return Err(Error::Invalid(
+            "safetensors headers contain no routed backbone EXL3 modules".into(),
+        ));
+    }
+    Ok((total_width_tiles as f64) / (16.0 * (total_tiles as f64)))
+}
+
+#[cfg(test)]
 fn config_precision(config: &Value) -> Result<Precision> {
+    config_precision_in(config, None)
+}
+
+fn config_precision_in(config: &Value, snapshot: Option<&Path>) -> Result<Precision> {
     let q = config
         .get("text_config")
         .and_then(|t| t.get("quantization_config"))
@@ -221,21 +576,43 @@ fn config_precision(config: &Value) -> Result<Precision> {
             }
         }
     }
+    let mut source = "config.json: quantization_config routed experts".to_owned();
     let (bpw, format) = match method.as_str() {
         "exl3" => {
             let mut targets = Vec::new();
             target_bpw(&q["meta"], &mut targets)?;
-            let bpw = targets
-                .first()
-                .copied()
-                .map_or_else(|| number(&q["bits"]), Ok)?;
-            if targets
-                .iter()
-                .any(|v| !v.is_finite() || (v - bpw).abs() > 1e-9)
-            {
-                return Err(Error::Invalid("conflicting EXL3 target_bpw values".into()));
+            if let Some(first) = targets.first().copied() {
+                if targets
+                    .iter()
+                    .any(|v| !v.is_finite() || (v - first).abs() > 1e-9)
+                {
+                    return Err(Error::Invalid("conflicting EXL3 target_bpw values".into()));
+                }
+                (first, "exl3")
+            } else {
+                let obj = q.as_object().ok_or_else(|| {
+                    Error::Invalid("EXL3 quantization_config must be an object".into())
+                })?;
+                let declared = cuteafd_loader_io::formats::exl3_storage::declared_exl3_rate(
+                    "config.json quantization_config",
+                    obj,
+                )
+                .map_err(Error::Invalid)?;
+                if obj.contains_key("avg_bits") {
+                    let snapshot = snapshot.ok_or_else(|| {
+                        Error::Invalid(
+                            "EXL3 avg_bits is a model-wide average; routed-expert bpw requires \
+                             snapshot tensor_storage or safetensors headers"
+                                .into(),
+                        )
+                    })?;
+                    let (routed_bpw, routed_source) = exl3_routed_bpw(snapshot, config, declared)?;
+                    source = routed_source;
+                    (routed_bpw, "exl3")
+                } else {
+                    (declared, "exl3")
+                }
             }
-            (bpw, "exl3")
         }
         "fp8" | "mxfp8" | "mxfp4" | "modelopt" | "compressed-tensors" => {
             if q["moe_quant_algo"].as_str() == Some("NVFP4")
@@ -316,12 +693,7 @@ fn config_precision(config: &Value) -> Result<Precision> {
         }
         _ => return Err(Error::UnknownFormat(method)),
     };
-    Precision::new(
-        bpw,
-        format,
-        false,
-        "config.json: quantization_config routed experts",
-    )
+    Precision::new(bpw, format, false, &source)
 }
 
 fn manifest_precision(snapshot: &Path, config: &Value, name: &str) -> Result<Precision> {
@@ -501,7 +873,7 @@ fn resolve_in(
             "EXLR8 active exlr8-manifest setting missing".into(),
         ));
     } else {
-        config_precision(&config)?
+        config_precision_in(&config, Some(&path))?
     };
     let identity = model == reference_root;
     let mapped = selection.is_some_and(|s| {
@@ -513,9 +885,9 @@ fn resolve_in(
     });
     let root_format = if !identity && mapped {
         crate::fidelity_match::local_snapshot(hub, reference_root)
-            .and_then(|root| std::fs::read(root.join("config.json")).ok())
-            .map(|bytes| -> Result<bool> {
-                let root = config_precision(&serde_json::from_slice::<Value>(&bytes)?)?;
+            .and_then(|root| std::fs::read(root.join("config.json")).ok().map(|b| (root, b)))
+            .map(|(root, bytes)| -> Result<bool> {
+                let root = config_precision_in(&serde_json::from_slice::<Value>(&bytes)?, Some(&root))?;
                 Ok(root.format == p.format && (root.expert_bpw - p.expert_bpw).abs() < 1e-9)
             })
             .transpose()?
@@ -929,6 +1301,202 @@ mod tests {
     }
 
     #[test]
+    fn exl3_v171_avg_bits_uses_routed_backbone_mean_and_unified_rate_rule() {
+        let orig = json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+        });
+        let make_entry = |stem: &str, k16: usize, n16: usize, w: usize| {
+            let bpw = (w as f64) / 16.0;
+            json!({
+                "quant_format": "exl3",
+                "bits_per_weight": bpw,
+                "stored_tensors": {
+                    format!("{stem}.trellis"): {"shape": [k16, n16, w], "dtype": "torch.int16"}
+                }
+            })
+        };
+        let write_mia_snapshot =
+            |dir: &Path, avg_bits: f64, mtp_bits: usize, layers: usize, k2p5_layers: usize| {
+                let config = json!({
+                    "model_type": "deepseek_v41",
+                    "text_config": {"num_hidden_layers": layers},
+                    "quantization_config": {
+                        "quant_method": "exl3",
+                        "version": "1.7.1",
+                        "head_bits": 6,
+                        "calibration": {"rows": 283, "cols": 4096},
+                        "out_scales": "auto",
+                        "codebook": "mul1",
+                        "original_quantization_config": orig,
+                        "mtp_bits": mtp_bits,
+                        "avg_bits": avg_bits
+                    }
+                });
+                let mut ts = serde_json::Map::new();
+                for l in 0..layers {
+                    let w = if l < k2p5_layers { 40 } else { 48 };
+                    for proj in ["w1", "w3", "w2"] {
+                        let stem = format!("layers.{l}.ffn.experts.0.{proj}");
+                        ts.insert(stem.clone(), make_entry(&stem, 320, 144, w));
+                    }
+                }
+                // Non-routed core (K5), head (K6), and MTP (K4/K3) must be excluded from expert_bpw.
+                ts.insert("layers.0.attn.wq_a".into(), make_entry("layers.0.attn.wq_a", 320, 80, 80));
+                ts.insert("head".into(), make_entry("head", 320, 8080, 96));
+                ts.insert(
+                    "mtp.0.ffn.experts.0.w1".into(),
+                    make_entry("mtp.0.ffn.experts.0.w1", 320, 144, mtp_bits * 16),
+                );
+                let qmap = json!({
+                    "quant_method": "exl3",
+                    "version": "1.7.1",
+                    "bits": avg_bits,
+                    "head_bits": 6,
+                    "codebook": "mul1",
+                    "mtp_bits": mtp_bits,
+                    "tensor_storage": ts,
+                });
+                std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+                std::fs::write(dir.join("quantization_config.json"), qmap.to_string()).unwrap();
+            };
+
+        // 1. Mia MIN (32 K3 + 8 K2.5 = 2.900 routed vs 2.92 declared) and MAX (40 K2.5 = 2.500 vs 2.53).
+        // 2. Boundary case: 38 K3 + 2 K2.5 = 2.975 routed (<3 bpw Tier::Low) vs 3.00 declared (which would misclassify as MidLow).
+        for (avg_bits, mtp_bits, k2p5_layers, expected_bpw) in [
+            (2.92, 4usize, 8usize, 2.9),
+            (2.53, 3, 40, 2.5),
+            (3.00, 4, 2, 2.975),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_mia_snapshot(dir.path(), avg_bits, mtp_bits, 40, k2p5_layers);
+            let p = resolve_in("mia", Some(dir.path()), &json!([]), "root", None, dir.path()).unwrap();
+            assert_eq!(p.format, "exl3");
+            assert_eq!(p.expert_bpw, expected_bpw, "avg_bits={avg_bits}");
+            assert_eq!(p.tier, Tier::Low, "avg_bits={avg_bits}");
+            assert_eq!((p.tier_top1_min, p.tier_kl_max), (0.90, 0.08));
+        }
+
+        // 3. Parameter-weighted (not unweighted module average): [320, 144] at K3 vs [160, 144] at K2.5 -> (2*3 + 1*2.5)/3 = 17/6.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let config = json!({
+                "text_config": {"num_hidden_layers": 1},
+                "quantization_config": {"quant_method": "exl3", "avg_bits": 2.9}
+            });
+            let mut ts = serde_json::Map::new();
+            ts.insert("layers.0.ffn.experts.0.w1".into(), make_entry("layers.0.ffn.experts.0.w1", 320, 144, 48));
+            ts.insert("layers.0.ffn.experts.0.w2".into(), make_entry("layers.0.ffn.experts.0.w2", 160, 144, 40));
+            let qmap = json!({"quant_method": "exl3", "bits": 2.9, "tensor_storage": ts});
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+            std::fs::write(dir.path().join("quantization_config.json"), qmap.to_string()).unwrap();
+            let p = resolve_in("weighted", Some(dir.path()), &json!([]), "root", None, dir.path()).unwrap();
+            assert!((p.expert_bpw - (17.0 / 6.0)).abs() < 1e-12, "got {}", p.expert_bpw);
+        }
+
+        // 4. Header-only avg_bits snapshot (no quantization_config.json): derives exact 2.975 from safetensors headers.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let config = json!({
+                "text_config": {"num_hidden_layers": 40},
+                "quantization_config": {"quant_method": "exl3", "avg_bits": 3.00}
+            });
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+            let mut header_map = serde_json::Map::new();
+            let mut weight_map = serde_json::Map::new();
+            let mut offset = 0usize;
+            for l in 0..40usize {
+                let w = if l < 2 { 40 } else { 48 };
+                let name = format!("layers.{l}.ffn.experts.0.w1.trellis");
+                let bytes = 16 * 16 * w * 2;
+                header_map.insert(
+                    name.clone(),
+                    json!({"dtype": "I16", "shape": [16, 16, w], "data_offsets": [offset, offset + bytes]}),
+                );
+                weight_map.insert(name, json!("shard-0.safetensors"));
+                offset += bytes;
+            }
+            // Also include an MTP K4 expert and K6 head in the same shard to verify exclusion.
+            for (name, w) in [("mtp.0.ffn.experts.0.w1.trellis", 64usize), ("head.trellis", 96usize)] {
+                let bytes = 16 * 16 * w * 2;
+                header_map.insert(
+                    name.into(),
+                    json!({"dtype": "I16", "shape": [16, 16, w], "data_offsets": [offset, offset + bytes]}),
+                );
+                weight_map.insert(name.into(), json!("shard-0.safetensors"));
+                offset += bytes;
+            }
+            let header_bytes = serde_json::to_vec(&header_map).unwrap();
+            let shard_path = dir.path().join("shard-0.safetensors");
+            let mut shard_file = std::fs::File::create(&shard_path).unwrap();
+            use std::io::Write as _;
+            shard_file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            shard_file.write_all(&header_bytes).unwrap();
+            shard_file.set_len((8 + header_bytes.len() + offset) as u64).unwrap();
+            std::fs::write(
+                dir.path().join("model.safetensors.index.json"),
+                json!({"weight_map": weight_map}).to_string(),
+            )
+            .unwrap();
+            let p = resolve_in("headers-only", Some(dir.path()), &json!([]), "root", None, dir.path()).unwrap();
+            assert_eq!(p.expert_bpw, 2.975);
+            assert_eq!(p.tier, Tier::Low);
+            assert_eq!(p.source, "safetensors headers: routed backbone experts");
+        }
+
+        // 5. Cross-check failures & unified loader+bench rate rule (exact equality, null rejected, snapshot required).
+        for bad_q in [
+            json!({"quant_method": "exl3"}),
+            json!({"quant_method": "exl3", "bits": null, "avg_bits": 2.92}),
+            json!({"quant_method": "exl3", "bits": 2.92, "avg_bits": null}),
+            json!({"quant_method": "exl3", "bits": 3, "avg_bits": 2.92}),
+            json!({"quant_method": "exl3", "bits": 2.9200000001, "avg_bits": 2.92}),
+            json!({"quant_method": "exl3", "avg_bits": 2.92}), // avg_bits without snapshot fails closed
+        ] {
+            assert!(
+                matches!(config_precision(&json!({"quantization_config": bad_q})), Err(Error::Invalid(_))),
+                "expected failure for {bad_q}"
+            );
+        }
+        // Disagreement between config.json avg_bits and quantization_config.json bits fails closed.
+        let drift = tempfile::tempdir().unwrap();
+        write_mia_snapshot(drift.path(), 2.92, 4, 40, 8);
+        let mut qmap: Value =
+            serde_json::from_slice(&std::fs::read(drift.path().join("quantization_config.json")).unwrap()).unwrap();
+        qmap["bits"] = json!(2.53);
+        std::fs::write(drift.path().join("quantization_config.json"), qmap.to_string()).unwrap();
+        assert!(matches!(
+            resolve_in("drift", Some(drift.path()), &json!([]), "root", None, drift.path()),
+            Err(Error::Invalid(msg)) if msg.contains("disagrees with config.json")
+        ));
+        // Disagreement between tensor_storage bits_per_weight and trellis width fails closed.
+        let bad_bpw = tempfile::tempdir().unwrap();
+        write_mia_snapshot(bad_bpw.path(), 2.92, 4, 2, 1);
+        let mut qmap: Value =
+            serde_json::from_slice(&std::fs::read(bad_bpw.path().join("quantization_config.json")).unwrap()).unwrap();
+        qmap["tensor_storage"]["layers.0.ffn.experts.0.w1"]["bits_per_weight"] = json!(3);
+        std::fs::write(bad_bpw.path().join("quantization_config.json"), qmap.to_string()).unwrap();
+        assert!(matches!(
+            resolve_in("bad-bpw", Some(bad_bpw.path()), &json!([]), "root", None, bad_bpw.path()),
+            Err(Error::Invalid(msg)) if msg.contains("disagrees with trellis width")
+        ));
+        // Missing storage map AND headers on avg_bits fails closed.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(
+            empty.path().join("config.json"),
+            json!({"text_config": {"num_hidden_layers": 2}, "quantization_config": {"quant_method": "exl3", "avg_bits": 2.92}}).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_in("empty", Some(empty.path()), &json!([]), "root", None, empty.path()),
+            Err(Error::Invalid(msg)) if msg.contains("tensor_storage or safetensors headers")
+        ));
+    }
+
+    #[test]
     fn qwen4_moe_original_and_fp8_sibling_precision_bars() {
         // Numeric config policy unit test, not a reference or publication.
         let original = config_precision(&json!({"model_type":"qwen4_moe"})).unwrap();
@@ -1189,6 +1757,16 @@ mod tests {
                 "deepseek-ai/DeepSeek-V4-Flash-0731",
                 8.0,
                 "deepseek-ai/DeepSeek-V4-Flash-0731",
+            ),
+            (
+                "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
+                2.9,
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+            ),
+            (
+                "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
+                2.5,
+                "deepseek-ai/DeepSeek-V4.1-Flash",
             ),
         ] {
             let Some(path) = crate::fidelity_match::local_snapshot(&hub, model) else {

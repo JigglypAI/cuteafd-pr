@@ -1,6 +1,6 @@
 //! Optional EXL3 publication metadata cross-checks. Tensor headers own storage;
 //! declared core, vocabulary and MTP widths only verify that derived inventory.
-use super::exl3_storage::{check_quantization_config, Exl3StorageMap};
+use super::exl3_storage::{check_quantization_config, declared_exl3_rate, Exl3StorageMap};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -32,8 +32,13 @@ pub fn check_native_quantization_config(quant: &Value) -> Result<()> {
 }
 
 fn head(name: &str) -> bool {
-    // Mistral consolidated checkpoints name the vocabulary head `output`.
-    name == "lm_head" || name.ends_with(".lm_head") || name == "output"
+    // Mistral consolidated checkpoints name the vocabulary head `output`;
+    // DeepSeek V4.1 native checkpoints name it `head`.
+    name == "lm_head"
+        || name.ends_with(".lm_head")
+        || name == "head"
+        || name.ends_with(".head")
+        || name == "output"
 }
 
 pub fn routed(name: &str) -> bool {
@@ -47,7 +52,7 @@ fn layer_of(name: &str) -> Option<usize> {
         .and_then(|tail| tail.split('.').next()?.parse().ok())
 }
 
-fn mtp(name: &str, backbone_layers: usize) -> bool {
+pub fn mtp(name: &str, backbone_layers: usize) -> bool {
     // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter.
     name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("model.dfly_layers.")
         || name.contains(".mtp.") || layer_of(name).is_some_and(|layer| layer >= backbone_layers)
@@ -59,12 +64,12 @@ fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {
 }
 
 /// A routed-expert width (`expert_bits`, `expert_bits_by_layer`) as its width key: an
-/// integer K, or 2.5 (FITQ t2p5, key [`FITQ_T2P5`](super::exl3_storage::FITQ_T2P5)) in a
-/// `fitq` publication only.
-fn routed_bits(key: &str, value: &Value, fitq: bool) -> Result<usize> {
-    use super::exl3_storage::{declares_bits, FITQ_T2P5};
-    if fitq && declares_bits(value, FITQ_T2P5) {
-        return Ok(FITQ_T2P5);
+/// integer K, or 2.5 (width key [`EXL3_K2P5`](super::exl3_storage::EXL3_K2P5)) in a
+/// `fitq` or `mul1` publication only.
+fn routed_bits(key: &str, value: &Value, allows_k2p5: bool) -> Result<usize> {
+    use super::exl3_storage::{declares_bits, EXL3_K2P5};
+    if allows_k2p5 && declares_bits(value, EXL3_K2P5) {
+        return Ok(EXL3_K2P5);
     }
     bits(key, value, 8)
 }
@@ -112,13 +117,13 @@ fn check_header_widths_with_role(
     }
     // Routed experts: `expert_bits_by_layer` overrides `expert_bits` per target layer.
     if quant.get("expert_bits").is_some() || quant.get("expert_bits_by_layer").is_some() {
-        let fitq = quant.get("codebook").and_then(Value::as_str) == Some("fitq");
-        let base = quant.get("expert_bits").map(|v| routed_bits("expert_bits", v, fitq)).transpose()?;
+        let allows_k2p5 = matches!(quant.get("codebook").and_then(Value::as_str), Some("fitq" | "mul1"));
+        let base = quant.get("expert_bits").map(|v| routed_bits("expert_bits", v, allows_k2p5)).transpose()?;
         let by_layer = match quant.get("expert_bits_by_layer") {
             None => BTreeMap::new(),
             Some(map) => map.as_object().context("EXL3 expert_bits_by_layer must be an object")?.iter()
                 .map(|(layer, v)| Ok((layer.parse::<usize>().with_context(||
-                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?, routed_bits("expert_bits_by_layer", v, fitq)?)))
+                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?, routed_bits("expert_bits_by_layer", v, allows_k2p5)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?,
         };
         for (name, module) in derived.iter().filter(|(name, _)| routed(name) && !mtp(name, backbone_layers)) {
@@ -268,14 +273,18 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    // Base bits is the routed-expert width. MCG/MUL1 routed decoders cover K2..K5;
-    // FITQ routed experts are its SyAv t2/t2p5/t3 and split t4/t6 codes (the plain8 code
-    // is core-only). 2.5 (t2p5, #631) is the only non-integer width, and FITQ's only.
+    // Base bits is the routed-expert width. MCG routed decoders cover integer K2..K5;
+    // MUL1 routed decoders cover K2..K5 plus half-rate 2.5; FITQ routed experts are its
+    // SyAv t2/t2p5/t3 and split t4/t6 codes (the plain8 code is core-only).
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
         ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v))
             || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::FITQ_T2P5),
             "EXL3 FITQ base bits must be 2, 2.5, 3, 4 or 6 (the routed t2/t2p5/t3/t4/t6 codes), not {}", manifest["bits"]);
+    } else if manifest["codebook"] == "mul1" {
+        ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v))
+            || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5),
+            "EXL3 MUL1 base bits must be an integer in 2..5 or 2.5, not {}", manifest["bits"]);
     } else {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v)),
             "EXL3 base bits must be an integer in 2..5");
@@ -367,9 +376,25 @@ fn check_gptqmodel_manifest_with_role(
 pub fn check_exllamav3_manifest(compact: &Value, manifest: &Value) -> Result<()> {
     let manifest = manifest.as_object().context("EXL3 storage map must be an object")?;
     let compact_object = compact.as_object().context("missing compact EXL3 config")?;
+    // ExLlamaV3 v1.7.1 writes `"avg_bits"` in `config.json` and `"bits"` in
+    // `quantization_config.json`; normalize those two rate keys while failing closed
+    // whenever their numeric rates disagree or either side is malformed.
+    let compact_rate = declared_exl3_rate("config.json quantization_config", compact_object)
+        .map_err(anyhow::Error::msg)?;
+    let manifest_rate = declared_exl3_rate("quantization_config.json", manifest)
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        compact_rate == manifest_rate,
+        "compact/full EXL3 metadata disagree at bits ({compact_rate} vs {manifest_rate})"
+    );
     for key in compact_object.keys().chain(manifest.keys()) {
-        ensure!(key == "tensor_storage" || manifest.get(key) == compact_object.get(key),
-            "compact/full EXL3 metadata disagree at {key}");
+        if matches!(key.as_str(), "tensor_storage" | "bits" | "avg_bits") {
+            continue;
+        }
+        ensure!(
+            manifest.get(key) == compact_object.get(key),
+            "compact/full EXL3 metadata disagree at {key}"
+        );
     }
     ensure!(!compact_object.contains_key("tensor_storage"), "config.json carries an inline tensor_storage");
     check_quantization_config(compact)?;
@@ -534,13 +559,23 @@ mod tests {
             expert["expert_bits"] = declared.clone();
             check_gptqmodel_manifest(&compact, &expert, &storage, 1).unwrap();
             assert_eq!(bits_per_weight(routed), declared.as_f64().unwrap());
-            // The cap is per codebook: MCG/MUL1 stay integer K2..K5; FITQ has no other routed code.
+            // The cap is per codebook: MCG stays integer K2..K5; MUL1 adds half-rate 2.5
+            // (still rejecting K6); FITQ has t2/t2p5/t3/t4/t6.
             for codebook in ["mcg", "mul1"] {
                 let mut other = manifest.clone();
                 other["codebook"] = codebook.into();
-                if routed == 6 || routed == FITQ_T2P5 {
+                if routed == 6 || (codebook == "mcg" && routed == FITQ_T2P5) {
                     let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
                     assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
+                    if codebook == "mul1" {
+                        assert!(error.to_string().contains("not 6"), "{codebook} K{routed}: {error}");
+                    }
+                } else if codebook == "mul1" && routed == FITQ_T2P5 {
+                    let mul1_storage: Exl3StorageMap = storage
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Exl3Module { codebook: Exl3Codebook::Mul1, ..v.clone() }))
+                        .collect();
+                    check_gptqmodel_manifest(&compact, &other, &mul1_storage, 1).unwrap();
                 }
             }
         }
@@ -659,5 +694,98 @@ mod tests {
         native_head["lm_head"] = Value::from(false);
         native_head["head_bits"] = Value::from(16);
         check_header_widths(&native_head, &missing_head, 2).unwrap();
+    }
+
+    #[test]
+    fn exllamav3_v171_mia_min_and_max_manifests_normalize_avg_bits_and_head() {
+        use crate::formats::exl3_storage::EXL3_K2P5;
+        let mul1 = |bits| Exl3Module {
+            codebook: Exl3Codebook::Mul1,
+            bits,
+            input_features: 128,
+            output_features: 128,
+            tensors: BTreeMap::new(),
+        };
+        let orig = serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+        });
+        for (rate, mtp_bits, l0_bits) in [(2.92, 4usize, 3usize), (2.53, 3usize, EXL3_K2P5)] {
+            let compact = serde_json::json!({
+                "quant_method": "exl3",
+                "version": "1.7.1",
+                "head_bits": 6,
+                "calibration": {"rows": 283, "cols": 4096},
+                "out_scales": "auto",
+                "codebook": "mul1",
+                "original_quantization_config": orig,
+                "mtp_bits": mtp_bits,
+                "avg_bits": rate,
+            });
+            let manifest = serde_json::json!({
+                "quant_method": "exl3",
+                "version": "1.7.1",
+                "bits": rate,
+                "head_bits": 6,
+                "calibration": {"rows": 283, "cols": 4096},
+                "out_scales": "auto",
+                "codebook": "mul1",
+                "original_quantization_config": orig,
+                "mtp_bits": mtp_bits,
+                "tensor_storage": true,
+            });
+            check_exllamav3_manifest(&compact, &manifest).unwrap();
+
+            let derived: Exl3StorageMap = BTreeMap::from([
+                ("layers.0.attn.wq_a".into(), mul1(5)),
+                ("layers.2.attn.indexer.wq_b".into(), mul1(6)),
+                ("layers.0.ffn.experts.0.w1".into(), mul1(l0_bits)),
+                ("layers.18.ffn.experts.0.w1".into(), mul1(EXL3_K2P5)),
+                ("mtp.0.ffn.experts.0.w1".into(), mul1(mtp_bits)),
+                ("mtp.0.main_proj".into(), mul1(mtp_bits)),
+                ("mtp.0.attn.wq_a".into(), mul1(mtp_bits)),
+                ("head".into(), mul1(6)),
+            ]);
+            check_header_widths(&compact, &derived, 40).unwrap();
+            check_header_widths(&manifest, &derived, 40).unwrap();
+
+            // `head` disagrees with `head_bits: 6` if stored at K5.
+            let mut wrong_head = derived.clone();
+            wrong_head.get_mut("head").unwrap().bits = 5;
+            let err = check_header_widths(&compact, &wrong_head, 40).unwrap_err().to_string();
+            assert!(err.contains("head_bits=6") && err.contains("head"), "{err}");
+
+            // MTP dense module drift reports `mtp_bits`.
+            let mut wrong_mtp = derived.clone();
+            wrong_mtp.get_mut("mtp.0.main_proj").unwrap().bits = 6;
+            let err = check_header_widths(&compact, &wrong_mtp, 40).unwrap_err().to_string();
+            assert!(err.contains(&format!("mtp_bits={mtp_bits}")) && err.contains("main_proj"), "{err}");
+
+            // Disagreement between config.json avg_bits and quantization_config.json bits fails closed.
+            let mut rate_drift = manifest.clone();
+            rate_drift["bits"] = serde_json::json!(rate + 0.1);
+            let err = check_exllamav3_manifest(&compact, &rate_drift).unwrap_err().to_string();
+            assert!(err.contains("disagree at bits"), "{err}");
+
+            // Malformed rate in quantization_config.json blames quantization_config.json, never config.json.
+            let mut bad_manifest_rate = manifest.clone();
+            bad_manifest_rate["bits"] = serde_json::json!(99);
+            let err = check_exllamav3_manifest(&compact, &bad_manifest_rate).unwrap_err().to_string();
+            assert!(err.starts_with("quantization_config.json.bits=99") && !err.contains("config.json quantization_config"), "{err}");
+
+            // Disagreement on original_quantization_config or mtp_bits fails closed.
+            let mut mtp_drift = manifest.clone();
+            mtp_drift["mtp_bits"] = serde_json::json!(mtp_bits + 1);
+            assert!(check_exllamav3_manifest(&compact, &mtp_drift).unwrap_err().to_string().contains("mtp_bits"));
+        }
+
+        // Exact vocabulary head matcher checks: never false-match `markov_head` / `confidence_head`.
+        assert!(head("head") && head("model.head") && head("lm_head") && head("model.lm_head") && head("output"));
+        assert!(!head("mtp.2.markov_head") && !head("mtp.2.markov_head.markov_w1")
+            && !head("mtp.2.confidence_head") && !head("mtp.2.confidence_head.proj")
+            && !head("layers.0.attn.q_head"));
     }
 }
