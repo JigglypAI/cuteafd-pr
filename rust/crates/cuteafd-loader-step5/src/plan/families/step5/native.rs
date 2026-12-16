@@ -856,7 +856,7 @@ mod tests {
         assert!(arena.padding_bytes() > 0);
         for logits in [16, 64] {
             let admitted = rank_admission_from_contract(&contract, &cfg, &ownership, 0, 64, 64, logits)?;
-            assert_eq!(admitted.immutable, 165511432);
+            assert_eq!(admitted.immutable, 165511432 + cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN as u64);
             assert_eq!(admitted.resident_weights.0, weights);
             assert_eq!(admitted.weight_arenas[0].0, arena);
             let reusable = rank_attention_bytes(&cfg, &ownership, 0, 64)?

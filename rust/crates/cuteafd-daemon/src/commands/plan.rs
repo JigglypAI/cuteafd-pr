@@ -7146,7 +7146,7 @@ mod tests {
                     assert_eq!(charge(planned), charge(started), "{command} draft head charge");
                     if command == "serve-glmf" && concurrency == 16 && extra.is_empty() {
                         assert_eq!(planned, 128);
-                        assert_eq!(charge(planned), 397_541_448);
+                        assert_eq!(charge(planned), 397_541_448 + cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN);
                     }
                 }
             }

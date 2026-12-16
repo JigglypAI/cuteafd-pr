@@ -102,7 +102,10 @@ fn native_hooks_name_physical_owners_and_k6_route_aliases_once() {
         get("prefill.core.projection.storage.route_arena").bytes,
         128 * 256 * 4
     );
-    assert_eq!(get("core.draft_head.storage.rotated").bytes, 96 * 128 * 2);
+    assert_eq!(
+        get("core.draft_head.storage.rotated").bytes,
+        96 * 128 * 2 + cuteafd_loader_placement::formats::trellis_core::ROTATED_ALIGN as u64
+    );
     assert_eq!(
         get("core.draft_head.storage.rotated").category,
         Category::Drafter
