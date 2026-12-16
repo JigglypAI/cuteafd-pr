@@ -79,8 +79,9 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }).collect::<Vec<_>>();
     let mut sparks = (0..expert_world).map(|rank| DeviceLayout { kind: DeviceKind::Spark,
         index: rank as u32, capacity_bytes: options.spark_capacity(rank), worker_budget_bytes: options.spark_capacity(rank), kv_tokens: 0,
-        items: vec![cuteafd_core::memory_layout::spark_worker_process_resident_item(),
-            Item::new(Category::Runtime, "context+modules", "", 512 * MIB, Basis::Calibrated)] }).collect::<Vec<_>>();
+        // Expert workers use the shared process census, including the
+        // context phase. charge_spark_runtime applies the selected override.
+        items: vec![cuteafd_core::memory_layout::spark_worker_process_resident_item()] }).collect::<Vec<_>>();
     if all_onboarded {
         for rank in 0..spark_ranks {
             ensure_tower_spark(&mut sparks, rank, options);
@@ -105,7 +106,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                     }
                     // The tower's Spark headroom is what the worker has left after its
                     // rank I/O; the final solve re-charges it for its own working set.
-                    spark_io(report, model, options, &working, &mut sparks, &mut notes);
+                    spark_io(report, model, input, options, &working, &mut sparks, &mut notes);
                 }
                 for device in &mut sparks {
                     if cuteafd_core::memory_layout::charge_spark_runtime(device).is_none() {
@@ -175,7 +176,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             report.prefill_unit_rows = options.prefill_unit_rows;
             report.prefill_waves = Some(options.prefill_waves);
             if !working.spark_layers.is_empty() {
-                spark_io(report, model, options, &working, &mut sparks, &mut notes);
+                spark_io(report, model, input, options, &working, &mut sparks, &mut notes);
             }
             waste = replicated_weights(checkpoint, &placement);
             report.solver_placement = Some(placement.clone());
@@ -210,14 +211,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     MemoryLayout { devices, pool_tokens, waste, notes }
 }
 
-/// The non-I/O residual of a MiMo Spark wave at 4096 capacity rows (P11
-/// replaces it with the worker's own measurement).
+/// Legacy allowance for ingress without a matching native execution census.
 const SPARK_WAVE_BYTES: u64 = gib(51);
 
 /// Each selected Spark rank's exact intake, host exchange, row indices and
 /// rings for the working set the solve selected, in MiMo's prefill wire
-/// format (`--expert-input`), beside the non-I/O wave residual.
-fn spark_io(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel, options: &LayoutOptions,
+/// format (`--expert-input`). Load buffers retire before serving begins.
+fn spark_io(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
+    input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions,
     working: &cuteafd_loader_placement::placement::SparkWorkingSet, sparks: &mut [DeviceLayout], notes: &mut Vec<String>) {
     for device in sparks {
         let io = (|| -> anyhow::Result<()> {
@@ -229,8 +230,44 @@ fn spark_io(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fami
                 .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Inventory("MiMo decode capacity"))?;
             let endpoints = crate::families::mimo_v2::admission::spark_endpoints(capacity as usize, options.mimo_expert_input, decode)
                 .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Inventory("MiMo Spark endpoint geometry"))?;
-            charge_spark_links(device, working, geometry, capacity, &endpoints, rings,
-                SPARK_WAVE_BYTES * options.spark_capacity_rows / 4096)?;
+            let catalog = input.expert_catalog()?;
+            if catalog.fp8().is_some() && endpoints.iter().all(|e| e.ingress == cuteafd_core::SparkIngress::Fp8K32) {
+                // Match the serve path's two endpoints on a single execution set.
+                // The native export census includes the input, route and reply planes.
+                use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+                let rank = device.index as usize;
+                let executions = admit_family("mimo_v2", &SparkBackend::for_catalog(catalog)?.exports(),
+                    None, u64::from(endpoints[1].capacity), working.prefill_lanes)?;
+                let io = working.rank_endpoints_io(rank, geometry, &endpoints, rings)?;
+                // Preserve diagnostics even when the selected package cannot be admitted.
+                charge_spark_transport(device, io);
+                let groups = spark_slots::native_catalog_suffix_groups(catalog, "mimo_v2", working, rank)?;
+                let workspace = executions.workspace_bytes(|extent| groups.owner_bytes("mimo_v2", 0, extent))?
+                    .context("MiMo execution workspace overflow")?;
+                let serve = io.serve_owners(workspace)?;
+                spark_slots::charge_owners(device, &executions, |extent| groups.owner_bytes("mimo_v2", 0, extent))?;
+
+                // load_fp8 checks mount fallback even on a push launch. Pinned
+                // upload and read scratch coexist, each reused across layers.
+                let tensors = catalog.fp8().context("MiMo native expert headers")?;
+                let recipe = spark_recipe(input, working.spark_ranks)?;
+                let (mut pinned, mut read) = (0, 0);
+                for &layer in &working.spark_layers {
+                    let load = tensors.for_layer_metadata(layer)?.layer_load(layer, working.spark_ranks, rank, recipe.slicing)?;
+                    pinned = pinned.max(load.pinned);
+                    read = read.max(load.host);
+                }
+                let load = u64::try_from(pinned.checked_add(read).context("MiMo mount staging overflow")?)?;
+                device.items.retain(|item| item.group != "MiMo mount staging above serve");
+                if load > serve {
+                    device.items.push(Item::new(Category::Reserved, "MiMo mount staging above serve",
+                        format!("load only: {pinned} pinned + {read} read scratch; {serve} reused at serve"),
+                        load - serve, Basis::Formula).with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve));
+                }
+            } else {
+                charge_spark_links(device, working, geometry, capacity, &endpoints, rings,
+                    SPARK_WAVE_BYTES * options.spark_capacity_rows / 4096)?;
+            }
             Ok(())
         })();
         if let Err(error) = io {
@@ -253,6 +290,22 @@ fn replicated_weights(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, placem
     }
 }
 
+fn spark_recipe(input: &cuteafd_loader_plan::plan::PlanInput, ranks: usize)
+    -> Result<cuteafd_loader_placement::plan::experts_core::SparkRecipe> {
+    let tensors = input.expert_catalog()?.fp8().context("MiMo Spark expert headers")?;
+    let cfg = MimoV2Config::from_hf(&input.checkpoint().config)?;
+    use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
+    let family = match (cfg.program_family()?, tensors.format()) {
+        ("mimo", ExpertFormat::Mxfp4) => "mimof",
+        (family, _) => family,
+    };
+    let format = match tensors.format() { ExpertFormat::Nvfp4 => "nvfp4", _ => "fp8" };
+    // Coordinator images do not carry Spark packages; support comes from the
+    // shared qualified recipe, never absence in the coordinator's local tree.
+    Ok(cuteafd_loader_placement::plan::experts_core::spark_recipe(&format!("{family}:{format}"),
+        tensors.shape().intermediate, ranks)?)
+}
+
 fn spark_experts(input: &cuteafd_loader_plan::plan::PlanInput, _options: &LayoutOptions,
     sparks: &mut [DeviceLayout], onboard: usize) -> Result<()> {
     if sparks.is_empty() { return Ok(()); }
@@ -265,16 +318,7 @@ fn spark_experts(input: &cuteafd_loader_plan::plan::PlanInput, _options: &Layout
     anyhow::ensure!(onboard <= routed.len(), "MiMo onboard exceeds routed layers");
     let remote = &routed[onboard..];
     let ranks = sparks.len();
-    use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
-    let family = match (cfg.program_family()?, tensors.format()) {
-        ("mimo", ExpertFormat::Mxfp4) => "mimof",
-        (family, _) => family,
-    };
-    let format = match tensors.format() { ExpertFormat::Nvfp4 => "nvfp4", _ => "fp8" };
-    // Coordinator images do not carry Spark packages; support comes from the
-    // shared qualified recipe, never absence in the coordinator's local tree.
-    let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(&format!("{family}:{format}"),
-        tensors.shape().intermediate, ranks)?;
+    let recipe = spark_recipe(input, ranks)?;
     for spark in sparks {
         let slicing = recipe.slicing;
         let bytes = remote.iter().try_fold(0u64, |total, &layer| {

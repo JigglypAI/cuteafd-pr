@@ -773,7 +773,7 @@ mod tests {
         use cuteafd_core::memory_layout::DeviceKind;
         use cuteafd_loader::plan::testing as fixture;
         use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
-        for (pro, ranks) in [(false, 2usize), (true, 4)] {
+        for (pro, ranks) in [(false, 2usize), (true, 4), (true, 6)] {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = if pro { fixture::mimo_pro_config() } else { fixture::mimo_flash_mopd_config() };
             cfg["max_position_embeddings"] = serde_json::json!(1 << 20);
@@ -788,12 +788,25 @@ mod tests {
                         onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)), ..Default::default() }),
                     ..Default::default() }).unwrap();
                 let capacity = u32::try_from(report.prefill_unit_rows.unwrap()).unwrap();
+                let unavailable = pro && ranks == 4;
+                if unavailable {
+                    // No 512-column Pro package. Still verify endpoint diagnostics
+                    // below, and exercise the installed 352/320 widths at TP6.
+                    assert!(!report.placement_supported && !report.wip_launchable());
+                    assert!(report.memory_layout.as_ref().unwrap().notes.iter()
+                        .any(|note| note.contains("missing Spark package recipe: mimop:fp8 TP4")));
+                }
                 let layout = report.memory_layout.unwrap();
                 let sparks = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect::<Vec<_>>();
                 assert_eq!(sparks.len(), ranks, "pro={pro} {input:?}: {}", layout.render());
                 for device in sparks {
                     let planned = |group: &str| device.items.iter().find(|i| i.group == group)
-                        .unwrap_or_else(|| panic!("pro={pro} {input:?} {}: no {group}", device.name())).bytes;
+                        .unwrap_or_else(|| panic!("pro={pro} {input:?} {}: no {group} {:?}", device.name(), layout.notes)).bytes;
+                    if !unavailable {
+                        use cuteafd_core::memory_layout::{SPARK_WORKER_PROCESS_RESIDENT_BYTES, SPARK_WORKER_PROCESS_RESIDENT_GROUP};
+                        assert_eq!(planned(SPARK_WORKER_PROCESS_RESIDENT_GROUP), SPARK_WORKER_PROCESS_RESIDENT_BYTES);
+                        assert!(!device.items.iter().any(|i| i.group == "context+modules"));
+                    }
                     // Match the coordinator's heterogeneous decode/prefill endpoint admission.
                     let mut worker = config(ranks, device.index as usize);
                     worker.capacity = capacity;
@@ -813,7 +826,16 @@ mod tests {
                     let rings = worker_ring_geometry(&worker).unwrap();
                     let sample = selected_spark_io(&worker, geometry, rings).unwrap();
                     assert_eq!(planned("rdma rings"), sample.mapped_rings, "pro={pro} {input:?} {}", device.name());
-                    assert_eq!(planned("expert intake"), sample.intake, "pro={pro} {input:?}");
+                    if input.bf16(false) {
+                        assert_eq!(planned("expert intake"), sample.intake, "pro={pro} {input:?}");
+                    } else {
+                        assert!(device.items.iter().all(|i| !matches!(i.group.as_str(), "expert intake" | "expert waves")));
+                        if unavailable {
+                            assert!(device.items.iter().all(|i| i.group != "execution owners"));
+                        } else {
+                            assert!(planned("execution owners") > sample.intake);
+                        }
+                    }
                     assert_eq!(planned("host expert exchange"), sample.host_exchange, "pro={pro} {input:?}");
                     assert_eq!(planned("expert row indices"), sample.row_indices, "pro={pro} {input:?}");
                 }

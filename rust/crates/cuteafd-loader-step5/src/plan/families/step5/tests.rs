@@ -857,7 +857,8 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
         device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect::<Vec<_>>();
     assert_eq!(sparks.len(), 4);
     for device in sparks {
-        assert_eq!(device.used_bytes(), 123_761_553_312);
+        // BF16 intake is included in the execution owners.
+        assert_eq!(device.used_bytes(), 123_716_288_416);
         assert!(device.used_bytes() <= device.capacity_bytes);
     }
     for (gpus, gib, ranks) in [(1,32,6), (2,96,0)] {

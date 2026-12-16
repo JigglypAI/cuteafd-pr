@@ -1289,6 +1289,22 @@ pub(crate) fn peer_selection_digest(peer: SocketAddr) -> Result<Option<String>> 
         .get(&peer).map(|seal| seal.digest.clone()))
 }
 
+/// Cold-path diagnostics only. Use the worker's acknowledged rank and mapped
+/// budget, not an inference from address order or the lease's local rank.
+pub(crate) fn peer_ring_admission(peer: SocketAddr) -> Option<serde_json::Value> {
+    let seals = seals().lock().ok()?;
+    let seal = seals.get(&peer)?;
+    let report = seal.admission.as_ref()?;
+    let selection = &seal.endpoints.selection;
+    let model = selection.model()?;
+    Some(serde_json::json!({
+        "rank": report.rank, "world": selection.identity.world,
+        "geometry": selection.identity.geometry, "checkpoint": selection.identity.checkpoint,
+        "selection": seal.digest, "mapped_ring_bytes": report.mapped_ring_bytes,
+        "rings": model.rings, "endpoints": model.endpoints,
+    }))
+}
+
 /// Returns the sealed `worker_session_id` acknowledged by `peer` during model admission
 /// (`None` if the peer has not been sealed or did not publish a session ID).
 pub fn peer_worker_session_id(peer: SocketAddr) -> Result<Option<u64>> {
@@ -2950,6 +2966,15 @@ mod tests {
                     }));
                 }
                 select_model_admission(peers, &selection, Duration::from_secs(5))?;
+                for (rank, &peer) in peers.iter().enumerate() {
+                    let receipt = peer_ring_admission(peer).context("missing sealed ring receipt")?;
+                    assert_eq!(receipt["rank"], rank);
+                    assert_eq!(receipt["world"], 6);
+                    assert_eq!(receipt["selection"], selection.digest()?);
+                    assert_eq!(receipt["mapped_ring_bytes"], clients * 134217728);
+                    assert_eq!(receipt["endpoints"].as_array().unwrap().len(), clients);
+                    assert_eq!(receipt["rings"]["depth"], 8);
+                }
                 for required in [1, 2, 4] {
                     assert_eq!(require_peer_clients(peers, endpoint, required).is_ok(), clients >= required);
                 }

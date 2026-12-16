@@ -2540,6 +2540,16 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let retained_response_ring = if retain_final_response && !gpu_landing {
             Some(RegisteredResponseRing::new(&endpoint, response_ring)?)
         } else { None };
+        // Both descriptors have passed capacity checks, the QP is connected
+        // and initial receive posting has succeeded. Emit one joined record.
+        if let Some(index) = model_endpoint.filter(|_| config.timing) {
+            if let Some(admission) = crate::worker_selection::peer_ring_admission(addr) {
+                eprintln!("spark_ring_connected {}", serde_json::json!({
+                    "peer": addr, "endpoint": index, "admission": admission,
+                    "request": request_ring, "response": response_ring,
+                }));
+            }
+        }
         static NEXT_AUDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pinned_frame_audit_owner = format!("transport.endpoint.{}.pinned_frames",
             NEXT_AUDIT.fetch_add(1, Ordering::Relaxed));
@@ -5041,7 +5051,7 @@ fn elapsed_ms_optional(started: Option<Instant>) -> f64 {
     started.map(elapsed_ms).unwrap_or(0.0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct VerbsHostRdmaRing {
     slot_capacity_bytes: usize,
     slot_stride_bytes: usize,
@@ -6643,5 +6653,59 @@ mod persistent_tests {
             max_recv_wr: 8,
             max_sge: 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod installed_ring_receipts {
+    use super::*;
+    use cuteafd_core::{ExpertGeometry as G, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_placement::plan::checkpoint::{identity::CheckpointIdentity, CheckpointView, CoreView};
+
+    /// Produce CPU controls from the same packed wire geometry and selected
+    /// checkpoint identities as the coordinator. Never tag a control as a connection.
+    #[test]
+    #[ignore = "requires deployed snapshot metadata for the Spark qualification cards"]
+    fn installed_spark_ring_controls() -> Result<()> {
+        let hub = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
+        for (name, geometry, world, view, config) in [
+            ("glm5", G::GLM5, 4, CoreView::Original, include_str!("../../../../examples/configs/glm53-exl3-k4-mc-min.config")),
+            ("glm5_flash", G::GLM5_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/glm53-flash-exl3-k4-mc-min.config")),
+            ("mimo_v2", G::MIMO_V2_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/mimo-v26-flash-mxfp4-min.config")),
+            ("step5", G::STEP5, 3, CoreView::Original, include_str!("../../../../examples/configs/step5-exl3-k4-mc-min.config")),
+            ("qwen4_moe", G::QWEN4_MOE, 1, CoreView::K6Compact, include_str!("../../../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config")),
+        ] {
+            let setting = |prefix: &str| config.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
+            let snapshot = hub.join(format!("models--{}", setting("MODEL_ID=").replace('/', "--")))
+                .join("snapshots").join(setting("MODEL_REVISION="));
+            let selected = CheckpointView::select_with_manifest(&snapshot, view, None)?;
+            let checkpoint = CheckpointIdentity::from_view(&selected, None)?.fingerprint;
+            let split = matches!(name, "glm5" | "mimo_v2");
+            let ingress = if name == "qwen4_moe" { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
+            let mut endpoints = Vec::new();
+            if split {
+                endpoints.push(SparkEndpoint { capacity: 64, ingress,
+                    ring_depth: (name == "mimo_v2").then_some(1), partial_reply_bytes: None });
+            }
+            endpoints.push(SparkEndpoint { capacity: 2752, ingress, ring_depth: None, partial_reply_bytes: None });
+            for (depth, slot_bytes) in [(8, 8388608), (2, 4097), (3, 16777216)] {
+                let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth, slot_bytes, alignment: 4096 };
+                let mut links = vec![];
+                for spec in &endpoints {
+                    let (request, response) = spec.wire_bytes(geometry).unwrap();
+                    let pair = persistent_ring_geometry(rings.max_frame_bytes, request, response,
+                        slot_bytes, rings.alignment, spec.ring_depth.unwrap_or(depth))?;
+                    assert_eq!(pair.0.registered_span_bytes + pair.1.registered_span_bytes,
+                        spec.ring_bytes(geometry, rings).unwrap());
+                    links.push(pair);
+                }
+                eprintln!("spark_ring_cpu {}", serde_json::json!({
+                    "name": name, "world": world, "checkpoint": checkpoint, "rings": rings,
+                    "geometry": [geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
+                    "endpoints": endpoints, "links": links,
+                }));
+            }
+        }
+        Ok(())
     }
 }
