@@ -682,18 +682,19 @@ fn require_installed_snapshot(scope: &str, model_id: &str, revision: Option<&str
         hf_home.display(), revision.unwrap_or("main")))
 }
 
-/// Program families that only a Planned family's opt-in AOT scope exports
-/// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles).
-const OPT_IN_PLANNED_PROGRAMS: &[(&str, &[&str])] =
+/// Program families that only a family's opt-in AOT scope exports
+/// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles and the placement inputs).
+const OPT_IN_PROGRAMS: &[(&str, &[&str])] =
     &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"]), ("qwen4_moe", &["qwen4moe"])];
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
-/// - its installed checkpoint's family is Planned and `programs` (when the sweep
-///   plans against one) lacks that family's opt-in program families.
+/// - `programs` (when the sweep plans against one) lacks an opt-in program family its
+///   installed checkpoint needs. The planner refuses such a launch; the reason names
+///   what is missing.
 ///
 /// A pinned config whose checkpoint is missing is never exempt, and an installed
-/// checkpoint is always tested unless its family is Planned without its programs.
+/// checkpoint is always tested once its programs are there.
 fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_home: &std::path::Path,
     programs: Option<&std::path::Path>) -> Option<String> {
     let (model, revision) = (config["MODEL_ID"], config.get("MODEL_REVISION").copied());
@@ -701,19 +702,18 @@ fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_ho
         return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
     };
     let family = installed_checkpoint_detect(&snapshot);
-    if family.runtime() != cuteafd_loader_plan::plan::family::RuntimeStatus::Planned { return None; }
-    let (_, required) = OPT_IN_PLANNED_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
+    let (_, required) = OPT_IN_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
     let programs = programs?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
     let present = manifest["programs"].as_array().into_iter().flatten()
         .filter_map(|program| program["family"].as_str()).collect::<std::collections::BTreeSet<_>>();
     let missing = required.iter().filter(|name| !present.contains(*name)).collect::<Vec<_>>();
-    (!missing.is_empty()).then(|| format!("{model}@{}: Planned {} needs opt-in programs {missing:?} absent from {}",
+    (!missing.is_empty()).then(|| format!("{model}@{}: {} needs opt-in programs {missing:?} absent from {}",
         revision.unwrap_or("main"), family.id(), programs.display()))
 }
 
 #[test]
-fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_programs() {
+fn draft_config_exemption_covers_an_absent_checkpoint_only_when_unpinned() {
     let home = tempfile::tempdir().unwrap();
     let config = |pairs: &[(&'static str, &'static str)]| pairs.iter().copied()
         .collect::<std::collections::BTreeMap<_, _>>();
@@ -724,7 +724,7 @@ fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_progra
 }
 
 #[test]
-fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
+fn qwen4_moe_exemption_names_the_missing_opt_in_programs() {
     let home = tempfile::tempdir().unwrap();
     let model = "Qwen/Qwen4-35B-A3B-FP8";
     let revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
@@ -741,7 +741,7 @@ fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
     let manifest = home.path().join("PROGRAMS.json");
     std::fs::write(&manifest, r#"{"programs":[{"family":"qwen4"}]}"#).unwrap();
     let reason = draft_config_exemption(&config, home.path(), Some(&manifest)).unwrap();
-    assert!(reason.contains("Planned qwen4_moe") && reason.contains("qwen4moe"));
+    assert!(reason.contains(r#"qwen4_moe needs opt-in programs ["qwen4moe"] absent from"#));
     // Presence only removes the exemption; the actual installed sweep still
     // validates the bound ProgramKit and all runtime/placement contracts.
     std::fs::write(&manifest, r#"{"programs":[{"family":"qwen4moe"}]}"#).unwrap();

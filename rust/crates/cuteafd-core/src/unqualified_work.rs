@@ -69,6 +69,67 @@ pub fn warn_unqualified_work(area: &str, family: &str, cell: &str, detail: &str)
     );
 }
 
+/// A hardware result a serving cell can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measurement {
+    Fidelity,
+    LosslessSpeculation,
+    PrefixCache,
+    Vision,
+}
+
+impl Measurement {
+    pub const fn area(self) -> &'static str {
+        match self {
+            Self::Fidelity => "fidelity",
+            Self::LosslessSpeculation => "lossless_speculation",
+            Self::PrefixCache => "prefix_cache",
+            Self::Vision => "vision",
+        }
+    }
+
+    const fn detail(self) -> &'static str {
+        match self {
+            Self::Fidelity => "output fidelity against the reference has not been measured with these settings",
+            Self::LosslessSpeculation => "speculative output has not been compared with plain decoding on hardware with these settings",
+            Self::PrefixCache => "prefix-cache restores have not been compared with a fresh prefill on hardware with these settings",
+            Self::Vision => "image input has not been measured on hardware with these settings",
+        }
+    }
+}
+
+/// Cells with hardware results: the results, then each setting they depend on with the values
+/// they cover. A setting that is not listed does not affect them.
+#[derive(Debug)]
+pub struct MeasuredCells(
+    pub &'static [Measurement],
+    pub &'static [(&'static str, &'static [&'static str])],
+);
+
+impl MeasuredCells {
+    fn covers(&self, cell: &[(&'static str, String)]) -> bool {
+        self.1.iter().all(|(key, values)| {
+            cell.iter().any(|(name, value)| name == key && values.contains(&value.as_str()))
+        })
+    }
+}
+
+/// One warning for each of `wanted` that no row of `measured` covers. It never refuses:
+/// the cell runs, and the warning says which result is missing.
+pub fn unmeasured(
+    family: &'static str,
+    cell: &[(&'static str, String)],
+    wanted: &[Measurement],
+    measured: &[MeasuredCells],
+) -> Vec<UnqualifiedWorkWarning> {
+    let label = cell.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("/");
+    wanted
+        .iter()
+        .filter(|&&wanted| !measured.iter().any(|row| row.0.contains(&wanted) && row.covers(cell)))
+        .map(|wanted| UnqualifiedWorkWarning::new(wanted.area(), family, label.clone(), wanted.detail()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +243,25 @@ mod tests {
         assert_eq!(captured[1].fields, captured[0].fields);
         assert_eq!(captured[1].target, UNQUALIFIED_WORK_TARGET);
         assert_eq!(captured[1].level, Some(Level::WARN));
+    }
+
+    #[test]
+    fn unmeasured_warns_once_for_each_result_no_row_covers() {
+        const MEASURED: &[MeasuredCells] = &[
+            MeasuredCells(&[Measurement::Fidelity], &[("checkpoint", &["fp8", "k4"])]),
+            MeasuredCells(
+                &[Measurement::LosslessSpeculation],
+                &[("checkpoint", &["k4"]), ("layout", &["1xRTX+0xSpark"])],
+            ),
+        ];
+        let cell = |layout: &str| [("checkpoint", "k4".to_owned()), ("layout", layout.to_owned())];
+        let wanted = [Measurement::Fidelity, Measurement::LosslessSpeculation];
+        assert!(unmeasured("test", &cell("1xRTX+0xSpark"), &wanted, MEASURED).is_empty());
+        let warnings = unmeasured("test", &cell("2xRTX+0xSpark"), &wanted, MEASURED);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].format().starts_with(
+            "[UNQUALIFIED_WORK] area=lossless_speculation family=test cell=checkpoint=k4/layout=2xRTX+0xSpark: "
+        ));
+        assert_eq!(unmeasured("test", &cell("1xRTX+0xSpark"), &[Measurement::PrefixCache], MEASURED).len(), 1);
     }
 }
