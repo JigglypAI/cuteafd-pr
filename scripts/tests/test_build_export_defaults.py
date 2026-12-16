@@ -143,3 +143,63 @@ def test_wip_allocator_features_keep_the_validation_allowlist(features, expected
                             env={**minimal_env(), 'CUTEAFD_WIP_CARGO_FEATURES': features},
                             text=True, capture_output=True, timeout=120)
     assert result.returncode == expected, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('role', ['coordinator', 'expert'])
+def test_release_artifacts_purge_stale_exl3_and_fp8_directories(tmp_path, role):
+    """M5 (#868): build-release-artifacts.sh purges stale exl3/ and fp8/ directories
+    before staging while preserving sibling artifacts and keeping all scoped packages."""
+    script = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
+    start = script.index('IFS=\';\' read -ra release_family_list <<<"$expert_families"')
+    end = script.index('\ninstall -m 0644 "$build_root/native/v41_experts/v41_experts.json"', start)
+    block = script[start:end]
+
+    build_root = tmp_path / 'build'
+    output = tmp_path / 'output'
+    (build_root / 'source/third_party').mkdir(parents=True)
+    (build_root / 'source/third_party/sparkinfer.lock.json').write_text('{"revision":"deadbeef"}\n')
+    for pkg in ('native/exl3-glm-k45', 'native/fp8/fp8-glm', 'native/fp8/fp8-mimo'):
+        (build_root / pkg).mkdir(parents=True, exist_ok=True)
+    (output / 'exl3/stale-exl3').mkdir(parents=True)
+    (output / 'exl3/stale-exl3/old.so').write_bytes(b'old')
+    (output / 'fp8/stale-fp8').mkdir(parents=True)
+    (output / 'fp8/stale-fp8/old.so').write_bytes(b'old')
+    (output / 'keep.txt').write_text('sibling')
+
+    fake = (
+        'python3() {\n'
+        '  if [[ "${1:-}" == "-c" ]]; then printf "deadbeef\\n"; return 0; fi\n'
+        '  local cmd="${2:-}" pkg="" out=""\n'
+        '  while (($#)); do case "$1" in --package) pkg="$2"; shift 2 ;; --output) out="$2"; shift 2 ;; *) shift ;; esac; done\n'
+        '  if [[ "$cmd" == install ]]; then mkdir -p "$out"; touch "$out/ok"; fi\n'
+        '}\n'
+    )
+    base_env = {
+        'PATH': '/usr/bin:/bin',
+        'role': role,
+        'output_dir': str(output),
+        'build_root': str(build_root),
+        'bf16_families': '',
+    }
+
+    # Empty scope leaves clean empty exl3/ and fp8/ directories and preserves sibling files.
+    subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', fake + block],
+        check=True,
+        env={**base_env, 'expert_families': ''},
+    )
+    assert (output / 'exl3').is_dir() and list((output / 'exl3').iterdir()) == []
+    assert (output / 'fp8').is_dir() and list((output / 'fp8').iterdir()) == []
+    assert (output / 'keep.txt').read_text() == 'sibling'
+
+    # Multi-package scope purges stale subdirs first and preserves every package staged across the loop.
+    (output / 'exl3/stale-exl3').mkdir()
+    (output / 'fp8/stale-fp8').mkdir()
+    subprocess.run(
+        ['bash', '-euo', 'pipefail', '-c', fake + block],
+        check=True,
+        env={**base_env, 'expert_families': 'glm:exl3-k45;glm:fp8;mimo:fp8'},
+    )
+    assert sorted(p.name for p in (output / 'exl3').iterdir()) == ['exl3-glm-k45']
+    assert sorted(p.name for p in (output / 'fp8').iterdir()) == ['fp8-glm', 'fp8-mimo']
+    assert (output / 'keep.txt').read_text() == 'sibling'

@@ -342,6 +342,7 @@ mv -f "$prov_tmp" "$output_dir/COMPILER_PROVENANCE.json"
 IFS=';' read -ra release_family_list <<<"$expert_families"
 # Like fp8/, the exl3/ directory always exists so the release image can COPY it
 # when the scope ships no EXL3 family (a deepseek_v41-scoped build has none).
+rm -rf "${output_dir:?}/exl3"
 install -d "$output_dir/exl3"
 for release_family in "${release_family_list[@]}"; do
   [[ "$release_family" == *:exl3-k* ]] || continue
@@ -369,6 +370,7 @@ if [[ "$role" == coordinator ]]; then
     esac
   done
 fi
+rm -rf "${output_dir:?}/fp8"
 mkdir -p "$output_dir/fp8"
 fp8_revision="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$build_root/source/third_party/sparkinfer.lock.json")"
 for release_family in "${release_family_list[@]}"; do
