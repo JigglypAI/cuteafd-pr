@@ -4,7 +4,7 @@
 //! slot until the final FP32 read on the lane. Decode and verify run one
 //! serialized unit on slot 0.
 use super::*;
-use crate::shared::{experts::{rtx::{exl3::Exl3Tp2, RtxExpertLayer}, staging::RouteStaging},
+use crate::shared::{experts::{rtx::{exl3::{Exl3Lane, Exl3Tp2}, RtxExpertLayer}, staging::RouteStaging},
     spark_intake::SparkLink, spark_waves::{self, WaveTicket}};
 use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor, ExpertV2Dtype,
     ExpertV2SourceKind, expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16};
@@ -102,7 +102,8 @@ unsafe fn send_wave(link: &mut SparkLink<'_>, sequence: &mut u64, kind: ExpertV2
 
 pub struct SparkExecutor<'w, 'a> {
     pub(super) rank: RankExecutor<'w, 'a>,
-    local: Option<Exl3Tp2<'a>>,
+    // After `rank`, whose graphs captured these experts; the lane keeps `rank`'s stream for them.
+    local: Option<Exl3Lane<'a>>,
     link: DeviceOwner<'a, SparkLink<'a>>,
     add: cuteafd_ffi::F32Add<'a>,
     sequence: u64,
@@ -132,6 +133,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         ensure!(rank.ordinary.len() <= exchange.waves(),
             "ERNIE ordinary slots {} exceed the Spark exchange's {} return slots", rank.ordinary.len(), exchange.waves());
         let cancellation = SparkCancellation::new(exchange.cancellation()?);
+        let local = local.map(|experts| Exl3Lane::new(experts, &rank.stream));
         Ok(Self { rank, local, link, add, sequence: 0, routes, cancellation, released: false, pending: None, speculative: None })
     }
 
@@ -395,7 +397,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                                     finish_local_front(&ffn, layer, dense, rows)
                                 },
-                                |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
+                                |rows| finish_local_routed(local.as_deref_mut(), &ffn, layer, dense, rows, &rank.stream),
                             )?;
                         }
                     } else {
@@ -455,7 +457,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                         attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                                         finish_local_front(&ffn, layer, dense, rows)
                                     },
-                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
+                                    |rows| finish_local_routed(local.as_deref_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
                             }
                         } else {
@@ -521,7 +523,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                         attn.post_pre(layer, true, rows, attn.b("delta")?)?;
                                         finish_local_front(&ffn, layer, dense, rows)
                                     },
-                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
+                                    |rows| finish_local_routed(local.as_deref_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
                             }
                         } else {
@@ -627,7 +629,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                     pass: InFlight { link: &mut *self.link, cancellation: &self.cancellation, complete: false },
                     slots: (0..waves).map(|_| None).collect(),
                     rank: &self.rank,
-                    local: self.local.as_mut(),
+                    local: self.local.as_deref_mut(),
                     add: &self.add,
                     sequence: &mut self.sequence,
                     routes: &self.routes,
@@ -1069,6 +1071,20 @@ pub fn unit_ffns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_experts_outlive_a_failed_completion_record() -> Result<()> {
+        use crate::shared::{experts::rtx::exl3::assert_drains_before_stream_destruction, memory::device::Device};
+        // An executor needs programs, weights and a Spark link the CPU fixture has not. This drops
+        // its experts after its rank's stream handles, as the executor's field order does.
+        let _: for<'r, 'w, 'a> fn(&'r SparkExecutor<'w, 'a>) -> &'r Option<Exl3Lane<'a>> = |executor| &executor.local;
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let local = Exl3Lane::new(Exl3Tp2::failed_record_for_test(device, stream.raw)?, &stream);
+        assert_drains_before_stream_destruction(&fixture, (stream, local))
+    }
 
     #[test]
     fn cancellation_precedes_wait_release_and_survives_owner_exit() {

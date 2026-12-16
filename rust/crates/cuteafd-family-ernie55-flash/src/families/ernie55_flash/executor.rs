@@ -1181,6 +1181,8 @@ pub struct PairExecutor<'w, 'a> {
     ranks: [RankExecutor<'w, 'a>; 2],
     experts: Option<[crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2]>,
     remote: Option<pair_remote::PairRemote<'a>>,
+    // After `experts`: its caches keep both rank streams, which experts that failed to record their
+    // completion drain on Drop.
     prefix: TargetPrefix<'a>,
     terminal: bool,
     pending: Option<PendingOrdinaryDecode>,
@@ -2472,6 +2474,13 @@ mod tests {
         let plain = step.slot_planes(false, false)?;
         assert_eq!((plain.len(), plain[0].0, words(&plain[0].1)), (1, "slots", slots.to_vec()));
         Ok(())
+    }
+    #[test]
+    fn pair_prefix_keeps_the_rank_streams_past_the_experts() {
+        // A pair needs weights and kernels the CPU fixture has not: read its drop order.
+        let fields = include_str!("executor.rs").split("pub struct PairExecutor<").nth(1).unwrap().split("\n}").next().unwrap();
+        let at = |field: &str| fields.find(field).unwrap_or_else(|| panic!("{field} in {fields}"));
+        assert!(at("\n    ranks: ") < at("\n    experts: ") && at("\n    experts: ") < at("\n    prefix: "));
     }
     #[test]
     fn transformed_batch_read_is_ordered_before_head_reuse_after_consumer_error() -> Result<()> {

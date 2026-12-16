@@ -22,6 +22,7 @@ use super::graphs::{Hy4Graphs, Key as GraphKey, Section as GraphSection};
 use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::Hy4RankWeights;
 use crate::families::hy4_common::bms::{self as bms, BmsCache, BmsRank, BmsRanks, ContextBms, GatheredBms, SealMember};
+use crate::families::hy4_common::drain::StreamDrain;
 use crate::families::hy4_common::live::{self, LivePrograms};
 use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
 use crate::families::hy4_common::native::{Hy4NativeScratch, HY4_NATIVE_TAGS};
@@ -30,7 +31,7 @@ use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
-use crate::shared::experts::rtx::exl3::Exl3Tp2;
+use crate::shared::experts::rtx::exl3::{Exl3Lane, Exl3Tp2};
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
 use crate::shared::experts::staging::RouteStaging;
 use crate::shared::launch_grid::Fp8QuantizeGrid;
@@ -863,6 +864,8 @@ fn launch_rank_lm_head(
 }
 
 struct RankRuntime<'a> {
+    /// Must stay first: drains `stream` before anything below is released.
+    _drain: StreamDrain<'a>,
     graphs: Hy4Graphs<'a>,
     device: Device<'a>,
     stream: Rc<Stream<'a>>,
@@ -877,7 +880,8 @@ struct RankRuntime<'a> {
     bf16_add: Bf16Add<'a>,
     f32_add: F32Add<'a>,
     quantize_grid: Fp8QuantizeGrid,
-    onboarded_experts: RefCell<Option<Exl3Tp2<'a>>>,
+    /// The lane keeps `stream` for these experts, which drop after the rank's own handles.
+    onboarded_experts: RefCell<Option<Exl3Lane<'a>>>,
     /// A BMS launch's writer and seal on this rank (RFC #402).
     bms: Option<Rc<BmsRank<'a>>>,
     /// The `*_live` twins bucketed sections launch (#648); empty unless buckets resolved active,
@@ -2307,7 +2311,9 @@ impl<'a> Hy4Engine<'a> {
             let bf16_add = device.run(|| device.library.bf16_add())?;
             let f32_add = device.run(|| device.library.f32_add())?;
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
+            let onboarded = onboarded_experts[rank].take().map(|experts| Exl3Lane::new(experts, &stream));
             ranks.push(RankRuntime {
+                _drain: StreamDrain::new(&stream, "Hy4 rank"),
                 graphs: Hy4Graphs::new(),
                 device,
                 stream,
@@ -2322,7 +2328,7 @@ impl<'a> Hy4Engine<'a> {
                 bf16_add,
                 f32_add,
                 quantize_grid,
-                onboarded_experts: RefCell::new(onboarded_experts[rank].take()),
+                onboarded_experts: RefCell::new(onboarded),
                 bms: None,
                 live: LivePrograms::default(),
                 narrow: None,
@@ -6533,6 +6539,13 @@ fn build_hy4_spark_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rank_drains_before_release_and_keeps_its_stream_for_its_experts() -> anyhow::Result<()> {
+        use super::*;
+        let _: for<'r, 'a> fn(&'r RankRuntime<'a>) -> &'r RefCell<Option<Exl3Lane<'a>>> = |rank| &rank.onboarded_experts;
+        crate::families::hy4_common::drain::assert_rank_drains_before_release(include_str!("execution.rs"))
+    }
+
     #[test]
     fn hy4_graph_boundary_uses_event_cycles_without_host_drain() {
         let source = include_str!("execution.rs")

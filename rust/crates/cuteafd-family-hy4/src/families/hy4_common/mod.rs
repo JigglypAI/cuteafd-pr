@@ -11,6 +11,7 @@ use cuteafd_ffi::programs::{Program, ProgramSpec, Programs};
 use cuteafd_loader_hy4::families::hy4_records::RecordPrograms;
 
 pub mod bms;
+pub mod drain;
 pub mod golden;
 pub mod live;
 pub mod native;

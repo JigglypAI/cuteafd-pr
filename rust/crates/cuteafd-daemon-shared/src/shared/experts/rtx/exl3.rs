@@ -11,7 +11,7 @@ use crate::shared::experts::{
     },
     layer::ExpertLayer,
 };
-use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event};
+use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event, Stream};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry, ExpertGeometry};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -1098,10 +1098,31 @@ impl Exl3Tp2<'_> {
     }
 }
 
-#[cfg(test)]
+/// A rank's experts with the stream they launch on. Experts that failed to record their completion
+/// drain that stream on Drop, so they share it: their owner may drop its own handles first.
+pub struct Exl3Lane<'a> {
+    experts: Exl3Tp2<'a>,
+    // Last: the experts' drain precedes the stream's destruction.
+    _stream: Rc<Stream<'a>>,
+}
+impl<'a> Exl3Lane<'a> {
+    /// `stream` is the one every launch of `experts` names.
+    pub fn new(experts: Exl3Tp2<'a>, stream: &Rc<Stream<'a>>) -> Self {
+        Self { experts, _stream: Rc::clone(stream) }
+    }
+}
+impl<'a> std::ops::Deref for Exl3Lane<'a> {
+    type Target = Exl3Tp2<'a>;
+    fn deref(&self) -> &Self::Target { &self.experts }
+}
+impl std::ops::DerefMut for Exl3Lane<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.experts }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl<'a> Exl3Tp2<'a> {
     /// A rank without weights or modules that could not record its completion on `stream`.
-    pub(in crate::shared::experts) fn failed_record_for_test(device: Device<'a>, stream: *mut c_void) -> Result<Self> {
+    pub fn failed_record_for_test(device: Device<'a>, stream: *mut c_void) -> Result<Self> {
         let geometry = ExpertGeometry::DEEPSEEK_V41;
         let mut completion = RankCompletion::new(Event::new(device)?);
         completion.fail_record_for_test(stream);
@@ -1114,8 +1135,8 @@ impl<'a> Exl3Tp2<'a> {
     }
 }
 /// Drop `owner`, which owns one stream: every drain must precede that stream's destruction.
-#[cfg(test)]
-pub(in crate::shared::experts) fn assert_drains_before_stream_destruction<T>(
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_drains_before_stream_destruction<T>(
     fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture, owner: T) -> Result<()> {
     let before = fixture.events()?.len();
     drop(owner);
