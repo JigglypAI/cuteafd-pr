@@ -8,6 +8,7 @@ use super::native::Hy4NativeScratch;
 use super::programs::{Hy4Programs, MlaSplitPlan};
 use super::weights::{Hy4EngramHost, Hy4EngramWave, Hy4RankWeights};
 use crate::families::hy4_common::bms::{self as bms, call_ends, prefill_sealer, BmsRank, BmsRanks, ContextBms, GatheredBms, SealMember};
+use crate::families::hy4_common::drain::StreamDrain;
 use crate::families::hy4_common::live::{self, LivePrograms};
 use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
@@ -849,7 +850,9 @@ fn live_section_programs<'p, 'a>(p: &'p Hy4Programs<'a>) -> Vec<&'p Program<'a>>
 }
 
 struct RankRuntime<'a> {
-    /// Must be first so CUDA graphs drain and destroy before any captured storage
+    /// Must stay first: drains `stream` before anything below is released.
+    _drain: StreamDrain<'a>,
+    /// Must be next so CUDA graphs drain and destroy before any captured storage
     /// or `RankCompletion` event in `onboarded_experts` drops.
     graphs: Hy4Graphs<'a>,
     device: Device<'a>,
@@ -889,13 +892,6 @@ impl RankBms<'_> {
     /// DSA layer `layer`'s BMS layer.
     fn layer(&self, layer: usize) -> Result<usize> {
         self.dsa_index_of.get(&layer).copied().with_context(|| format!("Hy4-flash layer {layer} is not a DSA layer"))
-    }
-}
-
-impl Drop for RankRuntime<'_> {
-    fn drop(&mut self) {
-        // The stream may outlive this rank's storage: drain before any of it is released.
-        self.stream.drain_or_abort("Hy4-flash rank");
     }
 }
 
@@ -2445,6 +2441,7 @@ impl<'a> Hy4Engine<'a> {
             let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
             let onboarded = onboarded_experts[rank].take().map(|experts| Exl3Lane::new(experts, &stream));
             ranks.push(RankRuntime {
+                _drain: StreamDrain::new(&stream, "Hy4-flash rank"),
                 graphs: Hy4Graphs::new(),
                 device,
                 stream,
@@ -7171,17 +7168,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn onboarded_experts_outlive_a_failed_completion_record() -> anyhow::Result<()> {
-        use crate::shared::experts::rtx::exl3::assert_drains_before_stream_destruction;
-        // A rank needs programs and weights the CPU fixture has not. This drops its experts after
-        // its stream handles, as the rank's field order does on one RTX.
+    fn a_rank_drains_before_release_and_keeps_its_stream_for_its_experts() -> anyhow::Result<()> {
         let _: for<'r, 'a> fn(&'r RankRuntime<'a>) -> &'r RefCell<Option<Exl3Lane<'a>>> = |rank| &rank.onboarded_experts;
-        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
-        let library = fixture.load()?;
-        let device = Device { library: &library, id: 0 };
-        let stream = Rc::new(Stream::new(device)?);
-        let experts = Exl3Lane::new(Exl3Tp2::failed_record_for_test(device, stream.raw)?, &stream);
-        assert_drains_before_stream_destruction(&fixture, (stream, experts))
+        crate::families::hy4_common::drain::assert_rank_drains_before_release(include_str!("execution.rs"))
     }
 
     #[test]
