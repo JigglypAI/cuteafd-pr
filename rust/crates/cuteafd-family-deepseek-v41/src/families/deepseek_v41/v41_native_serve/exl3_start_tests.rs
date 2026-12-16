@@ -372,7 +372,7 @@ fn exl3_starts_pass_admission() -> Result<()> {
     Ok(())
 }
 
-/// The same over the published headers, with the vision tower each of those starts opens.
+/// The same over the published headers, with the vision tower each of those starts opens and MIN's push plan.
 #[test]
 #[ignore = "reads the headers of the published MIN and MAX checkpoints: CUTEAFD_V41_EXL3_MIN, CUTEAFD_V41_EXL3_MAX"]
 fn published_exl3_starts_pass_admission() -> Result<()> {
@@ -381,12 +381,50 @@ fn published_exl3_starts_pass_admission() -> Result<()> {
         let tower = crate::families::deepseek_v41::v41_vision::VisionRuntime::names();
         let catalog = cuteafd_loader_placement::read_official_v41_role_catalog(&snapshot, "vision", |name| tower.iter().any(|own| own == name))?;
         assert_eq!(catalog.tensors().len(), tower.len());
+        if quant.name == "min" { check_spark_push(&snapshot, None, snapshot.ancestors().nth(4).context("hub root")?)?; }
         for dspark in [false, true] {
             let admitted = admit_start(quant, &snapshot, dspark).with_context(|| format!("{} drafter {dspark}", quant.name))?;
             eprintln!("{} drafter {dspark}: {} local layers, {} pool tokens", quant.name, admitted.placement.onboard_layers, admitted.placement.pool_tokens);
         }
     }
     Ok(())
+}
+
+/// The push to two Sparks is planned from a catalog opened anew, beside the Engram source the coordinator
+/// serves from, and lands every rank's experts where the Spark itself expects them.
+fn check_spark_push(snapshot: &std::path::Path, engram: Option<std::path::PathBuf>, root: &std::path::Path) -> Result<()> {
+    use crate::shared::memory::push_exl3::RankPlan;
+    let mut args = start_args(V41_EXL3_MIN, snapshot, std::path::Path::new("/unused.so"), false)?;
+    args.engram_snapshot = engram;
+    let catalog = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::open_v41_catalog(
+        &args.snapshot, args.engram_snapshot.as_deref())?;
+    let admission = admission::plan_sparks(&args, &catalog, 0, 2752, false, false)?.context("a Spark admission")?;
+    let pushed = admission.push_catalog_for_test()?;
+    let source = |catalog: &OfficialV41Catalog| super::engram_source(catalog).map(|source| source.label());
+    assert!(source(&catalog).is_some());
+    assert_eq!(source(&pushed), source(&catalog));
+    let (layers, assignments) = admission.admitted();
+    assert_eq!((layers.len(), assignments.len()), (40, 2));
+    for (rank, assignment) in assignments.iter().enumerate() {
+        let own = cuteafd_loader_placement::read_official_v41_spark_catalog(snapshot, rank, 2)?;
+        let plan = |catalog| RankPlan::new(catalog, &layers, 2, rank, usize::try_from(assignment.resident_bytes)?);
+        let (planned, expected) = (plan(&pushed)?, plan(&own)?);
+        assert!(planned.placement == expected.placement, "rank {rank} placement");
+        assert_eq!(planned.layout.logical_bytes(), expected.layout.logical_bytes());
+        let files = |plan: &RankPlan, catalog| Ok::<_, anyhow::Error>(plan.checked(catalog, root, 2, rank)?.plan.files.clone());
+        assert_eq!(files(&planned, &pushed)?, files(&expected, &own)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn exl3_spark_push_plans_what_each_spark_expects() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+    let other = home.path().join("other-tables");
+    cuteafd_loader_placement::plan::testing::write_v41_engram_source(&other);
+    check_spark_push(&snapshot, None, home.path())?;
+    check_spark_push(&snapshot, Some(other), home.path())
 }
 
 fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {
