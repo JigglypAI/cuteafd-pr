@@ -34,7 +34,9 @@ pub struct SparkAdmission {
     engram_load: Option<super::memory::push_engram::EngramLoadCoordinatorPlan>,
     engram_prepopulated_map: Option<cuteafd_core::remote_arena::EngramColumnMap>,
     engram_is_local_mount: bool,
-    view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    /// The checkpoint the push group is planned from. The coordinator's own view where that one names a
+    /// second checkpoint: its catalog needs it, and the workers' view must not name it.
+    push_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
 }
 
 impl SparkAdmission {
@@ -178,8 +180,10 @@ impl SparkAdmission {
             Some(snapshot.to_path_buf())
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
+        let push_view = catalog.and_then(|catalog| catalog.selected_view()).filter(|own| own.companion().is_some()).unwrap_or(view);
+        ensure!(push_view.snapshot() == snapshot, "Spark admission catalog is another checkpoint than its workers'");
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
-            qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, view: view.clone() })
+            qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
     }
 
     /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
@@ -216,7 +220,7 @@ impl SparkAdmission {
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
-            qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, view: view.clone() })
+            qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: view.clone() })
     }
 
     fn selection(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -352,6 +356,12 @@ impl SparkAdmission {
         (self.selection.layers(), &self.assignments)
     }
 
+    /// Test-only: the checkpoint as the push driver reopens it on its own thread.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn push_catalog_for_test(&self) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
+        cuteafd_loader::read_expert_catalog_view(&self.push_view)
+    }
+
     /// Whether this admission opens a push group (Spark experts on SparkNest).
     pub fn pushes(&self) -> bool { self.push_snapshot.is_some() }
 
@@ -390,7 +400,7 @@ impl SparkAdmission {
             let assignments = self.assignments.clone();
             let layers = self.selection.layers();
             let manifest = self.push_manifest.clone();
-            let view = self.view.clone();
+            let view = self.push_view.clone();
             let cancel = pending.cancellation_handle();
             let (streams, ranks) = match coordinator {
                 Some((streams, ranks)) => (streams, Some(ranks)),

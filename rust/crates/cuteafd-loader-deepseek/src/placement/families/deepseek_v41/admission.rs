@@ -155,11 +155,17 @@ pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, d
 }
 
 /// [`graph_allowance`] is a census of FP8 graphs. An EXL3 layer captures more launches (`wo_a` 41 instead of 2).
-pub fn unmeasured_exl3_graphs(catalog: &cuteafd_loader_placement::OfficialV41Catalog, ranks: usize,
+/// The peaks are from the first starts of the two 1214 quants with one request at a time (#887).
+pub fn exl3_graphs_measured_serially(catalog: &cuteafd_loader_placement::OfficialV41Catalog, ranks: usize,
     decode_graphs: bool) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    let detail = if ranks == 1 {
+        "EXL3 decode graphs peaked at 936 MiB with one request at a time; parallel requests are not measured and may need more"
+    } else {
+        "EXL3 decode graphs peaked at 864 MiB on RTX 0 and 878 MiB on RTX 1 with one request at a time and 32K context; \
+         parallel requests are not measured and may need more"
+    };
     (decode_graphs && !catalog.exl3_core().is_empty()).then(|| cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
-        "graph_reserve", "deepseek_v41", format!("{ranks}xRTX EXL3"),
-        "the decode graph reserve was measured on the FP8 checkpoint; EXL3 graphs are larger and not measured yet"))
+        "graph_reserve", "deepseek_v41", format!("{ranks}xRTX EXL3"), detail))
 }
 
 /// Component identities used by calibrated/offline reconciliation. Live startup
