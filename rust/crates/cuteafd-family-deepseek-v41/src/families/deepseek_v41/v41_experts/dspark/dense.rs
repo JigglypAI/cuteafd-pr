@@ -1,7 +1,7 @@
 //! Sizes of a drafter whose dense matrices are EXL3, from checkpoint headers alone: what its owners allocate, known before
 //! any payload is read.
 use super::{DsparkAttentionWave, ProjectionKind};
-use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreScratch};
 use crate::families::deepseek_v41::v41_shared_ffn::SharedFfnStorage;
 use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights};
 use anyhow::{ensure, Context, Result};
@@ -65,7 +65,7 @@ impl DenseLayouts {
                 sum.checked_add(self.projection_bytes(kind, capacity, false)?).context("dSpark projection wave budget overflow"))
     }
     pub fn chain_scratch_bytes(&self, library: &NativeLibrary, capacity: u32) -> Result<usize> {
-        CoreScratch::device_bytes(library, &self.chain_matrices(), Rows::of(capacity as usize, true))
+        CoreScratch::device_bytes(library, &self.chain_matrices(), owner_rows(capacity as usize, true))
     }
     pub fn attention_output_bytes(&self, capacity: u32) -> Result<usize> {
         let rows = capacity as usize;
@@ -101,10 +101,10 @@ impl HeadLayouts {
             halves: [Matrix::of(&core_layout(head, 0, 2)?)?, Matrix::of(&core_layout(head, 1, 2)?)?] })).transpose()
     }
     pub fn whole_scratch(&self, library: &NativeLibrary, rows: usize) -> Result<usize> {
-        CoreScratch::device_bytes(library, &[self.whole], Rows::of(rows, true))
+        CoreScratch::device_bytes(library, &[self.whole], owner_rows(rows, true))
     }
     pub fn half_scratch(&self, library: &NativeLibrary, rows: usize) -> Result<[usize; 2]> {
-        let [left, right] = self.halves.map(|half| CoreScratch::device_bytes(library, &[half], Rows::of(rows, true)));
+        let [left, right] = self.halves.map(|half| CoreScratch::device_bytes(library, &[half], owner_rows(rows, true)));
         Ok([left?, right?])
     }
 }

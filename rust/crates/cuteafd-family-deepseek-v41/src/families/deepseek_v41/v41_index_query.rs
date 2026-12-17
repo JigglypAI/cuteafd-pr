@@ -6,8 +6,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -165,7 +164,7 @@ impl<'a> IndexQueryWeights<'a> {
             IndexQueryWeightsBackend::Fp8 { .. } => IndexQueryWave::device_bytes(self.library, capacity),
             IndexQueryWeightsBackend::Trellis { wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(capacity as usize, decode)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], owner_rows(capacity as usize, decode)))?;
                 Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
@@ -199,7 +198,7 @@ impl<'a> IndexQueryWeights<'a> {
                 IndexQueryStorageBackend::Fp8 { fp8, scratch, alpha }
             }
             IndexQueryWeightsBackend::Trellis { programs, wq_b } => {
-                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(unit as usize, decode), Tag::workspace("v41/index-query"))?;
+                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], owner_rows(unit as usize, decode), Tag::workspace("v41/index-query"))?;
                 IndexQueryStorageBackend::Trellis(CoreMatrix::new(programs, WQ_B, wq_b, &shared)?)
             }
         };

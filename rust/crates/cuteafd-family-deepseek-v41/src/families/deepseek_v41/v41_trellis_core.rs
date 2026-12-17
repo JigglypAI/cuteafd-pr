@@ -1146,7 +1146,7 @@ mod tests {
         // Allocate GPU buffers, tables and one scratch for every route.
         let (widest, tag) = (*ROUTE_ROWS.iter().max().unwrap(), Tag::workspace("v41/test-wo-a"));
         let wo_a = WoAWeights::new(device, gpu_slices, Allocation::new(device, weight_layout::WO_A_TABLE_BYTES, tag)?)?;
-        let shared = CoreScratch::new(library, &[wo_a.matrix()?], Rows { decode: widest, prefill: widest }, tag)?;
+        let shared = CoreScratch::new(library, &[wo_a.matrix()?], Rows { prefill: widest, ..Rows::lane(widest, true) }, tag)?;
         library.copy_h2d(shared.scratch(), &vec![0xa5u8; shared.scratch().bytes])?;
         let matrix = CoreMatrix::wo_a(programs, &wo_a, &shared)?;
         let d_input = Allocation::new(device, widest * 65536, tag)?;

@@ -1,5 +1,6 @@
 //! What an EXL3 drafter allocates is what the planner charges, for both published quants.
-use super::DsparkWeights;
+use super::{DsparkAttentionWave, DsparkWeights, ProjectionKind};
+use crate::shared::memory::{DeviceAllocation, LoadStream, TEST};
 use anyhow::Result;
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::{self, owners::{draft_capacity, NativePrograms},
     resident::{exl3_draft_expert_bytes, Fp8Head}, DraftInventory};
@@ -25,9 +26,10 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
         let home = tempfile::tempdir()?;
         let catalog = read_official_v41_catalog(&write_v41_exl3_hub(home.path(), quant))?;
-        let programs = NativePrograms::new(&manifest, 188)?.with_core(catalog.exl3_core(), true)?;
         for (context, decode_rows, requests, lanes) in [(2048u32, 64u32, 16u32, 1u8), (4096, 128, 64, 2)] {
             let case = format!("{} context {context} C{requests} lanes {lanes}", quant.name);
+            let _server = crate::families::deepseek_v41::graph_policy::server_rows_for_test(decode_rows);
+            let programs = NativePrograms::new(&manifest, 188)?.with_core(catalog.exl3_core(), true, decode_rows.into())?;
             let capacity = draft_capacity(requests.into(), lanes.into(), width as u64)?;
             let arenas = deepseek_v41::exl3_draft_arenas(&catalog, &root.join("V41_FP8_AOT.json"), capacity, true)?;
             let (rows, decode, concurrency, wide) = (u64::from(context), u64::from(decode_rows), u64::from(requests), width as u64);
@@ -57,4 +59,29 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     }
     assert!(differing.is_empty(), "{}", differing.join("\n"));
     Ok(())
+}
+
+impl DsparkWeights<'_> {
+    /// Every EXL3 matrix of a chain of `requests` at full width, in the chain's own owners and scratch. A whole chain needs the
+    /// draft experts' and attention's kernels, which the mock library has not. Returns the rows it ran.
+    pub(in crate::families::deepseek_v41) fn run_chain_matrices(&self, requests: u32) -> Result<u32> {
+        let shared = self.chain_scratch(requests)?;
+        let rows = requests * self.draft_width as u32;
+        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
+        let stream = LoadStream { library: self.library, raw: self.library.cuda_stream_create()? };
+        let planes = [(); 2].map(|()| DeviceAllocation::new(self.library, capacity as usize * 10240, TEST).unwrap());
+        for stage in 0..3 {
+            for kind in [ProjectionKind::QueryA(stage), ProjectionKind::QueryB(stage), ProjectionKind::Kv(stage)] {
+                // SAFETY: for the mock library, which launches nothing.
+                unsafe { self.projection(kind, capacity, shared.as_ref(), usize::MAX)?.execute(rows)?; }
+            }
+            // SAFETY: as above.
+            unsafe { self.attention_output(stage, capacity, shared.as_ref(), usize::MAX)?.execute(rows)?; }
+            let mut ffn = self.shared_ffn(stage, capacity, shared.as_ref(), usize::MAX)?;
+            ffn.begin(stream.raw);
+            // SAFETY: as above.
+            unsafe { ffn.enqueue(planes[0].buffer, planes[1].buffer, rows, stream.raw)?; }
+        }
+        Ok(rows)
+    }
 }

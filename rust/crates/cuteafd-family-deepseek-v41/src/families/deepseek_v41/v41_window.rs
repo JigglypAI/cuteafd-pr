@@ -4,8 +4,7 @@ use crate::shared::memory::row_window::RowWindow;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -371,7 +370,7 @@ impl<'a> WindowWeights<'a> {
             WindowWeightsBackend::Trellis { wkv, .. } => {
                 ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], Rows::of(unit as usize, decode)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], owner_rows(unit as usize, decode)))?;
                 Ok(scratch + cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
                     rows, unit as usize, &(0..layers).collect::<Vec<_>>(), None,
                 )?.bytes())
@@ -651,7 +650,7 @@ impl<'a> WindowStorage<'a> {
     ) -> Result<std::rc::Rc<Self>> {
         ensure!(unit >= 1 && unit <= rows && rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096)
             && layers.iter().all(|&l| l < 40), "invalid window storage of {rows} rows, {unit}-row units, layers {layers:?}");
-        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], Rows::of(unit, decode), Tag::workspace("v41/window-proposal"))?;
+        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], owner_rows(unit, decode), Tag::workspace("v41/window-proposal"))?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, None)?,

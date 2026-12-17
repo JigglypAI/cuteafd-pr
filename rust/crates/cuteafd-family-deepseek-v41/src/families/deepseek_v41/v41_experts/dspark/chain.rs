@@ -1,9 +1,8 @@
 //! Draft transformer chain with optional shared embedding and terminal heads.
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use super::{DsparkAttentionWave, DsparkStage, DsparkTerminal, DsparkWeights};
 use super::terminal::TerminalRecord;
-use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreScratch};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
@@ -167,6 +166,12 @@ impl<'library> DsparkWeights<'library> {
     }
 
     pub fn chain_bytes(&self, requests: u32) -> Result<usize> { self.shape().chain_bytes(requests) }
+    /// The scratch the EXL3 matrices of all three stages share: the stages run one after another on the chain's stream.
+    pub(super) fn chain_scratch(&self, requests: u32) -> Result<Option<std::rc::Rc<CoreScratch<'library>>>> {
+        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
+        self.dense.as_ref().map(|dense| CoreScratch::new(self.library, &dense.chain_matrices(), owner_rows(capacity as usize, true),
+            Tag::drafter_workspace("v41/draft-chain"))).transpose()
+    }
     pub fn chain(&self, requests: u32, budget: usize) -> Result<DsparkChain<'_, 'library>> {
         ensure!(
             self.chain_bytes(requests)? <= budget,
@@ -174,10 +179,7 @@ impl<'library> DsparkWeights<'library> {
         );
         let library = self.library;
         let bytes = self.stage_bytes(requests)?;
-        // The three stages run one after another on the chain's stream.
-        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
-        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.chain_matrices(), Rows::of(capacity as usize, true),
-            Tag::drafter_workspace("v41/draft-chain"))).transpose()?;
+        let shared = self.chain_scratch(requests)?;
         let shared = shared.as_ref();
         Ok(DsparkChain {
             timing: crate::shared::draft::timing::DraftTiming::from_env(library, "v41-dspark")?,

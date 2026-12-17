@@ -14,6 +14,7 @@ mod dense;
 #[cfg(test)]
 mod dense_tests;
 use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
+use crate::families::deepseek_v41::v41_core_matrix::owner_rows;
 use dense::{DenseLayouts, HeadLayouts};
 mod projection;
 pub use projection::{DsparkProjection, ProjectionKind};
@@ -120,7 +121,7 @@ fn draft_package(library: &NativeLibrary, catalog: &OfficialV41Catalog, tp2_expe
 
 /// The main context of each draft lane: all commit decode steps, and the first also takes every prefill unit.
 pub fn main_context_rows(capacity: u32, decode_rows: u32, lanes: usize) -> Vec<Rows> {
-    (0..lanes).map(|lane| Rows { decode: decode_rows as usize, prefill: if lane == 0 { capacity as usize } else { 0 } }).collect()
+    (0..lanes).map(|lane| Rows { prefill: if lane == 0 { capacity as usize } else { 0 }, ..owner_rows(decode_rows as usize, true) }).collect()
 }
 
 /// Weight-free sizing of every dSpark owner. Loaded weights size through the
@@ -344,7 +345,7 @@ impl<'library> DsparkWeights<'library> {
         let (dense_resident, scale_bytes, projection_bytes_per_wave, main_context_additional_bytes_per_wave,
             attention_output_additional_bytes_per_wave) = match &dense {
             Some(dense) => (dense.resident_bytes, [0; 3], dense.projection_wave_bytes(library, capacity)?,
-                dense.main_context_bytes(library, Rows::of(capacity as usize, true))? - dense.projection_bytes(ProjectionKind::Main, capacity, false)?,
+                dense.main_context_bytes(library, owner_rows(capacity as usize, true))? - dense.projection_bytes(ProjectionKind::Main, capacity, false)?,
                 3 * (dense.attention_output_bytes(capacity)? - dense.projection_bytes(ProjectionKind::OutputB(0), capacity, false)?)),
             None => (0, [shared::packed_scale_bytes(library)?, projection::packed_bytes(library)?, 3 * 1048576],
                 projection::wave_bytes(library, capacity)?, DsparkMainContext::additional_bytes(library, capacity)?,

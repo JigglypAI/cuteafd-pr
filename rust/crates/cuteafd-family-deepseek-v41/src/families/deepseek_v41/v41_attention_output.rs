@@ -5,7 +5,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch, WoAWeights};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, WoAWeights};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -15,7 +15,7 @@ use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::{Matrix, Rows};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
@@ -232,7 +232,7 @@ impl<'a> AttentionOutputWeights<'a> {
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id() };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, Rows::of(unit as usize, decode)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, decode)))?;
                 let planes: usize = ROW_BYTES
                     .into_iter()
                     .enumerate()
@@ -310,7 +310,7 @@ impl<'a> AttentionOutputWeights<'a> {
                 OutputStorageBackend::Fp8 { grouped, grouped_scratch, kernel, scratch, alpha }
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
-                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, Rows::of(unit as usize, decode), Tag::workspace("v41/attention-output"))?;
+                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, decode), Tag::workspace("v41/attention-output"))?;
                 OutputStorageBackend::Trellis { wo_a: CoreMatrix::wo_a(programs, wo_a, &shared)?,
                     wo_b: wo_b.as_ref().map(|wo_b| CoreMatrix::new(programs, "attn.wo_b", wo_b, &shared)).transpose()? }
             }

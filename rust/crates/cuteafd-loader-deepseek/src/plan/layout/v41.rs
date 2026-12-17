@@ -83,7 +83,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let sms = options.coordinator_sms(0);
     let catalog = input.expert_catalog()?;
     let exl3 = catalog.exl3().is_some();
-    let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark)?;
+    let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?;
     let mode = Fp8Head::for_catalog(catalog);
     let window_batch = ranks == 1 && std::env::var("CUTEAFD_WINDOW_BATCH").map_or(true, |v| v != "0");
     // The prefill slots, one storage set over their units; the resolved

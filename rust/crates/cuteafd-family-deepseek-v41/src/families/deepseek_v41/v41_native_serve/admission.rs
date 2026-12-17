@@ -230,7 +230,8 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
     decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize, concurrency: u32) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{snapshot, Space};
     let manifest = families::deepseek_v41::owners::native_manifest(native_lib, "V41_FP8_AOT.json")?;
-    let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?.with_core(catalog.exl3_core(), false)?;
+    let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?
+        .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?;
     let head_mode = crate::families::deepseek_v41::v41_tensors::head_mode(catalog);
     let window_batch = gpus.len() == 1 && super::BackboneExecution::window_batch_enabled();
     let ranks = gpus.len();
@@ -331,7 +332,7 @@ pub(super) fn admit_startup(
     let weights = owners::target_arena_demands(&target_layout);
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
     let sms = u32::try_from(lib.sm_count()?)?;
-    let programs = owners::NativePrograms::new(&manifest, sms)?.with_core(catalog.exl3_core(), args.dspark)?;
+    let programs = owners::NativePrograms::new(&manifest, sms)?.with_core(catalog.exl3_core(), args.dspark, u64::from(args.resolved_decode_rows()))?;
     // The plan's recipes read the program list and what is installed beside it.
     let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.

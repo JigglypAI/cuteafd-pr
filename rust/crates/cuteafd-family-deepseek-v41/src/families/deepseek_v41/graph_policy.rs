@@ -7,6 +7,8 @@ static MAX_DECODE_ROWS: std::sync::atomic::AtomicU32 =
 
 /// Maximum decode/verify row width admitted for this V4.1 serving instance.
 pub(super) fn max_decode_rows() -> u32 {
+    #[cfg(test)]
+    if let Some(rows) = SERVER_ROWS.with(std::cell::Cell::get) { return rows; }
     MAX_DECODE_ROWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -91,6 +93,21 @@ pub fn buckets_for_test(active: bool) -> BucketsForTest {
 #[cfg(test)]
 impl Drop for BucketsForTest {
     fn drop(&mut self) { BUCKETS.with(|buckets| buckets.set(self.0)); }
+}
+
+/// Test-only decode rows of the server on this thread, until the guard drops.
+#[cfg(test)]
+#[must_use = "the switch resets when the guard drops"]
+pub struct ServerRowsForTest(Option<u32>);
+#[cfg(test)]
+thread_local!(static SERVER_ROWS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
+#[cfg(test)]
+pub fn server_rows_for_test(rows: u32) -> ServerRowsForTest {
+    ServerRowsForTest(SERVER_ROWS.with(|server| server.replace(Some(rows))))
+}
+#[cfg(test)]
+impl Drop for ServerRowsForTest {
+    fn drop(&mut self) { SERVER_ROWS.with(|server| server.set(self.0)); }
 }
 
 /// The row count a bucketed bank keys, captures and replays a live count of

@@ -205,15 +205,17 @@ pub fn expert_inventory(
         cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= decode_rows)
             .context("invalid V4.1 decode expert rows")?
     } else { decode_rows };
-    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, false, prefill)?;
-    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, true, prefill)?;
+    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, false, prefill)?;
+    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, true, prefill)?;
     ensure!(matches!(lanes, 1 | 2), "V4.1 runs one or two decode lanes");
     let mut workspace = slot.repeat(if gpus == 1 { slots } else { 1 });
     workspace.extend(decode.repeat(usize::from(lanes)));
     Ok((experts, workspace))
 }
 
-/// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`), of a `decode` lane or the prefill slots.
+/// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`), of a `decode` lane or the prefill slots of a
+/// server of `decode_rows`.
+#[allow(clippy::too_many_arguments)]
 fn expert_workspace(
     catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     programs: &std::path::Path,
@@ -221,6 +223,7 @@ fn expert_workspace(
     reserve: u64,
     gpus: usize,
     sms: u32,
+    decode_rows: u64,
     decode: bool,
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
@@ -286,7 +289,7 @@ fn expert_workspace(
             serde_json::from_slice(&std::fs::read(parent.join("V41_FP8_AOT.json"))?)?;
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
-        let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false)?;
+        let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?;
         let mut routed = routed;
         routed.extend(shared_workspace_of(&programs, rows, reserve, decode)?);
         routed.extend([
@@ -1031,7 +1034,7 @@ mod tests {
 
         let exl3_core = owners::tests::exl3_core();
         let native_programs = owners::NativePrograms::new(&fp8_manifest, 188)?;
-        let exl3_programs = owners::NativePrograms::new(&fp8_manifest, 188)?.with_core(&exl3_core, true)?;
+        let exl3_programs = owners::NativePrograms::new(&fp8_manifest, 188)?.with_core(&exl3_core, true, 64)?;
 
         let physical_bytes_per_gpu = |demands: &[Demand]| -> anyhow::Result<[u64; 2]> {
             let mut totals = [0u64; 2];

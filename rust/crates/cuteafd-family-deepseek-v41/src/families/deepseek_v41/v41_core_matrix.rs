@@ -9,7 +9,7 @@ use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::WO_A_TABLE_BYTES;
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, Matrix, Rows};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, DecodePrograms, Matrix, Rows};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -50,6 +50,12 @@ impl<'a> WoAWeights<'a> {
     pub fn tables(&self) -> &Allocation<'a> { &self.tables }
 }
 
+/// An owner of this server: `rows` of decode steps or of prefill units. What it decodes with follows from the server's decode
+/// rows, so every owner, however wide, runs the same programs.
+pub fn owner_rows(rows: usize, decode: bool) -> Rows {
+    Rows::of(rows, decode, DecodePrograms::of_server(super::graph_policy::max_decode_rows() as usize))
+}
+
 /// The device memory the EXL3 matrices of one owner share. They run one after another on one stream, and nothing in the
 /// scratch survives a matrix. What has to survive lies beside it: the counters, zero between launches, and the exact
 /// programs' pointer table.
@@ -88,7 +94,7 @@ impl<'a> CoreScratch<'a> {
                 "fused-decode counters region overlaps fixed layout or disagrees with fixed_bytes");
         }
         // Zero-initialize the entire fixed allocation: prefill/`wo_a` counters at [0..table_at), exact pointer table at
-        // [table_at..table_at+8), and (when 1 <= rows.decode <= 64) fused decode's separate zero_on_create, non-aliased
+        // [table_at..table_at+8), and (where they decode) the fused programs' separate zero_on_create, non-aliased
         // counters at [fused_decode_counters_offset..fixed_len).
         let mut contents = vec![0u8; fixed_len];
         contents[table_at..table_at + 8].copy_from_slice(&(scratch.buffer.ptr as u64).to_le_bytes());
@@ -113,7 +119,7 @@ impl<'a> CoreScratch<'a> {
         Ok(decode)
     }
     fn view(&self, at: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> { crate::shared::prefix::view(self.scratch.buffer, at, bytes) }
-    /// Separate, non-aliased, zero-on-create counters buffer for fused-decode programs (`1 <= rows.decode <= 64`).
+    /// Separate, non-aliased, zero-on-create counters buffer for fused-decode programs.
     pub fn fused_decode_counters(&self) -> Result<CuteafdDeviceBuffer> {
         ensure!(self.fused_decode_counters_bytes > 0,
             "fused-decode counters requested on an EXL3 owner without a fused-decode counter region ({:?})", self.rows);
@@ -134,11 +140,11 @@ const OPERANDS: [&str; 11] = [
     "x", "output", "counter", "counters", "frequencies", "payload", "suh", "svh", "payload_ptrs", "suh_ptrs", "svh_ptrs",
 ];
 
-/// A decode step in launches of at most [`v41_routes::DECODE_ROWS`] rows, over planes of so many bytes a row.
-fn pieces<const N: usize>(rows: usize, planes: [(CuteafdDeviceBuffer, usize); N],
+/// A decode step in launches of at most `widest` rows, over planes of so many bytes a row.
+fn pieces<const N: usize>(rows: usize, widest: usize, planes: [(CuteafdDeviceBuffer, usize); N],
     mut launch: impl FnMut(usize, [CuteafdDeviceBuffer; N]) -> Result<()>) -> Result<()> {
-    for first in (0..rows).step_by(v41_routes::DECODE_ROWS) {
-        let count = v41_routes::DECODE_ROWS.min(rows - first);
+    for first in (0..rows).step_by(widest) {
+        let count = widest.min(rows - first);
         let mut views = planes.map(|plane| plane.0);
         for (view, (plane, row)) in views.iter_mut().zip(planes) {
             *view = crate::shared::prefix::view(plane, first * row, count * row)?;
@@ -158,9 +164,9 @@ struct Operands {
     slices: Option<[CuteafdDeviceBuffer; WO_A_SLICES]>,
 }
 
-/// One matrix's programs over its owner's scratch, for the weights of any layer. A plain matrix decodes with the exact
-/// programs all families share, and more than [`v41_routes::DECODE_ROWS`] rows in pieces, so a decoded row never depends on
-/// the rows beside it. `wo_a` and every prefill unit run V4.1's own programs.
+/// One matrix's programs over its owner's scratch, for the weights of any layer. A plain matrix decodes with the
+/// server's [`DecodePrograms`], V4.1's fused ones or the exact ones all families share, and wider steps in pieces, so a decoded
+/// row never depends on the rows beside it. `wo_a` and every prefill unit run V4.1's own programs.
 pub struct CoreMatrix<'a> {
     matrix: Matrix,
     exact: Option<(Projection<'a>, ProjectionScratch<'a>)>,
@@ -180,7 +186,7 @@ impl<'a> CoreMatrix<'a> {
             return Self::bind(programs, matrix, None, shared);
         }
         let Some(planes) = matrix.exact_scratch(shared.rows)? else { return Self::bind(programs, matrix, None, shared) };
-        let rows = shared.rows.piece();
+        let rows = matrix.piece(shared.rows);
         let projection = load_projection(shared.device, programs, weights, rows, if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 })?;
         let mut buffers = planes.into_iter().map(|(name, at, bytes)| Ok((name, shared.view(at, bytes)?))).collect::<Result<BTreeMap<_, _>>>()?;
         buffers.insert("table", crate::shared::prefix::view(shared.fixed.buffer, v41_routes::table_offset(shared.sms), 8)?);
@@ -283,24 +289,19 @@ impl<'a> CoreMatrix<'a> {
         let Matrix::Dense { k, n, side, f32, .. } = self.matrix else { anyhow::bail!("wo_a runs through launch_wo_a") };
         ensure!(matrix(if f32 { "head" } else { "" }, weights)? == self.matrix, "EXL3 weights are not a {:?}", self.matrix);
         let decode = self.check(rows, input, output, stream)?;
+        let planes = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
         if decode {
-            if let Some((projection, scratch)) = self.exact.as_ref() {
-                return pieces(rows, [(input, k * 2), (output, n * if f32 { 4 } else { 2 })], |rows, [input, output]|
-                    if side == 2 { projection.local_partial(rows, input, weights, scratch, output, stream) }
-                    else { projection.local(rows, input, weights, scratch, output, stream) });
-            }
-            ensure!(self.matrix.uses_fused_decode(self.shared.rows) && rows <= v41_routes::FUSED_DECODE_ROWS,
-                "{:?}: decode step of {rows} rows requires fused decode (cap {}) or exact fallback",
-                self.matrix, v41_routes::FUSED_DECODE_ROWS);
-            let launch = self.matrix.fused_decode_launch(rows, self.shared.sms)
-                .with_context(|| format!("{:?}: missing fused-decode launch for {rows} rows", self.matrix))?;
-            let weights = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
-            return unsafe {
-                self.run_launches(&[launch], &Operands { input, output, frequencies: None, weights, slices: None }, stream)
-            };
+            return pieces(rows, self.matrix.piece(self.shared.rows), [(input, k * 2), (output, n * if f32 { 4 } else { 2 })], |rows, [input, output]| {
+                let Some((projection, scratch)) = self.exact.as_ref() else {
+                    let launch = self.matrix.fused_decode_launch(rows, self.shared.sms)
+                        .with_context(|| format!("{:?}: no fused decode of {rows} rows", self.matrix))?;
+                    return unsafe { self.run_launches(&[launch], &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) };
+                };
+                if side == 2 { projection.local_partial(rows, input, weights, scratch, output, stream) }
+                else { projection.local(rows, input, weights, scratch, output, stream) }
+            });
         }
-        let weights = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
-        unsafe { self.run(rows, &Operands { input, output, frequencies: None, weights, slices: None }, stream) }
+        unsafe { self.run(rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
     }
     /// The inverse RoPE of `input` (`[rows, 32768]`), then the eight slices, concatenated into `output` (`[rows, 8192]`).
     /// `input` stays as it is, so a replay over it repeats the result.
@@ -319,7 +320,7 @@ impl<'a> CoreMatrix<'a> {
             self.run(rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
         };
         if !decode { return launch(rows, [input, frequencies, output]); }
-        pieces(rows, [(input, 65536), (frequencies, 256), (output, 16384)], launch)
+        pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
     }
     /// [`CoreScratch::step`], and that the rows fit their planes.
     fn check(&self, rows: usize, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<bool> {
@@ -441,8 +442,8 @@ pub(crate) mod tests {
         let matrices = [Matrix::WoA { bits: 5 }, dense(1280, 4096, 6, 1), dense(5120, 1280, 5, 1), dense(5120, 512, 5, 1),
             dense(1280, 32768, 5, 1), dense(8192, 5120, 5, 1), dense(5120, 2304, 5, 1), dense(5120, 1152, 5, 1), dense(2304, 5120, 5, 1),
             dense(1152, 5120, 5, 2), dense(15360, 5120, 4, 1), dense(15360, 5120, 3, 1), dense(5120, 512, 4, 1), dense(5120, 512, 3, 1)];
-        let (abi, both) = (abi(), Rows { decode: 128, prefill: 4096 });
-        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { decode: 128, prefill: 0 }));
+        let (abi, both) = (abi(), Rows { prefill: 4096, ..Rows::lane(128, true) });
+        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::lane(128, true) }));
         let mut seen = std::collections::BTreeSet::new();
         for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
             for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
@@ -485,7 +486,7 @@ pub(crate) mod tests {
             Allocation::new(device, WO_A_TABLE_BYTES, crate::shared::memory::TEST)?)?;
         let matrix = wo_a.matrix()?;
         let rows = 200;
-        let both = Rows { decode: rows, prefill: rows };
+        let both = Rows { prefill: rows, ..Rows::lane(rows, true) };
         let entries = entries(&[matrix], both, sms);
         fixture.register_programs(&library, &entries)?;
         let home = tempfile::tempdir()?;
@@ -617,7 +618,7 @@ pub(crate) mod tests {
         let matrices: Vec<Matrix> = cases.iter().map(|&(_, k, n, bits, side, f32)| Matrix::Dense {
             k, n, bits, side: if side == TrellisSide::Input { 2 } else { 1 }, f32,
         }).collect();
-        let (manifest, all_entries) = dense_manifest(&matrices, Rows { decode: 128, prefill: 2048 }, sms);
+        let (manifest, all_entries) = dense_manifest(&matrices, Rows { prefill: 2048, ..Rows::lane(128, true) }, sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -628,7 +629,7 @@ pub(crate) mod tests {
         // 1. decode <= 64 (and mixed decode=64 / prefill=2048): fused decode active for decode, separate zero_on_create counters.
         for (&(stem, k, n, bits, side, f32), &matrix) in cases.iter().zip(&matrices) {
             let w = weights_with_side(device, [n, k], bits, side)?;
-            let mixed = Rows { decode: 64, prefill: if f32 { 0 } else { 2048 } };
+            let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(64, true) };
             let shared = CoreScratch::new(&library, &[matrix], mixed, crate::shared::memory::TEST)?;
             let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
             assert!(cm.exact.is_none(), "{stem}: decode <= 64 must bind fused decode instead of exact");
@@ -700,7 +701,7 @@ pub(crate) mod tests {
 
         // 2. decode > 64 (DECODE_ROWS=128): ZERO fused-decode counters allocated; ALL rows 1..=128 use exact 3-program chain.
         let wide_matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let wide_rows = Rows::of(128, true);
+        let wide_rows = Rows::lane(128, true);
         let wide_shared = CoreScratch::new(&library, &[wide_matrix], wide_rows, crate::shared::memory::TEST)?;
         assert_eq!(wide_shared.fixed().bytes, v41_routes::table_offset(sms) + 8,
             "decode > 64 must allocate ZERO fused-decode counters");
@@ -752,7 +753,7 @@ pub(crate) mod tests {
             ("main_context", &[dense(15360, 5120, 4, 1, false), dense(5120, 512, 4, 1, false)]),
         ];
         let all_matrices: Vec<Matrix> = owners.iter().flat_map(|(_, ms)| ms.iter().copied()).collect();
-        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::of(128, true), sms);
+        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::lane(128, true), sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -761,7 +762,7 @@ pub(crate) mod tests {
         let stream = library.cuda_stream_create()?;
 
         for cap in [8usize, 64, 65, 128] {
-            let rows = Rows::of(cap, true);
+            let rows = Rows::lane(cap, true);
             let expect_fused = cap <= v41_routes::FUSED_DECODE_ROWS;
             for &(owner_name, mats) in owners {
                 let shared = CoreScratch::new(&library, mats, rows, crate::shared::memory::TEST)?;
@@ -826,28 +827,28 @@ pub(crate) mod tests {
     #[test]
     fn fused_decode_fails_closed_on_bad_abi_or_policy_drift() -> Result<()> {
         let matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let rows = Rows::of(64, true);
-        let mutations: &[(&str, fn(&mut serde_json::Value))] = &[
-            ("bad_abi", |e| { e["geometry"]["abi_version"] = json!(15); }),
-            ("bad_cap", |e| { e["geometry"]["exact_row_cap"] = json!(128); }),
-            ("bad_splits", |e| { e["geometry"]["splits"] = json!(20); }),
-            ("missing_splits", |e| { e["geometry"].as_object_mut().unwrap().remove("splits"); }),
-            ("bad_k_granularity", |e| { e["geometry"]["k_granularity"] = json!(128); }),
-            ("missing_k_granularity", |e| { e["geometry"].as_object_mut().unwrap().remove("k_granularity"); }),
-            ("bad_pre_rot_thresh", |e| { e["geometry"]["pre_rot_thresh"] = json!(8); }),
-            ("missing_pre_rot_thresh", |e| { e["geometry"].as_object_mut().unwrap().remove("pre_rot_thresh"); }),
-            ("bad_mma_mode", |e| { e["geometry"]["mma_mode"] = json!("bf16_f32"); }),
-            ("missing_mma_mode", |e| { e["geometry"].as_object_mut().unwrap().remove("mma_mode"); }),
-            ("bad_xrot_dtype", |e| { e["geometry"]["x_rot_dtype"] = json!("bfloat16"); }),
-            ("not_zero_on_create", |e| { e["geometry"]["counters_zero_on_create"] = json!(false); }),
-            ("missing_counters_ptr", |e| {
+        let rows = Rows::lane(64, true);
+        let mutations: &[(&str, &str, fn(&mut serde_json::Value))] = &[
+            ("bad_abi", "abi_version", |e| { e["geometry"]["abi_version"] = json!(15); }),
+            ("bad_cap", "exact_row_cap", |e| { e["geometry"]["exact_row_cap"] = json!(128); }),
+            ("bad_splits", "splits=", |e| { e["geometry"]["splits"] = json!(20); }),
+            ("missing_splits", "splits=", |e| { e["geometry"].as_object_mut().unwrap().remove("splits"); }),
+            ("bad_k_granularity", "k_granularity=", |e| { e["geometry"]["k_granularity"] = json!(128); }),
+            ("missing_k_granularity", "k_granularity=", |e| { e["geometry"].as_object_mut().unwrap().remove("k_granularity"); }),
+            ("bad_pre_rot_thresh", "pre_rot_thresh=", |e| { e["geometry"]["pre_rot_thresh"] = json!(8); }),
+            ("missing_pre_rot_thresh", "pre_rot_thresh=", |e| { e["geometry"].as_object_mut().unwrap().remove("pre_rot_thresh"); }),
+            ("bad_mma_mode", "mma_mode=", |e| { e["geometry"]["mma_mode"] = json!("bf16_f32"); }),
+            ("missing_mma_mode", "mma_mode=", |e| { e["geometry"].as_object_mut().unwrap().remove("mma_mode"); }),
+            ("bad_xrot_dtype", "x_rot_dtype=", |e| { e["geometry"]["x_rot_dtype"] = json!("bfloat16"); }),
+            ("not_zero_on_create", "counters_zero_on_create=", |e| { e["geometry"]["counters_zero_on_create"] = json!(false); }),
+            ("missing_counters_ptr", "pointer counters", |e| {
                 e["pointers"].as_array_mut().unwrap().retain(|p| p["name"] != "counters");
             }),
-            ("bad_counters_bytes", |e| { e["scratch_bytes_at_capacity"]["counters"] = json!(1024); }),
-            ("bad_xrot_bytes", |e| { e["scratch_bytes_at_capacity"]["x_rot"] = json!(64); }),
-            ("bad_partial_bytes", |e| { e["scratch_bytes_at_capacity"]["partial"] = json!(64); }),
+            ("bad_counters_bytes", "manifest counters", |e| { e["scratch_bytes_at_capacity"]["counters"] = json!(1024); }),
+            ("bad_xrot_bytes", "manifest x_rot", |e| { e["scratch_bytes_at_capacity"]["x_rot"] = json!(64); }),
+            ("bad_partial_bytes", "manifest partial", |e| { e["scratch_bytes_at_capacity"]["partial"] = json!(64); }),
         ];
-        for &(case, mutate) in mutations {
+        for &(case, field, mutate) in mutations {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -866,7 +867,7 @@ pub(crate) mod tests {
             let w = weights_with_side(device, [1280, 5120], 5, TrellisSide::Output)?;
             let err = CoreMatrix::new(&programs, "wq_a", &w, &shared).err()
                 .with_context(|| format!("expected fail-closed error for {case}"))?;
-            assert!(err.to_string().contains("v41_mul1_decode"), "{case}: {err:#}");
+            assert!(["v41_mul1_decode", field].iter().all(|part| err.to_string().contains(part)), "{case}: {err:#}");
         }
         Ok(())
     }

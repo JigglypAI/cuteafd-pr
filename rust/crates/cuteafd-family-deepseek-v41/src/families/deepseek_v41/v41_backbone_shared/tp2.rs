@@ -1,5 +1,5 @@
 //! Device-owned TP2 shared-expert weights and one rank's lane workspace.
-use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch};
 use crate::families::deepseek_v41::{v41_shared_ffn::shared_ffn_matrices, v41_trellis_core};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::Tag;
@@ -7,7 +7,7 @@ use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Str
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, Bf16Add, V41Fp8Plan, V41SharedSwiGlu};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, Rows};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes;
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
@@ -402,7 +402,7 @@ impl<'a> RankWave<'a> {
     pub fn exl3_device_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix],
         capacity: u32, decode: bool) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
-        Ok(CoreScratch::device_bytes(library, matrices, Rows::of(capacity as usize, decode))? + capacity as usize * (2304 * 3 + 10240)
+        Ok(CoreScratch::device_bytes(library, matrices, owner_rows(capacity as usize, decode))? + capacity as usize * (2304 * 3 + 10240)
             + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
     }
     pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32, decode: bool) -> Result<Self> {
@@ -432,7 +432,7 @@ impl<'a> RankWave<'a> {
             [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] => {
                 let programs = weights[0].programs.context("EXL3 TP2 shared rank wave missing Programs")?;
                 device.run(|| {
-                    let shared = CoreScratch::new(device.library, &shared_ffn_matrices([w1, w3, w2])?, Rows::of(capacity as usize, decode),
+                    let shared = CoreScratch::new(device.library, &shared_ffn_matrices([w1, w3, w2])?, owner_rows(capacity as usize, decode),
                         Tag::workspace("v41/shared-tp2"))?;
                     Ok(RankWaveBackend::Trellis { up: CoreMatrix::new(programs, "ffn.shared_experts.w1", w1, &shared)?,
                         down: CoreMatrix::new(programs, "ffn.shared_experts.w2", w2, &shared)? })
