@@ -849,7 +849,13 @@ def test_v41s_own_programs_are_stated_and_compiled_on_sm120_only(monkeypatch):
     assert names(("kimik3", "v41"), 121) == names(("kimik3", "glm"), 120) == []
     programs = build(("kimik3", "v41"), 120)
     assert [name for name, *_ in programs] == names(("v41",), 120) == list(module["V41_PROGRAMS"])
-    assert len(programs) == len(set(names(("v41",), 120))) == 19
+    # The same list as in `the_checkpoints_need_exactly_the_exported_programs`, the loader's test.
+    assert sorted(names(("v41",), 120)) == """
+        v41_h128_ingress_bf16 v41_mul1_unpack_k3_s1 v41_mul1_unpack_k4_s1 v41_mul1_unpack_k5_s1 v41_mul1_unpack_k5_s2 v41_mul1_unpack_k6_s1
+        v41_prefill_a16_k3_s1_bf16 v41_prefill_a16_k4_s1_bf16 v41_prefill_a16_k5_s1_bf16 v41_prefill_a16_k5_s2_bf16 v41_prefill_a16_k5_wo_a
+        v41_prefill_a16_k6_s1_bf16 v41_prefill_unpacked_bf16 v41_staged_ingress v41_wo_a_decode_k3_s8 v41_wo_a_decode_k4_s8 v41_wo_a_decode_k5_s8
+        v41_wo_a_ingress_bf16 v41_wo_a_staged_ingress
+        """.split()
     made = {name: (op, params, make()) for name, op, params, make in programs}
     for name, (op, params, (function, called)) in made.items():
         assert op == "v41_core" and called == params, name

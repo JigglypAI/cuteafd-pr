@@ -1008,7 +1008,7 @@ pub(super) mod tests {
             ("layers.2.attn.indexer.wq_b".into(), [4096, 1280], CoreSplit::Whole),
             ("mtp.0.main_proj".into(), [5120, 15360], CoreSplit::Whole), ("head".into(), [129280, 5120], CoreSplit::Whole)])
             .map(|(stem, shape, split)| {
-                let bits = if stem == "head" { 6 } else if stem.starts_with("mtp.") { 4 } else { 5 };
+                let bits = if stem == "head" || stem.contains(".indexer.") { 6 } else if stem.starts_with("mtp.") { 4 } else { 5 };
                 (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits,
                     codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
             }).collect()
@@ -1105,6 +1105,26 @@ pub(super) mod tests {
                 assert!(error.contains(name), "{error}");
             }
         }
+        Ok(())
+    }
+
+    /// What the two checkpoints (K4 and K3 drafter) need together is what the dense exporter states, name by name:
+    /// `test_v41s_own_programs_are_stated_and_compiled_on_sm120_only` holds the same list. No INT8 program is among them.
+    #[test]
+    fn the_checkpoints_need_exactly_the_exported_programs() -> Result<()> {
+        let manifest = manifest();
+        let mut needed = std::collections::BTreeSet::new();
+        for (sms, draft_bits) in [(170, 4), (170, 3), (188, 4), (188, 3)] {
+            let mut core = exl3_core();
+            for (_, module) in core.iter_mut().filter(|(stem, _)| stem.starts_with("mtp.")) { module.bits = draft_bits; }
+            needed.extend(NativePrograms::new(&manifest, sms)?.with_core(&core, true)?.own_programs()?);
+        }
+        assert_eq!(needed, "
+            v41_h128_ingress_bf16 v41_mul1_unpack_k3_s1 v41_mul1_unpack_k4_s1 v41_mul1_unpack_k5_s1 v41_mul1_unpack_k5_s2 v41_mul1_unpack_k6_s1
+            v41_prefill_a16_k3_s1_bf16 v41_prefill_a16_k4_s1_bf16 v41_prefill_a16_k5_s1_bf16 v41_prefill_a16_k5_s2_bf16 v41_prefill_a16_k5_wo_a
+            v41_prefill_a16_k6_s1_bf16 v41_prefill_unpacked_bf16 v41_staged_ingress v41_wo_a_decode_k3_s8 v41_wo_a_decode_k4_s8 v41_wo_a_decode_k5_s8
+            v41_wo_a_ingress_bf16 v41_wo_a_staged_ingress
+            ".split_whitespace().map(String::from).collect());
         Ok(())
     }
 
