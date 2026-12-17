@@ -179,9 +179,11 @@ fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
     if blocks <= 12 { blocks.clamp(1, 4) } else { (sms / tiles).clamp(4, 16) }
 }
 
-/// Tile mode, swizzle and split-K bytes of the 16-bit prefill GEMM.
+/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and split-K bytes of the 16-bit prefill GEMM.
+///
+/// SparkInfer's rule also picks tile mode 2, 64 rows a tile, below 128 rows and for narrow matrices. This engine never
+/// does: it is no faster here, neither to the first token of 64 to 127 tokens nor over long prompts.
 fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
-    if rows < 128 { return (2, 4, 0); }
     let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
     let partial = partial_bytes(k, blocks, rows, 256, sms);
     let order = |tiles| -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64);
@@ -190,9 +192,6 @@ fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -
         // Never more split-K scratch than tiles of 128 rows can take.
         && partial <= 2 * sms * 128 * 128 * 4 {
         return (0, order(wide), partial);
-    }
-    if narrow * blocks < sms && blocks <= 8 && rows.div_ceil(64) * blocks <= sms {
-        return (2, -(blocks.clamp(1, 4) as i64), 0);
     }
     (1, order(narrow), partial_bytes(k, blocks, rows, 128, sms))
 }
@@ -464,8 +463,8 @@ mod tests {
         [5120, 512, 5, 1], [1280, 32768, 5, 1], [8192, 5120, 5, 1], [5120, 2304, 5, 1], [5120, 1152, 5, 1],
         [2304, 5120, 5, 1], [1152, 5120, 5, 2], [15360, 5120, 4, 1], [15360, 5120, 3, 1]];
 
-    /// Programs, scalars and scratch of every launch at every row count: one digest, which `test_v41_mul1_routes.py` in
-    /// the SparkInfer tree computes from the Python rule.
+    /// Programs, scalars and scratch of every launch at every row count: one digest, computed from SparkInfer's Python rule
+    /// (`_v41_routes.py`) with the two `return 2, ...` branches of its `_prefill_tiles` left out, as [`prefill_tiles`] does.
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0);
@@ -482,7 +481,26 @@ mod tests {
                 }
             }
         }
-        assert_eq!((lines, digest), (1_789_386, 0xb555_3654_e3fb_d9f7));
+        assert_eq!((lines, digest), (1_789_386, 0xdaef_1957_0486_9b73));
+    }
+
+    /// What every launch tells the 16-bit prefill GEMM, whichever rule chose it.
+    #[test]
+    fn no_prefill_launch_asks_for_tiles_of_64_rows() {
+        let mut seen = BTreeSet::new();
+        let wo_a = [3, 4, 5].map(|bits| Matrix::WoA { bits });
+        // Every block count V4.1 has and some it doesn't, so that a new narrow matrix can't bring the mode back.
+        let plain = [1152, 1280, 2304, 5120, 8192, 15360].into_iter().flat_map(|k| [1, 2, 4, 8, 9, 10, 18, 32, 40, 256, 505, 1010]
+            .map(|blocks| Matrix::Dense { k, n: blocks * 128, bits: 5, side: 1, f32: false }));
+        for matrix in wo_a.into_iter().chain(DENSE.map(|[k, n, bits, side]| dense(k, n, bits, side))).chain(plain) {
+            for (sms, rows) in [188, 170].into_iter().flat_map(|sms| (1..=MAX_ROWS).map(move |rows| (sms, rows))) {
+                for launch in matrix.launches(rows, sms).iter().filter(|launch| launch.program.starts_with("v41_prefill_a16_")) {
+                    assert!(matches!(launch.scalars[6], 0 | 1), "{matrix:?} at {rows} rows on {sms} SMs: {launch:?}");
+                    seen.insert(launch.scalars[6]);
+                }
+            }
+        }
+        assert_eq!(seen, BTreeSet::from([0, 1]));
     }
 
     #[test]
