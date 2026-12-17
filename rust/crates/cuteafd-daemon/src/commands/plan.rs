@@ -61,6 +61,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
+        fitq_prefill: args.fitq_prefill,
         decode_lanes: args.decode_lanes,
         decode_rows: args.decode_rows.as_option(),
         draft_length: args.draft_length,
@@ -875,7 +876,7 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("FP8_PREFILL") { args.fp8_prefill = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if !args.explicit_settings.contains("fitq_prefill") {
-        if let Some(value) = get("FITQ_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
+        if let Some(value) = get("EXL3_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.memory.spark_memory_cap.is_none() {
         args.memory.spark_memory_cap = get("SPARK_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
@@ -1702,6 +1703,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         settings.insert("speculator".into(),setting(cuteafd_core::launch_settings::kimi_speculator(
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
+    // In front of every way on from here: settings, inventory, layout, Spark range, file lists and EXLR8.
+    args.fitq_prefill.check_checkpoint(&snapshot, family,
+        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config))?;
     if args.resolve_settings_only {
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
@@ -4968,6 +4972,70 @@ mod tests {
         }
     }
 
+    /// run-family.sh asks this before --restart stops anything: `EXL3_PREFILL=int8` needs FITQ experts and a family
+    /// that prefills them in int8.
+    #[test]
+    fn settings_only_plan_refuses_int8_prefill_the_checkpoint_cannot_run() {
+        use cuteafd_loader_placement::plan::testing;
+        let quantized = |mut config: serde_json::Value, quant: serde_json::Value| { config["quantization_config"] = quant; config };
+        for (config, runs) in [
+            (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3", "codebook": "fitq"})), true),
+            (testing::qwen4_moe_mc_config("fitq", 4), true),
+            (testing::v41_exl3_config(testing::V41_EXL3_MIN), true),
+            (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3"})), false),
+            (testing::glm5_flash_config(2), false), (testing::qwen4_moe_mc_config("mul1", 4), false),
+            (testing::qwen4_config(2), false), (testing::kimi_k3_config(), false),
+        ] {
+            for (value, refused) in [("auto", false), ("exact", false), ("int8", !runs)] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+                let launch = dir.path().join("launch.config");
+                std::fs::write(&launch, format!("EXL3_PREFILL={value}\n")).unwrap();
+                let mut request = args(dir.path(), 0, false);
+                (request.config, request.layout, request.resolve_settings_only) = (Some(launch), false, true);
+                request.speculator = "off".into();
+                let result = run_plan(request).map_err(|error| format!("{error:#}"));
+                assert_eq!(result.is_err(), refused, "{value}: {result:?} {config}");
+                if let Err(error) = result { assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}"); }
+            }
+        }
+    }
+
+    /// EXLR8 checkpoints leave for their own planner, and a plan without a layout, a Spark range and the file lists
+    /// never reach the layout's check (#898). Each refuses int8 as the settings-only plan does.
+    #[test]
+    fn every_way_to_plan_refuses_int8_prefill_the_checkpoint_cannot_run() {
+        let exlr8 = tempfile::tempdir().unwrap();
+        std::fs::write(exlr8.path().join("config.json"),
+            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#).unwrap();
+        std::fs::create_dir(exlr8.path().join("experts")).unwrap();
+        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
+        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
+        std::fs::write(exlr8.path().join("experts/exlr8-layer-3.index.safetensors"), index).unwrap();
+        let fp8 = tempfile::tempdir().unwrap();
+        write_snapshot(fp8.path(), &mimo_flash_config(), &mimo_flash_tensors(), None);
+        let ways: [(&str, fn(&mut PlanArgs)); 6] = [("layout", |_| ()), ("no layout", |plan| plan.layout = false),
+            ("deployment", |plan| plan.deployment = true), ("Spark range", |plan| plan.spark_range = true),
+            ("files", |plan| (plan.layout, plan.files) = (false, true)),
+            ("role", |plan| (plan.layout, plan.role) = (false, Some("coordinator".into())))];
+        for (checkpoint, snapshot) in [("EXLR8", exlr8.path()), ("FP8", fp8.path())] {
+            for (way, select) in ways {
+                for value in ["auto", "exact", "int8"] {
+                    let mut request = args(snapshot, 4, false);
+                    request.speculator = "off".into();
+                    if checkpoint == "EXLR8" { request.exlr8_manifest = Some("k4".into()); }
+                    request.fitq_prefill = value.parse().unwrap();
+                    select(&mut request);
+                    let result = run_plan(request).map_err(|error| format!("{error:#}"));
+                    // This EXLR8 checkpoint has no tensors, so its other plans fail, but not for this.
+                    let refused = result.as_ref().is_err_and(|error| error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"));
+                    assert_eq!(refused, value == "int8", "{checkpoint}, {way}, {value}: {result:?}");
+                    assert!(checkpoint == "EXLR8" || result.is_ok() != refused, "{checkpoint}, {way}, {value}: {result:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_hy4_flash_plan_names_its_records_unless_they_are_default_i8() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
@@ -7179,7 +7247,7 @@ mod tests {
             ("CONCURRENCY", "4", "--concurrency", "4"),
             ("PREFILL_WAVES", "2", "--prefill-waves", "2"),
             ("FP8_PREFILL", "off", "--fp8-prefill", "off"),
-            ("FITQ_PREFILL", "exact", "--fitq-prefill", "exact"),
+            ("EXL3_PREFILL", "exact", "--exl3-prefill", "exact"),
             ("GPU_MEMORY_CAP", "32GiB", "--gpu-memory-cap", "32GiB"),
             ("SPARK_MEMORY_CAP", "110GiB", "--spark-memory-cap", "110GiB"),
             ("POOL_TOKENS", "65536", "--pool-tokens", "65536"),

@@ -380,15 +380,16 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 2)).transpose()?;
+    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
     let ffn_bytes = |rows: u32, unit: u32, decode: bool| -> Result<usize> { match format {
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
-            exl3.as_deref().context("EXL3 package")?, rows, unit, decode),
+            exl3.as_deref().context("EXL3 package")?, rows, unit, decode, prefill),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
     let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, false)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, true)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
-        slots, prefill_reserve, decode_rows, lanes, ffn_arenas as u64)?;
+        slots, prefill_reserve, decode_rows, lanes, args.fitq_prefill, ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
     // by the physical rank count.
     let spark_ranks = expert_world;
@@ -473,7 +474,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     } else { pushed };
     let routed = match pushed {
         _ if exl3.is_some() => tp2_ffn::load_exl3_routed_weights(devices, &catalog, exl3.as_deref().context("EXL3 package")?,
-            expert_layers, capacity, rank_budgets)?,
+            expert_layers, capacity, rank_budgets, prefill)?,
         Some(pushed) if expert_layers > 0 => {
             let [left, right] = pushed;
             tp2_ffn::pushed_routed_weights(devices, &catalog, expert_layers, capacity, rank_budgets,

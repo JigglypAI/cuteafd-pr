@@ -2559,7 +2559,7 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                             &catalog, &dir.path().join("share/PROGRAMS.json"),
                             report.prefill_unit_rows.unwrap(), gpus, 188, report.prefill_waves.unwrap() as usize,
                             report.prefill_waves.unwrap() * report.prefill_unit_rows.unwrap(),
-                            u64::from(report.decode_rows), report.decode_lanes).unwrap();
+                            u64::from(report.decode_rows), report.decode_lanes, Default::default()).unwrap();
                         let cost = if gpus == 1 { costs[0].whole } else { costs[0].half[device.index as usize] };
                         assert_eq!(cost.resident, packed(gpus as u64));
                         assert_eq!(local.bytes, cost.resident + cost.staging + workspace.iter().sum::<u64>());
@@ -8019,6 +8019,47 @@ fn kimi_and_muse_refuse_host_embedding_before_placement() {
         assert!(report.hints.iter().any(|hint| hint.what ==
             format!("{family} does not support --embedding-placement host")), "{:?}", report.hints);
         assert!(report.memory_layout.unwrap().devices.is_empty());
+    }
+}
+
+/// `EXL3_PREFILL=int8` is refused by one check in front of every family's layout (#898): a family without an int8
+/// prefill path cannot plan as if nothing had been asked, with Sparks or without. The other values change no plan.
+#[test]
+fn every_family_without_int8_prefill_refuses_it_by_model_name() {
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
+    let hub = tempfile::tempdir().unwrap();
+    let write: [(&str, &dyn Fn(&std::path::Path)); 8] = [
+        ("qwen4", &|dir| testing::write_snapshot(dir, &qwen4_config(4), &qwen4_coordinator(&qwen4_config(4), false), None)),
+        ("kimi_k3", &|dir| write_kimi_snapshot(dir, true)),
+        ("mimo_v2", &|dir| testing::write_snapshot(dir, &mimo_flash_config(), &mimo_flash_tensors(), Some(1))),
+        ("muse_spark", &|dir| write_muse_spark_snapshot(dir, &[4])),
+        ("deepseek_v4", &|dir| write_v4_snapshot(dir)),
+        // V4.1 has one for its MUL1 experts, which this FP8 checkpoint does not have.
+        ("deepseek_v41", &|dir| write_v41_snapshot(dir)),
+        ("mistral_large4", &|dir| write_mistral_large4_snapshot(dir, None, true)),
+        ("ergo", &|dir| write_ergo_mc_snapshot(dir)),
+    ];
+    for (family, write) in write {
+        let dir = hub.path().join(format!("models--org--{family}/snapshots/0123"));
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir);
+        let why = if family == "deepseek_v41" { "this launch runs no EXL3 experts".into() } else { format!("CuteAFD has none for {family}") };
+        for ranks in [0, 2] {
+            let report = |request| {
+                let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
+                    layout: Some(layout::LayoutOptions { rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
+                        host_memory: Some(SimulatedHost::raptor().host_ram), fitq_prefill: request, ..Default::default() }),
+                    ..Default::default() };
+                plan(&dir, &options).unwrap()
+            };
+            let asked = report(Request::Int8);
+            assert_eq!(asked.family.as_deref(), Some(family));
+            assert!(!asked.executable() && !asked.fits && asked.hints.iter().any(|hint| hint.what == format!("org/{family}: \
+                EXL3_PREFILL=int8 needs int8 prefill programs, and {why}; leave EXL3_PREFILL at auto \
+                or set it to exact to prefill at 16 bits")), "{family}, {ranks} Sparks: {:?}", asked.hints);
+            let [auto, exact] = [Request::Auto, Request::Exact].map(|request| render(&report(request)));
+            assert!(auto == exact && !auto.contains("EXL3_PREFILL"), "{family}, {ranks} Sparks: {auto}");
+        }
     }
 }
 

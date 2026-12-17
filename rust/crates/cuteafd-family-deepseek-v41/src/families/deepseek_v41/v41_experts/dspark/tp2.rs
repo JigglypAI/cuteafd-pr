@@ -149,7 +149,7 @@ impl<'w,'a> RoutedWave<'w,'a> {
 #[cfg(test)]
 mod exl3_tests {
     use super::*;
-    use crate::families::deepseek_v41::v41_experts::{exl3_draft_package, exl3_tests::{catalog, write_package}};
+    use crate::families::deepseek_v41::v41_experts::{exl3_draft_package, exl3_tests::{catalog, write_a8_siblings, write_package}};
 
     /// The terms the planner prices per stage and lane (#887): W = package workspace with its
     /// FP32 token sums; wire rows 5280 B, BF16 rows 10240 B, routes 2 x 12 B.
@@ -181,6 +181,22 @@ mod exl3_tests {
         Ok(())
     }
 
+    #[test]
+    fn exl3_draft_waves_wider_than_128_rows_stay_exact() -> Result<()> {
+        // A drafter wave holds up to 448 rows, above the capacities where a routed prefill turns to int8 (#898):
+        // the drafter's own package runs its 16-bit programs there, even if someone adds int8 ones.
+        let (catalog, root) = (catalog(), tempfile::tempdir()?);
+        for cards in [1usize, 2] {
+            let package = exl3_draft_package(root.path(), &catalog, cards)?;
+            write_package(&package, [3, 4], 128, 3, 2304 / cards as u32)?;
+            let exact = RoutedWave::exl3_device_bytes(&package, 448, cards)?;
+            write_a8_siblings(&package)?;
+            assert_eq!(RoutedWave::exl3_device_bytes(&package, 448, cards)?, exact);
+            std::fs::remove_dir_all(package.join("m256"))?;
+            assert!(RoutedWave::exl3_device_bytes(&package, 448, cards).is_err(), "int8 never stands in");
+        }
+        Ok(())
+    }
     #[test]
     fn exl3_draft_arena_holds_all_three_stages_of_one_shard() -> Result<()> {
         let catalog = catalog();

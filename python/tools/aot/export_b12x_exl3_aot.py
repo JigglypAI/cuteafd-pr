@@ -25,12 +25,33 @@ import _pinned_sparkinfer
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
-# in the tier order [25, 3] on the cooperative A16 kernel only (no WS, A8, wire or row-address form).
+# in the tier order [25, 3]: the cooperative A16 kernel, and over ordinary weights the warp-specialized prefill
+# kernel in A16 and A8 (#898). No wire or row-address form.
 MUL1_K2P5 = 25
 MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 # FITQ Q codes (#796): width keys 1000 + 10v + K (their .fitq marker), the Q3 pair (FITQp at K2 / K3)
 # or the Q2 pair, in K order; their tiles are 16 x K int16 (the t2 / t3 widths).
 FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
+
+
+def mul1_a8_form(launch, buffers, layouts: dict, objects: list[dict]) -> str:
+    """The form of a compiled MUL1 int8 prefill program, read from the program (#898).
+
+    `fc2_rows`: the core leaves one rotated F16 FC2 row per route and the separate top-k sum adds them into the
+    output, so the program has the buffers and arguments of its A16 sibling. The engine runs no other form: a
+    core that sums by itself needs an overflow bound for MUL1's scales, which nothing certifies.
+    """
+    from _sparkinfer_capabilities import MUL1_A8_FORM
+
+    names = {re.fullmatch(r'.+?(\w+)', parameter)[1] for parameter in objects[0]["parameters"]}
+    summing = sorted(names & {"output_ptr", "down_svh_ptr", "accum_shift"})
+    fc2 = layouts.get("fc2") or {}
+    if ([entry["label"] for entry in objects] != ["v41_exl3_core", "v41_exl3_sum"] or summing
+            or getattr(launch, "fitq_ws_a8_fused_reduce", False)
+            or getattr(buffers, "ws_a8_contract", None) is not None or fc2.get("dtype") != "torch.float16"):
+        raise ValueError(f"the MUL1 A8 program is not of the {MUL1_A8_FORM} form: its core must leave F16 FC2 rows "
+                         f"for the separate top-k sum (summing arguments of the core: {summing})")
+    return MUL1_A8_FORM
 
 
 def write_bridge(output: Path, manifest: dict) -> None:
@@ -364,17 +385,22 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             raise ValueError("Ling EXL3 options differ from explicit class")
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
-    # FITQ WS A8 (#490): INT8 activations into the fused direct-reduce FC2, for
-    # warp-specialized packed-route prefill exports only; decode stays A16.
+    # INT8 activations, for packed-route prefill exports only; decode stays A16. FITQ WS A8 (#490) feeds
+    # the fused direct-reduce FC2; MUL1 leaves its FC2 rows to the separate top-k sum (#898).
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
     if activations == "a8" or shared_fc1_rotation or codebook in ("mul1", "fitq"):
         import _sparkinfer_capabilities as caps
     if activations == "a8":
-        if codebook != "fitq" or not warp_specialized or routing == "direct" or wire_input:
-            raise ValueError("EXL3 A8 activations require a FITQ warp-specialized packed-route BF16-input export")
-        caps.require_routed_fitq_ws_a8()
+        if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
+            raise ValueError("EXL3 A8 activations require a FITQ or MUL1 warp-specialized packed-route "
+                             "BF16-input export")
+        if codebook == "fitq":
+            caps.require_routed_fitq_ws_a8()
+        elif capacity <= 128 or row_addresses or compact_weights:
+            raise ValueError("MUL1 A8 exports are prefill capacities above 128 rows, with no row-address or "
+                             "compact form")
     # Shared FC1 rotation (#622): one SUH for every expert and both FC1 projections
     # (as MC-FITQ checkpoints ship it), so each token is quantized once into one INT8
     # row, bit-identical to the in-tile producer. The worker binds it only over a
@@ -392,9 +418,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     mul1_k2p5 = codebook == "mul1" and list(bits) == MUL1_K2P5_BITS
     if mul1_k2p5:
         caps.require_routed_mul1_k2p5()
-        if warp_specialized or activations != "a16" or row_addresses or wire_input:
-            raise ValueError("MUL1 K=2.5 routed experts export the cooperative A16 kernel only "
-                             "(no warp-specialized, A8, wire-input or row-address form)")
+        if (warp_specialized and (capacity <= 128 or compact_weights)) or row_addresses or wire_input:
+            raise ValueError("MUL1 K=2.5 routed experts have no wire-input or row-address form, and warp-specialized "
+                             "prefill above 128 rows over ordinary weights only")
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
     # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
     # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
@@ -596,8 +622,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations == "a8":
         if direct:
             raise ValueError("EXL3 A8 activations require packed routes")
-        # The fused direct-reduce schedule or nothing: never the retrofit fallback.
-        rotation.update(activations="a8", a8_schedule="fused")
+        rotation.update(activations="a8")
+        if codebook == "fitq":
+            # The fused direct-reduce schedule or nothing: never the retrofit fallback.
+            rotation.update(a8_schedule="fused")
         if shared_fc1_rotation:
             rotation.update(broadcast_suh=True, ws_shared_fc1_rotation=True)
         elif broadcast_suh:
@@ -708,7 +736,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["codebook"] = codebook
     if activations == "a8":
         manifest["activations"] = "a8"
-        manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
+        if codebook == "mul1":
+            manifest["a8_form"] = mul1_a8_form(launch, buffers, layouts, objects)
+        else:
+            manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
     if fused_sum:
         # Recorded only when set, so every other export stays byte-identical.
         manifest["fitq_ws_a16_fused_sum"] = fitq_ws_a16_fused_sum_record(launch, layouts, objects)

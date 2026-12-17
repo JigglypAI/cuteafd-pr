@@ -90,6 +90,11 @@ def require_routed_mul1_k2p5(source: Path | None = None, revision: str | None = 
         )
 
 
+# The one int8 prefill form of a MUL1 program this engine runs: the core leaves each route's rotated F16
+# FC2 row and the separate top-k sum adds them, as in the A16 programs.
+MUL1_A8_FORM = "fc2_rows"
+
+
 def supports_dense_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports dense MC-FITQ trellis_linear programs."""
     resolved = _default_source(source)

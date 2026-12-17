@@ -359,7 +359,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let draft_rows = drafter_config.as_ref().map(|config|
             crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
             .transpose()?;
-        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill, draft_rows)?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.fitq_core(), draft_rows)?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = rank_programs(&model, &shape, &expert, &core, rank, drafter_config.as_ref(),
                 compact.as_ref())?;
@@ -470,7 +470,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             speculator: if opts.qwen4_moe_drafter_snapshot.is_some() { "dflash2" }
                 else if shape.mtp { "mtp" } else { "off" },
             kv: opts.qwen_kv,
-            fitq_prefill: opts.fitq_prefill,
+            fitq_prefill: opts.fitq_prefill.fitq_core(),
             vision: report.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
         };
         for warning in cell.unmeasured() {

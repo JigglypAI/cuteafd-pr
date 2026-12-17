@@ -63,8 +63,8 @@ impl Exl3Schedule {
 }
 
 /// Which sibling of each capacity a Spark EXL3 worker runs: the decode schedule
-/// (`--exl3-schedule`, decode capacities 1 and 80) and the FITQ routed prefill
-/// activations (`FITQ_PREFILL`, capacities above 128 rows). The two never
+/// (`--exl3-schedule`, decode capacities 1 and 80) and the routed prefill
+/// activations (`EXL3_PREFILL`, capacities above 128 rows). The two never
 /// name the same capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exl3Exports {
@@ -107,13 +107,13 @@ impl Exl3Exports {
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
                 .unwrap_or_default();
-            anyhow::bail!("FITQ_PREFILL=int8 runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
+            anyhow::bail!("int8 prefill runs the A8 program {} for m{capacity} routed prefill, but the \
                 EXL3 package does not ship it{shipped}; use a package built with its a8 siblings or set \
-                FITQ_PREFILL=exact (A16)", directory.display());
+                EXL3_PREFILL=exact (A16)", directory.display());
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.prefill.a8(capacity) { " (FITQ_PREFILL=int8 needs the FITQ WS A8 sibling; FITQ_PREFILL=exact keeps A16)" } else { "" }))?;
+            if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
         self.prefill.check_export(capacity, &serde_json::from_slice(&bytes)?)
             .with_context(|| directory.display().to_string())?;
@@ -156,11 +156,13 @@ impl Exl3Exports {
     }
 }
 
-/// Routed FITQ prefill activations of the EXL3 exports (`FITQ_PREFILL`, #491, #587):
+/// Routed prefill activations of the EXL3 exports (`EXL3_PREFILL`, #491, #587, #898):
 /// the RTX TP2 ranks, the 1-RTX whole layer and the Spark workers share the rule.
-/// `A8` runs the `m<capacity>-a8` FITQ WS A8 fused direct-reduce siblings of the
-/// prefill capacities (above [`Self::DECODE_ROWS`]); decode and verify steps never
-/// exceed those rows, so they always run the A16 exports.
+/// `A8` runs the `m<capacity>-a8` siblings of the prefill capacities (above
+/// [`Self::DECODE_ROWS`]): FITQ's fused direct-reduce, or MUL1's programs that keep their
+/// FC2 rows. Decode and verify steps never exceed those rows, so they always run the A16
+/// exports. A lane runs the resolved [`Policy`](cuteafd_loader_placement::plan::fitq_prefill::Policy)
+/// its package was priced at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Exl3Prefill {
     #[default]
@@ -168,15 +170,15 @@ pub enum Exl3Prefill {
     A8,
 }
 
+impl From<cuteafd_loader_placement::plan::fitq_prefill::Policy> for Exl3Prefill {
+    fn from(policy: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
+        if policy.routed() { Self::A8 } else { Self::A16 }
+    }
+}
+
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
     pub const DECODE_ROWS: u32 = cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;
-
-    /// `int8` selects A8 for FITQ checkpoints; other codebooks have no A8 export.
-    pub fn for_checkpoint(policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-        codebook: cuteafd_loader_io::Exl3Codebook) -> Self {
-        if policy.routed() && codebook == cuteafd_loader_io::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
-    }
 
     pub fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
 
@@ -185,13 +187,13 @@ impl Exl3Prefill {
         root.join(if self.a8(capacity) { format!("m{capacity}-a8") } else { format!("m{capacity}") })
     }
 
-    /// The export at `directory` carries this capacity's activations.
+    /// The export at `directory` carries this capacity's activations, in a form the engine runs.
     pub fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
         let a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(manifest)?;
         ensure!(a8 == self.a8(capacity),
-            "EXL3 m{capacity} export activations ({}) differ from FITQ routed prefill {:?}",
+            "EXL3 m{capacity} export activations ({}) differ from routed prefill {:?}",
             if a8 { "a8" } else { "a16" }, self);
-        Ok(())
+        cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(manifest)
     }
 }
 
@@ -347,9 +349,13 @@ struct Manifest {
     segment_geometry: Option<cuteafd_core::spark_executions::Exl3SegmentGeometry>,
     #[serde(default)]
     segment_scratch_regions: Vec<SegmentRegion>,
-    /// Absent for A16; `"a8"` for a FITQ WS A8 fused direct-reduce prefill export.
+    /// Absent for A16; `"a8"` for an INT8 prefill export.
     #[serde(default)]
     activations: Option<String>,
+    /// The form of a MUL1 A8 program (`fitq_prefill::MUL1_A8_FORM`, #898); absent in every other export.
+    #[serde(default)]
+    a8_form: Option<String>,
+    /// The scratch contract of a FITQ A8 program.
     #[serde(default)]
     fitq_ws_a8: Option<super::fitq_ws_a8::Contract>,
     /// Present when the core's FC2 finalizes the exact top-k sum into the output
@@ -525,11 +531,38 @@ impl Manifest {
         Ok(owners)
     }
 
-    /// The FITQ WS A8 scratch contract of an `a8` export, validated against its
-    /// own buffers; `None` for A16.
+    /// A MUL1 A8 export is of the one form the engine runs (#898): packed routes and BF16 rows in, and a core
+    /// that only leaves rotated FC2 rows, so it binds, sizes and replies like its A16 sibling. Anything else
+    /// is refused by name, never run as if it were that form.
+    fn check_mul1_a8(&self) -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_prefill;
+        let codebook = self.codebook()?;
+        fitq_prefill::check_a8_form(&serde_json::json!({
+            "codebook": self.codebook, "activations": self.activations, "a8_form": self.a8_form}))?;
+        if codebook != cuteafd_loader_io::Exl3Codebook::Mul1 || self.activations.as_deref() != Some("a8") { return Ok(()); }
+        ensure!(!self.direct && !self.row_addresses && !self.wire_input()? && self.is_gated()
+            && self.fc2_dtype()? == PartialFc2Dtype::Fp16 && self.capacity > Exl3Prefill::DECODE_ROWS as usize
+            && self.descriptor_rows.is_none_or(|rows| rows == 3) && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
+            "a MUL1 A8 export must be a packed-route BF16-input prefill program above {} rows over ordinary weights",
+            Exl3Prefill::DECODE_ROWS);
+        ensure!(self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none(),
+            "a MUL1 A8 export cannot carry a FITQ contract");
+        let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
+        let sums = |name: &String| matches!(name.as_str(), "output_ptr" | "down_svh_ptr" | "accum_shift");
+        ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"]
+            && !self.objects[0].pointer_slots.iter().chain(&self.objects[0].scalar_slots).any(sums),
+            "a MUL1 A8 export of the form {} must ship a core that leaves its FC2 rows and a separate top-k sum; \
+             this one ships {labels:?}, its core taking {:?}", fitq_prefill::MUL1_A8_FORM,
+            self.objects.first().map(|core| core.pointer_slots.iter().chain(&core.scalar_slots).filter(|name| sums(name)).collect::<Vec<_>>()));
+        Ok(())
+    }
+
+    /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
+    /// own buffers; `None` for A16 and for MUL1's A8 ([`Self::check_mul1_a8`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
+            (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
@@ -644,21 +677,22 @@ impl Manifest {
             down_svh: a8 || fused || syav_ws_a16_tail,
         })
     }
-    /// SparkInfer compiles MUL1 K2.5 for its cooperative A16 kernel only and refuses
-    /// the other two by these names; an export claiming one of them never loads.
+    /// SparkInfer's warp-specialized kernel decodes MUL1 K2.5 for prefill over ordinary weights and BF16 rows only
+    /// (#898); decode, compact storage and everything else is the cooperative kernel. An export claiming more never
+    /// loads.
     fn check_mul1_k2p5_kernel(&self) -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5;
         if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 && self.bits.contains(&EXL3_K2P5) {
-            ensure!(self.activations.as_deref() != Some("a8"),
-                "mul1 k2p5 (key 25) has no INT8 (A8) kernel; its prefill is A16 on the cooperative kernel");
-            ensure!(!self.warp_specialized,
-                "mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only, \
-                 but this EXL3 export is warp-specialized");
+            ensure!(!self.warp_specialized || (self.capacity > Exl3Prefill::DECODE_ROWS as usize && !self.direct
+                && !self.row_addresses && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3)),
+                "a warp-specialized mul1 k2p5 (key 25) export must be a packed-route BF16-input prefill program above \
+                 {} rows over ordinary weights", Exl3Prefill::DECODE_ROWS);
         }
         Ok(())
     }
     fn validate_native_contract(&self) -> Result<()> {
         self.check_mul1_k2p5_kernel()?;
+        self.check_mul1_a8()?;
         self.fitq_ws_a8()?;
         self.fused_sum()?;
         self.fc2_dtype()?;
@@ -3097,31 +3131,30 @@ mod tests {
             for world in [1, 2] {
                 let path = format!("exl3-qwen4moe-k23q{q}-fitq/rtx-tp{world}");
                 use cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill;
-                use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+                use cuteafd_loader_placement::plan::fitq_prefill::Request;
                 // First stage only the standard package's exact programs. Then
                 // add the private siblings and exercise both arms on that image.
                 let image = tempfile::tempdir()?;
                 let programs = image.path().join("PROGRAMS.json");
                 let rank_root = image.path().join("exl3").join(&path);
                 let resolve = |request| -> Result<Exl3Prefill> {
-                    let policy = exl3_routed_prefill(&catalog, Some(&programs), world, request)?;
-                    Ok(Exl3Prefill::for_checkpoint(policy, catalog.exl3().unwrap().codebook()))
+                    Ok(exl3_routed_prefill(&catalog, Some(&programs), world, request)?.into())
                 };
                 for dir in ["m16", "m256", "m1024", "m256-a8", "m1024-a8"] {
                     if dir == "m256-a8" {
-                        assert_eq!(resolve(Policy::default())?, Exl3Prefill::A16);
-                        assert_eq!(resolve(Policy::Int8)?, Exl3Prefill::A16);
+                        assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A16);
+                        assert!(resolve(Request::Int8).is_err());
                     }
                     let staged = rank_root.join(dir);
                     std::fs::create_dir_all(&staged)?;
                     std::fs::copy(exports.join(&path).join(dir).join("v41_exl3.json"), staged.join("v41_exl3.json"))?;
                 }
-                assert_eq!(resolve(Policy::default())?, Exl3Prefill::A8);
-                for (request, expected) in [(Policy::Exact, Exl3Prefill::A16), (Policy::Int8, Exl3Prefill::A8)] {
+                assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A8);
+                for (request, expected) in [(Request::Exact, Exl3Prefill::A16), (Request::Int8, Exl3Prefill::A8)] {
                     let mode = resolve(request)?;
                     assert_eq!(mode, expected);
                     assert!(!mode.a8(128));
-                    assert_eq!(mode.a8(256), request == Policy::Int8);
+                    assert_eq!(mode.a8(256), request == Request::Int8);
                     let mut bank = Vec::new();
                     for capacity in [16, 256, 1024] {
                         let read = |root: &Path| -> Result<serde_json::Value> {
@@ -3178,7 +3211,7 @@ mod tests {
         }
         for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
             let error = check(tiers).unwrap_err();
-            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("FITQ_PREFILL=exact"), "{error}");
+            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("EXL3_PREFILL=exact"), "{error}");
         }
         for tiers in [[1022, 1023], [1032, 1033]] {
             let mut q = manifest(&tiers);
@@ -3230,15 +3263,21 @@ mod tests {
         assert!(serde_json::from_value::<Manifest>(mcg).unwrap().validate_native_contract().is_err());
     }
 
-    /// MUL1 K2.5 exists as a cooperative A16 kernel only (#887): every other export of
-    /// it is refused by name, and the neighbouring tiers and codebooks are untouched.
+    /// MUL1 K2.5's A16 programs exist for the cooperative kernel only (#887), and a MUL1 int8 prefill program in
+    /// one form (#898): every other export is refused by name, and the neighbouring codebooks are untouched.
     #[test]
-    fn mul1_k2p5_exports_run_on_the_cooperative_a16_kernel_only() {
+    fn mul1_exports_run_only_the_kernels_and_the_int8_form_the_engine_has() {
+        let core = |extra: &[&str]| {
+            let pointers = [&["rotation_input_ptr", "fc2", "topk_weights_ptr"], extra].concat();
+            serde_json::json!({"label": "v41_exl3_core", "pointer_slots": pointers, "scalar_slots": ["active_m"]})
+        };
+        let sum = || serde_json::json!({"label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr", "svh_ptr"],
+            "scalar_slots": ["active_m"]});
         let check = |codebook: Option<&str>, bits: &[usize], keys: &[(&str, serde_json::Value)]| {
             let mut manifest = serde_json::json!({
                 "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
                 "hidden":5120,"intermediate":2304,"experts":384,"capacity":4096,"top_k":6,
-                "bits":bits,"swiglu_limit":10.0,"direct":false,"route_block":32,"sms":188,
+                "bits":bits,"swiglu_limit":10.0,"direct":false,"route_block":64,"sms":188,
                 "blocks_per_sm":1,"buffers":{},"objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
             });
             if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
@@ -3246,17 +3285,45 @@ mod tests {
             serde_json::from_value::<Manifest>(manifest).unwrap()
                 .validate_native_contract().map_err(|error| format!("{error:#}"))
         };
-        let (ws, a8) = (("warp_specialized", true.into()), ("activations", "a8".into()));
+        let ws = ("warp_specialized", serde_json::Value::from(true));
+        let a8 = [("activations", "a8".into()), ("a8_form", "fc2_rows".into()),
+            ("objects", serde_json::json!([core(&[]), sum()]))];
+        let with = |keys: &[(&'static str, serde_json::Value)]| [&a8[..], keys].concat();
         for tiers in [&[25, 3][..], &[25]] {
             check(Some("mul1"), tiers, &[]).unwrap();
             check(Some("mul1"), tiers, &[("activations", "a16".into())]).unwrap();
-            let error = check(Some("mul1"), tiers, std::slice::from_ref(&ws)).unwrap_err();
-            assert!(error.contains("mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only"), "{error}");
-            for keys in [&[a8.clone()][..], &[a8.clone(), ws.clone()]] {
-                let error = check(Some("mul1"), tiers, keys).unwrap_err();
-                assert!(error.contains("mul1 k2p5 (key 25) has no INT8 (A8) kernel"), "{error}");
+            check(Some("mul1"), tiers, std::slice::from_ref(&ws)).unwrap();
+            for (key, value) in [("capacity", serde_json::Value::from(128)), ("direct", true.into()),
+                ("row_addresses", true.into()), ("input_format", "e4m3_k32".into()), ("descriptor_rows", 7.into())] {
+                let error = check(Some("mul1"), tiers, &[ws.clone(), (key, value)]).unwrap_err();
+                assert!(error.contains("must be a packed-route BF16-input prefill program"), "{key}: {error}");
             }
         }
+        for tiers in [[25, 3], [3, 4]] {
+            // Either kernel may compute it; the form is what the engine depends on.
+            check(Some("mul1"), &tiers, &a8).unwrap();
+            check(Some("mul1"), &tiers, &with(std::slice::from_ref(&ws))).unwrap();
+            for (key, value, refusal) in [
+                ("a8_form", serde_json::Value::Null, "names none"),
+                ("a8_form", "fused".into(), "names fused"),
+                ("capacity", 128.into(), "above 128 rows"),
+                ("direct", true.into(), "packed-route"),
+                ("row_addresses", true.into(), "packed-route"),
+                ("input_format", "e4m3_k32".into(), "BF16-input"),
+                ("objects", serde_json::json!([core(&[])]), "must ship a core that leaves its FC2 rows"),
+                ("objects", serde_json::json!([core(&["output_ptr", "down_svh_ptr"]), sum()]), "must ship a core that leaves its FC2 rows"),
+            ] {
+                let error = check(Some("mul1"), &tiers, &with(&[(key, value.clone())])).unwrap_err();
+                assert!(error.contains(refusal), "{key}={value}: {error}");
+            }
+        }
+        // Only a MUL1 int8 program names a form.
+        for (codebook, tiers) in [(Some("mul1"), [25, 3]), (Some("fitq"), [4, 6]), (None, [3, 4])] {
+            let error = check(codebook, &tiers, &[("a8_form", "fc2_rows".into())]).unwrap_err();
+            assert!(error.contains("only a MUL1 int8 prefill export names a form"), "{error}");
+        }
+        // MCG has no int8 program at all.
+        assert!(check(None, &[3, 4], &[("activations", "a8".into())]).is_err());
         // Warp-specialized A16 stays what it was for every other tier and codebook.
         for (codebook, tiers) in [(Some("mul1"), &[3, 4][..]), (None, &[3, 4]), (Some("fitq"), &[4, 6])] {
             check(codebook, tiers, std::slice::from_ref(&ws)).unwrap();

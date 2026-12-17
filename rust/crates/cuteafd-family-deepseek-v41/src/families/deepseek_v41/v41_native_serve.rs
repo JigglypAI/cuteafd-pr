@@ -888,7 +888,7 @@ fn worker(
     let local_workspace = admission::local_workspace(&lib, &catalog, &args, aot_capacity)?;
     if local_workspace > 0 {
         admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 1, capacity,
-            slots, reserve as u64, decode_rows, lanes, local_workspace)?;
+            slots, reserve as u64, decode_rows, lanes, args.fitq_prefill, local_workspace)?;
     }
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
@@ -903,6 +903,7 @@ fn worker(
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 1)).transpose()?;
+    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
     let budgets = (0..local_layers).map(|layer| {
         let layer = ExpertLayer::BackboneFull { layer };
         if exl3.is_some() { crate::shared::experts::exl3::Exl3Weights::plan(&catalog, layer) }
@@ -914,7 +915,7 @@ fn worker(
         .context("V4.1 local expert resident bytes overflow")?;
     let decode_expert_capacity = decode_expert_capacity(decode_rows)?;
     let lane_bytes = |rows: u32| match &exl3 {
-        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows),
+        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, prefill),
         None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
     };
     let (per_slot, per_decode) = if local_layers > 0 { (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?) }
@@ -972,7 +973,7 @@ fn worker(
                 .checked_sub(per_slot * slots + per_decode * usize::from(lanes))
                 .context("local EXL3 lanes exceed their admission")?;
             let weights = LocalExpertWave::load_exl3_weights(device, &catalog, package, local_layers, aot_capacity,
-                weights_budget)?;
+                weights_budget, prefill)?;
             for (_, transport) in &mut prefill_slots.slots {
                 transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot, None)?)?;
             }

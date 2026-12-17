@@ -2659,7 +2659,8 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
 
 
 def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
-    """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks."""
+    """#887 Mia DS4.1 opt-in compare jobs match package_exl3_aot.build() on RTX and Sparks, warp-specialized and
+    int8 prefill (#898) included."""
     opt_in = {name: (exporter, args) for name, exporter, args in compare_sm.opt_in_jobs("all")}
     expected_opt_in = {
         "v41-dense-trellis",
@@ -2711,11 +2712,13 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
         assert sorted(set(c for _, c in recorded)) == sorted(set(shipped)), job_name
         if "k2p53" in job_name:
             for _, construction in recorded:
-                _, _, rows, *_, opts = json.loads(construction)
-                assert not opts.get("warp_specialized")
+                width, _, rows, *_, opts = json.loads(construction)
+                int8 = opts.get("activations") == "a8"
+                able = width in (384, 768, 1152, 2304) and not opts.get("compact_weights")
+                assert bool(opts.get("warp_specialized")) == (int8 or (able and rows >= 1024)) and (able or not int8)
                 assert not opts.get("wire_input")
                 assert not opts.get("row_addresses")
-                assert opts.get("route_block", 8) == (64 if rows >= 1024 else 8)
+                assert opts.get("route_block", 8) == (64 if int8 or rows >= 1024 else 8)
 
 
 

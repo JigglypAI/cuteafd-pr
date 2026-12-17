@@ -3,7 +3,9 @@
 The v9 card set moves to the official `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 checkpoint with `ENGRAM_PLACEMENT=auto` (`local` / `mmap classic` on min `1×3`,
 `spark` RemoteArena offload on max `2×6`) and retires both v8 StridedPLE cards
-(alongside the earlier v6 Flash-1017 cards). The 1017 and StridedPLE
+(alongside the earlier v6 Flash-1017 cards). The set also includes one card for each of
+the two Mia DS4.1 EXL3 quants of 1214: 2.9 bpw on 1 RTX held to 31.8 GiB with
+2 Sparks, and 2.5 bpw on 2 RTX without Sparks. The 1017 and StridedPLE
 checkpoints, example configs, serving support, and historical measurements
 remain available.
 
@@ -123,8 +125,9 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   genuine headroom decline -> siblings released `0 B` -> mapped-only local
   fallback `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
   `other_bytes = 0` active and post-fallback.
-- Routed experts run on 2, 3, 4 or 6 Spark ranks over `expertd-native`
-  (MXFP4, EXL3 K2.5/K3, or ModelOpt NVFP4); mHC hyper-connections mix the
+- Routed experts run on 2 to 8 Spark ranks over `expertd-native` (MXFP4 or
+  EXL3 K2.5/K3; ModelOpt NVFP4 on 2, 3, 4 or 6). EXL3 experts also run on
+  two RTX without Sparks. mHC hyper-connections mix the
   coordinator residual stream.
 - Speculator: three-stage dSpark drafter (`markov_head`, `confidence_head`,
   `main_proj`) with the full native seven-position block. The shared `history`
@@ -147,7 +150,7 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   attention weights would need to win (see `PLAN.md` Phase 6).
 - Vocabulary head: unset/`V41_FP8_HEAD=auto` selects `packed`, an exact
   12-bit copy of the BF16 target weights; dSpark reads its approximate coarse
-  plane. Single RTX, vocabulary-row-split dual RTX and required push loading
+  plane. A checkpoint with an EXL3 head runs it as stored. Single RTX, vocabulary-row-split dual RTX and required push loading
   are supported. The transient BF16 source is retired before graphs; one
   target arena per GPU retains the packed planes. Compared with `all`, the
   retained head costs another 300.214 MiB total, or 150.107 MiB per dual-RTX
@@ -193,6 +196,9 @@ checkpoint was scored on the same rows in its 2026-12-14 cards:
 - Both quants pass. Their limits are those for less than 3 bits per weight.
 - MIN ran with every expert layer on the Sparks (`RTX_EXPERT_LAYERS=0`).
 - Not measured: INT8 prefill, more than one request at a time, and the new K5 kernels.
+- Prefill runs at 16 bits. [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) runs the routed experts' prefill in
+  INT8 on the RTX cards and on 2, 3 or 6 Sparks (#898). It is refused with 4, 5, 7 or 8 Sparks. It is faster on RTX, but
+  not on every Spark layout. The dense core and the drafter always run at 16 bits.
 
 ## EXL3 memory
 

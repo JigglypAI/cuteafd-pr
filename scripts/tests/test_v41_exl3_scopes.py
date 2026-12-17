@@ -305,15 +305,16 @@ def test_placement_catalog_owns_v41_dspark_and_export_jobs_include_v41_exl3():
 
 def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_path):
     """#887: SM121/48 Spark census extractor validates verbatim v41_exl3.json manifests,
-    enforces the m16 canonical tile & MUL1 cooperative A16 contract, and merges cleanly
+    enforces the m16 canonical tile & the MUL1 A16 contract of each width, and merges cleanly
     into a copy of spark_slot_census.json without mutating existing rows."""
     ext = _load('v41_exl3_census_extract', ROOT / 'scripts/build/extract-v41-exl3-spark-census.py')
 
     def write_profile(base: Path, profile: str, width: int, compact: bool, *, rev: str = 'a' * 40,
                       override_cap=None, override_fields=None):
         tile_n = 128 if compact or width % 256 != 0 else 256
-        for cap in ext.CAPACITIES:
-            dest = base / profile / f'm{cap}'
+        able = not compact and width in ext.WS_WIDTHS
+        for cap, a8 in [*((c, False) for c in ext.CAPACITIES), *((c, True) for c in ext.A8_CAPACITIES if able)]:
+            dest = base / profile / (f'm{cap}-a8' if a8 else f'm{cap}')
             dest.mkdir(parents=True, exist_ok=True)
             meta = {
                 'schema': 'cuteafd.v41-exl3-aot.v1',
@@ -329,7 +330,10 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
                 'input_format': 'bf16',
                 'bits': [25, 3],
                 'codebook': 'mul1',
-                'route_block': 64 if cap >= 1024 else 8,
+                'route_block': 64 if a8 or cap >= 1024 else 8,
+                'warp_specialized': a8 or (able and cap >= ext.WS_MIN_ROWS),
+                'direct': False,
+                **({'activations': 'a8', 'a8_form': 'fc2_rows'} if a8 else {}),
                 'tile': [64, tile_n, 64, tile_n],
                 'buffers': {
                     'rotation_gate': {'bytes': cap * 6 * 5120 * 2, 'allocation': 'rotation_gate'},
@@ -340,7 +344,7 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
             }
             if compact:
                 meta.update(descriptor_rows=7, native_info_version=3)
-            if override_cap == cap and override_fields:
+            if override_cap == cap and override_fields and not a8:
                 meta.update(override_fields)
             (dest / 'v41_exl3.json').write_text(json.dumps(meta))
 
@@ -367,6 +371,8 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
         assert (row['family'], row['format'], row['codebook'], row['hidden'], row['topk']) == (
             'deepseek_v41', 'exl3', 'mul1', 5120, 6)
         assert [m['capacity'] for m in row['manifests']] == list(ext.CAPACITIES)
+        assert [m['capacity'] for m in row.get('a8_manifests', [])] == (
+            list(ext.A8_CAPACITIES) if not row['compact'] and row['width'] in ext.WS_WIDTHS else [])
         assert row['source']['compute'] == [12, 1] and row['source']['sms'] == 48
 
     # Real spark_slot_census.json carries the 9 measured SM121/48 deepseek_v41:exl3 MUL1 rows
@@ -405,7 +411,8 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
         ('bad_m16', dict(override_cap=16, override_fields={'tile': [128, 128, 128, 128]}), 'canonical m1 tile'),
         ('bad_sm', dict(override_cap=1, override_fields={'compute': [12, 0]}), 'expected SM121'),
         ('bad_sms', dict(override_cap=1, override_fields={'sms': 188}), 'expected 48 SMs'),
-        ('bad_ws', dict(override_cap=256, override_fields={'warp_specialized': True}), 'cooperative A16'),
+        ('bad_ws', dict(override_cap=256, override_fields={'warp_specialized': True}), 'must be cooperative A16'),
+        ('bad_coop', dict(override_cap=1024, override_fields={'warp_specialized': False}), 'must be warp-specialized A16'),
     ):
         bad_dir = tmp_path / label
         write_profile(bad_dir, 'tp2-width1152', 1152, False, **kwargs)
@@ -413,4 +420,57 @@ def test_extract_v41_exl3_spark_census_validates_and_merges_idempotently(tmp_pat
             ext.collect_rows([bad_dir], require_all_widths=False)
     with pytest.raises(ValueError, match='incomplete V4.1 EXL3 width census'):
         ext.collect_rows([ord_dir], require_all_widths=True)
+
+
+def test_v41_exl3_spark_census_takes_int8_prefill_siblings_whole(tmp_path):
+    """#898: the widths with the warp-specialized kernel record every `m<capacity>-a8` sibling as `a8_manifests`, in
+    the one form the engine runs; every other width has none."""
+    ext = _load('v41_exl3_census_extract', ROOT / 'scripts/build/extract-v41-exl3-spark-census.py')
+
+    def write(base: Path, profile: str, width: int, capacity: int, a8: bool, **fields):
+        meta = {'sparkinfer_revision': 'a' * 40, 'compute': [12, 1], 'sms': 48, 'hidden': 5120, 'intermediate': width,
+                'experts': 384, 'top_k': 6, 'capacity': capacity, 'output_dtype': 'bf16', 'bits': [25, 3],
+                'codebook': 'mul1', 'direct': False, 'route_block': 64 if a8 or capacity >= 1024 else 8,
+                'buffers': dict.fromkeys(('rotation_gate', 'fc1_scratch', 'fc2_scratch', 'workspace'), {}),
+                'warp_specialized': a8 or (capacity >= ext.WS_MIN_ROWS and width in ext.WS_WIDTHS and '-compact-' not in profile),
+                **({'activations': 'a8', 'a8_form': 'fc2_rows'} if a8 else {}),
+                **({'descriptor_rows': 7, 'native_info_version': 3} if '-compact-' in profile else {}), **fields}
+        dest = base / profile / (f'm{capacity}-a8' if a8 else f'm{capacity}')
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / 'v41_exl3.json').write_text(json.dumps(meta))
+
+    def profile(base: Path, name: str, width: int, a8: bool):
+        for capacity in ext.CAPACITIES:
+            write(base, name, width, capacity, False)
+        for capacity in ext.A8_CAPACITIES if a8 else ():
+            write(base, name, width, capacity, True)
+
+    good = tmp_path / 'good'
+    profile(good, 'tp2-width1152', 1152, True)
+    profile(good, 'tp8-width256', 256, False)
+    narrow, wide = ext.collect_rows([good], require_all_widths=False)
+    assert 'a8_manifests' not in narrow and narrow['width'] == 256
+    assert [m['capacity'] for m in wide['a8_manifests']] == [256, 1024, 2048, 2752, 4096]
+    assert all(m['activations'] == 'a8' for m in wide['a8_manifests'])
+    assert [m['capacity'] for m in wide['manifests']] == list(ext.CAPACITIES)
+    for label, capacity, fields, pattern in (
+        ('fused', 256, {'a8_form': 'fused'}, "fc2_rows form, got 'a8' 'fused'"),
+        ('unnamed', 256, {'a8_form': None}, 'fc2_rows form'),
+        ('mislabeled', 1024, {'activations': 'a16'}, 'must be packed-route A8'),
+        ('direct', 1024, {'direct': True}, 'must be packed-route A8'),
+        ('cooperative', 1024, {'warp_specialized': False}, 'must be packed-route A8'),
+    ):
+        bad = tmp_path / label
+        profile(bad, 'tp2-width1152', 1152, True)
+        write(bad, 'tp2-width1152', 1152, capacity, True, **fields)
+        with pytest.raises(ValueError, match=pattern):
+            ext.collect_rows([bad], require_all_widths=False)
+    # One sibling alone, or any on a width or storage without the kernel, is refused.
+    for label, name, width in (('partial', 'tp2-width1152', 1152), ('narrow', 'tp8-width256', 256),
+                               ('compact', 'tp7-compact-width384', 384)):
+        bad = tmp_path / label
+        profile(bad, name, width, False)
+        write(bad, name, width, 256, True)
+        with pytest.raises(ValueError, match='missing capacity manifest' if label == 'partial' else 'no int8 prefill'):
+            ext.collect_rows([bad], require_all_widths=False)
 

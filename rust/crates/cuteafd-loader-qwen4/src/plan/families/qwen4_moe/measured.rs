@@ -9,7 +9,7 @@ const CORE: &str = "core";
 const LAYOUT: &str = "layout";
 const SPECULATOR: &str = "speculator";
 const KV: &str = "kv";
-const FITQ_PREFILL: &str = "fitq-prefill";
+const FITQ_PREFILL: &str = "exl3-prefill";
 
 const R1: &str = "1xRTX+0xSpark";
 const R2: &str = "2xRTX+0xSpark";
@@ -181,7 +181,7 @@ mod tests {
                             .is_some_and(|(rtx, sparks)| ["1", "2"].contains(&rtx) && sparks.parse::<usize>().is_ok_and(|n| n <= 8)),
                         SPECULATOR => ["dflash2", "mtp"].contains(value),
                         KV => GqaRowServingLayout::ALL.iter().chain(GqaRowServingLayout::BMS).any(|kv| kv.label() == *value),
-                        FITQ_PREFILL => value.parse::<fitq_prefill::Policy>().is_ok(),
+                        FITQ_PREFILL => ["int8", "exact"].contains(value),
                         _ => false,
                     };
                     assert!(known, "{key}={value}");

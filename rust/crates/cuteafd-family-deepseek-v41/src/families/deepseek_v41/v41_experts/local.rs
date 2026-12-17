@@ -4,7 +4,7 @@ use crate::families::deepseek_v41::{
     v41_backbone_router::RouterOutput, v41_backbone_shared::SharedOutput,
 };
 use crate::shared::experts::{
-    exl3::execution::Exl3Modules,
+    exl3::execution::{Exl3Modules, Exl3Prefill},
     local::LocalExpertWave as Execution,
     rtx::{exl3::{Exl3Tp2, Exl3Tp2Weights}, RtxSelectionPolicy},
 };
@@ -53,15 +53,16 @@ impl<'a> LocalExpertWave<'a> {
         layers: usize,
         capacity: u32,
         budget: usize,
+        prefill: Exl3Prefill,
     ) -> Result<Exl3Tp2Weights<'a>> {
         let selection = RtxSelectionPolicy::CanonicalDecode;
-        let workspace = Exl3Tp2::whole_workspace_bytes(package, capacity as usize,
-            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, selection)?;
-        Exl3Tp2::load_whole_weights(device, catalog, package, (0..layers).collect(), capacity as usize,
-            budget.checked_add(workspace).context("local EXL3 load budget overflow")?, selection)
+        let workspace = Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, selection, prefill)?;
+        Exl3Tp2::load_whole_weights_with_prefill(device, catalog, package, (0..layers).collect(), capacity as usize,
+            budget.checked_add(workspace).context("local EXL3 load budget overflow")?, selection, prefill)
     }
-    pub fn exl3_device_bytes(package: &Path, capacity: u32) -> Result<usize> {
-        Execution::exl3_device_bytes(package, capacity, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)
+    pub fn exl3_device_bytes(package: &Path, capacity: u32, prefill: Exl3Prefill) -> Result<usize> {
+        Execution::exl3_device_bytes(package, capacity, cuteafd_core::ExpertGeometry::DEEPSEEK_V41, prefill)
     }
     pub fn new_exl3(
         weights: &Exl3Tp2Weights<'a>,

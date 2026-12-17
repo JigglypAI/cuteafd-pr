@@ -244,12 +244,13 @@ impl SparkAdmission {
         Ok(self)
     }
 
-    /// Seal the routed prefill of a FITQ checkpoint's Spark ranks. Any other checkpoint has no such
-    /// mode: its selection keeps the wire bytes it had before the field existed.
+    /// Seal the resolved routed prefill of an EXL3 checkpoint's Spark ranks: always for FITQ, and int8 for any
+    /// other codebook (#898). Every other selection keeps the wire bytes it had before the field existed, and
+    /// its workers run exact.
     pub fn with_fitq_prefill(mut self, experts: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
         prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
         if experts.and_then(|catalog| catalog.exl3())
-            .is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq) {
+            .is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq || prefill.routed()) {
             self.selection = self.selection.with_fitq_prefill(prefill);
         }
         self

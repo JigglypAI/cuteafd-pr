@@ -1152,11 +1152,11 @@ mod tests {
     }
 
     /// The coordinator's selection decides the routed prefill (#830), whatever this rank's package
-    /// ships; a FITQ selection without one is refused.
+    /// ships; a FITQ selection without one is refused, and any other then runs exact.
     #[test]
     fn routed_prefill_follows_the_coordinator_selection() -> Result<()> {
         use crate::shared::experts::exl3::execution::Exl3Prefill;
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg};
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
         let snapshot = tempfile::tempdir()?;
         std::fs::write(snapshot.path().join("config.json"), "{}")?;
@@ -1165,14 +1165,14 @@ mod tests {
         let mut worker = config(2, 0);
         worker.snapshot = snapshot.path().into();
         assert!(worker.exl3_exports(Fitq).unwrap_err().to_string().contains("names no FITQ routed prefill"));
-        assert_eq!(worker.exl3_exports(Mcg)?.prefill, Exl3Prefill::A16);
+        for unsealed in [Mcg, Mul1] { assert_eq!(worker.exl3_exports(unsealed)?.prefill, Exl3Prefill::A16); }
         for (sealed, prefill) in [(Policy::Int8, Exl3Prefill::A8), (Policy::Exact, Exl3Prefill::A16)] {
             select_prefill(&mut worker, geometry, Some(sealed))?;
-            assert_eq!(worker.exl3_exports(Fitq)?.prefill, prefill);
-            assert_eq!(worker.exl3_exports(Mcg)?.prefill, Exl3Prefill::A16);
+            for codebook in [Fitq, Mul1] { assert_eq!(worker.exl3_exports(codebook)?.prefill, prefill); }
         }
         select_prefill(&mut worker, geometry, None)?;
         assert!(worker.exl3_exports(Fitq).is_err(), "a later selection without a mode leaves none behind");
+        assert_eq!(worker.exl3_exports(Mul1)?.prefill, Exl3Prefill::A16);
         Ok(())
     }
 
@@ -1195,7 +1195,7 @@ mod tests {
         }
         use cuteafd_loader::plan::testing;
         use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K3};
-        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
+        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::{Policy, Request}};
         use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
         use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
         let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
@@ -1258,13 +1258,13 @@ mod tests {
             const A8: u64 = 79_758_816;
             // A worker package without int8 programs: a Spark package beside the plan's PROGRAMS.json decides
             // over the census row, and a plan that chose int8 from the row is refused, never run at A16.
-            for programs in [&programs, &coordinator] { check(programs, Policy::Exact, Policy::Exact, A16)?; }
-            check(&programs, Policy::Int8, Policy::Exact, A16)?;
+            for programs in [&programs, &coordinator] { check(programs, Request::Exact, Policy::Exact, A16)?; }
+            check(&programs, Request::Auto, Policy::Exact, A16)?;
             if ships {
-                let error = format!("{:#}", check(&coordinator, Policy::Int8, Policy::Int8, A8).unwrap_err());
-                assert!(error.contains("FITQ_PREFILL=exact"), "{error}");
+                let error = format!("{:#}", check(&coordinator, Request::Auto, Policy::Int8, A8).unwrap_err());
+                assert!(error.contains("EXL3_PREFILL=exact"), "{error}");
             } else {
-                check(&coordinator, Policy::Int8, Policy::Exact, A16)?;
+                check(&coordinator, Request::Auto, Policy::Exact, A16)?;
             }
             // The int8 programs: k23q3's own, and a private `--fitq-q-a8` package's for k23q2 (the Q
             // programs' buffers are the plain pairs').
@@ -1273,9 +1273,9 @@ mod tests {
             };
             for manifest in a8["a8_manifests"].as_array().context("a8_manifests")? { install(manifest, "-a8")?; }
             let (mode, bytes) = if ships { (Policy::Int8, A8) } else { (Policy::Exact, A16) };
-            check(&coordinator, Policy::Int8, mode, bytes)?;
-            check(&programs, Policy::Int8, Policy::Int8, A8)?;
-            check(&programs, Policy::Exact, Policy::Exact, A16)?;
+            check(&coordinator, Request::Auto, mode, bytes)?;
+            check(&programs, Request::Auto, Policy::Int8, A8)?;
+            check(&programs, Request::Exact, Policy::Exact, A16)?;
         }
         Ok(())
     }
@@ -2290,14 +2290,15 @@ impl NativeExpertServiceConfig {
     }
 
     /// The export sibling each capacity of a `codebook` checkpoint runs: the prefill mode the
-    /// coordinator's plan priced, never one this rank resolves from its own package.
+    /// coordinator's plan priced, never one this rank resolves from its own package. FITQ's plan always
+    /// seals one; any other checkpoint's only when it is int8 (`SparkAdmission::with_fitq_prefill`).
     pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
         -> Result<crate::shared::experts::exl3::execution::Exl3Exports> {
-        let policy = if codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
-            self.fitq_prefill.context("the coordinator's Spark selection names no FITQ routed prefill")?
-        } else { cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact };
+        ensure!(self.fitq_prefill.is_some() || codebook != cuteafd_loader_io::Exl3Codebook::Fitq,
+            "the coordinator's Spark selection names no FITQ routed prefill");
+        let policy = self.fitq_prefill.unwrap_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact);
         Ok(crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,
-            prefill: crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(policy, codebook) })
+            prefill: policy.into() })
     }
 
     fn exl3_directory(&self, catalog: &OfficialV41Catalog) -> Result<PathBuf> {

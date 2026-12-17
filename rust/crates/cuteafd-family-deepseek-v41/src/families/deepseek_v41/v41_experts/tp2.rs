@@ -51,7 +51,8 @@ mod tests {
         ];
         let weights = if catalog.exl3().is_some() {
             let package = super::super::exl3_package(lib.artifact_root(), &catalog, 2)?;
-            super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &package, 1, capacity, [4_000_000_000; 2])?
+            super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &package, 1, capacity, [4_000_000_000; 2],
+                crate::shared::experts::exl3::execution::Exl3Prefill::A16)?
         } else {
             super::super::tp2_ffn::load_routed_weights(devices, &catalog, 1, capacity, [4_000_000_000; 2])?
         };
@@ -212,7 +213,7 @@ mod tests {
     #[test]
     #[ignore = "requires EXL3 CUTEAFD_SNAPSHOT, CUTEAFD_NATIVE_LIB with rtx-tp1 and rtx-tp2 packages and two GPUs"]
     fn exl3_whole_and_split_experts_agree_on_changing_rows() -> Result<()> {
-        use crate::shared::experts::local::LocalExpertWave;
+        use crate::shared::experts::{exl3::execution::Exl3Prefill::A16, local::LocalExpertWave};
         const CAPACITY: u32 = 256;
         let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
         // SAFETY: operator-selected trusted native library, retained through all owners.
@@ -222,10 +223,10 @@ mod tests {
         let devices = [0, 1].map(|id| Device { library: &lib, id });
         let [one, two] = [1, 2].map(|cards| super::super::exl3_package(lib.artifact_root(), &catalog, cards));
         let (one, two) = (one?, two?);
-        let whole = super::super::local::LocalExpertWave::load_exl3_weights(devices[0], &catalog, &one, 1, CAPACITY, 8_000_000_000)?;
+        let whole = super::super::local::LocalExpertWave::load_exl3_weights(devices[0], &catalog, &one, 1, CAPACITY, 8_000_000_000, A16)?;
         let mut whole = LocalExpertWave::new_exl3(&whole, &one, CAPACITY,
-            LocalExpertWave::exl3_device_bytes(&one, CAPACITY, geometry)?, geometry, None)?;
-        let halves = super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &two, 1, CAPACITY, [4_000_000_000; 2])?;
+            LocalExpertWave::exl3_device_bytes(&one, CAPACITY, geometry, A16)?, geometry, None)?;
+        let halves = super::super::tp2_ffn::load_exl3_routed_weights(devices, &catalog, &two, 1, CAPACITY, [4_000_000_000; 2], A16)?;
         let mut halves = OwnerPair::new(halves, CAPACITY, geometry, false)?;
         let rows = CAPACITY as usize;
         let inputs = devices.map(|device| -> Result<_> {

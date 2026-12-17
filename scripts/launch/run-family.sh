@@ -178,13 +178,16 @@ case "$fp8_prefill" in
     done ;;
 esac
 export CUTEAFD_FP8_PREFILL="$fp8_prefill"
-# FITQ_PREFILL (GLM Flash and Qwen4 MoE FITQ checkpoints): int8 (default) runs FITQ dense core
-# prefill on the A8 IMMA route (GLM Flash and Qwen4 MoE compact trellis core views) and the
-# routed experts' prefill units above 128 rows on the FITQ WS A8 exports, on the RTX lanes
-# (2-RTX TP2 and the 1-RTX whole layer) and on the Spark workers, which run the mode the
-# coordinator's plan seals into their selection; exact keeps A16 everywhere. Decode stays exact; other codebooks ignore it.
-fitq_prefill="$(get FITQ_PREFILL int8)"
-case "$fitq_prefill" in int8|exact) ;; *) release_die "FITQ_PREFILL must be int8 or exact" ;; esac
+# EXL3_PREFILL (GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints): auto (default) runs int8 prefill where its
+# quality is checked, which is FITQ: the dense core of the compact trellis views, and the routed experts'
+# prefill units above 128 rows on the package's A8 exports. int8 asks for it, also for V4.1's MUL1 experts, and
+# refuses a package without those exports; exact prefills at 16 bits. The coordinator's plan seals the mode into
+# the Spark workers' selection. Decode stays exact.
+fitq_prefill="$(get EXL3_PREFILL auto)"
+case "$fitq_prefill" in auto|int8|exact) ;; *) release_die "EXL3_PREFILL must be auto, int8 or exact" ;; esac
+# The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
+exl3_prefill_plan_args=()
+[[ "$fitq_prefill" == auto ]] || exl3_prefill_plan_args=(--exl3-prefill "$fitq_prefill")
 # Refused before anything starts: a release never serves pages from a checkout.
 case "$(get CONSOLE_ASSETS off)" in
   on) [[ -n "$wip_slot" ]] || release_die "CONSOLE_ASSETS=on serves pages from a checkout and needs --wip SLOT; release images serve their compiled-in pages" ;;
@@ -350,7 +353,7 @@ fi
 shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intake"
   -e "CUTEAFD_CONSOLE_TEXT=$([[ $console_text == on ]] && echo true || echo false)"
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
-  -e "CUTEAFD_FITQ_PREFILL=$fitq_prefill"
+  -e "CUTEAFD_EXL3_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
@@ -1041,6 +1044,13 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
+# A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
+# the old workers gone, refuses a package without the programs.
+if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then
+  docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
+    --resolve-settings-only --speculator off "${exl3_prefill_plan_args[@]}" >/dev/null ||
+    release_die "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped"
+fi
 if ((restart && !dry_run)); then
   release_stop_services "$coordinator" "$spark_prefix"
   ((restart_all == 0)) || release_stop_all_worker_containers
@@ -1061,7 +1071,7 @@ readiness_args=(--require-ready)
 shared_plan_graph_env_args
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
-  --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
+  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
   --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
@@ -2339,7 +2349,7 @@ sys.exit(1)
     echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
-# Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
+# Check KEY=VALUE settings this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
 # RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
 # kernels and stops nothing.
@@ -3597,6 +3607,9 @@ audio_encoder_hash=""
   done
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
+  # A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
+  # the old workers gone, refuses a package without the programs.
+  if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then release_kv_record_check "EXL3_PREFILL=int8"; fi
   if ((restart && !dry_run)); then
     docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
     for ((rank = 0; rank < ranks; rank++)); do
@@ -3665,7 +3678,7 @@ audio_encoder_hash=""
   nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-    "${deployment_args[@]}" "${count_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+    "${deployment_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
     --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }

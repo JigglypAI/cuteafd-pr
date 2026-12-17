@@ -41,6 +41,52 @@ pub fn exl3_draft_package(root: &std::path::Path, catalog: &cuteafd_loader_place
     Ok(exl3::aot_package_layout(root, &manifest.draft_package_name("v41_dspark"), rtx_layout(cards)?))
 }
 
+/// What the routed target experts prefill with under this launch's `EXL3_PREFILL`, on the RTX cards and on the
+/// Sparks alike (#898): the installed RTX package decides. Experts that are not EXL3 have no int8 programs, and
+/// the drafter always runs exact, whatever this says.
+pub fn routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
+    routed_prefill_for(args, catalog, args.fitq_prefill)
+}
+
+fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
+    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.exl3().map(|exl3| exl3.codebook()))?;
+    let request = request.for_decode_rows(args.resolved_decode_rows())?;
+    if catalog.exl3().is_none() { return catalog.routed_prefill(request, false); }
+    cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.native_lib),
+        args.rtx_gpus as usize, request)
+}
+
+/// [`routed_prefill`] of the launch being served, reported beside its settings with what `auto` would run. Says so when `auto` leaves
+/// installed int8 programs unused.
+pub fn publish_routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
+    use cuteafd_loader_placement::{placement::rtx_onboard, plan::fitq_prefill::{reported, Policy, Request}};
+    let resolved = routed_prefill(args, catalog)?;
+    let (value, default) = reported(args.fitq_prefill, |request|
+        Ok(vec![("experts", routed_prefill_for(args, catalog, request)?)]))?;
+    cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &value, &default);
+    if catalog.exl3().is_some() {
+        let package = rtx_onboard::exl3_rank_package(catalog, Some(&args.native_lib), args.rtx_gpus as usize)?;
+        let unused = resolved == Policy::Exact && args.fitq_prefill == Request::Auto && rtx_onboard::package_ships_a8(&package)?;
+        tracing::info!(requested = %args.fitq_prefill, %resolved, package = %package.display(),
+            "V4.1 routed expert prefill{}", routed_prefill_note(resolved, unused));
+    }
+    Ok(resolved)
+}
+
+/// What the startup line adds to the resolved prefill. Under int8 it names the parts that still run in 16 bits.
+fn routed_prefill_note(resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, unused: bool) -> &'static str {
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    match (resolved, unused) {
+        (Policy::Int8, _) => ": int8 for the routed experts only, the core and the drafter run in 16 bits",
+        (Policy::Exact, true) => ": the package has int8 programs, which auto leaves unused until their quality is \
+            checked (EXL3_PREFILL=int8 runs them)",
+        (Policy::Exact, false) => "",
+    }
+}
+
 /// Experts and router must agree on the input rows: a router that sends BF16 leaves its FP8 K32
 /// rows unwritten, and experts reading those would run on stale data.
 pub fn check_router_rows(router_bf16: bool, experts_bf16: bool) -> Result<()> {
