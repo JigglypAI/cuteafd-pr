@@ -2594,6 +2594,24 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     package.verify(out)
 
+    def test_v41_every_width_with_the_kernel_exports_the_tile_the_kernel_starts_from(self):
+        # SparkInfer widens a 128-wide FC1 tile per device and precision. A width missing from the table would get
+        # another tile and so another kernel: 2304 on one Spark (`--all-spark-counts`) did.
+        widths = (384, 768, 1152, 2304)  # SparkInfer's `_is_v41_mul1_shape`
+        self.assertEqual(package.MUL1_K2P5_WS_WIDTHS, widths)
+        self.assertEqual({key[1] for key in package.SPARK_WS_CELLS if key[0] == 'v41'}, set(widths))
+        spark = {width for _, width, *_ in package.build_profiles('spark', 'v41', all_spark_counts=True)}
+        coordinator = {width for _, width, *_ in package.build_profiles('coordinator', 'v41')}
+        self.assertLessEqual(set(widths), spark)
+        for role, built in (('spark', spark), ('coordinator', coordinator)):
+            for width in built & set(widths):
+                for capacity in (256, 1024, 2048, 2752, 4096):
+                    with self.subTest(role=role, width=width, capacity=capacity):
+                        cell = (role, width, capacity)
+                        self.assertEqual(package.ws_tile('v41', *cell), (64, 128, 64, 256))
+                        self.assertTrue(package.ws_dynamic_tiles('v41', *cell))
+                        self.assertEqual(package.ws_route_block('v41', *cell), 64)
+
     def test_only_v41s_routed_mul1_package_ever_gets_int8_siblings(self):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).
         with tempfile.TemporaryDirectory() as root:

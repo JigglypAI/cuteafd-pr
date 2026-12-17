@@ -826,7 +826,9 @@ SPARK_WS_CELLS = {
     ('qwen4', 384): dict(dynamic=True, tile=(64, 192, 64, 256)),
     ('qwen4', 256): dict(dynamic=False, tile=(64, 256, 64, 256)),
     ('qwen4', 128): dict(dynamic=True, tile=(64, 128, 64, 256)),
-    # V4.1 MUL1 K2.5 / K3 (#898, duel A), like the coordinator's.
+    # V4.1 MUL1 K2.5 / K3 (#898, duel A), like the coordinator's, for every `MUL1_K2P5_WS_WIDTHS`: 2304 is one
+    # Spark, which only `--all-spark-counts` builds.
+    ('v41', 2304): _WS_S14,
     ('v41', 1152): _WS_S14,
     ('v41', 768): _WS_S14,
     ('v41', 384): _WS_S14,
