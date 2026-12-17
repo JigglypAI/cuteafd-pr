@@ -677,15 +677,16 @@ impl Manifest {
             down_svh: a8 || fused || syav_ws_a16_tail,
         })
     }
-    /// SparkInfer compiles MUL1 K2.5's A16 programs for its cooperative kernel only and refuses a
-    /// warp-specialized one by this name; an export claiming one never loads. Its A8 prefill
-    /// program may be either kernel ([`Self::check_mul1_a8`], #898).
+    /// SparkInfer's warp-specialized kernel decodes MUL1 K2.5 for prefill over ordinary weights and BF16 rows only
+    /// (#898); decode, compact storage and everything else is the cooperative kernel. An export claiming more never
+    /// loads.
     fn check_mul1_k2p5_kernel(&self) -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5;
         if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 && self.bits.contains(&EXL3_K2P5) {
-            ensure!(!self.warp_specialized || self.activations.as_deref() == Some("a8"),
-                "mul1 k2p5 (key 25) runs on the cooperative mixed Trellis kernel only, \
-                 but this EXL3 export is warp-specialized");
+            ensure!(!self.warp_specialized || (self.capacity > Exl3Prefill::DECODE_ROWS as usize && !self.direct
+                && !self.row_addresses && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3)),
+                "a warp-specialized mul1 k2p5 (key 25) export must be a packed-route BF16-input prefill program above \
+                 {} rows over ordinary weights", Exl3Prefill::DECODE_ROWS);
         }
         Ok(())
     }
@@ -3287,8 +3288,12 @@ mod tests {
         for tiers in [&[25, 3][..], &[25]] {
             check(Some("mul1"), tiers, &[]).unwrap();
             check(Some("mul1"), tiers, &[("activations", "a16".into())]).unwrap();
-            let error = check(Some("mul1"), tiers, std::slice::from_ref(&ws)).unwrap_err();
-            assert!(error.contains("runs on the cooperative mixed Trellis kernel only"), "{error}");
+            check(Some("mul1"), tiers, std::slice::from_ref(&ws)).unwrap();
+            for (key, value) in [("capacity", serde_json::Value::from(128)), ("direct", true.into()),
+                ("row_addresses", true.into()), ("input_format", "e4m3_k32".into()), ("descriptor_rows", 7.into())] {
+                let error = check(Some("mul1"), tiers, &[ws.clone(), (key, value)]).unwrap_err();
+                assert!(error.contains("must be a packed-route BF16-input prefill program"), "{key}: {error}");
+            }
         }
         for tiers in [[25, 3], [3, 4]] {
             // Either kernel may compute it; the form is what the engine depends on.

@@ -273,23 +273,29 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
     assert called == ["fitq"]
     called.clear()
 
-    # MUL1 int8 prefill (#898): packed prefill capacities only. Whether the pin compiles the pair is its compiler's answer.
+    # MUL1 int8 prefill (#898): packed, warp-specialized prefill capacities only.
     mul1 = dict(intermediate=2304, experts=384, capacity=1024, bits=(3, 4), routing="packed", route_block=64,
-                codebook="mul1", activations="a8")
+                codebook="mul1", activations="a8", warp_specialized=True)
     with pytest.raises(BeforeNativeSetup):
-        export(tmp_path, **mul1, warp_specialized=True)
+        export(tmp_path, **mul1)
     assert called == ["mul1"]
     called.clear()
     for options in ({**mul1, "capacity": 128}, {**mul1, "compact_weights": True}, {**mul1, "routing": "direct"},
-                    {**mul1, "codebook": "mcg"}, {**mul1, "token_major_rotation": True}):
+                    {**mul1, "codebook": "mcg"}, {**mul1, "warp_specialized": False}):
         with pytest.raises(ValueError, match="A8"):
             export(tmp_path, **options)
     called.clear()
     with pytest.raises(BeforeNativeSetup):
         export(tmp_path, **{**mul1, "bits": (25, 3)})
     assert called == ["mul1", "mul1-k2p5"]
-    with pytest.raises(ValueError, match="no warp-specialized A16"):
-        export(tmp_path, **{**mul1, "bits": (25, 3), "activations": "a16"}, warp_specialized=True)
+    called.clear()
+    # K2.5's warp-specialized A16 is prefill over ordinary weights too.
+    ws = {**mul1, "bits": (25, 3), "activations": "a16"}
+    with pytest.raises(BeforeNativeSetup):
+        export(tmp_path, **ws)
+    for options in ({**ws, "capacity": 128}, {**ws, "compact_weights": True}):
+        with pytest.raises(ValueError, match="prefill above 128 rows over ordinary weights only"):
+            export(tmp_path, **options)
 
 
 def test_exl3_mul1_a8_form_is_read_from_the_program(monkeypatch):

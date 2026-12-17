@@ -148,7 +148,7 @@ class PackageProfileTests(unittest.TestCase):
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
-                      mul1_k2p5_pin=True, mul1_a8_pin=False):
+                      mul1_k2p5_pin=True):
         args = argparse.Namespace(
             fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
@@ -232,6 +232,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
             if options.get('activations') == 'a8' and options.get('codebook') == 'mul1':
+                self.assertTrue(options.get('warp_specialized'))
                 meta.update(activations='a8', a8_form='fc2_rows')
             elif options.get('activations') == 'a8':
                 self.assertEqual((options.get('codebook'), options.get('warp_specialized')), ('fitq', True))
@@ -310,16 +311,6 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(command[0], 'unused-cxx')
             Path(command[-1]).write_bytes(image)
 
-        # What SparkInfer's compile entry answers (`mul1_a8_refusal` asks it through the exporter).
-        def ask(_raw, width, experts, capacity, tiers, _routing, _topk, _dtype, *, ask_only, **options):
-            self.assertTrue(ask_only and options['warp_specialized'] and options['activations'] == 'a8')
-            wanted = tuple(tiers) != (25, 3) or (mul1_a8_pin(width, capacity) if callable(mul1_a8_pin) else mul1_a8_pin)
-            return {'refusal': None if wanted else 'mul1 k2p5 (key 25) has no INT8 (A8) kernel'}
-
-        def ask_inline(asked_compute, programs):
-            self.assertEqual(list(asked_compute), compute)
-            return [package.mul1_a8_refusal(ask, *program) for program in programs]
-
         # Keep fake compiler modules in-process; exercise the real worker and
         # package assembly, not multiprocessing's serialization of local mocks.
         def compile_inline(payloads, _jobs):
@@ -342,7 +333,6 @@ class PackageProfileTests(unittest.TestCase):
                                      'export_b12x_exl3_aot': exporter, 'torch': torch,
                                      'b12x._lib.aot_target': aot_target}), \
                 patch.object(package, 'compile_variants', side_effect=compile_inline), \
-                patch.object(package, 'ask_mul1_a8', side_effect=ask_inline), \
                 patch.object(package.os, 'setsid'), \
                 patch.object(package.subprocess, 'run', side_effect=link):
             package.build(args)
@@ -2456,13 +2446,14 @@ class PackageProfileTests(unittest.TestCase):
             self.assertIsNotNone(package.segment_export_options(
                 'qwen4moe', 'spark', 512, world=1, codebook='fitq', bits=(4, 6)))
 
-    def test_v41_mul1_k2p53_builds_cooperative_a16_only_on_rtx_and_sparks(self):
+    def test_v41_mul1_k2p53_runs_decode_and_narrow_prefill_on_the_cooperative_kernel(self):
         self.assertEqual(package.GEOMETRIES['v41'], (5120, 2304, 384, 6))
         self.assertEqual(package.package_name('v41', [25, 3], 'mul1'), 'exl3-v41-k2p53-mul1')
         self.assertEqual(package.activation('v41'), 'silu')
         self.assertEqual(package.swiglu_limit('v41'), 10.0)
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-        # Coordinator (RTX TP1=2304, TP2=1152, FP32): cooperative A16 only, 64-row blocks at >=1024.
+        # Coordinator (RTX TP1=2304, TP2=1152, FP32): 64-row blocks at >=1024, where A16 runs the warp-specialized
+        # kernel with the tile and claims of duel A (#898).
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'coordinator', (25, 3), geometry='v41', capacities=capacities,
@@ -2479,23 +2470,27 @@ class PackageProfileTests(unittest.TestCase):
                 width, cap = call.args[1], call.args[3]
                 self.assertEqual(call.kwargs.get('codebook'), 'mul1')
                 self.assertEqual(call.kwargs.get('hidden'), 5120)
-                self.assertEqual(call.kwargs.get('route_block', 8), 64 if cap >= 1024 else 8)
-                expected_tile = (64, 256 if width % 256 == 0 else 128, 64, 256 if width % 256 == 0 else 128) if cap == 16 else None
+                int8 = call.kwargs.get('activations') == 'a8'
+                ws = int8 or cap >= 1024
+                self.assertEqual(call.kwargs.get('route_block', 8), 64 if ws else 8)
+                expected_tile = ((64, 256 if width % 256 == 0 else 128, 64, 256 if width % 256 == 0 else 128) if cap == 16
+                                 else (64, 128, 64, 256) if ws else None)
                 self.assertEqual(call.kwargs.get('tile'), expected_tile, (width, cap))
-                for forbidden in ('warp_specialized', 'activations', 'wire_input', 'row_addresses',
-                                  'ws_dynamic_tiles', 'ws_input_stages', 'decode_schedule'):
+                self.assertEqual((call.kwargs.get('warp_specialized', False), call.kwargs.get('ws_dynamic_tiles', False)),
+                                 (ws, ws), (width, cap, int8))
+                for forbidden in ('wire_input', 'row_addresses', 'ws_input_stages', 'decode_schedule'):
                     self.assertNotIn(forbidden, call.kwargs, (cap, forbidden))
             self.assertFalse(any('tile_requested' in v for v in manifest['variants']))
             self.assertEqual(package.verify(out)['codebook'], 'mul1')
             # Tampering any MUL1 K=2.5 variant to claim WS/A8/wire/segments fails closed.
-            path = out / 'rtx-tp1/m1024/v41_exl3.json'
+            path = out / 'rtx-tp1/m256/v41_exl3.json'
             original = json.loads(path.read_text())
             for change, refusal in (
-                ({'warp_specialized': True}, 'BF16-input only'),
+                ({'warp_specialized': True}, 'warp-specialized A16 only for the prefill of the widths'),
                 ({'activations': 'a8'}, 'variant activations mismatch'),
                 ({'activations': 'a8', 'warp_specialized': True}, 'warp specialization mismatch'),
-                ({'input_format': 'e4m3_k32'}, 'BF16-input only'),
-                ({'row_addresses': True}, 'BF16-input only'),
+                ({'input_format': 'e4m3_k32'}, 'exports are BF16-input'),
+                ({'row_addresses': True}, 'exports are BF16-input'),
             ):
                 with self.subTest(change=change):
                     path.write_text(json.dumps({**original, **change}))
@@ -2506,7 +2501,8 @@ class PackageProfileTests(unittest.TestCase):
                     (out / 'manifest.json').write_text(json.dumps(signed))
                     with self.assertRaisesRegex(ValueError, refusal):
                         package.verify(out)
-        # Spark (even tp2 + uneven tp4 with cooperative compact companion): BF16, no WS, no segments.
+        # Spark (even tp2 + uneven tp4 with cooperative compact companion): BF16, no segments, and only tp2 has the
+        # warp-specialized kernel.
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'spark', (25, 3), geometry='v41', capacities=capacities,
@@ -2518,7 +2514,10 @@ class PackageProfileTests(unittest.TestCase):
             self.assertIn('tp4-compact-rank0', layouts)
             self.assertIn('tp4-compact-rank3', layouts)
             self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
-            self.assertFalse(any(c.kwargs.get('warp_specialized') for c in calls))
+            self.assertEqual({(c.args[1], c.args[3], c.kwargs.get('activations', 'a16')) for c in calls
+                              if c.kwargs.get('warp_specialized')},
+                             {(1152, cap, 'a16') for cap in capacities if cap >= 1024}
+                             | {(1152, cap, 'a8') for cap in capacities if cap > 128})
             self.assertFalse(any(c.kwargs.get('wire_input') for c in calls))
             compact_calls = [c for c in calls if c.kwargs.get('compact_weights')]
             self.assertEqual(len(compact_calls), len(capacities))
@@ -2541,53 +2540,52 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     package.check_codebook(bad_geom, bad_cb, bad_bits, 'coordinator')
 
-    def test_v41_mul1_k2p53_ships_int8_prefill_siblings_once_the_pin_has_the_kernel(self):
+    def test_v41_mul1_k2p53_ships_int8_prefill_siblings_at_the_widths_with_the_kernel(self):
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
         prefill = {c for c in capacities if c > 128}
-
-        def build(root, role, pin, **kw):
-            return self.build_fixture(Path(root), role, (25, 3), geometry='v41', capacities=capacities,
-                                      codebook='mul1', segments=True, mul1_a8_pin=pin, **kw)
         for role, kw, layouts in (
                 ('coordinator', {}, {'rtx-tp1', 'rtx-tp2'}),
-                ('spark', dict(profiles=('tp2-width1152', 'tp4-width640', 'tp4-width512'), compact=True),
-                 {'tp2-rank0', 'tp2-rank1'})):
-            with self.subTest(role=role), tempfile.TemporaryDirectory() as plain, tempfile.TemporaryDirectory() as root:
-                _, before, plain_calls, _ = build(plain, role, False, **kw)
-                out, manifest, calls, _ = build(root, role, True, **kw)
+                # Uneven worlds mix a width that has the kernel with one that has none.
+                ('spark', dict(profiles=('tp2-width1152', 'tp3-width768', 'tp5-width512', 'tp5-width384', 'tp6-width384'),
+                               compact=True),
+                 {'tp2-rank0', 'tp2-rank1', *(f'tp3-rank{r}' for r in range(3)), *(f'tp6-rank{r}' for r in range(6))})):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), role, (25, 3), geometry='v41', capacities=capacities, codebook='mul1', segments=True, **kw)
                 siblings = [v for v in manifest['variants'] if v.get('schedule') == 'a8']
-                ordinary = {v['directory'].split('/')[0] for v in manifest['variants'] if 'descriptor_rows' not in v}
-                self.assertLessEqual(layouts, ordinary)
+                ordinary = {v['directory'].split('/')[0]: v['intermediate'] for v in manifest['variants']
+                            if 'descriptor_rows' not in v}
+                able = {layout for layout, width in ordinary.items() if width in package.MUL1_K2P5_WS_WIDTHS}
+                self.assertLessEqual(layouts, able)
+                self.assertEqual(able == set(ordinary), role == 'coordinator')
                 self.assertEqual({v['directory'] for v in siblings},
-                                 {f'{layout}/m{capacity}-a8' for layout in ordinary for capacity in prefill})
+                                 {f'{layout}/m{capacity}-a8' for layout in able for capacity in prefill})
                 self.assertTrue(all(v['activations'] == 'a8' and v['capacity'] > 128 for v in siblings))
-                # Additive: the exact exports and their options are those of a pin without the kernel.
-                self.assertEqual([v for v in manifest['variants'] if v.get('schedule') != 'a8'], before['variants'])
-                a8_calls = [c for c in calls if c.kwargs.get('activations') == 'a8']
-                self.assertEqual(len(calls) - len(a8_calls), len(plain_calls))
-                for call in a8_calls:
-                    self.assertFalse({'compact_weights', 'token_major_rotation', 'wire_input', 'row_addresses'}
-                                     & set(call.kwargs))
+                for call in calls:
+                    if call.kwargs.get('activations') == 'a8':
+                        self.assertFalse({'compact_weights', 'token_major_rotation', 'wire_input', 'row_addresses'}
+                                         & set(call.kwargs))
                 self.assertEqual(package.verify(out)['codebook'], 'mul1')
-                layout = sorted(ordinary)[0]
-                path = out / f'{layout}/m1024-a8/v41_exl3.json'
-                original = json.loads(path.read_text())
+
+                def refused(path, change, refusal):
+                    original = path.read_text()
+                    path.write_text(json.dumps({**json.loads(original), **change}))
+                    signed = json.loads(json.dumps(manifest))
+                    signed['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, refusal):
+                        package.verify(out)
+                    path.write_text(original)
+                layout = sorted(layouts)[0]
                 for change, refusal in (
                         ({'a8_form': 'fused'}, 'invalid MUL1 A8 contract'),
                         ({'a8_form': None}, 'invalid MUL1 A8 contract'),
                         ({'fitq_ws_a8': {}}, 'invalid MUL1 A8 contract'),
                         ({'output_dtype': 'bf16' if role == 'coordinator' else 'fp32'}, 'metadata mismatch'),
-                        ({'input_format': 'e4m3_k32'}, 'BF16-input only')):
-                    with self.subTest(change=change):
-                        path.write_text(json.dumps({**original, **change}))
-                        signed = json.loads(json.dumps(manifest))
-                        signed['files'][str(path.relative_to(out))] = {
-                            'bytes': path.stat().st_size, 'sha256': package.digest(path)}
-                        (out / 'manifest.json').write_text(json.dumps(signed))
-                        with self.assertRaisesRegex(ValueError, refusal):
-                            package.verify(out)
-                path.write_text(json.dumps(original))
-                # A package with one int8 capacity missing is refused: the plan takes all or none.
+                        ({'input_format': 'e4m3_k32'}, 'exports are BF16-input')):
+                    refused(out / f'{layout}/m1024-a8/v41_exl3.json', change, refusal)
+                # A layout with one int8 capacity missing is refused: the plan takes all or none.
                 signed = json.loads(json.dumps(manifest))
                 signed['variants'] = [v for v in signed['variants'] if v['directory'] != f'{layout}/m1024-a8']
                 signed['files'] = {name: entry for name, entry in signed['files'].items()
@@ -2600,37 +2598,16 @@ class PackageProfileTests(unittest.TestCase):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).
         with tempfile.TemporaryDirectory() as root:
             _, manifest, calls, _ = self.build_fixture(
-                Path(root), 'coordinator', (3, 4), geometry='v41_dspark', capacities=(1, 256, 4096), codebook='mul1',
-                mul1_a8_pin=True)
+                Path(root), 'coordinator', (3, 4), geometry='v41_dspark', capacities=(1, 256, 4096), codebook='mul1')
             self.assertFalse(any('activations' in c.kwargs for c in calls))
             self.assertFalse(any('activations' in v for v in manifest['variants']))
-        self.assertTrue(package.mul1_a8_export('v41', 'mul1', (25, 3), False, 256))
-        for case in (('v41', 'mul1', (25, 3), False, 128), ('v41', 'mul1', (25, 3), True, 256),
-                     ('v41_dspark', 'mul1', (3, 4), False, 256), ('glmf', 'mul1', (4, 6), False, 256),
-                     ('qwen4moe', 'fitq', (25, 3), False, 256)):
+        for width in (384, 768, 1152, 2304):
+            self.assertTrue(package.mul1_a8_export('v41', 'mul1', (25, 3), False, width, 256))
+        for case in (('v41', 'mul1', (25, 3), False, 2304, 128), ('v41', 'mul1', (25, 3), True, 384, 256),
+                     ('v41', 'mul1', (25, 3), False, 640, 256), ('v41', 'mul1', (3, 4), False, 2304, 256),
+                     ('v41_dspark', 'mul1', (3, 4), False, 2304, 256), ('glmf', 'mul1', (4, 6), False, 2048, 256),
+                     ('qwen4moe', 'fitq', (25, 3), False, 512, 256)):
             self.assertFalse(package.mul1_a8_export(*case), case)
-
-    def test_sparkinfers_compile_entry_decides_whether_mul1_int8_prefill_exists(self):
-        options = package.mul1_a8_options({'hidden': 5120, 'codebook': 'mul1', 'token_major_rotation': True},
-                                          geometry='v41', role='coordinator', width=2304, capacity=256)
-        self.assertEqual(options, {'hidden': 5120, 'codebook': 'mul1', 'activations': 'a8',
-                                   'warp_specialized': True, 'route_block': 32})
-
-        def asking(refused):
-            return Mock(side_effect=lambda *args, **kwargs: {'refusal': refused.get(args[4])})
-        program = (2304, 384, 256, 6, 'fp32', options)
-        self.assertIsNone(package.mul1_a8_refusal(asking({}), *program))
-        # The pin has int8 MUL1 programs, but none for the half-rate pair.
-        export = asking({(25, 3): 'no INT8 kernel'})
-        self.assertEqual(package.mul1_a8_refusal(export, *program), 'no INT8 kernel')
-        self.assertTrue(all(call.kwargs == {'ask_only': True, **options} for call in export.call_args_list))
-        # Options that no pair accepts are our mistake, never "this pin has no int8 prefill".
-        with self.assertRaisesRegex(ValueError, 'options of width 2304, 256 rows are not valid'):
-            package.mul1_a8_refusal(asking({(25, 3): 'bad tile', (3, 4): 'bad tile'}), *program)
-        # All or none: a pin that builds only some capacities is refused.
-        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, 'only some of the MUL1 int8'):
-            self.build_fixture(Path(root), 'coordinator', (25, 3), geometry='v41', capacities=(1, 256, 4096),
-                               codebook='mul1', mul1_a8_pin=lambda _width, capacity: capacity == 256)
 
     def test_v41_dspark_mul1_k34_is_coordinator_only_with_rtx_ws_prefill(self):
         self.assertEqual(package.GEOMETRIES['v41_dspark'], (5120, 2304, 128, 3))

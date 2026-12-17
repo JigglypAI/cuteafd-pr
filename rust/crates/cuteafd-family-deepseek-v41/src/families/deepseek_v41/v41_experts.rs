@@ -71,10 +71,20 @@ pub fn publish_routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cute
         let package = rtx_onboard::exl3_rank_package(catalog, Some(&args.native_lib), args.rtx_gpus as usize)?;
         let unused = resolved == Policy::Exact && args.fitq_prefill == Request::Auto && rtx_onboard::package_ships_a8(&package)?;
         tracing::info!(requested = %args.fitq_prefill, %resolved, package = %package.display(),
-            "V4.1 routed expert prefill{}", if unused { ": the package has int8 programs, which auto leaves unused \
-                until their quality is checked (EXL3_PREFILL=int8 runs them)" } else { "" });
+            "V4.1 routed expert prefill{}", routed_prefill_note(resolved, unused));
     }
     Ok(resolved)
+}
+
+/// What the startup line adds to the resolved prefill. Under int8 it names the parts that still run in 16 bits.
+fn routed_prefill_note(resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, unused: bool) -> &'static str {
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    match (resolved, unused) {
+        (Policy::Int8, _) => ": int8 for the routed experts only, the core and the drafter run in 16 bits",
+        (Policy::Exact, true) => ": the package has int8 programs, which auto leaves unused until their quality is \
+            checked (EXL3_PREFILL=int8 runs them)",
+        (Policy::Exact, false) => "",
+    }
 }
 
 /// Experts and router must agree on the input rows: a router that sends BF16 leaves its FP8 K32

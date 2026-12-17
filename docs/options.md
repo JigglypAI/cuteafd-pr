@@ -1568,11 +1568,25 @@ Benchmark cards report what ran as `exl3-prefill`: `int8`, `exact`, or each part
 changed option only when it is not what `auto` would have run.
 
 DeepSeek V4.1's EXL3 checkpoints (MUL1, K2.5 and K3 experts) take the setting too, for their routed experts only
-(#898). `auto` runs them at 16 bits, because their INT8 quality has not been checked, and the engine's current
-packages don't have the INT8 programs yet, so `int8` is refused. Once a package has them, `int8` runs them on the RTX
-cards and on 2 Sparks; 4 Sparks use the compact expert storage, which has none, and stay refused. `int8` also
-needs `DECODE_ROWS` of at most 128: with wider decode lanes, decode itself would run the INT8 programs. The dSpark
-drafter always runs at 16 bits.
+(#898). `auto` runs them at 16 bits, because their INT8 quality has not been checked. `int8` runs them on the RTX cards
+and on 2, 3 or 6 Sparks. With 4, 5, 7 or 8 Sparks it is refused: their compact expert slices have no INT8 kernel. It also
+needs `DECODE_ROWS` of at most 128: with wider decode lanes, decode itself would run the INT8 programs. The dense core
+and the dSpark drafter always run at 16 bits, and the startup log says so.
+
+INT8 is not always the faster one for V4.1's experts. This is the time of one expert launch, INT8 against 16 bits, on
+the new kernels of both (2026-12-17, 8 layers at K2.5 and 32 at K3; below 1 means that INT8 is faster). The first number
+is for evenly spread routes, the second for skewed ones:
+
+| Experts on | 2048 rows | 4096 rows |
+| --- | --- | --- |
+| 1 RTX | 0.85 / 0.88 | 0.80 / 0.82 |
+| 2 RTX (all 40 layers at K2.5) | 0.87 / 0.87 | 0.81 / 0.83 |
+| 2 Sparks | 1.07 / 0.97 | 0.90 / 0.92 |
+| 3 Sparks | 1.12 / 1.02 | 0.99 / 0.97 |
+| 6 Sparks | 1.21 / 1.10 | 1.14 / 1.15 |
+
+With Sparks, V4.1 prefills at most 2752 rows per launch by default. So INT8 pays on the RTX cards, makes little
+difference on 2 or 3 Sparks, and is slower on 6. Whole-prompt speed has not been measured.
 
 With INT8 prefill, FITQ and FITQp checkpoints use INT8 activations in two places. Both depend on how many rows a prefill step has, so INT8 prefill is not bit-stable across
 step sizes:

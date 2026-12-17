@@ -4,9 +4,9 @@
 Reads real `v41_exl3.json` manifests emitted by `compare-sm-exports.py --_worker`
 (`exl3-v41-k2p53-spark-mul1` and `exl3-compact-v41-k2p53-mul1`) or a built Spark
 `exl3-v41-k2p53-mul1` package directory, verifies every SM121/48 invariant (all 9
-capacities, `m16` canonical tile match, MUL1 `[25, 3]` cooperative A16 contract,
-verbatim buffer manifests, and for a package with int8 prefill the `m<capacity>-a8` sibling of every
-prefill capacity as `a8_manifests`, #898), and writes or merges the resulting rows into
+capacities, `m16` canonical tile match, MUL1 `[25, 3]` A16 contract, verbatim buffer manifests,
+and for the widths of `WS_WIDTHS` the warp-specialized prefill and the `m<capacity>-a8` sibling of
+every prefill capacity as `a8_manifests`, #898), and writes or merges the resulting rows into
 `rust/crates/cuteafd-loader/src/plan/layout/spark_slot_census.json`.
 
 Never synthesizes buffer sizes: fails closed unless real SM121/48 export manifests
@@ -25,6 +25,7 @@ DEFAULT_CENSUS = ROOT / "rust/crates/cuteafd-loader/src/plan/layout/spark_slot_c
 CAPACITIES = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
 A8_CAPACITIES = tuple(capacity for capacity in CAPACITIES if capacity > 128)
 A8_FORM = "fc2_rows"  # `_sparkinfer_capabilities.MUL1_A8_FORM`
+WS_WIDTHS, WS_MIN_ROWS = (384, 768, 1152), 1024  # `package_exl3_aot.MUL1_K2P5_WS_WIDTHS` / `_MIN_ROWS` on Sparks
 REQUIRED_ORDINARY_WIDTHS = (256, 384, 512, 640, 768, 1152)
 REQUIRED_COMPACT_WIDTHS = (384, 512, 640)
 _PROFILE_RE = re.compile(r"^tp([1-8])-(compact-)?(width\d+|rank\d+)$")
@@ -53,13 +54,16 @@ def _validate_manifest(meta: dict, *, width: int, compact: bool, capacity: int, 
         raise ValueError(f"{path}: expected BF16 Spark I/O, got out={meta.get('output_dtype')!r} in={meta.get('input_format', 'bf16')!r}")
     if a8:
         if (meta.get("activations") != "a8" or meta.get("a8_form") != A8_FORM or meta.get("row_addresses")
-                or meta.get("direct") is not False):
+                or not meta.get("warp_specialized") or meta.get("direct") is not False):
             raise ValueError(f"{path}: MUL1 K=2.5 int8 prefill manifests must be packed-route A8 of the {A8_FORM} "
                              f"form, got {meta.get('activations', 'a16')!r} {meta.get('a8_form')!r}")
-    elif meta.get("warp_specialized") or meta.get("activations", "a16") != "a16" or meta.get("row_addresses"):
-        raise ValueError(f"{path}: MUL1 K=2.5 Spark manifests must be cooperative A16 without segments")
-    expected_block = 64 if capacity >= 1024 else 8
-    if not a8 and meta.get("route_block", 8) != expected_block:
+    else:
+        ws = not compact and width in WS_WIDTHS and capacity >= WS_MIN_ROWS
+        if bool(meta.get("warp_specialized")) != ws or meta.get("activations", "a16") != "a16" or meta.get("row_addresses"):
+            raise ValueError(f"{path}: MUL1 K=2.5 Spark manifests must be {'warp-specialized' if ws else 'cooperative'} "
+                             f"A16 without segments at width {width}, {capacity} rows")
+    expected_block = 64 if a8 or capacity >= 1024 else 8
+    if meta.get("route_block", 8) != expected_block:
         raise ValueError(f"{path}: expected route_block={expected_block}, got {meta.get('route_block', 8)!r}")
     expected_contract = (7, 3) if compact else (3, 2)
     actual_contract = (meta.get("descriptor_rows", 3), meta.get("native_info_version", 2))
@@ -91,10 +95,12 @@ def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
             if not match:
                 continue
             compact = bool(match.group(2))
-            has_a8 = any((profile_dir / f"m{cap}-a8").exists() for cap in CAPACITIES)
-            if has_a8 and compact:
-                raise ValueError(f"{profile_dir}: compact V4.1 storage has no int8 prefill")
-            for cap, a8 in [*((cap, False) for cap in CAPACITIES), *((cap, True) for cap in A8_CAPACITIES if has_a8)]:
+            programs = [*((cap, False) for cap in CAPACITIES), *((cap, True) for cap in A8_CAPACITIES)]
+            for cap, a8 in programs:
+                if a8 and (compact or width not in WS_WIDTHS):
+                    if (profile_dir / f"m{cap}-a8").exists():
+                        raise ValueError(f"{profile_dir}: V4.1 width {width} compact={compact} has no int8 prefill")
+                    continue
                 manifest_path = profile_dir / (f"m{cap}-a8" if a8 else f"m{cap}") / "v41_exl3.json"
                 if not manifest_path.is_file():
                     raise ValueError(f"missing capacity manifest: {manifest_path}")
@@ -155,7 +161,6 @@ def collect_rows(export_dirs: list[Path], *, require_all_widths: bool = True,
                     "profiles": sorted(profiles_by_key[(width, compact)]),
                 },
                 "manifests": manifests,
-                # Only with int8 prefill, so every other row keeps its bytes.
                 **({"a8_manifests": a8_manifests} if a8_manifests else {}),
             })
     return rows

@@ -170,6 +170,17 @@ fn routed_prefill_follows_the_request_and_the_installed_package() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn the_startup_line_names_what_int8_prefill_leaves_in_16_bits() {
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    for unused in [false, true] {
+        let note = super::routed_prefill_note(Policy::Int8, unused);
+        assert!(note.contains("the core and the drafter run in 16 bits"), "{note}");
+    }
+    assert!(super::routed_prefill_note(Policy::Exact, true).contains("auto leaves unused"));
+    assert_eq!(super::routed_prefill_note(Policy::Exact, false), "");
+}
+
 /// The two-Spark layout runs through the shared worker: each rank's half names its own
 /// directory of the target package.
 #[test]

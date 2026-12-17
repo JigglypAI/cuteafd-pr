@@ -91,8 +91,7 @@ def require_routed_mul1_k2p5(source: Path | None = None, revision: str | None = 
 
 
 # The one int8 prefill form of a MUL1 program this engine runs: the core leaves each route's rotated F16
-# FC2 row and the separate top-k sum adds them, as in the A16 programs. Whether the pin compiles one at all is
-# asked of its compiler (`package_exl3_aot.mul1_a8_refusal`), not of a marker here.
+# FC2 row and the separate top-k sum adds them, as in the A16 programs.
 MUL1_A8_FORM = "fc2_rows"
 
 

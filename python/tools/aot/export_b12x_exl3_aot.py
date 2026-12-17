@@ -25,8 +25,8 @@ import _pinned_sparkinfer
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
-# in the tier order [25, 3]: the cooperative A16 kernel, plus an int8 (A8) prefill kernel once the pin has one
-# (#898). No warp-specialized A16, wire or row-address form.
+# in the tier order [25, 3]: the cooperative A16 kernel, and over ordinary weights the warp-specialized prefill
+# kernel in A16 and A8 (#898). No wire or row-address form.
 MUL1_K2P5 = 25
 MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 # FITQ Q codes (#796): width keys 1000 + 10v + K (their .fitq marker), the Q3 pair (FITQp at K2 / K3)
@@ -368,8 +368,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
-           shared_fc1_rotation: bool = False, broadcast_suh: bool = False, ask_only: bool = False) -> dict:
-    """Export one program, or with `ask_only` return `{"refusal": why SparkInfer cannot compile it, or None}`."""
+           shared_fc1_rotation: bool = False, broadcast_suh: bool = False) -> dict:
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -394,15 +393,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations == "a8" or shared_fc1_rotation or codebook in ("mul1", "fitq"):
         import _sparkinfer_capabilities as caps
     if activations == "a8":
-        if (codebook not in ("fitq", "mul1") or routing == "direct" or wire_input
-                or (codebook == "fitq" and not warp_specialized)):
-            raise ValueError("EXL3 A8 activations require a FITQ warp-specialized or MUL1 packed-route "
+        if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
+            raise ValueError("EXL3 A8 activations require a FITQ or MUL1 warp-specialized packed-route "
                              "BF16-input export")
         if codebook == "fitq":
             caps.require_routed_fitq_ws_a8()
-        elif capacity <= 128 or row_addresses or compact_weights or token_major_rotation:
-            raise ValueError("MUL1 A8 exports are prefill capacities above 128 rows, with no row-address, "
-                             "compact or token-major form")
+        elif capacity <= 128 or row_addresses or compact_weights:
+            raise ValueError("MUL1 A8 exports are prefill capacities above 128 rows, with no row-address or "
+                             "compact form")
     # Shared FC1 rotation (#622): one SUH for every expert and both FC1 projections
     # (as MC-FITQ checkpoints ship it), so each token is quantized once into one INT8
     # row, bit-identical to the in-tile producer. The worker binds it only over a
@@ -420,9 +418,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     mul1_k2p5 = codebook == "mul1" and list(bits) == MUL1_K2P5_BITS
     if mul1_k2p5:
         caps.require_routed_mul1_k2p5()
-        if (warp_specialized and activations != "a8") or row_addresses or wire_input:
-            raise ValueError("MUL1 K=2.5 routed experts export the cooperative A16 kernel and an A8 prefill kernel "
-                             "only (no warp-specialized A16, wire-input or row-address form)")
+        if (warp_specialized and (capacity <= 128 or compact_weights)) or row_addresses or wire_input:
+            raise ValueError("MUL1 K=2.5 routed experts have no wire-input or row-address form, and warp-specialized "
+                             "prefill above 128 rows over ordinary weights only")
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
     # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
     # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
@@ -633,19 +631,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         elif broadcast_suh:
             rotation.update(broadcast_suh=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
-    if ask_only:
-        from b12x._lib.runtime_control import KernelResolutionFrozenError, kernel_resolution_guard
-        # With kernel resolution frozen, SparkInfer's own compile entry checks the request and builds the kernel
-        # description, then stops where it would start compiling.
-        try:
-            with kernel_resolution_guard("asking whether this program can be built"):
-                compile_mixed_trellis(**options, direct_topk_routes=direct,
-                                      force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
-        except KernelResolutionFrozenError:
-            pass
-        except ValueError as refusal:
-            return {"refusal": str(refusal)}
-        return {"refusal": None}
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
     if fitq_q and activations == "a8":

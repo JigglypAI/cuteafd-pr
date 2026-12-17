@@ -875,13 +875,13 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
-    # FITQ t2p5, FITQ coordinator Q pairs, and MUL1 K=2.5 run the cooperative kernel only (#631, #796, #887).
-    cooperative_only = (
-        (hasattr(package, "fitq_cooperative_only")
-         and package.fitq_cooperative_only(codebook, bits, role))
-        or (hasattr(package, "mul1_k2p5")
-            and package.mul1_k2p5(codebook, bits))
-    )
+    # FITQ t2p5, FITQ coordinator Q pairs, and MUL1 K=2.5 outside its warp-specialized cells run the cooperative
+    # kernel only (#631, #796, #887, #898); a baseline from before those cells runs it for all of MUL1 K=2.5.
+    def cooperative_cell(width, capacity):
+        if hasattr(package, "mul1_k2p5") and package.mul1_k2p5(codebook, bits):
+            return not hasattr(package, "MUL1_K2P5_WS_WIDTHS") or package.cooperative_only_export(
+                codebook, bits, role, width=width, capacity=capacity, compact=compact)
+        return hasattr(package, "fitq_cooperative_only") and package.fitq_cooperative_only(codebook, bits, role)
     fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:
@@ -896,6 +896,7 @@ def _export_exl3(extra, output, compute=None):
                     else package.profiles_for_role(role, geometry))
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
+            cooperative_only = cooperative_cell(width, rows)
             options = {"compile_only": True}
             if codebook != "mcg":
                 options["codebook"] = codebook
@@ -985,13 +986,11 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, **a8_options(role, default_options))
             elif (hasattr(package, "mul1_a8_export")
-                  and package.mul1_a8_export(geometry, codebook, bits, compact, rows)):
-                # V4.1's MUL1 K2.5 / K3 prefill siblings (#898), where this tree's SparkInfer builds them.
-                a8_options = package.mul1_a8_options(default_options, geometry=geometry, role=role, width=width,
-                                                     capacity=rows)
-                if package.mul1_a8_refusal(export, width, experts, rows, topk, dtype, a8_options) is None:
-                    recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
-                                          topk, dtype, **a8_options)
+                  and package.mul1_a8_export(geometry, codebook, bits, compact, width, rows)):
+                # V4.1's MUL1 K2.5 / K3 prefill siblings (#898).
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
+                                      topk, dtype, **package.mul1_a8_options(
+                                          default_options, geometry=geometry, role=role, width=width, capacity=rows))
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(

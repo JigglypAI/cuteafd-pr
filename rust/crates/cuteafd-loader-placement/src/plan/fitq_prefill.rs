@@ -71,6 +71,13 @@ impl Request {
             })),
         }
     }
+    /// Refuses `int8` for DeepSeek V4.1's MUL1 experts on a number of Sparks that has no int8 kernel for every slice
+    /// ([`V41_INT8_SPARKS`]).
+    pub fn check_v41_sparks(self, sparks: usize) -> anyhow::Result<()> {
+        if self != Self::Int8 || V41_INT8_SPARKS.contains(&sparks) { return Ok(()); }
+        Err(no_int8(&format!("DeepSeek V4.1 has them for 2, 3 or 6 Sparks, not for {sparks} (the compact expert \
+            slices of 4, 5, 7 and 8 Sparks have no int8 kernel)")))
+    }
     /// The check every plan and every engine makes before anything else (#898): `int8` is refused, with the name of
     /// the model at `snapshot`, where no package could have the programs for it. That is any family without an int8
     /// prefill path and any other `codebook` than the one it has the path for (`None`: no EXL3 experts). Whether the
@@ -84,6 +91,11 @@ impl Request {
         }.map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
     }
 }
+
+/// The Spark counts on which every expert slice of DeepSeek V4.1 has an int8 prefill kernel (#898): they cut the
+/// 2304-wide experts evenly, into 1152, 768 or 384 (`MUL1_K2P5_WS_WIDTHS` of package_exl3_aot.py). Every other
+/// count stores compact slices, which have none.
+pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 
 /// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
 pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
@@ -273,6 +285,18 @@ mod tests {
                     && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
                 assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), has.is_none(), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn v41_int8_names_the_spark_counts_that_have_it() {
+        for sparks in 1..=8 {
+            for request in [Request::Auto, Request::Exact] { request.check_v41_sparks(sparks).unwrap(); }
+            let asked = Request::Int8.check_v41_sparks(sparks);
+            if [2, 3, 6].contains(&sparks) { asked.unwrap(); continue; }
+            let error = asked.unwrap_err().to_string();
+            assert!(error.starts_with("EXL3_PREFILL=int8 needs int8 prefill programs, and DeepSeek V4.1 has them for 2, 3 or 6 Sparks")
+                && error.contains(&format!("not for {sparks} (the compact expert slices of 4, 5, 7 and 8 Sparks have no int8 kernel)")), "{error}");
         }
     }
 

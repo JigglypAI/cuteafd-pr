@@ -258,6 +258,9 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let width: u32 = (*recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?).try_into()?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     let codebook = exl3.codebook();
+    if family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
+        requested.check_v41_sparks(working.spark_ranks).with_context(|| catalog.model_name().to_string())?;
+    }
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
@@ -654,9 +657,9 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-/// Whether a package of these decoder tiers ships a merged-wave program where its layout allows one. The
-/// half-rate tier decodes in the cooperative kernel only, in every codebook, and that kernel takes no row
-/// addresses (`cooperative_only_export` of package_exl3_aot.py).
+/// Whether a package of these decoder tiers ships a merged-wave program where its layout allows one. No kernel
+/// decodes the half-rate tier through row addresses, in any codebook (`segment_export_options` of
+/// package_exl3_aot.py).
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
     !tiers.contains(&cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
 }
