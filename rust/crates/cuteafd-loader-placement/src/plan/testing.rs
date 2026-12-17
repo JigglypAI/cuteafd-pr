@@ -902,6 +902,12 @@ const V41_DENSE_TRELLIS: &[(&[usize], &[(usize, usize, usize)])] = &[
     (&[4, 3], &[(15360, 5120, 1)]),
 ];
 
+/// V4.1's own prefill and `wo_a` programs (`V41_PROGRAMS` of the same exporter).
+const V41_OWN_PROGRAMS: &str = "v41_h128_ingress_bf16 v41_mul1_unpack_k3_s1 v41_mul1_unpack_k4_s1 v41_mul1_unpack_k5_s1
+    v41_mul1_unpack_k5_s2 v41_mul1_unpack_k6_s1 v41_prefill_a16_k3_s1_bf16 v41_prefill_a16_k4_s1_bf16 v41_prefill_a16_k5_s1_bf16
+    v41_prefill_a16_k5_s2_bf16 v41_prefill_a16_k5_wo_a v41_prefill_a16_k6_s1_bf16 v41_prefill_unpacked_bf16 v41_staged_ingress
+    v41_wo_a_decode_k3_s8 v41_wo_a_decode_k4_s8 v41_wo_a_decode_k5_s8 v41_wo_a_ingress_bf16 v41_wo_a_staged_ingress";
+
 /// Synthetic EXL3 packages beside [`write_v41_workspaces`]' manifest: the exported dense program list, and
 /// the routed `packages` (name, experts, top-k) for one and two RTX. Buffer extents follow the MUL1
 /// exporter's shapes; they stand in for packages no export has built yet. The target's decode capacities
@@ -911,12 +917,15 @@ pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)
     let chains = V41_DENSE_TRELLIS.iter().flat_map(|(widths, shapes)| widths.iter()
         .flat_map(move |&bits| shapes.iter().map(move |&(k, n, side)| (([n, k], side, bits, "mul1"), matches!(n, 129280 | 64640)))));
     let (mut policies, mut entries) = (Vec::new(), std::collections::BTreeMap::new());
+    let mut own = V41_OWN_PROGRAMS.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let scalars = |count: usize| (0..count).map(|_| json!({"type": "int32"})).collect::<Vec<_>>();
     let pointers = |names: &[&str]| names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>();
     for (([n, k], side, bits, book), head) in chains {
         let dtype = if head { "f32" } else { "bf16" };
         let (input, core, output) = (format!("trellis_input_k{k}_bf16"), format!("trellis_k{k}_n{n}_s{side}_{book}_k{bits}"),
             format!("trellis_output_n{n}_{dtype}"));
+        // Every matrix but a `wo_a` slice also has a fused decode program.
+        if k != 4096 { own.push(format!("v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}")); }
         policies.push(json!({"shape": core, "input_features": k, "output_features": n, "sharded_side": side, "bits": bits,
             "codebook": book, "native_program": core, "native_input": input, "output_program": output}));
         entries.insert(input, json!({"scalars": scalars(2), "pointers": pointers(&["input", "suh", "rotated", "input_block_scales"]),
@@ -930,8 +939,10 @@ pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)
                 "ctas_per_sm": 4},
             "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4}}));
     }
-    manifest["families"]["dense_trellis_k6"] = json!({"abi_version": 1, "row_policies": policies});
+    manifest["families"]["dense_trellis_k6"] = json!({"abi_version": 1, "row_policies": policies, "v41_programs": own});
     let list = manifest["programs"].as_array_mut().unwrap();
+    // The planner only looks for them by name.
+    list.extend(own.iter().map(|name| json!({"name": format!("dense_trellis_k6_{name}")})));
     for (name, mut entry) in entries {
         entry["name"] = json!(format!("dense_trellis_k6_{name}"));
         entry["capacity_rows"] = json!(4096);

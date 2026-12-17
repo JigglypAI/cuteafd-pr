@@ -6253,6 +6253,8 @@ fn v41_exl3_plans_without_its_drafter() {
     let mut programs: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
     programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
         .retain(|policy| !matches!(policy["bits"].as_u64(), Some(3 | 4)));
+    programs["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().unwrap()
+        .retain(|name| !["_k3_", "_k4_"].iter().any(|bits| name.as_str().unwrap().contains(bits)));
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
     let mut options = v41_exl3_two_rtx(&manifest);
     options.draft_ownership = Some(cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41", "off"));
@@ -6276,6 +6278,13 @@ fn v41_exl3_plans_name_the_packages_they_lack() {
         render(&report)
     };
     let mut programs: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    // The programs only V4.1 has, held but not stated: an older package.
+    let stated = programs["families"]["dense_trellis_k6"].as_object_mut().unwrap().remove("v41_programs").unwrap();
+    std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
+    let text = refusal();
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: v41_h128_ingress_bf16, v41_mul1_decode_k3_s1_i1280_o32768_bf16")
+        && !text.contains("_k4_"), "{text}");
+    programs["families"]["dense_trellis_k6"]["v41_programs"] = stated;
     programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
         .retain(|policy| policy["input_features"] != 1280 || policy["output_features"] != 32768);
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
