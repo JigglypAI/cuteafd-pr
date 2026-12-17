@@ -904,7 +904,8 @@ const V41_DENSE_TRELLIS: &[(&[usize], &[(usize, usize, usize)])] = &[
 
 /// Synthetic EXL3 packages beside [`write_v41_workspaces`]' manifest: the exported dense program list, and
 /// the routed `packages` (name, experts, top-k) for one and two RTX. Buffer extents follow the MUL1
-/// exporter's shapes; they stand in for packages no export has built yet.
+/// exporter's shapes; they stand in for packages no export has built yet. The target's decode capacities
+/// sum FC1 inside the kernel: it splits its input at half width and needs next to no FC1 scratch.
 pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)]) {
     let mut manifest: Value = serde_json::from_slice(&fs::read(programs).unwrap()).unwrap();
     let chains = V41_DENSE_TRELLIS.iter().flat_map(|(widths, shapes)| widths.iter()
@@ -941,9 +942,13 @@ pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)
         for (world, capacity) in [1, 2].into_iter().flat_map(|world| cuteafd_core::EXL3_CAPACITIES.map(|c| (world, c as usize))) {
             let (routes, width) = (capacity * top_k, 2304 / world);
             let mut buffers = serde_json::Map::new();
+            let (split, fc1_scratch, fc2_scratch) = if top_k == 6 && capacity <= 128 {
+                let (split, aligned) = (if width <= 1152 { 2 } else { 1 }, |bytes: usize| bytes.next_multiple_of(256));
+                (split, 16, aligned(2 * aligned(routes * 4) + aligned(routes * 64) + routes * (2 * split + 81) * 4))
+            } else { (1, routes.min(1024) * 48128, routes.min(1024) * 48128) };
             for (name, dtype, bytes) in [("rotation_gate", "f16", routes * 5120 * 2), ("rotation_up", "f16", routes * 5120 * 2),
-                ("fc1", "f16", routes * width * 4), ("activated", "f16", routes * width * 2), ("output", "f32", capacity * 5120 * 4),
-                ("fc1_scratch", "f32", routes.min(1024) * 48128), ("fc2_scratch", "f32", routes.min(1024) * 48128)] {
+                ("fc1", "f16", split * routes * width * 4), ("activated", "f16", routes * width * 2), ("output", "f32", capacity * 5120 * 4),
+                ("fc1_scratch", "f32", fc1_scratch), ("fc2_scratch", "f32", fc2_scratch)] {
                 buffers.insert(name.into(), json!({"allocation": name, "dtype": dtype, "bytes": bytes, "zero_on_create": false}));
             }
             let dir = programs.parent().unwrap().join(format!("exl3/{package}/rtx-tp{world}/m{capacity}"));
