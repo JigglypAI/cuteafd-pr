@@ -225,7 +225,7 @@ fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Resul
     Ok(rows.into_iter().fold((0, 0), |sum, row| (sum.0 + row.0, sum.1 + row.1)))
 }
 
-/// Whether the launches since [`Fixture::record_program_launches`] were V4.1's prefill programs, the exact ones, or both.
+/// Whether the launches since [`Fixture::record_program_launches`] were V4.1's prefill programs, decode ones, or both.
 /// `wo_a`'s decode program serves either kind of step, at most 128 rows at a time.
 fn prefills(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Result<BTreeSet<bool>> {
     let mut kinds = BTreeSet::new();
@@ -233,7 +233,7 @@ fn prefills(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Re
         let name = entries[launch.index as usize]["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
         let decodes = name.starts_with("v41_wo_a_decode_");
         anyhow::ensure!(!decodes || launch.scalars[0] <= 128, "{name} launched on {} rows", launch.scalars[0]);
-        if !decodes { kinds.insert(name.starts_with("v41_")); }
+        if !decodes { kinds.insert(name.starts_with("v41_") && !name.starts_with("v41_mul1_decode_")); }
     }
     Ok(kinds)
 }
