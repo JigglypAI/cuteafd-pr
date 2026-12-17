@@ -858,18 +858,53 @@ def test_v41s_own_programs_are_stated_and_compiled_on_sm120_only(monkeypatch):
         """.split()
     made = {name: (op, params, make()) for name, op, params, make in programs}
     for name, (op, params, (function, called)) in made.items():
-        assert op == "v41_core" and called == params, name
+        assert op == "v41_core" and {**called, **({"max_rows": 128} if "_decode_" in name else {})} == params, name
         assert params.get("bits") == (int(found[1]) if (found := re.search(r"_k(\d)_", name)) else None), name
         assert params.get("side", 1) == (2 if "_s2" in name else 1), name
         assert params.get("wo_a_mode", False) == name.endswith("_wo_a"), name
         assert not params.get("out_f32"), f"{name}: the vocabulary only decodes"
-    assert len({(function, tuple(sorted(params.items()))) for _, params, (function, _) in made.values()}) == 19
+    assert len({(function, tuple(sorted(called.items()))) for _, _, (function, called) in made.values()}) == 19
     # Every width of the checkpoints' matrices that prefill has its GEMM and its unpacking.
     widths = {(module["_bits"](item), item[3]) for item in module["V41_SHAPES"]}
     for kind, tail in (("v41_prefill_a16", "_bf16"), ("v41_mul1_unpack", "")):
         assert {f"{kind}_k{bits}_s{side}{tail}" for bits, side in widths} <= set(made)
     shared = {name for name, *_ in _v41_shared(module, monkeypatch)}
     assert not shared & set(made) and not any(name.startswith("v41_") for name in shared)
+
+
+def _abi_names(source, function, arguments):
+    """Operand and scalar names `function` of SparkInfer's `source` hands to `compile_program`, read without importing it."""
+    tree = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                if isinstance(node, ast.FunctionDef) and node.name == function)
+    defaults = dict(zip([a.arg for a in tree.args.args][::-1], [ast.literal_eval(d) for d in tree.args.defaults][::-1]))
+    assigned = {node.targets[0].id: node.value for node in tree.body
+                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
+    call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "compile_program")
+
+    def name(node):
+        if isinstance(node, ast.Name):
+            return name(assigned[node.id])
+        if isinstance(node, ast.IfExp):
+            return name(node.body if {**defaults, **arguments}[node.test.id] else node.orelse)
+        return node.args[0].value
+
+    tables = {keyword.arg: keyword.value.elts for keyword in call.keywords if keyword.arg in ("operands", "scalars")}
+    return {"pointers": [name(node) for node in tables["operands"]], "scalars": [name(node) for node in tables["scalars"]]}
+
+
+def test_v41s_abi_tables_are_what_the_engines_tests_run_on(monkeypatch):
+    """The engine's tests build their package from `v41_core_abi.json`. Were it written from the engine's own names, they
+    could not see an operand the kernels call something else. CUTEAFD_SPARKINFER_SOURCE_DIR picks another tree than the pin."""
+    table = json.loads((ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/testdata/v41_core_abi.json")
+                       .read_text(encoding="utf-8"))
+    kernels = (Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
+               / "b12x/gemm/trellis_linear")
+    programs = load_exporter(monkeypatch)["V41_PROGRAMS"]
+    assert sorted(table) == sorted(programs)
+    if not (kernels / "_v41_routes.py").is_file():
+        pytest.skip("the pinned SparkInfer has no V4.1 core programs yet")
+    for name, (module, function, arguments) in programs.items():
+        assert _abi_names(kernels / f"{module}.py", function, arguments) == table[name], name
 
 
 def _v41_shared(module, monkeypatch):

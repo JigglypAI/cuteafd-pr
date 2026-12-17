@@ -231,7 +231,7 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
         let chunk = WO_A_CHUNK_ROWS.min(rows - first);
         let tiles = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true);
         let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", tiles.2)]);
-        out.push(launch("v41_wo_a_ingress_bf16", &[first, chunk, limit], vec![("rot_chunk", scratch[0].1, scratch[0].2)]));
+        out.push(launch("v41_wo_a_ingress_bf16", &[first, chunk, limit], vec![("rot", scratch[0].1, scratch[0].2)]));
         out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms, tiles, scratch));
     }
     out
@@ -280,8 +280,7 @@ mod tests {
                 for launch in std::iter::once(Matrix::WoA { bits: 5 }).chain(plain).flat_map(|matrix| matrix.launches(rows, sms)) {
                     let mut line = launch.program.clone();
                     for scalar in &launch.scalars { line += &format!(" {scalar}"); }
-                    // The input program calls the plane it fills by its own name.
-                    for (name, at, bytes) in &launch.scratch { line += &format!(" {}@{at}+{bytes}", name.trim_end_matches("_chunk")); }
+                    for (name, at, bytes) in &launch.scratch { line += &format!(" {name}@{at}+{bytes}"); }
                     line += &launch.slice.map_or(" None\n".into(), |slice| format!(" {slice}\n"));
                     for byte in line.bytes() { digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3); }
                     lines += 1;

@@ -269,23 +269,47 @@ pub(crate) mod tests {
     use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
     use serde_json::json;
 
-    /// The package entries of V4.1's own programs for `matrices`: each takes the planes its launches place, and the operands it
-    /// names here.
+    /// Operands and scalars of every exported program as the SparkInfer kernels declare them, not as this engine thinks they
+    /// are: `test_v41s_abi_tables_are_what_the_engines_tests_run_on` holds the file to SparkInfer's source.
+    fn abi() -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_str(include_str!("testdata/v41_core_abi.json")).unwrap()
+    }
+
+    /// The package entries of V4.1's own programs for `matrices`. What the kernels do not export is missing here too.
     pub(crate) fn entries(matrices: &[Matrix], rows: Rows, sms: usize) -> Vec<serde_json::Value> {
-        let launches = matrices.iter().flat_map(|matrix| matrix.all_launches(rows, sms)).map(|launch| (launch.program.clone(), launch))
-            .collect::<BTreeMap<_, _>>();
-        launches.into_values().map(|launch| {
-            let own: &[&str] = match launch.program.as_str() {
-                name if name.contains("wo_a_decode") => &["x", "frequencies", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "counter"],
-                name if name.contains("ingress") => &["x"],
-                name if name.contains("unpack_k") => &["payload"],
-                name if name.ends_with("_wo_a") => &["payload_ptrs", "svh_ptrs", "output", "counter"],
-                _ => &["output"],
-            };
-            let pointers = own.iter().copied().chain(launch.scratch.iter().map(|plane| plane.0)).map(|name| json!({"name": name})).collect::<Vec<_>>();
-            json!({"name": format!("dense_trellis_k6_{}", launch.program), "pointers": pointers,
-                "scalars": vec![json!({"type": "int32"}); launch.scalars.len()]})
+        let programs = matrices.iter().flat_map(|matrix| matrix.programs(rows, sms)).collect::<std::collections::BTreeSet<_>>();
+        abi().into_iter().filter(|(name, _)| programs.contains(name)).map(|(name, abi)| {
+            let [pointers, scalars] = ["pointers", "scalars"].map(|kind| abi[kind].as_array().unwrap());
+            json!({"name": format!("dense_trellis_k6_{name}"),
+                "pointers": pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "scalars": scalars.iter().map(|name| json!({"name": name, "type": "int32"})).collect::<Vec<_>>()})
         }).collect()
+    }
+
+    /// Every launch of every matrix V4.1 stores finds each operand of its program, and passes as many scalars as it takes.
+    #[test]
+    fn every_launch_names_the_operands_the_kernels_declare() {
+        let dense = |k, n, bits, side| Matrix::Dense { k, n, bits, side, f32: false };
+        let matrices = [Matrix::WoA { bits: 5 }, dense(1280, 4096, 6, 1), dense(5120, 1280, 5, 1), dense(5120, 512, 5, 1),
+            dense(1280, 32768, 5, 1), dense(8192, 5120, 5, 1), dense(5120, 2304, 5, 1), dense(5120, 1152, 5, 1), dense(2304, 5120, 5, 1),
+            dense(1152, 5120, 5, 2), dense(15360, 5120, 4, 1), dense(15360, 5120, 3, 1), dense(5120, 512, 4, 1), dense(5120, 512, 3, 1)];
+        let (abi, both) = (abi(), Rows { decode: 128, prefill: 4096 });
+        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { decode: 128, prefill: 0 }));
+        let mut seen = std::collections::BTreeSet::new();
+        for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
+            for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
+                let program = abi.get(&launch.program).unwrap_or_else(|| panic!("{} is not exported", launch.program));
+                let [pointers, scalars] = ["pointers", "scalars"].map(|kind| program[kind].as_array().unwrap()
+                    .iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>());
+                assert_eq!(launch.scalars.len(), scalars.len(), "{}", launch.program);
+                for pointer in pointers.iter().filter(|pointer| !OPERANDS.contains(pointer)) {
+                    assert!(launch.scratch.iter().any(|plane| plane.0 == *pointer), "{}: nothing to pass as {pointer}", launch.program);
+                }
+                for plane in &launch.scratch { assert!(pointers.contains(&plane.0), "{} takes no {}", launch.program, plane.0); }
+                seen.insert(launch.program);
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), abi.into_keys().collect::<Vec<_>>());
     }
 
     fn weights<'a>(device: Device<'a>, [n, k]: [usize; 2], bits: usize) -> Result<CoreWeights<'a>> {
