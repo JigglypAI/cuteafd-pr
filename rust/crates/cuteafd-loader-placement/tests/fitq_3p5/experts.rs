@@ -173,6 +173,22 @@ fn projection(
 }
 
 #[test]
+fn checked_in_projection_matches_direct_sylvester_rotation() -> Result<()> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens/up.safetensors");
+    let headers = read_safetensors_metadata(&path)?;
+    let fields = headers.iter().map(|h| (h.name.as_str(), h)).collect();
+    projection(
+        &mut File::open(path)?,
+        &fields,
+        "model.language_model.layers.0.mlp.experts.0.up_proj",
+        10325,
+        (128, 128, 128),
+    )?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the #922 flat Qwen4 reference package"]
 fn flat_experts() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap()).join("pkg-flat-3p5");

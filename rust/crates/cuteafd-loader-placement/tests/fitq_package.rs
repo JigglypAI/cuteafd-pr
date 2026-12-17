@@ -74,7 +74,7 @@ fn decode_stored_matrix() -> Result<()> {
             }))?,
         )?;
 
-        let plan = plan_file(&weights, &config)?;
+        let plan = plan_file(&weights, &config, 1)?;
         let layer = &plan["model.layers.0.mlp"];
         assert_eq!(layer.codes, [10235]);
         let headers = read_safetensors_metadata(&weights)?;
@@ -105,7 +105,7 @@ fn decode_stored_matrix() -> Result<()> {
         // A shape-correct but wrong marker must fail before any decode.
         file[range("fitq")].copy_from_slice(&1023u32.to_le_bytes());
         fs::write(&weights, file)?;
-        let error = plan_file(&weights, &config).unwrap_err();
+        let error = plan_file(&weights, &config, 1).unwrap_err();
         assert!(
             format!("{error:#}").contains("marker 1023 disagrees"),
             "{error:#}"

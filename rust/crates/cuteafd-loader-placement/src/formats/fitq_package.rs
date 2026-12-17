@@ -63,9 +63,11 @@ fn add(total: &mut u64, n: u64) -> Result<()> {
 
 /// Check one routed-only safetensors package. The streaming metadata pass
 /// catches duplicate modules before JSON object materialization can hide them.
+/// Pass the model's num_hidden_layers, excluding any appended drafter layers.
 pub fn plan_file(
     weights: &std::path::Path,
     manifest: &std::path::Path,
+    backbone_layers: usize,
 ) -> Result<BTreeMap<String, Layer>> {
     use cuteafd_loader_io::formats::exl3_storage::{derive_storage_map, parse_storage_metadata};
     use std::io::{Read, Seek, SeekFrom};
@@ -75,7 +77,7 @@ pub fn plan_file(
     parse_storage_metadata(manifest, &bytes, Some(&derived))?;
     let metadata: Value = serde_json::from_slice(&bytes)?;
     let mut file = std::fs::File::open(weights)?;
-    plan(&headers, &metadata, |h| {
+    plan(&headers, &metadata, backbone_layers, |h| {
         file.seek(SeekFrom::Start(h.byte_offset))?;
         let mut payload = vec![0; usize::try_from(h.byte_length)?];
         file.read_exact(&mut payload)?;
@@ -84,24 +86,28 @@ pub fn plan_file(
 }
 
 /// Input headers and tensor_storage must both contain just routed projections.
+/// GLM names drafter layers like backbone layers, so the model's num_hidden_layers
+/// is needed to keep drafter-only codes out of the base width check.
 /// A layer may use a single code, or two distinct rates up to one bit apart.
 /// Existing executable packages (including legacy 4+6) use their own decoder policy.
 pub fn plan(
     headers: &[SafetensorsTensorMetadata],
     metadata: &Value,
+    backbone_layers: usize,
     read: impl FnMut(&SafetensorsTensorMetadata) -> Result<Vec<u8>>,
 ) -> Result<BTreeMap<String, Layer>> {
     let modules = checked_map(headers, metadata)?;
     check_payloads(headers, &modules, read)?;
-    plan_map(&modules, metadata, usize::MAX)
+    plan_map(&modules, metadata, backbone_layers)
 }
 
 /// Metadata-only estimate. Call plan with a companion reader to validate stored data.
 pub fn plan_headers(
     headers: &[SafetensorsTensorMetadata],
     metadata: &Value,
+    backbone_layers: usize,
 ) -> Result<BTreeMap<String, Layer>> {
-    plan_map(&checked_map(headers, metadata)?, metadata, usize::MAX)
+    plan_map(&checked_map(headers, metadata)?, metadata, backbone_layers)
 }
 
 fn plan_map(
@@ -245,7 +251,7 @@ mod tests {
             metadata["tensor_storage"][STEM]["stored_tensors"][format!("{STEM}.fitq")]["shape"] =
                 json!(shape);
             require_no_dispatch(&headers, &metadata)?;
-            let actual = plan(&headers, &metadata, read)?;
+            let actual = plan(&headers, &metadata, 1, read)?;
             let layer = &actual[LAYER];
             assert_eq!(layer.codes, [10235]);
             assert_eq!(
@@ -277,11 +283,11 @@ mod tests {
             bytes.extend(data);
             fs::write(&weights, bytes)?;
             fs::write(&config, serde_json::to_vec(&metadata)?)?;
-            assert_eq!(plan_file(&weights, &config)?, actual);
+            assert_eq!(plan_file(&weights, &config, 1)?, actual);
             println!("sample shape={shape:?} {layer:?}");
         }
         for suffix in ["fitq", "fitq_srow", "svh", "suh"] {
-            let result = plan(&headers, &metadata, |h| {
+            let result = plan(&headers, &metadata, 1, |h| {
                 let mut bytes = read(h)?;
                 if h.name.ends_with(suffix) {
                     bytes[..2].copy_from_slice(&0x7c00u16.to_le_bytes());
@@ -298,15 +304,15 @@ mod tests {
         ] {
             let mut bad = metadata.clone();
             bad["tensor_storage"][STEM][field] = value;
-            assert!(plan_headers(&headers, &bad).is_err(), "{field}");
+            assert!(plan_headers(&headers, &bad, 1).is_err(), "{field}");
         }
         let mut duplicate = headers.clone();
         duplicate.push(headers[4].clone());
-        assert!(plan_headers(&duplicate, &metadata).is_err());
+        assert!(plan_headers(&duplicate, &metadata, 1).is_err());
         for width in [48, 64, usize::MAX] {
             let mut bad = headers.clone();
             bad[0].shape[2] = width;
-            assert!(plan_headers(&bad, &metadata).is_err());
+            assert!(plan_headers(&bad, &metadata, 1).is_err());
         }
         // Reuse the real sign geometry and map for a metadata-only rate sweep.
         // The integration suite checks actual mixed payloads.
@@ -343,7 +349,7 @@ mod tests {
                 }
                 map["tensor_storage"][&name] = entry;
             }
-            let plan = plan_headers(&members, &map)?;
+            let plan = plan_headers(&members, &map, 1)?;
             require_no_dispatch(&members, &map)?;
             Ok::<_, anyhow::Error>(plan)
         };
@@ -381,6 +387,35 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn reject_swapped_2_and_3p5_bit_markers() -> Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
+        let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(root.join("quantize_config.json"))?)?;
+        let mut modules = checked_map(&headers, &metadata)?;
+        let marker = headers.iter().find(|h| h.name.ends_with(".fitq")).unwrap();
+        for (code, wrong) in [(FITQ_Q2K3P5, 2), (2, FITQ_Q2K3P5)] {
+            let module = modules.values_mut().next().unwrap();
+            module.bits = code;
+            module.tensors.get_mut("trellis").unwrap().shape[2] = trellis_width(code);
+            let check = |value: usize| {
+                check_payloads(std::slice::from_ref(marker), &modules, |_| {
+                    Ok((value as u32).to_le_bytes().to_vec())
+                })
+            };
+            check(code)?;
+            let err = check(wrong).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("marker {wrong} disagrees")),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn q3_half_identity_requires_matching_name_and_marker() -> Result<()> {
         use cuteafd_loader_io::{
@@ -415,7 +450,20 @@ mod tests {
         assert_eq!(map[stem].bits, FITQ_Q3K2P5);
         assert_eq!(map, checked_map(&headers, &metadata)?);
         require_no_dispatch(&headers, &metadata)?;
-        let baseline = plan(&headers, &metadata, |h| Ok(read(h)))?;
+        let baseline = plan(&headers, &metadata, 1, |h| Ok(read(h)))?;
+        // Move the same projection just beyond the GLM backbone boundary.
+        let draft: Value =
+            serde_json::from_str(&metadata.to_string().replace(".layers.0.", ".layers.1."))?;
+        let mut draft_headers = headers.clone();
+        for h in &mut draft_headers {
+            h.name = h.name.replace(".layers.0.", ".layers.1.");
+        }
+        for error in [
+            plan_headers(&draft_headers, &draft, 1).unwrap_err(),
+            plan(&draft_headers, &draft, 1, |h| Ok(read(h))).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("backbone"), "{error}");
+        }
         let name = "model.language_model.layers.0.mlp";
         assert_eq!(baseline[name].codes, [FITQ_Q3K2P5]);
         for widths in [
@@ -444,21 +492,21 @@ mod tests {
                 entry[field] = bad;
             }
             assert!(parse(&conflict).is_err());
-            assert!(plan_headers(&headers, &conflict).is_err());
+            assert!(plan_headers(&headers, &conflict, 1).is_err());
         }
         let mut legacy = metadata.clone();
         legacy["tensor_storage"][stem]["codebook"] = json!("fitq_t2p5");
         assert_eq!(parse(&legacy)?[stem].bits, FITQ_T2P5);
-        let old = plan_headers(&headers, &legacy)?;
+        let old = plan_headers(&headers, &legacy, 1)?;
         assert_eq!(old[name].codes, [FITQ_T2P5]);
         assert_eq!(old[name].stored_bytes, baseline[name].stored_bytes);
         assert_eq!(old[name].occupied_tiers([25, 3])?, [true, false]);
         assert!(old[name].occupied_tiers([10325, 1033]).is_err());
         // The name alone suffices for a header estimate. The payload reader
         // must reject conflicts in both directions even at identical size.
-        let mismatch = plan(&headers, &legacy, |h| Ok(read(h))).unwrap_err();
+        let mismatch = plan(&headers, &legacy, 1, |h| Ok(read(h))).unwrap_err();
         ensure!(mismatch.to_string().contains("marker 10325 disagrees"));
-        let mismatch = plan(&headers, &metadata, |h| {
+        let mismatch = plan(&headers, &metadata, 1, |h| {
             Ok(if h.name.ends_with(".fitq") {
                 25u32.to_le_bytes().to_vec()
             } else {

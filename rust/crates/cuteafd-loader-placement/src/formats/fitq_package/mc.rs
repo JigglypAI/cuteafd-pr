@@ -95,7 +95,6 @@ pub fn visit_view(
         Ok(bytes)
     })?;
     modules.retain(|name, _| routed(name));
-    check_experts(&config, &modules, mode.compact())?;
     let q_codes: BTreeSet<_> = modules
         .values()
         .map(|m| m.bits)
@@ -115,7 +114,7 @@ pub fn visit_view(
             );
         }
     }
-    let layers = plan_map(&modules, &manifest, layers)?;
+    let layers = plan_experts(&config, &modules, mode.compact(), &manifest)?;
     for h in &members {
         let (stem, _) = h.name.rsplit_once('.').context("missing field suffix")?;
         if let Some(module) = modules.get(stem) {
@@ -160,7 +159,17 @@ fn selected_headers(
     Ok(result)
 }
 
-fn check_experts(config: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<()> {
+fn plan_experts(
+    config: &Value,
+    modules: &Exl3StorageMap,
+    compact: bool,
+    manifest: &Value,
+) -> Result<BTreeMap<String, Layer>> {
+    let backbone_layers = check_experts(config, modules, compact)?;
+    plan_map(modules, manifest, backbone_layers)
+}
+
+fn check_experts(config: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<usize> {
     let text = config.get("text_config").unwrap_or(config);
     let field = |key: &str| {
         text[key]
@@ -258,12 +267,70 @@ fn check_experts(config: &Value, modules: &Exl3StorageMap, compact: bool) -> Res
         }
     }
     ensure!(modules.len() == count, "unexpected routed projection");
-    Ok(())
+    Ok(usize::try_from(layers)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_io::formats::exl3_storage::parse_storage_map;
+    use serde_json::json;
+
+    #[test]
+    fn glm_compact_expert_inventory_and_backbone_bits() -> Result<()> {
+        // Reuse the encoder's square projection geometry for all three roles.
+        let metadata: Value = serde_json::from_str(include_str!(
+            "../../../tests/fitq_3p5/goldens/quantize_config.json"
+        ))?;
+        let mut stored = parse_storage_map("golden", &metadata["tensor_storage"])?;
+        let (_, projection) = stored.pop_first().unwrap();
+        let config = json!({
+            "model_type": "glm5_next",
+            "text_config": {
+                "hidden_size": projection.input_features,
+                "moe_intermediate_size": projection.output_features,
+                "num_hidden_layers": 3, "first_k_dense_replace": 1,
+                "n_routed_experts": 2, "num_nextn_predict_layers": 1
+            }
+        });
+        let mut modules = Exl3StorageMap::new();
+        for layer in 1..=3 {
+            for expert in 0..2 {
+                for role in ["gate", "up", "down"] {
+                    let name = format!(
+                        "model.language_model.layers.{layer}.mlp.experts.{expert}.{role}_proj"
+                    );
+                    let mut module = projection.clone();
+                    if layer == 3 {
+                        module.bits = 4;
+                        module.tensors.get_mut("trellis").unwrap().shape[2] = 64;
+                    }
+                    modules.insert(name, module);
+                }
+            }
+        }
+        let plan =
+            |map: &Exl3StorageMap, manifest: &Value| plan_experts(&config, map, true, manifest);
+        assert_eq!(plan(&modules, &metadata)?.len(), 3);
+        let err = plan(&modules, &json!({"bits": 4})).unwrap_err();
+        assert!(err.to_string().contains("backbone"), "{err}");
+
+        let up = "model.language_model.layers.2.mlp.experts.1.up_proj";
+        modules.insert(
+            up.into(),
+            modules["model.language_model.layers.3.mlp.experts.1.up_proj"].clone(),
+        );
+        let err = plan(&modules, &metadata).unwrap_err();
+        assert!(err.to_string().contains("gate/up"), "{err}");
+        modules.remove(up).unwrap();
+        let err = plan(&modules, &metadata).unwrap_err();
+        assert!(err.to_string().contains(up), "{err}");
+        modules.retain(|name, _| !name.contains(".layers.2."));
+        let err = plan(&modules, &metadata).unwrap_err();
+        assert!(err.to_string().contains(".layers.2."), "{err}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the encoder's tiny mixed GLM Flash packages"]
     fn glm_expert_ranges() -> Result<()> {
