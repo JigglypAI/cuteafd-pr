@@ -137,7 +137,7 @@ impl Family for Qwen4Moe {
             )],
         };
         Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view(),
-            fitq_t2p5: routed_fitq_t2p5(checkpoint), fitq_q: routed_fitq_q(checkpoint)? }))
+            fitq_t2p5: routed_fitq_t2p5(checkpoint)?, fitq_q: routed_fitq_q(checkpoint)? }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -245,17 +245,26 @@ fn routed_fitq_q(checkpoint: &Checkpoint) -> Result<Option<usize>, ConfigError> 
     Ok(values.into_iter().next())
 }
 
-/// Whether a target routed-expert trellis header has FITQ t2p5's 40-int16 tile and `.fitq`
-/// marker (half-rate MUL1 K=2.5 also uses 40-int16 tiles, so the codebook marker must match).
-/// The native MTP layer's experts (`mtp.*`) are a draft stage the expert catalog leaves out of
-/// the decoder tiers, so they never select the package either (review #2590).
-fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> bool {
-    use cuteafd_loader_io::{formats::exl3_storage::trellis_width, formats::exl3_storage::FITQ_T2P5};
-    checkpoint.tensors.iter().any(|tensor| tensor.meta.name.strip_suffix(".trellis")
-        .is_some_and(|stem| !stem.starts_with("mtp.")
-            && cuteafd_loader_io::formats::exl3_contract::routed(stem)
-            && checkpoint.contains_tensor(&format!("{stem}.fitq")))
-        && tensor.meta.shape.last() == Some(&trellis_width(FITQ_T2P5)))
+/// Header-only plans need the declared code of every 40-word FITQ tile.
+/// The residency reader checks the corresponding physical marker before use.
+/// MTP cannot select a package, but it cannot silently borrow t2p5 for Q3 either.
+fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> Result<bool, ConfigError> {
+    use cuteafd_loader_io::formats::exl3_storage::{fitq_package::identify_2p5, trellis_width, FITQ_T2P5};
+    let storage = checkpoint.quantize_config.as_ref().and_then(|q| q.get("tensor_storage"));
+    let mut target = false;
+    for tensor in &checkpoint.tensors {
+        let Some(stem) = tensor.meta.name.strip_suffix(".trellis") else { continue };
+        if tensor.meta.shape.last() != Some(&trellis_width(FITQ_T2P5))
+            || !cuteafd_loader_io::formats::exl3_contract::routed(stem)
+            || !checkpoint.contains_tensor(&format!("{stem}.fitq")) { continue; }
+        let code = storage.and_then(|map| map.get(stem)).and_then(|entry| entry["codebook"].as_str());
+        let id = identify_2p5(None, code).map_err(|err| ConfigError(format!("{stem}: {err}")))?;
+        if id != FITQ_T2P5 {
+            return Err(ConfigError(format!("{stem}: no Qwen4 expert package for FITQ marker {id}")));
+        }
+        target |= !stem.starts_with("mtp.");
+    }
+    Ok(target)
 }
 
 impl Model {
@@ -505,7 +514,7 @@ fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook, fitq_t2p5:
         (4 | 6, Fitq, _) => "k46",
         (2 | 3, Fitq, Some(3)) => "k23q3",
         (2 | 3, Fitq, Some(2)) => "k23q2",
-        (FITQ_T2P5, Fitq, None) => "k2p53",
+        (FITQ_T2P5, Fitq, None) if fitq_t2p5 => "k2p53",
         (3, Fitq, None) if fitq_t2p5 => "k2p53",
         (2 | 3, Fitq, None) => "k23",
         _ => return None,

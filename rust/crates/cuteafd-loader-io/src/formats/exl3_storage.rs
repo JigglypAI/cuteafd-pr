@@ -716,10 +716,11 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
             de.deserialize_map(Entries(std::marker::PhantomData))
         }
     }
-    /// The FITQ codes the map names that the headers cannot (module -> code name): see [`fitq_shares_width`].
+    /// Retain both names of a 40-word tile. A header-only planner must be
+    /// able to distinguish explicit legacy t2p5 from a missing declaration.
     fn declared_codes<E: Coded>(storage: &Storage<E>) -> serde_json::Map<String, Value> {
         storage.0.iter().filter_map(|(name, entry)| entry.codebook().and_then(Value::as_str)
-            .filter(|code| fitq_declared_key(code).is_some())
+            .filter(|code| *code == "fitq_t2p5" || fitq_declared_key(code).is_some())
             .map(|code| (name.clone(), serde_json::json!({"codebook": code})))).collect()
     }
     /// `tensor_storage` as the parsed metadata keeps it: `true`, or the FITQ codes only it names

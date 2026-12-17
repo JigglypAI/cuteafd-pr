@@ -344,7 +344,7 @@ fn mc_package_follows_the_routed_width_family() {
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         (4, Fitq, Some("qwen4moe:exl3-k46-fitq")), (6, Fitq, Some("qwen4moe:exl3-k46-fitq")),
         (2, Fitq, Some("qwen4moe:exl3-k23-fitq")), (3, Fitq, Some("qwen4moe:exl3-k23-fitq")),
-        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")),
+        (FITQ_T2P5, Fitq, None),
         // No shipped package: FITQ K5/plain8 has no routed tier, and 2.5 is FITQ's alone.
         (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
         (FITQ_T2P5, Mcg, None), (FITQ_T2P5, Mul1, None)] {
@@ -999,10 +999,26 @@ fn mtp_experts_never_select_the_fitq_t2p5_package() {
             config: serde_json::Value::Null, quantize_config: None, weight_map: Default::default(),
             tensors, missing_shards: Vec::new(), shard_bytes: 0 }
     };
-    assert!(!routed_fitq_t2p5(&checkpoint(3, FITQ_T2P5, "fitq")));
-    assert!(routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4, "fitq")));
-    assert!(!routed_fitq_t2p5(&checkpoint(3, 4, "fitq")));
-    assert!(!routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4, "mul1")));
+    let mut draft = checkpoint(3, FITQ_T2P5, "fitq");
+    let mut target = checkpoint(FITQ_T2P5, 4, "fitq");
+    assert!(routed_fitq_t2p5(&target).is_err());
+    for code in ["fitq_t2p5", "fitq_q3k2p5"] {
+        let config = serde_json::json!({"tensor_storage": {
+            "model.language_model.layers.0.mlp.experts.0.down_proj": {"codebook": code},
+            "mtp.layers.0.mlp.experts.0.down_proj": {"codebook": code},
+        }});
+        draft.quantize_config = Some(config.clone());
+        target.quantize_config = Some(config);
+        if code == "fitq_t2p5" {
+            assert!(!routed_fitq_t2p5(&draft).unwrap());
+            assert!(routed_fitq_t2p5(&target).unwrap());
+        } else {
+            assert!(routed_fitq_t2p5(&draft).is_err());
+            assert!(routed_fitq_t2p5(&target).is_err());
+        }
+    }
+    assert!(!routed_fitq_t2p5(&checkpoint(3, 4, "fitq")).unwrap());
+    assert!(!routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4, "mul1")).unwrap());
 }
 
 fn drafter_snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
