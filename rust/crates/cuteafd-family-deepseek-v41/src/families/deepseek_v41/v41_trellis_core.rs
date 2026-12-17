@@ -943,8 +943,9 @@ mod tests {
     /// - Captures each into a CUDA graph, zeroes output, replays, and asserts bit-exactness
     /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
     fn check_wo_a(library: &NativeLibrary, programs: &Programs<'_>, bits: usize, prefills: bool) -> Result<()> {
-        // Decode up to 128 rows, then chunks of 768 on 16 bits, then unpacked weights.
-        const ROUTE_ROWS: [usize; 8] = [3, 17, 128, 129, 1023, 2048, 3, 128];
+        // Decode up to 128 rows, then chunks of 768 on 16 bits, then unpacked weights. 769 to 895 and 1537 to 1663 rows leave
+        // a last chunk of fewer than 128.
+        const ROUTE_ROWS: [usize; 13] = [3, 17, 128, 129, 769, 847, 895, 1023, 1537, 1663, 2048, 3, 128];
         use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
         use cuteafd_core::DType;
         use cuteafd_loader_io::formats::exl3_storage::exl3_module;
@@ -1184,6 +1185,11 @@ mod tests {
                 let eager = read(d_out.buffer, rows * 16384)?;
                 ensure!(read(d_input.buffer, input_bytes.len())? == input_bytes, "wo_a changed its input at {rows} rows");
                 zero_counters(rows)?;
+                for repeat in 1..if decode { 1 } else { 40 } {
+                    launch()?;
+                    unsafe { library.cuda_stream_synchronize(stream)?; }
+                    ensure!(read(d_out.buffer, rows * 16384)? == eager, "{rows} rows: repeat {repeat} differs");
+                }
                 if decode {
                     let common = decoded.len().min(eager.len());
                     ensure!(eager[..common] == decoded[..common], "a decoded row depends on the {rows} rows of its step");

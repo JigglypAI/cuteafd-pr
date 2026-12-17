@@ -191,6 +191,152 @@ fn check_shape<'a>(card: &'a Card<'a>, programs: &'a Programs<'a>, shape: (usize
     Ok(())
 }
 
+/// Short prefill units, and the long ones of the narrow window matrix: every row agrees with the exact programs' decode, every
+/// repeat is the same bits, whatever the scratch held before, and nothing is written behind the output or the planned scratch.
+/// Then the same units once more beside prefill units of another owner on a second stream. That load doesn't bring out every
+/// race: see [`a_prefill_unit_repeats_beside_the_routed_experts`].
+#[test]
+#[ignore = "requires an SM120 GPU with V4.1's own dense-trellis programs"]
+fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
+    let path = std::env::var("CUTEAFD_NATIVE_LIBRARY").unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
+    // SAFETY: as above.
+    let library = unsafe { NativeLibrary::load(std::path::Path::new(&path))? };
+    let (programs, sms) = (open_programs(&library)?, library.sm_count()?);
+    library.cuda_set_device(0)?;
+    let card = Card { library: &library, device: Device { library: &library, id: 0 } };
+    let mut failed = Vec::new();
+    let (loaded, busy) = ((8192, 5120, 5, 1, false), 1024);
+    let weights = card.weights(loaded)?;
+    let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], Rows { decode: 0, prefill: busy, programs: DecodePrograms::Exact }, sms, TEST)?;
+    let load = Bench { card: &card, input: card.rows(5, busy, loaded.0)?, output: Allocation::new(card.device, busy * loaded.1 * 2, TEST)?,
+        matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
+        input_row: loaded.0 * 2, output_row: loaded.1 * 2 };
+    for shape in SHAPES.into_iter().filter(|shape| !shape.4) {
+        let mut units = vec![1, 17, 47, 64, 79, 112, 127, 128, 200, 850, 1000, 1600];
+        if shape.1 == 512 { units.extend([963, 1340, 2048, 3008]); }
+        let widest = *units.iter().max().unwrap();
+        let (k, n) = (shape.0, shape.1);
+        let weights = card.weights(shape)?;
+        let owner = matrix("", &weights)?;
+        let shared = CoreScratch::with_sms(&library, &[owner], Rows { decode: widest, prefill: 4096, programs: DecodePrograms::Exact }, sms, TEST)?;
+        let bench = Bench { card: &card, input: card.rows(3, widest, k)?, output: Allocation::new(card.device, (widest + 1) * n * 2, TEST)?,
+            matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
+            input_row: k * 2, output_row: n * 2 };
+        bench.launch(0, widest, Step::Decode)?;
+        bench.drain()?;
+        let decoded = values(&card.read(bench.output.buffer, 0, widest * n * 2)?, false);
+        for rows in units {
+            let scratch = bench.shared.scratch();
+            let end = owner.launches(rows, sms).iter().flat_map(|launch| &launch.scratch).map(|plane| plane.1 + plane.2).max().unwrap_or(0);
+            let behind = (scratch.bytes - end).min(1 << 20);
+            let mut first = Vec::new();
+            let mut other = 0;
+            let repeats = match rows { ..=128 => 100, 963 | 1340 | 2048 | 3008 => 300, _ => 10 };
+            for repeat in 0..repeats {
+                // NaN, then large numbers: nothing of it may reach a live row.
+                if repeat < 4 {
+                    let stale = if repeat % 2 == 0 { [0xc0, 0x7f] } else { [0x80, 0x47] };
+                    library.copy_h2d(scratch, &stale.repeat(scratch.bytes / 2))?;
+                }
+                let unit = bench.step(rows, Step::Prefill)?;
+                if repeat < 4 {
+                    let stale = if repeat % 2 == 0 { [0xc0, 0x7f] } else { [0x80, 0x47] };
+                    ensure!(card.read(scratch, end, behind)?.chunks_exact(2).all(|word| word == stale), "{shape:?}: {rows} rows wrote behind their scratch");
+                }
+                if repeat == 0 { first = unit; } else { other += usize::from(unit != first); }
+            }
+            let unit = values(&first, false);
+            let worst = (0..rows).map(|row| distance(&unit[row * n..][..n], &decoded[row * n..][..n])).fold(0.0, f64::max);
+            let finite = unit.iter().all(|value| value.is_finite());
+            let mut beside = 0;
+            for _ in 0..repeats {
+                for _ in 0..3 { load.launch(0, busy, Step::Prefill)?; }
+                bench.launch(0, rows, Step::Prefill)?;
+                bench.drain()?;
+                beside += usize::from(card.read(bench.output.buffer, 0, first.len())? != first);
+                load.drain()?;
+            }
+            println!("{shape:?} {rows} rows: worst row {worst:.6} off the decoded one, {other} of {} repeats differ, {beside} of {repeats} under load", repeats - 1);
+            other += beside;
+            if other > 0 || !finite || !(worst < 0.01) { failed.push(format!("{shape:?} at {rows} rows: {worst:.6} off, {other} repeats differ")); }
+        }
+        unsafe { library.cuda_stream_destroy(bench.stream)?; }
+    }
+    unsafe { library.cuda_stream_destroy(load.stream)?; }
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+/// A backbone layer submits its routed experts first and the shared FFN right behind, on another stream. Here every plain 5-bit
+/// and 6-bit matrix runs its prefill units behind a layer of a checkpoint's real experts and must give the bits it gives alone.
+/// This is the load that brings out a TMA slot refilled while it is still read: SparkInfer before acfab445, tiles of 64 rows.
+///
+/// Beside the environment of the other tests it needs `CUTEAFD_SNAPSHOT`, an EXL3 checkpoint, and the native library's own
+/// `rtx-tp1` expert package.
+#[test]
+#[ignore = "requires an SM120 GPU with V4.1's own dense-trellis programs, its rtx-tp1 expert package and an EXL3 CUTEAFD_SNAPSHOT"]
+fn a_prefill_unit_repeats_beside_the_routed_experts() -> Result<()> {
+    use crate::families::deepseek_v41::v41_experts::{exl3::execution::Exl3Prefill, exl3_package, local::LocalExpertWave};
+    use crate::shared::{experts::rtx::{ExpertInput, Routes, RtxExpertLayer}, memory::LoadStream};
+    const REPEATS: usize = 400;
+    const EXPERT_ROWS: usize = 1024;
+    let path = std::env::var("CUTEAFD_NATIVE_LIBRARY").unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
+    // SAFETY: as above.
+    let library = unsafe { NativeLibrary::load(std::path::Path::new(&path))? };
+    let (programs, sms) = (open_programs(&library)?, library.sm_count()?);
+    library.cuda_set_device(0)?;
+    let card = Card { library: &library, device: Device { library: &library, id: 0 } };
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+    let package = exl3_package(library.artifact_root(), &catalog, 1)?;
+    let mut experts = LocalExpertWave::load_exl3_weights(card.device, &catalog, &package, 1, EXPERT_ROWS as u32, 8 << 30, Exl3Prefill::A16)?
+        .execution()?;
+    // FP8 rows with their K32 scales, six routes a row over all experts.
+    let wire = (0..EXPERT_ROWS).flat_map(|row| (0..5280).map(move |i| if i < 5120 {
+        let mixed = (row * 5120 + i).wrapping_mul(2_654_435_761) >> 7;
+        (0x28 + (mixed % 24) as u8) | ((mixed >> 5) as u8 & 1) << 7
+    } else { 127 })).collect::<Vec<u8>>();
+    let ids = (0..EXPERT_ROWS * 6).flat_map(|i| ((i / 6 * 37 + i % 6 * 61) as i32 % 384).to_ne_bytes()).collect::<Vec<_>>();
+    let routing = (0..EXPERT_ROWS * 6).flat_map(|i| (0.05 + (i % 6) as f32 * 0.04).to_ne_bytes()).collect::<Vec<_>>();
+    let routed = [card.plane(&wire)?, card.plane(&ids)?, card.plane(&routing)?];
+    let beside = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let mut failed = Vec::new();
+    for shape in SHAPES.into_iter().filter(|shape| !shape.4 && shape.2 >= 5) {
+        let mut units = vec![17, 64, 79, 112, 127, 128, 1000];
+        if shape.1 == 512 { units.push(3008); }
+        let widest = *units.iter().max().unwrap();
+        let weights = card.weights(shape)?;
+        let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], Rows { decode: 0, prefill: 4096, programs: DecodePrograms::Exact }, sms, TEST)?;
+        let bench = Bench { card: &card, input: card.rows(3, widest, shape.0)?, output: Allocation::new(card.device, (widest + 1) * shape.1 * 2, TEST)?,
+            matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
+            input_row: shape.0 * 2, output_row: shape.1 * 2 };
+        for rows in units {
+            let alone = bench.step(rows, Step::Prefill)?;
+            let mut counts = Vec::new();
+            // The unit's own rows, as in a layer, and many, whose launch outlasts the unit.
+            for expert_rows in [rows.min(EXPERT_ROWS), EXPERT_ROWS] {
+                let mut other = 0;
+                for _ in 0..REPEATS {
+                    // SAFETY: the planes outlive the stream, which is drained before the next launch.
+                    unsafe {
+                        experts.enqueue(0, expert_rows, ExpertInput::Fp8K32(routed[0].buffer.ptr),
+                            Routes { ids: routed[1].buffer.ptr, weights: routed[2].buffer.ptr }, beside.raw, &mut || {})?;
+                    }
+                    bench.launch(0, rows, Step::Prefill)?;
+                    bench.drain()?;
+                    other += usize::from(card.read(bench.output.buffer, 0, alone.len())? != alone);
+                    unsafe { library.cuda_stream_synchronize(beside.raw)?; }
+                }
+                counts.push((expert_rows, other));
+            }
+            println!("{shape:?} {rows} rows: of {REPEATS} repeats beside the routed experts, (expert rows, differing) {counts:?}");
+            if counts.iter().any(|count| count.1 > 0) { failed.push(format!("{shape:?} at {rows} rows: {counts:?} of {REPEATS} repeats differ")); }
+        }
+        unsafe { library.cuda_stream_destroy(bench.stream)?; }
+    }
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
 /// Two decode lanes replay their graphs side by side while prefill units run on a third stream, for `ROUNDS` rounds. Each owner
 /// has its matrices on one scratch. Nothing is drained in between; at the end every output is what it was alone and no counter
 /// is left.
