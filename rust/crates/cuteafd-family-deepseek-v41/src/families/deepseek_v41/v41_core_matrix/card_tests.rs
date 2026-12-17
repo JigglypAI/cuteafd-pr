@@ -91,14 +91,27 @@ impl Bench<'_> {
         unsafe { self.matrix.launch(rows, input, &self.weights, output, self.stream) }
     }
     fn drain(&self) -> Result<()> { unsafe { self.card.library.cuda_stream_synchronize(self.stream) } }
+    /// The bytes of `rows` rows and of those up to a row behind them.
+    fn extent(&self, rows: usize) -> (usize, usize) {
+        let at = rows * self.output_row;
+        (at, at + (self.output.buffer.bytes - at).min(self.output_row))
+    }
+    /// Overwrites what an earlier launch left in the output, or a launch that skips rows would pass for a right one.
+    fn clear(&self, rows: usize) -> Result<()> {
+        let (_, end) = self.extent(rows);
+        self.card.library.copy_h2d(crate::shared::prefix::view(self.output.buffer, 0, end)?, &vec![0xa5; end])
+    }
     /// `rows` rows as one step, which must not write beyond them.
     fn step(&self, rows: usize, step: Step) -> Result<Vec<u8>> {
-        let spare = (self.output.buffer.bytes - rows * self.output_row).min(self.output_row);
-        let at = rows * self.output_row;
-        self.card.library.copy_h2d(crate::shared::prefix::view(self.output.buffer, 0, at + spare)?, &vec![0xa5; at + spare])?;
+        self.clear(rows)?;
         self.launch(0, rows, step)?;
+        self.finish(rows)
+    }
+    /// The output of the step launched after [`Self::clear`].
+    fn finish(&self, rows: usize) -> Result<Vec<u8>> {
         self.drain()?;
-        let out = self.card.read(self.output.buffer, 0, at + spare)?;
+        let (at, end) = self.extent(rows);
+        let out = self.card.read(self.output.buffer, 0, end)?;
         ensure!(out[at..].iter().all(|&byte| byte == 0xa5), "{rows} rows wrote beyond their output");
         self.card.counters_are_zero(&self.shared)?;
         Ok(out[..at].to_vec())
@@ -250,10 +263,10 @@ fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
             let finite = unit.iter().all(|value| value.is_finite());
             let mut beside = 0;
             for _ in 0..repeats {
+                bench.clear(rows)?;
                 for _ in 0..3 { load.launch(0, busy, Step::Prefill)?; }
                 bench.launch(0, rows, Step::Prefill)?;
-                bench.drain()?;
-                beside += usize::from(card.read(bench.output.buffer, 0, first.len())? != first);
+                beside += usize::from(bench.finish(rows)? != first);
                 load.drain()?;
             }
             println!("{shape:?} {rows} rows: worst row {worst:.6} off the decoded one, {other} of {} repeats differ, {beside} of {repeats} under load", repeats - 1);
@@ -316,14 +329,14 @@ fn a_prefill_unit_repeats_beside_the_routed_experts() -> Result<()> {
             for expert_rows in [rows.min(EXPERT_ROWS), EXPERT_ROWS] {
                 let mut other = 0;
                 for _ in 0..REPEATS {
+                    bench.clear(rows)?;
                     // SAFETY: the planes outlive the stream, which is drained before the next launch.
                     unsafe {
                         experts.enqueue(0, expert_rows, ExpertInput::Fp8K32(routed[0].buffer.ptr),
                             Routes { ids: routed[1].buffer.ptr, weights: routed[2].buffer.ptr }, beside.raw, &mut || {})?;
                     }
                     bench.launch(0, rows, Step::Prefill)?;
-                    bench.drain()?;
-                    other += usize::from(card.read(bench.output.buffer, 0, alone.len())? != alone);
+                    other += usize::from(bench.finish(rows)? != alone);
                     unsafe { library.cuda_stream_synchronize(beside.raw)?; }
                 }
                 counts.push((expert_rows, other));

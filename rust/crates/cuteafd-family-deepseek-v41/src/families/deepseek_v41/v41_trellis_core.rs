@@ -1178,17 +1178,23 @@ mod tests {
                 .filter(|&(_, decode)| decode || prefills) {
                 // SAFETY: every buffer holds `widest` rows and outlives the drained stream.
                 let launch = || unsafe { matrix.launch_wo_a(rows, d_input.buffer, d_freq.buffer, &wo_a, d_out.buffer, stream) };
+                // Rows a launch skips must not keep the values of an earlier one: NaN.
+                let stale = [0xc0u8, 0x7f].repeat(rows * 8192);
+                let clear = || library.copy_h2d(crate::shared::prefix::view(d_out.buffer, 0, stale.len())?, &stale);
                 // 1. Eager launch.
                 matrix.begin_step(stream, if decode { Step::Decode } else { Step::Prefill });
+                clear()?;
                 launch()?;
                 unsafe { library.cuda_stream_synchronize(stream)?; }
                 let eager = read(d_out.buffer, rows * 16384)?;
                 ensure!(read(d_input.buffer, input_bytes.len())? == input_bytes, "wo_a changed its input at {rows} rows");
                 zero_counters(rows)?;
                 for repeat in 1..if decode { 1 } else { 40 } {
+                    clear()?;
                     launch()?;
                     unsafe { library.cuda_stream_synchronize(stream)?; }
                     ensure!(read(d_out.buffer, rows * 16384)? == eager, "{rows} rows: repeat {repeat} differs");
+                    zero_counters(rows)?;
                 }
                 if decode {
                     let common = decoded.len().min(eager.len());
