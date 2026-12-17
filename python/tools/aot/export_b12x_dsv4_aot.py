@@ -3734,7 +3734,7 @@ def build_worklist(args, props):
                 **({"v41_programs": v41_names} if v41_names else {}),
                 "measured_not_exported": ["tiled_mcg"],
             }
-            work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16")]
+            work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
             work += [(name, *item) for item in v41_programs(dense_families, arch)]
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
