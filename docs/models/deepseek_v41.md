@@ -198,8 +198,10 @@ checkpoint was scored on the same rows in its 2026-12-14 cards:
 - **2 RTX with the new K5 kernels:** decode KL 0.0208 and top-1 95.21% with 16-bit prefill, 0.0209 and 95.15% with INT8.
   Measured on 2026-12-17 on a test build of v9.0.0-rc2 (dev `4244b62a17`, SparkInfer `acfab445`) with the same engine
   code, same rows, no drafter.
-- **1 RTX + 2 Sparks with the new K5 kernels:** not measured. The last run there, also on 2026-12-17, used a build from
-  before V4.1's own dense kernels: decode KL 0.0155 with 16-bit prefill and 0.0152 with INT8.
+- **1 RTX + 2 Sparks with the new K5 kernels:** only the quick test of the v9.0.0-rc2 card, 2,223 generated rows: KL
+  0.030, top-1 94.4%. The same test gives 0.040 and 93.9% on 2 RTX, so it can't be compared with the numbers above. The
+  last run on these rows, also on 2026-12-17, used a build from before V4.1's own dense kernels: decode KL 0.0155 with
+  16-bit prefill and 0.0152 with INT8.
 - Not measured: more than one request at a time.
 - Without Sparks, the routed experts prefill in INT8, with Sparks at 16 bits (#898).
   [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) runs INT8 on 2, 3 or 6 Sparks too, where it is not always
@@ -235,12 +237,13 @@ Both full EXL3 quants, measured on v9.0.0-rc2 on 2026-12-17, one start each, wit
 | MIN (2.9 bpw) | starting config: `GPU_MEMORY_CAP=31.8GiB`, 8 requests, 64 decode rows | RTX | 31.80 GiB | 31.05 GiB | 0.75 GiB | 12,115,968 tokens, 10.09 GiB |
 | | | Spark 0 | 121.63 GiB | 99.84 GiB | 21.79 GiB | |
 | | | Spark 1 (vision) | 121.63 GiB | 101.42 GiB | 20.21 GiB | |
-| MAX (2.5 bpw) | starting config with `CONCURRENCY=32`, 64 decode rows | RTX 0 | 94.97 GiB | 94.67 GiB | 0.30 GiB | 2,252,800 tokens, 1.20 GiB |
-| | | RTX 1 | 94.97 GiB | 93.26 GiB | 1.71 GiB | same tokens, 0.81 GiB |
+| MAX (2.5 bpw) | starting config: 16 requests, 64 decode rows | RTX 0 | 94.97 GiB | 94.67 GiB | 0.30 GiB | 3,248,128 tokens, 1.66 GiB |
+| | | RTX 1 | 94.97 GiB | 92.53 GiB | 2.43 GiB | same tokens, 1.11 GiB |
 
 - **MIN** ran on an RTX PRO 6000 held to 31.8 GiB, not on a 32 GB card.
-- **MAX** without `CONCURRENCY` serves 16 requests. The plan for that is a pool of 3,248,128 tokens; it is not measured.
-  For 32 requests, plan and measurement are the same.
+- **MAX** with `CONCURRENCY=32` has a pool of 2,252,800 tokens. Plan and measurement are the same for 16 and for 32.
+- **Benchmark cards show a larger pool:** 12,140,544 tokens for min and 3,276,800 for max. They also count the pages
+  that the server sets aside for the private ends of open sequences.
 - **Spark figures** count the whole machine, with its system and other processes. Reclaimable page cache counts as free.
 - **The decode graph reserve** is still the one measured on the FP8 checkpoint: 1,286 MiB on min, 684 and 696 MiB on
   max. With one request at a time, EXL3 graphs peaked at 936 MiB on min, and at 864 and 878 MiB on max (2026-12-16,
