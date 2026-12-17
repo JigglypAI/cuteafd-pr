@@ -376,7 +376,9 @@ def v41_programs(families, arch):
     for name in v41_program_names(families, arch):
         module, function, params = V41_PROGRAMS[name]
         compile_aot = getattr(importlib.import_module(f"b12x.gemm.trellis_linear.{module}"), function)
-        result.append((name, "v41_core", params, partial(compile_aot, **params)))
+        # `max_rows` only tells the package's readers: one decode launch takes at most 128 rows.
+        stated = {**params, "max_rows": 128} if "_decode_" in name else params
+        result.append((name, "v41_core", stated, partial(compile_aot, **params)))
     return result
 
 
