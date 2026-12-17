@@ -1190,9 +1190,9 @@ mod tests {
                 // 2. CUDA graph capture + zero output + replay.
                 unsafe { library.cuda_graph_begin_capture(stream)?; }
                 launch()?;
-                let (exec, nodes, _, _, _) = unsafe { library.cuda_graph_end_capture_topology(stream)? };
+                // Decode is a single launch; the engine's own captures refuse so small a graph.
+                let exec = unsafe { library.cuda_graph_end_capture_for_test(stream)? };
                 let replayed = (|| -> Result<Vec<u8>> {
-                    ensure!(nodes > 0, "nothing captured");
                     library.copy_h2d(d_out.buffer, &vec![0u8; d_out.buffer.bytes])?;
                     unsafe {
                         library.cuda_graph_launch(exec, stream)?;

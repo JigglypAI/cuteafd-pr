@@ -82,7 +82,11 @@ impl<'a> CoreScratch<'a> {
     }
     /// On the current device.
     pub fn new(library: &'a NativeLibrary, matrices: &[Matrix], rows: Rows, tag: Tag) -> Result<Rc<Self>> {
-        let (device, sms) = (Device { library, id: library.cuda_get_device()? }, library.sm_count()?);
+        Self::with_sms(library, matrices, rows, library.sm_count()?, tag)
+    }
+    /// With the launches of a card of `sms` SMs.
+    fn with_sms(library: &'a NativeLibrary, matrices: &[Matrix], rows: Rows, sms: usize, tag: Tag) -> Result<Rc<Self>> {
+        let device = Device { library, id: library.cuda_get_device()? };
         let scratch = DeviceAllocation::aligned_64k(library, v41_routes::scratch_bytes(matrices, rows, sms)?, tag)?;
         let fused_decode_counters_bytes = v41_routes::fused_decode_counter_bytes(matrices, rows);
         let fixed_len = v41_routes::fixed_bytes(matrices, rows, sms);
@@ -371,6 +375,9 @@ impl<'a> CoreMatrix<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod card_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
