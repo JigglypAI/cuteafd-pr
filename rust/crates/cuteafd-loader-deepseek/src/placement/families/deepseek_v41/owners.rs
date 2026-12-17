@@ -602,15 +602,19 @@ impl<'a> NativePrograms<'a> {
                     u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
-            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?;
-            add(&mut out, "target heads", head.repeat(slots));
+            let rows = cuteafd_core::V41_VERIFY_ROWS as u64;
+            let mut heads = self.head(ranks, rank, head_mode, rows)?.repeat(slots);
+            // Only slot 0 runs its head, so the others hold no scratch for an EXL3 one.
+            if head_mode.target() {
+                heads.extend(self.head_scratch(head_mode, rows, VOCAB / ranks as u64)?.repeat(if head_mode == Fp8Head::Exl3 { 1 } else { slots }));
+            }
+            add(&mut out, "target heads", heads);
         }
         Ok(out)
     }
 
-    /// One pass's target head on `rank` at `head_rows` rows, with the GEMV
-    /// scratch of `head_mode`'s resident copy when target logits project
-    /// through it.
+    /// One pass's target head on `rank` at `head_rows` rows, without the [`Self::head_scratch`] its logits need when
+    /// they project through `head_mode`'s resident copy.
     fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
         const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
@@ -635,7 +639,6 @@ impl<'a> NativePrograms<'a> {
             }
             requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
         }
-        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
         Ok(requests)
     }
 
@@ -698,7 +701,9 @@ impl<'a> NativePrograms<'a> {
                         rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
-                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
+                let mut head = self.head(ranks, rank, head_mode, rows)?;
+                if head_mode.target() { head.extend(self.head_scratch(head_mode, rows, VOCAB / ranks as u64)?); }
+                add(&mut out, "target head", head);
             }
         }
         Ok(out)

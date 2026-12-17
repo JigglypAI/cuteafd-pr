@@ -298,7 +298,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Some([crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage::new(devices, capacity as usize)?,
             crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage::new([devices[1], devices[0]], capacity as usize)?])
     } else { None };
-    let mut slot_passes = (0..slots).map(|_| -> Result<_> {
+    let mut slot_passes = (0..slots).map(|slot| -> Result<_> {
         let mut lanes = [BackboneLane::on_storage_on_device(&weights, lane_storage[0].get().clone())?,
             BackboneLane::on_storage_on_device(&weights, lane_storage[1].get().clone())?];
         for (owner, lane) in lanes.iter_mut().enumerate() {
@@ -322,8 +322,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             indices,
             DistributedExecution::on_storage(&producers, &producer_storage)?,
             PlacedEngram::on_storage(&ew, &engram_storage)?,
-            admission::scoped(p, "target heads", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]],
-                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?))?,
+            admission::scoped(p, "target heads", || DistributedTargetHead::for_slot(devices, &hw, [&vocab[0], &vocab[1]],
+                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?, slot))?,
             devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
             Duration::from_secs(120),
         )

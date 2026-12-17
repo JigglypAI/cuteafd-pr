@@ -80,6 +80,17 @@ impl<'a> TargetHeadWeights<'a> {
         capacity: usize,
         budget: usize,
     ) -> Result<TargetHeadWave<'w, 'a>> {
+        self.slot_wave(head, capacity, budget, 0)
+    }
+    /// The head of prefill slot `slot`. Encoder units end before it and only slot 0 runs anything else, so the other
+    /// slots' heads hold no scratch for EXL3 weights (`fp8_scratch`).
+    pub fn slot_wave<'w>(
+        &'w self,
+        head: &'w VocabularyHead<'a>,
+        capacity: usize,
+        budget: usize,
+        slot: usize,
+    ) -> Result<TargetHeadWave<'w, 'a>> {
         ensure!(
             TargetHeadWave::device_bytes(capacity)? <= budget,
             "target head wave exceeds budget"
@@ -87,7 +98,7 @@ impl<'a> TargetHeadWeights<'a> {
         let workspace =
             DeviceAllocation::new(self.library, V41VocabularyProjection::WORKSPACE_BYTES, Tag::workspace("v41/blas/target-head"))?;
         let native = crate::families::deepseek_v41::v41_tensors::fp8_scratch(self.library, head.copy(), capacity,
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::All)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::All, slot == 0)?;
         let projection = if native.is_some() { None } else {
             Some(unsafe { self.library.v41_vocabulary_head(workspace.buffer,
                 crate::shared::target_head::TargetHead::configured().native_mode())? })

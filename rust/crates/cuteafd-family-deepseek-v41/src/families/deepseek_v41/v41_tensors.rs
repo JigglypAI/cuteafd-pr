@@ -438,7 +438,8 @@ enum HeadScratchKind<'a> {
         /// The dSpark drafter's site: a packed head is read through its coarse plane.
         coarse: bool,
     },
-    Trellis(CoreMatrix<'a>),
+    /// None for a head that never runs.
+    Trellis(Option<CoreMatrix<'a>>),
 }
 
 /// GEMV scratch of a head copy at one projection site.
@@ -517,6 +518,7 @@ pub unsafe fn project_vocabulary(library: &NativeLibrary, projection: Option<&cu
             head.apply(library, input.ptr, logits.ptr, true, rows, *coarse, allocation.buffer, stream)
         },
         (HeadCopy::Trellis(weights, _), HeadScratchKind::Trellis(matrix)) => {
+            let matrix = matrix.as_ref().context("only prefill slot 0 runs its EXL3 head; the others hold no scratch for it")?;
             matrix.begin(stream);
             unsafe { matrix.launch(rows, input, weights, logits, stream) }
         }
@@ -555,17 +557,21 @@ fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
 }
 
 /// GEMV scratch for `rows` rows of a head copy, when `site` uses one (see [`copy_site`]). An EXL3 head always decodes,
-/// so a prompt's first token comes from the programs of all the others.
+/// so a prompt's first token comes from the programs of all the others. One that never `runs` gets no memory, and
+/// launching it is an error.
 pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>>,
-    rows: usize, site: Fp8Head) -> Result<Option<HeadScratch<'a>>> {
+    rows: usize, site: Fp8Head, runs: bool) -> Result<Option<HeadScratch<'a>>> {
     if let Some(HeadCopy::Trellis(weights, programs)) = copy {
         let tag = if site == Fp8Head::Draft {
             Tag::drafter_workspace("v41/draft-head-projection")
         } else {
             Tag::workspace("v41/target-head-projection")
         };
-        let shared = CoreScratch::new(library, &[matrix("head", weights)?], Rows::of(rows, true), tag)?;
-        return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(CoreMatrix::new(programs, "head", weights, &shared)?) }));
+        let matrix = runs.then(|| {
+            let shared = CoreScratch::new(library, &[matrix("head", weights)?], Rows::of(rows, true), tag)?;
+            CoreMatrix::new(programs, "head", weights, &shared)
+        }).transpose()?;
+        return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(matrix) }));
     }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };
     let (n, k) = copy.shape();

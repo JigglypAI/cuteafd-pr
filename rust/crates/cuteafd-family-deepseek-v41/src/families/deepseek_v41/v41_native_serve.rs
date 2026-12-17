@@ -737,8 +737,8 @@ fn worker(
     let decode_rows_usize = decode_rows as usize;
     let decode_head = || head_weights.wave(&vocabulary, decode_rows_usize,
         TargetHeadWave::device_bytes(decode_rows_usize)?);
-    let prefill_head = || head_weights.wave(&vocabulary, cuteafd_core::V41_VERIFY_ROWS,
-        TargetHeadWave::device_bytes(cuteafd_core::V41_VERIFY_ROWS)?);
+    let prefill_head = |slot| head_weights.slot_wave(&vocabulary, cuteafd_core::V41_VERIFY_ROWS,
+        TargetHeadWave::device_bytes(cuteafd_core::V41_VERIFY_ROWS)?, slot);
     // A decode lane: every owner private at decode width.
     // Each component under its own ledger scope (the plan == runtime check
     // names the one that differs).
@@ -783,7 +783,7 @@ fn worker(
         gates: admission::scoped(p, "engram gates", || Ok([EngramGate::storage(&lib, reserve, rows)?, EngramGate::storage(&lib, reserve, rows)?]))?,
         taps: admission::scoped(p, "target taps", || TargetTapWave::storage(&lib, reserve, rows))?,
     };
-    let mut slot_passes = (0..slots).map(|_| TargetPass::new(
+    let mut slot_passes = (0..slots).map(|slot| TargetPass::new(
         TargetEmbeddingWave::on_storage(&lib, &table, slot_storage.embedding.clone())?,
         BackboneLane::on_storage(&weights, slot_storage.lane.clone())?,
         IndexLane::on_storage(&index_weights, slot_storage.index.clone())?,
@@ -792,7 +792,7 @@ fn worker(
         EngramDeviceRows::on_storage(slot_storage.upload.clone())?,
         [EngramGate::on_storage(&engram_weights[0], slot_storage.gates[0].clone())?,
          EngramGate::on_storage(&engram_weights[1], slot_storage.gates[1].clone())?],
-        admission::scoped(p, "target heads", prefill_head)?,
+        admission::scoped(p, "target heads", || prefill_head(slot))?,
         TargetTapWave::on_storage(slot_storage.taps.clone())?,
         Duration::from_secs(120),
     )).collect::<Result<Vec<_>>>()?;

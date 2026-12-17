@@ -331,7 +331,9 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                             + CompressorStorage::device_bytes(&sources(rank), reserve as usize, unit as usize)?);
                         slot("index", owners.index.storage_bytes(unit, false)? + IndexSelectionWave::storage_bytes(reserve as usize, unit as usize)?
                             + follower(reserve as usize, unit as usize)?);
-                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]);
+                        // Only slot 0 runs its head.
+                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]
+                            - (slots - 1) * head(rank, ranks, cuteafd_core::V41_VERIFY_ROWS)?);
                     }
                     // The shared halves are priced from headers before they are loaded.
                     report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit, false)?,

@@ -127,6 +127,11 @@ impl<'w, 'a> DistributedTargetHead<'w, 'a> {
     }
     pub fn new(devices: [Device<'a>; 2], weights: &'w TargetHeadWeights<'a>,
         vocabulary: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2]) -> Result<Self> {
+        Self::for_slot(devices, weights, vocabulary, capacity, budgets, 0)
+    }
+    /// The head of prefill slot `slot`, as [`TargetHeadWeights::slot_wave`].
+    pub fn for_slot(devices: [Device<'a>; 2], weights: &'w TargetHeadWeights<'a>,
+        vocabulary: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2], slot: usize) -> Result<Self> {
         let bytes = Self::device_bytes(capacity, vocabulary[0].tokens().end)?;
         ensure!(bytes.iter().zip(budgets).all(|(n, budget)| *n <= budget), "distributed target head exceeds budget");
         let rank_downloads = [
@@ -137,7 +142,7 @@ impl<'w, 'a> DistributedTargetHead<'w, 'a> {
         let sampler_bytes = capacity * 129280 * 4 + TargetSamplingWave::device_bytes(capacity, 129280);
         let vocabulary = DistributedVocabularyWave::new(devices, vocabulary, capacity,
             [budgets[0], budgets[1] - capacity * INPUT_STRIDES.iter().sum::<usize>() - sampler_bytes],
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::All)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::All, slot == 0)?;
         let sampler = HeadSampler {
             assembled: devices[1].own(|| DeviceAllocation::new(devices[1].library, capacity * 129280 * 4, Tag::workspace("v41/target-sampler")))?,
             wave: devices[1].own(|| TargetSamplingWave::new(devices[1].library, capacity, 129280))?,
