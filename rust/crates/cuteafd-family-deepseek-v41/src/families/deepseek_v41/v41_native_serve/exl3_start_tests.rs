@@ -147,7 +147,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
             // Plan and start price the same programs, at 16 bits and with int8 prefill (#898).
             for ((reserve, unit, slots, decode, lanes), policy) in SHAPES.into_iter().flat_map(|shape|
                 [Policy::Exact, Policy::Int8].map(|policy| (shape, policy))) {
-                let request = if policy == Policy::Int8 { Request::Int8 } else { Request::Auto };
+                let request = if policy == Policy::Int8 { Request::Auto } else { Request::Exact };
                 let prefill = Exl3Prefill::from(policy);
                 let _server = server_rows_for_test(decode);
                 let mut verify = |ranks, exact: usize| if let Err(error) = admission::verify_expert_charges(&catalog,

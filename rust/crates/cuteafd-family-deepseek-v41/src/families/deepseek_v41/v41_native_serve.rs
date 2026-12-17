@@ -889,7 +889,8 @@ fn worker(
     let local_workspace = admission::local_workspace(&lib, &catalog, &args, aot_capacity)?;
     if local_workspace > 0 {
         admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 1, capacity,
-            slots, reserve as u64, decode_rows, lanes, args.fitq_prefill, local_workspace)?;
+            slots, reserve as u64, decode_rows, lanes,
+            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, local_workspace)?;
     }
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }

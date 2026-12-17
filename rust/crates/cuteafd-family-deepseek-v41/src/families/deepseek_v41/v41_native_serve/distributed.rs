@@ -390,7 +390,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     } };
     let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
-        slots, prefill_reserve, decode_rows, lanes, args.fitq_prefill, ffn_arenas as u64)?;
+        slots, prefill_reserve, decode_rows, lanes,
+        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
     // by the physical rank count.
     let spark_ranks = expert_world;

@@ -49,10 +49,17 @@ pub fn routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_load
     routed_prefill_for(args, catalog, args.fitq_prefill)
 }
 
+/// `request` as the decode lanes and the Sparks of this launch leave it: what the lanes and the plan are priced with.
+pub fn launch_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Request> {
+    request.for_decode_rows(args.resolved_decode_rows())?.for_v41_sparks(args.peers.len())
+        .with_context(|| catalog.model_name())
+}
+
 fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
     request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.exl3().map(|exl3| exl3.codebook()))?;
-    let request = request.for_decode_rows(args.resolved_decode_rows())?;
+    let request = launch_prefill(args, catalog, request)?;
     if catalog.exl3().is_none() { return catalog.routed_prefill(request, false); }
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.native_lib),
         args.rtx_gpus as usize, request)
@@ -81,8 +88,8 @@ fn routed_prefill_note(resolved: cuteafd_loader_placement::plan::fitq_prefill::P
     use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     match (resolved, unused) {
         (Policy::Int8, _) => ": int8 for the routed experts only, the core and the drafter run in 16 bits",
-        (Policy::Exact, true) => ": the package has int8 programs, which auto leaves unused until their quality is \
-            checked (EXL3_PREFILL=int8 runs them)",
+        (Policy::Exact, true) => ": the package has int8 programs, which auto leaves unused on a launch with Sparks or \
+            with more than 128 decode rows (EXL3_PREFILL=int8 asks for them)",
         (Policy::Exact, false) => "",
     }
 }

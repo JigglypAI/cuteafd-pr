@@ -12,9 +12,10 @@ use std::{fmt, str::FromStr};
 pub const ENV: &str = "CUTEAFD_EXL3_PREFILL";
 pub const KEY: &str = "EXL3_PREFILL";
 
-/// Codebooks whose int8 prefill passed the engine's fidelity check, so `auto` runs it. MUL1's joins them once
-/// its kernels have (#898).
-pub const AUTO_INT8: &[cuteafd_loader_io::Exl3Codebook] = &[cuteafd_loader_io::Exl3Codebook::Fitq];
+/// Codebooks whose int8 prefill passed the engine's fidelity check, so `auto` runs it. MUL1's is DeepSeek V4.1's,
+/// and only without Sparks ([`Request::for_v41_sparks`], #898).
+pub const AUTO_INT8: &[cuteafd_loader_io::Exl3Codebook] =
+    &[cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::Mul1];
 
 /// What a launch asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,10 +72,13 @@ impl Request {
             })),
         }
     }
-    /// Refuses `int8` for DeepSeek V4.1's MUL1 experts on a number of Sparks that has no int8 kernel for every slice
-    /// ([`V41_INT8_SPARKS`]).
-    pub fn check_v41_sparks(self, sparks: usize) -> anyhow::Result<()> {
-        if self != Self::Int8 || V41_INT8_SPARKS.contains(&sparks) { return Ok(()); }
+    /// The request of a DeepSeek V4.1 launch with `sparks` Sparks (0: none). `auto` is int8 without Sparks only: the
+    /// int8 kernel takes 12 to 20 % less time on RTX, but on Sparks from 5 % less to 18 % more, and one mode serves the
+    /// whole launch.
+    /// `int8` is refused on a number of Sparks without an int8 kernel for every slice ([`V41_INT8_SPARKS`]).
+    pub fn for_v41_sparks(self, sparks: usize) -> anyhow::Result<Self> {
+        if self == Self::Auto && sparks > 0 { return Ok(Self::Exact); }
+        if self != Self::Int8 || sparks == 0 || V41_INT8_SPARKS.contains(&sparks) { return Ok(self); }
         Err(no_int8(&format!("DeepSeek V4.1 has them for 2, 3 or 6 Sparks, not for {sparks} (the compact expert \
             slices of 4, 5, 7 and 8 Sparks have no int8 kernel)")))
     }
@@ -226,8 +230,7 @@ mod tests {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
         assert_eq!(Request::default(), Request::Auto);
         for (codebook, ships_a8, auto) in [(Some(Fitq), true, Policy::Int8), (Some(Fitq), false, Policy::Exact),
-            // MUL1 waits for the fidelity check of its kernels (#898).
-            (Some(Mul1), true, Policy::Exact), (Some(Mul1), false, Policy::Exact),
+            (Some(Mul1), true, Policy::Int8), (Some(Mul1), false, Policy::Exact),
             (Some(Mcg), true, Policy::Exact), (Some(Mcg), false, Policy::Exact), (None, false, Policy::Exact)] {
             assert_eq!(Request::Auto.routed_for(codebook, ships_a8).unwrap(), auto, "{codebook:?} {ships_a8}");
             assert_eq!(Request::Exact.routed_for(codebook, ships_a8).unwrap(), Policy::Exact, "{codebook:?}");
@@ -289,11 +292,12 @@ mod tests {
     }
 
     #[test]
-    fn v41_int8_names_the_spark_counts_that_have_it() {
-        for sparks in 1..=8 {
-            for request in [Request::Auto, Request::Exact] { request.check_v41_sparks(sparks).unwrap(); }
-            let asked = Request::Int8.check_v41_sparks(sparks);
-            if [2, 3, 6].contains(&sparks) { asked.unwrap(); continue; }
+    fn v41_auto_is_int8_without_sparks_and_int8_names_the_spark_counts_that_have_it() {
+        for sparks in 0..=8 {
+            assert_eq!(Request::Auto.for_v41_sparks(sparks).unwrap(), if sparks == 0 { Request::Auto } else { Request::Exact });
+            assert_eq!(Request::Exact.for_v41_sparks(sparks).unwrap(), Request::Exact);
+            let asked = Request::Int8.for_v41_sparks(sparks);
+            if [0, 2, 3, 6].contains(&sparks) { assert_eq!(asked.unwrap(), Request::Int8); continue; }
             let error = asked.unwrap_err().to_string();
             assert!(error.starts_with("EXL3_PREFILL=int8 needs int8 prefill programs, and DeepSeek V4.1 has them for 2, 3 or 6 Sparks")
                 && error.contains(&format!("not for {sparks} (the compact expert slices of 4, 5, 7 and 8 Sparks have no int8 kernel)")), "{error}");

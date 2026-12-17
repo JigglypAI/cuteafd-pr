@@ -125,8 +125,8 @@ fn local_lane_prices_the_installed_package_and_refuses_a_missing_one() -> Result
     Ok(())
 }
 
-/// `EXL3_PREFILL` on V4.1's routed experts (#898): `auto` stays exact even beside int8 programs until their quality
-/// is checked, `int8` runs them or is refused, and the lanes price and bind what was resolved.
+/// `EXL3_PREFILL` on V4.1's routed experts (#898): `auto` runs the int8 programs of a package that has them, on a
+/// launch without Sparks only, `int8` runs them or is refused, and the lanes price and bind what was resolved.
 #[test]
 fn routed_prefill_follows_the_request_and_the_installed_package() -> Result<()> {
     use crate::shared::experts::exl3::execution::Exl3Prefill::{A16, A8};
@@ -134,23 +134,29 @@ fn routed_prefill_follows_the_request_and_the_installed_package() -> Result<()> 
     use clap::Parser;
     let (catalog, root) = (catalog(), tempfile::tempdir()?);
     let library = root.path().join("libcuteafd_native.so");
-    let resolve = |cards: usize, request: Option<&str>| -> Result<Policy> {
+    let resolve = |cards: usize, request: Option<&str>, sparks: usize| -> Result<Policy> {
         let cards = cards.to_string();
         let mut arguments = vec!["cuteafd", "serve-native", "--snapshot", "/checkpoint", "--native-lib", library.to_str().unwrap(),
             "--rtx-gpus", &cards];
         if let Some(request) = request { arguments.extend(["--exl3-prefill", request]); }
+        let peers = (1..=sparks).map(|spark| format!("10.55.0.{spark}:19441")).collect::<Vec<_>>().join(",");
+        if sparks > 0 { arguments.extend(["--peers", &peers]); }
         let crate::cli::Commands::ServeNative(args) = crate::cli::Cli::try_parse_from(arguments)?.command else { unreachable!() };
         super::routed_prefill(&args, &catalog)
     };
     for cards in [1, 2] {
         let package = exl3_package(root.path(), &catalog, cards)?;
         write_package(&package, [25, 3], 384, 6, 2304 / cards as u32)?;
-        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request)?, Policy::Exact); }
-        let error = format!("{:#}", resolve(cards, Some("int8")).unwrap_err());
+        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request, 0)?, Policy::Exact); }
+        let error = format!("{:#}", resolve(cards, Some("int8"), 0).unwrap_err());
         assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs") && error.contains("MUL1"), "{error}");
         write_a8_siblings(&package)?;
-        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request)?, Policy::Exact); }
-        assert_eq!(resolve(cards, Some("int8"))?, Policy::Int8);
+        for request in [None, Some("auto"), Some("int8")] { assert_eq!(resolve(cards, request, 0)?, Policy::Int8); }
+        assert_eq!(resolve(cards, Some("exact"), 0)?, Policy::Exact);
+        for request in [None, Some("auto"), Some("exact")] { assert_eq!(resolve(cards, request, 2)?, Policy::Exact); }
+        assert_eq!(resolve(cards, Some("int8"), 2)?, Policy::Int8);
+        let error = format!("{:#}", resolve(cards, Some("int8"), 4).unwrap_err());
+        assert!(error.contains("for 2, 3 or 6 Sparks, not for 4"), "{error}");
     }
     let package = exl3_package(root.path(), &catalog, 1)?;
     let bytes = |rows, prefill| LocalExpertWave::exl3_device_bytes(&package, rows, prefill);

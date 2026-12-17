@@ -912,7 +912,8 @@ mod tests {
         let (plain, int8) = (row(1152, false, false), row(1152, false, true));
         let exact = owner(&plain, Request::Auto, prefill)?;
         assert_eq!(exact.1, Policy::Exact);
-        for request in [Request::Auto, Request::Exact] { assert_eq!(owner(&int8, request, prefill)?, exact, "{request}"); }
+        // `auto` on a launch with Sparks.
+        assert_eq!(owner(&int8, Request::Auto.for_v41_sparks(2)?, prefill)?, exact);
         let asked = owner(&int8, Request::Int8, prefill)?;
         assert_eq!(asked.1, Policy::Int8);
         // The scratch is shared at the widest program: half of it here.

@@ -195,10 +195,30 @@ checkpoint was scored on the same rows in its 2026-12-14 cards:
 
 - Both quants pass. Their limits are those for less than 3 bits per weight.
 - MIN ran with every expert layer on the Sparks (`RTX_EXPERT_LAYERS=0`).
-- Not measured: INT8 prefill, more than one request at a time, and the new K5 kernels.
-- Prefill runs at 16 bits. [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) runs the routed experts' prefill in
-  INT8 on the RTX cards and on 2, 3 or 6 Sparks (#898). It is refused with 4, 5, 7 or 8 Sparks. It is faster on RTX, but
-  not on every Spark layout. The dense core and the drafter always run at 16 bits.
+- Not measured: more than one request at a time, and the new K5 kernels.
+- Without Sparks, the routed experts prefill in INT8, with Sparks at 16 bits (#898).
+  [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) runs INT8 on 2, 3 or 6 Sparks too, where it is not always
+  faster. It is refused with 4, 5, 7 or 8 Sparks. `EXL3_PREFILL=exact` keeps 16 bits everywhere. The dense core and the
+  drafter always run at 16 bits.
+
+INT8 prefill against 16 bits, compared window by window on one build, same rows, no drafter, one start per arm,
+2026-12-17. Positive means INT8 is worse. The limit is 0.005 for KL and its upper 95% bound, and 0.5 points for top-1:
+
+| Checkpoint | Layout | KL, decode / prefill | Upper 95% bound | Top-1 loss, decode / prefill |
+| --- | --- | --- | --- | --- |
+| MIN | 1 RTX + 2 Sparks, every expert on the Sparks | -0.0003 / -0.0002 | 0.0000 / 0.0004 | -0.12 / +0.22 points |
+| MAX | 2 RTX | -0.0002 / +0.0002 | 0.0001 / 0.0007 | -0.02 / -0.01 points |
+
+On 2 RTX, INT8 prefill is about 4% faster (same build, drafter on, a fixed pool of 1.5 million tokens, one start per mode,
+2026-12-17). Both modes need the same memory. Other CPU jobs ran on the machine in both starts, and the cards drew about
+400 W:
+
+| Prompts, one at a time | 16 bits, tokens/s | INT8, tokens/s |
+| --- | ---: | ---: |
+| 20 of 7,771 to 9,854 tokens | 7,867 | 8,169 |
+| 5 of about 33,500 tokens | 7,553 | 7,846 |
+
+Not checked with INT8: 3 and 6 Sparks, expert layers on the RTX of a layout with Sparks, and the drafter.
 
 ## EXL3 memory
 

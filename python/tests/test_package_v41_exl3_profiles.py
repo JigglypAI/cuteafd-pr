@@ -2626,6 +2626,12 @@ class PackageProfileTests(unittest.TestCase):
                      ('v41_dspark', 'mul1', (3, 4), False, 2304, 256), ('glmf', 'mul1', (4, 6), False, 2048, 256),
                      ('qwen4moe', 'fitq', (25, 3), False, 512, 256)):
             self.assertFalse(package.mul1_a8_export(*case), case)
+        # EXL3_PREFILL=auto runs int8 for every MUL1 package that has siblings (AUTO_INT8 in fitq_prefill.rs). Another
+        # geometry needs its own fidelity check first, and AUTO_INT8 a way to leave it out until then.
+        tiers = [(low, high) for low in (package.MUL1_K2P5, 2, 3, 4, 5, 6) for high in (3, 4, 5, 6)]
+        widths = {spec[1] // ranks for spec in package.GEOMETRIES.values() for ranks in range(1, 9)} | {384, 768, 1152, 2304}
+        self.assertEqual({geometry for geometry in package.GEOMETRIES for bits in tiers for width in widths
+                          if package.mul1_a8_export(geometry, 'mul1', bits, False, width, 4096)}, {'v41'})
 
     def test_v41_dspark_mul1_k34_is_coordinator_only_with_rtx_ws_prefill(self):
         self.assertEqual(package.GEOMETRIES['v41_dspark'], (5120, 2304, 128, 3))

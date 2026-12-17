@@ -258,9 +258,9 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let width: u32 = (*recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?).try_into()?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     let codebook = exl3.codebook();
-    if family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
-        requested.check_v41_sparks(working.spark_ranks).with_context(|| catalog.model_name().to_string())?;
-    }
+    let requested = if family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
+        requested.for_v41_sparks(working.spark_ranks).with_context(|| catalog.model_name().to_string())?
+    } else { requested };
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
