@@ -1022,8 +1022,7 @@ def test_ergo_gate_cards_match_the_matrix_rows():
     assert set(rows) == {ERGO_MXFP4, ERGO_MC}
     cards = {(ERGO_MXFP4, "1rtx"): ("ergo-mxfp4-min", "ergo-mxfp4-min"),
              (ERGO_MXFP4, "2rtx"): ("ergo-mxfp4-max", "ergo-mxfp4-max"),
-             # 1rtx keeps the pre-v9 published K8 card until v9 rc1 runs the K6 gate card.
-             (ERGO_MC, "1rtx"): ("ergo-mc-k6-compact-min", "ergo-mc-k8-compact-min"),
+             (ERGO_MC, "1rtx"): ("ergo-mc-k6-compact-min", "ergo-mc-k6-compact-min"),
              (ERGO_MC, "2rtx"): ("ergo-mc-k6-compact-max", "ergo-mc-k6-compact-max")}
     for (checkpoint, column), (gate_name, published_suffix) in cards.items():
         cell = rows[checkpoint][column]
@@ -1039,16 +1038,16 @@ def test_ergo_gate_cards_match_the_matrix_rows():
 def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     row, = [row for row in published["cells"] if (row["family"], row["checkpoint"]) == ("ernie55_flash", ERNIE_MC)]
-    # TJ 2026-12-13 (#719): ERNIE max mc_views study retires for v9; main K8 cards stay current
-    # and the archived v8 view reports stay on disk under benchmarks/ernie55_flash/.
+    # TJ 2026-12-13 (#719) / #855 / #869: ERNIE max mc_views study retires for v9; main K6 cards
+    # are current and the archived v8 view reports stay on disk under benchmarks/ernie55_flash/.
     assert not [study for study in published["mc_views"] if study["checkpoint"] == ERNIE_MC]
     layouts = {"1rtx": ("min", 1, 2), "2rtx": ("max", 2, 0)}
     archived_views = {
         "original": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max",
-        "k6-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max",
+        "k8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max",
         "fp8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max",
     }
-    reports = {(column, "k8-compact"): row[column]["report"] for column in layouts}
+    reports = {(column, "k6-compact"): row[column]["report"] for column in layouts}
     reports.update({("2rtx", view): directory for view, directory in archived_views.items()})
     for (column, view), directory in reports.items():
         assert row[column]["status"] == "current"
@@ -1180,7 +1179,7 @@ def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
     v41_row, = [row for row in published["cells"]
                 if (row["family"], row["checkpoint"]) == ("deepseek_v41", V41_FLASH_1214)]
     assert v41_row["checkpoint"] == V41_FLASH_1214
-    assert v41_row["1rtx"]["status"] == v41_row["2rtx"]["status"] == "pending"
+    assert v41_row["1rtx"]["status"] == v41_row["2rtx"]["status"] == "current"
     gate = json.loads((ROOT / GATE_KIT).read_text())
     gate_entry = next(entry for entry in gate["entries"] if entry["name"] == f"v41-flash-1214-{profile}")
     assert gate_entry["config"] == f"examples/configs/{name}"
@@ -1658,11 +1657,11 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     lfm3_row, = [row for row in matrix["cells"] if row["family"] == "lfm3"]
     assert lfm3_row["checkpoint"] == LFM3_NVFP4
-    assert lfm3_row["1rtx"]["status"] == "pending" and lfm3_row["2rtx"]["status"] == "na"
+    assert lfm3_row["1rtx"]["status"] == "current" and lfm3_row["2rtx"]["status"] == "na"
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8 current) + #719/#855 (MUL1-K4, FITQp-K4, FITQp-K3 pending K6 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
+    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4, FITQp-K3 current K6 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
     assert [row["checkpoint"] for row in rows] == [
@@ -1672,13 +1671,18 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
         assert rows[0][column]["status"] == "current"
         assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
     for row in rows[1:]:
-        assert row["1rtx"]["status"] == row["2rtx"]["status"] == "pending"
+        assert row["1rtx"]["status"] == row["2rtx"]["status"] == "current"
     study, = [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
     assert study["checkpoint"] == QWEN4_MOE_MUL1_K4 and study["column"] == "1rtx"
-    assert study["views"] == {"k8-compact": None, "original": None, "k6-compact": None, "fp8-compact": None}
+    assert study["views"] == {
+        "k8-compact": None,
+        "original": None,
+        "k6-compact": rows[1]["1rtx"]["report"],
+        "fp8-compact": None,
+    }
     assert [(entry["family"], entry["checkpoint"], entry["spark_ranks"], entry["1rtx_spark"]["status"])
             for entry in matrix["rtx_vs_spark"]] == [
-        ("qwen4_moe", cp, 1, "pending")
+        ("qwen4_moe", cp, 1, "current")
         for cp in (QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQP_K4, QWEN4_MOE_FITQP_K3)
     ]
     readme = (EXAMPLES / "README.md").read_text()
@@ -2146,10 +2150,10 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     row, = [row for row in published["cells"] if row["checkpoint"] == model]
     assert row["family"] == "kimi_k3"
-    # #2675: v7 main cards are K8 compact on both columns.
+    # #855/#869: v9 main cards are K6 compact on both columns.
     assert row["1rtx"]["status"] == row["2rtx"]["status"] == "current"
-    assert row["1rtx"]["report"].endswith("-kimi-k31-mc-k8-compact-min")
-    assert row["2rtx"]["report"].endswith("-kimi-k31-mc-k8-compact-max")
+    assert row["1rtx"]["report"].endswith("-kimi-k31-mc-k6-compact-min")
+    assert row["2rtx"]["report"].endswith("-kimi-k31-mc-k6-compact-max")
     # TJ 2026-11-28: the Kimi K3.1 comparison study is retired; its last cards stay pinned.
     assert not [entry for entry in published["mc_views"] if entry["checkpoint"] == model]
     v7_compact = json.loads((ROOT / V7_COMPACT).read_text())
@@ -2177,15 +2181,18 @@ def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]
     mia_min, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MIN]
-    assert mia_min["1rtx"]["status"] == "pending" and "31.8GiB" in mia_min["1rtx"]["reason"]
+    assert mia_min["1rtx"]["status"] == "current" and mia_min["1rtx"]["report"].endswith("-v41-flash-1214-exl3-min")
     assert mia_min["2rtx"]["status"] == "na"
     mia_max, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MAX]
     assert mia_max["1rtx"]["status"] == "na"
-    assert mia_max["2rtx"]["status"] == "pending" and "2.53 bpw" in mia_max["2rtx"]["reason"]
+    assert mia_max["2rtx"]["status"] == "current" and mia_max["2rtx"]["report"].endswith("-v41-flash-1214-exl3-max")
     kimi_exlr8, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_EXLR8_K1P5]
-    assert kimi_exlr8["1rtx"]["status"] == "na" and kimi_exlr8["2rtx"]["status"] == "pending"
+    assert kimi_exlr8["1rtx"]["status"] == "na" and kimi_exlr8["2rtx"]["status"] == "current"
+    assert kimi_exlr8["2rtx"]["report"].endswith("-kimi-k31-exlr8-k1p5-max")
     kimi_mc_k1p5, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_MC_K1P5]
-    assert kimi_mc_k1p5["1rtx"]["status"] == kimi_mc_k1p5["2rtx"]["status"] == "pending"
+    assert kimi_mc_k1p5["1rtx"]["status"] == kimi_mc_k1p5["2rtx"]["status"] == "current"
+    assert kimi_mc_k1p5["1rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-min")
+    assert kimi_mc_k1p5["2rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-max")
     assert [(s["family"], s["checkpoint"], s.get("column", "2rtx")) for s in published["mc_views"]] == [
         ("ergo", ERGO_MC, "2rtx"),
         ("qwen4_moe", QWEN4_MOE_MUL1_K4, "1rtx"),

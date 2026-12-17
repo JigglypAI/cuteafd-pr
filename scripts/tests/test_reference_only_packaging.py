@@ -48,6 +48,8 @@ def published_cards():
     for card, texts in cells.items():
         report = json.loads((ROOT / card / 'report.json').read_text())
         check, = [c for c in report['baseline']['quality']['checks'] if c['id'] == 'fidelity']
+        if check['status'] in ('unsupported', 'skipped'):
+            continue
         if check['status'] == 'fail' or card not in archived:  # archived images stay as published
             texts = texts + [(ROOT / card / name).read_text() for name in ('card.svg', 'report.svg')]
         yield card, check, texts
