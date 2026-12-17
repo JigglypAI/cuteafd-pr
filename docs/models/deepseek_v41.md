@@ -195,7 +195,12 @@ checkpoint was scored on the same rows in its 2026-12-14 cards:
 
 - Both quants pass. Their limits are those for less than 3 bits per weight.
 - MIN ran with every expert layer on the Sparks (`RTX_EXPERT_LAYERS=0`).
-- Not measured: more than one request at a time, and the new K5 kernels.
+- **2 RTX with the new K5 kernels:** decode KL 0.0208 and top-1 95.21% with 16-bit prefill, 0.0209 and 95.15% with INT8.
+  Measured on 2026-12-17 on a test build of v9.0.0-rc2 (dev `4244b62a17`, SparkInfer `acfab445`) with the same engine
+  code, same rows, no drafter.
+- **1 RTX + 2 Sparks with the new K5 kernels:** not measured. The last run there, also on 2026-12-17, used a build from
+  before V4.1's own dense kernels: decode KL 0.0155 with 16-bit prefill and 0.0152 with INT8.
+- Not measured: more than one request at a time.
 - Without Sparks, the routed experts prefill in INT8, with Sparks at 16 bits (#898).
   [`EXL3_PREFILL=int8`](../options.md#fitq-int8-prefill) runs INT8 on 2, 3 or 6 Sparks too, where it is not always
   faster. It is refused with 4, 5, 7 or 8 Sparks. `EXL3_PREFILL=exact` keeps 16 bits everywhere. The dense core and the
@@ -222,30 +227,32 @@ Not checked with INT8: 3 and 6 Sparks, expert layers on the RTX of a layout with
 
 ## EXL3 memory
 
-Plans for the two full EXL3 quants, with vision and the dSpark drafter on. Both have started on this
-hardware and answered one request at a time; RTX memory was within 0.3 GiB of the plan of each start.
+Both full EXL3 quants, measured on v9.0.0-rc2 on 2026-12-17, one start each, with vision and the dSpark drafter on.
+"In use" is the whole device after the first request, KV pool included:
 
-| Config | Device | Capacity | Used without the KV pool | Free | KV pool |
-| --- | --- | ---: | ---: | ---: | ---: |
-| MIN (2.9 bpw), 32 GB card | RTX | 31.80 GiB | 23.32 GiB | 8.48 GiB | 10,065,920 tokens |
-| | Spark 0 (vision) | 115.50 GiB | 99.90 GiB | 15.60 GiB | |
-| | Spark 1 | 115.50 GiB | 97.17 GiB | 18.33 GiB | |
-| MAX (2.5 bpw) | RTX 0 | 94.97 GiB | 93.76 GiB | 1.21 GiB | 2,031,104 tokens |
-| | RTX 1 | 94.97 GiB | 92.65 GiB | 2.32 GiB | |
+| Config | Settings | Device | Capacity | In use | Free | KV pool |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| MIN (2.9 bpw) | starting config: `GPU_MEMORY_CAP=31.8GiB`, 8 requests, 64 decode rows | RTX | 31.80 GiB | 31.05 GiB | 0.75 GiB | 12,115,968 tokens, 10.09 GiB |
+| | | Spark 0 | 121.63 GiB | 99.84 GiB | 21.79 GiB | |
+| | | Spark 1 (vision) | 121.63 GiB | 101.42 GiB | 20.21 GiB | |
+| MAX (2.5 bpw) | starting config with `CONCURRENCY=32`, 64 decode rows | RTX 0 | 94.97 GiB | 94.67 GiB | 0.30 GiB | 2,252,800 tokens, 1.20 GiB |
+| | | RTX 1 | 94.97 GiB | 93.26 GiB | 1.71 GiB | same tokens, 0.81 GiB |
 
-- **RTX figures** use the workspaces of the RTX export. The decode graph reserve is still the one
-  measured on the FP8 checkpoint: 1,286 MiB on min, 684 and 696 MiB on max. With one request at a
-  time, EXL3 graphs peaked at 936 MiB on min, and at 864 and 878 MiB on max (32K context, larger
-  reserve). On max, the shapes that don't fit run without a graph; decode speed was about the same.
-  Parallel requests are not measured yet.
+- **MIN** ran on an RTX PRO 6000 held to 31.8 GiB, not on a 32 GB card.
+- **MAX** without `CONCURRENCY` serves 16 requests. The plan for that is a pool of 3,248,128 tokens; it is not measured.
+  For 32 requests, plan and measurement are the same.
+- **Spark figures** count the whole machine, with its system and other processes. Reclaimable page cache counts as free.
+- **The decode graph reserve** is still the one measured on the FP8 checkpoint: 1,286 MiB on min, 684 and 696 MiB on
+  max. With one request at a time, EXL3 graphs peaked at 936 MiB on min, and at 864 and 878 MiB on max (2026-12-16,
+  32K context, larger reserve). On max, the shapes that don't fit run without a graph; decode speed was about the same.
+  Graph memory with parallel requests is not measured.
 - **The EXL3 kernels of the dense matrices** are tuned for the 188 SMs of the RTX PRO 6000. A 5090 with its 170 SMs
   runs the same programs by the same rule; nobody has tuned them for it.
-- **Spark figures** use the kernel buffers of the measured Spark export and 115.5 GiB of memory,
-  about what a freshly booted Spark has available.
-- **max sets `PREFILL_BATCH_TOKENS=2048`** because 2,752 rows are 0.35 GiB short with the drafter on.
-  min keeps the planner's default.
+- **max sets `PREFILL_BATCH_TOKENS=2048`** to leave more room for the KV pool. With 2,752 rows the plan has 1,839,104
+  tokens instead of 3,248,128. min keeps the planner's default.
 - **min with `SPECULATOR=off`** has room to spare, so the planner moves two expert layers onto the RTX
-  (pool 3,768,832 tokens). `RTX_EXPERT_LAYERS=0` keeps every layer on the Sparks (pool 19,593,216).
+  (pool 3,768,832 tokens). `RTX_EXPERT_LAYERS=0` keeps every layer on the Sparks (pool 19,593,216). Both pools are
+  plans of 2026-12-16, before rc2.
   With the drafter on, all layers are on the Sparks anyway.
 
 ## Known limits
