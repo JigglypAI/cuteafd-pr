@@ -106,8 +106,10 @@ by name.
   dense or shared gate and up) rotate them once in the K6 chain, in either format, and in format 2 also in
   INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not share.
 - Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
-  launch also writes their mix (`trellis_input_k4096_r4096_mix_bf16`). These experts then read the BF16 rows
-  directly. Experts on a Spark and in INT8 prefill read the rows rounded to FP8 first, so the same expert gets slightly different input depending on where and in which phase it runs.
+  launch also writes their mix in decode and exact prefill (`trellis_input_k4096_r4096_mix_bf16`). These experts
+  then read the BF16 rows directly. Experts on a Spark, in INT8 prefill or beside the `original` core read the
+  rows rounded to FP8 first, so the same expert gets slightly different input depending on the core view, where
+  it runs and in which phase.
   Within decode, the input of a row never depends on the number of rows or on graph capture.
 
 Nothing here has an option. Each launch logs one line, `GLM Flash trellis input rotations`, with the widths
@@ -117,7 +119,7 @@ whether a rotation is shared, and how many layers take their mix from the shared
 ## FITQp K4 fidelity
 
 `GLM-5.3-Flash-FITQp-K4-MC` against the BF16 source, Standard-v2 generated rows (7,500 for decode, 7,604 for prefill),
-no drafter, 2026-12-16. FITQ 1.0 ran on the same build:
+no drafter, 2026-12-16. FITQ 1.0 ran on the same build. The last row is from a later build (see below):
 
 | Layout | Core | `EXL3_PREFILL` | KL, decode / prefill | Top-1, decode / prefill | FITQ 1.0 KL, decode / prefill |
 | --- | --- | --- | --- | --- | --- |
@@ -126,13 +128,16 @@ no drafter, 2026-12-16. FITQ 1.0 ran on the same build:
 | 2 RTX | `k8-compact` | `exact` | 0.0265 / 0.0297 | 95.1% / 94.9% | 0.0281 / 0.0294 |
 | 2 RTX | `k8-compact` | `int8` | 0.0286 / 0.0310 | 95.3% / 94.6% | 0.0289 / 0.0296 |
 | 1 RTX + 4 Sparks | `k6-compact` | `exact` | 0.0282 / 0.0297 | 94.9% / 94.9% | not measured |
+| 1 RTX + 2 Sparks | `k6-compact` | `int8` | 0.0280 / 0.0311 | 95.3% / 94.7% | not measured |
 
-- All five are within the limits for the size (KL 0.05, top-1 93%).
+- The 1 RTX + 2 Sparks row ran on 2026-12-17 on commit `1dc2bbae75` (SparkInfer `38b3fae6`), which shares the input
+  rotations (#872). The other rows are from before #872. Exact prefill was not measured in this layout.
+- All six are within the limits for the size (KL 0.05, top-1 93%).
 - The quality is the same as FITQ 1.0's. With exact prefill the average KL is 2.3% lower on both cores, but the 97.5%
   intervals include zero (K6 −7.3% to +3.6%, K8 −6.5% to +2.5%), so no difference is shown.
-- INT8 prefill passes its limit of 0.005 against exact prefill on both cores. The largest KL increase is 0.0022 (upper
+- On 2 RTX, INT8 prefill passes its limit of 0.005 against exact prefill on both cores. The largest KL increase is 0.0022 (upper
   95% 0.0033), for decode with `k8-compact`.
-- Not measured: the `original` core, the 1 RTX + 2 Sparks layout of the minimum config, and INT8 prefill with Sparks.
+- Not measured: the `original` core, which the minimum config runs on 1 RTX + 2 Sparks, and `k8-compact` with Sparks.
 
 ## Engineering summary
 
