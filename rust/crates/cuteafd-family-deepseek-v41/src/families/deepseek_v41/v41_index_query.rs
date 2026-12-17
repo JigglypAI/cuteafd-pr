@@ -6,11 +6,12 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Compressor, V41Fp8Plan};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
@@ -22,6 +23,8 @@ use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 thread_local! {
     pub(super) static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+const WQ_B: &str = "attn.indexer.wq_b";
 
 enum IndexQueryWeightsBackend<'a> {
     Fp8 {
@@ -155,14 +158,14 @@ impl<'a> IndexQueryWeights<'a> {
             backend: IndexQueryWeightsBackend::Fp8 { scales },
         })
     }
-    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
+    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> { self.storage_bytes(capacity, true) }
+    /// Storage for units of up to `capacity` rows, or with `decode` for decode steps.
+    pub fn storage_bytes(&self, capacity: u32, decode: bool) -> Result<usize> {
         match &self.backend {
             IndexQueryWeightsBackend::Fp8 { .. } => IndexQueryWave::device_bytes(self.library, capacity),
-            IndexQueryWeightsBackend::Trellis { programs, wq_b } => {
+            IndexQueryWeightsBackend::Trellis { wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = v41_trellis_core::scratch_bytes_for_weights(
-                    device, programs, wq_b, capacity as usize, TrellisDType::Bf16,
-                )?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(capacity as usize, decode)))?;
                 Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
@@ -174,9 +177,9 @@ impl<'a> IndexQueryWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "index query wave exceeds budget"
         );
-        self.on_storage(self.storage(capacity, capacity, &[self.library.cuda_get_device()?])?)
+        self.on_storage(self.storage(capacity, capacity, &[self.library.cuda_get_device()?], true)?)
     }
-    pub fn storage(&self, rows: u32, unit: u32, readers: &[i32]) -> Result<Rc<IndexQueryStorage<'a>>> {
+    pub fn storage(&self, rows: u32, unit: u32, readers: &[i32], decode: bool) -> Result<Rc<IndexQueryStorage<'a>>> {
         ensure!(unit > 0 && unit <= rows, "index query unit outside reserve");
         let stream = LoadStream { library: self.library, raw: self.library.cuda_stream_create()? };
         let workspace = DeviceAllocation::new(self.library, V41Compressor::WORKSPACE_BYTES, Tag::workspace("v41/index-query"))?;
@@ -196,12 +199,8 @@ impl<'a> IndexQueryWeights<'a> {
                 IndexQueryStorageBackend::Fp8 { fp8, scratch, alpha }
             }
             IndexQueryWeightsBackend::Trellis { programs, wq_b } => {
-                let device = Device { library: self.library, id: self.library.cuda_get_device()? };
-                let proj = v41_trellis_core::load_projection(device, programs, wq_b, unit as usize, TrellisDType::Bf16)?;
-                let scratch = v41_trellis_core::allocate_packed_scratch(
-                    device, &proj, unit as usize, Tag::workspace("v41/index-query"),
-                )?;
-                IndexQueryStorageBackend::Trellis { proj, scratch }
+                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(unit as usize, decode), Tag::workspace("v41/index-query"))?;
+                IndexQueryStorageBackend::Trellis(CoreMatrix::new(programs, WQ_B, wq_b, &shared)?)
             }
         };
         let storage = IndexQueryStorage {
@@ -225,7 +224,7 @@ impl<'a> IndexQueryWeights<'a> {
             matches!(
                 (&storage.backend, &self.backend),
                 (IndexQueryStorageBackend::Fp8 { .. }, IndexQueryWeightsBackend::Fp8 { .. })
-                    | (IndexQueryStorageBackend::Trellis { .. }, IndexQueryWeightsBackend::Trellis { .. })
+                    | (IndexQueryStorageBackend::Trellis(_), IndexQueryWeightsBackend::Trellis { .. })
             ),
             "index query storage backend differs from weights"
         );
@@ -253,10 +252,7 @@ enum IndexQueryStorageBackend<'a> {
         scratch: DeviceAllocation<'a>,
         alpha: DeviceAllocation<'a>,
     },
-    Trellis {
-        proj: Projection<'a>,
-        scratch: ProjectionScratch<'a>,
-    },
+    Trellis(CoreMatrix<'a>),
 }
 
 pub struct IndexQueryStorage<'a> {
@@ -452,17 +448,11 @@ impl IndexQueryWave<'_, '_> {
                     )?;
                 }
                 (
-                    IndexQueryStorageBackend::Trellis { proj, scratch },
+                    IndexQueryStorageBackend::Trellis(matrix),
                     IndexQueryWeightsBackend::Trellis { wq_b, .. },
                 ) => {
-                    proj.local(
-                        rows as usize,
-                        self.storage.qr.buffer,
-                        wq_b,
-                        scratch,
-                        self.storage.projected.buffer,
-                        self.storage.stream.raw,
-                    )?;
+                    matrix.begin(self.storage.stream.raw);
+                    matrix.launch(rows as usize, self.storage.qr.buffer, wq_b, self.storage.projected.buffer, self.storage.stream.raw)?;
                 }
                 _ => anyhow::bail!("index query storage and weight backends differ"),
             }

@@ -39,30 +39,6 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
         let [left, right] = [split, 129280 - split].map(scratch);
         Ok([left?, right?])
     }
-    pub fn head_scratch_bytes_for(
-        library: &NativeLibrary,
-        shards: [&VocabularyShard<'_>; 2],
-        rows: usize,
-    ) -> Result<[usize; 2]> {
-        if let (Some((w0, p0)), Some((w1, p1))) = (shards[0].trellis(), shards[1].trellis()) {
-            let b0 = crate::families::deepseek_v41::v41_trellis_core::scratch_bytes_for_weights(
-                Device { library, id: shards[0].device_id() },
-                p0,
-                w0,
-                rows,
-                cuteafd_ffi::dense_trellis::TrellisDType::F32,
-            )?;
-            let b1 = crate::families::deepseek_v41::v41_trellis_core::scratch_bytes_for_weights(
-                Device { library, id: shards[1].device_id() },
-                p1,
-                w1,
-                rows,
-                cuteafd_ffi::dense_trellis::TrellisDType::F32,
-            )?;
-            return Ok([b0, b1]);
-        }
-        Self::head_scratch_bytes(library, rows, shards[0].tokens().end)
-    }
     pub fn new(devices: [Device<'a>; 2], weights: &'w DsparkWeights<'a>,
         shards: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2]) -> Result<Self> {
         let required = Self::device_bytes_with_width(capacity, shards[0].tokens().end, weights.draft_width)?;
@@ -72,7 +48,7 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
             "draft terminal weights must reside on rank 1");
         let head_bytes = DistributedVocabularyWave::device_bytes(capacity * weights.draft_width, shards[0].tokens().end)?;
         let head = DistributedVocabularyWave::new(devices, shards, capacity * weights.draft_width, head_bytes,
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft, true)?;
         Ok(Self {
             terminal: devices[1].own(|| weights.terminal_storage(None, capacity, required[1] - head_bytes[1]))?,
             head,

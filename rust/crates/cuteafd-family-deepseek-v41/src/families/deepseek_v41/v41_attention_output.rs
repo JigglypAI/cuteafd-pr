@@ -5,22 +5,27 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch, WoAWeights};
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41PeerCopy,
+    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::{Matrix, Rows};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 const ROW_BYTES: [usize; 5] = [65536, 16384, 10240, 8, 256];
 #[cfg(test)]
 thread_local! { static IGNORE_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// The EXL3 matrices of one output projection; they share its scratch.
+fn output_matrices(wo_a: &WoAWeights<'_>, wo_b: &Option<CoreWeights<'_>>) -> Result<Vec<Matrix>> {
+    std::iter::once(wo_a.matrix()).chain(wo_b.iter().map(|wo_b| matrix("attn.wo_b", wo_b))).collect()
+}
 enum OutputWeightsBackend<'a> {
     Fp8 {
         tensors: NativeRtxTensors<'a>,
@@ -29,7 +34,7 @@ enum OutputWeightsBackend<'a> {
     },
     Trellis {
         programs: &'a Programs<'a>,
-        wo_a: [CoreWeights<'a>; v41_trellis_core::WO_A_SLICES],
+        wo_a: WoAWeights<'a>,
         wo_b: Option<CoreWeights<'a>>,
     },
 }
@@ -51,13 +56,7 @@ impl<'a> AttentionOutputWeights<'a> {
                 }
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
-                for (g, slice) in wo_a.iter().enumerate() {
-                    v41_trellis_core::weights_inventory(
-                        slice,
-                        &format!("layers.{}.attn.wo_a.slice.{g}", self.layer),
-                        inventory,
-                    )?;
-                }
+                v41_trellis_core::wo_a_inventory(wo_a, &format!("layers.{}.attn.wo_a", self.layer), inventory)?;
                 if let Some(wo_b) = wo_b {
                     v41_trellis_core::weights_inventory(
                         wo_b,
@@ -84,7 +83,7 @@ impl<'a> AttentionOutputWeights<'a> {
     fn device_id(&self) -> i32 {
         match &self.backend {
             OutputWeightsBackend::Fp8 { grouped_scales, .. } => grouped_scales.buffer.device_id,
-            OutputWeightsBackend::Trellis { wo_a, .. } => wo_a[0].payload.buffer.device_id,
+            OutputWeightsBackend::Trellis { wo_a, .. } => wo_a.slices[0].payload.buffer.device_id,
         }
     }
     fn has_wo_b(&self) -> bool {
@@ -222,26 +221,18 @@ impl<'a> AttentionOutputWeights<'a> {
     }
     /// Exact workspace bytes for a wave/storage built against these weights.
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
-        self.storage_bytes(capacity, capacity)
+        self.storage_bytes(capacity, capacity, true)
     }
-    pub fn storage_bytes(&self, rows: u32, unit: u32) -> Result<usize> {
+    pub fn storage_bytes(&self, rows: u32, unit: u32, decode: bool) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid output storage geometry");
         match &self.backend {
             OutputWeightsBackend::Fp8 { scales, .. } => {
                 AttentionOutputStorage::storage_bytes(self.library, rows, unit, scales.is_none())
             }
-            OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
+            OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id() };
-                let wo_a_scratch = v41_trellis_core::scratch_bytes_for_weights(
-                    device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16,
-                )?;
-                let wo_b_scratch = match wo_b {
-                    Some(w) => v41_trellis_core::scratch_bytes_for_weights(
-                        device, programs, w, unit as usize, TrellisDType::Bf16,
-                    )?,
-                    None => 0,
-                };
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, Rows::of(unit as usize, decode)))?;
                 let planes: usize = ROW_BYTES
                     .into_iter()
                     .enumerate()
@@ -254,11 +245,7 @@ impl<'a> AttentionOutputWeights<'a> {
                         }
                     })
                     .sum();
-                let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES
-                    + cuteafd_core::aligned_device::aligned_64k_pad(
-                        unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
-                    );
-                Ok(wo_a_scratch + wo_b_scratch + staging + planes)
+                Ok(scratch + planes)
             }
         }
     }
@@ -272,10 +259,11 @@ impl<'a> AttentionOutputWeights<'a> {
                     .into_iter().flatten().collect()
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
-                let mut reads = Vec::with_capacity(v41_trellis_core::WO_A_SLICES * 3 + 3);
-                for slice in wo_a {
+                let mut reads = Vec::with_capacity(v41_trellis_core::WO_A_SLICES * 3 + 4);
+                for slice in &wo_a.slices {
                     reads.extend(v41_trellis_core::weights_decode_reads(slice));
                 }
+                reads.push(wo_a.tables().buffer);
                 if let Some(wo_b) = wo_b {
                     reads.extend(v41_trellis_core::weights_decode_reads(wo_b));
                 }
@@ -288,11 +276,11 @@ impl<'a> AttentionOutputWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "attention output wave exceeds budget"
         );
-        self.on_storage(self.storage(capacity, capacity)?)
+        self.on_storage(self.storage(capacity, capacity, true)?)
     }
     /// Shared storage: row planes over `rows` reserve rows, GEMM plans and
-    /// scratch for units of up to `unit` rows.
-    pub fn storage(&self, rows: u32, unit: u32) -> Result<std::rc::Rc<AttentionOutputStorage<'a>>> {
+    /// scratch for units of up to `unit` rows, or with `decode` for decode steps.
+    pub fn storage(&self, rows: u32, unit: u32, decode: bool) -> Result<std::rc::Rc<AttentionOutputStorage<'a>>> {
         ensure!(unit >= 1 && unit <= rows, "attention output unit {unit} outside {rows} rows");
         let stream = LoadStream {
             library: self.library,
@@ -322,37 +310,9 @@ impl<'a> AttentionOutputWeights<'a> {
                 OutputStorageBackend::Fp8 { grouped, grouped_scratch, kernel, scratch, alpha }
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
-                let device = Device { library: self.library, id: self.library.cuda_get_device()? };
-                let wo_a_proj = v41_trellis_core::load_projection(device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16)?;
-                let wo_a_scratch = v41_trellis_core::allocate_packed_scratch(
-                    device, &wo_a_proj, unit as usize, Tag::workspace("v41/attention-output"),
-                )?;
-                let (wo_b_proj, wo_b_scratch) = match wo_b {
-                    Some(w) => {
-                        let proj = v41_trellis_core::load_projection(device, programs, w, unit as usize, TrellisDType::Bf16)?;
-                        let scratch = v41_trellis_core::allocate_packed_scratch(
-                            device, &proj, unit as usize, Tag::workspace("v41/attention-output"),
-                        )?;
-                        (Some(proj), Some(scratch))
-                    }
-                    None => (None, None),
-                };
-                OutputStorageBackend::Trellis {
-                    wo_a_proj,
-                    wo_a_scratch,
-                    wo_b_proj,
-                    wo_b_scratch,
-                    row_copy: self.library.v41_peer_copy()?,
-                    rope_rotated: DeviceAllocation::new(
-                        self.library, unit as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                    slice_in: DeviceAllocation::aligned_64k(
-                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                    slice_out: DeviceAllocation::new(
-                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_OUT_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                }
+                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, Rows::of(unit as usize, decode), Tag::workspace("v41/attention-output"))?;
+                OutputStorageBackend::Trellis { wo_a: CoreMatrix::wo_a(programs, wo_a, &shared)?,
+                    wo_b: wo_b.as_ref().map(|wo_b| CoreMatrix::new(programs, "attn.wo_b", wo_b, &shared)).transpose()? }
             }
         };
         let storage = AttentionOutputStorage {
@@ -380,9 +340,7 @@ impl<'a> AttentionOutputWeights<'a> {
             (OutputStorageBackend::Fp8 { kernel, .. }, OutputWeightsBackend::Fp8 { scales, .. }) => {
                 kernel.is_some() == scales.is_some()
             }
-            (OutputStorageBackend::Trellis { wo_b_proj, .. }, OutputWeightsBackend::Trellis { wo_b, .. }) => {
-                wo_b_proj.is_some() == wo_b.is_some()
-            }
+            (OutputStorageBackend::Trellis { wo_b: matrix, .. }, OutputWeightsBackend::Trellis { wo_b, .. }) => matrix.is_some() == wo_b.is_some(),
             _ => false,
         };
         ensure!(compatible, "attention output storage plans differ from the weights");
@@ -441,14 +399,8 @@ enum OutputStorageBackend<'a> {
         alpha: DeviceAllocation<'a>,
     },
     Trellis {
-        wo_a_proj: Projection<'a>,
-        wo_a_scratch: ProjectionScratch<'a>,
-        wo_b_proj: Option<Projection<'a>>,
-        wo_b_scratch: Option<ProjectionScratch<'a>>,
-        row_copy: V41PeerCopy<'a>,
-        rope_rotated: DeviceAllocation<'a>,
-        slice_in: DeviceAllocation<'a>,
-        slice_out: DeviceAllocation<'a>,
+        wo_a: CoreMatrix<'a>,
+        wo_b: Option<CoreMatrix<'a>>,
     },
 }
 
@@ -527,12 +479,12 @@ impl<'w, 'a> AttentionOutputWave<'w, 'a> {
                 OutputWeightsBackend::Fp8 { scales, .. },
             ) => ensure!(kernel.is_some() == scales.is_some(), "attention rebound weight split differs"),
             (
-                OutputStorageBackend::Trellis { wo_b_proj, .. },
+                OutputStorageBackend::Trellis { wo_b: matrix, .. },
                 OutputWeightsBackend::Trellis { wo_a: old_a, wo_b: old_b, .. },
                 OutputWeightsBackend::Trellis { wo_a, wo_b, .. },
             ) => {
-                ensure!(wo_b_proj.is_some() == wo_b.is_some(), "attention rebound trellis split differs");
-                for (a, b) in old_a.iter().zip(wo_a.iter()) {
+                ensure!(matrix.is_some() == wo_b.is_some(), "attention rebound trellis split differs");
+                for (a, b) in old_a.slices.iter().zip(&wo_a.slices) {
                     v41_trellis_core::ensure_compatible_weights(a, b, "attention wo_a.slice")?;
                 }
                 if let (Some(a), Some(b)) = (old_b, wo_b) {
@@ -644,32 +596,11 @@ impl AttentionOutputWave<'_, '_> {
                     )?;
                 }
                 (
-                    OutputStorageBackend::Trellis {
-                        wo_a_proj,
-                        wo_a_scratch,
-                        row_copy,
-                        rope_rotated,
-                        slice_in,
-                        slice_out,
-                        ..
-                    },
+                    OutputStorageBackend::Trellis { wo_a: matrix, .. },
                     OutputWeightsBackend::Trellis { wo_a, .. },
                 ) => {
-                    v41_trellis_core::enqueue_grouped_wo_a(
-                        &self.norm,
-                        row_copy,
-                        wo_a_proj,
-                        wo_a_scratch,
-                        wo_a,
-                        self.b(0),
-                        self.b(4),
-                        rope_rotated.buffer,
-                        slice_in.buffer,
-                        slice_out.buffer,
-                        self.b(1),
-                        rows,
-                        stream,
-                    )?;
+                    matrix.begin(stream);
+                    matrix.launch_wo_a(rows as usize, self.b(0), self.b(4), wo_a, self.b(1), stream)?;
                 }
                 _ => anyhow::bail!("attention output grouped storage and weight backends differ"),
             }
@@ -697,21 +628,10 @@ impl AttentionOutputWave<'_, '_> {
                     )?;
                 }
                 (
-                    OutputStorageBackend::Trellis { wo_b_proj, wo_b_scratch, .. },
+                    OutputStorageBackend::Trellis { wo_b: matrix, .. },
                     OutputWeightsBackend::Trellis { wo_b: Some(wo_b), .. },
-                ) => {
-                    wo_b_proj
-                        .as_ref()
-                        .context("full EXL3 output-B projection absent")?
-                        .local(
-                            rows as usize,
-                            self.b(1),
-                            wo_b,
-                            wo_b_scratch.as_ref().context("full EXL3 output-B scratch absent")?,
-                            self.b(2),
-                            stream,
-                        )?;
-                }
+                ) => matrix.as_ref().context("full EXL3 output-B matrix absent")?
+                    .launch(rows as usize, self.b(1), wo_b, self.b(2), stream)?,
                 _ => anyhow::bail!("attention output-B storage and weight backends differ"),
             }
         }
@@ -1061,7 +981,7 @@ mod window_graph_tests {
             expect.push(bytes);
         }
         assert_ne!(expect[0], expect[1], "distinct inputs must project differently");
-        let storage = weights.storage(4 * rows, rows)?;
+        let storage = weights.storage(4 * rows, rows, false)?;
         let mut slot = weights.on_storage(storage)?;
         slot.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
             crate::shared::decode_graph::device::Site { name,
@@ -1202,7 +1122,7 @@ impl AttentionOutputWeights<'_> {
                 if let Some(s) = scales { f(format!("{prefix}packed_scale"), s.buffer); }
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
-                for (g, slice) in wo_a.iter().enumerate() {
+                for (g, slice) in wo_a.slices.iter().enumerate() {
                     f(format!("{prefix}wo_a.slice.{g}.trellis"), slice.payload.buffer);
                     f(format!("{prefix}wo_a.slice.{g}.suh"), slice.suh.buffer);
                     f(format!("{prefix}wo_a.slice.{g}.svh"), slice.svh.buffer);

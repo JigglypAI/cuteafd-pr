@@ -6,6 +6,7 @@ use cuteafd_core::memory_layout::{Basis, Category, ItemLifetime};
 use serde_json::Value;
 use cuteafd_loader_placement::{placement::Demand, placement::ProgramSet};
 use super::resident::Fp8Head;
+use crate::serving_capacity::v41_routes::{self, Matrix, Rows};
 use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
 
 const BLAS: u64 = 4 << 20;
@@ -57,6 +58,9 @@ fn encoder_suffix_requests(unit: u64, concurrency: u64) -> Vec<u64> {
 
 /// Row strides of the target embedding's buffers, and of one Engram upload region.
 const EMBEDDING: [u64; 5] = [4, 40960, 16, 10240, 4];
+/// `(inputs, outputs)` of a whole shared expert: w1 and w3, then w2.
+const SHARED_FFN: [(u64, u64); 2] = [(5120, 2304), (2304, 5120)];
+
 const ENGRAM_ROWS: [u64; 4] = [24 * 256, 24 * 8, 24 * 512, 1];
 const _: () = assert!(ENGRAM_ROWS[0] + ENGRAM_ROWS[1] + ENGRAM_ROWS[2] + ENGRAM_ROWS[3]
     == cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES as u64);
@@ -322,99 +326,91 @@ impl<'a> NativePrograms<'a> {
         Ok(self)
     }
 
-    fn trellis_scratch(&self, rows: u64, k: u64, n: u64) -> Result<Option<u64>> {
-        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
-        self.trellis.get(&(k, n)).map(|layouts| layouts.iter().try_fold(0u64, |most, layout|
-            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_aligned_64k_bytes()? as u64)))).transpose()
+    /// The EXL3 matrices an owner of these `(inputs, outputs)` runs; `None` when they are FP8.
+    fn exl3(&self, matrices: &[(u64, u64)]) -> Result<Option<Vec<Matrix>>> {
+        let found = matrices.iter().filter_map(|matrix| self.trellis.get(matrix)).collect::<Vec<_>>();
+        ensure!(found.is_empty() || found.len() == matrices.len(), "one owner with FP8 and EXL3 matrices: {matrices:?}");
+        Ok(if found.is_empty() { None } else {
+            Some(found.into_iter().flatten().map(Matrix::of).collect::<Result<Vec<_>>>()?)
+        })
     }
 
-    fn trellis_scratch_in_arena(&self, rows: u64, k: u64, n: u64) -> Result<Option<u64>> {
-        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
-        self.trellis.get(&(k, n)).map(|layouts| layouts.iter().try_fold(0u64, |most, layout|
-            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_rotated_first_bytes()? as u64)))).transpose()
+    /// Scratch of the owner that runs `matrices` one after another: the `fp8` kernels' own, or the one the EXL3 programs
+    /// share and what they keep beside it.
+    fn owner_scratch(&self, rows: Rows, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
+        let Some(exl3) = self.exl3(matrices)? else { return fp8() };
+        Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
     }
 
+    pub fn is_exl3(&self, k: u64, n: u64) -> bool { self.trellis.contains_key(&(k, n)) }
+
+    /// Scratch of one FP8 kernel.
     pub fn scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8(self.manifest, &[(k, n)], rows, self.sms)?.scratch
             .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
                 .context("V4.1 projection arena overflow"))
     }
-
-    /// Scratch bound inside an already 64 KiB-aligned `v41_workspace` arena (`window`, `projection`).
-    pub fn arena_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        if let Some(bytes) = self.trellis_scratch_in_arena(rows, k, n)? { return Ok(bytes); }
-        ProgramSet::v41_fp8(self.manifest, &[(k, n)], rows, self.sms)?.scratch
-            .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
-                .context("V4.1 projection arena overflow"))
-    }
-
-    /// Planes around the eight EXL3 groups of `wo_a` (`v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES`): the rotated
-    /// BF16 rows, which the FP8 kernel rotates itself, then one group's 64 KiB-aligned gathered input and its output.
-    fn grouped_output_staging(&self, rows: u64) -> Vec<u64> {
-        if self.trellis.contains_key(&(32768, 8192)) {
-            vec![
-                rows * 32768 * 2,
-                cuteafd_core::aligned_device::aligned_64k_backing_bytes_u64(rows * 4096 * 2),
-                rows * 1024 * 2,
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
-    pub(super) fn fp8_only(&self, k: u64, n: u64, bytes: u64) -> u64 {
-        if self.trellis.contains_key(&(k, n)) { 0 } else { bytes }
-    }
-
     pub fn decode_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
             .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    pub fn decode_arena_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        if let Some(bytes) = self.trellis_scratch_in_arena(rows, k, n)? { return Ok(bytes); }
-        ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
-            .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
-                .context("V4.1 decode projection arena overflow"))
+    /// The programs only V4.1 has that its EXL3 matrices run on this GPU.
+    fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut own = std::collections::BTreeSet::new();
+        for layout in self.trellis.values().flatten() {
+            // Of a prefill unit the vocabulary only projects the rows a slot's head holds. The drafter takes its context
+            // from it, through the main projection and the KV ones; its other matrices only draft.
+            let prefill = match layout.stem.as_str() {
+                "head" => cuteafd_core::V41_VERIFY_ROWS,
+                stem if stem.starts_with("mtp.") && !stem.ends_with(".main_proj") && !stem.ends_with(".attn.wkv") => 0,
+                _ => v41_routes::MAX_ROWS,
+            };
+            own.extend(Matrix::of(layout)?.programs(Rows { decode: cuteafd_core::V41_VOCAB_ROWS, prefill }, self.sms as usize));
+        }
+        Ok(own)
     }
 
-    /// Refuse a package without the dense EXL3 programs of every matrix. One error names every geometry it lacks.
+    /// Refuse a package without the dense EXL3 programs of every matrix. One error names everything it lacks.
     pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
-        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         let mut missing = Vec::new();
         for layout in self.trellis.values().flatten() {
-            let [n, k] = layout.shape;
-            let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
-            let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
+            let Matrix::Dense { k, n, side, f32, .. } = Matrix::of(layout)? else { continue };
+            let dtype = if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
             if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.bits,
                 layout.codebook.marker(), 4096, dtype) {
                 missing.push(format!("{k}x{n} K{} {}{} ({error})", layout.width(), layout.codebook.marker(),
                     if side == 2 { " input half" } else { "" }));
             }
         }
+        missing.extend(cuteafd_ffi::v41_core::missing(package, &self.own_programs()?)?);
         ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
         Ok(())
     }
 
-    fn shared_ffn(&self, rows: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?,
-            self.fp8_only(5120, 2304, 4)];
-        requests.extend([
-            rows * 2304 * 2,
-            rows * 2304 * 2,
-            cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2304 * 2)?,
-        ]);
+    fn shared_ffn(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &SHARED_FFN,
+            || Ok(vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?, 4]))?;
+        requests.extend(self.shared_ffn_planes(rows)?);
         Ok(requests)
     }
+    fn shared_ffn_planes(&self, rows: u64) -> Result<[u64; 3]> {
+        Ok([rows * 2304 * 2, rows * 2304 * 2, cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2304 * 2)?])
+    }
 
-    /// Attention query: both up projections and the planes around them. `first` is the scratch of `wq_a`.
-    fn attention_query(&self, rows: u64, first: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![self.fp8_only(5120, 1280, 4), first, self.scratch(rows, 1280, 32768)?];
+    /// One card's shared-expert half at `rows`.
+    pub(super) fn shared_half(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1152), (1152, 5120)],
+            || Ok(vec![self.scratch(rows, 5120, 1152)?, self.scratch(rows, 1152, 5120)?, 16]))
+    }
+
+    /// Attention query: both up projections and the planes around them. A decode lane's FP8 `wq_a` runs decode programs.
+    fn attention_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
+            if decode { self.decode_scratch(rows, 5120, 1280)? } else { self.scratch(rows, 5120, 1280)? },
+            self.scratch(rows, 1280, 32768)?]))?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
             rows * 2560,
@@ -427,10 +423,9 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
-    fn attention_output(&self, reserve: u64, unit: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![self.fp8_only(32768, 8192, 4), self.scratch(unit, 32768, 8192)?,
-            self.scratch(unit, 8192, 5120)?];
-        requests.extend(self.grouped_output_staging(unit));
+    fn attention_output(&self, reserve: u64, unit: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(unit as usize, decode), &[(32768, 8192), (8192, 5120)],
+            || Ok(vec![4, self.scratch(unit, 32768, 8192)?, self.scratch(unit, 8192, 5120)?]))?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 65536)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 16384)?,
@@ -455,8 +450,9 @@ impl<'a> NativePrograms<'a> {
         requests
     }
 
-    fn index_query(&self, rows: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![COMPRESSOR_WORKSPACE, self.scratch(rows, 1280, 4096)?, self.fp8_only(1280, 4096, 4)];
+    fn index_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(1280, 4096)], || Ok(vec![self.scratch(rows, 1280, 4096)?, 4]))?;
+        requests.push(COMPRESSOR_WORKSPACE);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2560)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
@@ -471,18 +467,30 @@ impl<'a> NativePrograms<'a> {
         Ok(requests)
     }
 
-    fn projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        Ok(crate::serving_capacity::v41_workspace::projection(rows as usize, k as usize, n as usize,
-            self.arena_scratch(rows, k, n)? as usize, true)?.bytes() as u64)
+    /// The arena of one drafter projection, with its FP8 kernel's scratch.
+    fn projection(&self, rows: u64, k: u64, n: u64, owned_input: bool) -> Result<u64> {
+        let scratch = if self.is_exl3(k, n) { None } else { Some(self.scratch(rows, k, n)? as usize) };
+        Ok(crate::serving_capacity::v41_workspace::projection(rows as usize, k as usize, n as usize, scratch, owned_input)?
+            .bytes() as u64)
     }
 
-    fn external_projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
-        Ok(crate::serving_capacity::v41_workspace::projection(rows as usize, k as usize, n as usize,
-            self.arena_scratch(rows, k, n)? as usize, false)?.bytes() as u64)
+    /// A window producer's arena, with its FP8 kernel's scratch, or the owner scratch of the EXL3 one beside it.
+    fn window(&self, reserve: u64, unit: u64, layers: usize, decode: bool) -> Result<Vec<u64>> {
+        let (k, n) = (5120, 512);
+        let scratch = if self.is_exl3(k, n) { None } else {
+            Some(if decode { self.decode_scratch(unit, k, n)? } else { self.scratch(unit, k, n)? } as usize)
+        };
+        let mut requests = vec![crate::serving_capacity::v41_workspace::window(reserve as usize, unit as usize,
+            &(0..layers).collect::<Vec<_>>(), scratch)?.bytes() as u64];
+        requests.extend(self.owner_scratch(Rows::of(unit as usize, decode), &[(k, n)], || Ok(Vec::new()))?);
+        Ok(requests)
     }
 
-    fn main_context(&self, rows: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![self.projection(rows, 15360, 5120)?];
+    /// One lane's main context: its commits of up to `decode` rows, and for the first lane the prefill units of `prefill`.
+    fn main_context(&self, lane: Rows) -> Result<Vec<u64>> {
+        let rows = lane.decode.max(lane.prefill) as u64;
+        let mut requests = vec![self.projection(rows, 15360, 5120, true)?];
+        requests.extend(self.owner_scratch(lane, &[(15360, 5120), (5120, 512)], || Ok(Vec::new()))?);
         requests.extend([cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64; 3]);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
@@ -492,7 +500,7 @@ impl<'a> NativePrograms<'a> {
             rows * 1024,
             rows * 1024,
         ]);
-        requests.extend([self.external_projection(rows, 5120, 512)?; 3]);
+        requests.extend([self.projection(rows, 5120, 512, false)?; 3]);
         Ok(requests)
     }
 
@@ -522,11 +530,11 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// Scratch of one projection through `mode`'s resident copy of the vocabulary.
-    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64) -> Result<u64> {
+    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64, decode: bool) -> Result<Vec<u64>> {
         match mode {
-            Fp8Head::Exl3 => self.trellis_scratch(rows, 5120, n)?.context("missing EXL3 vocabulary module"),
-            Fp8Head::Packed => self.packed_vocabulary_scratch(rows, n),
-            _ => self.vocabulary_scratch(rows, n),
+            Fp8Head::Exl3 => self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
+            Fp8Head::Packed => Ok(vec![self.packed_vocabulary_scratch(rows, n)?]),
+            _ => Ok(vec![self.vocabulary_scratch(rows, n)?]),
         }
     }
 
@@ -552,10 +560,10 @@ impl<'a> NativePrograms<'a> {
             let placed = ranks == 2;
             // LaneStorage (WP7): HC boundaries, query, output, shared, sparse, router.
             let mut lane = vec![crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64; 2];
-            lane.extend(self.attention_query(u, self.scratch(u, 5120, 1280)?)?);
-            lane.extend(self.attention_output(r, u)?);
+            lane.extend(self.attention_query(u, false)?);
+            lane.extend(self.attention_output(r, u, false)?);
             if !placed {
-                lane.extend(self.shared_ffn(u)?);
+                lane.extend(self.shared_ffn(u, false)?);
                 lane.extend([
                     cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(r * 10240)?,
                     r * 10240,
@@ -566,21 +574,17 @@ impl<'a> NativePrograms<'a> {
             add(&mut out, "lane", lane);
             // Cache producers: window storage and the source compressor storage(s).
             let windows = if placed { (0..40).filter(|&l| v41_attention_gpu(l) == rank).count() as u64 } else { 40 };
-            let window = if windows == 0 { 0 } else {
-                crate::serving_capacity::v41_workspace::window(r as usize, u as usize,
-                    &(0..windows as usize).collect::<Vec<_>>(), self.arena_scratch(u, 5120, 512)? as usize)?.bytes() as u64
-            };
+            let mut producers = if windows == 0 { vec![0] } else { self.window(r, u, windows as usize, false)? };
             // Compression ratio two at sources 2, 8 and 14; one at 20.
             let sources = [2usize, 8, 14, 20].into_iter()
                 .filter(|&l| !placed || v41_attention_gpu(l) == rank).map(|l| l != 20).collect::<Vec<_>>();
-            let mut producers = vec![window];
             producers.extend(self.compressor(r, u, &sources));
             if window_batch { producers.extend(vec![window_batch_bytes(u)?; slots]); }
             add(&mut out, "cache producers", producers);
             // Index lane (query, source selection, reindex follower on source 20's GPU).
             let owns_index = !placed || [2usize, 8, 14, 20, 24, 28, 32, 36].iter().any(|&l| v41_attention_gpu(l) == rank);
             if owns_index {
-                let mut index = self.index_query(u)?;
+                let mut index = self.index_query(u, false)?;
                 index.extend(index_selection(r, u));
                 if !placed || v41_attention_gpu(20) == rank { index.extend(index_follower(r, u)); }
                 add(&mut out, "index", index);
@@ -597,7 +601,7 @@ impl<'a> NativePrograms<'a> {
                     u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
-            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?;
+            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64, false)?;
             add(&mut out, "target heads", head.repeat(slots));
         }
         Ok(out)
@@ -606,7 +610,7 @@ impl<'a> NativePrograms<'a> {
     /// One pass's target head on `rank` at `head_rows` rows, with the GEMV
     /// scratch of `head_mode`'s resident copy when target logits project
     /// through it.
-    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
+    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64, decode: bool) -> Result<Vec<u64>> {
         const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
         const MASK: u64 = VOCAB.div_ceil(32) * 4;
@@ -630,7 +634,7 @@ impl<'a> NativePrograms<'a> {
             }
             requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
         }
-        if head_mode.target() { requests.push(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
+        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64, decode)?); }
         Ok(requests)
     }
 
@@ -657,12 +661,12 @@ impl<'a> NativePrograms<'a> {
                 let add = |out: &mut Vec<Demand>, group: &str, requests| out.push(Demand::listed(
                     rank as u8, Category::Workspace, format!("lane {lane} {group}"), requests, Basis::Formula));
                 let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
-                backbone.extend(self.attention_query(rows, self.decode_scratch(rows, 5120, 1280)?)?);
-                backbone.extend(self.attention_output(rows, rows)?);
+                backbone.extend(self.attention_query(rows, true)?);
+                backbone.extend(self.attention_output(rows, rows, true)?);
                 backbone.extend(sparse64(rows, rows));
                 backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 17105)?);
                 if ranks == 1 {
-                    backbone.extend(self.shared_ffn(rows)?);
+                    backbone.extend(self.shared_ffn(rows, true)?);
                     backbone.extend([
                         cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
                         rows * 10240,
@@ -672,17 +676,14 @@ impl<'a> NativePrograms<'a> {
                 // One shared window producer scratch per pass and GPU; each of
                 // the GPU's window layers keeps only its proposal and commit
                 // destinations until the accepted rows commit.
-                let window = crate::serving_capacity::v41_workspace::window(rows as usize, rows as usize,
-                    &(0..if ranks == 1 { 40 } else { 20 }).collect::<Vec<_>>(),
-                    self.decode_arena_scratch(rows, 5120, 512)? as usize)?.bytes() as u64;
-                let mut producers = vec![window];
+                let mut producers = self.window(rows, rows, if ranks == 1 { 40 } else { 20 }, true)?;
                 if rank == 0 { for _ in 0..3 { producers.extend(self.compressor(rows, rows, &[true])); } }
                 if rank == ranks - 1 { producers.extend(self.compressor(rows, rows, &[false])); }
                 add(&mut out, "cache producers", producers);
                 if window_batch {
                     add(&mut out, "window batch table", vec![window_batch_bytes(rows)?]);
                 }
-                let mut index = self.index_query(rows)?;
+                let mut index = self.index_query(rows, true)?;
                 index.extend(index_selection(rows, rows));
                 if rank == ranks - 1 { index.extend(index_follower(rows, rows)); }
                 add(&mut out, "index", index);
@@ -696,7 +697,7 @@ impl<'a> NativePrograms<'a> {
                         rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
-                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
+                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows, true)?);
             }
         }
         Ok(out)
@@ -735,18 +736,25 @@ impl<'a> NativePrograms<'a> {
         let decoder = ranks - 1;
         // One stage's FFN, router, mHC sets and attention on the decoder card.
         let mut stage = experts[1].to_vec();
-        stage.extend(self.shared_ffn(capacity)?);
+        // EXL3 stages of one lane run one after another over one scratch; FP8 kernels keep their own.
+        let dense = [(5120, 1280), (1280, 32768), (5120, 512), (32768, 8192), (8192, 5120), SHARED_FFN[0], SHARED_FFN[1]];
+        let shared = match self.exl3(&dense)? {
+            Some(_) => { stage.extend(self.shared_ffn_planes(capacity)?); self.owner_scratch(Rows::of(capacity as usize, true), &dense, || Ok(Vec::new()))? }
+            None => {
+                stage.extend(self.shared_ffn(capacity, true)?);
+                stage.extend([self.scratch(capacity, 32768, 8192)?, 4]);
+                Vec::new()
+            }
+        };
         stage.push(capacity * 128 * 4);
         stage.extend([crate::serving_capacity::v41_workspace::hc(capacity as usize)?.bytes() as u64; 2]);
         stage.extend([live * 1024, live * 8, cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64]);
-        stage.extend([self.scratch(capacity, 32768, 8192)?, self.fp8_only(32768, 8192, 4)]);
         stage.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(capacity * 65536)?,
             capacity * 256,
         ]);
-        stage.extend(self.grouped_output_staging(capacity));
         for (k, n) in [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)] {
-            stage.push(self.projection(capacity, k, n)?);
+            stage.push(self.projection(capacity, k, n, true)?);
         }
         let mut out = Vec::new();
         let mut add = |rank, group, requests| out.push(Demand::listed(rank as u8, Category::Drafter,
@@ -762,9 +770,10 @@ impl<'a> NativePrograms<'a> {
                 ]);
                 if rank == decoder { lane.extend([live * 8; 2]); }
             }
-            if head_mode.draft() { lane.push(self.head_scratch(head_mode, live, VOCAB / ranks as u64)?); }
+            if head_mode.draft() { lane.extend(self.head_scratch(head_mode, live, VOCAB / ranks as u64, true)?); }
             if rank == decoder {
                 lane.extend(stage.repeat(3));
+                lane.extend(&shared);
                 lane.push(members * 4);
                 // Terminal, then the Markov step with its own GEMM workspace, then the confidence head.
                 lane.extend([
@@ -783,8 +792,9 @@ impl<'a> NativePrograms<'a> {
             }
             add(rank, "dSpark request lanes", lane.repeat(lanes as usize));
         }
-        let mut main = self.main_context(rows)?;
-        if lanes > 1 { main.extend(self.main_context(decode_rows)?); }
+        let commits = Rows::of(decode_rows as usize, true);
+        let mut main = self.main_context(Rows { prefill: rows as usize, ..commits })?;
+        if lanes > 1 { main.extend(self.main_context(commits)?); }
         add(decoder, "dSpark main context", main);
         add(decoder, "dSpark windows", [rows * 1024, requests * 128 * 528,
             cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64].repeat(3));
@@ -914,7 +924,7 @@ fn native_draft_scratch(experts: &Value, capacity: u64) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn total(requests: &[u64]) -> u64 { requests.iter().sum() }
@@ -979,82 +989,120 @@ mod tests {
         }
     }
 
-    /// Eight EXL3 groups of `wo_a` add their staging at the unit on every lane, slot and draft stage.
-    #[test]
-    fn grouped_exl3_output_charges_its_staging_planes() -> Result<()> {
+    /// Every dense matrix of a layer and a drafter stage in EXL3.
+    pub fn exl3_core() -> super::super::weight_layout::CoreModules {
         use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
-        let manifest = manifest();
-        let core = (0..8).map(|group| {
-            let stem = format!("layers.0.attn.wo_a.slice.{group}");
-            (stem.clone(), CoreProjection { stem, shape: [1024, 4096], stored_outputs: 1024, bits: 5,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split: CoreSplit::Whole, source_bytes: 0 })
-        }).collect();
-        let native = NativePrograms::new(&manifest, 188)?;
-        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
-        let delta = |rows: u64| -> Result<u64> {
-            let pad = cuteafd_core::aligned_device::aligned_64k_pad_u64(rows * 4096 * 2);
-            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 + pad - native.scratch(rows, 32768, 8192)? - 4)
-        };
-        for ranks in [1, 2] {
-            let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
-            let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
-            let draft = |programs: &NativePrograms| programs.dspark_over(&[], 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
-            for rank in 0..ranks as u8 {
-                assert_eq!(owner(&lanes(&exl3)?, rank, "lane 0 backbone"), owner(&lanes(&native)?, rank, "lane 0 backbone") + delta(64)?);
-                assert_eq!(owner(&slots(&exl3)?, rank, "prefill slots lane"), owner(&slots(&native)?, rank, "prefill slots lane") + delta(256)?);
-            }
-            let decoder = ranks as u8 - 1;
-            assert_eq!(owner(&draft(&exl3)?, decoder, "dSpark request lanes"),
-                owner(&draft(&native)?, decoder, "dSpark request lanes") + 3 * delta(draft_capacity(16, 1, 5)?)?);
-        }
-        Ok(())
+        let slices = |prefix: &str| (0..8).map(|slice| (format!("{prefix}.wo_a.slice.{slice}"), [1024, 4096], CoreSplit::Whole)).collect::<Vec<_>>();
+        let block = |prefix: &str| [("attn.wq_a", [1280, 5120], CoreSplit::Whole), ("attn.wq_b", [32768, 1280], CoreSplit::Whole),
+            ("attn.wkv", [512, 5120], CoreSplit::Whole), ("attn.wo_b", [5120, 8192], CoreSplit::Whole),
+            ("ffn.shared_experts.w1", [2304, 5120], CoreSplit::Output), ("ffn.shared_experts.w2", [5120, 2304], CoreSplit::Input)]
+            .map(|(name, shape, split)| (format!("{prefix}.{name}"), shape, split)).into_iter().chain(slices(&format!("{prefix}.attn")))
+            .collect::<Vec<_>>();
+        block("layers.0").into_iter().chain(block("mtp.0")).chain([
+            ("layers.2.attn.indexer.wq_b".into(), [4096, 1280], CoreSplit::Whole),
+            ("mtp.0.main_proj".into(), [5120, 15360], CoreSplit::Whole), ("head".into(), [129280, 5120], CoreSplit::Whole)])
+            .map(|(stem, shape, split)| {
+                let bits = if stem == "head" { 6 } else if stem.starts_with("mtp.") { 4 } else { 5 };
+                (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits,
+                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
+            }).collect()
     }
 
-    /// The FP8 kernels' `alpha` scalars go with their kernels; the window and the drafter's projections keep theirs.
+    /// Every owner swaps its FP8 kernels' scratch and scalar for the one scratch its EXL3 matrices share, with the counters
+    /// beside it. The drafter's three stages share theirs per lane.
     #[test]
-    fn exl3_matrices_own_no_alpha() -> Result<()> {
-        use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
+    fn every_owner_charges_one_exl3_scratch() -> Result<()> {
         let manifest = manifest();
-        let core = [("attn.wq_a", [1280, 5120], CoreSplit::Whole), ("attn.wq_b", [32768, 1280], CoreSplit::Whole),
-            ("attn.indexer.wq_b", [4096, 1280], CoreSplit::Whole), ("ffn.shared_experts.w1", [2304, 5120], CoreSplit::Output),
-            ("ffn.shared_experts.w2", [5120, 2304], CoreSplit::Input)].into_iter().map(|(name, shape, split)| {
-            let stem = format!("layers.0.{name}");
-            (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits: 5,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
-        }).collect::<super::super::weight_layout::CoreModules>();
-        // The drafter's projections pad their scratch inside an arena; its shared FFN allocates it plainly.
-        let ffn = core.iter().filter(|(stem, _)| stem.contains(".ffn.")).map(|(stem, module)| (stem.clone(), module.clone())).collect();
         let native = NativePrograms::new(&manifest, 188)?;
-        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
-        let exl3_ffn = NativePrograms::new(&manifest, 188)?.with_core(&ffn, true)?;
-        // What the owners of `matrices` shrink by beside their kernels' scratch.
-        let saved = |rows: u64, native_bytes: u64, exl3_bytes: u64, matrices: &[(u64, u64)]| -> Result<i64> {
-            matrices.iter().try_fold(native_bytes as i64 - exl3_bytes as i64, |left, &(k, n)|
-                Ok(left + exl3.scratch(rows, k, n)? as i64 - native.scratch(rows, k, n)? as i64)) };
-        let (query, shared, index) = ([(5120, 1280), (1280, 32768)], [(5120, 2304), (2304, 5120)], [(1280, 4096)]);
+        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&exl3_core(), true)?;
+        let dense = |k, n, bits, side| Matrix::Dense { k, n, bits, side, f32: false };
+        let charged = |matrices: &[Matrix], rows| v41_routes::owner_bytes(matrices, rows, 188).unwrap().iter().sum::<usize>() as i64;
+        // Every owner here of up to 128 rows decodes, every wider one prefills.
+        let shared = |matrices: &[Matrix], rows: u64| charged(matrices, Rows::of(rows as usize, rows <= 128));
+        let fp8 = |matrices: &[(u64, u64)], rows: u64| matrices.iter().map(|&(k, n)| native.scratch(rows, k, n).unwrap() as i64).sum::<i64>();
+        let (query, output) = ([dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)], [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)]);
+        let ffn = [dense(5120, 2304, 5, 1), dense(2304, 5120, 5, 1)];
         for ranks in [1, 2] {
-            let lane = if ranks == 1 { [query, shared].concat() } else { query.to_vec() };
             let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
-            let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
-            let draft = |programs: &NativePrograms| programs.dspark_over(&[], 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            let slots = |programs: &NativePrograms| programs.prefill_slots(4096, 2048, 64, ranks, 2, 16, Fp8Head::Packed, false);
+            let draft = |programs: &NativePrograms| programs.dspark_over(&[], 2048, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            let grown = |demands: &dyn Fn(&NativePrograms) -> Result<Vec<Demand>>, rank, group: &str| -> Result<i64> {
+                Ok(owner(&demands(&exl3)?, rank, group) as i64 - owner(&demands(&native)?, rank, group) as i64)
+            };
             for rank in 0..ranks as u8 {
-                for (rows, group, demands) in [(64, "lane 0", [lanes(&native)?, lanes(&exl3)?]),
-                    (256, "prefill slots", [slots(&native)?, slots(&exl3)?])] {
-                    let bytes = |group: &str| [0, 1].map(|format| owner(&demands[format], rank, group));
-                    let [fp8, trellis] = bytes(&format!("{group} {}", if rows == 64 { "backbone" } else { "lane" }));
-                    // Decode lanes plan the narrow query matrix apart; its scratch is the FP8 one's alone.
-                    let decode = if rows == 64 { native.scratch(64, 5120, 1280)? as i64 - native.decode_scratch(64, 5120, 1280)? as i64 } else { 0 };
-                    assert_eq!(saved(rows, fp8, trellis, &lane)? + decode, 4 * lane.len() as i64 / 2, "{ranks} RTX {group}");
-                    let [fp8, trellis] = bytes(&format!("{group} index"));
-                    assert_eq!(saved(rows, fp8, trellis, &index)?, 4, "{ranks} RTX {group} index");
+                for (rows, group, demands) in [(64, "lane 0", &lanes as &dyn Fn(&NativePrograms) -> Result<Vec<Demand>>), (2048, "prefill slots", &slots)] {
+                    let mut own = shared(&query, rows) + shared(&output, rows) - fp8(&[(5120, 1280), (1280, 32768), (32768, 8192), (8192, 5120)], rows) - 8;
+                    if rows == 64 { own += fp8(&[(5120, 1280)], 64) - native.decode_scratch(64, 5120, 1280)? as i64; }
+                    if ranks == 1 { own += shared(&ffn, rows) - fp8(&SHARED_FFN, rows) - 4; }
+                    assert_eq!(grown(demands, rank, &format!("{group} {}", if rows == 64 { "backbone" } else { "lane" }))?, own, "{ranks} RTX {group}");
+                    assert_eq!(grown(demands, rank, &format!("{group} index"))?,
+                        shared(&[dense(1280, 4096, 5, 1)], rows) - fp8(&[(1280, 4096)], rows) - 4, "{ranks} RTX {group} index");
+                    let window = |scratch: Option<u64>| crate::serving_capacity::v41_workspace::window(if rows == 64 { 64 } else { 4096 }, rows as usize,
+                        &(0..40 / ranks).collect::<Vec<_>>(), scratch.map(|bytes| bytes as usize)).map(|layout| layout.bytes() as i64);
+                    let scratch = if rows == 64 { native.decode_scratch(64, 5120, 512)? } else { native.scratch(rows, 5120, 512)? };
+                    assert_eq!(grown(demands, rank, &format!("{group} cache producers"))?,
+                        window(None)? + shared(&[dense(5120, 512, 5, 1)], rows) - window(Some(scratch))?, "{ranks} RTX {group} window");
                 }
             }
             let rows = draft_capacity(16, 1, 5)?;
-            let [fp8, trellis] = [&native, &exl3_ffn].map(|programs| owner(&draft(programs).unwrap(), ranks as u8 - 1, "dSpark request lanes"));
-            assert_eq!(saved(rows, fp8, trellis, &shared.repeat(3))?, 3 * 4, "{ranks} RTX drafter");
+            let mtp = |matrices: &[(usize, usize)]| matrices.iter().map(|&(k, n)| dense(k, n, 4, 1)).collect::<Vec<_>>();
+            let arena = |rows: u64, k: u64, n: u64, owned| -> i64 {
+                native.projection(rows, k, n, owned).unwrap() as i64 - exl3.projection(rows, k, n, owned).unwrap() as i64 };
+            let lane = [mtp(&[(5120, 1280), (1280, 32768), (5120, 512), (8192, 5120), (5120, 2304), (2304, 5120)]), vec![Matrix::WoA { bits: 4 }]].concat();
+            let stage = fp8(&[(32768, 8192), (5120, 2304), (2304, 5120)], rows) + 8
+                + [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)].map(|(k, n)| arena(rows, k, n, true)).iter().sum::<i64>();
+            assert_eq!(grown(&draft, ranks as u8 - 1, "dSpark request lanes")?, shared(&lane, rows) - 3 * stage, "{ranks} RTX drafter");
+            assert_eq!(grown(&draft, ranks as u8 - 1, "dSpark main context")?, charged(&mtp(&[(15360, 5120), (5120, 512)]),
+                Rows { decode: 64, prefill: 2048 })
+                - arena(2048, 15360, 5120, true) - 3 * arena(2048, 5120, 512, false), "{ranks} RTX main context");
         }
-        assert_eq!(exl3.fp8_only(5120, 1152, 16), 0);
-        assert_eq!(native.fp8_only(5120, 1152, 16), 16);
+        assert_eq!(total(&exl3.shared_half(2048, false)?) as i64, shared(&[dense(5120, 1152, 5, 1), dense(1152, 5120, 5, 2)], 2048));
+        assert_eq!(total(&native.shared_half(2048, false)?) as i64, fp8(&[(5120, 1152), (1152, 5120)], 2048) + 16);
+        // Both EXL3 heads, whole and halved, up to the widest verify step and draft lane.
+        for n in [VOCAB, VOCAB / 2] {
+            let head = Matrix::Dense { k: 5120, n: n as usize, bits: 6, side: 1, f32: true };
+            for (rows, decode) in [(224, true), (64, false)] {
+                assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, rows, n, decode)?) as i64, charged(&[head], Rows::of(rows as usize, decode)));
+            }
+        }
+        let mut mixed = exl3_core();
+        mixed.retain(|stem, _| !stem.contains("wo_b"));
+        assert!(NativePrograms::new(&manifest, 188)?.with_core(&mixed, true)?.attention_output(64, 64, true).is_err(), "half an owner in EXL3");
+        Ok(())
+    }
+
+    /// Heads decode more than 128 rows: the target head verifies up to `V41_VOCAB_ROWS`, the widest draft lane proposes 224.
+    /// Those run the exact programs piece by piece. A prefill slot's head runs V4.1's own, and a package without them is
+    /// refused, whole head or halves.
+    #[test]
+    fn every_head_step_has_a_program_or_the_package_is_refused() -> Result<()> {
+        let draft = cuteafd_core::v41_draft_members(cuteafd_core::V41_MAX_REQUESTS, 7) * 7;
+        assert!(v41_routes::DECODE_ROWS < draft && draft <= cuteafd_core::V41_VOCAB_ROWS);
+        let manifest = manifest();
+        for sms in [170, 188] {
+            let exl3 = NativePrograms::new(&manifest, sms)?.with_core(&exl3_core(), true)?;
+            let own = exl3.own_programs()?;
+            for n in [VOCAB, VOCAB / 2] {
+                let [head] = exl3.exl3(&[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
+                for rows in [1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
+                    let decode = Rows::of(rows, true);
+                    assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
+                    assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::of(v41_routes::DECODE_ROWS, true), sms as usize)?);
+                }
+                for rows in 1..=cuteafd_core::V41_VERIFY_ROWS {
+                    let launches = head.launches(rows, sms as usize);
+                    assert!(!launches.is_empty() && launches.iter().all(|launch| own.contains(&launch.program)), "{n} {rows} rows");
+                    assert!(launches.last().unwrap().program.ends_with("_f32"));
+                }
+            }
+            let package = |without: &str| json!({"families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
+                "programs": own.iter().filter(|name| *name != without).map(|name| json!({"name": format!("dense_trellis_k6_{name}")})).collect::<Vec<_>>()});
+            let gemm = "v41_prefill_a16_k6_s1_f32";
+            assert!(own.contains(gemm));
+            assert!(cuteafd_ffi::v41_core::missing(&package(""), &own)?.is_empty());
+            let error = format!("{:#}", exl3.require_trellis_programs(&package(gemm)).unwrap_err());
+            assert!(error.contains(gemm), "{error}");
+        }
         Ok(())
     }
 
@@ -1260,7 +1308,7 @@ mod tests {
                 }
                 // One slot set per GPU; four slot passes' heads in it (prefill slots stay at verify-width 64).
                 assert_eq!(owner(&target, rank, "prefill slots target heads"),
-                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
+                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS, true)?));
                 assert!(owner(&target, rank, "prefill slots lane") > owner(&target, rank, "lane 0 backbone"));
             }
             // The packed arena plus one prompt suffix per request slot.
@@ -1344,7 +1392,7 @@ mod tests {
             let one = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 1, 7, ranks, Fp8Head::Off)?;
             let two = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                total(&programs.main_context(DECODE_LANE_ROWS)?));
+                total(&programs.main_context(Rows::of(DECODE_LANE_ROWS as usize, true))?));
             assert_eq!(owner(&one, decoder, "dSpark windows"), owner(&two, decoder, "dSpark windows"));
             // A lane is capped at the member limit.
             assert!(programs.dspark(&experts, 1024, DECODE_LANE_ROWS, cuteafd_core::V41_MAX_REQUESTS as u64 + 1, 1, 7, ranks,
@@ -1352,7 +1400,7 @@ mod tests {
             // Wider decode rows grow lane 1's main context and decode-lane owners.
             let wide_two = programs.dspark(&experts, 1024, 128, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&wide_two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                total(&programs.main_context(128)?));
+                total(&programs.main_context(Rows::of(128, true))?));
             let lane64 = programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane128 = programs.decode_lanes(128, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane256 = programs.decode_lanes(256, 1, ranks, Fp8Head::Packed, ranks == 1)?;
@@ -1390,7 +1438,7 @@ mod tests {
                     2 * owner(&one, rank, "dSpark request lanes"));
             }
             assert_eq!(owner(&two, decoder, "dSpark main context")
-                - owner(&one, decoder, "dSpark main context"), total(&programs.main_context(DECODE_LANE_ROWS)?));
+                - owner(&one, decoder, "dSpark main context"), total(&programs.main_context(Rows::of(DECODE_LANE_ROWS as usize, true))?));
             assert_eq!(owner(&two, decoder, "dSpark windows")
                 - owner(&one, decoder, "dSpark windows"), 3 * 128 * 528);
             let lanes_packed = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 2, 2, 5, ranks, Fp8Head::Packed)?;
@@ -1465,8 +1513,8 @@ mod tests {
                 for n in [64640, VOCAB] {
                     assert_eq!(programs.vocabulary_scratch(rows, n)?, 512 + 5120 + 655360);
                     assert_eq!(programs.packed_vocabulary_scratch(rows, n)?, 655360);
-                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n)?, 655360);
-                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n)?, 512 + 5120 + 655360);
+                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n, true)?, [655360]);
+                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n, true)?, [512 + 5120 + 655360]);
                 }
             }
             assert!(programs.vocabulary_scratch(0, VOCAB).is_err());

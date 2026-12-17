@@ -380,6 +380,7 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
         }
     }
     for name in native { add(name.clone(), PackedRows)?; }
+    for name in core.map(cuteafd_ffi::v41_core::only_v41).transpose()?.into_iter().flatten() { add(name, PackedRows)?; }
     Ok(inventory.into_iter().collect())
 }
 
@@ -3778,6 +3779,51 @@ mod packing_inventory_tests {
         assert!(control.integer.is_empty(), "a control library has no integer records: {:?}", control.integer);
         assert_eq!(mixed.packing_caps, control.packing_caps, "an integer record changed the packing cap");
         assert_eq!(mixed.charged, control.charged, "an integer record is charged");
+        Ok(())
+    }
+
+    /// The installed package, and the same one with programs only V4.1 runs: one launch of at most 128 rows, two of any.
+    fn with_v41_programs() -> Result<[serde_json::Value; 2]> {
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let mut package = installed.clone();
+        let added = [("v41_wo_a_decode_k5_s8", 128, serde_json::json!({"bits": 5, "splits": 8})),
+            ("v41_h128_ingress_bf16", 4096, serde_json::json!({})),
+            ("v41_prefill_a16_k5_s1_bf16", 4096, serde_json::json!({"bits": 5, "side": 1, "out_f32": false}))];
+        package["families"]["dense_trellis_k6"]["v41_programs"] = added.iter().map(|(name, ..)| *name).collect();
+        let programs = package["programs"].as_array_mut().context("programs")?;
+        programs.retain(|program| !program["name"].as_str().is_some_and(|name| name.starts_with("dense_trellis_k6_v41_")));
+        let slice = programs.iter().find(|program| program["name"] == "dense_trellis_k6_trellis_v41_o_a_slice_mul1_k5")
+            .context("slice program")?.clone();
+        for (name, rows, geometry) in added {
+            let mut program = slice.clone();
+            program["name"] = format!("dense_trellis_k6_{name}").into();
+            program["capacity_rows"] = rows.into();
+            program["geometry"] = geometry;
+            programs.push(program);
+        }
+        Ok([installed, package])
+    }
+
+    #[test]
+    fn v41s_own_programs_change_neither_kimis_row_cap_nor_its_context() -> Result<()> {
+        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
+            &cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut seen = Vec::new();
+        for package in with_v41_programs()? {
+            fixture.register_programs(&library, package["programs"].as_array().context("programs")?)?;
+            let planned = cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout::from_manifest_for_config_rows(
+                &package, cuteafd_core::MlaKvLayout::Fp8, 262_144, 2752, 3, &cfg, 64)?;
+            let programs = library.programs()?.with_manifest_value_for_sms(package, 188)?;
+            let runtime = super::super::context::Programs::layout_rows(&programs,
+                cuteafd_core::MlaKvLayout::Fp8, 262_144, 2752, 3, &cfg, 64)?;
+            assert_eq!(runtime, planned);
+            seen.push(([false, true].map(|core| coordinator_packing_cap(&programs, core, 4096, &[], fp8()).unwrap()), planned));
+        }
+        assert_eq!(seen[0], seen[1]);
         Ok(())
     }
 
