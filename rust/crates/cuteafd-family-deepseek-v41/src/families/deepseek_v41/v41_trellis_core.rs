@@ -917,7 +917,8 @@ mod tests {
         Ok(())
     }
 
-    /// Every `wo_a` route on an SM120 at the widths V4.1 stores: K5 in the backbone, K4 and K3 in the drafter.
+    /// Every `wo_a` route on an SM120 at the widths V4.1 stores: K5 in the backbone, K4 and K3 in the drafter,
+    /// which only decodes: no package has prefill programs of those two.
     ///
     /// Needs `CUTEAFD_NATIVE_LIBRARY` and `CUTEAFD_PROGRAM_MANIFEST` (or an installed `/opt/cuteafd/share/PROGRAMS.json`):
     /// `cargo test -p cuteafd-family-deepseek-v41 --lib wo_a_gpu_matches_decoded_reference_on_every_route -- --ignored --nocapture`
@@ -929,18 +930,19 @@ mod tests {
         // SAFETY: integration test loads operator-supplied or installed native library.
         let library = unsafe { NativeLibrary::load(Path::new(&lib_path))? };
         let programs = open_programs(&library)?;
-        for bits in [5, 4, 3] { check_wo_a(&library, &programs, bits).with_context(|| format!("K{bits}"))?; }
+        for (bits, prefills) in [(5, true), (4, false), (3, false)] { check_wo_a(&library, &programs, bits, prefills).with_context(|| format!("K{bits}"))?; }
         Ok(())
     }
 
-    /// GPU oracle of [`CoreMatrix::launch_wo_a`], over one scratch that starts as garbage, through decode, prefill and back:
+    /// GPU oracle of [`CoreMatrix::launch_wo_a`], over one scratch that starts as garbage, through decode, prefill (of an owner
+    /// that `prefills`) and back:
     /// - 8 distinguishable MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
     /// - Nonzero distinct positions with non-trivial RoPE angles in dims `448..512`
     /// - Compares every row against an independent host decoded reference (inverse RoPE + MUL1); the rows repeat in threes
     /// - Proves `input` is not mutated in place, and that the counters are zero after every launch
     /// - Captures each into a CUDA graph, zeroes output, replays, and asserts bit-exactness
     /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
-    fn check_wo_a(library: &NativeLibrary, programs: &Programs<'_>, bits: usize) -> Result<()> {
+    fn check_wo_a(library: &NativeLibrary, programs: &Programs<'_>, bits: usize, prefills: bool) -> Result<()> {
         // Decode up to 128 rows, then chunks of 768 on 16 bits, then unpacked weights.
         const ROUTE_ROWS: [usize; 8] = [3, 17, 128, 129, 1023, 2048, 3, 128];
         use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
@@ -1146,7 +1148,7 @@ mod tests {
         // Allocate GPU buffers, tables and one scratch for every route.
         let (widest, tag) = (*ROUTE_ROWS.iter().max().unwrap(), Tag::workspace("v41/test-wo-a"));
         let wo_a = WoAWeights::new(device, gpu_slices, Allocation::new(device, weight_layout::WO_A_TABLE_BYTES, tag)?)?;
-        let shared = CoreScratch::new(library, &[wo_a.matrix()?], Rows { prefill: widest, ..Rows::lane(widest, true) }, tag)?;
+        let shared = CoreScratch::new(library, &[wo_a.matrix()?], Rows { prefill: if prefills { widest } else { 0 }, ..Rows::lane(widest, true) }, tag)?;
         library.copy_h2d(shared.scratch(), &vec![0xa5u8; shared.scratch().bytes])?;
         let matrix = CoreMatrix::wo_a(programs, &wo_a, &shared)?;
         let d_input = Allocation::new(device, widest * 65536, tag)?;
@@ -1171,7 +1173,8 @@ mod tests {
             };
             // Decode steps of more than 128 rows run in pieces, so their first rows are those of a narrower step.
             let mut decoded = Vec::<u8>::new();
-            for (rows, decode) in ROUTE_ROWS.into_iter().flat_map(|rows| [(rows, true), (rows, false)]) {
+            for (rows, decode) in ROUTE_ROWS.into_iter().flat_map(|rows| [(rows, true), (rows, false)])
+                .filter(|&(_, decode)| decode || prefills) {
                 // SAFETY: every buffer holds `widest` rows and outlives the drained stream.
                 let launch = || unsafe { matrix.launch_wo_a(rows, d_input.buffer, d_freq.buffer, &wo_a, d_out.buffer, stream) };
                 // 1. Eager launch.
