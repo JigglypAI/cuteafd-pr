@@ -919,6 +919,7 @@ fn exl3_spark_push_plans_what_each_spark_expects() -> Result<()> {
 /// The Spark workers run the mode the coordinator resolved (#898): int8 is sealed into their selection, and a
 /// launch at 16 bits keeps the selection bytes it had before.
 #[test]
+#[cfg(test)]
 fn exl3_spark_selection_names_int8_prefill_only_when_it_runs() -> Result<()> {
     use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     let (home, root) = (tempfile::tempdir()?, tempfile::tempdir()?);

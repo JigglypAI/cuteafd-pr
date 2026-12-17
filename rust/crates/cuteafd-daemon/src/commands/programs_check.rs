@@ -322,6 +322,9 @@ mod tests {
             (2304, 5120, 3, 1, false),
         ];
         let mut with_fused_decode = union.clone();
+        with_fused_decode["programs"].as_array_mut().unwrap().retain(|entry| {
+            !entry["name"].as_str().unwrap_or("").starts_with("dense_trellis_k6_v41_")
+        });
         let mut v41_stems = Vec::new();
         for &(k, n, bits, side, f32_out) in fused_decode_shapes {
             let dtype = if f32_out { "f32" } else { "bf16" };
