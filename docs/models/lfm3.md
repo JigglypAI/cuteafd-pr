@@ -88,3 +88,9 @@ release cards ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-f
   prefix-restore checks (`lfm3-golden --check-decode-graphs --prefix-check-at`).
 
 Revisit speculation only if LiquidAI publishes an official LFM3 drafter.
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
+| v9 | 2026-12-16 | Published benchmarks | <a href="../../benchmarks/lfm3/2026-12-16-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/report.svg"><img src="../../benchmarks/lfm3/2026-12-16-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/card.svg" width="360" alt="LFM3-1.7B-NVFP4 (1× RTX)"></a> |

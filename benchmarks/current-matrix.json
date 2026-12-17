@@ -5,20 +5,20 @@
       "family": "deepseek_v41",
       "checkpoint": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (official 1214 MXFP4, 1x RTX + 3 Sparks, ENGRAM_PLACEMENT=auto local / mmap classic)"
+        "status": "current",
+        "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-1rtx-3spark-v41-flash-1214-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (official 1214 MXFP4, 2x RTX + 6 Sparks, ENGRAM_PLACEMENT=auto spark)"
+        "status": "current",
+        "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-2rtx-6spark-v41-flash-1214-max"
       }
     },
     {
       "family": "deepseek_v41",
       "checkpoint": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (Mia DS4.1 EXL3 MUL1 2.9 bpw, simulated 32 GiB RTX via GPU_MEMORY_CAP=31.8GiB + 2 Sparks, companion Engram)"
+        "status": "current",
+        "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min"
       },
       "2rtx": {
         "status": "na",
@@ -33,8 +33,8 @@
         "reason": "2x RTX PRO 6000 max card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw for 1x RTX)"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (Mia DS4.1 EXL3 MUL1 2.53 bpw, 2x RTX PRO 6000, 0 Sparks, companion Engram)"
+        "status": "current",
+        "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max"
       }
     },
     {
@@ -46,7 +46,7 @@
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max"
+        "report": "benchmarks/deepseek_v4/2026-12-16-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max"
       }
     },
     {
@@ -54,11 +54,11 @@
       "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min"
+        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max"
+        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k6-compact-max"
       }
     },
     {
@@ -69,20 +69,20 @@
         "reason": "BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k6-compact for 1x RTX)"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (official EXLR8 v4 K1.5, --exlr8-manifest k1p5, 2x RTX + 6 Sparks)"
+        "status": "current",
+        "report": "benchmarks/kimi_k3/2026-12-16-smoke-kimi-k3-1-pro-exlr8-k1p5-2rtx-6spark-kimi-k31-exlr8-k1p5-max"
       }
     },
     {
       "family": "kimi_k3",
       "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact core + K1.5 pmul1x-f16 experts, 1x RTX + 5 Sparks)"
+        "status": "current",
+        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-1rtx-5spark-kimi-k31-mc-exlr8-k1p5-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact core + K1.5 pmul1x-f16 experts, 2x RTX + 6 Sparks)"
+        "status": "current",
+        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-2rtx-6spark-kimi-k31-mc-exlr8-k1p5-max"
       }
     },
     {
@@ -90,11 +90,11 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k8-compact-min"
+        "report": "benchmarks/glm5/2026-12-16-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max"
+        "report": "benchmarks/glm5/2026-12-16-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k6-compact-max"
       }
     },
     {
@@ -102,23 +102,23 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k8-compact-min"
+        "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k8-compact-max"
+        "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max"
       }
     },
     {
       "family": "glm5_flash",
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 1x RTX + 2 Sparks)"
+        "status": "current",
+        "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 2x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max"
       }
     },
     {
@@ -126,7 +126,7 @@
       "checkpoint": "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/mimo_v2/2026-12-04-smoke-mimo-v2-6-flash-mopd-1rtx-2spark-mimo26-flash-min"
+        "report": "benchmarks/mimo_v2/2026-12-16-smoke-mimo-v2-6-flash-mopd-1rtx-2spark-mimo26-flash-min"
       },
       "2rtx": {
         "status": "na",
@@ -142,7 +142,7 @@
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/mimo_v2/2026-12-04-smoke-mimo-v2-6-pro-mopd-2rtx-6spark-mimo-pro-max"
+        "report": "benchmarks/mimo_v2/2026-12-16-smoke-mimo-v2-6-pro-mopd-2rtx-6spark-mimo-pro-max"
       }
     },
     {
@@ -150,7 +150,7 @@
       "checkpoint": "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/qwen4/2026-12-05-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min"
+        "report": "benchmarks/qwen4/2026-12-16-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min"
       },
       "2rtx": {
         "status": "na",
@@ -162,47 +162,47 @@
       "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min"
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-12-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max"
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max"
       }
     },
     {
       "family": "qwen4_moe",
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 1x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 2x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max"
       }
     },
     {
       "family": "qwen4_moe",
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 1x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 2x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max"
       }
     },
     {
       "family": "qwen4_moe",
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 1x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (K6 compact, 2x RTX, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-2rtx-qwen4-35b-a3b-fitqp-k3-mc-max"
       }
     },
     {
@@ -210,11 +210,11 @@
       "checkpoint": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min"
+        "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max"
+        "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max"
       }
     },
     {
@@ -222,11 +222,11 @@
       "checkpoint": "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/muse_spark/2026-12-04-smoke-muse-spark-open-exl3-k4-mc-1rtx-4spark-muse-spark-exl3-k4-mc-min"
+        "report": "benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-1rtx-4spark-muse-spark-exl3-k4-mc-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/muse_spark/2026-12-04-smoke-muse-spark-open-exl3-k4-mc-2rtx-6spark-muse-mc-k8-compact-max"
+        "report": "benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-2rtx-6spark-muse-mc-k6-compact-max"
       }
     },
     {
@@ -234,11 +234,11 @@
       "checkpoint": "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k8-compact-min"
+        "report": "benchmarks/step5/2026-12-16-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k8-compact-max"
+        "report": "benchmarks/step5/2026-12-16-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max"
       }
     },
     {
@@ -246,11 +246,11 @@
       "checkpoint": "MiniMaxAI/MiniMax-M3.1-Flash",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
+        "report": "benchmarks/minimax_m3/2026-12-16-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
+        "report": "benchmarks/minimax_m3/2026-12-16-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
       }
     },
     {
@@ -258,11 +258,11 @@
       "checkpoint": "wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/inkling2/2026-12-04-smoke-inkling-2-small-exl3-k4-mc-1rtx-4spark-inkling2-exl3-min"
+        "report": "benchmarks/inkling2/2026-12-16-smoke-inkling-2-small-exl3-k4-mc-1rtx-4spark-inkling2-exl3-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/inkling2/2026-12-04-smoke-inkling-2-small-exl3-k4-mc-2rtx-6spark-inkling2-mc-k8-compact-max"
+        "report": "benchmarks/inkling2/2026-12-16-smoke-inkling-2-small-exl3-k4-mc-2rtx-6spark-inkling2-mc-k6-compact-max"
       }
     },
     {
@@ -270,7 +270,7 @@
       "checkpoint": "thinkingmachines/Inkling-2-Mini",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/inkling2_mini/2026-12-04-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx"
+        "report": "benchmarks/inkling2_mini/2026-12-17-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx"
       },
       "2rtx": {
         "status": "na",
@@ -282,11 +282,11 @@
       "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min"
+        "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max"
+        "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max"
       }
     },
     {
@@ -294,11 +294,11 @@
       "checkpoint": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min"
+        "report": "benchmarks/hy4/2026-12-17-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max"
+        "report": "benchmarks/hy4/2026-12-16-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max"
       }
     },
     {
@@ -306,19 +306,19 @@
       "checkpoint": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min"
+        "report": "benchmarks/ernie55_flash/2026-12-16-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max"
+        "report": "benchmarks/ernie55_flash/2026-12-16-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max"
       }
     },
     {
       "family": "lfm3",
       "checkpoint": "LiquidAI/LFM3-1.7B-NVFP4",
       "1rtx": {
-        "status": "pending",
-        "reason": "Pending v9 card (1x RTX TP1, 0 Sparks)"
+        "status": "current",
+        "report": "benchmarks/lfm3/2026-12-16-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min"
       },
       "2rtx": {
         "status": "na",
@@ -330,11 +330,11 @@
       "checkpoint": "Amazon-FMR/Ergo",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min"
+        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max"
+        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max"
       }
     },
     {
@@ -342,11 +342,11 @@
       "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min"
+        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max"
+        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max"
       }
     }
   ],
@@ -357,7 +357,7 @@
       "views": {
         "k8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max",
         "original": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max",
-        "k6-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max",
+        "k6-compact": "benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max",
         "fp8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max"
       }
     },
@@ -368,7 +368,7 @@
       "views": {
         "k8-compact": null,
         "original": null,
-        "k6-compact": null,
+        "k6-compact": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min",
         "fp8-compact": null
       }
     }
@@ -816,7 +816,7 @@
       "spark_ranks": 1,
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark"
+        "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark"
       }
     },
     {
@@ -825,7 +825,7 @@
       "spark_ranks": 4,
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark"
+        "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark"
       }
     }
   ],
@@ -835,8 +835,8 @@
       "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
       "spark_ranks": 1,
       "1rtx_spark": {
-        "status": "pending",
-        "reason": "Pending v9 comparison card (1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-1spark-qwen4-35b-a3b-fp8-1rtx-1spark"
       }
     },
     {
@@ -844,8 +844,8 @@
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
       "spark_ranks": 1,
       "1rtx_spark": {
-        "status": "pending",
-        "reason": "Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-1spark-qwen4-35b-a3b-mul1-1rtx-1spark"
       }
     },
     {
@@ -853,8 +853,8 @@
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
       "spark_ranks": 1,
       "1rtx_spark": {
-        "status": "pending",
-        "reason": "Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark"
       }
     },
     {
@@ -862,8 +862,8 @@
       "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
       "spark_ranks": 1,
       "1rtx_spark": {
-        "status": "pending",
-        "reason": "Pending v9 comparison card (K6 compact, 1x RTX + 1 Spark, RTX_EXPERT_LAYERS=0)"
+        "status": "current",
+        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark"
       }
     }
   ]
