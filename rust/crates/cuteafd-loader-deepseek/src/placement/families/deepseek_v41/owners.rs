@@ -591,7 +591,7 @@ impl<'a> NativePrograms<'a> {
                 ]);
             }
             lane.extend(sparse64(u, decode_rows));
-            lane.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(r * 17105)?);
+            lane.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(r as usize).1 as u64)?);
             add(&mut out, "lane", lane);
             // Cache producers: window storage and the source compressor storage(s).
             let windows = if placed { (0..40).filter(|&l| v41_attention_gpu(l) == rank).count() as u64 } else { 40 };
@@ -689,7 +689,7 @@ impl<'a> NativePrograms<'a> {
                 backbone.extend(self.attention_query(rows, Step::Decode)?);
                 backbone.extend(self.attention_output(rows, rows, Step::Decode)?);
                 backbone.extend(sparse64(rows, rows));
-                backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 17105)?);
+                backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(rows as usize).1 as u64)?);
                 if ranks == 1 {
                     backbone.extend(self.shared_ffn(rows, Step::Decode)?);
                     backbone.extend([

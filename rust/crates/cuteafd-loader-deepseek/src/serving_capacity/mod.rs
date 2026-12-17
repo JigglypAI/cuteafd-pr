@@ -1,5 +1,6 @@
 pub mod deepseek;
 pub mod v41_graphs;
+pub mod v41_router_planes;
 pub mod v41_routes;
 pub mod v41_workspace;
 pub mod v4_graphs;

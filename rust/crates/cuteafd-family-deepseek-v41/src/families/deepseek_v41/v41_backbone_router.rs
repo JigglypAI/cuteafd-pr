@@ -16,7 +16,7 @@ use crate::shared::memory::row_window::RowWindow;
 thread_local! {
     static PRIVATE_ALIAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-const ROW_BYTES: [usize; 6] = [10240, 1, 1536, 24, 24, 5280];
+use cuteafd_loader_deepseek::serving_capacity::v41_router_planes::{self, ROW_BYTES};
 
 unsafe fn record_v41_routes(usage: Option<&cuteafd_ffi::expert_usage::ExpertUsage<'_>>,
     device: i32, layer: usize, ids: *const std::ffi::c_void, rows: usize,
@@ -44,35 +44,21 @@ pub struct BackboneRouterStorage<'a> {
     unit: u32,
 }
 impl<'a> BackboneRouterStorage<'a> {
-    /// Packing order inside `arena`: `input` (256 B) -> `expert_input` (256 B) ->
-    /// `scores` (32 B, >=16 B for AOT router) -> `ids` (32 B) -> `routing` (8 B) -> `mask` (16 B).
-    const LAYOUT_ORDER: [usize; 6] = [0, 5, 2, 3, 4, 1];
-
     pub fn storage_bytes(rows: u32, unit: u32) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid router storage rows/unit");
-        let logical: usize = Self::allocation_sizes(rows).into_iter().sum();
-        Ok(cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical)?)
+        Ok(cuteafd_core::aligned_device::aligned_64k_raw_bytes(v41_router_planes::layout(rows as usize).1)?)
     }
-    fn allocation_sizes(rows: u32) -> [usize; 6] { ROW_BYTES.map(|n| n * rows as usize) }
     pub fn new(library: &'a NativeLibrary, rows: u32, unit: u32) -> Result<Rc<Self>> {
         Self::storage_bytes(rows, unit)?;
-        let sizes = Self::allocation_sizes(rows);
-        let logical: usize = sizes.into_iter().sum();
+        let (offsets, logical) = v41_router_planes::layout(rows as usize);
         let arena = DeviceAllocation::aligned_64k(library, logical, Tag::workspace("v41/backbone-router"))?;
-        let mut buffers = [arena.buffer; 6];
-        let mut offset = 0usize;
-        for index in Self::LAYOUT_ORDER {
-            let bytes = sizes[index];
-            buffers[index] = CuteafdDeviceBuffer {
-                ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
-                bytes,
-                ..arena.buffer
-            };
-            offset += bytes;
-        }
-        ensure!(offset == logical, "router storage arena layout mismatch");
+        let buffers = [0, 1, 2, 3, 4, 5].map(|plane| CuteafdDeviceBuffer {
+            ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offsets[plane]).cast(),
+            bytes: ROW_BYTES[plane] * rows as usize,
+            ..arena.buffer
+        });
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             arena,
@@ -1559,11 +1545,29 @@ mod storage_bytes_tests {
     #[test]
     fn router_storage_bytes_equal_planned_allocations() -> Result<()> {
         for unit in [4096, 2752, 2048] {
-            let logical = BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>();
+            let logical = v41_router_planes::layout(8192).1;
             assert_eq!(
                 BackboneRouterStorage::storage_bytes(8192, unit)?,
                 cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical)?
             );
+        }
+        Ok(())
+    }
+
+    /// The routed experts take hidden, wire, ids and routing from here and refuse a plane that isn't 16-byte aligned: with an odd
+    /// `--decode-rows` the routing plane was not, and the server's first decode round failed.
+    #[test]
+    fn decode_lanes_of_any_row_count_hand_the_experts_aligned_planes() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        for rows in 1..=256 {
+            let storage = BackboneRouterStorage::new(&lib, rows, rows)?;
+            let arena = storage.arena.buffer.ptr as usize..storage.arena.buffer.ptr as usize + storage.arena.buffer.bytes;
+            for (plane, buffer) in storage.buffers.iter().enumerate() {
+                let start = buffer.ptr as usize;
+                assert!(start % 16 == 0 && arena.contains(&start) && start + buffer.bytes <= arena.end
+                    && buffer.bytes == ROW_BYTES[plane] * rows as usize, "plane {plane} of {rows} rows");
+            }
         }
         Ok(())
     }
@@ -1598,11 +1602,7 @@ mod storage_bytes_tests {
                 "input 64 KiB aligned");
             assert_eq!(storage.buffers[5].ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K, 0,
                 "expert_input 64 KiB aligned");
-            assert_eq!(rel(0) % 256, 0, "input 256B aligned");
-            assert_eq!(rel(5) % 256, 0, "expert_input 256B aligned");
-            assert_eq!(rel(2) % 16, 0, "scores 16B aligned for AOT router");
-            assert_eq!(rel(3) % 4, 0, "ids 4B aligned");
-            assert_eq!(rel(4) % 4, 0, "routing 4B aligned");
+            for plane in 0..6 { assert_eq!(rel(plane) % v41_router_planes::ALIGN, 0, "plane {plane} aligned"); }
 
             for nvfp4 in [false, true] {
                 let width = request_hidden_format(nvfp4).1;
