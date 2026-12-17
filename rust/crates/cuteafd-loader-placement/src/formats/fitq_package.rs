@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 pub struct Layer {
     /// Code ids ordered by tile size, never the integer marker value.
     pub codes: Vec<usize>,
+    /// Total stored bytes per marker, including all companions.
+    pub bytes_by_code: BTreeMap<usize, u64>,
     pub trellis: u64,
     pub signs: u64,
     pub row_scales: u64,
@@ -91,7 +93,7 @@ pub fn plan(
 ) -> Result<BTreeMap<String, Layer>> {
     let modules = checked_map(headers, metadata)?;
     check_payloads(headers, &modules, read)?;
-    plan_map(&modules, metadata)
+    plan_map(&modules, metadata, usize::MAX)
 }
 
 /// Metadata-only estimate. Call plan with a companion reader to validate stored data.
@@ -99,10 +101,14 @@ pub fn plan_headers(
     headers: &[SafetensorsTensorMetadata],
     metadata: &Value,
 ) -> Result<BTreeMap<String, Layer>> {
-    plan_map(&checked_map(headers, metadata)?, metadata)
+    plan_map(&checked_map(headers, metadata)?, metadata, usize::MAX)
 }
 
-fn plan_map(modules: &Exl3StorageMap, metadata: &Value) -> Result<BTreeMap<String, Layer>> {
+fn plan_map(
+    modules: &Exl3StorageMap,
+    metadata: &Value,
+    backbone_layers: usize,
+) -> Result<BTreeMap<String, Layer>> {
     let mut layers = BTreeMap::<String, Layer>::new();
     let mut seen_base = false;
     for (name, module) in modules {
@@ -115,8 +121,8 @@ fn plan_map(modules: &Exl3StorageMap, metadata: &Value) -> Result<BTreeMap<Strin
             "{name}: unsupported routed code {}",
             bits_tag(key)
         );
-        seen_base |=
-            cuteafd_loader_io::formats::exl3_storage::declares_bits(&metadata["bits"], key);
+        seen_base |= !cuteafd_loader_io::formats::exl3_contract::mtp(name, backbone_layers)
+            && cuteafd_loader_io::formats::exl3_storage::declares_bits(&metadata["bits"], key);
         let entry = layers.entry(layer.to_owned()).or_default();
         if !entry.codes.contains(&key) {
             entry.codes.push(key);
@@ -132,18 +138,22 @@ fn plan_map(modules: &Exl3StorageMap, metadata: &Value) -> Result<BTreeMap<Strin
             }
         }
         let (k, n) = (module.input_features, module.output_features);
-        add(&mut entry.trellis, trellis_bytes(k, n, key) as u64)?;
-        add(&mut entry.signs, 2 * k as u64)?;
-        add(&mut entry.signs, 2 * n as u64)?;
-        add(&mut entry.row_scales, 2 * n as u64)?;
-        add(&mut entry.markers, 4)?;
-    }
-    ensure!(seen_base, "FITQ base bits disagree with all routed codes");
-    for layer in layers.values_mut() {
-        for bytes in [layer.trellis, layer.signs, layer.row_scales, layer.markers] {
-            add(&mut layer.stored_bytes, bytes)?;
+        let by_code = entry.bytes_by_code.entry(key).or_default();
+        for (field, bytes) in [
+            (&mut entry.trellis, trellis_bytes(k, n, key) as u64),
+            (&mut entry.signs, 2 * (k as u64 + n as u64)),
+            (&mut entry.row_scales, 2 * n as u64),
+            (&mut entry.markers, 4),
+        ] {
+            add(field, bytes)?;
+            add(by_code, bytes)?;
+            add(&mut entry.stored_bytes, bytes)?;
         }
     }
+    ensure!(
+        seen_base,
+        "FITQ base bits disagree with backbone routed codes"
+    );
     Ok(layers)
 }
 

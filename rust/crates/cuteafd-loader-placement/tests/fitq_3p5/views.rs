@@ -240,6 +240,7 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
             };
             *counter += h.byte_length;
             entry.stored_bytes += h.byte_length;
+            *entry.bytes_by_code.entry(code).or_default() += h.byte_length;
             fields.insert(h.name.clone(), h.clone());
             Ok(())
         })?;
@@ -372,6 +373,7 @@ fn mixed_views() -> Result<()> {
         for view in ["original", "k6-compact", "k8-compact"] {
             let mut counts = [0usize; 2];
             let mut expected = 0;
+            let mut by_layer = BTreeMap::<String, BTreeMap<usize, u64>>::new();
             let mut fields = BTreeMap::new();
             let mut matrices = Vec::new();
             let layers = visit_view(&root, view, |shard, h, id| {
@@ -394,7 +396,11 @@ fn mixed_views() -> Result<()> {
                 } else {
                     128
                 };
-                expected += 128 * (rate * 32.) as u64 + 2 * (256 + 128 + outputs) + 4;
+                let bytes = 128 * (rate * 32.) as u64 + 2 * (256 + 128 + outputs) + 4;
+                expected += bytes;
+                let layer = stem.split_once(".experts.").unwrap().0.to_owned();
+                let totals = by_layer.entry(layer).or_default();
+                *totals.entry([1033, high][tier]).or_default() += bytes;
                 if view == "k6-compact" {
                     matrices.push((shard.to_owned(), stem.to_owned(), id));
                 }
@@ -404,7 +410,9 @@ fn mixed_views() -> Result<()> {
                 counts.iter().sum::<usize>(),
                 if view == "original" { 480 } else { 576 }
             );
+            assert_eq!(by_layer.len(), layers.len());
             for (name, layer) in &layers {
+                assert_eq!(layer.bytes_by_code, by_layer[name]);
                 assert_eq!(
                     layer.occupied_tiers([1033, high])?,
                     [!name.starts_with("mtp."), true]

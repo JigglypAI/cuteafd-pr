@@ -21,7 +21,8 @@ use std::{
 };
 
 /// Return stored bytes for the selected routed projections, excluding dense
-/// core tensors. Validate the selected core, index, and companions together.
+/// core tensors and the original view's unquantized BF16 drafter experts.
+/// Compact views include the drafter's stored FITQ projections. Validate the selected core, index, and companions together.
 pub fn plan_view(root: &Path, view: &str) -> Result<BTreeMap<String, Layer>> {
     visit_view(root, view, |_, _, _| Ok(()))
 }
@@ -94,9 +95,7 @@ pub fn visit_view(
         Ok(bytes)
     })?;
     modules.retain(|name, _| routed(name));
-    if config["model_type"] == "qwen4_moe" {
-        check_qwen4(text, &modules, mode.compact())?;
-    }
+    check_experts(&config, &modules, mode.compact())?;
     let q_codes: BTreeSet<_> = modules
         .values()
         .map(|m| m.bits)
@@ -116,7 +115,7 @@ pub fn visit_view(
             );
         }
     }
-    let layers = plan_map(&modules, &manifest)?;
+    let layers = plan_map(&modules, &manifest, layers)?;
     for h in &members {
         let (stem, _) = h.name.rsplit_once('.').context("missing field suffix")?;
         if let Some(module) = modules.get(stem) {
@@ -161,7 +160,8 @@ fn selected_headers(
     Ok(result)
 }
 
-fn check_qwen4(text: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<()> {
+fn check_experts(config: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<()> {
+    let text = config.get("text_config").unwrap_or(config);
     let field = |key: &str| {
         text[key]
             .as_u64()
@@ -170,26 +170,73 @@ fn check_qwen4(text: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<
     };
     let hidden = field("hidden_size")?;
     let intermediate = field("moe_intermediate_size")?;
-    let experts = field("num_experts")?;
-    let mut count = 0;
-    for (prefix, layers) in [
-        ("model.language_model.layers", field("num_hidden_layers")?),
-        (
+    let layers = field("num_hidden_layers")?;
+    let backbone = "model.language_model.layers";
+    let (experts, first, draft_prefix, draft_first, draft_key) = match config["model_type"].as_str()
+    {
+        Some("qwen4_moe") => (
+            field("num_experts")?,
+            0,
             "mtp.layers",
-            if compact {
-                text["mtp_num_hidden_layers"].as_u64().unwrap_or(0)
-            } else {
-                0
-            },
+            0,
+            "mtp_num_hidden_layers",
         ),
-    ] {
-        for layer in 0..layers {
+        Some("glm5_next") => {
+            let first = text["first_k_dense_replace"]
+                .as_u64()
+                .filter(|&n| n < layers)
+                .context("invalid first_k_dense_replace")?;
+            if let Some(types) = text.get("mlp_layer_types") {
+                let types = types.as_array().context("invalid mlp_layer_types")?;
+                ensure!(
+                    types.len() as u64 == layers
+                        && types.iter().enumerate().all(|(i, kind)| kind
+                            == if (i as u64) < first {
+                                "dense"
+                            } else {
+                                "sparse"
+                            }),
+                    "inconsistent GLM expert layers"
+                );
+            }
+            (
+                field("n_routed_experts")?,
+                first,
+                backbone,
+                layers,
+                "num_nextn_predict_layers",
+            )
+        }
+        other => anyhow::bail!("unsupported FITQ MC family {other:?}"),
+    };
+    let draft = if compact {
+        text.get(draft_key)
+            .map(|v| v.as_u64().context("invalid draft layer count"))
+            .transpose()?
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let end = draft_first
+        .checked_add(draft)
+        .context("draft layer overflow")?;
+    let mut count = 0;
+    for (prefix, range) in [(backbone, first..layers), (draft_prefix, draft_first..end)] {
+        for layer in range {
             for expert in 0..experts {
+                let mut gate = None;
                 for projection in ["gate_proj", "up_proj", "down_proj"] {
                     let name = format!("{prefix}.{layer}.mlp.experts.{expert}.{projection}");
                     let m = modules
                         .get(&name)
                         .with_context(|| format!("missing routed projection {name}"))?;
+                    match projection {
+                        "gate_proj" => gate = Some(m.bits),
+                        "up_proj" => {
+                            ensure!(gate == Some(m.bits), "gate/up code mismatch at {name}")
+                        }
+                        _ => {}
+                    }
                     let dims = if projection == "down_proj" {
                         (intermediate, hidden)
                     } else {
@@ -199,25 +246,68 @@ fn check_qwen4(text: &Value, modules: &Exl3StorageMap, compact: bool) -> Result<
                         (m.input_features as u64, m.output_features as u64) == dims,
                         "wrong expert geometry at {name}"
                     );
-                    // Qwen4 gate/up may use a full-hidden rotation (2048 in the
-                    // production model). Down projections always use 128.
+                    // Gate/up may use a full-hidden rotation. Down projections always use 128.
                     let rotation = m.rotation()[0];
                     ensure!(
                         rotation == 128 || (projection != "down_proj" && rotation as u64 == hidden),
-                        "invalid Qwen4 input rotation {rotation} at {name}"
+                        "invalid expert input rotation {rotation} at {name}"
                     );
                     count += 1;
                 }
             }
         }
     }
-    ensure!(modules.len() == count, "unexpected Qwen4 projection");
+    ensure!(modules.len() == count, "unexpected routed projection");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires the encoder's tiny mixed GLM Flash packages"]
+    fn glm_expert_ranges() -> Result<()> {
+        let samples =
+            std::path::PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").context("samples")?);
+        for mix in ["3P5", "4"] {
+            let root = samples.join(format!("glm5-flash-tiny-FITQp-K3-{mix}M3P25-MC"));
+            for mode in ["original", "k6-compact", "k8-compact"] {
+                let layers = plan_view(&root, mode)?;
+                assert_eq!(layers.len(), if mode == "original" { 2 } else { 3 });
+                for layer in layers.values() {
+                    assert_eq!(
+                        layer.bytes_by_code.values().sum::<u64>(),
+                        layer.stored_bytes
+                    );
+                }
+            }
+            let view = CheckpointView::select(&root, CoreView::K6Compact)?;
+            let config = view.config()?;
+            let headers = selected_headers(&root, view.weight_map().unwrap())?;
+            let mut modules = derive_storage_map(&headers)?;
+            modules.retain(|name, _| routed(name));
+            check_experts(&config, &modules, true)?;
+            if mix == "3P5" {
+                assert!(plan_map(&modules, &serde_json::json!({"bits":4}), 5).is_err());
+            }
+            let up = "model.language_model.layers.3.mlp.experts.0.up_proj";
+            let original = modules[up].bits;
+            modules.get_mut(up).unwrap().bits = if original == 3 { 4 } else { 3 };
+            assert!(check_experts(&config, &modules, true)
+                .unwrap_err()
+                .to_string()
+                .contains("gate/up"));
+            modules.remove(up).unwrap();
+            assert!(check_experts(&config, &modules, true)
+                .unwrap_err()
+                .to_string()
+                .contains(up));
+            modules.retain(|k, _| !k.contains(".layers.3."));
+            assert!(check_experts(&config, &modules, true).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires verified FITQ MC samples"]
     fn flat_views() -> Result<()> {
@@ -275,10 +365,10 @@ mod tests {
         }
         let mut routed_modules = modules;
         routed_modules.retain(|name, _| routed(name));
-        let text = &selected.config()?["text_config"];
-        assert!(check_qwen4(text, &routed_modules, false).is_err());
+        let config = selected.config()?;
+        assert!(check_experts(&config, &routed_modules, false).is_err());
         routed_modules.remove(up).unwrap();
-        assert!(check_qwen4(text, &routed_modules, true).is_err());
+        assert!(check_experts(&config, &routed_modules, true).is_err());
         let core = index["lm_head.trellis"].clone();
         index.insert(format!("{up}.trellis"), core);
         assert!(selected_headers(&dir, &index)
@@ -309,7 +399,7 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(root.join("quantize_config.json"))?)?;
             let modules = parse_storage_map("quantize_config.json", &quant["tensor_storage"])?;
             check_fitq_format(&quant, &modules).map_err(anyhow::Error::msg)?;
-            check_qwen4(&config["text_config"], &modules, false)?;
+            check_experts(&config, &modules, false)?;
             let mut counts = [0; 2];
             for (name, m) in &modules {
                 assert_eq!(m.bits, key);
