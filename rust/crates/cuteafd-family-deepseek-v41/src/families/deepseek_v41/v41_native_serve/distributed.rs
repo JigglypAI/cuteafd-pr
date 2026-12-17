@@ -254,7 +254,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             ))?,
             admission::scoped(d, "engram", || PlacedEngram::new(&ew, capacity as usize, PlacedEngram::device_bytes(&lib, map, capacity as usize)?))?,
             admission::scoped(d, "target head", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], capacity as usize,
-                DistributedTargetHead::device_bytes(capacity as usize, 64640)?, true))?,
+                DistributedTargetHead::device_bytes(capacity as usize, 64640)?))?,
             admission::scoped(d, "target taps", || devices[1]
                 .own(|| TargetTapWave::new(&lib, decoder_capacity as usize, TargetTapWave::device_bytes(decoder_capacity as usize)?)))?,
             Duration::from_secs(120),
@@ -323,7 +323,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             DistributedExecution::on_storage(&producers, &producer_storage)?,
             PlacedEngram::on_storage(&ew, &engram_storage)?,
             admission::scoped(p, "target heads", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]],
-                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?, false))?,
+                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?))?,
             devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
             Duration::from_secs(120),
         )

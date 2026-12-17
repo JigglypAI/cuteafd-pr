@@ -1283,7 +1283,7 @@ mod tests {
                 )?,
                 PlacedEngram::new(&ew, 16, PlacedEngram::device_bytes(&lib, map, 16)?)?,
                 DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?, true)?,
+                    DistributedTargetHead::device_bytes(16, 64640)?)?,
                 devices[1]
                     .own(|| TargetTapWave::new(&lib, 16, TargetTapWave::device_bytes(16)?))?,
                 Duration::from_secs(120),
@@ -1325,7 +1325,7 @@ mod tests {
                 DistributedExecution::on_storage(&producers, &producer_storage)?,
                 PlacedEngram::on_storage(&ew, &engram_storage)?,
                 DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?, true)?,
+                    DistributedTargetHead::device_bytes(16, 64640)?)?,
                 devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
                 Duration::from_secs(120),
             )?;

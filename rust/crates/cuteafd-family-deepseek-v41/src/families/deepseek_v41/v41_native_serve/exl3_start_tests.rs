@@ -292,17 +292,17 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                 "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"),
                 "scratch_bytes": 256}))});
             let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), dspark)?;
-            let head = |rank, ranks, rows: usize, decode| CoreScratch::device_bytes(&library,
-                &[Matrix::of(&core_layout(&catalog.exl3_core()["head"], rank, ranks)?)?], Rows::of(rows, decode));
+            let head = |rank, ranks, rows: usize| CoreScratch::device_bytes(&library,
+                &[Matrix::of(&core_layout(&catalog.exl3_core()["head"], rank, ranks)?)?], Rows::of(rows, true));
             let placement = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
             for ranks in [1usize, 2] {
                 for (reserve, unit, slots, decode, lanes) in SHAPES {
                     let case = format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit} decode {decode}", quant.name);
-                    let heads = |rows: usize, decode| -> Result<Vec<usize>> { Ok(if ranks == 1 {
-                        vec![TargetHeadWave::device_bytes(rows)? + head(0, 1, rows, decode)?]
+                    let heads = |rows: usize| -> Result<Vec<usize>> { Ok(if ranks == 1 {
+                        vec![TargetHeadWave::device_bytes(rows)? + head(0, 1, rows)?]
                     } else {
                         let [left, right] = DistributedTargetHead::device_bytes(rows, 64640)?;
-                        vec![left + head(0, 2, rows, decode)?, right + head(1, 2, rows, decode)?]
+                        vec![left + head(0, 2, rows)?, right + head(1, 2, rows)?]
                     }) };
                     let sources = |rank: usize| [2usize, 8, 14, 20].into_iter().filter(|&layer| ranks == 1
                         || placement.attention(layer).unwrap() == rank)
@@ -322,7 +322,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                         let follower = |rows: usize, unit| if rank + 1 == ranks { IndexSelectionWave::follower_storage_bytes(rows, unit) } else { Ok(0) };
                         lane("index", owners.index.wave_bytes(decode)? + IndexSelectionWave::storage_bytes(decode as usize, decode as usize)?
                             + follower(decode as usize, decode as usize)?);
-                        lane("target head", heads(decode as usize, true)?[rank]);
+                        lane("target head", heads(decode as usize)?[rank]);
 
                         let mut slot = |name: &str, runtime| report.equal(format!("{case} GPU{rank} prefill {name}"), runtime,
                             group(&slots_plan, rank, &format!("prefill slots {name}")));
@@ -331,7 +331,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                             + CompressorStorage::device_bytes(&sources(rank), reserve as usize, unit as usize)?);
                         slot("index", owners.index.storage_bytes(unit, false)? + IndexSelectionWave::storage_bytes(reserve as usize, unit as usize)?
                             + follower(reserve as usize, unit as usize)?);
-                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS, false)?[rank]);
+                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]);
                     }
                     // The shared halves are priced from headers before they are loaded.
                     report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit, false)?,

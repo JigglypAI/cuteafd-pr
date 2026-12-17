@@ -119,7 +119,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         TargetHeadWeights::device_bytes(&catalog)?,
         16 * 1024 * 1024,
     )?;
-    let head = head_weights.wave(&vocabulary, 16, TargetHeadWave::device_bytes(16)?, true)?;
+    let head = head_weights.wave(&vocabulary, 16, TargetHeadWave::device_bytes(16)?)?;
     let mut pass = TargetPass::new(
         embedding,
         lane,
@@ -147,7 +147,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
             EngramDeviceRows::new(&lib, 80, EngramDeviceRows::device_bytes(80)?)?,
             [EngramGate::new(&engram_weights[0], 80, 128 * 1024 * 1024)?,
              EngramGate::new(&engram_weights[1], 80, 128 * 1024 * 1024)?],
-            head_weights.wave(&vocabulary, 16, TargetHeadWave::device_bytes(16)?, true)?,
+            head_weights.wave(&vocabulary, 16, TargetHeadWave::device_bytes(16)?)?,
             TargetTapWave::new(&lib, 80, TargetTapWave::device_bytes(80)?)?,
             Duration::from_secs(120),
         )?;

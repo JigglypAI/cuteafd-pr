@@ -360,10 +360,10 @@ impl<'a> NativePrograms<'a> {
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
-            // Of a prefill unit the vocabulary only projects the rows a slot's head holds. The drafter takes its context
-            // from it, through the main projection and the KV ones; its other matrices only draft.
+            // The drafter takes its context from a prefill unit, through the main projection and the KV ones; its other
+            // matrices only draft. The vocabulary always counts as decode (`head_scratch`).
             let prefill = match layout.stem.as_str() {
-                "head" => cuteafd_core::V41_VERIFY_ROWS,
+                "head" => 0,
                 stem if stem.starts_with("mtp.") && !stem.ends_with(".main_proj") && !stem.ends_with(".attn.wkv") => 0,
                 _ => v41_routes::MAX_ROWS,
             };
@@ -530,9 +530,10 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// Scratch of one projection through `mode`'s resident copy of the vocabulary.
-    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64, decode: bool) -> Result<Vec<u64>> {
+    /// An EXL3 one decodes wherever it is, so a prompt's first token comes from the programs of all the others.
+    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64) -> Result<Vec<u64>> {
         match mode {
-            Fp8Head::Exl3 => self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
+            Fp8Head::Exl3 => self.owner_scratch(Rows::of(rows as usize, true), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
             Fp8Head::Packed => Ok(vec![self.packed_vocabulary_scratch(rows, n)?]),
             _ => Ok(vec![self.vocabulary_scratch(rows, n)?]),
         }
@@ -601,7 +602,7 @@ impl<'a> NativePrograms<'a> {
                     u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
-            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64, false)?;
+            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?;
             add(&mut out, "target heads", head.repeat(slots));
         }
         Ok(out)
@@ -610,7 +611,7 @@ impl<'a> NativePrograms<'a> {
     /// One pass's target head on `rank` at `head_rows` rows, with the GEMV
     /// scratch of `head_mode`'s resident copy when target logits project
     /// through it.
-    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64, decode: bool) -> Result<Vec<u64>> {
+    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
         const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
         const MASK: u64 = VOCAB.div_ceil(32) * 4;
@@ -634,7 +635,7 @@ impl<'a> NativePrograms<'a> {
             }
             requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
         }
-        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64, decode)?); }
+        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
         Ok(requests)
     }
 
@@ -697,7 +698,7 @@ impl<'a> NativePrograms<'a> {
                         rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
-                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows, true)?);
+                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
             }
         }
         Ok(out)
@@ -770,7 +771,7 @@ impl<'a> NativePrograms<'a> {
                 ]);
                 if rank == decoder { lane.extend([live * 8; 2]); }
             }
-            if head_mode.draft() { lane.extend(self.head_scratch(head_mode, live, VOCAB / ranks as u64, true)?); }
+            if head_mode.draft() { lane.extend(self.head_scratch(head_mode, live, VOCAB / ranks as u64)?); }
             if rank == decoder {
                 lane.extend(stage.repeat(3));
                 lane.extend(&shared);
@@ -1061,8 +1062,8 @@ pub(super) mod tests {
         // Both EXL3 heads, whole and halved, up to the widest verify step and draft lane.
         for n in [VOCAB, VOCAB / 2] {
             let head = Matrix::Dense { k: 5120, n: n as usize, bits: 6, side: 1, f32: true };
-            for (rows, decode) in [(224, true), (64, false)] {
-                assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, rows, n, decode)?) as i64, charged(&[head], Rows::of(rows as usize, decode)));
+            for rows in [64, 224] {
+                assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, rows, n)?) as i64, charged(&[head], Rows::of(rows as usize, true)));
             }
         }
         let mut mixed = exl3_core();
@@ -1072,16 +1073,15 @@ pub(super) mod tests {
     }
 
     /// Heads decode more than 128 rows: the target head verifies up to `V41_VOCAB_ROWS`, the widest draft lane proposes 224.
-    /// Those run the exact programs piece by piece. A prefill slot's head runs V4.1's own, and a package without them is
-    /// refused, whole head or halves.
+    /// Those run the exact programs piece by piece, so a head needs none of V4.1's own. A package without one that another
+    /// matrix needs is refused.
     #[test]
-    fn every_head_step_has_a_program_or_the_package_is_refused() -> Result<()> {
+    fn heads_decode_every_row_and_a_package_without_a_program_is_refused() -> Result<()> {
         let draft = cuteafd_core::v41_draft_members(cuteafd_core::V41_MAX_REQUESTS, 7) * 7;
         assert!(v41_routes::DECODE_ROWS < draft && draft <= cuteafd_core::V41_VOCAB_ROWS);
         let manifest = manifest();
         for sms in [170, 188] {
             let exl3 = NativePrograms::new(&manifest, sms)?.with_core(&exl3_core(), true)?;
-            let own = exl3.own_programs()?;
             for n in [VOCAB, VOCAB / 2] {
                 let [head] = exl3.exl3(&[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
                 for rows in [1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
@@ -1089,19 +1089,16 @@ pub(super) mod tests {
                     assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
                     assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::of(v41_routes::DECODE_ROWS, true), sms as usize)?);
                 }
-                for rows in 1..=cuteafd_core::V41_VERIFY_ROWS {
-                    let launches = head.launches(rows, sms as usize);
-                    assert!(!launches.is_empty() && launches.iter().all(|launch| own.contains(&launch.program)), "{n} {rows} rows");
-                    assert!(launches.last().unwrap().program.ends_with("_f32"));
-                }
             }
+            let own = exl3.own_programs()?;
+            assert!(own.iter().all(|name| !name.ends_with("_f32")), "{own:?}");
             let package = |without: &str| json!({"families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
                 "programs": own.iter().filter(|name| *name != without).map(|name| json!({"name": format!("dense_trellis_k6_{name}")})).collect::<Vec<_>>()});
-            let gemm = "v41_prefill_a16_k6_s1_f32";
-            assert!(own.contains(gemm));
             assert!(cuteafd_ffi::v41_core::missing(&package(""), &own)?.is_empty());
-            let error = format!("{:#}", exl3.require_trellis_programs(&package(gemm)).unwrap_err());
-            assert!(error.contains(gemm), "{error}");
+            for name in &own {
+                let error = format!("{:#}", exl3.require_trellis_programs(&package(name)).unwrap_err());
+                assert!(error.contains(name), "{error}");
+            }
         }
         Ok(())
     }
@@ -1308,7 +1305,7 @@ pub(super) mod tests {
                 }
                 // One slot set per GPU; four slot passes' heads in it (prefill slots stay at verify-width 64).
                 assert_eq!(owner(&target, rank, "prefill slots target heads"),
-                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS, true)?));
+                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
                 assert!(owner(&target, rank, "prefill slots lane") > owner(&target, rank, "lane 0 backbone"));
             }
             // The packed arena plus one prompt suffix per request slot.
@@ -1513,8 +1510,8 @@ pub(super) mod tests {
                 for n in [64640, VOCAB] {
                     assert_eq!(programs.vocabulary_scratch(rows, n)?, 512 + 5120 + 655360);
                     assert_eq!(programs.packed_vocabulary_scratch(rows, n)?, 655360);
-                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n, true)?, [655360]);
-                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n, true)?, [512 + 5120 + 655360]);
+                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n)?, [655360]);
+                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n)?, [512 + 5120 + 655360]);
                 }
             }
             assert!(programs.vocabulary_scratch(0, VOCAB).is_err());
