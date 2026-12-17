@@ -79,8 +79,8 @@ pub(super) fn qualify<'w, 'a>(
                 if overlap {
                     assert_eq!(outputs, expected[step], "overlap differs: per_lane={per_lane}, step={step}");
                 } else { expected.push(outputs.clone()); }
-                draft.commit_batch(first, requests, &mut a, &vec![width as u32; members[0].len()])?;
-                draft.commit_batch(second, requests, &mut b, &vec![width as u32; members[1].len()])?;
+                draft.commit_batch(first, requests, &mut a, &vec![width as u32; members[0].len()], Step::Decode)?;
+                draft.commit_batch(second, requests, &mut b, &vec![width as u32; members[1].len()], Step::Decode)?;
                 for (slots, bytes) in members.iter().zip(&outputs) {
                     for (&slot, row) in slots.iter().zip(bytes.chunks_exact(129280 * 4)) {
                         let next = row.chunks_exact(4).enumerate().map(|(i, b)|

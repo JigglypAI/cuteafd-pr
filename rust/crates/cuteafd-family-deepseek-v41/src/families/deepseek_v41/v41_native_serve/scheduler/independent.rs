@@ -100,7 +100,7 @@ struct Commit<'r, 'q, 'w, 'd, 'a, P: VerificationTarget<'a>, C: DraftChain<'a>> 
 impl<'a, P: VerificationTarget<'a>, C: DraftChain<'a>> LaneCommit for Commit<'_, '_, '_, '_, 'a, P, C> {
     fn begin(&mut self) -> Result<()> {
         if let Some(draft) = self.draft.borrow_mut().as_deref_mut() {
-            draft.begin_queued_commit(self.lane, self.pass, &self.requests.borrow(), self.batch, self.accepted)?;
+            draft.begin_queued_commit(self.lane, Step::Decode, self.pass, &self.requests.borrow(), self.batch, self.accepted)?;
         }
         self.pass.enqueue_cache_commit(&self.requests.borrow(), self.batch, self.accepted)
     }

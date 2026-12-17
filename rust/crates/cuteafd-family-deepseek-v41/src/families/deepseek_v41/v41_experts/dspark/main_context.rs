@@ -3,7 +3,7 @@ use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkProjection, DsparkWeights, ProjectionKind};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowChunk, WindowWrite};
-use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
+use crate::families::deepseek_v41::v41_core_matrix::{CoreScratch, Step};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -27,7 +27,7 @@ pub struct DsparkMainContext<'weights, 'library> {
     frequencies: DeviceAllocation<'library>,
     rotated: [DeviceAllocation<'library>; 3],
     capacity: u32,
-    graph: BindingGraphs<'library, u32>,
+    graph: BindingGraphs<'library, (u32, Step)>,
     ready: Option<u32>,
     pending_writes: Option<[WindowWrite; 3]>,
     commit_descriptors: [DeviceAllocation<'library>; 3],
@@ -176,10 +176,10 @@ impl DsparkMainContext<'_, '_> {
     fn synchronize(&self) -> Result<()> {
         unsafe { self.stream.library.cuda_stream_synchronize(self.stream.raw) }
     }
-    /// The context of one prefill unit, or with `decode` of one decode step's accepted rows.
-    unsafe fn enqueue(&mut self, rows: u32, decode: bool) -> Result<()> {
+    /// The context of one prefill unit or of one decode step's rows. Lane 0's owner takes both, so every caller names the step.
+    unsafe fn enqueue(&mut self, rows: u32, step: Step) -> Result<()> {
         let stream = self.stream.raw;
-        if decode { self.main.begin_decode(stream) } else { self.main.begin(stream) }
+        self.main.begin_step(stream, step);
         unsafe {
             self.ops
                 .frequencies(self.positions.buffer, self.frequencies.buffer, rows, stream)?;
@@ -225,6 +225,7 @@ impl DsparkMainContext<'_, '_> {
         &mut self,
         input: CuteafdDeviceBuffer,
         positions: &[u64],
+        step: Step,
     ) -> Result<()> {
         self.ready = None;
         let rows = u32::try_from(positions.len())?;
@@ -244,14 +245,14 @@ impl DsparkMainContext<'_, '_> {
             .flat_map(|p| p.to_le_bytes())
             .collect::<Vec<_>>();
         self.stream.library.copy_h2d(self.positions(), &bytes)?;
-        unsafe { self.execute(rows) }
+        unsafe { self.execute(rows, step) }
     }
     /// # Safety
     /// Hidden inputs must be finite and positions initialized on this device;
     /// serialize writes and all borrowed outputs through completion/replay.
-    pub unsafe fn execute(&mut self, rows: u32) -> Result<()> {
+    pub unsafe fn execute(&mut self, rows: u32, step: Step) -> Result<()> {
         self.prepare(rows)?;
-        let launched = unsafe { self.enqueue(rows, false) };
+        let launched = unsafe { self.enqueue(rows, step) };
         let drained = self.synchronize();
         launched.and(drained)?;
         self.ready = Some(rows);
@@ -259,11 +260,11 @@ impl DsparkMainContext<'_, '_> {
     }
     /// # Safety
     /// Same initialized-input and exclusive-use contract as execute.
-    pub unsafe fn replay(&mut self, rows: u32) -> Result<()> {
+    pub unsafe fn replay(&mut self, rows: u32, step: Step) -> Result<()> {
         self.prepare(rows)?;
-        let Some(graph) = self.graph.cached_launch(&rows) else {
+        let Some(graph) = self.graph.cached_launch(&(rows, step)) else {
             // SAFETY: replay and eager execution have the same input contract.
-            return unsafe { self.execute(rows) };
+            return unsafe { self.execute(rows, step) };
         };
         let launched = unsafe {
             crate::shared::decode_graph::launch(&self.stream.library, graph, self.stream.raw, self.graph.launch_tally())

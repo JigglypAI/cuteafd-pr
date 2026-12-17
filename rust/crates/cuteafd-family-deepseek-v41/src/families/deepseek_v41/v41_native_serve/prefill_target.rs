@@ -550,7 +550,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
             let bytes = self.runtime.block_on(unsafe { pass.prefill_logits(self.lib, self.requests,
                 &mut batch, transport, &[rows as usize - 1], Some(suffix)) })?;
             let scores = RetainedScores::new(scores::VOCAB, bytes)?;
-            self.runtime.block_on(pass.commit_prefill(self.requests, &mut batch, self.draft.as_deref_mut(), rows))?;
+            self.runtime.block_on(pass.commit_step(self.requests, &mut batch, self.draft.as_deref_mut(), &[rows], Step::Prefill))?;
             Ok(scores)
         })();
         if result.is_err() { pass.discard(&mut batch)?; }
@@ -598,7 +598,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
             self.runtime.block_on(unsafe { pass.encoder_part(self.requests, &mut batch, transport, suffix) })?;
             // A client that left during the pass is answered at the next
             // unit's boundary, after this commit.
-            self.runtime.block_on(pass.commit_prefill::<C>(self.requests, &mut batch, None, chunk.len() as u32))
+            self.runtime.block_on(pass.commit_step::<C>(self.requests, &mut batch, None, &[chunk.len() as u32], Step::Prefill))
         })();
         if result.is_err() { pass.discard(&mut batch)?; }
         result?;
@@ -731,8 +731,6 @@ pub trait PrefillTarget<'a>: VerificationTarget<'a> + Sized {
     async unsafe fn packed_encoder_unit(slots: Vec<(&mut Self, &mut Self::Transport)>,
         prefill: &mut Self::PrefillLink, requests: &mut Requests<'a>,
         members: &[(CacheLease, &[u32])], suffix: &mut Self::Suffix) -> Result<()>;
-    async fn commit_packed_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>,
-        batch: &mut RequestBatch, draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32]) -> Result<()>;
     #[cfg(test)]
     fn new_suffix(&self, lib: &'a NativeLibrary, end: u64) -> Result<Self::Suffix>;
     /// One prompt's suffix arena on the encoder GPU (startup, charged).
@@ -761,8 +759,10 @@ pub trait PrefillTarget<'a>: VerificationTarget<'a> + Sized {
     async unsafe fn prefill_logits(&mut self, lib: &'a NativeLibrary, requests: &mut Requests<'a>,
         batch: &mut RequestBatch, transport: &mut Self::Transport, selected: &[usize],
         suffix: Option<&Self::Suffix>) -> Result<Vec<u8>>;
-    async fn commit_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
-        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: u32) -> Result<()>;
+    /// Commit a finished batch, each request's `accepted` rows, to the target's and the drafter's caches. `step` is what the
+    /// batch was: a prefill unit, or a probe's decode step.
+    async fn commit_step<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
+        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32], step: Step) -> Result<()>;
 }
 impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
     fn visit_graph_banks(&mut self, f: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()> {
@@ -819,15 +819,10 @@ impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
         logits.stream.copy_d2h(&mut bytes, logits.logits)?;
         Ok(bytes)
     }
-    async fn commit_packed_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>,
-        batch: &mut RequestBatch, draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32]) -> Result<()> {
-        if let Some(draft) = draft { draft.commit_batch(self, requests, batch, accepted) }
+    async fn commit_step<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
+        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32], step: Step) -> Result<()> {
+        if let Some(draft) = draft { draft.commit_batch(self, requests, batch, accepted, step) }
         else { self.commit(requests, batch, accepted) }
-    }
-    async fn commit_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
-        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: u32) -> Result<()> {
-        if let Some(draft) = draft { draft.commit(self, requests, batch, accepted) }
-        else { self.commit(requests, batch, &[accepted]) }
     }
 }
 impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
@@ -893,12 +888,8 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
         unsafe { self.execute(&RefCell::new(requests), batch, transport, 0, selected, None, encoder.as_ref(), false).await?; }
         self.download_logits(batch, &(0..selected.len()).collect::<Vec<_>>()).await
     }
-    async fn commit_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
-        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: u32) -> Result<()> {
-        self.commit_packed_prefill(requests, batch, draft, &[accepted]).await
-    }
-    async fn commit_packed_prefill<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
-        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32]) -> Result<()> {
+    async fn commit_step<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
+        draft: Option<&mut DraftRuntime<'_, 'a, C>>, accepted: &[u32], step: Step) -> Result<()> {
         struct Commit<'s, 'w, 'a, P: VerificationTarget<'a>, C: DraftChain<'a>> {
             pass: &'s mut P, requests: &'s mut Requests<'a>, batch: &'s mut RequestBatch,
             draft: Option<&'s mut DraftRuntime<'w, 'a, C>>, armed: bool,
@@ -915,7 +906,7 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
         }
         let mut commit = Commit { pass: self, requests, batch, draft, armed: true };
         if let Some(draft) = &mut commit.draft {
-            draft.begin_queued_commit(0, commit.pass, commit.requests, commit.batch, accepted)?;
+            draft.begin_queued_commit(0, step, commit.pass, commit.requests, commit.batch, accepted)?;
         }
         commit.pass.enqueue_cache_commit(commit.requests, commit.batch, accepted)?;
         loop {

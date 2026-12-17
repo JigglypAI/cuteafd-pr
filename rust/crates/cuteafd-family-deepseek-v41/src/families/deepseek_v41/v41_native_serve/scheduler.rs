@@ -722,7 +722,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
                 ensure!(bytes.len() == members.len() * scores::ROW_BYTES, "packed head extent differs");
                 let scores = bytes.chunks_exact(scores::ROW_BYTES).map(|row|
                     RetainedScores::new(VOCAB, row.to_vec())).collect::<Result<Vec<_>>>()?;
-                runtime.block_on(pass.commit_packed_prefill(requests, &mut batch, draft.as_deref_mut(), &accepted))?;
+                runtime.block_on(pass.commit_step(requests, &mut batch, draft.as_deref_mut(), &accepted, Step::Prefill))?;
                 stall::tick();
                 Ok(scores)
             })();
@@ -3238,7 +3238,7 @@ fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
                 next.retain_recorded_from_device(output.logits, output.stream, row)?,
         });
     }
-    if let Some(draft) = draft.as_deref_mut() { draft.commit_batch(pass, requests, batch, &decision.accepted)?; }
+    if let Some(draft) = draft.as_deref_mut() { draft.commit_batch(pass, requests, batch, &decision.accepted, Step::Decode)?; }
     else { pass.commit(requests, batch, &decision.accepted)?; }
     publish_commit_lane(active, members, owned_batch, decision)
 }

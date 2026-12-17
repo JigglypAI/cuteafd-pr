@@ -31,6 +31,14 @@ pub(super) fn worker_view(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_
     Ok(CheckpointView::select(&args.snapshot, CoreView::Original)?)
 }
 
+/// Refuses `EXL3_PREFILL=int8` where this launch's Sparks serve layers from `local_layers` on and their number has no int8
+/// kernels, as `cuteafd plan` does. A server started without a plan has to say so before it loads a weight.
+fn check_spark_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    local_layers: usize) -> Result<()> {
+    if catalog.exl3().is_none() || args.peers.is_empty() || local_layers >= catalog.routed_experts().layers { return Ok(()); }
+    args.fitq_prefill.check_v41_sparks(args.peers.len()).with_context(|| catalog.model_name().to_string())
+}
+
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     catalog: &cuteafd_loader_placement::OfficialV41Catalog, local_layers: usize,
@@ -48,6 +56,7 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         );
         return Ok(None);
     }
+    check_spark_prefill(args, catalog, local_layers)?;
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
     let mut admission = spark_admission(&worker_view(args)?, catalog, local_layers, args.peers.len(), capacity, slots,
         args.resolved_decode_lanes(), args.resolved_decode_rows())?
@@ -475,6 +484,7 @@ pub(super) fn admit_startup(
         }
     }
     .with_context(|| format!("V4.1 startup refused before weights: fixed owners {fixed}"))?;
+    check_spark_prefill(args, catalog, pool.placement.onboard_layers)?;
     tracing::info!(fixed_owner_bytes=fixed, admitted_cache_bytes=?pool.cache_bytes,
         host_ledger=?pool.host_ledger, "V4.1 single allocation-owner startup admission before weight loads");
     Ok(pool)

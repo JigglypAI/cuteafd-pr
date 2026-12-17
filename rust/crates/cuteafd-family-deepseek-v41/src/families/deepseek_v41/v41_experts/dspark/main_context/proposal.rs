@@ -1,6 +1,7 @@
 //! Bind produced context to canonical request groups and accepted prefixes.
 use super::DsparkMainContext;
 use crate::families::deepseek_v41::v41_backbone_router::ExpertRow;
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowChunk, WindowLease};
 use anyhow::{ensure, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -95,12 +96,13 @@ impl<'w, 'a> DsparkMainContext<'w, 'a> {
         input: CuteafdDeviceBuffer,
         batch: u64,
         rows: &[ExpertRow],
+        step: Step,
     ) -> Result<MainProposal<'p, 'w, 'a>> {
         self.ready = None;
         let groups = groups(rows)?;
         let positions = rows.iter().map(|r| r.position).collect::<Vec<_>>();
         unsafe {
-            self.execute_input(input, &positions)?;
+            self.execute_input(input, &positions, step)?;
         }
         Ok(MainProposal {
             main: self,

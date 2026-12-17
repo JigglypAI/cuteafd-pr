@@ -85,7 +85,7 @@ impl Bench<'_> {
             crate::shared::prefix::view(self.output.buffer, first * self.output_row, rows * self.output_row)?])
     }
     fn launch(&self, first: usize, rows: usize, decode: bool) -> Result<()> {
-        if decode { self.matrix.begin_decode(self.stream) } else { self.matrix.begin(self.stream) }
+        self.matrix.begin_step(self.stream, if decode { Step::Decode } else { Step::Prefill });
         let [input, output] = self.views(first, rows)?;
         // SAFETY: every plane outlives the stream, which `drain` empties before they are read.
         unsafe { self.matrix.launch(rows, input, &self.weights, output, self.stream) }

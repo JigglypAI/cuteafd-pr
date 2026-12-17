@@ -599,7 +599,7 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch};
+    use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch, Step};
     use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
     use crate::shared::memory::{device::Allocation, Tag};
     use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
@@ -1175,7 +1175,7 @@ mod tests {
                 // SAFETY: every buffer holds `widest` rows and outlives the drained stream.
                 let launch = || unsafe { matrix.launch_wo_a(rows, d_input.buffer, d_freq.buffer, &wo_a, d_out.buffer, stream) };
                 // 1. Eager launch.
-                if decode { matrix.begin_decode(stream) } else { matrix.begin(stream) }
+                matrix.begin_step(stream, if decode { Step::Decode } else { Step::Prefill });
                 launch()?;
                 unsafe { library.cuda_stream_synchronize(stream)?; }
                 let eager = read(d_out.buffer, rows * 16384)?;

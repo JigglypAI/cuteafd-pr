@@ -3,9 +3,9 @@
 use super::admission;
 use crate::families::deepseek_v41::{
     v41_attention_output::AttentionOutputWeights, v41_attention_query::AttentionQueryWeights,
-    v41_backbone_router::BackboneRouterStorage, v41_backbone_shared::{tp2, BackboneSharedStorage, BackboneSharedWeights},
-    graph_policy::server_rows_for_test, v41_core_matrix::{owner_rows, tests::entries as core_entries, CoreScratch}, v41_compressor::{CompressorStorage, CompressorWave},
-    v41_experts::{exl3_draft_package, exl3_package, exl3_tests::{write_a8_siblings, write_package},
+    v41_backbone_router::{BackboneRouterStorage, ExpertRow}, v41_dspark_cache::{DsparkWindow, WindowChunk, WindowLease}, v41_backbone_shared::{tp2, BackboneSharedStorage, BackboneSharedWeights},
+    graph_policy::server_rows_for_test, v41_core_matrix::{owner_rows, tests::entries as core_entries, CoreScratch, Step}, v41_compressor::{CompressorStorage, CompressorWave},
+    v41_experts::{dspark::{main_context_rows, DsparkMainContext, DsparkWeights}, exl3_draft_package, exl3_package, exl3_tests::{write_a8_siblings, write_package},
         local::LocalExpertWave, tp2_ffn},
     v41_index_query::IndexQueryWeights, v41_index_selection::IndexSelectionWave, v41_sparse_attention::SparseAttentionStorage,
     v41_target_head::{distributed_target::DistributedTargetHead, TargetHeadWave}, v41_window::WindowWeights,
@@ -19,12 +19,16 @@ use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::CoreSplit, placement::Demand, plan::testing::{write_v41_exl3_hub, V41Exl3Quant, V41_EXL3_MAX, V41_EXL3_MIN},
     read_official_v41_catalog, OfficialV41Catalog};
 use serde_json::{json, Value};
+use cuteafd_transport::ExpertV2SourceKind;
 use std::collections::BTreeSet;
 
 /// Prefill reserve, unit, slots, decode rows and lanes. The decode rows are the server's ([`server_rows_for_test`]): up to 64
 /// its EXL3 matrices decode with the fused programs, above with the exact ones.
 const SHAPES: [(u32, u32, usize, u32, u8); 6] = [(4096, 4096, 1, 64, 1), (8192, 2752, 2, 64, 2), (8192, 4096, 4, 64, 2),
     (4096, 4096, 1, 8, 1), (8192, 2752, 2, 65, 1), (8192, 2752, 2, 128, 2)];
+
+/// `--decode-rows` of servers on both sides of the fused programs' 64 rows, and one whose widest step is two exact pieces.
+const SERVERS: [u32; 5] = [8, 64, 65, 128, 256];
 
 /// The catalog a start opens: without `--dspark` the drafter's modules are dropped.
 fn catalog(home: &std::path::Path, quant: V41Exl3Quant, dspark: bool) -> Result<OfficialV41Catalog> {
@@ -397,7 +401,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                     report.equal(format!("{case}: bytes"), bytes as usize - unit as usize * 65536, requests.iter().sum::<u64>() - sparse.iter().sum::<u64>());
                 }
                 fixture.accept_program_launches(&library)?;
-                for server in [8, 64, 65, 128] { owners.check_steps(&fixture, &library, &entries, server)?; }
+                for server in SERVERS { owners.check_steps(&fixture, &library, &entries, server)?; }
                 owners.check_allocations(&library, &catalog, &dense, &mut report)?;
             }
         }
@@ -406,11 +410,10 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
     Ok(())
 }
 
-/// The drafter's main context takes prefill units and decode commits over one scratch. Each step keeps to its programs, and
-/// a lane without prefill only decodes.
-#[test]
-fn a_drafters_main_context_prefills_units_and_decodes_commits() -> Result<()> {
-    use crate::families::deepseek_v41::{v41_dspark_cache::{DsparkWindow, WindowChunk}, v41_experts::dspark::{main_context_rows, DsparkWeights}};
+/// The drafter's main contexts of servers of every kind, over the mock library: `check` gets each lane's, its windows and
+/// their leases, the server's decode rows and the lane.
+fn for_each_main_context(check: impl Fn(&Fixture, &NativeLibrary, &[Value], &mut DsparkMainContext<'_, '_>, &mut [DsparkWindow<'_>; 3],
+    [WindowLease; 3], u32, usize) -> Result<()>) -> Result<()> {
     for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -429,33 +432,13 @@ fn a_drafters_main_context_prefills_units_and_decodes_commits() -> Result<()> {
         write_package(&library.artifact_root().join("exl3/exl3-v41_dspark-k34-mul1/rtx-tp1"), [3, 4], 128, 3, 2304)?;
         let weights = DsparkWeights::load_serving_with_programs(&library, &catalog, 2048, 16, 2, 8 << 30, 1 << 20, 7, Some(&dense))?;
         fixture.accept_program_launches(&library)?;
-        for server in [8, 64, 65, 128] {
+        for server in SERVERS {
             let _server = server_rows_for_test(server);
             for (lane, rows) in main_context_rows(2048, server, 2).into_iter().enumerate() {
                 let mut context = weights.main_context(rows, 8 << 30)?;
-                let mut windows = [(); 3].map(|()| DsparkWindow::new(&library, 1, 256, 1 << 30).unwrap());
+                let mut windows = [(); 3].map(|()| DsparkWindow::new(&library, 1, 2048, 1 << 30).unwrap());
                 let leases = [0, 1, 2].map(|stage| windows[stage].begin_request(0, 1).unwrap());
-                let input = crate::shared::memory::DeviceAllocation::new(&library, 256 * 30720, crate::shared::memory::TEST)?;
-                let mut end = 0;
-                for rows in [1, 8, 64, 65, 128].into_iter().filter(|&rows| rows <= server) {
-                    if lane == 0 {
-                        fixture.record_program_launches(&library)?;
-                        // SAFETY: the mock library launches nothing.
-                        unsafe { context.execute(rows)?; }
-                        assert_eq!(kinds(&fixture, &library, &entries)?, BTreeSet::from([Kind::Prefill]), "a unit of {rows} rows");
-                    }
-                    let chunk = |stage: usize| WindowChunk { lease: leases[stage], position: end, source_row: 0, tokens: rows };
-                    let writes = [0, 1, 2].map(|stage| windows[stage].prepare_async_write(&[chunk(stage)], rows).unwrap());
-                    let positions = (end..end + u64::from(rows)).collect::<Vec<_>>();
-                    fixture.record_program_launches(&library)?;
-                    let taps = crate::shared::prefix::view(input.buffer, 0, rows as usize * 30720)?;
-                    // SAFETY: as above.
-                    unsafe { context.enqueue_commit(taps, &positions, windows.each_ref(), writes)?; }
-                    assert_eq!(kinds(&fixture, &library, &entries)?, BTreeSet::from([decodes_of(server)]),
-                        "a server of {server}, lane {lane} commits {rows} rows");
-                    context.publish_commit(&mut windows)?;
-                    end += u64::from(rows);
-                }
+                check(&fixture, &library, &entries, &mut context, &mut windows, leases, server, lane)?;
             }
             // Sixteen requests draft 112 rows on every server, in pieces where the fused programs take 64. The head has its own
             // test, `only_the_first_prefill_slot_runs_its_head`.
@@ -465,6 +448,64 @@ fn a_drafters_main_context_prefills_units_and_decodes_commits() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The steps lane `lane` of a server of `server` decode rows commits to the drafter: decode steps up to the server's rows and,
+/// on lane 0, prefill units of any size.
+fn main_context_steps(server: u32, lane: usize) -> Vec<(Step, u32)> {
+    [1, 8, 64, 65, 128, 256, 2048].into_iter().flat_map(|rows| [(Step::Prefill, rows), (Step::Decode, rows)])
+        .filter(|&(step, rows)| match step { Step::Prefill => lane == 0, Step::Decode => rows <= server }).collect()
+}
+
+fn programs_of(step: Step, server: u32) -> BTreeSet<Kind> {
+    BTreeSet::from([match step { Step::Prefill => Kind::Prefill, Step::Decode => decodes_of(server) }])
+}
+
+/// Queued commits: what both lanes of a decode round run, and on two RTX every prefill unit and prompt replay too, on lane 0.
+/// A unit may have more rows than a decode step ever has.
+#[test]
+fn a_queued_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
+    for_each_main_context(|fixture, library, entries, context, windows, leases, server, lane| {
+        let input = crate::shared::memory::DeviceAllocation::new(library, 2048 * 30720, crate::shared::memory::TEST)?;
+        let mut end = 0;
+        for (step, rows) in main_context_steps(server, lane) {
+            let chunk = |stage: usize| WindowChunk { lease: leases[stage], position: end, source_row: 0, tokens: rows };
+            let writes = [0, 1, 2].map(|stage| windows[stage].prepare_async_write(&[chunk(stage)], rows).unwrap());
+            let positions = (end..end + u64::from(rows)).collect::<Vec<_>>();
+            fixture.record_program_launches(library)?;
+            let taps = crate::shared::prefix::view(input.buffer, 0, rows as usize * 30720)?;
+            // SAFETY: the mock library launches nothing.
+            unsafe { context.enqueue_commit(step, taps, &positions, windows.each_ref(), writes) }
+                .with_context(|| format!("a server of {server}, lane {lane}: {step:?} of {rows} rows"))?;
+            assert_eq!(kinds(fixture, library, entries)?, programs_of(step, server), "a server of {server}, lane {lane}: {step:?} of {rows} rows");
+            context.publish_commit(windows)?;
+            end += u64::from(rows);
+        }
+        Ok(())
+    })
+}
+
+/// Drained commits: what one RTX runs after a serial decode round and after a prefill unit.
+#[test]
+fn a_serial_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
+    for_each_main_context(|fixture, library, entries, context, windows, leases, server, lane| {
+        let input = crate::shared::memory::DeviceAllocation::new(library, 2048 * 30720, crate::shared::memory::TEST)?;
+        let mut end = 0;
+        for (batch, (step, rows)) in main_context_steps(server, lane).into_iter().enumerate() {
+            let kind = match step { Step::Prefill => ExpertV2SourceKind::Prefill, Step::Decode => ExpertV2SourceKind::MtpVerify };
+            let taken = (end..end + u64::from(rows)).map(|position| ExpertRow { request_id: 1, position, kind }).collect::<Vec<_>>();
+            fixture.record_program_launches(library)?;
+            let taps = crate::shared::prefix::view(input.buffer, 0, rows as usize * 30720)?;
+            // SAFETY: the mock library launches nothing.
+            let mut proposal = unsafe { context.execute_rows(taps, batch as u64, &taken, step) }
+                .with_context(|| format!("a server of {server}, lane {lane}: {step:?} of {rows} rows"))?;
+            assert_eq!(kinds(fixture, library, entries)?, programs_of(step, server), "a server of {server}, lane {lane}: {step:?} of {rows} rows");
+            let [a, b, c] = &mut *windows;
+            unsafe { proposal.commit(batch as u64, &mut [a, b, c], leases.each_ref().map(std::slice::from_ref), &[rows])?; }
+            end += u64::from(rows);
+        }
+        Ok(())
+    })
 }
 
 /// Encoder units end before the head, and what is left of a prompt runs on slot 0. So the heads of the other slots hold no
@@ -491,7 +532,7 @@ fn only_the_first_prefill_slot_runs_its_head() -> Result<()> {
     let rows = cuteafd_core::V41_VERIFY_ROWS;
     let planes = [10240, 129280 * 4].map(|row| crate::shared::memory::DeviceAllocation::new(&library, rows * row, crate::shared::memory::TEST).unwrap());
     let stream = crate::shared::memory::LoadStream { library: &library, raw: library.cuda_stream_create()? };
-    for server in [8, 64, 65, 128] {
+    for server in SERVERS {
         let _server = server_rows_for_test(server);
         for slot in 0..3 {
             let mut scratch = None;
@@ -558,14 +599,18 @@ fn admit_start(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool) ->
 
 /// The same with a fixed pool, on cards of `card` bytes.
 fn admit_start_on(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool, pool: Option<usize>, card: usize) -> Result<admission::Admitted> {
+    admit_start_with(quant, snapshot, dspark, card, |args| match pool {
+        Some(tokens) => crate::cli::NativeServeArgs { pool_tokens: Some(tokens as u64), max_context_tokens: 32768, ..args },
+        None => args,
+    })
+}
+
+fn admit_start_with(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool, card: usize,
+    launch: impl FnOnce(crate::cli::NativeServeArgs) -> crate::cli::NativeServeArgs) -> Result<admission::Admitted> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     let root = library.artifact_root().to_owned();
-    let args = start_args(quant, snapshot, &root.join("libcuteafd_native.so"), dspark)?;
-    let args = match pool {
-        Some(tokens) => crate::cli::NativeServeArgs { pool_tokens: Some(tokens as u64), max_context_tokens: 32768, ..args },
-        None => args,
-    };
+    let args = launch(start_args(quant, snapshot, &root.join("libcuteafd_native.so"), dspark)?);
     let ranks = args.rtx_gpus as usize;
     // The cards' own sizes; the launcher resolves the weight budget to the same.
     for gpu in 0..ranks { fixture.configure_memory(&library, gpu as i32, card)?; }
@@ -579,7 +624,9 @@ fn admit_start_on(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool,
         std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
     }
     for cards in [1, 2] {
-        write_package(&exl3_package(&root, &catalog, cards)?, [25, 3], 384, 6, if cards == 1 { 2304 } else { 1152 })?;
+        let package = exl3_package(&root, &catalog, cards)?;
+        write_package(&package, [25, 3], 384, 6, if cards == 1 { 2304 } else { 1152 })?;
+        write_a8_siblings(&package)?;
         if dspark { write_package(&exl3_draft_package(&root, &catalog, cards)?, [3, 4], 128, 3, if cards == 1 { 2304 } else { 1152 })?; }
     }
     cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(115 << 30), ..Default::default() }
@@ -602,6 +649,25 @@ fn exl3_starts_pass_admission() -> Result<()> {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+    Ok(())
+}
+
+/// A server started without `cuteafd plan` refuses int8 on Sparks without int8 kernels as well, at admission: nothing is
+/// loaded yet, no Spark is contacted. The message names the model and the numbers that work.
+#[test]
+fn int8_prefill_on_sparks_without_its_kernels_is_refused_before_loading() -> Result<()> {
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+    let start = |sparks: u8, request| admit_start_with(V41_EXL3_MIN, &snapshot, true, 101_970_345_984, |args| crate::cli::NativeServeArgs {
+        peers: (1..=sparks).map(|rank| format!("10.55.0.{rank}:19441").parse().unwrap()).collect(), fitq_prefill: request, ..args });
+    for sparks in 2..=8 {
+        for request in [Request::Auto, Request::Exact] { start(sparks, request).with_context(|| format!("{request} on {sparks} Sparks"))?; }
+        let int8 = start(sparks, Request::Int8);
+        if [2, 3, 6].contains(&sparks) { int8.with_context(|| format!("int8 on {sparks} Sparks"))?; continue; }
+        let error = format!("{:#}", int8.err().with_context(|| format!("int8 on {sparks} Sparks started"))?);
+        assert!(error.contains("for 2, 3 or 6 Sparks, not for") && error.contains(&format!("not for {sparks}")), "{error}");
+    }
     Ok(())
 }
 
@@ -715,8 +781,13 @@ fn exl3_spark_selection_names_int8_prefill_only_when_it_runs() -> Result<()> {
         args.fitq_prefill = request;
         assert_eq!(select(&args)?, (None, wire.clone()), "{request}");
     }
-    // A decode lane wider than the 16-bit programs would run the int8 ones.
+    // Four Sparks hold compact slices without an int8 kernel.
     args.fitq_prefill = Request::Int8;
+    let two = std::mem::replace(&mut args.peers, (1..=4).map(|rank| format!("10.55.0.{rank}:19441").parse().unwrap()).collect());
+    let error = format!("{:#}", select(&args).unwrap_err());
+    assert!(error.contains("not for 4"), "{error}");
+    args.peers = two;
+    // A decode lane wider than the 16-bit programs would run the int8 ones.
     args.decode_rows = "256".parse().map_err(|error| anyhow::anyhow!("{error}"))?;
     let error = format!("{:#}", select(&args).unwrap_err());
     assert!(error.contains("needs DECODE_ROWS of at most 128"), "{error}");

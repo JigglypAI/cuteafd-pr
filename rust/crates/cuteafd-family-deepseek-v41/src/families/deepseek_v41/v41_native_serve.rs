@@ -18,6 +18,7 @@ use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLaneWeights;
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_engram::{
     layer::{EngramGate, EngramLayerWeights},
     EngramDeviceRows,
@@ -1207,7 +1208,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                     runtime.block_on(unsafe { pass.execute_shared(&std::cell::RefCell::new(&mut *requests),
                         &mut batch, transport, 0, &[chunk.len() - 1]) })?;
                     let bytes = runtime.block_on(pass.download_logits(&batch, &[0]))?;
-                    runtime.block_on(pass.commit_prefill(requests, &mut batch, draft.as_deref_mut(), chunk.len() as u32))?;
+                    runtime.block_on(pass.commit_step(requests, &mut batch, draft.as_deref_mut(), &[chunk.len() as u32], Step::Decode))?;
                     RetainedScores::new(scores::VOCAB, bytes)
                 })();
                 if result.is_err() { pass.discard(&mut batch)?; }
@@ -1464,8 +1465,11 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
             ensure!(bytes.len() == selected.len() * scores::ROW_BYTES, "scoring logits extent differs");
             // Scoring never proposes drafts. Retain the legacy draft/cache
             // commit for calibration, but verify commits only teacher-forced rows.
-            let scoring_draft = if plan.path == crate::shared::probe::ScorePath::Prefill { draft.as_deref_mut() } else { None };
-            runtime.block_on(pass.commit_prefill::<C>(requests, &mut batch, scoring_draft, chunk.len() as u32))?;
+            let (scoring_draft, commit) = match plan.path {
+                crate::shared::probe::ScorePath::Prefill => (draft.as_deref_mut(), Step::Prefill),
+                crate::shared::probe::ScorePath::Decode => (None, Step::Decode),
+            };
+            runtime.block_on(pass.commit_step::<C>(requests, &mut batch, scoring_draft, &[chunk.len() as u32], commit))?;
             Ok(bytes)
         })();
         if result.is_err() { pass.discard(&mut batch)?; }
@@ -1703,7 +1707,7 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
             let bytes = runtime.block_on(unsafe { pass.prefill_logits(lib, requests, &mut batch, transport,
                 &[chunk.len() - 1], None) })?;
             let scores = RetainedScores::new(scores::VOCAB, bytes)?;
-            runtime.block_on(pass.commit_prefill(requests, &mut batch, draft.as_deref_mut(), chunk.len() as u32))?;
+            runtime.block_on(pass.commit_step(requests, &mut batch, draft.as_deref_mut(), &[chunk.len() as u32], Step::Prefill))?;
             Ok(scores)
         })();
         if result.is_err() { pass.discard(&mut batch)?; }

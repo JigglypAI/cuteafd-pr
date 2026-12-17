@@ -3,6 +3,7 @@ mod decode_lanes;
 use crate::families::deepseek_v41::v41_backbone_cache::BackboneCache;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLaneWeights;
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_engram::{
     layer::{EngramGate, EngramLayerWeights},
     EngramDeviceRows,
@@ -396,6 +397,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
     let mut committed = 0u64;
     for cycle in 0..cycles {
         let count = if cycle == 0 { prompt_rows } else { 1 };
+        let step = if cycle == 0 { Step::Prefill } else { Step::Decode };
         let kind = if cycle == 0 {
             ExpertV2SourceKind::Prefill
         } else {
@@ -465,11 +467,11 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
             if cycle != 0 {
                 let mut invalid = taps.values();
                 invalid.bytes -= 2;
-                assert!(unsafe { main.execute_input(invalid, &positions) }.is_err());
+                assert!(unsafe { main.execute_input(invalid, &positions, step) }.is_err());
                 assert!(main.output().is_err());
             }
             let mut proposal =
-                unsafe { main.execute_rows(taps.values(), taps.batch_identity(), taps.rows())? };
+                unsafe { main.execute_rows(taps.values(), taps.batch_identity(), taps.rows(), step)? };
             let output = proposal.output()?;
             let mut bytes = vec![0; output.bytes];
             lib.copy_d2h_quiescent(&mut bytes, output)?;
@@ -513,7 +515,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
                 }
             }
             if cycle == 0 && request_count == 16 {
-                qualify_main_prefixes(&lib, main, &taps, &draft_windows, count)?;
+                qualify_main_prefixes(&lib, main, &taps, step, &draft_windows, count)?;
             }
         }
         if let Some(dir) = std::env::var_os("CUTEAFD_TARGET_PASS_OUTPUT") {
@@ -541,7 +543,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         if let Some(main) = &mut main_context {
             let taps = pass.taps(&batch)?;
             let mut proposal =
-                unsafe { main.execute_rows(taps.values(), taps.batch_identity(), taps.rows())? };
+                unsafe { main.execute_rows(taps.values(), taps.batch_identity(), taps.rows(), step)? };
             let [a, b, c] = transaction_windows.as_mut_slice() else {
                 unreachable!()
             };
@@ -798,6 +800,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
                         taps.values(),
                         taps.batch_identity(),
                         taps.rows(),
+                        Step::Decode,
                     )?
                 };
                 let [a, b, c] = transaction_windows.as_mut_slice() else {
@@ -861,6 +864,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
                             taps.values(),
                             taps.batch_identity(),
                             taps.rows(),
+                            Step::Decode,
                         )?
                     };
                     let [a, b, c] = transaction_windows.as_mut_slice() else {
@@ -919,6 +923,7 @@ fn qualify_main_prefixes(
     lib: &NativeLibrary,
     main: &mut crate::families::deepseek_v41::v41_experts::dspark::DsparkMainContext<'_, '_>,
     taps: &TargetTaps<'_>,
+    step: Step,
     full: &[crate::families::deepseek_v41::v41_dspark_cache::DsparkWindow<'_>],
     count: usize,
 ) -> Result<()> {
@@ -949,7 +954,7 @@ fn qualify_main_prefixes(
         Ok(())
     };
     let batch = taps.batch_identity();
-    let mut proposal = unsafe { main.execute_rows(taps.values(), batch, taps.rows())? };
+    let mut proposal = unsafe { main.execute_rows(taps.values(), batch, taps.rows(), step)? };
     let mut too_many = vec![count as u32; 16];
     too_many[3] += 1;
     let [a, b, c] = windows.as_mut_slice() else {
@@ -1029,7 +1034,7 @@ fn qualify_main_prefixes(
     let accepted = (0..16)
         .map(|i| (i % (count + 1)) as u32)
         .collect::<Vec<_>>();
-    let mut proposal = unsafe { main.execute_rows(taps.values(), batch, taps.rows())? };
+    let mut proposal = unsafe { main.execute_rows(taps.values(), batch, taps.rows(), step)? };
     let [a, b, c] = windows.as_mut_slice() else {
         unreachable!()
     };
@@ -1054,7 +1059,7 @@ fn qualify_main_prefixes(
     }
     .is_err());
     drop(proposal);
-    let mut discarded = unsafe { main.execute_rows(taps.values(), batch, taps.rows())? };
+    let mut discarded = unsafe { main.execute_rows(taps.values(), batch, taps.rows(), step)? };
     let [a, b, c] = windows.as_mut_slice() else {
         unreachable!()
     };

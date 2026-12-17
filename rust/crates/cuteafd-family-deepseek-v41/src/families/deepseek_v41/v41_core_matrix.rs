@@ -56,6 +56,11 @@ pub fn owner_rows(rows: usize, decode: bool) -> Rows {
     Rows::of(rows, decode, DecodePrograms::of_server(super::graph_policy::max_decode_rows() as usize))
 }
 
+/// What an owner's matrices run for: a decode or verify step, or a prefill unit. It decides their programs, and no row count
+/// tells: a short prompt is a prefill unit too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Step { Decode, Prefill }
+
 /// The device memory the EXL3 matrices of one owner share. They run one after another on one stream, and nothing in the
 /// scratch survives a matrix. What has to survive lies beside it: the counters, zero between launches, and the exact
 /// programs' pointer table.
@@ -64,7 +69,8 @@ pub fn owner_rows(rows: usize, decode: bool) -> Rows {
 /// and a matrix launched on another one is an error: an owner whose matrices move to streams or GPUs of their own needs a
 /// scratch for each.
 ///
-/// [`Rows`] says whether the owner decodes or runs prefill units, which decides the programs, not only the sizes.
+/// [`Rows`] says whether the owner decodes or runs prefill units, which decides the programs, not only the sizes. An owner
+/// that does both names the [`Step`] each time.
 pub struct CoreScratch<'a> {
     device: Device<'a>,
     scratch: DeviceAllocation<'a>,
@@ -72,8 +78,8 @@ pub struct CoreScratch<'a> {
     rows: Rows,
     sms: usize,
     fused_decode_counters_bytes: usize,
-    /// The running step's stream, and whether it decodes.
-    step: Cell<Option<(*mut c_void, bool)>>,
+    /// The running step's stream, and what it is for.
+    step: Cell<Option<(*mut c_void, Step)>>,
 }
 impl<'a> CoreScratch<'a> {
     /// Device bytes of [`Self::new`].
@@ -108,19 +114,26 @@ impl<'a> CoreScratch<'a> {
     /// A step of the owner starts: until the next one its matrices run on `stream`. Work of earlier steps that still runs
     /// elsewhere is ordered before this stream's.
     ///
-    /// A scratch for decode and prefill takes every step for a prefill unit but those that [`Self::begin_decode`] starts.
-    pub fn begin(&self, stream: *mut c_void) { self.step.set(Some((stream, self.rows.prefill == 0))); }
-    pub fn begin_decode(&self, stream: *mut c_void) { self.step.set(Some((stream, true))); }
-    /// Whether the running step decodes. It runs on `stream`, and `rows` fit.
-    fn step(&self, rows: usize, stream: *mut c_void) -> Result<bool> {
-        let step = self.step.get();
-        let Some((_, decode)) = step.filter(|step| step.0 == stream) else {
+    /// For an owner that only decodes or only runs prefill units. One that does both has to say which
+    /// ([`Self::begin_step`]): here it starts no step, and its next launch is an error.
+    pub fn begin(&self, stream: *mut c_void) {
+        self.step.set(match (self.rows.decode, self.rows.prefill) {
+            (_, 0) => Some((stream, Step::Decode)),
+            (0, _) => Some((stream, Step::Prefill)),
+            _ => None,
+        });
+    }
+    pub fn begin_step(&self, stream: *mut c_void, step: Step) { self.step.set(Some((stream, step))); }
+    /// What the running step is for. It runs on `stream`, and `rows` fit.
+    fn step(&self, rows: usize, stream: *mut c_void) -> Result<Step> {
+        let begun = self.step.get();
+        let Some((_, step)) = begun.filter(|begun| begun.0 == stream) else {
             anyhow::bail!("EXL3 matrices that share one scratch run on one stream per step: {} {stream:p}",
-                step.map_or("no step begun, launched on".into(), |step| format!("step on {:p}, launched on", step.0)));
+                begun.map_or("no step begun, launched on".into(), |begun| format!("step on {:p}, launched on", begun.0)));
         };
-        ensure!(rows > 0 && rows <= if decode { self.rows.decode } else { self.rows.prefill },
-            "{rows} {} rows outside a scratch for {:?}", if decode { "decode" } else { "prefill" }, self.rows);
-        Ok(decode)
+        let most = match step { Step::Decode => self.rows.decode, Step::Prefill => self.rows.prefill };
+        ensure!(rows > 0 && rows <= most, "a {step:?} step of {rows} rows outside a scratch for {:?}", self.rows);
+        Ok(step)
     }
     fn view(&self, at: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> { crate::shared::prefix::view(self.scratch.buffer, at, bytes) }
     /// Separate, non-aliased, zero-on-create counters buffer for fused-decode programs.
@@ -280,7 +293,7 @@ impl<'a> CoreMatrix<'a> {
     }
     /// [`CoreScratch::begin`] of the scratch this matrix shares.
     pub fn begin(&self, stream: *mut c_void) { self.shared.begin(stream); }
-    pub fn begin_decode(&self, stream: *mut c_void) { self.shared.begin_decode(stream); }
+    pub fn begin_step(&self, stream: *mut c_void, step: Step) { self.shared.begin_step(stream, step); }
 
     /// `rows` rows of `input` through `weights` into `output`, which an input half of a TP2 split leaves as this rank's
     /// partial sum. Enqueues only, so it can be captured.
@@ -292,9 +305,9 @@ impl<'a> CoreMatrix<'a> {
         output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
         let Matrix::Dense { k, n, side, f32, .. } = self.matrix else { anyhow::bail!("wo_a runs through launch_wo_a") };
         ensure!(matrix(if f32 { "head" } else { "" }, weights)? == self.matrix, "EXL3 weights are not a {:?}", self.matrix);
-        let decode = self.check(rows, input, output, stream)?;
+        let step = self.check(rows, input, output, stream)?;
         let planes = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
-        if decode {
+        if step == Step::Decode {
             return pieces(rows, self.matrix.piece(self.shared.rows), [(input, k * 2), (output, n * if f32 { 4 } else { 2 })], |rows, [input, output]| {
                 let Some((projection, scratch)) = self.exact.as_ref() else {
                     let launch = self.matrix.fused_decode_launch(rows, self.shared.sms)
@@ -315,7 +328,7 @@ impl<'a> CoreMatrix<'a> {
     pub unsafe fn launch_wo_a(&self, rows: usize, input: CuteafdDeviceBuffer, frequencies: CuteafdDeviceBuffer,
         weights: &WoAWeights<'_>, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
         ensure!(weights.matrix()? == self.matrix, "EXL3 weights are not a {:?}", self.matrix);
-        let decode = self.check(rows, input, output, stream)?;
+        let step = self.check(rows, input, output, stream)?;
         ensure!(frequencies.bytes >= rows * 256, "wo_a frequencies of {} bytes for {rows} rows", frequencies.bytes);
         let table = |plane: usize| crate::shared::prefix::view(weights.tables.buffer, plane * WO_A_SLICES * 8, WO_A_SLICES * 8);
         let tables = [table(0)?, table(1)?, table(2)?];
@@ -323,19 +336,19 @@ impl<'a> CoreMatrix<'a> {
         let launch = |rows, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
             self.run(rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
         };
-        if !decode { return launch(rows, [input, frequencies, output]); }
+        if step == Step::Prefill { return launch(rows, [input, frequencies, output]); }
         pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
     }
     /// [`CoreScratch::step`], and that the rows fit their planes.
-    fn check(&self, rows: usize, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<bool> {
-        let decode = self.shared.step(rows, stream).with_context(|| format!("{:?}", self.matrix))?;
+    fn check(&self, rows: usize, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<Step> {
+        let step = self.shared.step(rows, stream).with_context(|| format!("{:?}", self.matrix))?;
         let [k, n, width] = match self.matrix {
             Matrix::WoA { .. } => [v41_routes::SLICE[1] * WO_A_SLICES, v41_routes::SLICE[0] * WO_A_SLICES, 2],
             Matrix::Dense { k, n, f32, .. } => [k, n, if f32 { 4 } else { 2 }],
         };
         ensure!(input.bytes >= rows * k * 2 && output.bytes >= rows * n * width && [input, output].iter()
             .all(|plane| plane.device_id == self.shared.device.id), "{:?}: input or output too small for {rows} rows, or on another GPU", self.matrix);
-        Ok(decode)
+        Ok(step)
     }
     unsafe fn run(&self, rows: usize, operands: &Operands, stream: *mut c_void) -> Result<()> {
         let launches = self.matrix.launches(rows, self.shared.sms);
@@ -512,6 +525,8 @@ pub(crate) mod tests {
         assert!(format!("{:#}", launch(&first, 1, 0).unwrap_err()).contains("no step begun"));
         for (step, rows) in [(0, 1), (1, 128), (0, 129), (1, 200)] {
             first.begin(streams[step]);
+            assert!(format!("{:#}", launch(&first, rows, step).unwrap_err()).contains("no step begun"), "an owner of both names its steps");
+            first.begin_step(streams[step], Step::Prefill);
             launch(&first, rows, step)?;
             launch(&second, rows, step)?;
             let error = format!("{:#}", launch(&second, rows, 1 - step).unwrap_err());
@@ -522,7 +537,7 @@ pub(crate) mod tests {
         // step of more than 128 rows is two of at most 128, each over its own rows.
         for (rows, decode) in [1, 16, 17, 128, 129, 200].into_iter().flat_map(|rows| [(rows, true), (rows, false)]) {
             fixture.record_program_launches(&library)?;
-            if decode { first.begin_decode(streams[0]) } else { first.begin(streams[0]) }
+            first.begin_step(streams[0], if decode { Step::Decode } else { Step::Prefill });
             launch(&first, rows, 0)?;
             let wanted = if !decode { matrix.launches(rows, sms).into_iter().map(|launch| (0, launch)).collect::<Vec<_>>() }
                 else { (0..rows).step_by(128).flat_map(|at| matrix.launches(128.min(rows - at), sms).into_iter().map(move |launch| (at, launch))).collect() };
@@ -601,7 +616,7 @@ pub(crate) mod tests {
     /// - `decode_rows <= 64`: binds fused decode (K=3/4/5/6, side=1/2, bf16/f32, both exact widths and bucketed
     ///   `DECODE_GRAPH_BUCKETS=on` widths), places `x_rot` + 64 KiB-aligned `partial` in `shared.scratch`, and
     ///   allocates `counters` in a separate, non-aliased, zero-initialized region of `shared.fixed`.
-    /// - Mixed `{decode: 64, prefill: 2048}`: `begin_decode` runs fused decode, `begin` runs prefill programs.
+    /// - Mixed `{decode: 64, prefill: 2048}`: [`Step::Decode`] runs fused decode, [`Step::Prefill`] prefill programs.
     /// - `decode_rows > 64` (e.g. `DECODE_ROWS=128`): keeps existing exact 3-program decode for ALL rows `1..=128`
     ///   (never mixing fused decode and exact across 64/65, never routing decode to prefill), with zero fused counters.
     #[test]
@@ -665,7 +680,7 @@ pub(crate) mod tests {
             // Exercise both unbucketed exact widths (1, 2, 7, 40) and bucketed graph widths (1, 4, 8, 16, 32, 48, 64).
             for rows in [1, 2, 4, 7, 8, 16, 32, 40, 48, 64] {
                 fixture.record_program_launches(&library)?;
-                cm.begin_decode(stream);
+                cm.begin_step(stream, Step::Decode);
                 unsafe { cm.launch(rows, input.buffer, &w, output.buffer, stream)?; }
                 let launches = fixture.program_launches(&library)?;
                 assert_eq!(launches.len(), 1, "{stem} rows={rows}: fused decode must emit 1 fused launch");
@@ -695,7 +710,7 @@ pub(crate) mod tests {
                 let pre_in = Allocation::new(device, 256 * k * 2, crate::shared::memory::TEST)?;
                 let pre_out = Allocation::new(device, 256 * n * out_elem, crate::shared::memory::TEST)?;
                 fixture.record_program_launches(&library)?;
-                cm.begin(stream);
+                cm.begin_step(stream, Step::Prefill);
                 unsafe { cm.launch(256, pre_in.buffer, &w, pre_out.buffer, stream)?; }
                 let launches = fixture.program_launches(&library)?;
                 assert!(!launches.is_empty());
@@ -720,7 +735,7 @@ pub(crate) mod tests {
         let output = Allocation::new(device, 128 * 1280 * 2, crate::shared::memory::TEST)?;
         for rows in [1, 64, 65, 128] {
             fixture.record_program_launches(&library)?;
-            cm.begin_decode(stream);
+            cm.begin_step(stream, Step::Decode);
             unsafe { cm.launch(rows, input.buffer, &w, output.buffer, stream)?; }
             let launches = fixture.program_launches(&library)?;
             assert_eq!(launches.len(), 3, "decode_rows=128 rows={rows} must run exact 3-program chain");
@@ -793,7 +808,7 @@ pub(crate) mod tests {
                         let freq = Allocation::new(device, cap * 256, crate::shared::memory::TEST)?;
                         let out = Allocation::new(device, cap * 16384, crate::shared::memory::TEST)?;
                         fixture.record_program_launches(&library)?;
-                        cm.begin_decode(stream);
+                        cm.begin_step(stream, Step::Decode);
                         unsafe { cm.launch_wo_a(cap, inp.buffer, freq.buffer, &wo_a, out.buffer, stream)?; }
                         let launches = fixture.program_launches(&library)?;
                         assert_eq!(launches.len(), 1);
@@ -807,7 +822,7 @@ pub(crate) mod tests {
                     let inp = Allocation::new(device, cap * k * 2, crate::shared::memory::TEST)?;
                     let out = Allocation::new(device, cap * n * if f32 { 4 } else { 2 }, crate::shared::memory::TEST)?;
                     fixture.record_program_launches(&library)?;
-                    cm.begin_decode(stream);
+                    cm.begin_step(stream, Step::Decode);
                     unsafe { cm.launch(cap, inp.buffer, &w, out.buffer, stream)?; }
                     let launches = fixture.program_launches(&library)?;
                     if expect_fused {

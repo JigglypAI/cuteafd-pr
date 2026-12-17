@@ -5,7 +5,7 @@ impl DsparkMainContext<'_, '_> {
     /// Target input is complete and belongs to these validated committed rows.
     /// Window owners and input survive polling/draining. On ANY error the caller
     /// must abort this transaction before recycling target or cache storage.
-    pub unsafe fn enqueue_commit(&mut self, input: CuteafdDeviceBuffer, positions: &[u64],
+    pub unsafe fn enqueue_commit(&mut self, step: Step, input: CuteafdDeviceBuffer, positions: &[u64],
         windows: [&DsparkWindow<'_>; 3], writes: [WindowWrite; 3]) -> Result<()> {
         let rows = u32::try_from(positions.len())?;
         self.prepare(rows)?;
@@ -26,7 +26,7 @@ impl DsparkMainContext<'_, '_> {
             lib.copy_d2d_async(self.input(), input, input.bytes, self.stream.raw)?;
             lib.copy_h2d_async(self.positions.buffer, &self.commit_staging.bytes_mut()[..positions.len()*8], self.stream.raw)?;
             let span = self.timing.begin("context", None, rows as usize, self.stream.raw)?;
-            self.enqueue(rows, true)?;
+            self.enqueue(rows, step)?;
             for stage in 0..3 {
                 let start = self.capacity as usize*8 + stage*cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES;
                 lib.copy_h2d_async(self.commit_descriptors[stage].buffer,

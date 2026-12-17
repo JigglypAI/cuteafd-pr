@@ -2,7 +2,7 @@
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::DsparkWeights;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch, Step};
 use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
@@ -288,8 +288,8 @@ impl DsparkProjection<'_, '_> {
     pub(super) fn begin(&self, stream: *mut c_void) {
         if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin(stream); }
     }
-    pub(super) fn begin_decode(&self, stream: *mut c_void) {
-        if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin_decode(stream); }
+    pub(super) fn begin_step(&self, stream: *mut c_void, step: Step) {
+        if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin_step(stream, step); }
     }
     /// For a containing attention owner: supplied views must be distinct initialized
     /// buffers on the stream device; drain before releasing this exclusive borrow.

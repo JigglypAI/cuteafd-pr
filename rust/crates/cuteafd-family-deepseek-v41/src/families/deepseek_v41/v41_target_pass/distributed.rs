@@ -1089,6 +1089,7 @@ mod tests {
     use crate::families::deepseek_v41::v41_backbone_cache::BackboneCache;
     use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
     use crate::families::deepseek_v41::v41_backbone_lane::BackboneLaneWeights;
+    use crate::families::deepseek_v41::v41_core_matrix::Step;
     use crate::families::deepseek_v41::v41_backbone_shared::tp2::Weights as SharedWeights;
     use crate::families::deepseek_v41::v41_engram::placement::PlacedEngramWeights;
     use crate::families::deepseek_v41::v41_experts::tp2_ffn;
@@ -1462,8 +1463,8 @@ mod tests {
                 eprintln!("PASS discarded full distributed proposal without advancing history");
                 continue;
             }
-            runtime.block_on(pass.commit_prefill(&mut requests, &mut batch,
-                Some(draft.get_mut()), tokens.len() as u32))?;
+            runtime.block_on(pass.commit_step(&mut requests, &mut batch, Some(draft.get_mut()), &[tokens.len() as u32],
+                if step == 0 { Step::Prefill } else { Step::Decode }))?;
             draft.validate_position(91001, if step == 3 { 6 } else { 4 + step as u64 })?;
             assert_eq!(
                 requests.cache().committed_end(lease)?,
@@ -1514,7 +1515,7 @@ mod tests {
                 kind: ExpertV2SourceKind::Prefill,
             }])?;
             runtime.block_on(unsafe { pass.encoder_part(&mut requests, &mut batch, &mut transport, &mut suffix) })?;
-            runtime.block_on(pass.commit_prefill::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, chunk.len() as u32))?;
+            runtime.block_on(pass.commit_step::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, &[chunk.len() as u32], Step::Prefill))?;
             assert_eq!(lib.cuda_get_device()?, 0);
         }
         assert_eq!(requests.cache().committed_end(lease)?, 7);
@@ -1645,7 +1646,7 @@ mod tests {
                     lease: reference_lease, tokens: chunk, image_mask: None, kind: ExpertV2SourceKind::Prefill,
                 }])?;
                 runtime.block_on(unsafe { pass.encoder_part(&mut requests, &mut batch, &mut transport, &mut reference_suffix) })?;
-                runtime.block_on(pass.commit_prefill::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, chunk.len() as u32))?;
+                runtime.block_on(pass.commit_step::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, &[chunk.len() as u32], Step::Prefill))?;
             }
             let start = requests.begin_decoder_replay(reference_lease)?;
             let replay_rows = prompt.len() as u32 - start as u32;
@@ -1658,7 +1659,7 @@ mod tests {
                 .map(|v| f32::from_ne_bytes(v.try_into().unwrap())).collect();
             let reference_anchor = (0..reference_scores.len()).fold(0, |best, i|
                 if reference_scores[i] > reference_scores[best] { i } else { best }) as u32;
-            runtime.block_on(pass.commit_prefill::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, replay_rows))?;
+            runtime.block_on(pass.commit_step::<DsparkChain<'_, '_>>(&mut requests, &mut batch, None, &[replay_rows], Step::Prefill))?;
             requests.release(reference_lease)?;
             eprintln!("serving prefill reference chunk_rows={chunk_rows} sequential_anchor={reference_anchor} one_shot_anchor={}", expected[0].0);
             let id = 93000 + chunk_rows as u64;

@@ -435,22 +435,14 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         }
         Ok(())
     }
-    pub fn commit(
-        &mut self,
-        pass: &mut TargetPass<'_, 'a>,
-        requests: &mut Requests<'a>,
-        batch: &mut RequestBatch,
-        accepted: u32,
-    ) -> Result<()> {
-        let _device = self.chains[0].execution_device().map(|device| device.enter()).transpose()?;
-        self.commit_batch(pass, requests, batch, &[accepted])
-    }
+    /// Commit a drained prefill unit or decode step, as `step` says, to the target and draft caches.
     pub fn commit_batch(
         &mut self,
         pass: &mut TargetPass<'_, 'a>,
         requests: &mut Requests<'a>,
         batch: &mut RequestBatch,
         accepted: &[u32],
+        step: Step,
     ) -> Result<()> {
         let _device = self.chains[0].execution_device().map(|device| device.enter()).transpose()?;
         let ids = batch.cache()?.request_ids();
@@ -463,7 +455,7 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         let taps = pass.taps(batch)?;
         let mut proposal = unsafe {
             self.mains[0]
-                .execute_rows(taps.values(), taps.batch_identity(), taps.rows())?
+                .execute_rows(taps.values(), taps.batch_identity(), taps.rows(), step)?
         };
         let [a, b, c] = self.windows.as_mut_slice() else {
             anyhow::bail!("draft windows incomplete");
@@ -479,13 +471,14 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
             )
         }
     }
-    /// Begin a completed decode batch's accepted-cache transaction on its own lane.
-    pub fn begin_queued_commit(&mut self, lane: usize, pass: &impl crate::families::deepseek_v41::v41_target_pass::TargetCache<'a>,
+    /// Begin a completed batch's accepted-cache transaction on its own lane. Lane 0 also takes the prefill units: `step` says
+    /// which this is.
+    pub fn begin_queued_commit(&mut self, lane: usize, step: Step, pass: &impl crate::families::deepseek_v41::v41_target_pass::TargetCache<'a>,
         requests: &Requests<'a>, batch: &RequestBatch, accepted: &[u32]) -> Result<()> {
         let _device = self.chains[0].execution_device().map(|device| device.enter()).transpose()?;
         ensure!(lane < self.mains.len() && self.pending_commit_ids[lane].is_empty(), "commit lane busy or invalid");
         requests.validate_acceptance(batch, accepted)?;
-        ensure!(accepted.iter().any(|&n| n > 0), "queued decode commit has no accepted rows");
+        ensure!(accepted.iter().any(|&n| n > 0), "queued draft commit has no accepted rows");
         let ids = batch.cache()?.request_ids();
         let leases = ids.iter().map(|id| self.requests.get(id)
             .map(|request| request.leases).context("draft commit request not admitted"))
@@ -499,7 +492,7 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
             self.windows[1].prepare_async_write(&chunks[1], taps.rows().len() as u32)?,
             self.windows[2].prepare_async_write(&chunks[2], taps.rows().len() as u32)?];
         self.pending_commit_ids[lane] = ids.to_vec();
-        unsafe { self.mains[lane].enqueue_commit(taps.values(), &batch.cache()?.positions(),
+        unsafe { self.mains[lane].enqueue_commit(step, taps.values(), &batch.cache()?.positions(),
             self.windows.each_ref(), writes) }
     }
     pub fn poll_queued_commit(&self, lane: usize) -> Result<bool> {
