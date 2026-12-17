@@ -33,14 +33,22 @@ fn catalog(home: &std::path::Path, quant: V41Exl3Quant, dspark: bool) -> Result<
     Ok(catalog)
 }
 
-/// Header-only fixtures hold zeros; the dense loader also reads each module's codebook marker.
+/// Header-only fixtures hold zeros; the loaders also read the codebook marker of each dense module and drafter expert.
 fn write_markers(catalog: &OfficialV41Catalog) -> Result<()> {
     use std::{fs::OpenOptions, os::unix::fs::FileExt};
-    for module in catalog.exl3_core().values().filter(|module| ["layers.2.", "layers.0.ffn.shared_experts."].iter()
+    let write = |name: &str, value: u32| -> Result<()> {
+        let tensor = catalog.tensor(name)?;
+        Ok(OpenOptions::new().write(true).open(catalog.snapshot().join(&tensor.shard))?
+            .write_all_at(&value.to_le_bytes(), tensor.metadata.byte_offset)?)
+    };
+    for module in catalog.exl3_core().values().filter(|module| ["layers.2.", "layers.0.ffn.shared_experts.", "head", "mtp."].iter()
         .any(|prefix| module.stem.starts_with(prefix))) {
-        let tensor = catalog.tensor(&format!("{}.{}", module.stem, module.codebook.marker()))?;
-        OpenOptions::new().write(true).open(catalog.snapshot().join(&tensor.shard))?
-            .write_all_at(&module.codebook.marker_value(module.bits).to_le_bytes(), tensor.metadata.byte_offset)?;
+        write(&format!("{}.{}", module.stem, module.codebook.marker()), module.codebook.marker_value(module.bits))?;
+    }
+    let book = cuteafd_loader_io::Exl3Codebook::from_marker("mul1").context("codebook")?;
+    for name in catalog.tensors().iter().map(|tensor| &tensor.metadata.name)
+        .filter(|name| name.starts_with("mtp.") && name.contains(".ffn.experts.") && name.ends_with(".mul1")) {
+        write(name, book.marker_value(4))?;
     }
     Ok(())
 }
@@ -77,7 +85,7 @@ fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
                 "pointers": pointers(&["input", "svh", "output"]), "scalars": int(2), "scratch_bytes_at_capacity": {},
                 "geometry": {"features": n, "output_dtype": dtype, "max_rows": 4096}}));
             // One policy per geometry; its egress is BF16 except for the F32 vocabulary.
-            if dtype == "bf16" {
+            if dtype == if n >= 64640 { "f32" } else { "bf16" } {
                 policies.push(json!({"shape": format!("g{index}"), "input_features": k, "output_features": n, "sharded_side": side,
                     "bits": bits, "codebook": codebook, "native_input": program("in"), "native_program": program("core"),
                     "output_program": program("out")}));
@@ -208,6 +216,19 @@ fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Resul
     Ok(rows.into_iter().fold((0, 0), |sum, row| (sum.0 + row.0, sum.1 + row.1)))
 }
 
+/// Whether the launches since [`Fixture::record_program_launches`] were V4.1's prefill programs, the exact ones, or both.
+/// `wo_a`'s decode program serves either kind of step, at most 128 rows at a time.
+fn prefills(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Result<BTreeSet<bool>> {
+    let mut kinds = BTreeSet::new();
+    for launch in fixture.program_launches(library)? {
+        let name = entries[launch.index as usize]["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
+        let decodes = name.starts_with("v41_wo_a_decode_");
+        anyhow::ensure!(!decodes || launch.scalars[0] <= 128, "{name} launched on {} rows", launch.scalars[0]);
+        if !decodes { kinds.insert(name.starts_with("v41_")); }
+    }
+    Ok(kinds)
+}
+
 impl<'a> Owners<'a> {
     /// Steps of the owners the mock library can run. Their EXL3 matrices share a scratch, so a matrix that moves to a stream of
     /// its own is refused here ([`CoreScratch::begin`]). And each kind of step keeps to its programs: decode to those whose
@@ -226,13 +247,7 @@ impl<'a> Owners<'a> {
                     query.execute(rows).with_context(|| format!("query at {rows} rows"))?;
                     shared.execute(rows).with_context(|| format!("shared FFN at {rows} rows"))?;
                 }
-                let mut kinds = BTreeSet::new();
-                for launch in fixture.program_launches(library)? {
-                    let name = entries[launch.index as usize]["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
-                    let decodes = name.starts_with("v41_wo_a_decode_");
-                    anyhow::ensure!(!decodes || launch.scalars[0] <= 128, "{name} launched on {} rows", launch.scalars[0]);
-                    if !decodes { kinds.insert(name.starts_with("v41_")); }
-                }
+                let kinds = prefills(fixture, library, entries)?;
                 anyhow::ensure!(kinds == BTreeSet::from([!decode]), "{rows} rows, decode {decode}: V4.1's prefill programs ran: {kinds:?}");
             }
         }
@@ -364,6 +379,102 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
         }
     }
     report.check();
+    Ok(())
+}
+
+/// The drafter's main context takes prefill units and decode commits over one scratch. Each step keeps to its programs, and
+/// a lane without prefill only decodes.
+#[test]
+fn a_drafters_main_context_prefills_units_and_decodes_commits() -> Result<()> {
+    use crate::families::deepseek_v41::{v41_dspark_cache::{DsparkWindow, WindowChunk}, v41_experts::dspark::{main_context_rows, DsparkWeights}};
+    for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.configure_memory(&library, 0, 16 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let home = tempfile::tempdir()?;
+        let catalog = catalog(home.path(), quant, true)?;
+        write_markers(&catalog)?;
+        let (manifest, entries) = programs(&catalog)?;
+        fixture.register_programs(&library, &entries)?;
+        let path = home.path().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let dense = library.programs()?.with_manifest(&path)?;
+        write_package(&library.artifact_root().join("exl3/exl3-v41_dspark-k34-mul1/rtx-tp1"), [3, 4], 128, 3, 2304)?;
+        let weights = DsparkWeights::load_serving_with_programs(&library, &catalog, 2048, 16, 2, 8 << 30, 1 << 20, 7, Some(&dense))?;
+        fixture.accept_program_launches(&library)?;
+        for (lane, rows) in main_context_rows(2048, 256, 2).into_iter().enumerate() {
+            let mut context = weights.main_context(rows, 8 << 30)?;
+            let mut windows = [(); 3].map(|()| DsparkWindow::new(&library, 1, 256, 1 << 30).unwrap());
+            let leases = [0, 1, 2].map(|stage| windows[stage].begin_request(0, 1).unwrap());
+            let input = crate::shared::memory::DeviceAllocation::new(&library, 256 * 30720, crate::shared::memory::TEST)?;
+            let mut end = 0;
+            for rows in [1, 64, 129, 256] {
+                if lane == 0 {
+                    fixture.record_program_launches(&library)?;
+                    // SAFETY: the mock library launches nothing.
+                    unsafe { context.execute(rows)?; }
+                    assert_eq!(prefills(&fixture, &library, &entries)?, BTreeSet::from([true]), "a unit of {rows} rows");
+                }
+                let chunk = |stage: usize| WindowChunk { lease: leases[stage], position: end, source_row: 0, tokens: rows };
+                let writes = [0, 1, 2].map(|stage| windows[stage].prepare_async_write(&[chunk(stage)], rows).unwrap());
+                let positions = (end..end + u64::from(rows)).collect::<Vec<_>>();
+                fixture.record_program_launches(&library)?;
+                let taps = crate::shared::prefix::view(input.buffer, 0, rows as usize * 30720)?;
+                // SAFETY: as above.
+                unsafe { context.enqueue_commit(taps, &positions, windows.each_ref(), writes)?; }
+                assert_eq!(prefills(&fixture, &library, &entries)?, BTreeSet::from([false]), "lane {lane} commits {rows} rows");
+                context.publish_commit(&mut windows)?;
+                end += u64::from(rows);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encoder units end before the head, and what is left of a prompt runs on slot 0. So the heads of the other slots hold no
+/// scratch, and one that runs after all is an error instead of a second user of slot 0's.
+#[test]
+fn only_the_first_prefill_slot_runs_its_head() -> Result<()> {
+    use crate::families::deepseek_v41::v41_tensors::{self, VocabularyHead};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.configure_memory(&library, 0, 8 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let home = tempfile::tempdir()?;
+    let catalog = catalog(home.path(), V41_EXL3_MIN, false)?;
+    write_markers(&catalog)?;
+    let (manifest, entries) = programs(&catalog)?;
+    fixture.register_programs(&library, &entries)?;
+    let path = home.path().join("PROGRAMS.json");
+    std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+    let dense = library.programs()?.with_manifest(&path)?;
+    let head = VocabularyHead::load_in_with_programs(&library, &catalog, 2 << 30, 16 << 20, None, Some(&dense))?;
+    fixture.accept_program_launches(&library)?;
+    let rows = cuteafd_core::V41_VERIFY_ROWS;
+    let planes = [10240, 129280 * 4].map(|row| crate::shared::memory::DeviceAllocation::new(&library, rows * row, crate::shared::memory::TEST).unwrap());
+    let stream = crate::shared::memory::LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    for slot in 0..3 {
+        let mut scratch = None;
+        let bytes = allocated(&[0], || { scratch = v41_tensors::fp8_scratch(&library, head.copy(), rows, v41_tensors::Fp8Head::All, slot == 0)?; Ok(()) })?;
+        let copy = head.copy().zip(scratch.as_ref());
+        fixture.record_program_launches(&library)?;
+        // SAFETY: the mock library launches nothing.
+        let ran = unsafe { v41_tensors::project_target_vocabulary(&library, None, head.weight(), copy, planes[0].buffer, planes[1].buffer, rows, stream.raw) };
+        if slot == 0 {
+            ran?;
+            assert!(bytes[0] > 0);
+            // A prompt's first token comes from the decode programs, like every other.
+            assert_eq!(prefills(&fixture, &library, &entries)?, BTreeSet::from([false]));
+        } else {
+            assert!(format!("{:#}", ran.unwrap_err()).contains("only prefill slot 0 runs its EXL3 head"));
+            assert_eq!((bytes[0], prefills(&fixture, &library, &entries)?), (0, BTreeSet::new()));
+        }
+    }
     Ok(())
 }
 
