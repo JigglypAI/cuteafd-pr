@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+import importlib
 from pathlib import Path
 import sys
 
@@ -341,6 +342,42 @@ def shapes_for(families):
                 result.append(item)
                 seen.add(_key(item))
     return tuple(result)
+
+
+# The programs only V4.1's matrices run, on SM120: decode of its eight wo_a slices as one launch, and prefill of every
+# matrix. stem -> (module below b12x.gemm.trellis_linear, function, arguments). Which of them runs at which row count is the
+# engine's rule (`serving_capacity/v41_routes.rs`); it refuses a package that lacks one its checkpoint needs.
+V41_ARCH = 120
+V41_PROGRAMS = {
+    **{f"v41_wo_a_decode_k{bits}_s8": ("_v41_wo_a", "compile_v41_wo_a_decode_aot", dict(bits=bits, splits=8))
+       for bits in (3, 4, 5)},
+    "v41_wo_a_ingress_bf16": ("_v41_prefill_a16", "compile_v41_wo_a_ingress_bf16_aot", {}),
+    "v41_prefill_a16_k5_wo_a": ("_v41_prefill_a16", "compile_v41_prefill_a16_aot",
+                                dict(bits=5, side=1, out_f32=False, wo_a_mode=True)),
+    "v41_h128_ingress_bf16": ("_v41_prefill_a16", "compile_v41_h128_ingress_bf16_aot", {}),
+    **{f"v41_prefill_a16_k{bits}_s{side}_bf16": ("_v41_prefill_a16", "compile_v41_prefill_a16_aot",
+                                                 dict(bits=bits, side=side, out_f32=False))
+       for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1))},
+    "v41_wo_a_staged_ingress": ("_v41_prefill_unpacked", "compile_v41_wo_a_staged_ingress_aot", {}),
+    "v41_staged_ingress": ("_v41_prefill_unpacked", "compile_v41_staged_ingress_aot", {}),
+    **{f"v41_mul1_unpack_k{bits}_s{side}": ("_v41_prefill_unpacked", "compile_v41_mul1_unpack_aot", dict(bits=bits, side=side))
+       for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1))},
+    "v41_prefill_unpacked_bf16": ("_v41_prefill_unpacked", "compile_v41_prefill_unpacked_aot", dict(out_f32=False)),
+}
+
+
+def v41_program_names(families, arch):
+    """The stems `families.dense_trellis_k6.v41_programs` states; empty without V4.1, on other GPUs and on older pins."""
+    return list(V41_PROGRAMS) if "v41" in families and arch == V41_ARCH and _probed("supports_v41_core") else []
+
+
+def v41_programs(families, arch):
+    result = []
+    for name in v41_program_names(families, arch):
+        module, function, params = V41_PROGRAMS[name]
+        compile_aot = getattr(importlib.import_module(f"b12x.gemm.trellis_linear.{module}"), function)
+        result.append((name, "v41_core", params, partial(compile_aot, **params)))
+    return result
 
 
 # Projections sharing one activation and geometry, launched as one group of four.

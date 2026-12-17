@@ -2,6 +2,7 @@
 import ast
 import json
 import os
+import re
 import struct
 
 import pytest
@@ -662,7 +663,7 @@ def test_the_exporter_asks_only_for_probes_that_exist():
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
     probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
     assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
-                     "supports_wide_rotation"}
+                     "supports_wide_rotation", "supports_v41_core"}
     assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
 
 
@@ -833,6 +834,49 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
     assert after_policies[len(before_policies):] == policies
 
 
+def test_v41s_own_programs_are_stated_and_compiled_on_sm120_only(monkeypatch):
+    """The flat list names each program once, with the compile call behind it; an older pin, another GPU or a build without
+    V4.1 states none. The programs all families share do not change."""
+    module = load_exporter(monkeypatch)
+    names, build = module["v41_program_names"], module["v41_programs"]
+    assert names(("v41",), 120) == [] and build(("v41",), 120) == []
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_v41_core=True))
+    for name in {module_name for module_name, _, _ in module["V41_PROGRAMS"].values()}:
+        fake = ModuleType(f"b12x.gemm.trellis_linear.{name}")
+        for function in {function for other, function, _ in module["V41_PROGRAMS"].values() if other == name}:
+            setattr(fake, function, lambda _name=function, **params: (_name, params))
+        monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    assert names(("kimik3", "v41"), 121) == names(("kimik3", "glm"), 120) == []
+    programs = build(("kimik3", "v41"), 120)
+    assert [name for name, *_ in programs] == names(("v41",), 120) == list(module["V41_PROGRAMS"])
+    assert len(programs) == len(set(names(("v41",), 120))) == 19
+    made = {name: (op, params, make()) for name, op, params, make in programs}
+    for name, (op, params, (function, called)) in made.items():
+        assert op == "v41_core" and called == params, name
+        assert params.get("bits") == (int(found[1]) if (found := re.search(r"_k(\d)_", name)) else None), name
+        assert params.get("side", 1) == (2 if "_s2" in name else 1), name
+        assert params.get("wo_a_mode", False) == name.endswith("_wo_a"), name
+        assert not params.get("out_f32"), f"{name}: the vocabulary only decodes"
+    assert len({(function, tuple(sorted(params.items()))) for _, params, (function, _) in made.values()}) == 19
+    # Every width of the checkpoints' matrices that prefill has its GEMM and its unpacking.
+    widths = {(module["_bits"](item), item[3]) for item in module["V41_SHAPES"]}
+    for kind, tail in (("v41_prefill_a16", "_bf16"), ("v41_mul1_unpack", "")):
+        assert {f"{kind}_k{bits}_s{side}{tail}" for bits, side in widths} <= set(made)
+    shared = {name for name, *_ in _v41_shared(module, monkeypatch)}
+    assert not shared & set(made) and not any(name.startswith("v41_") for name in shared)
+
+
+def _v41_shared(module, monkeypatch):
+    fakes = {"trellis_linear": ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot"),
+             "trellis_transform": ("compile_trellis_input_aot", "compile_trellis_output_aot")}
+    for name, functions in fakes.items():
+        fake = ModuleType(f"b12x.integration.cuteafd.{name}")
+        for function in functions:
+            setattr(fake, function, lambda **params: params)
+        monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    return module["programs"](families=("v41",), input_dtype="bf16")
+
+
 def test_v41_dense_trellis_matches_real_mia_checkpoints_bijectively(monkeypatch):
     """Verify exact 28 == 28 bijection between V41_SHAPES and the union of both real Mia HF
     snapshots (skip explicitly when local snapshots are not mounted)."""
@@ -881,7 +925,6 @@ def test_full_cmake_release_union_matches_policy_and_egress_classification(monke
     """Every non-live program exported by the full CMake release dense_trellis_k6
     union (including Ergo static_row_policies) must be covered by row_policies,
     static_row_policies, or shared_trellis_egress_role (v9.0.0-rc1 regression)."""
-    import re
 
     cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
     cmake_families = tuple(re.findall(r"list\(APPEND\s+CUTEAFD_DENSE_TRELLIS_FAMILIES\s+(\w+)\)", cmake))

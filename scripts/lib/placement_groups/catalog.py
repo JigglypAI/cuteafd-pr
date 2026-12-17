@@ -80,4 +80,6 @@ def dense_recipe(dense, families):
         actual = [p["codebook"] for p in policies if p["shape"] == name and p.get("bits", 6) == bits]
         if actual != list(dense._codebooks(name, bits, shared)):
             raise ValueError(f"incomplete shared codebooks for {name}")
-    return {"architectures": families, "row_policies": policies}
+    # This catalog is built for SM120 alone (`normalizer.split`).
+    v41 = dense.v41_program_names(families, dense.V41_ARCH)
+    return {"architectures": families, "row_policies": policies, **({"v41_programs": v41} if v41 else {})}

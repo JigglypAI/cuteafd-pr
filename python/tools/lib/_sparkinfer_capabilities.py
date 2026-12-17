@@ -290,3 +290,8 @@ def require_routed_fitq(source: Path | None = None, revision: str | None = None)
         raise ValueError(
             f"EXL3 routed-expert FITQ requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
         )
+
+
+def supports_v41_core(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree has the SM120 programs of V4.1's dense MUL1 matrices (#898)."""
+    return (_default_source(source) / "b12x" / "gemm" / "trellis_linear" / "_v41_routes.py").is_file()

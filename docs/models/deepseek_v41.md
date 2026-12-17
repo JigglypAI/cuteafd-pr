@@ -212,6 +212,8 @@ hardware and answered one request at a time; RTX memory was within 0.3 GiB of th
   time, EXL3 graphs peaked at 936 MiB on min, and at 864 and 878 MiB on max (32K context, larger
   reserve). On max, the shapes that don't fit run without a graph; decode speed was about the same.
   Parallel requests are not measured yet.
+- **The EXL3 kernels of the dense matrices** are tuned for the 188 SMs of the RTX PRO 6000. A 5090 with its 170 SMs
+  runs the same programs by the same rule; nobody has tuned them for it.
 - **Spark figures** use the kernel buffers of the measured Spark export and 115.5 GiB of memory,
   about what a freshly booted Spark has available.
 - **max sets `PREFILL_BATCH_TOKENS=2048`** because 2,752 rows are 0.35 GiB short with the drafter on.

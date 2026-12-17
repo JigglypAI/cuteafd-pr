@@ -861,6 +861,30 @@ def test_cleanup_failure_preserves_hash_stream_error(monkeypatch):
         identity.stream_xxh128([b"abc"])
 
 
+def test_every_program_a_dense_policy_names_is_in_the_catalog():
+    policy = dict(native_program="core", native_input="input", output_program="output")
+    dense = dict(architectures=["v41"], row_policies=[policy], v41_programs=["v41_decode", "v41_prefill"])
+    names = ["core", "input", "output", "v41_decode", "v41_prefill"]
+
+    def split(names, dense=dense, header=dense):
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": header}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{name}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{name}"]) for name in names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], dense)
+
+    split(names)
+    for name in names:
+        own = name.startswith("v41_")
+        with pytest.raises(ValueError, match="V4.1's dense programs differ" if own else f"missing dense program {name}"):
+            split([other for other in names if other != name])
+    with pytest.raises(ValueError, match="V4.1's dense programs differ"):
+        split([*names, "v41_unstated"])
+    # A package that states programs its recipe doesn't: an export of another pin.
+    with pytest.raises(ValueError, match="V4.1's dense programs differ"):
+        split(names, {key: value for key, value in dense.items() if key != "v41_programs"})
+
+
 def test_pmul_lock_is_selected_by_checkout(tmp_path, pair):
     selection, _ = pair
     lock_file = tmp_path / "third_party/sparkinfer.lock.json"

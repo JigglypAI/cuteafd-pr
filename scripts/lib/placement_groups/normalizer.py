@@ -120,10 +120,14 @@ def split(scope, manifest, revision, tree, dense=None):
         header = manifest["families"]["dense_trellis_k6"]
         if not dense or any(canonical(header[k]) != canonical(v) for k, v in dense.items()):
             raise ValueError("dense catalog differs from the shared recipe")
+        prefix = "dense_trellis_k6_"
+        stated, present = dense.get("v41_programs", []), {name for name in names if name.startswith(prefix + "v41_")}
+        if header.get("v41_programs", []) != stated or present != {prefix + name for name in stated}:
+            raise ValueError("V4.1's dense programs differ from the shared recipe")
         for row in dense["row_policies"]:
             for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
                           "a8_input_program", "fused_program", "fused_f32_program"):
-                if field in row and "dense_trellis_k6_" + row[field] not in names:
+                if field in row and prefix + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
     for field in ("families", "family_capacities"):
