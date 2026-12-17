@@ -1527,3 +1527,38 @@ def test_replication_truncated_view_retries_without_recopies(tmp_path, pair, mon
                                                             snapshot.receipt_xxh128), range(2)))
     assert all(copy.files == snapshot.files and not stats["groups_copied"] for copy, stats in outcomes)
     assert sum(stats["set_copied"] for _, stats in outcomes) == 1
+
+
+def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monkeypatch):
+    _, workers = pair
+    job = _produce(tmp_path, workers)[0].job
+    header = store._group_header(job)
+    source = tmp_path / "placement-groups" / job.owner / job.identity()
+    records = (source / "RECORDS.json").read_bytes()
+    target = tmp_path / "linked"
+    pin = store._install(target, "GROUP.json", header, {"one": records, "two": records}, [])
+    one, two = target / "one", target / "two"
+    assert one.samefile(two)
+    read = Path.read_bytes
+    opened = []
+
+    def count(path):
+        if path in (one, two):
+            opened.append(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count)
+    assert store._read(target, "GROUP.json", header, pin)[1] == {"one": records, "two": records}
+    assert len(opened) == 1
+    info = one.stat()
+    two.write_bytes(records[:-1] + bytes([records[-1] ^ 1]))
+    os.utime(one, ns=(info.st_atime_ns, info.st_mtime_ns))
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        store._read(target, "GROUP.json", header, pin)
+    assert len(opened) == 2
+    one.write_bytes(records)
+    two.unlink()
+    two.write_bytes(records[:-1] + bytes([records[-1] ^ 1]))
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        store._read(target, "GROUP.json", header, pin)
+    assert len(opened) == 4

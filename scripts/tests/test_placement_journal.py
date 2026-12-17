@@ -578,3 +578,52 @@ def test_seed_rejects_reassembly_drift_before_exposing_set(tmp_path, pair, seed_
         seed_journaled(tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs,
                        directory=directory, packets=None, revalidate=lambda: None)
     assert not (tmp_path / "placement-sets/sets" / verified.directory.name).exists()
+
+
+@pytest.mark.parametrize("fault", ["group", "admission", "group-admission"])
+def test_seed_rechecks_after_staging_before_rename(tmp_path, pair, seed_inputs, monkeypatch, fault):
+    from scripts.lib.placement_journal import seed_journaled
+    from scripts.tests.test_placement_groups import _produce
+
+    selection, workers = pair
+    source = tmp_path / "stage/placement-offline"
+    source.mkdir(parents=True)
+    groups = _produce(source, workers)
+    verified = store.publish(source, selection, groups)
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    sets = tmp_path / "placement-sets/sets"
+    job = groups[0].job
+    marker = tmp_path / "placement-groups" / job.owner / job.identity() / "GROUP.json"
+    read = store._read
+
+    def interrupt(path, name, *args):
+        result = read(path, name, *args)
+        if not path.name.startswith(".pending-"):
+            return result
+        if fault == "group-admission" and path.parent == marker.parent.parent:
+            patch.setattr(preflight.time, "time", lambda: 1301)
+        elif path.parent == sets and "all/share/PROGRAMS.json" in result[1]:
+            if fault == "group":
+                marker.write_bytes(b"damaged")
+            else:
+                patch.setattr(preflight.time, "time", lambda: 1301)
+        return result
+
+    def seed(resume):
+        return seed_journaled(tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs,
+                              directory=directory, packets=None, revalidate=lambda: None, resume=resume)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_read", interrupt)
+        with pytest.raises(ValueError, match="modified GROUP.json" if fault == "group" else "stale"):
+            seed(False)
+    assert not (sets / verified.directory.name).exists()
+    live, = sets.glob(".pending-*")
+    assert live.name.startswith(".pending-recovery-")
+    if fault == "group-admission":
+        assert not marker.parent.exists()
+    if fault == "group":
+        marker.write_bytes((source / marker.relative_to(tmp_path)).read_bytes())
+    assert seed(True).files == verified.files
+    assert not live.exists()

@@ -180,15 +180,29 @@ def _directories(files, empty):
 def _read(directory, marker, expected, digest=None):
     _directory(directory)
     files, dirs = {}, set()
+    # The writer hard-links identical payloads. Share bytes only within
+    # this walk of one immutable tree, never across validation passes.
+    links = {}
+
     def collect(path):
         for child in path.iterdir():
             name = str(child.relative_to(directory))
-            mode = child.lstat().st_mode
+            info = child.lstat()
+            mode = info.st_mode
             if stat.S_ISDIR(mode):
                 dirs.add(name)
                 collect(child)
             elif stat.S_ISREG(mode):
-                files[name] = child.read_bytes()
+                if info.st_nlink == 1:
+                    files[name] = child.read_bytes()
+                    continue
+                inode = info.st_dev, info.st_ino
+                stamp = info.st_size, info.st_ctime_ns, info.st_mtime_ns
+                if inode not in links:
+                    links[inode] = stamp, child.read_bytes()
+                previous, files[name] = links[inode]
+                if previous != stamp:
+                    raise ValueError(f"placement hard link changed during validation: {name}")
             else:
                 raise ValueError(f"non-regular placement entry {name}")
     collect(directory)
@@ -214,7 +228,7 @@ def _sync(path):
         os.close(fd)
 
 
-def _install(directory, marker, expected, files, empty):
+def _install(directory, marker, expected, files, empty, before_rename=None):
     """Stage next to the final directory. A racing writer must agree byte for byte.
 
     Readers resolve only exact keys and never accept .pending-* directories.
@@ -247,6 +261,8 @@ def _install(directory, marker, expected, files, empty):
             _sync(root / name)
         _sync(root)
         _read(root, marker, expected, xxh128(raw))
+        if before_rename is not None:
+            before_rename()
         rename = c.CDLL(None, use_errno=True).renameat2
         rename.argtypes = [c.c_int, c.c_char_p, c.c_int, c.c_char_p, c.c_uint]
         rename.restype = c.c_int
@@ -444,21 +460,38 @@ def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHE
     if expected_receipt is not None and not verify:
         raise ValueError("expected set receipt requires verified assembly")
     parent = _parent(root, "placement-sets", "sets", create=True)
-    fragments, size = _load_groups(root, groups)
-    def build():
-        files, empty = assembly.assemble(selection, fragments, packets, checkout)
+
+    def validate():
+        # Assembly, fsync and parity checks can outlive admission or a
+        # previously verified group. Never expose either view on failure.
         if before_seal is not None:
             before_seal()
         if _implementation("assembler", checkout) != header["assembler_xxh128"]:
             raise ValueError("placement assembler changed during publication")
+        for group in groups:
+            _group(root, group.job, group.receipt_xxh128)
+
+    def build():
+        fragments, size = _load_groups(root, groups)
+        files, empty = assembly.assemble(selection, fragments, packets, checkout)
         _check_views(files, selection.pmul_aot_inputs)
         raw = canonical(dict(**header, files=_inventory(files), empty=sorted(set(empty))))
         if expected_receipt is not None and xxh128(raw) != hexdigest(expected_receipt):
             raise ValueError("assembled set differs from the pinned receipt")
         if size + len(raw) > BUDGET:
             raise ValueError("placement receipts exceed 5 MiB")
-        return _install(parent / identity, "SET.json", header, files, empty)
-    return _locked(parent, identity, lambda digest: _snapshot(parent / identity, header, digest, size), build, verify)
+        return _install(parent / identity, "SET.json", header, files, empty, validate), size
+
+    def check(result):
+        if result is None:
+            # Verify a winner only after acquiring the set lock.
+            _, size = _load_groups(root, groups)
+            digest = None
+        else:
+            digest, size = result
+        return _snapshot(parent / identity, header, digest, size)
+
+    return _locked(parent, identity, check, build, verify)
 
 
 def _transfer(root, destination, parts, identity, marker, expected, digest, validate=None):
@@ -467,9 +500,11 @@ def _transfer(root, destination, parts, identity, marker, expected, digest, vali
     def build():
         directory = _parent(root, *parts) / identity
         raw, files = _read(directory, marker, expected, digest)
-        if validate is not None:
+        # A seed may have queued behind another writer. Require admission
+        # both before staging its group and after flushing it to disk.
+        if marker == "GROUP.json" and validate is not None:
             validate()
-        return _install(parent / identity, marker, expected, files, parse(raw)["empty"])
+        return _install(parent / identity, marker, expected, files, parse(raw)["empty"], validate)
 
     def check(installed):
         if installed is None and validate is not None:
