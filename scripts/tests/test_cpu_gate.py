@@ -1955,13 +1955,42 @@ def test_purge_stale_cmake_caches_scans_nested_out_even_when_direct_out_exists(t
         assert (kept / 'CMakeFiles').is_dir()
 
 
+@pytest.mark.parametrize('status', [0, 17])
+def test_build_leg_only_owner_notifies(tmp_path, status):
+    helper = ROOT / 'scripts/lib/build-supervision.sh'
+    completion = tmp_path / 'completion'
+    # Reinstall the inherited trap to model the fork-before-exec window
+    # deterministically, without relying on signal delivery timing.
+    script = r"""
+        source "$1"
+        exec 8>"$2"
+        result=$3
+        work() {
+            local inherited
+            inherited=$(trap -p EXIT)
+            (eval "$inherited"; exit 0)
+            return "$result"
+        }
+        build_run_leg fixture work
+    """
+    process = subprocess.run(['bash', '-c', script, 'test', helper, completion, str(status)], timeout=30)
+    assert process.returncode == status
+    assert completion.read_text() == f'fixture {status}\n'
+
+
 def test_build_leg_notification_records_termination(tmp_path):
     helper = ROOT / 'scripts/lib/build-supervision.sh'
     ready = tmp_path / 'ready'
-    # work() runs only after build_run_leg installed its traps; spawn sleep before
-    # signaling ready so killpg always reaches both bash and its child without a pipe hang.
-    process = subprocess.Popen(['bash', '-c', f'source "{helper}"; exec 8>"$1"; ready="$2"; work() {{ sleep 600 & : >"$ready"; wait; }}; build_run_leg fixture work',
-                                'test', str(tmp_path / 'completion'), str(ready)],
+    # Keep the fork-before-exec race, but a sleep that survives TERM must
+    # not hold communicate() open. It still inherits the notification fd.
+    script = r"""
+        source "$1"
+        exec 8>"$2"
+        ready=$3
+        work() { sleep 600 >/dev/null 2>&1 & : >"$ready"; wait; }
+        build_run_leg fixture work
+    """
+    process = subprocess.Popen(['bash', '-c', script, 'test', helper, tmp_path / 'completion', ready],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         deadline = time.monotonic() + 120
@@ -1973,9 +2002,10 @@ def test_build_leg_notification_records_termination(tmp_path):
         assert (tmp_path / 'completion').read_text() == 'fixture 143\n'
         assert 'terminated' in error
     finally:
-        if process.poll() is None:
+        # The group can outlive its leader if TERM arrived during fork.
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, 9)
-            process.wait()
+        process.wait()
 
 
 LEASE_WAIT_MARKER = b'waiting for peerswarm cpu-gate lease'

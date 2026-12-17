@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Source after release-common.sh. Callbacks run in the caller's shell context.
 build_run_leg() (
-  local leg="$1" command="$2"
+  local leg="$1" command="$2" leg_pid=$BASHPID
   set +m
   # Keep completion separate from the worker's private EXIT/cleanup traps.
-  trap 'status=$?; printf "%s %s\n" "$leg" "$status" >&8' EXIT
+  # A forked child can receive TERM before exec resets its inherited trap.
+  trap '
+    status=$?
+    if [[ "$BASHPID" == "$leg_pid" ]]; then
+      printf "%s %s\n" "$leg" "$status" >&8
+    fi
+  ' EXIT
   trap 'echo "$leg terminated (TERM)" >&2; exit 143' TERM
   trap 'echo "$leg terminated (INT)" >&2; exit 130' INT
   trap 'echo "$leg terminated (HUP)" >&2; exit 129' HUP
