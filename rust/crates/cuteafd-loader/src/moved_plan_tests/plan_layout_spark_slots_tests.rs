@@ -936,6 +936,23 @@ mod tests {
         Ok(())
     }
 
+    /// The census decides which Spark counts can run int8 prefill of V4.1's experts, and the refusal names the same.
+    #[test]
+    fn v41_int8_spark_counts_are_those_whose_every_slice_has_programs() -> anyhow::Result<()> {
+        use cuteafd_core::tp_units::UnitRule;
+        for world in 2..=8 {
+            let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe("v41:exl3-k2p53-mul1", 2304, world)?;
+            let compact = recipe.rule == UnitRule::Rotated;
+            let able = recipe.stored_widths.iter().all(|width| {
+                let row = exl3_census().iter().find(|row| row["family"] == "deepseek_v41" && row["format"] == "exl3"
+                    && row["width"] == *width && row["compact"] == compact).unwrap_or_else(|| panic!("{world} Sparks: no row {width}"));
+                row.get("a8_manifests").is_some()
+            });
+            assert_eq!(able, cuteafd_loader_placement::plan::fitq_prefill::V41_INT8_SPARKS.contains(&world), "{world} Sparks");
+        }
+        Ok(())
+    }
+
     #[test]
     fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
         use crate::plan::testing;
