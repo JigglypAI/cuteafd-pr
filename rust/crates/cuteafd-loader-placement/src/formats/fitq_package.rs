@@ -372,7 +372,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "requires #922 tiny Q3 2.5-bit MC package"]
     fn q3_half_identity_requires_matching_name_and_marker() -> Result<()> {
         use cuteafd_loader_io::{
             formats::{
@@ -384,19 +383,13 @@ mod tests {
             },
             read_safetensors_metadata,
         };
-        let root = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").context("samples")?)
-            .join("pkg-flat-2p5");
-        let path = root.join("experts-00001-of-00001.safetensors");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
+        let path = root.join("up.safetensors");
         let config = root.join("quantize_config.json");
         let stem = "model.language_model.layers.0.mlp.experts.0.up_proj";
-        let mut headers = read_safetensors_metadata(&path)?;
-        headers.retain(|h| h.name.rsplit_once('.').unwrap().0 == stem);
+        let headers = read_safetensors_metadata(&path)?;
         assert_eq!(headers.len(), 5);
-        let mut metadata: Value = serde_json::from_slice(&fs::read(&config)?)?;
-        metadata["tensor_storage"]
-            .as_object_mut()
-            .unwrap()
-            .retain(|k, _| k == stem);
+        let metadata: Value = serde_json::from_slice(&fs::read(&config)?)?;
         let weights = fs::read(path)?;
         let read = |h: &SafetensorsTensorMetadata| {
             weights[h.byte_offset as usize..(h.byte_offset + h.byte_length) as usize].to_vec()

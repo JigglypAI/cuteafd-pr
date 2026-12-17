@@ -62,7 +62,6 @@ pub(super) fn codes(marker: i32, tile: &[u8]) -> [u8; 256] {
 }
 
 #[test]
-#[ignore = "requires pinned Q3 and SyAv JSON goldens unpacked under FITQ_3P5_SAMPLES"]
 fn distinguish_half_width_codes() {
     use super::{decode, exact, halves, samples};
     let payload = samples("q325.trellis");
@@ -85,7 +84,6 @@ fn distinguish_half_width_codes() {
 }
 
 #[test]
-#[ignore = "requires unpacked GPTQModel 01bd662a2 stream goldens"]
 fn higher_streams() {
     use super::{decode, exact, halves, samples};
     use cuteafd_loader_io::formats::exl3_storage::{

@@ -158,7 +158,11 @@ pub(crate) fn rotate(w: &mut [f32], suh: &[f32], svh: &[f32], rin: usize, rout: 
 }
 
 pub(crate) fn samples(name: &str) -> Vec<u8> {
-    let root = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap());
+    let root = if name.starts_with("matrix.") || name == "index.json" {
+        PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap())
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens")
+    };
     fs::read(root.join(name)).unwrap()
 }
 
@@ -208,7 +212,6 @@ fn tensor_core_order_is_bijective() {
 }
 
 #[test]
-#[ignore = "requires FITQ_3P5_SAMPLES from the reference encoder"]
 fn reference_tiles() {
     let raw = samples("tiles.trellis.i16");
     let expected = samples("tiles.q.u8");
@@ -288,6 +291,7 @@ pub(crate) fn check_matrix(
         w.len() - source.len(),
         source_error / source_norm
     );
+    assert!((source_error / source_norm - 0.012171902863).abs() < 1e-6);
     // Local regression bound for this sample, independent of serving policy.
     assert!(
         rel < 1e-5,
