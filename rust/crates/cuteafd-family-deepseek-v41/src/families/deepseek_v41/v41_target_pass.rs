@@ -1,4 +1,5 @@
 //! One target pass from request-owned text/image rows through layer 39 and logits.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_cache::CacheStage;
 use crate::families::deepseek_v41::v41_block::{BlockOutput, EncoderSuffix};
@@ -282,7 +283,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     pub fn install_expert_usage(&mut self, usage: Option<std::rc::Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         self.resources.lane.install_expert_usage(usage);
     }
-    pub fn set_attention_decode(&mut self, decode: bool) { self.resources.lane.set_attention_decode(decode); }
+    pub fn set_step(&mut self, step: Step) { self.resources.lane.set_step(step); }
     pub fn reserve_sparse_decode_rows(&mut self, rows: usize) -> Result<()> {
         self.resources.lane.reserve_sparse_decode_rows(rows)
     }
@@ -360,7 +361,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         placement: u64,
         selected: &[usize],
     ) -> Result<TargetLogits<'_>> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "ordinary target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
         self.resources.head.output()
@@ -370,7 +371,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     /// Same ownership and lifetime contract as `execute`.
     pub async unsafe fn execute_decode(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<TargetLogits<'_>> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "decode target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
         self.resources.head.output()
@@ -382,14 +383,14 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         requests: &std::cell::RefCell<&mut Requests<'a>>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize],
     ) -> Result<TargetLogits<'_>> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
         self.resources.head.output()
     }
     pub async unsafe fn execute_greedy(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<Vec<(u32, f32)>> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "greedy target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Greedy).await?; }
         self.resources.head.greedy_output()
@@ -397,7 +398,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     pub async unsafe fn execute_shared_greedy(&mut self,
         requests: &std::cell::RefCell<&mut Requests<'a>>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<Vec<(u32, f32)>> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared greedy target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Greedy).await?; }
         self.resources.head.greedy_output()
@@ -410,7 +411,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         batch: &mut RequestBatch, transport: &mut NativeTp4Wave<'a>, placement: u64,
         selected: &[usize], sampling: &[TargetSamplingRowRequest], masks: Option<&[u32]>,
         mask_words: usize, ordered_rows: bool) -> Result<()> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "sampled target execute requires full phase");
         let terminal = HeadTerminal::Sampled { requests: sampling, masks, mask_words, ordered_rows };
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, terminal).await?; }
@@ -424,7 +425,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         sampling: &[TargetSamplingRowRequest], masks: Option<&[u32]>, mask_words: usize,
         ordered_rows: bool,
     ) -> Result<()> {
-        self.set_attention_decode(true);
+        self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared sampled target execute requires full phase");
         let terminal = HeadTerminal::Sampled { requests: sampling, masks, mask_words, ordered_rows };
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, terminal).await?; }
@@ -442,7 +443,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     }
     pub async unsafe fn execute_encoder(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, suffix: &mut EncoderSuffix<'a>) -> Result<()> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         ensure!(batch.cache()?.stage() == CacheStage::Encoder, "encoder execute phase differs");
         unsafe { self.execute_phase(requests, batch, transport, placement, &[], Some(suffix), None, HeadTerminal::Regular).await }
     }
@@ -454,7 +455,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         placement: u64,
         suffix: &mut EncoderSuffix<'a>,
     ) -> Result<()> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         ensure!(
             batch.cache()?.stage() == CacheStage::EncoderReplay,
             "encoder replay phase differs"
@@ -482,7 +483,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         selected: &[usize],
         encoder: &BlockOutput<'_>,
     ) -> Result<TargetLogits<'_>> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         ensure!(
             batch.cache()?.stage() == CacheStage::Replay,
             "decoder execute phase differs"

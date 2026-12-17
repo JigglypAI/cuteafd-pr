@@ -1,4 +1,5 @@
 //! Cache producers and the complete per-layer backbone execution handoff.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_backbone_cache::{BackboneCache, CacheBatch, CacheStage, CachePlacement};
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Device, DeviceOwner};
@@ -357,7 +358,7 @@ impl<'a> ProducerStorage<'a> {
             "unplaced producer storage requires 40 unplaced window weights");
         let library = weights.library;
         Ok(Self {
-            windows: weights.windows[0].build_storage(rows, unit, &(0..40).collect::<Vec<_>>(), false)?,
+            windows: weights.windows[0].build_storage(rows, unit, &(0..40).collect::<Vec<_>>(), Step::Prefill)?,
             sources: vec![crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
                 library, rows, unit, &SOURCES)?; SOURCES.len()],
             batch_rows: unit,
@@ -543,6 +544,9 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         for wave in &mut self.sources { wave.visit_graph_banks(f)?; }
         Ok(())
     }
+    /// As `BackboneLane::run_matrices`.
+    #[cfg(test)]
+    pub fn run_matrices(&self, rows: usize) -> Result<()> { self.windows[0].run_matrices(rows) }
     pub fn window_batch_enabled() -> bool {
         std::env::var("CUTEAFD_WINDOW_BATCH").map_or(true, |v| v != "0")
     }
@@ -564,7 +568,7 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
     pub fn workspace_bytes_for(weights: &CacheProducerWeights<'_>, capacity: u32) -> Result<usize> {
         ensure!(weights.placement.is_none() && weights.windows.len() == 40,
             "cache producer workspace requires 40 unplaced window weights");
-        let mut total = weights.windows[0].storage_bytes(capacity as usize, capacity, 40, true)?;
+        let mut total = weights.windows[0].storage_bytes(capacity as usize, capacity, 40, Step::Decode)?;
         for layer in SOURCES {
             total = total
                 .checked_add(CompressorWave::device_bytes(layer, capacity as usize)?)
@@ -588,7 +592,7 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         );
         // A private pass: its layers share scratch and one producer stream.
         let windows = weights.windows[0].build_storage(
-            capacity as usize, capacity as usize, &(0..40).collect::<Vec<_>>(), true)?;
+            capacity as usize, capacity as usize, &(0..40).collect::<Vec<_>>(), Step::Decode)?;
         let sources = SOURCES.iter().map(|&layer| crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
             weights.library, capacity as usize, capacity as usize, &[layer])).collect::<Result<Vec<_>>>()?;
         Self::on_storage(weights, ProducerStorage { windows, sources, batch_rows: capacity as usize })

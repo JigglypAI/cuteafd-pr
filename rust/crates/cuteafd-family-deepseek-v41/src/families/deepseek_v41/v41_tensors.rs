@@ -2,7 +2,7 @@
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, device::Device,
     weight_arena::{DeviceWeightArena, weight_allocation}};
-use super::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch};
+use super::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -567,7 +567,7 @@ pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>
             Tag::workspace("v41/target-head-projection")
         };
         let matrix = runs.then(|| {
-            let shared = CoreScratch::new(library, &[matrix("head", weights)?], owner_rows(rows, true), tag)?;
+            let shared = CoreScratch::new(library, &[matrix("head", weights)?], owner_rows(rows, Step::Decode), tag)?;
             CoreMatrix::new(programs, "head", weights, &shared)
         }).transpose()?;
         return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(matrix) }));

@@ -1,4 +1,5 @@
 //! Reusable backbone execution storage; request caches and index selections live outside the lane.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_attention_output::{AttentionOutputWave, AttentionOutputWeights};
 use crate::families::deepseek_v41::v41_attention_query::{AttentionQueryOutput, AttentionQueryWave, AttentionQueryWeights};
@@ -130,8 +131,8 @@ fn next_layer_plan(devices: &[i32], device: i32,
 struct LaneL2<'a> {
     plan: crate::shared::l2_prefetch::L2Prefetch,
     stream: crate::shared::memory::device::Stream<'a>,
-    /// The pass is a decode or verify step ([`BackboneLane::set_attention_decode`]).
-    decode: bool,
+    /// The pass is a decode or verify step ([`BackboneLane::set_step`]).
+    step: Step,
     /// The other request lane is idle ([`BackboneLane::set_l2_prefetch`]).
     solo: bool,
 }
@@ -343,7 +344,7 @@ impl<'s, 'w, 'a> PendingLaneFfn<'s, 'w, 'a> {
             library: lane.weights.library, phase: &mut lane.phase,
             route_capture: if lane.capture_routes { Some(&mut lane.route_capture) } else { None },
             ffn_split: if lane.capture_timing { Some(&mut lane.ffn_split) } else { None },
-            l2: lane.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            l2: lane.l2.as_ref().filter(|l2| l2.step == Step::Decode && l2.solo),
  })
     }
 }
@@ -754,8 +755,8 @@ impl<'a> LaneStorage<'a> {
         Ok(std::rc::Rc::new(Self {
             hc: [crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?,
                 crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?],
-            query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit, false)?,
-            shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit, false)).transpose()?,
+            query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit, Step::Prefill)?,
+            shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit, Step::Prefill)).transpose()?,
             router: crate::families::deepseek_v41::v41_backbone_router::BackboneRouterStorage::new(weights.library, rows, unit)?,
             sparse: crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionStorage::new(weights.library, unit as usize, readers)?,
             device: first.device, unit, first_layer,
@@ -869,7 +870,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         let layers: Vec<usize> = self.weights.layers.iter().enumerate()
             .filter_map(|(layer, weights)| (weights.device.id == device).then_some(layer)).collect();
         let original = self.layer;
-        self.set_attention_decode(decode);
+        self.set_step(if decode { Step::Decode } else { Step::Prefill });
         let result = (|| -> Result<()> {
             for &layer in &layers {
                 self.rebind_startup(layer)?;
@@ -1044,7 +1045,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             "V4.1 L2 prefetch: next layer's lane weights per Spark exchange");
         let plan = device.run(|| crate::shared::l2_prefetch::L2Prefetch::new(device.library, budget, &order))?;
         let stream = crate::shared::memory::device::Stream::new(device)?;
-        self.l2 = Some(LaneL2 { plan, stream, decode: false, solo: true });
+        self.l2 = Some(LaneL2 { plan, stream, step: Step::Prefill, solo: true });
         Ok(())
     }
     /// Whether this lane's next pass may prefetch ([`Self::enable_l2_prefetch`]):
@@ -1235,7 +1236,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             library: self.weights.library, phase: &mut self.phase,
             route_capture: if self.capture_routes { Some(&mut self.route_capture) } else { None },
             ffn_split: if self.capture_timing { Some(&mut self.ffn_split) } else { None },
-            l2: self.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            l2: self.l2.as_ref().filter(|l2| l2.step == Step::Decode && l2.solo),
         })
     }
     /// Lands a prefill unit's wave and reduces it with the shared values the
@@ -1306,7 +1307,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             phase: &mut self.phase,
             route_capture: if self.capture_routes { Some(&mut self.route_capture) } else { None },
             ffn_split: if self.capture_timing { Some(&mut self.ffn_split) } else { None },
-            l2: self.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            l2: self.l2.as_ref().filter(|l2| l2.step == Step::Decode && l2.solo),
         })
     }
     /// # Safety
@@ -1519,16 +1520,27 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     pub fn install_expert_usage(&mut self, usage: Option<std::rc::Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         self.router.install_expert_usage(usage);
     }
+    /// Every EXL3 matrix of the lane on `rows` rows, through the waves that run them.
+    #[cfg(test)]
+    pub fn run_matrices(&mut self, rows: u32) -> Result<()> {
+        // SAFETY: for the mock library, which launches nothing.
+        unsafe {
+            self.query.execute(rows)?;
+            self.projection.execute(rows)?;
+            if let Some(shared) = &mut self.shared { shared.execute(rows)?; }
+        }
+        Ok(())
+    }
     pub fn attention_decode(&self) -> bool {
         matches!(self.usage_phase, cuteafd_ffi::expert_usage::UsagePhase::Decode)
     }
-    pub fn set_attention_decode(&mut self, decode: bool) {
-        self.usage_phase = if decode { cuteafd_ffi::expert_usage::UsagePhase::Decode }
+    pub fn set_step(&mut self, step: Step) {
+        self.usage_phase = if step == Step::Decode { cuteafd_ffi::expert_usage::UsagePhase::Decode }
             else { cuteafd_ffi::expert_usage::UsagePhase::Prefill };
-        if let Some(dual) = &mut self.dual_sparse { dual.set_decode(decode); }
-        else if let Some(sparse) = &mut self.sparse { sparse.set_decode(decode); }
+        if let Some(dual) = &mut self.dual_sparse { dual.set_step(step); }
+        else if let Some(sparse) = &mut self.sparse { sparse.set_step(step); }
         // Prefill never prefetches: its own work fills the exchange.
-        if let Some(l2) = &mut self.l2 { l2.decode = decode; }
+        if let Some(l2) = &mut self.l2 { l2.step = step; }
     }
     pub fn reserve_sparse_decode_rows(&mut self, rows: usize) -> Result<()> {
         if let Some(dual)=&mut self.dual_sparse { dual.reserve_decode_rows(rows) }

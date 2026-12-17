@@ -1,4 +1,5 @@
 //! Official backbone routing with block-bound inputs and canonical TP4 requests.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_block::FfnInput;
 use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
@@ -96,13 +97,13 @@ impl<'a> BackboneRouterStorage<'a> {
 /// [`BackboneRouterWave`]. Decode lanes (`prefill == false`) stay strictly staged and
 /// never construct a `RequestPlane` so `< 62`-row NVFP4 arenas (e.g. `--decode-rows 32`,
 /// `< 1 MiB` CUDA small block with potentially non-4K base) cannot fail startup (I1).
-/// Serving prefill slots (`prefill && storage.rows >= 64`) require a valid plane and fail closed.
+/// Serving prefill slots (`Step::Prefill` and `storage.rows >= 64`) require a valid plane and fail closed.
 fn build_router_request_plane(
     storage: &BackboneRouterStorage<'_>,
     nvfp4: bool,
-    prefill: bool,
+    step: Step,
 ) -> Result<Option<crate::shared::spark_waves::RequestPlane>> {
-    if !prefill {
+    if step == Step::Decode {
         return Ok(None);
     }
     if storage.rows >= 64 {
@@ -200,16 +201,16 @@ impl<'a> BackboneRouterWeights<'a> {
             BackboneRouterWave::device_bytes(capacity)? <= budget,
             "backbone router wave exceeds budget"
         );
-        self.on_storage_inner(BackboneRouterStorage::new(self.library, capacity, capacity)?, false)
+        self.on_storage_inner(BackboneRouterStorage::new(self.library, capacity, capacity)?, Step::Decode)
     }
     pub fn on_storage(&self, storage: Rc<BackboneRouterStorage<'a>>) -> Result<BackboneRouterWave<'_, 'a>> {
-        self.on_storage_inner(storage, true)
+        self.on_storage_inner(storage, Step::Prefill)
     }
-    fn on_storage_inner(&self, storage: Rc<BackboneRouterStorage<'a>>, prefill: bool) -> Result<BackboneRouterWave<'_, 'a>> {
+    fn on_storage_inner(&self, storage: Rc<BackboneRouterStorage<'a>>, step: Step) -> Result<BackboneRouterWave<'_, 'a>> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.buffers[0].device_id == self.library.cuda_get_device()?, "router storage device/library differs");
         let capacity = storage.unit;
-        let request_plane = build_router_request_plane(&storage, self.nvfp4, prefill)?;
+        let request_plane = build_router_request_plane(&storage, self.nvfp4, step)?;
         Ok(BackboneRouterWave {
             #[cfg(test)]
             private_stream: if PRIVATE_ALIAS.with(|flag| flag.get()) {
@@ -1674,10 +1675,10 @@ mod storage_bytes_tests {
         let decode_orig_ptr = shift_non_4k(&mut decode_storage);
         assert!(unsafe { decode_storage.request_plane(true) }.is_err(),
             "non-4K NVFP4 base must be rejected by RequestPlane::new");
-        let decode_plane = build_router_request_plane(&decode_storage, true, false)?;
+        let decode_plane = build_router_request_plane(&decode_storage, true, Step::Decode)?;
         assert!(decode_plane.is_none(), "decode wave must never construct a RequestPlane");
         // Small `< 64`-row shared-storage test also falls back cleanly instead of failing.
-        let small_test_plane = build_router_request_plane(&decode_storage, true, true)?;
+        let small_test_plane = build_router_request_plane(&decode_storage, true, Step::Prefill)?;
         assert!(small_test_plane.is_none());
         restore_arena(&mut decode_storage, decode_orig_ptr, decode_orig_bytes);
         drop(decode_storage);
@@ -1688,12 +1689,12 @@ mod storage_bytes_tests {
             .map_err(|_| anyhow::anyhow!("unique storage"))?;
         let prefill_orig_bytes = prefill_storage.arena.buffer.bytes;
         for nvfp4 in [false, true] {
-            let plane = build_router_request_plane(&prefill_storage, nvfp4, true)?
+            let plane = build_router_request_plane(&prefill_storage, nvfp4, Step::Prefill)?
                 .context("prefill slot must construct RequestPlane")?;
             assert_eq!(plane.region().ptr, prefill_storage.buffers[if nvfp4 { 0 } else { 5 }].ptr);
         }
         let prefill_orig_ptr = shift_non_4k(&mut prefill_storage);
-        assert!(build_router_request_plane(&prefill_storage, true, true).is_err(),
+        assert!(build_router_request_plane(&prefill_storage, true, Step::Prefill).is_err(),
             "prefill slot must fail closed on non-4K NVFP4 base");
         restore_arena(&mut prefill_storage, prefill_orig_ptr, prefill_orig_bytes);
         drop(prefill_storage);
@@ -1701,9 +1702,9 @@ mod storage_bytes_tests {
         // Verify `wave()` passes `prefill = false` and `on_storage()` passes `prefill = true`.
         let src = include_str!("v41_backbone_router.rs");
         let wave_fn = &src[src.find("pub fn wave(").unwrap()..src.find("pub fn on_storage(").unwrap()];
-        assert!(wave_fn.contains("self.on_storage_inner(") && wave_fn.contains(", false)"));
+        assert!(wave_fn.contains("self.on_storage_inner(") && wave_fn.contains(", Step::Decode)"));
         let on_storage_fn = &src[src.find("pub fn on_storage(").unwrap()..src.find("fn on_storage_inner(").unwrap()];
-        assert!(on_storage_fn.contains("self.on_storage_inner(storage, true)"));
+        assert!(on_storage_fn.contains("self.on_storage_inner(storage, Step::Prefill)"));
         Ok(())
     }
 }

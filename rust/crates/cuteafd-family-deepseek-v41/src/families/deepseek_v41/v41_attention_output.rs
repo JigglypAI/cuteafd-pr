@@ -5,7 +5,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, WoAWeights};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, WoAWeights, Step};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -221,9 +221,9 @@ impl<'a> AttentionOutputWeights<'a> {
     }
     /// Exact workspace bytes for a wave/storage built against these weights.
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
-        self.storage_bytes(capacity, capacity, true)
+        self.storage_bytes(capacity, capacity, Step::Decode)
     }
-    pub fn storage_bytes(&self, rows: u32, unit: u32, decode: bool) -> Result<usize> {
+    pub fn storage_bytes(&self, rows: u32, unit: u32, step: Step) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid output storage geometry");
         match &self.backend {
@@ -232,7 +232,7 @@ impl<'a> AttentionOutputWeights<'a> {
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id() };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, decode)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, step)))?;
                 let planes: usize = ROW_BYTES
                     .into_iter()
                     .enumerate()
@@ -276,11 +276,11 @@ impl<'a> AttentionOutputWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "attention output wave exceeds budget"
         );
-        self.on_storage(self.storage(capacity, capacity, true)?)
+        self.on_storage(self.storage(capacity, capacity, Step::Decode)?)
     }
     /// Shared storage: row planes over `rows` reserve rows, GEMM plans and
     /// scratch for units of up to `unit` rows, or with `decode` for decode steps.
-    pub fn storage(&self, rows: u32, unit: u32, decode: bool) -> Result<std::rc::Rc<AttentionOutputStorage<'a>>> {
+    pub fn storage(&self, rows: u32, unit: u32, step: Step) -> Result<std::rc::Rc<AttentionOutputStorage<'a>>> {
         ensure!(unit >= 1 && unit <= rows, "attention output unit {unit} outside {rows} rows");
         let stream = LoadStream {
             library: self.library,
@@ -310,7 +310,7 @@ impl<'a> AttentionOutputWeights<'a> {
                 OutputStorageBackend::Fp8 { grouped, grouped_scratch, kernel, scratch, alpha }
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
-                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, decode), Tag::workspace("v41/attention-output"))?;
+                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-output"))?;
                 OutputStorageBackend::Trellis { wo_a: CoreMatrix::wo_a(programs, wo_a, &shared)?,
                     wo_b: wo_b.as_ref().map(|wo_b| CoreMatrix::new(programs, "attn.wo_b", wo_b, &shared)).transpose()? }
             }
@@ -981,7 +981,7 @@ mod window_graph_tests {
             expect.push(bytes);
         }
         assert_ne!(expect[0], expect[1], "distinct inputs must project differently");
-        let storage = weights.storage(4 * rows, rows, false)?;
+        let storage = weights.storage(4 * rows, rows, Step::Prefill)?;
         let mut slot = weights.on_storage(storage)?;
         slot.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
             crate::shared::decode_graph::device::Site { name,

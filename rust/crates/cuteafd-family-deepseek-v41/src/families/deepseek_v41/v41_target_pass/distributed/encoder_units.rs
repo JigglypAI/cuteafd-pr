@@ -1,6 +1,7 @@
 //! Two-RTX V4.1 encoder prefill on the shared executor: the same hooks and
 //! order as the single-RTX units (`super::super::encoder_units`), on placed
 //! lanes. Each in-flight slot owns one distributed pass and its link.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::CacheLease;
 use crate::families::deepseek_v41::v41_backbone_execution::{UnitPendingLayer, UnitPreparedLayer};
@@ -432,7 +433,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             prefill,
             unit_rows,
             slots: slots.into_iter().map(|(pass, transport)| {
-                pass.set_attention_decode(false);
+                pass.set_step(Step::Prefill);
                 let published = super::super::encoder_units::PublishedLayers::on_devices(library,
                     |layer| Ok(pass.resources.lanes[map.attention(layer)?].device.id))?;
                 Ok(UnitSlot { pass, transport, batch: None, prepared: None, started: Instant::now(), published })

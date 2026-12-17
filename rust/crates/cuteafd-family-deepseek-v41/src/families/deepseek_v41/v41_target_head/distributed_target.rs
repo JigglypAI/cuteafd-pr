@@ -125,6 +125,8 @@ impl<'w, 'a> DistributedTargetHead<'w, 'a> {
             + capacity * 129280 * 4 + TargetSamplingWave::device_bytes(capacity, 129280);
         Ok(bytes)
     }
+    #[cfg(test)]
+    pub fn run_matrices(&mut self, rows: usize) -> Result<()> { self.vocabulary.run_matrices(rows) }
     pub fn new(devices: [Device<'a>; 2], weights: &'w TargetHeadWeights<'a>,
         vocabulary: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2]) -> Result<Self> {
         Self::for_slot(devices, weights, vocabulary, capacity, budgets, 0)

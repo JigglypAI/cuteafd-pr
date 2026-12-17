@@ -1,4 +1,5 @@
 //! Full target-pass sequencing with GPU-local lanes and short request borrows.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_target_head::distributed_target::{DistributedTargetHead, DistributedTargetLogits};
 mod encoder_units;
@@ -38,7 +39,6 @@ pub struct PlacedResources<'w, 'a> {
     timeout: Duration,
     capture_routes: bool,
     route_capture: Vec<Vec<[u32; 6]>>,
-    verification: bool,
     #[cfg(test)]
     trace: bool,
     #[cfg(test)]
@@ -258,7 +258,6 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                 timeout,
                 capture_routes: false,
                 route_capture: (0..40).map(|_| Vec::with_capacity(4096)).collect(),
-                verification: false,
                 #[cfg(test)]
                 trace: false,
                 #[cfg(test)]
@@ -364,8 +363,6 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         for lane in &self.resources.lanes { split.add(&lane.captured_ffn_split()); }
         split
     }
-    /// The next `execute` is a verification pass (consumed by that call).
-    pub fn mark_verification(&mut self) { self.resources.verification = true; }
     /// Device-select the rows of a completed non-greedy verification pass.
     /// # Safety
     /// The pass completed with `greedy = false` and its head is unconsumed.
@@ -407,8 +404,8 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     pub fn install_expert_usage(&mut self, usage: Option<std::rc::Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         for lane in &mut self.resources.lanes { lane.get_mut().install_expert_usage(usage.clone()); }
     }
-    pub fn set_attention_decode(&mut self, decode: bool) {
-        for lane in &mut self.resources.lanes { lane.get_mut().set_attention_decode(decode); }
+    pub fn set_step(&mut self, step: Step) {
+        for lane in &mut self.resources.lanes { lane.get_mut().set_step(step); }
     }
     pub fn reserve_sparse_decode_rows(&mut self, rows: usize) -> Result<()> {
         for lane in &mut self.resources.lanes {
@@ -455,13 +452,13 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         suffix: Option<&mut DeviceOwner<'a, EncoderSuffix<'a>>>,
         encoder: Option<&BlockOutput<'_>>,
         greedy: bool,
+        step: Step,
     ) -> Result<()> {
         // Verification passes run with device-ordered stages. Peer-projection
         // modes (TP2 attention/query/output, all opt-in) keep host drains.
         let library = self.resources.embedding.device.library;
-        let verification = std::mem::replace(&mut self.resources.verification, false);
-        self.set_attention_decode(verification);
-        let cycle = if !verification { crate::shared::decode_graph::device::Cycle::Prefill }
+        self.set_step(step);
+        let cycle = if step == Step::Prefill { crate::shared::decode_graph::device::Cycle::Prefill }
             else if batch.cache()?.positions().len() == batch.cache()?.request_ids().len() {
                 crate::shared::decode_graph::device::Cycle::Decode
             } else { crate::shared::decode_graph::device::Cycle::Verify };
@@ -469,7 +466,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         // `--l2-prefetch` only while the other lane is idle (consumed per pass).
         let solo = std::mem::replace(&mut self.l2_solo, true);
         for lane in &mut self.resources.lanes { lane.get_mut().set_l2_prefetch(solo); }
-        let chained = verification && !self.resources.lanes.iter().any(|lane| lane.uses_peer_projection());
+        let chained = step == Step::Decode && !self.resources.lanes.iter().any(|lane| lane.uses_peer_projection());
         let Some(handle) = self.begin_chain(chained)? else {
             let result = unsafe { self.execute_unchained(requests, batch, transport, placement, selected,
                 suffix, encoder, greedy).await };
@@ -1499,6 +1496,7 @@ mod tests {
                 None,
                 None,
                 true,
+                Step::Prefill,
             )
         })?;
         let expected = pass.resources.head.greedy_output()?.to_vec();
@@ -1571,7 +1569,7 @@ mod tests {
         // The prefill slots: two passes on shared storage; slot 0's FFN owner
         // holds the one prefill link (execution lane 2), two return slots of
         // 16 rows; one TP2 FFN arena for both (reserve 32, unit 16).
-        let ffn_storage = tp2_ffn::Storage::new(routed, shared, 20, reserve_rows, unit_rows, false, [None, None])?;
+        let ffn_storage = tp2_ffn::Storage::new(routed, shared, 20, reserve_rows, unit_rows, Step::Prefill, [None, None])?;
         let link = devices[1].own(|| crate::families::deepseek_v41::v41_experts::coordinator::V41Link::prefill(&lib,
             SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, unit_rows,
                 crate::families::deepseek_v41::v41_native_serve::transport_config(crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing()), 2)?, 2, unit_rows))?;
@@ -1762,18 +1760,18 @@ mod tests {
                         if concurrent {
                             tokio::try_join!(
                                 unsafe { pass.execute(&bank, &mut b0[0], &mut transport, 0,
-                                    &[], Some(&mut s0[0]), None, false) },
+                                    &[], Some(&mut s0[0]), None, false, Step::Prefill) },
                                 async {
                                     while progress.get() < 5 { tokio::task::yield_now().await; }
                                     unsafe { other.execute(&bank, &mut b1[0], &mut other_transport, 0,
-                                        &[], Some(&mut s1[0]), None, false).await }
+                                        &[], Some(&mut s1[0]), None, false, Step::Prefill).await }
                                 },
                             )?;
                         } else {
                             unsafe { pass.execute(&bank, &mut b0[0], &mut transport, 0,
-                                &[], Some(&mut s0[0]), None, false).await?; }
+                                &[], Some(&mut s0[0]), None, false, Step::Prefill).await?; }
                             unsafe { other.execute(&bank, &mut b1[0], &mut other_transport, 0,
-                                &[], Some(&mut s1[0]), None, false).await?; }
+                                &[], Some(&mut s1[0]), None, false, Step::Prefill).await?; }
                         }
                         Ok::<_, anyhow::Error>(())
                     })?;
@@ -1844,6 +1842,7 @@ mod tests {
                                 Some(&mut suffix),
                                 None,
                                 false,
+                                Step::Prefill,
                             )
                         })?;
                         pass.enqueue_cache_commit(&requests, &batch, &[chunk.len() as u32])?;
@@ -1956,6 +1955,7 @@ mod tests {
                         None,
                         Some(&encoded),
                         true,
+                        Step::Prefill,
                     )
                 })?;
                 let next = pass.resources.head.greedy_output()?.to_vec();
@@ -2030,6 +2030,7 @@ mod tests {
                     Some(&mut suffix),
                     None,
                     false,
+                    Step::Prefill,
                 )
             });
             runtime.block_on(std::future::poll_fn(|cx| {
@@ -2058,6 +2059,7 @@ mod tests {
                 None,
                 None,
                 true,
+                Step::Prefill,
             )
         })?;
         pass.enqueue_cache_commit(&requests, &batch, &[1])?;

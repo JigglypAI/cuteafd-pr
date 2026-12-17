@@ -1,4 +1,5 @@
 //! One lane's learned index query and retained source-20 candidates.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_attention_query::AttentionQueryOutput;
 use crate::families::deepseek_v41::v41_backbone_cache::{CacheAttention, CachePlacement};
 use crate::shared::memory::device::{Device, DeviceOwner};
@@ -147,7 +148,7 @@ impl<'w, 'a> IndexLane<'w, 'a> {
         ensure!(total <= budget, "index lane workspace exceeds budget");
         let first = Self::next_owned(weights, device, 0);
         ensure!(first < LAYERS.len(), "GPU has no index producers");
-        Self::on_storage(weights, Self::storage_inner(weights, capacity, capacity, device, &[weights.library.cuda_get_device()?])?)
+        Self::on_storage(weights, Self::storage_inner(weights, capacity, capacity, device, &[weights.library.cuda_get_device()?], Step::Decode)?)
     }
     pub fn storage_bytes(library: &NativeLibrary, rows: u32, unit: u32) -> Result<[usize; 3]> {
         Ok([IndexQueryWave::storage_bytes(library, rows, unit)?,
@@ -156,10 +157,10 @@ impl<'w, 'a> IndexLane<'w, 'a> {
     }
     pub fn storage(weights: &'w IndexLaneWeights<'a>, rows: u32, unit: u32, readers: &[i32]) -> Result<Rc<IndexLaneStorage<'a>>> {
         ensure!(weights.placement.is_none(), "unplaced index storage requires unplaced weights");
-        Self::storage_inner(weights, rows, unit, None, readers)
+        Self::storage_inner(weights, rows, unit, None, readers, Step::Prefill)
     }
     fn storage_inner(weights: &'w IndexLaneWeights<'a>, rows: u32, unit: u32,
-        device: Option<i32>, readers: &[i32]) -> Result<Rc<IndexLaneStorage<'a>>> {
+        device: Option<i32>, readers: &[i32], step: Step) -> Result<Rc<IndexLaneStorage<'a>>> {
         ensure!(weights.weights.len() == LAYERS.len() && weights.placement.is_some() == device.is_some(),
             "index storage weight placement differs");
         let first = Self::next_owned(weights, device, 0);
@@ -169,7 +170,7 @@ impl<'w, 'a> IndexLane<'w, 'a> {
             Some(IndexSelectionWave::follower_storage(&source)?)
         } else { None };
         Ok(Rc::new(IndexLaneStorage {
-            query: weights.weights[first].storage(rows, unit, readers, false)?, source, reindex, device,
+            query: weights.weights[first].storage(rows, unit, readers, step)?, source, reindex, device,
         }))
     }
     pub fn on_storage(weights: &'w IndexLaneWeights<'a>, storage: Rc<IndexLaneStorage<'a>>) -> Result<Self> {
@@ -184,6 +185,9 @@ impl<'w, 'a> IndexLane<'w, 'a> {
             next: first, device: storage.device, ready: None, invalid: false,
         })
     }
+    /// As [`super::v41_backbone_lane::BackboneLane::run_matrices`].
+    #[cfg(test)]
+    pub fn run_matrices(&mut self, rows: u32) -> Result<()> { unsafe { self.query.execute(rows).map(|_| ()) } }
     /// Call after the attention hook's final fork reader joined the chain,
     /// possibly on the peer GPU. Source/reindex share one release event.
     pub fn release_scratch(&self) -> Result<()> {

@@ -2,7 +2,7 @@
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use super::{DsparkAttentionWave, DsparkStage, DsparkTerminal, DsparkWeights};
 use super::terminal::TerminalRecord;
-use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreScratch, Step};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
@@ -169,7 +169,7 @@ impl<'library> DsparkWeights<'library> {
     /// The scratch the EXL3 matrices of all three stages share: the stages run one after another on the chain's stream.
     pub(super) fn chain_scratch(&self, requests: u32) -> Result<Option<std::rc::Rc<CoreScratch<'library>>>> {
         let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
-        self.dense.as_ref().map(|dense| CoreScratch::new(self.library, &dense.chain_matrices(), owner_rows(capacity as usize, true),
+        self.dense.as_ref().map(|dense| CoreScratch::new(self.library, &dense.chain_matrices(), owner_rows(capacity as usize, Step::Decode),
             Tag::drafter_workspace("v41/draft-chain"))).transpose()
     }
     pub fn chain(&self, requests: u32, budget: usize) -> Result<DsparkChain<'_, 'library>> {

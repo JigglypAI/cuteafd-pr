@@ -1,4 +1,5 @@
 //! Static prefill operations for the shared admission/continuation workflow.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::{CacheLease, CacheStage};
 use crate::families::deepseek_v41::v41_block::EncoderSuffix;
@@ -797,7 +798,7 @@ impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
     fn bind_suffix(storage: &Self::Suffix, end: u64) -> Result<Self::Suffix> { EncoderSuffix::prompt(storage, end) }
     async unsafe fn encoder_part(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
         transport: &mut Self::Transport, suffix: &mut Self::Suffix) -> Result<()> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         if batch.cache()?.stage() == CacheStage::EncoderReplay {
             unsafe { self.execute_encoder_replay(requests, batch, transport, 0, suffix).await }
         } else { unsafe { self.execute_encoder(requests, batch, transport, 0, suffix).await } }
@@ -810,7 +811,7 @@ impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
     async unsafe fn prefill_logits(&mut self, lib: &'a NativeLibrary, requests: &mut Requests<'a>,
         batch: &mut RequestBatch, transport: &mut Self::Transport, selected: &[usize],
         suffix: Option<&Self::Suffix>) -> Result<Vec<u8>> {
-        self.set_attention_decode(false);
+        self.set_step(Step::Prefill);
         let logits = if let Some(suffix) = suffix {
             let encoder = suffix.output()?;
             unsafe { self.execute_replay(requests, batch, transport, 0, selected, &encoder).await? }
@@ -872,8 +873,7 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
     }
     async unsafe fn encoder_part(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,
         transport: &mut Self::Transport, suffix: &mut Self::Suffix) -> Result<()> {
-        self.set_attention_decode(false);
-        unsafe { self.execute(&RefCell::new(requests), batch, transport, 0, &[], Some(suffix), None, false).await }
+        unsafe { self.execute(&RefCell::new(requests), batch, transport, 0, &[], Some(suffix), None, false, Step::Prefill).await }
     }
     async unsafe fn encoder_units(slots: Vec<(&mut Self, &mut Self::Transport)>, prefill: &mut Self::PrefillLink,
         requests: &mut Requests<'a>, lease: CacheLease, chunks: &[&[u32]], suffix: &mut Self::Suffix,
@@ -883,9 +883,8 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
     async unsafe fn prefill_logits(&mut self, _lib: &'a NativeLibrary, requests: &mut Requests<'a>,
         batch: &mut RequestBatch, transport: &mut Self::Transport, selected: &[usize],
         suffix: Option<&Self::Suffix>) -> Result<Vec<u8>> {
-        self.set_attention_decode(false);
         let encoder = suffix.map(|suffix| suffix.output()).transpose()?;
-        unsafe { self.execute(&RefCell::new(requests), batch, transport, 0, selected, None, encoder.as_ref(), false).await?; }
+        unsafe { self.execute(&RefCell::new(requests), batch, transport, 0, selected, None, encoder.as_ref(), false, Step::Prefill).await?; }
         self.download_logits(batch, &(0..selected.len()).collect::<Vec<_>>()).await
     }
     async fn commit_step<C: DraftChain<'a>>(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch,

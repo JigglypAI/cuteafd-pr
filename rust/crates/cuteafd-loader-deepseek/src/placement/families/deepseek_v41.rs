@@ -1,4 +1,5 @@
 //! V4.1 CED ownership stays fixed; pool and local experts use shared admission.
+use crate::serving_capacity::v41_routes::Step;
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader_placement::placement::*;
 pub mod admission;
@@ -205,8 +206,8 @@ pub fn expert_inventory(
         cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= decode_rows)
             .context("invalid V4.1 decode expert rows")?
     } else { decode_rows };
-    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, false, prefill)?;
-    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, true, prefill)?;
+    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, Step::Prefill, prefill)?;
+    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, Step::Decode, prefill)?;
     ensure!(matches!(lanes, 1 | 2), "V4.1 runs one or two decode lanes");
     let mut workspace = slot.repeat(if gpus == 1 { slots } else { 1 });
     workspace.extend(decode.repeat(usize::from(lanes)));
@@ -224,7 +225,7 @@ fn expert_workspace(
     gpus: usize,
     sms: u32,
     decode_rows: u64,
-    decode: bool,
+    step: Step,
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
@@ -291,7 +292,7 @@ fn expert_workspace(
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?;
         let mut routed = routed;
-        routed.extend(shared_workspace_of(&programs, rows, reserve, decode)?);
+        routed.extend(shared_workspace_of(&programs, rows, reserve, step)?);
         routed.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 10240)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 5280)?,
@@ -403,12 +404,12 @@ pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<[u64
 /// The two TP2 FP8 projection plans keep each capacity's aligned arena, while
 /// routed experts share a maximum-sized scratch arena across capacities.
 pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> anyhow::Result<u64> {
-    Ok(shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows, rows, true)?.into_iter().sum())
+    Ok(shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows, rows, Step::Decode)?.into_iter().sum())
 }
 
 /// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
-fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64, decode: bool) -> anyhow::Result<Vec<u64>> {
-    let mut requests = programs.shared_half(rows, decode)?;
+fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64, step: Step) -> anyhow::Result<Vec<u64>> {
+    let mut requests = programs.shared_half(rows, step)?;
     requests.extend([
         rows * 1152 * 2,
         rows * 1152 * 2,

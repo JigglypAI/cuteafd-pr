@@ -199,6 +199,17 @@ impl<'w, 'a> DistributedVocabularyWave<'w, 'a> {
         Ok(())
     }
 
+    /// As `BackboneLane::run_matrices`, on both ranks.
+    #[cfg(test)]
+    pub fn run_matrices(&mut self, rows: usize) -> Result<()> {
+        for rank in &mut self.ranks {
+            let device = rank.device;
+            let rank = rank.get_mut();
+            // SAFETY: for the mock library, which launches nothing.
+            device.run(|| unsafe { rank.begin(rank.input.buffer, rows, false) })?;
+        }
+        Ok(())
+    }
     /// Whether both ranks replay captured greedy projections of `rows` rows.
     pub fn warm_greedy(&self, rows: usize) -> bool {
         (1..=self.capacity).contains(&rows)

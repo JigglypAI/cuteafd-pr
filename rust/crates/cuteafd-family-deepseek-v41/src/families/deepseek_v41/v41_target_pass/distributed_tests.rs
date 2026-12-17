@@ -305,7 +305,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         .map(|weights| {
             weights.main_context(
                 cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows { prefill: 80,
-                    ..crate::families::deepseek_v41::v41_core_matrix::owner_rows(80, true) },
+                    ..crate::families::deepseek_v41::v41_core_matrix::owner_rows(80, Step::Decode) },
                 crate::families::deepseek_v41::v41_experts::dspark::DsparkMainContext::device_bytes(&lib, 80)?,
             )
         })

@@ -1,4 +1,5 @@
 //! Per-slot head-half waves on shared, guarded unit-cap attention storage.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event};
@@ -115,8 +116,8 @@ impl<'a> DualAttentionWave<'a> {
         }
         Ok(())
     }
-    pub fn set_decode(&mut self, decode: bool) {
-        for half in &mut self.halves { half.get_mut().set_decode(decode); }
+    pub fn set_step(&mut self, step: Step) {
+        for half in &mut self.halves { half.get_mut().set_step(step); }
     }
     pub fn reserve_decode_rows(&mut self, rows: usize) -> Result<()> {
         for half in &mut self.halves {

@@ -133,6 +133,11 @@ pub struct Launch {
     pub slice: Option<usize>,
 }
 
+/// What an owner's matrices run for: a decode or verify step, or a prefill unit. It decides their programs, and no row count
+/// tells: a short prompt is a prefill unit too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Step { Decode, Prefill }
+
 /// What an owner runs: decode steps of up to `decode` rows with the server's `programs`, and prefill units of up to `prefill`
 /// rows, 0 for none.
 ///
@@ -141,11 +146,14 @@ pub struct Launch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rows { pub decode: usize, pub prefill: usize, pub programs: DecodePrograms }
 impl Rows {
-    pub fn of(rows: usize, decode: bool, programs: DecodePrograms) -> Self {
-        if decode { Self { decode: rows, prefill: 0, programs } } else { Self { decode: 0, prefill: rows, programs } }
+    pub fn of(rows: usize, step: Step, programs: DecodePrograms) -> Self {
+        match step {
+            Step::Decode => Self { decode: rows, prefill: 0, programs },
+            Step::Prefill => Self { decode: 0, prefill: rows, programs },
+        }
     }
     /// An owner as wide as its server's decode steps, or one that only prefills.
-    pub fn lane(rows: usize, decode: bool) -> Self { Self::of(rows, decode, DecodePrograms::of_server(rows)) }
+    pub fn lane(rows: usize, step: Step) -> Self { Self::of(rows, step, DecodePrograms::of_server(rows)) }
 }
 
 fn align(bytes: usize) -> usize { bytes.next_multiple_of(ALIGN) }
@@ -482,12 +490,12 @@ mod tests {
         let query = [dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)];
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
         for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 66519040), (2752, 78659584), (4096, 78659584)] {
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, false), 188)?, bytes, "wo_a at {rows} rows");
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, true), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, bytes, "wo_a at {rows} rows");
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");
         }
         for owner in [query, output] {
-            for rows in [1, 64, 128, 129, 2048, 4096].into_iter().flat_map(|rows| [Rows::lane(rows, true), Rows::lane(rows, false),
-                Rows { prefill: rows, ..Rows::lane(64, true) }]) {
+            for rows in [1, 64, 128, 129, 2048, 4096].into_iter().flat_map(|rows| [Rows::lane(rows, Step::Decode), Rows::lane(rows, Step::Prefill),
+                Rows { prefill: rows, ..Rows::lane(64, Step::Decode) }]) {
                 let whole = scratch_bytes(&owner, rows, 188)?;
                 for matrix in owner {
                     assert!(matrix.scratch_bytes(rows, 188)? <= whole);
@@ -500,20 +508,20 @@ mod tests {
         }
         // Decode steps above 128 rows run in pieces, so they take no more than 128. Prefill owes the exact programs nothing.
         let exact = align(128 * 1280 * 2) + align(20) + 128 * 2 * 32768 * 4 + 128 * 32768 * 4;
-        for rows in [128, 129, 256] { assert_eq!(query[1].scratch_bytes(Rows::lane(rows, true), 188)?, exact); }
-        assert!(query[1].exact_scratch(Rows::lane(2048, false))?.is_none());
-        assert!(query[1].scratch_bytes(Rows::lane(2048, false), 188)? < exact);
+        for rows in [128, 129, 256] { assert_eq!(query[1].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, exact); }
+        assert!(query[1].exact_scratch(Rows::lane(2048, Step::Prefill))?.is_none());
+        assert!(query[1].scratch_bytes(Rows::lane(2048, Step::Prefill), 188)? < exact);
         // Zero fused-decode counters when decode == 0 (prefill-only) or decode > 64 (DECODE_ROWS=128) or wo_a-only.
-        assert_eq!((fixed_bytes(&query, Rows::lane(128, true), 188), fixed_bytes(&query, Rows::lane(128, true), 170)), (776, 776));
-        assert_eq!(fixed_bytes(&query, Rows::lane(2048, false), 188), 776);
-        assert_eq!(fixed_bytes(&[Matrix::WoA { bits: 5 }], Rows::lane(64, true), 188), 776);
-        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(128, true)), 0);
+        assert_eq!((fixed_bytes(&query, Rows::lane(128, Step::Decode), 188), fixed_bytes(&query, Rows::lane(128, Step::Decode), 170)), (776, 776));
+        assert_eq!(fixed_bytes(&query, Rows::lane(2048, Step::Prefill), 188), 776);
+        assert_eq!(fixed_bytes(&[Matrix::WoA { bits: 5 }], Rows::lane(64, Step::Decode), 188), 776);
+        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(128, Step::Decode)), 0);
         // At 1 <= decode <= 64, fused-decode counters sit in their own non-aliased region behind the pointer table.
-        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(64, true)), 2560);
-        assert_eq!(fixed_bytes(&query, Rows::lane(64, true), 188), fused_decode_counters_offset(188) + 2560);
-        assert_eq!(fixed_bytes(&query, Rows { prefill: 2048, ..Rows::lane(64, true) }, 188), fused_decode_counters_offset(188) + 2560);
-        assert!(output[0].scratch_bytes(Rows::lane(4097, false), 188).is_err() && output[0].scratch_bytes(Rows::lane(0, true), 188).is_err()
-            && scratch_bytes(&[], Rows::lane(64, true), 188).is_err());
+        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(64, Step::Decode)), 2560);
+        assert_eq!(fixed_bytes(&query, Rows::lane(64, Step::Decode), 188), fused_decode_counters_offset(188) + 2560);
+        assert_eq!(fixed_bytes(&query, Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) }, 188), fused_decode_counters_offset(188) + 2560);
+        assert!(output[0].scratch_bytes(Rows::lane(4097, Step::Prefill), 188).is_err() && output[0].scratch_bytes(Rows::lane(0, Step::Decode), 188).is_err()
+            && scratch_bytes(&[], Rows::lane(64, Step::Decode), 188).is_err());
         Ok(())
     }
 
@@ -540,14 +548,14 @@ mod tests {
         for &(k, n, bits, side, f32) in &all_shapes {
             let m = Matrix::Dense { k, n, bits, side, f32 };
             let policy = m.fused_decode_policy().expect("missing fused decode policy");
-            assert!(m.uses_fused_decode(Rows::lane(1, true)) && m.uses_fused_decode(Rows::lane(64, true)));
-            assert!(m.uses_fused_decode(Rows { prefill: 2048, ..Rows::lane(64, true) }));
-            assert!(!m.uses_fused_decode(Rows::lane(65, true)) && !m.uses_fused_decode(Rows::lane(128, true)));
-            assert!(!m.uses_fused_decode(Rows::lane(2048, false)));
-            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(65, true)), 0);
-            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(128, true)), 0);
-            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(2048, false)), 0);
-            let cnt = m.fused_decode_counter_bytes(Rows::lane(64, true));
+            assert!(m.uses_fused_decode(Rows::lane(1, Step::Decode)) && m.uses_fused_decode(Rows::lane(64, Step::Decode)));
+            assert!(m.uses_fused_decode(Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) }));
+            assert!(!m.uses_fused_decode(Rows::lane(65, Step::Decode)) && !m.uses_fused_decode(Rows::lane(128, Step::Decode)));
+            assert!(!m.uses_fused_decode(Rows::lane(2048, Step::Prefill)));
+            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(65, Step::Decode)), 0);
+            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(128, Step::Decode)), 0);
+            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(2048, Step::Prefill)), 0);
+            let cnt = m.fused_decode_counter_bytes(Rows::lane(64, Step::Decode));
             let name = m.fused_decode_program().expect("fused decode program stem");
             assert!(!name.contains("_trellis_"), "must stay distinct from Kimi DecodeBuckets filter: {name}");
             assert!(format!("dense_trellis_k6_{name}").len() < 128);
@@ -581,10 +589,10 @@ mod tests {
                 lines += 1;
             }
             // At decode <= 64, fused decode replaces exact_scratch completely; at decode > 64, exact_scratch stays.
-            assert!(m.exact_scratch(Rows::lane(64, true))?.is_none());
-            assert!(m.exact_scratch(Rows { prefill: 2048, ..Rows::lane(64, true) })?.is_none());
-            assert!(m.exact_scratch(Rows::lane(65, true))?.is_some());
-            assert!(m.exact_scratch(Rows::lane(128, true))?.is_some());
+            assert!(m.exact_scratch(Rows::lane(64, Step::Decode))?.is_none());
+            assert!(m.exact_scratch(Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) })?.is_none());
+            assert!(m.exact_scratch(Rows::lane(65, Step::Decode))?.is_some());
+            assert!(m.exact_scratch(Rows::lane(128, Step::Decode))?.is_some());
         }
         assert_eq!(cap64_digest, 0xf480_78cf_cebe_fa7d);
         assert_eq!((lines, digest), (1600, 0x3f06_963c_af96_5035));
@@ -592,14 +600,14 @@ mod tests {
         // TP2 head (`splits=2`, f16_f16_k128) drops from ~100 MB (95 MiB) to ~32.2 MiB with 129,280 B counters.
         let head = Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true };
         let head_tp2 = Matrix::Dense { k: 5120, n: 64640, bits: 6, side: 1, f32: true };
-        assert_eq!(head.scratch_bytes(Rows::lane(64, true), 188)?, 655_616);
-        assert_eq!(head.fused_decode_counter_bytes(Rows::lane(64, true)), 4);
-        assert_eq!(head_tp2.scratch_bytes(Rows::lane(64, true), 188)?, 33_751_040);
-        assert_eq!(head_tp2.fused_decode_counter_bytes(Rows::lane(64, true)), 129_280);
+        assert_eq!(head.scratch_bytes(Rows::lane(64, Step::Decode), 188)?, 655_616);
+        assert_eq!(head.fused_decode_counter_bytes(Rows::lane(64, Step::Decode)), 4);
+        assert_eq!(head_tp2.scratch_bytes(Rows::lane(64, Step::Decode), 188)?, 33_751_040);
+        assert_eq!(head_tp2.fused_decode_counter_bytes(Rows::lane(64, Step::Decode)), 129_280);
         // Output owner (wo_a + wo_b) at decode 64 fits inside wo_a's exact 12 MiB (zero +64 KiB pad!).
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        assert_eq!(scratch_bytes(&output, Rows::lane(64, true), 188)?, 12 << 20);
-        assert_eq!(owner_bytes(&output, Rows::lane(64, true), 188)?[0], 12 << 20);
+        assert_eq!(scratch_bytes(&output, Rows::lane(64, Step::Decode), 188)?, 12 << 20);
+        assert_eq!(owner_bytes(&output, Rows::lane(64, Step::Decode), 188)?[0], 12 << 20);
         Ok(())
     }
 
@@ -612,17 +620,17 @@ mod tests {
         let (head, chain, wo_a) = (Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true }, dense(8192, 5120, 4, 1), Matrix::WoA { bits: 4 });
         for matrix in [head, chain] {
             for rows in [1, 64, 65, 224] {
-                let (fused, exact) = (Rows::of(rows, true, Fused), Rows::of(rows, true, Exact));
+                let (fused, exact) = (Rows::of(rows, Step::Decode, Fused), Rows::of(rows, Step::Decode, Exact));
                 assert_eq!((matrix.piece(fused), matrix.piece(exact)), (rows.min(64), rows.min(128)));
                 assert!(matrix.exact_scratch(fused)?.is_none() && matrix.exact_scratch(exact)?.is_some());
                 assert_eq!(matrix.programs(fused, 188), BTreeSet::from([matrix.fused_decode_program().unwrap()]));
                 assert!(matrix.programs(exact, 188).is_empty() && matrix.fused_decode_counter_bytes(exact) == 0);
-                assert_eq!(matrix.scratch_bytes(fused, 188)?, matrix.scratch_bytes(Rows::of(rows.min(64), true, Fused), 188)?);
+                assert_eq!(matrix.scratch_bytes(fused, 188)?, matrix.scratch_bytes(Rows::of(rows.min(64), Step::Decode, Fused), 188)?);
             }
         }
         // `wo_a` has one decode program for both, in pieces of up to 128 rows.
         for rows in [64, 224] {
-            assert_eq!(wo_a.scratch_bytes(Rows::of(rows, true, Fused), 188)?, wo_a.scratch_bytes(Rows::of(rows, true, Exact), 188)?);
+            assert_eq!(wo_a.scratch_bytes(Rows::of(rows, Step::Decode, Fused), 188)?, wo_a.scratch_bytes(Rows::of(rows, Step::Decode, Exact), 188)?);
         }
         Ok(())
     }
@@ -666,15 +674,15 @@ mod tests {
     #[test]
     fn a_matrix_names_its_programs_and_refuses_another_code() -> Result<()> {
         let names = |matrix: Matrix, rows| matrix.programs(rows, 188).into_iter().collect::<Vec<_>>();
-        assert_eq!(names(dense(5120, 1280, 5, 1), Rows::lane(64, true)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
-        assert!(names(dense(5120, 1280, 5, 1), Rows::lane(256, true)).is_empty());
-        assert_eq!(names(dense(5120, 64640, 6, 1), Rows::lane(64, false)), ["v41_h128_ingress_bf16", "v41_prefill_a16_k6_s1_f32"]);
+        assert_eq!(names(dense(5120, 1280, 5, 1), Rows::lane(64, Step::Decode)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
+        assert!(names(dense(5120, 1280, 5, 1), Rows::lane(256, Step::Decode)).is_empty());
+        assert_eq!(names(dense(5120, 64640, 6, 1), Rows::lane(64, Step::Prefill)), ["v41_h128_ingress_bf16", "v41_prefill_a16_k6_s1_f32"]);
         assert_eq!(
-            dense(5120, 64640, 6, 1).package_programs(Rows { prefill: 64, ..Rows::lane(256, true) }, 188).into_iter().collect::<Vec<_>>(),
+            dense(5120, 64640, 6, 1).package_programs(Rows { prefill: 64, ..Rows::lane(256, Step::Decode) }, 188).into_iter().collect::<Vec<_>>(),
             ["v41_h128_ingress_bf16", "v41_mul1_decode_k6_s1_i5120_o64640_f32", "v41_prefill_a16_k6_s1_f32"],
         );
-        assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::lane(256, true)), ["v41_wo_a_decode_k3_s8"]);
-        assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::lane(4096, false)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
+        assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::lane(256, Step::Decode)), ["v41_wo_a_decode_k3_s8"]);
+        assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::lane(4096, Step::Prefill)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
             "v41_prefill_unpacked_bf16", "v41_wo_a_decode_k5_s8", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
         let matrix = |stem, shape, codebook, rotation| Matrix::new(stem, shape, TrellisSide::Output, 5, codebook, rotation);
         assert_eq!(matrix("layers.0.attn.wo_a.slice.3", SLICE, Exl3Codebook::Mul1, 128)?, Matrix::WoA { bits: 5 });

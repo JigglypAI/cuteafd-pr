@@ -243,6 +243,13 @@ impl<'a> TargetHeadWave<'a, '_> {
             Ok(())
         }
     }
+    /// As `BackboneLane::run_matrices`.
+    #[cfg(test)]
+    pub fn run_matrices(&self, rows: usize) -> Result<()> {
+        // SAFETY: for the mock library, which launches nothing.
+        unsafe { crate::families::deepseek_v41::v41_tensors::project_target_vocabulary(self.stream.library, self.projection.as_ref(),
+            self.head.weight(), self.head.copy().zip(self.fp8_scratch.as_ref()), self.b(3), self.b(4), rows, self.stream.raw) }
+    }
     /// # Safety
     /// Residual and pre inputs are finite and initialized, with exclusive storage
     /// until the call drains. Raw outputs carry no block identity.

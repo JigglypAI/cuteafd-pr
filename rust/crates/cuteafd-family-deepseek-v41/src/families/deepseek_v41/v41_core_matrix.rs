@@ -52,14 +52,11 @@ impl<'a> WoAWeights<'a> {
 
 /// An owner of this server: `rows` of decode steps or of prefill units. What it decodes with follows from the server's decode
 /// rows, so every owner, however wide, runs the same programs.
-pub fn owner_rows(rows: usize, decode: bool) -> Rows {
-    Rows::of(rows, decode, DecodePrograms::of_server(super::graph_policy::max_decode_rows() as usize))
+pub fn owner_rows(rows: usize, step: Step) -> Rows {
+    Rows::of(rows, step, DecodePrograms::of_server(super::graph_policy::max_decode_rows() as usize))
 }
 
-/// What an owner's matrices run for: a decode or verify step, or a prefill unit. It decides their programs, and no row count
-/// tells: a short prompt is a prefill unit too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Step { Decode, Prefill }
+pub use cuteafd_loader_deepseek::serving_capacity::v41_routes::Step;
 
 /// The device memory the EXL3 matrices of one owner share. They run one after another on one stream, and nothing in the
 /// scratch survives a matrix. What has to survive lies beside it: the counters, zero between launches, and the exact
@@ -462,8 +459,8 @@ pub(crate) mod tests {
         let matrices = [Matrix::WoA { bits: 5 }, dense(1280, 4096, 6, 1), dense(5120, 1280, 5, 1), dense(5120, 512, 5, 1),
             dense(1280, 32768, 5, 1), dense(8192, 5120, 5, 1), dense(5120, 2304, 5, 1), dense(5120, 1152, 5, 1), dense(2304, 5120, 5, 1),
             dense(1152, 5120, 5, 2), dense(15360, 5120, 4, 1), dense(15360, 5120, 3, 1), dense(5120, 512, 4, 1), dense(5120, 512, 3, 1)];
-        let (abi, both) = (abi(), Rows { prefill: 4096, ..Rows::lane(128, true) });
-        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::lane(128, true) }));
+        let (abi, both) = (abi(), Rows { prefill: 4096, ..Rows::lane(128, Step::Decode) });
+        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::lane(128, Step::Decode) }));
         let mut seen = std::collections::BTreeSet::new();
         for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
             for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
@@ -506,7 +503,7 @@ pub(crate) mod tests {
             Allocation::new(device, WO_A_TABLE_BYTES, crate::shared::memory::TEST)?)?;
         let matrix = wo_a.matrix()?;
         let rows = 200;
-        let both = Rows { prefill: rows, ..Rows::lane(rows, true) };
+        let both = Rows { prefill: rows, ..Rows::lane(rows, Step::Decode) };
         let entries = entries(&[matrix], both, sms);
         fixture.register_programs(&library, &entries)?;
         let home = tempfile::tempdir()?;
@@ -640,7 +637,7 @@ pub(crate) mod tests {
         let matrices: Vec<Matrix> = cases.iter().map(|&(_, k, n, bits, side, f32)| Matrix::Dense {
             k, n, bits, side: if side == TrellisSide::Input { 2 } else { 1 }, f32,
         }).collect();
-        let (manifest, all_entries) = dense_manifest(&matrices, Rows { prefill: 2048, ..Rows::lane(128, true) }, sms);
+        let (manifest, all_entries) = dense_manifest(&matrices, Rows { prefill: 2048, ..Rows::lane(128, Step::Decode) }, sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -651,7 +648,7 @@ pub(crate) mod tests {
         // 1. decode <= 64 (and mixed decode=64 / prefill=2048): fused decode active for decode, separate zero_on_create counters.
         for (&(stem, k, n, bits, side, f32), &matrix) in cases.iter().zip(&matrices) {
             let w = weights_with_side(device, [n, k], bits, side)?;
-            let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(64, true) };
+            let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(64, Step::Decode) };
             let shared = CoreScratch::new(&library, &[matrix], mixed, crate::shared::memory::TEST)?;
             let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
             assert!(cm.exact.is_none(), "{stem}: decode <= 64 must bind fused decode instead of exact");
@@ -723,7 +720,7 @@ pub(crate) mod tests {
 
         // 2. decode > 64 (DECODE_ROWS=128): ZERO fused-decode counters allocated; ALL rows 1..=128 use exact 3-program chain.
         let wide_matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let wide_rows = Rows::lane(128, true);
+        let wide_rows = Rows::lane(128, Step::Decode);
         let wide_shared = CoreScratch::new(&library, &[wide_matrix], wide_rows, crate::shared::memory::TEST)?;
         assert_eq!(wide_shared.fixed().bytes, v41_routes::table_offset(sms) + 8,
             "decode > 64 must allocate ZERO fused-decode counters");
@@ -775,7 +772,7 @@ pub(crate) mod tests {
             ("main_context", &[dense(15360, 5120, 4, 1, false), dense(5120, 512, 4, 1, false)]),
         ];
         let all_matrices: Vec<Matrix> = owners.iter().flat_map(|(_, ms)| ms.iter().copied()).collect();
-        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::lane(128, true), sms);
+        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::lane(128, Step::Decode), sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -784,7 +781,7 @@ pub(crate) mod tests {
         let stream = library.cuda_stream_create()?;
 
         for cap in [8usize, 64, 65, 128] {
-            let rows = Rows::lane(cap, true);
+            let rows = Rows::lane(cap, Step::Decode);
             let expect_fused = cap <= v41_routes::FUSED_DECODE_ROWS;
             for &(owner_name, mats) in owners {
                 let shared = CoreScratch::new(&library, mats, rows, crate::shared::memory::TEST)?;
@@ -849,7 +846,7 @@ pub(crate) mod tests {
     #[test]
     fn fused_decode_fails_closed_on_bad_abi_or_policy_drift() -> Result<()> {
         let matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let rows = Rows::lane(64, true);
+        let rows = Rows::lane(64, Step::Decode);
         let mutations: &[(&str, &str, fn(&mut serde_json::Value))] = &[
             ("bad_abi", "abi_version", |e| { e["geometry"]["abi_version"] = json!(15); }),
             ("bad_cap", "exact_row_cap", |e| { e["geometry"]["exact_row_cap"] = json!(128); }),

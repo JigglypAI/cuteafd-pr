@@ -1,4 +1,5 @@
 //! Production owners for the 20/20 attention split and bottom-up TP2 experts.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::CachePlacement;
 use crate::families::deepseek_v41::v41_backbone_execution::DistributedExecution;
@@ -381,13 +382,13 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 2)).transpose()?;
     let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
-    let ffn_bytes = |rows: u32, unit: u32, decode: bool| -> Result<usize> { match format {
+    let ffn_bytes = |rows: u32, unit: u32, step: Step| -> Result<usize> { match format {
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
-            exl3.as_deref().context("EXL3 package")?, rows, unit, decode, prefill),
+            exl3.as_deref().context("EXL3 package")?, rows, unit, step, prefill),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
-    let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, false)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, true)?;
+    let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
         slots, prefill_reserve, decode_rows, lanes, args.fitq_prefill, ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
@@ -530,7 +531,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
     // its planes at the reserve (WP7), every slot's wave on it.
     let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
-        capacity, false, [None, None])?;
+        capacity, Step::Prefill, [None, None])?;
     // Decode lanes own a link each at decode width; prefill slot 0 holds the
     // one prefill link (endpoint after the lanes'), every slot's units send on it.
     let mut decode_transport = |lane: usize| -> Result<_> {

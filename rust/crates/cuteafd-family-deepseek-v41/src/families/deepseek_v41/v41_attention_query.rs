@@ -4,7 +4,7 @@ use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -223,15 +223,15 @@ impl<'a> AttentionQueryWeights<'a> {
     }
     /// Exact workspace bytes for a wave/storage built against these weights.
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
-        self.storage_bytes_with_mode(capacity, true)
+        self.storage_bytes_with_mode(capacity, Step::Decode)
     }
     pub fn storage_bytes(&self, unit: u32) -> Result<usize> {
-        self.storage_bytes_with_mode(unit, false)
+        self.storage_bytes_with_mode(unit, Step::Prefill)
     }
-    fn storage_bytes_with_mode(&self, unit: u32, decode: bool) -> Result<usize> {
+    fn storage_bytes_with_mode(&self, unit: u32, step: Step) -> Result<usize> {
         match &self.backend {
             QueryWeightsBackend::Fp8 { .. } => {
-                AttentionQueryWave::bytes_with_mode(self.library, unit, self.split_query_b, decode)
+                AttentionQueryWave::bytes_with_mode(self.library, unit, self.split_query_b, step)
             }
             QueryWeightsBackend::Trellis { wq_a, wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
@@ -248,7 +248,7 @@ impl<'a> AttentionQueryWeights<'a> {
                         }
                     })
                     .sum();
-                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, decode)))?;
+                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, step)))?;
                 Ok(bytes)
             }
         }
@@ -280,16 +280,16 @@ impl<'a> AttentionQueryWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "attention query wave exceeds budget"
         );
-        self.on_storage(self.storage_with_mode(capacity, &[self.library.cuda_get_device()?], true)?)
+        self.on_storage(self.storage_with_mode(capacity, &[self.library.cuda_get_device()?], Step::Decode)?)
     }
     /// Shared storage for units of up to `unit` rows; `readers` are the
     /// devices whose streams read the outputs (fork readers; both GPUs on two
     /// RTX), where a joined chain head may sit. Prefill slots use the unsplit
     /// prefill FP8 plan (`decode = false`).
     pub fn storage(&self, unit: u32, readers: &[i32]) -> Result<std::rc::Rc<AttentionQueryStorage<'a>>> {
-        self.storage_with_mode(unit, readers, false)
+        self.storage_with_mode(unit, readers, Step::Prefill)
     }
-    fn storage_with_mode(&self, unit: u32, readers: &[i32], decode: bool) -> Result<std::rc::Rc<AttentionQueryStorage<'a>>> {
+    fn storage_with_mode(&self, unit: u32, readers: &[i32], step: Step) -> Result<std::rc::Rc<AttentionQueryStorage<'a>>> {
         ensure!((1..=4096).contains(&unit), "invalid attention query unit {unit}");
         let stream = LoadStream {
             library: self.library,
@@ -299,7 +299,7 @@ impl<'a> AttentionQueryWeights<'a> {
             QueryWeightsBackend::Fp8 { .. } => {
                 let kernels = MATRICES
                     .into_iter().take(if self.split_query_b {1} else {2})
-                    .map(|(k, n)| if decode {
+                    .map(|(k, n)| if step == Step::Decode {
                         self.library.v41_fp8_decode_matrix_plan(unit, k, n)
                     } else {
                         self.library.v41_fp8_matrix_plan(unit, k, n)
@@ -323,7 +323,7 @@ impl<'a> AttentionQueryWeights<'a> {
                 QueryStorageBackend::Fp8 { kernels, scratch, alpha }
             }
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
-                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, decode), Tag::workspace("v41/attention-query"))?;
+                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-query"))?;
                 QueryStorageBackend::Trellis { up: CoreMatrix::new(programs, "attn.wq_a", wq_a, &shared)?,
                     down: wq_b.as_ref().map(|wq_b| CoreMatrix::new(programs, "attn.wq_b", wq_b, &shared)).transpose()? }
             }
@@ -519,12 +519,12 @@ impl AttentionQueryWave<'_, '_> {
         Self::device_bytes_with_split(library,capacity,false)
     }
     pub fn device_bytes_with_split(library:&NativeLibrary,capacity:u32,split_query_b:bool)->Result<usize> {
-        Self::bytes_with_mode(library, capacity, split_query_b, true)
+        Self::bytes_with_mode(library, capacity, split_query_b, Step::Decode)
     }
     pub fn storage_bytes_with_split(library:&NativeLibrary,capacity:u32,split_query_b:bool)->Result<usize> {
-        Self::bytes_with_mode(library, capacity, split_query_b, false)
+        Self::bytes_with_mode(library, capacity, split_query_b, Step::Prefill)
     }
-    fn bytes_with_mode(library:&NativeLibrary,capacity:u32,split_query_b:bool,decode:bool)->Result<usize> {
+    fn bytes_with_mode(library:&NativeLibrary,capacity:u32,split_query_b:bool,step:Step)->Result<usize> {
         let mut bytes: usize = 4
             + ROW_BYTES
                 .iter()
@@ -540,7 +540,7 @@ impl AttentionQueryWave<'_, '_> {
                 })
                 .sum::<usize>();
         for (k, n) in MATRICES.into_iter().take(if split_query_b {1} else {2}) {
-            let plan = if decode {
+            let plan = if step == Step::Decode {
                 library.v41_fp8_decode_matrix_plan_info(capacity, k, n)?
             } else {
                 library.v41_fp8_matrix_plan_info(capacity, k, n)?

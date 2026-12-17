@@ -3,6 +3,7 @@
 //! at every layer, units committed in order. Each in-flight slot owns one
 //! target pass (lane, index, embedding, Engram gates, taps) and the Spark link
 //! its waves land in; decode keeps its own lanes and links.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::CacheLease;
 use crate::families::deepseek_v41::v41_backbone_execution::{UnitPendingLayer, UnitPreparedLayer};
@@ -571,7 +572,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             prefill,
             unit_rows,
             slots: slots.into_iter().map(|(pass, transport)| {
-                pass.set_attention_decode(false);
+                pass.set_step(Step::Prefill);
                 Ok(UnitSlot { published: PublishedLayers::new(pass.library()?)?, pass, transport,
                     batch: None, prepared: None, started: Instant::now() })
             }).collect::<Result<Vec<_>>>()?,

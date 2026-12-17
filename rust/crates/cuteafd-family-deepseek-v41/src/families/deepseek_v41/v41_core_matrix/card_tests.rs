@@ -84,19 +84,19 @@ impl Bench<'_> {
         Ok([crate::shared::prefix::view(self.input.buffer, first * self.input_row, rows * self.input_row)?,
             crate::shared::prefix::view(self.output.buffer, first * self.output_row, rows * self.output_row)?])
     }
-    fn launch(&self, first: usize, rows: usize, decode: bool) -> Result<()> {
-        self.matrix.begin_step(self.stream, if decode { Step::Decode } else { Step::Prefill });
+    fn launch(&self, first: usize, rows: usize, step: Step) -> Result<()> {
+        self.matrix.begin_step(self.stream, step);
         let [input, output] = self.views(first, rows)?;
         // SAFETY: every plane outlives the stream, which `drain` empties before they are read.
         unsafe { self.matrix.launch(rows, input, &self.weights, output, self.stream) }
     }
     fn drain(&self) -> Result<()> { unsafe { self.card.library.cuda_stream_synchronize(self.stream) } }
     /// `rows` rows as one step, which must not write beyond them.
-    fn step(&self, rows: usize, decode: bool) -> Result<Vec<u8>> {
+    fn step(&self, rows: usize, step: Step) -> Result<Vec<u8>> {
         let spare = (self.output.buffer.bytes - rows * self.output_row).min(self.output_row);
         let at = rows * self.output_row;
         self.card.library.copy_h2d(crate::shared::prefix::view(self.output.buffer, 0, at + spare)?, &vec![0xa5; at + spare])?;
-        self.launch(0, rows, decode)?;
+        self.launch(0, rows, step)?;
         self.drain()?;
         let out = self.card.read(self.output.buffer, 0, at + spare)?;
         ensure!(out[at..].iter().all(|&byte| byte == 0xa5), "{rows} rows wrote beyond their output");
@@ -143,24 +143,24 @@ fn check_shape<'a>(card: &'a Card<'a>, programs: &'a Programs<'a>, shape: (usize
     let mut kinds = Vec::new();
     for kind in [DecodePrograms::Fused, DecodePrograms::Exact] {
         let bench = bench(kind)?;
-        for row in 0..DECODE { bench.launch(row, 1, true)?; }
+        for row in 0..DECODE { bench.launch(row, 1, Step::Decode)?; }
         bench.drain()?;
         let alone = card.read(bench.output.buffer, 0, DECODE * output_row)?;
         ensure!(values(&alone[..output_row], f32).iter().all(|value| value.is_finite()), "a row is not finite");
         let widest = kind.widest();
         for rows in (1..=64).chain([65, 127, 128, 129, DECODE]) {
-            ensure!(bench.step(rows, true)? == alone[..rows * output_row], "{kind:?}: a decoded row depends on the {rows} rows of its step");
+            ensure!(bench.step(rows, Step::Decode)? == alone[..rows * output_row], "{kind:?}: a decoded row depends on the {rows} rows of its step");
         }
         for rows in if prefill == 0 { vec![] } else { vec![1, 2, 17, 64, 128, 129, 767, 1023, 1024, PREFILL] } {
-            let unit = bench.step(rows, false)?;
+            let unit = bench.step(rows, Step::Prefill)?;
             let same = rows.min(16) * output_row;
             let off = distance(&values(&unit[..same], f32), &values(&alone[..same], f32));
             ensure!(off < 0.02, "{kind:?}: a unit of {rows} rows is {off:.5} off the decoded rows");
-            ensure!(bench.step(17, true)? == alone[..17 * output_row], "{kind:?}: a decoded row depends on the unit before it");
+            ensure!(bench.step(17, Step::Decode)? == alone[..17 * output_row], "{kind:?}: a decoded row depends on the unit before it");
         }
         for width in [1, 4, 8, 16, 32, 48, 64, 128].into_iter().filter(|&width| width <= widest) {
             unsafe { card.library.cuda_graph_begin_capture(bench.stream)?; }
-            bench.launch(0, width, true)?;
+            bench.launch(0, width, Step::Decode)?;
             // One launch; the engine's own captures refuse so small a graph.
             let graph = unsafe { card.library.cuda_graph_end_capture_for_test(bench.stream)? };
             let replays = (|| -> Result<()> {
@@ -210,8 +210,8 @@ fn two_lanes_and_prefill_leave_no_counters_behind() -> Result<()> {
     let matrices = weights.iter().map(|weights| matrix("", weights)).collect::<Result<Vec<_>>>()?;
     for kind in [DecodePrograms::Fused, DecodePrograms::Exact] {
         struct Owner<'a> { shared: Rc<CoreScratch<'a>>, matrices: Vec<CoreMatrix<'a>>, planes: Vec<[Allocation<'a>; 2]>, stream: *mut c_void, rows: usize }
-        let owner = |decode: bool, rows: usize| -> Result<Owner<'_>> {
-            let shared = CoreScratch::with_sms(&library, &matrices, Rows::of(rows, decode, kind), sms, TEST)?;
+        let owner = |step: Step, rows: usize| -> Result<Owner<'_>> {
+            let shared = CoreScratch::with_sms(&library, &matrices, Rows::of(rows, step, kind), sms, TEST)?;
             Ok(Owner { matrices: weights.iter().map(|weights| CoreMatrix::new(&programs, "", weights, &shared)).collect::<Result<_>>()?, shared,
                 planes: shapes.iter().map(|shape| Ok([card.rows(rows as u64, rows, shape.0)?, Allocation::new(card.device, rows * shape.1 * 2, TEST)?]))
                     .collect::<Result<_>>()?, stream: library.cuda_stream_create()?, rows })
@@ -226,7 +226,7 @@ fn two_lanes_and_prefill_leave_no_counters_behind() -> Result<()> {
         };
         let drain = |owner: &Owner<'_>| unsafe { library.cuda_stream_synchronize(owner.stream) };
         let outputs = |owner: &Owner<'_>| owner.planes.iter().map(|[_, output]| card.read(output.buffer, 0, output.buffer.bytes)).collect::<Result<Vec<_>>>();
-        let owners = [owner(true, kind.widest())?, owner(true, 7)?, owner(false, PREFILL)?];
+        let owners = [owner(Step::Decode, kind.widest())?, owner(Step::Decode, 7)?, owner(Step::Prefill, PREFILL)?];
         let mut alone = Vec::new();
         for owner in &owners { run(owner)?; drain(owner)?; alone.push(outputs(owner)?); card.counters_are_zero(&owner.shared)?; }
         let mut graphs = Vec::new();

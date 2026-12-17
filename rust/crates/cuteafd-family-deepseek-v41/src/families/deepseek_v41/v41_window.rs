@@ -4,7 +4,7 @@ use crate::shared::memory::row_window::RowWindow;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -362,15 +362,15 @@ impl<'a> WindowWeights<'a> {
         })
     }
     /// Exact window-storage bytes for `layers` layers built against these weights.
-    pub fn storage_bytes(&self, rows: usize, unit: u32, layers: usize, decode: bool) -> Result<usize> {
+    pub fn storage_bytes(&self, rows: usize, unit: u32, layers: usize, step: Step) -> Result<usize> {
         match &self.backend {
             WindowWeightsBackend::Fp8 { .. } => {
-                WindowStorage::device_bytes_with_mode(self.library, rows, unit, layers, decode)
+                WindowStorage::device_bytes_with_mode(self.library, rows, unit, layers, step)
             }
             WindowWeightsBackend::Trellis { wkv, .. } => {
                 ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], owner_rows(unit as usize, decode)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], owner_rows(unit as usize, step)))?;
                 Ok(scratch + cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
                     rows, unit as usize, &(0..layers).collect::<Vec<_>>(), None,
                 )?.bytes())
@@ -378,14 +378,14 @@ impl<'a> WindowWeights<'a> {
         }
     }
     /// Construct window storage matching this layer's weight backend (FP8 or EXL3).
-    pub fn build_storage(&self, rows: usize, unit: usize, layers: &[usize], decode: bool)
+    pub fn build_storage(&self, rows: usize, unit: usize, layers: &[usize], step: Step)
         -> Result<std::rc::Rc<WindowStorage<'a>>> {
         match &self.backend {
             WindowWeightsBackend::Fp8 { .. } => {
-                WindowStorage::new_with_mode(self.library, rows, unit, layers, decode)
+                WindowStorage::new_with_mode(self.library, rows, unit, layers, step)
             }
             WindowWeightsBackend::Trellis { programs, wkv } => {
-                WindowStorage::new_trellis(self.library, rows, unit, layers, decode, programs, wkv)
+                WindowStorage::new_trellis(self.library, rows, unit, layers, step, programs, wkv)
             }
         }
     }
@@ -393,11 +393,11 @@ impl<'a> WindowWeights<'a> {
     /// (references, tests, decode).
     pub fn wave(&self, capacity: u32, budget: usize) -> Result<WindowWave<'_, 'a>> {
         ensure!(
-            self.storage_bytes(capacity as usize, capacity, 1, true)? <= budget,
+            self.storage_bytes(capacity as usize, capacity, 1, Step::Decode)? <= budget,
             "window wave exceeds budget"
         );
         let rows = capacity as usize;
-        self.on_storage(self.build_storage(rows, rows, &[self.layer], true)?)
+        self.on_storage(self.build_storage(rows, rows, &[self.layer], Step::Decode)?)
     }
     /// This layer's wave on `storage` (same device): its proposal plane is the
     /// storage's plane for this layer, windowed by `select_window`.
@@ -570,14 +570,14 @@ impl<'a> WindowStorage<'a> {
     /// One layer's planes over `rows` rows.
     pub fn plane_bytes(rows: usize) -> usize { rows * (512 + 16 + 8) }
     pub fn device_bytes(library: &NativeLibrary, rows: usize, unit: u32, layers: usize) -> Result<usize> {
-        Self::device_bytes_with_mode(library, rows, unit, layers, false)
+        Self::device_bytes_with_mode(library, rows, unit, layers, Step::Prefill)
     }
     pub fn decode_device_bytes(library: &NativeLibrary, rows: usize, unit: u32, layers: usize) -> Result<usize> {
-        Self::device_bytes_with_mode(library, rows, unit, layers, true)
+        Self::device_bytes_with_mode(library, rows, unit, layers, Step::Decode)
     }
-    fn device_bytes_with_mode(library: &NativeLibrary, rows: usize, unit: u32, layers: usize, decode: bool) -> Result<usize> {
+    fn device_bytes_with_mode(library: &NativeLibrary, rows: usize, unit: u32, layers: usize, step: Step) -> Result<usize> {
         ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
-        let scratch = if decode {
+        let scratch = if step == Step::Decode {
             library.v41_fp8_decode_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize
         } else {
             library.v41_fp8_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize
@@ -589,18 +589,18 @@ impl<'a> WindowStorage<'a> {
     /// `unit` rows. Prefill slots use the unsplit prefill FP8 plan.
     pub fn new(library: &'a NativeLibrary, rows: usize, unit: usize, layers: &[usize])
         -> Result<std::rc::Rc<Self>> {
-        Self::new_with_mode(library, rows, unit, layers, false)
+        Self::new_with_mode(library, rows, unit, layers, Step::Prefill)
     }
     /// Decode-lane window storage using the row-invariant split-K decode plan.
     pub fn new_decode(library: &'a NativeLibrary, rows: usize, unit: usize, layers: &[usize])
         -> Result<std::rc::Rc<Self>> {
-        Self::new_with_mode(library, rows, unit, layers, true)
+        Self::new_with_mode(library, rows, unit, layers, Step::Decode)
     }
-    fn new_with_mode(library: &'a NativeLibrary, rows: usize, unit: usize, layers: &[usize], decode: bool)
+    fn new_with_mode(library: &'a NativeLibrary, rows: usize, unit: usize, layers: &[usize], step: Step)
         -> Result<std::rc::Rc<Self>> {
         ensure!(unit >= 1 && unit <= rows && rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096)
             && layers.iter().all(|&l| l < 40), "invalid window storage of {rows} rows, {unit}-row units, layers {layers:?}");
-        let fp8 = if decode {
+        let fp8 = if step == Step::Decode {
             library.v41_fp8_decode_matrix_plan(unit as u32, 5120, 512)?
         } else {
             library.v41_fp8_matrix_plan(unit as u32, 5120, 512)?
@@ -644,13 +644,13 @@ impl<'a> WindowStorage<'a> {
         rows: usize,
         unit: usize,
         layers: &[usize],
-        decode: bool,
+        step: Step,
         programs: &'a Programs<'a>,
         wkv: &CoreWeights<'_>,
     ) -> Result<std::rc::Rc<Self>> {
         ensure!(unit >= 1 && unit <= rows && rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096)
             && layers.iter().all(|&l| l < 40), "invalid window storage of {rows} rows, {unit}-row units, layers {layers:?}");
-        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], owner_rows(unit, decode), Tag::workspace("v41/window-proposal"))?;
+        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], owner_rows(unit, step), Tag::workspace("v41/window-proposal"))?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, None)?,
@@ -885,6 +885,9 @@ impl WindowWave<'_, '_> {
         }
         Ok(())
     }
+    /// As [`super::v41_backbone_lane::BackboneLane::run_matrices`].
+    #[cfg(test)]
+    pub fn run_matrices(&self, rows: usize) -> Result<()> { unsafe { self.enqueue(rows) } }
     pub fn capture_startup(&mut self, state: &WindowState<'_>, rows: &[usize]) -> Result<()> {
         ensure!(self.ready.is_none() && self.pending_query.is_none() && self.pending_commit.is_none()
             && !self.window.is_windowed() && state.layer == self.weights.layer,

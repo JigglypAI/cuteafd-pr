@@ -1,4 +1,5 @@
 //! Captured sparse attention bound to live window/source/selection proposals.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_attention_query::AttentionQueryOutput;
 use crate::families::deepseek_v41::v41_compressor::IndexProposal;
@@ -123,7 +124,7 @@ pub struct LocalSparseAttentionWave<'a,const HEADS:usize> {
     capacity: usize,
     batch_rows: usize,
     attention_plan: Option<cuteafd_core::coordinator_programs::AttentionReductionPlan>,
-    decode: bool,
+    step: Step,
     // Batched keys retain row count and stable wave/selection/sink storage;
     // current descriptors are validated and uploaded before EVERY replay.
     // For other paths, complete external-pointer and launch-geometry fingerprints are checked
@@ -192,7 +193,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             staging: LayerStaging::new(library, capacity * 80, 40, "v41/sparse-attention")?,
             replay_staging: LayerStaging::new(library, capacity * 8, 40, "v41/sparse-replay")?,
             storage, window: crate::shared::memory::row_window::RowWindow::NONE,
-            capacity, batch_rows: batch, attention_plan: None, decode: false,
+            capacity, batch_rows: batch, attention_plan: None, step: Step::Prefill,
             graphs: GraphBank::new(), warmed_kernels: 0, cold: None,
         })
     }
@@ -219,7 +220,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         self.attention_plan = Some(plan);
         Ok(())
     }
-    pub fn set_decode(&mut self, decode: bool) { self.decode = decode; }
+    pub fn set_step(&mut self, step: Step) { self.step = step; }
     /// Reserve wider decode batching before any execution and before KV sizing.
     /// Serving allocates the full verifier extent regardless of neural width.
     pub fn reserve_decode_rows(&mut self, rows: usize) -> Result<()> {
@@ -287,7 +288,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
     pub unsafe fn capture_startup(&mut self, layer: usize, rows: usize,
         sink: CuteafdDeviceBuffer, selected: Option<CuteafdDeviceBuffer>, aligned: bool,
         mut tail: Option<&mut dyn AttentionGraphTail>) -> Result<()> {
-        ensure!(self.decode && !self.window.is_windowed() && self.cold.is_none(),
+        ensure!(self.step == Step::Decode && !self.window.is_windowed() && self.cold.is_none(),
             "sparse startup requires an idle full decode owner");
         self.storage.stream.require_complete()?;
         let key = self.startup_key(layer, rows, sink, selected, aligned,
@@ -740,7 +741,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         } else {
             None
         };
-        let fixed_plan = self.decode.then_some(self.attention_plan).flatten();
+        let fixed_plan = (self.step == Step::Decode).then_some(self.attention_plan).flatten();
         ensure!(fixed_plan.is_none() || rows <= self.batch_rows,
             "decode rows exceed admitted attention execution capacity");
         // Decode always uses descriptors, including C1; prefill remains explicit legacy dispatch.

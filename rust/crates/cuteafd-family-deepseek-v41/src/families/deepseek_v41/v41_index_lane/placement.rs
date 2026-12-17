@@ -1,4 +1,5 @@
 //! Index query weights and retained selection workspaces follow their KV source.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 
 impl<'a> IndexLaneWeights<'a> {
@@ -113,7 +114,7 @@ impl<'w, 'a> IndexLane<'w, 'a> {
         gpu: usize, readers: &[i32]) -> Result<DeviceOwner<'a, Rc<IndexLaneStorage<'a>>>> {
         ensure!(gpu < 2 && weights.placement.is_some(), "placed index storage requires distributed weights");
         let device = Device { library: weights.library, id: gpu as i32 };
-        device.own(|| Self::storage_inner(weights, rows, unit, Some(device.id), readers))
+        device.own(|| Self::storage_inner(weights, rows, unit, Some(device.id), readers, Step::Prefill))
     }
     pub fn on_storage_on_device(weights: &'w IndexLaneWeights<'a>,
         storage: Rc<IndexLaneStorage<'a>>) -> Result<DeviceOwner<'a, Self>> {

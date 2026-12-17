@@ -1,4 +1,5 @@
 //! Load each cache producer beside its SWA/compressed storage.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::CacheWave;
 
@@ -42,7 +43,7 @@ impl<'a> PlacedProducerStorage<'a> {
         for gpu in 0..2 {
             if let Some(&first_layer) = windows[gpu].first() {
                 storage.windows[gpu] = Some(device(gpu).own(|| {
-                    weights.windows[first_layer].build_storage(rows, unit, &windows[gpu], false)
+                    weights.windows[first_layer].build_storage(rows, unit, &windows[gpu], Step::Prefill)
                 })?);
             }
             if !sources[gpu].is_empty() {
@@ -394,7 +395,7 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
             let Some(&first_layer) = layers.first() else { continue; };
             bytes[gpu] = bytes[gpu]
                 .checked_add(weights.windows[first_layer].storage_bytes(
-                    capacity as usize, capacity, layers.len(), true)?)
+                    capacity as usize, capacity, layers.len(), Step::Decode)?)
                 .context("placed SWA workspace overflow")?;
         }
         for layer in SOURCES {
@@ -432,7 +433,7 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
                     let shared = match &storage[gpu] {
                         Some(shared) => shared.clone(),
                         None => weights.build_storage(
-                            capacity as usize, capacity as usize, &layers[gpu], true)?,
+                            capacity as usize, capacity as usize, &layers[gpu], Step::Decode)?,
                     };
                     storage[gpu] = Some(shared.clone());
                     weights.on_storage(shared)

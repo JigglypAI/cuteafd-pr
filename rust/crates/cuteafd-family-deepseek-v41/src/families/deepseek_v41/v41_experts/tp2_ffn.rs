@@ -1,4 +1,5 @@
 //! One serving lane's TP2 encoder FFN, including peer inputs and final addition.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_backbone_shared::tp2::{
     Wave as SharedWave, Weights as SharedWeights,
 };
@@ -162,13 +163,13 @@ impl<'a> Storage<'a> {
     }
     /// [`Self::storage_bytes`] of EXL3 routed halves that run `package`, and of the shared expert as `catalog` stores it.
     pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-        package: &std::path::Path, rows: u32, unit: u32, decode: bool, prefill: Exl3Prefill) -> Result<usize> {
+        package: &std::path::Path, rows: u32, unit: u32, step: Step, prefill: Exl3Prefill) -> Result<usize> {
         Self::storage_bytes_over(library, rows, unit, OwnerPolicy::exl3(package, prefill),
-            Self::shared_storage_bytes(library, catalog, rows, unit, decode)?)
+            Self::shared_storage_bytes(library, catalog, rows, unit, step)?)
     }
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
     pub fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-        rows: u32, unit: u32, decode: bool) -> Result<usize> {
+        rows: u32, unit: u32, step: Step) -> Result<usize> {
         use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
         use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::core_layout;
         let module = |name: &str| catalog.exl3_core().get(&format!("layers.0.ffn.shared_experts.{name}"));
@@ -177,7 +178,7 @@ impl<'a> Storage<'a> {
         };
         // Both up projections run the w1 programs.
         crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::exl3_storage_bytes(library,
-            &[Matrix::of(&core_layout(up, 0, 2)?)?, Matrix::of(&core_layout(down, 0, 2)?)?], rows, unit, decode)
+            &[Matrix::of(&core_layout(up, 0, 2)?)?, Matrix::of(&core_layout(down, 0, 2)?)?], rows, unit, step)
     }
     fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
         policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {
@@ -187,12 +188,12 @@ impl<'a> Storage<'a> {
             + shared + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
     }
     pub fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
-        layers: usize, rows: u32, unit: u32, decode: bool,
+        layers: usize, rows: u32, unit: u32, step: Step,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Rc<Self>> {
         ensure!(unit > 0 && unit <= rows && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid TP2 FFN reserve/unit");
         let shared_layers = shared[0].len().min(shared[1].len());
-        let execution = Execution::new(routed, shared, layers, unit, rows, decode, modules)?;
+        let execution = Execution::new(routed, shared, layers, unit, rows, step, modules)?;
         let (streams, bf16_input) = (execution.streams.clone(), execution.routed.uses_bf16_input());
         Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(execution), streams, rows, unit, layers, shared_layers, bf16_input }))
     }
@@ -211,7 +212,7 @@ impl<'a> Wave<'a> {
     pub fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
         layers: usize, capacity: u32,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Self> {
-        Ok(Self::on_storage(Storage::new(routed, shared, layers, capacity, capacity, true, modules)?))
+        Ok(Self::on_storage(Storage::new(routed, shared, layers, capacity, capacity, Step::Decode, modules)?))
     }
     pub fn on_storage(storage: Rc<Storage<'a>>) -> Self {
         Self { storage, window: crate::shared::memory::row_window::RowWindow::NONE }
@@ -313,7 +314,7 @@ impl<'a> Execution<'a> {
         layers: usize,
         capacity: u32,
         reserve: u32,
-        decode: bool,
+        step: Step,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2],
     ) -> Result<Self> {
         let devices = [routed[0].device(), routed[1].device()];
@@ -345,7 +346,7 @@ impl<'a> Execution<'a> {
                 PeerInputs::new(devices[0], reserve)?,
                 PeerInputs::new(devices[1], reserve)?,
             ],
-            shared: SharedWave::on_storage(crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::new(shared, reserve, capacity, decode)?),
+            shared: SharedWave::on_storage(crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::new(shared, reserve, capacity, step)?),
             // One resident load serves every arena: each pair is admitted at
             // its own capacity (prefill unit cap, or a decode lane's width).
             routed: OwnerPair::with_modules(
@@ -1074,7 +1075,7 @@ mod shared_storage_tests {
         let b=inputs[1].buffers();
         let private_b=runtime.block_on(unsafe {private.execute(0,16,b[0],b[1],b[2],b[3])})?;
         let mut want_b=vec![0;16*10240];devices[1].run(||lib.copy_d2h_quiescent(&mut want_b,private_b))?;
-        let storage=Storage::new(routed,shared,1,48,16,false,[None,None])?;
+        let storage=Storage::new(routed,shared,1,48,16,Step::Prefill,[None,None])?;
         let mut slots=[Wave::on_storage(storage.clone()),Wave::on_storage(storage.clone())];
         for (i,slot) in slots.iter_mut().enumerate() {
             slot.select_window(RowWindow::within(i*16..i*16+16,48)?)?;
@@ -1139,7 +1140,7 @@ mod shared_storage_tests {
             let routed=load_routed_weights(devices,&catalog,1,unit,[8_000_000_000;2])?;
             let shared=[Rc::new(vec![SharedWeights::load(devices[0],&catalog,0,SharedWeights::load_peak_device_bytes())?]),
                 Rc::new(vec![SharedWeights::load(devices[1],&catalog,0,SharedWeights::load_peak_device_bytes())?])];
-            let storage=Storage::new(routed.clone(),shared.clone(),1,8192,unit,false,[None,None])?;
+            let storage=Storage::new(routed.clone(),shared.clone(),1,8192,unit,Step::Prefill,[None,None])?;
             let lanes=[Wave::new(routed.clone(),shared.clone(),1,decode,[None,None])?,
                 Wave::new(routed.clone(),shared.clone(),1,decode,[None,None])?];
             assert_eq!(storage.execution.try_lock().unwrap().capacity,unit);

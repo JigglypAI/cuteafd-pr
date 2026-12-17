@@ -1,4 +1,5 @@
 //! Static dispatch for independent verification lanes in either GPU layout.
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use super::{CacheStage, DistributedTargetPass, NativeTp4Wave, RequestBatch, Requests,
     Result, TargetCache, TargetPass};
 use crate::families::deepseek_v41::v41_target_head::{SampledTargetRows, TargetSamplingRowRequest};
@@ -145,9 +146,8 @@ impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {
         selected: &[usize], sampling: &[TargetSamplingRowRequest], masks: Option<&[u32]>,
         mask_words: usize, ordered_rows: bool) -> Result<()> {
         anyhow::ensure!(batch.cache()?.stage() == CacheStage::Full, "verification requires full phase");
-        self.mark_verification();
         unsafe {
-            self.execute(requests, batch, transport, placement, selected, None, None, false).await?;
+            self.execute(requests, batch, transport, placement, selected, None, None, false, Step::Decode).await?;
             self.sample_head(sampling, masks, mask_words, ordered_rows).await
         }
     }
@@ -169,15 +169,13 @@ impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {
         batch: &mut RequestBatch, transport: &mut Self::Transport, placement: u64,
         selected: &[usize]) -> Result<()> {
         anyhow::ensure!(batch.cache()?.stage() == CacheStage::Full, "verification requires full phase");
-        self.mark_verification();
-        unsafe { self.execute(requests, batch, transport, placement, selected, None, None, false).await }
+        unsafe { self.execute(requests, batch, transport, placement, selected, None, None, false, Step::Decode).await }
     }
     async unsafe fn execute_shared_greedy(&mut self, requests: &RefCell<&mut Requests<'a>>,
         batch: &mut RequestBatch, transport: &mut Self::Transport, placement: u64,
         selected: &[usize]) -> Result<Vec<(u32, f32)>> {
         anyhow::ensure!(batch.cache()?.stage() == CacheStage::Full, "verification requires full phase");
-        self.mark_verification();
-        unsafe { self.execute(requests, batch, transport, placement, selected, None, None, true).await?; }
+        unsafe { self.execute(requests, batch, transport, placement, selected, None, None, true, Step::Decode).await?; }
         self.greedy_output(batch)
     }
     async fn download_logits(&mut self, batch: &RequestBatch, rows: &[usize]) -> Result<Vec<u8>> {
