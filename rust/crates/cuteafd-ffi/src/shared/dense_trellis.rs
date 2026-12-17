@@ -1844,8 +1844,9 @@ mod tests {
             let d = DenseTrellisDispatch { native, policy: policy.clone(), input_mix: None, input_mix_live: None, a8: None };
             assert_eq!(d.live_covers(TrellisRoute::Local, 64), with_input);
             // Two stripes overwrite each other's rotated rows, so only a single-stripe live bucket leaves them behind.
-            assert_eq!(d.local_rotates_first(64, true), with_input);
-            assert!(!d.local_rotates_first(65, true) && d.local_rotates_first(65, false));
+            assert_eq!(d.local_rotates_first(64, true, DispatchStep::Decode), with_input);
+            assert!(!d.local_rotates_first(65, true, DispatchStep::Decode)
+                && d.local_rotates_first(65, false, DispatchStep::Decode));
             assert_eq!(d.missing_live(TrellisRoute::Local, 64).contains(&"in_live".to_string()), !with_input);
         }
     }
@@ -1939,8 +1940,10 @@ mod tests {
         fixture.register_programs(&library, &entries).unwrap();
         let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
         let d = DenseTrellisDispatch::load(&programs, policy, 128, TrellisDType::Bf16).unwrap();
-        assert!(d.local_rotates_first(64, true) && !d.local_rotates_first(rows, true));
-        assert!(d.local_can_mix(64, true) && d.local_can_mix(rows, true));
+        assert!(d.local_rotates_first(64, true, DispatchStep::Decode)
+            && !d.local_rotates_first(rows, true, DispatchStep::Decode));
+        assert!(d.local_can_mix(64, true, DispatchStep::Decode)
+            && d.local_can_mix(rows, true, DispatchStep::Decode));
         let mut base = 0x1000_0000usize;
         let mut buf = |bytes: usize| {
             let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
@@ -1960,18 +1963,18 @@ mod tests {
 
         // Reuse fails closed on a two-stripe bucket without launching anything.
         fixture.record_program_launches(&library).unwrap();
-        assert!(d.local_from(rows, b, InputStep::Reuse, out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(d.local_from(rows, b, InputStep::Reuse, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
         assert!(fixture.program_launches(&library).unwrap().is_empty());
 
         // Overlapping mixed fails atomically with zero launches.
         fixture.record_program_launches(&library).unwrap();
         let bad_mixed = Buffer { bytes: rows * k * 2, ..b.accumulator };
-        assert!(d.local_from(rows, b, InputStep::RotateAndMix(bad_mixed), out, Some(header), std::ptr::null_mut()).is_err());
+        assert!(d.local_from(rows, b, InputStep::RotateAndMix(bad_mixed), DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
         assert!(fixture.program_launches(&library).unwrap().is_empty());
 
         // RotateAndMix runs two stripes of `in_mix_live` + `core_live` then `out_live`, shifting `mixed` by 64*K*2.
         fixture.record_program_launches(&library).unwrap();
-        d.local_from(rows, b, InputStep::RotateAndMix(mixed), out, Some(header), std::ptr::null_mut()).unwrap();
+        d.local_from(rows, b, InputStep::RotateAndMix(mixed), DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).unwrap();
         let launches = fixture.program_launches(&library).unwrap();
         assert_eq!(launches.iter().map(|l| tags[l.index as usize]).collect::<String>(), "mcmco");
         assert_eq!(launches[0].ptrs[3], mixed.ptr as usize);
@@ -2626,6 +2629,16 @@ pub enum InputStep {
     /// The launch before it on this scratch rotated the same rows with the same signs and input program.
     Reuse,
 }
+/// Whether a dense-trellis launch is executing a decode/verify step or a prefill step.
+///
+/// `Decode` permits the row-invariant fused decode route within its compiled row ceiling;
+/// `Prefill` keeps prefill tails (`<=128` rows) on the prefill/unfused chain so they never
+/// collide with fused decode (`#912`, Review `#3279 [I-9]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchStep {
+    Decode,
+    Prefill,
+}
 #[derive(Debug, Clone, Copy)]
 pub struct DenseTrellisBuffers {
     pub input: Buffer, pub payload: Buffer, pub suh: Buffer, pub svh: Buffer,
@@ -3226,10 +3239,15 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.native.unfused_core_live(rows, b.input, b.suh, b.rotated, b.pointer_table, b.payload,
             b.scales, b.partial, b.accumulator, header, stream)
     }
-    /// Full local projection (side=1): the fused K8 decode program within its row capacity, otherwise
-    /// the 3-program chain.
+    /// Full local projection (side=1) for decode/verify: the fused decode program within its row
+    /// capacity, otherwise the 3-program chain.
     pub fn local(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
-        self.local_from(rows, b, InputStep::Rotate, output, None, stream)
+        self.local_from(rows, b, InputStep::Rotate, DispatchStep::Decode, output, None, stream)
+    }
+    /// Full local projection (side=1) for prefill: always runs the prefill/unfused 3-program chain
+    /// so `<=128`-row prefill tails never collide with fused decode.
+    pub fn local_prefill(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
+        self.local_from(rows, b, InputStep::Rotate, DispatchStep::Prefill, output, None, stream)
     }
     /// Zero-waste step-header variant of [`Self::local`]: `None` dispatches exact-row [`Self::local`];
     /// `Some(header)` validates ALL operands (including egress `svh`/`output` and all 16 header
@@ -3237,41 +3255,53 @@ impl<'a> DenseTrellisDispatch<'a> {
     /// `rows > 128`, device mismatch, or header overlap — never silently falling through to exact-row.
     pub fn local_live(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer,
         step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
-        self.local_from(rows, b, InputStep::Rotate, output, step_header, stream)
+        self.local_from(rows, b, InputStep::Rotate, DispatchStep::Decode, output, step_header, stream)
     }
-    /// Whether [`Self::local_from`] at `rows` has an input step of its own, which leaves the rotated rows in `b.rotated`:
-    /// the three-program chain (single-stripe up to 64 rows in live graphs), and a fused program over rotated rows.
+    /// Whether [`Self::local_from`] at `rows` and `dispatch` has an input step of its own, which leaves
+    /// the rotated rows in `b.rotated`: the three-program chain (including all `Prefill` launches, and
+    /// single-stripe up to 64 rows in live graphs), and a fused decode program over rotated rows.
     /// `live`: for a launch with a step header.
-    pub fn local_rotates_first(&self, rows: usize, live: bool) -> bool {
+    pub fn local_rotates_first(&self, rows: usize, live: bool, dispatch: DispatchStep) -> bool {
         if self.policy.side == 2 || self.native.static_prefill { return false; }
+        if dispatch == DispatchStep::Prefill { return !live; }
         if self.native.can_fused_local(rows) {
             return if live { self.native.fused_live.as_ref().is_some_and(|f| f.prerotated && rows <= f.max_rows) }
             else { self.native.fused.as_ref().is_some_and(|f| f.prerotated) };
         }
         !live || (rows <= TRELLIS_LIVE_MAX_ROWS && self.live_covers(TrellisRoute::Local, rows))
     }
-    /// Whether an input step at `rows` can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
-    /// Matches [`Self::local_rotates_first`], and also covers two-stripe (`65..=128`) live chains where every
-    /// row is mixed even though `b.rotated` is overwritten between stripes.
-    pub fn local_can_mix(&self, rows: usize, live: bool) -> bool {
+    /// Whether an input step at `rows` and `dispatch` can also store the routed experts' mix
+    /// ([`InputStep::RotateAndMix`]). Matches [`Self::local_rotates_first`], and also covers
+    /// two-stripe (`65..=128`) live decode chains where every row is mixed even though `b.rotated`
+    /// is overwritten between stripes.
+    pub fn local_can_mix(&self, rows: usize, live: bool, dispatch: DispatchStep) -> bool {
         if !self.has_input_mix() || self.policy.side == 2 || self.native.static_prefill { return false; }
-        if !live { return self.local_rotates_first(rows, false); }
+        if !live { return self.local_rotates_first(rows, false, dispatch); }
+        if dispatch == DispatchStep::Prefill { return false; }
         self.input_mix_live.is_some()
-            && (self.local_rotates_first(rows, true)
+            && (self.local_rotates_first(rows, true, dispatch)
                 || (!self.native.can_fused_local(rows) && self.live_covers(TrellisRoute::Local, rows)))
     }
     /// Whether an input step can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
     pub fn has_input_mix(&self) -> bool { self.input_mix.is_some() }
-    /// [`Self::local_live`] with its input step chosen by the caller, where [`Self::local_rotates_first`]. Every step
-    /// leaves the rows in `b.rotated`, and an exact one also writes `b.scales`, with the same bits, so the result has
-    /// the bits of [`Self::local_live`].
+    /// [`Self::local_live`] with its input step and decode-vs-prefill phase chosen explicitly by the
+    /// caller, where [`Self::local_rotates_first`]. Every step leaves the rows in `b.rotated`, and
+    /// an exact one also writes `b.scales`, with the same bits, so the result has the bits of
+    /// [`Self::local_live`]. `DispatchStep::Prefill` never dispatches fused decode (and refuses a
+    /// decode `step_header`).
     #[allow(clippy::too_many_arguments)]
-    pub fn local_from(&self, rows: usize, b: DenseTrellisBuffers, step: InputStep, output: Buffer,
-        step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
+    pub fn local_from(&self, rows: usize, b: DenseTrellisBuffers, step: InputStep, dispatch: DispatchStep,
+        output: Buffer, step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
         self.native.rows(rows)?;
         if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
-        let (fused, rotate) = (self.native.can_fused_local(rows), matches!(step, InputStep::Rotate));
-        let rotates_first = self.local_rotates_first(rows, step_header.is_some());
+        if step_header.is_some() && dispatch == DispatchStep::Prefill {
+            return Err(DenseTrellisError::Invalid("step header requires Decode dispatch step"));
+        }
+        let (fused, rotate) = (
+            dispatch == DispatchStep::Decode && self.native.can_fused_local(rows),
+            matches!(step, InputStep::Rotate),
+        );
+        let rotates_first = self.local_rotates_first(rows, step_header.is_some(), dispatch);
         if !fused {
             if let Some(header) = step_header {
                 let mode = match step {

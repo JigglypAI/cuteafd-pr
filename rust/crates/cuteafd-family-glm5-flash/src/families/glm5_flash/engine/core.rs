@@ -2,7 +2,7 @@
 use super::*;
 use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook, input_classes, retain_partial},
     memory::{device::{Allocation, Device}, Tag}};
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::{InputStep, TrellisDType}, Bf16F32Add, F32Bf16Narrow};
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::{DispatchStep, InputStep, TrellisDType}, Bf16F32Add, F32Bf16Narrow};
 use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
 use std::collections::BTreeMap;
 
@@ -360,7 +360,8 @@ impl<'a> GlmfEngine<'a> {
     /// Whether a launch of `projection` rotates its rows in BF16 with a program of its own, so that they outlive it.
     fn rotates_first(&self, rank: usize, projection: &Projection<'_>, rows: usize, cap: &str) -> bool {
         let live = self.active_step_header(rank).is_some();
-        (live || is_decode(cap) || !projection.has_a8()) && projection.local_rotates_first(rows, live)
+        let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };
+        (live || is_decode(cap) || !projection.has_a8()) && projection.local_rotates_first(rows, live, dispatch)
     }
     /// Finds the layers whose routed experts on each GPU mix their input with the signs of its shared expert's gate. The
     /// signs are compared as stored; experts on Sparks, and those with other signs, mix for themselves.
@@ -390,7 +391,8 @@ impl<'a> GlmfEngine<'a> {
         if core.premixed.get(&(gate.suh.buffer.ptr as usize)) != Some(&index) { return Ok(None); }
         let projection = core.projections.get(&key(gate)).context("Flash K6 unbound geometry")?;
         let live = self.active_step_header(rank).is_some();
-        if !(live || is_decode(cap) || !projection.has_a8()) || !projection.local_can_mix(rows, live) { return Ok(None); }
+        let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };
+        if !(live || is_decode(cap) || !projection.has_a8()) || !projection.local_can_mix(rows, live, dispatch) { return Ok(None); }
         Ok(self.routed_premix(rank, index, rows)?.map(|premix| premix.rows))
     }
     /// The gate and up matrices of a feed-forward block on `w.x`; a routed layer's gate also stores its experts' mix.
@@ -522,8 +524,9 @@ impl<'a> GlmfEngine<'a> {
                 let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
                 ensure!(!a8 || !matches!(step, InputStep::RotateAndMix(_)), "{name}: INT8 prefill stores no input mix");
                 let reuse = matches!(step, InputStep::Reuse);
+                let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };
                 if a8 { projection.local_a8(rows, input, weights, scratch, reuse, output, self.stream_of(rank)) }
-                else { projection.local_from(rows, input, weights, scratch, step, output, step_header, self.stream_of(rank)) }
+                else { projection.local_from(rows, input, weights, scratch, step, dispatch, output, step_header, self.stream_of(rank)) }
             }
         })
     }
@@ -777,7 +780,7 @@ mod tests {
         assert_eq!(source.matches("self.core_gate_up(rank, w, layer, gate, up, rows, cap)?").count(), 2);
         // No rotated rows are claimed after a launch that leaves none.
         let class = source.split("fn rotates_first(").nth(1).unwrap().split("fn bind_premixes(").next().unwrap();
-        for condition in ["is_decode(cap) || !projection.has_a8()", "local_rotates_first(rows, live)"] {
+        for condition in ["is_decode(cap) || !projection.has_a8()", "local_rotates_first(rows, live, dispatch)"] {
             assert!(class.contains(condition), "{condition}");
         }
     }
@@ -1002,6 +1005,19 @@ mod tests {
                     assert!(format!("{:#}", refused.unwrap_err()).contains("overlapping buffers"), "{label} {rows} rows");
                     assert!(launches()?.is_empty(), "{label} {rows} rows");
                 }
+            }
+            if bits == 8 {
+                // Prefill tails at `rows <= 128` (`cap = "m4096"`) must NOT collide with fused decode:
+                // they keep the 3-program chain (`I` + `C` + `O`) and still share equal-sign rotations.
+                let prefill_expected = match flipped {
+                    [false, false, false] => "ICOCOCO",
+                    [false, false, true] => "ICOCOICO",
+                    [false, true, false] => "ICOICOICO",
+                    _ => unreachable!(),
+                };
+                fixture.record_program_launches(&library)?;
+                engine.core_linears(0, &w, layer0, &matrices, input.buffer, 8, 0, "m4096", None)?;
+                assert_eq!(launches()?.iter().map(|l| l.0).collect::<String>(), prefill_expected, "{label} prefill tail");
             }
             // A live graph runs the same launches on the live twins, shares the same rotations and mix, and passes the step header last.
             assert_eq!(engine.core_rank(0)?.live_decode_requirements(ROWS).missing, Vec::<String>::new(), "{label}");
@@ -2241,8 +2257,10 @@ mod tests {
                             known.iter().find(|(_, b)| b.ptr as usize == p).map_or("scratch", |(name, _)| *name)).collect())).collect())
                     };
                     let mut all = Vec::new();
+                    // Explicit DispatchStep::Prefill (`m4096`) keeps the 3-program chain (`ICO`) at `<= 128` rows
+                    // when INT8 is off, rather than colliding with fused K8 decode (`F`).
                     for (rows, cap, expected) in [(1, "m64", decode), (3, "m64", decode), (ROWS, "m64", decode),
-                        (ROWS, "m4096", if a8 { "AO" } else { decode })] {
+                        (ROWS, "m4096", if a8 { "AO" } else { "ICO" })] {
                         let got = launches(rows, cap)?;
                         assert_eq!(got.iter().map(|l| l.0).collect::<String>(), expected, "{label} {rows} rows {cap}, INT8 {a8}");
                         for (name, _) in operands { assert_eq!(got.iter().filter(|l| l.1.contains(&name)).count(), 1, "{label}: {name}"); }
