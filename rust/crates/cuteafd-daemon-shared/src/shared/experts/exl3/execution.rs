@@ -2787,7 +2787,7 @@ mod tests {
 
     #[test]
     fn aligned_64k_exl3_workspace_aligns_hot_buffers_and_matches_plan_exact() -> Result<()> {
-        use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_core::aligned_device::{aligned_64k_pad, aligned_64k_raw_bytes, DEVICE_ALIGN_64K};
         use cuteafd_ffi::memory_ledger::{self, Space};
         use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
 
@@ -2804,43 +2804,47 @@ mod tests {
                 "workspace": {"bytes": 64, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
             }
         });
-        let manifests = [manifest(1), manifest(64)];
-        let expected_layout = Exl3WorkspaceLayout::from_manifests_with_align(
-            &manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
-        )?;
-        let expected_shared: usize = expected_layout
-            .owners
-            .iter()
-            .filter(|o| o.name.starts_with("shared."))
-            .map(|o| o.bytes as usize)
-            .sum();
-        let owner_bytes = || {
-            memory_ledger::snapshot()
-                .by_owner(Space::Device, 0)
-                .get(OWNER)
-                .copied()
-                .unwrap_or(0)
-        };
-        assert_eq!(owner_bytes(), 0);
+        for manifests in [[manifest(1), manifest(64)], [manifest(1), manifest(512)]] {
+            let expected_layout = Exl3WorkspaceLayout::from_manifests_with_align(
+                &manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+            )?;
+            let expected_shared: usize = expected_layout
+                .owners
+                .iter()
+                .filter(|o| o.name.starts_with("shared."))
+                .map(|o| o.bytes as usize)
+                .sum();
+            let owner_bytes = || {
+                memory_ledger::snapshot()
+                    .by_owner(Space::Device, 0)
+                    .get(OWNER)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            assert_eq!(owner_bytes(), 0);
 
-        let ws = {
-            let _owner = memory_ledger::owner(OWNER);
-            Exl3Workspace::with_manifests_aligned(
-                &library, &manifests, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
-            )?
-        };
-        assert_eq!(ws.align(), Exl3WorkspaceAlign::Align64K);
-        assert_eq!(ws.bytes(), expected_shared);
-        assert_eq!(owner_bytes(), expected_shared);
-        for aligned in ["rotation_gate", "fc1_scratch", "fc2_scratch"] {
-            let alloc = &ws.allocations[aligned];
-            assert_eq!(alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0, "{aligned}");
-            assert_eq!(alloc.raw_buffer().bytes, alloc.buffer.bytes + DEVICE_ALIGN_64K_PAD);
+            let ws = {
+                let _owner = memory_ledger::owner(OWNER);
+                Exl3Workspace::with_manifests_aligned(
+                    &library, &manifests, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+                )?
+            };
+            assert_eq!(ws.align(), Exl3WorkspaceAlign::Align64K);
+            assert_eq!(ws.bytes(), expected_shared);
+            assert_eq!(owner_bytes(), expected_shared);
+            for aligned in ["rotation_gate", "fc1_scratch", "fc2_scratch"] {
+                let alloc = &ws.allocations[aligned];
+                assert_eq!(alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0, "{aligned}");
+                assert_eq!(alloc.raw_buffer().bytes, aligned_64k_raw_bytes(alloc.buffer.bytes)?, "{aligned}");
+                if aligned_64k_pad(alloc.buffer.bytes) == 0 {
+                    assert_eq!(alloc.buffer.ptr, alloc.raw_buffer().ptr, "{aligned}");
+                }
+            }
+            let routes = &ws.allocations["packed_route_indices"];
+            assert_eq!(routes.raw_buffer().bytes, routes.buffer.bytes);
+            drop(ws);
+            assert_eq!(owner_bytes(), 0);
         }
-        let routes = &ws.allocations["packed_route_indices"];
-        assert_eq!(routes.raw_buffer().bytes, routes.buffer.bytes);
-        drop(ws);
-        assert_eq!(owner_bytes(), 0);
         Ok(())
     }
 

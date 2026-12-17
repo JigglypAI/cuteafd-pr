@@ -333,7 +333,8 @@ impl ProjectionScratchLayout {
     }
 
     /// Physical `cudaMalloc` bytes for a standalone 64 KiB-aligned [`Self::packed_rotated_first`]
-    /// backing (`packed_rotated_first_bytes() + 65_536`).
+    /// backing (`aligned_64k_raw_bytes(packed_rotated_first_bytes())`: `+0` for exact 2 MiB
+    /// multiples, `+65_536` otherwise).
     pub fn packed_aligned_64k_bytes(&self) -> Result<usize> {
         Ok(cuteafd_core::aligned_device::aligned_64k_raw_bytes(
             self.packed_rotated_first_bytes()?,
@@ -631,7 +632,7 @@ mod tests {
 
     #[test]
     fn rotated_first_packed_layout_places_rotated_at_offset_zero_and_adds_exact_64k_pad() -> Result<()> {
-        use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        use cuteafd_core::aligned_device::aligned_64k_raw_bytes;
         for layout in [
             ProjectionScratchLayout::new(5120, 1152, 64)?,
             ProjectionScratchLayout::new_with_fused(5120, 1152, 64, true)?,
@@ -646,7 +647,7 @@ mod tests {
             assert_eq!(layout.packed_rotated_first_bytes()?, packed.bytes);
             assert_eq!(
                 layout.packed_aligned_64k_bytes()?,
-                packed.bytes + DEVICE_ALIGN_64K_PAD
+                aligned_64k_raw_bytes(packed.bytes)?
             );
         }
         Ok(())
@@ -654,7 +655,7 @@ mod tests {
 
     #[test]
     fn rotated_first_omits_rotated_align_slack_while_standard_packed_includes_it() -> Result<()> {
-        use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        use cuteafd_core::aligned_device::aligned_64k_raw_bytes;
         for layout in [
             ProjectionScratchLayout::new(5120, 1152, 64)?,
             ProjectionScratchLayout::new_with_fused(5120, 1152, 64, true)?,
@@ -669,7 +670,7 @@ mod tests {
             assert_eq!(layout.packed_bytes()?, layout.packed_rotated_first_bytes()? + ROTATED_ALIGN);
             assert_eq!(
                 layout.packed_aligned_64k_bytes()?,
-                layout.packed_rotated_first_bytes()? + DEVICE_ALIGN_64K_PAD
+                aligned_64k_raw_bytes(layout.packed_rotated_first_bytes()?)?
             );
         }
         Ok(())

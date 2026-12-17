@@ -230,9 +230,19 @@ impl<'a> AttentionQueryWeights<'a> {
             }
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
                 let device = Device { library: self.library, id: self.device_id()? };
-                let mut bytes = unit as usize * ROW_BYTES.iter().enumerate()
-                    .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>()
-                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+                let mut bytes: usize = ROW_BYTES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 4 || cfg!(test))
+                    .map(|(i, &stride)| {
+                        let logical = unit as usize * stride;
+                        if matches!(i, 0 | 2) {
+                            cuteafd_core::aligned_device::aligned_64k_backing_bytes(logical)
+                        } else {
+                            logical
+                        }
+                    })
+                    .sum();
                 bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_a, unit as usize, TrellisDType::Bf16)?;
                 if let Some(wq_b) = wq_b {
                     bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_b, unit as usize, TrellisDType::Bf16)?;
@@ -527,9 +537,20 @@ impl AttentionQueryWave<'_, '_> {
         Self::bytes_with_mode(library, capacity, split_query_b, false)
     }
     fn bytes_with_mode(library:&NativeLibrary,capacity:u32,split_query_b:bool,decode:bool)->Result<usize> {
-        let mut bytes = 4 + capacity as usize * ROW_BYTES.iter().enumerate()
-            .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>()
-            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        let mut bytes: usize = 4
+            + ROW_BYTES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 4 || cfg!(test))
+                .map(|(i, &stride)| {
+                    let logical = capacity as usize * stride;
+                    if matches!(i, 0 | 2) {
+                        cuteafd_core::aligned_device::aligned_64k_backing_bytes(logical)
+                    } else {
+                        logical
+                    }
+                })
+                .sum::<usize>();
         for (k, n) in MATRICES.into_iter().take(if split_query_b {1} else {2}) {
             let plan = if decode {
                 library.v41_fp8_decode_matrix_plan_info(capacity, k, n)?

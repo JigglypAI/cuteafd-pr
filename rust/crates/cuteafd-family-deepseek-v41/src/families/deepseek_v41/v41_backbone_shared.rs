@@ -41,9 +41,10 @@ impl<'a> BackboneSharedStorage<'a> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid shared expert storage rows/unit");
+        let [input, result] = Self::plane_sizes(rows);
         Ok(SharedFfnStorage::storage_bytes(library, unit)?
-            + Self::plane_sizes(rows).into_iter().sum::<usize>()
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_raw_bytes(input)?
+            + result)
     }
     fn plane_sizes(rows: u32) -> [usize; 2] { [rows as usize * 10240; 2] }
     pub fn new(library: &'a NativeLibrary, rows: u32, unit: u32) -> Result<Rc<Self>> {
@@ -256,9 +257,10 @@ impl<'a> BackboneSharedWeights<'a> {
                 self.library, programs, [&weights[0], &weights[1], &weights[2]], unit,
             )?,
         };
+        let [input, result] = BackboneSharedStorage::plane_sizes(rows);
         Ok(inner
-            + BackboneSharedStorage::plane_sizes(rows).into_iter().sum::<usize>()
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_raw_bytes(input)?
+            + result)
     }
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
         self.storage_bytes(capacity, capacity)

@@ -92,7 +92,7 @@ fn static_weight_receipts_share_one_backing_across_inventories() -> Result<()> {
 
 #[test]
 fn aligned_64k_workspace_arena_exposes_64k_views_and_exact_receipts() -> Result<()> {
-    use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+    use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_2M_BLOCK, DEVICE_ALIGN_64K};
     use cuteafd_core::memory_layout::{ArenaTag, Category};
     use cuteafd_loader_placement::{
         placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
@@ -112,7 +112,7 @@ fn aligned_64k_workspace_arena_exposes_64k_views_and_exact_receipts() -> Result<
         ],
     )?;
     let expected_raw_bytes = layout.bytes();
-    assert_eq!(expected_raw_bytes, layout.view_bytes() + DEVICE_ALIGN_64K_PAD);
+    assert_eq!(expected_raw_bytes, aligned_64k_raw_bytes(layout.view_bytes())?);
 
     let arena = workspace_arena(&library, layout, ArenaTag::workspace("v41/align-test"))?;
     let expected_raw_addr = arena.allocation().raw_buffer().ptr as u64;
@@ -148,6 +148,19 @@ fn aligned_64k_workspace_arena_exposes_64k_views_and_exact_receipts() -> Result<
     assert_eq!(fixture.events()?.matches('d').count(), 0);
     drop(scratch);
     assert_eq!(fixture.events()?.matches('d').count(), 1);
+
+    // Exact 2 MiB-multiple workspace arena allocates with zero pad and shift == 0.
+    let exact_2m_layout = WeightArenaLayout::new_aligned_64k(
+        "v41/align-2m",
+        [("hot".into(), DEVICE_ALIGN_2M_BLOCK, DEVICE_ALIGN_64K)],
+    )?;
+    assert_eq!(exact_2m_layout.bytes(), DEVICE_ALIGN_2M_BLOCK);
+    let arena_2m = workspace_arena(&library, exact_2m_layout, ArenaTag::workspace("v41/align-2m"))?;
+    assert_eq!(arena_2m.allocation().buffer.ptr, arena_2m.allocation().raw_buffer().ptr);
+    assert_eq!(arena_2m.allocation().buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+    assert_eq!(arena_2m.allocation().raw_buffer().bytes, DEVICE_ALIGN_2M_BLOCK);
+    drop(arena_2m);
+    assert_eq!(fixture.events()?.matches('d').count(), 2);
     assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
     Ok(())
 }

@@ -25,9 +25,10 @@ impl<'a> Whole<'a> {
     /// `experts` is the EXL3 workspace with its FP32 token sums at `capacity` rows.
     pub fn device_bytes(experts: usize, capacity: u32, layout: Layout) -> Result<usize> {
         layout.validate()?;
+        let rows = capacity as usize;
         Ok(experts
-            + capacity as usize * (layout.input_bytes()[0] + layout.geometry.row_bytes() as usize)
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_raw_bytes(rows * layout.input_bytes()[0])?
+            + rows * layout.geometry.row_bytes() as usize)
     }
     pub fn new(weights: &Exl3Tp2Weights<'a>, modules: Option<Vec<Exl3Modules<'a>>>, capacity: u32,
         layout: Layout) -> Result<Self> {
@@ -90,8 +91,8 @@ mod tests {
         for capacity in [16, 80, 256] {
             assert_eq!(
                 Whole::device_bytes(1000, capacity, layout).unwrap(),
-                1000 + capacity as usize * (5280 + 10240)
-                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+                1000 + cuteafd_core::aligned_device::aligned_64k_backing_bytes(capacity as usize * 5280)
+                    + capacity as usize * 10240
             );
         }
         assert!(Whole::device_bytes(1000, 16, Layout { stages: 2, ..layout }).is_err());

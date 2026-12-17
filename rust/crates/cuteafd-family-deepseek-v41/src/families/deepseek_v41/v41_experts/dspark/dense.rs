@@ -93,7 +93,10 @@ impl DenseLayouts {
             .checked_add(
                 scratch(wo_a, rows)?
                     + rows * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
-                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+                    + cuteafd_core::aligned_device::aligned_64k_pad(rows * 65536)
+                    + cuteafd_core::aligned_device::aligned_64k_pad(
+                        rows * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
+                    ),
             )
             .context("dSpark attention output overflow")
     }
@@ -114,7 +117,7 @@ impl DenseLayouts {
             Ok((scratch(&stage.shared[0], rows)?
                 + scratch(&stage.shared[1], rows)?
                 + rows * 4608 * 3
-                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+                + cuteafd_core::aligned_device::aligned_64k_pad(rows * 4608))
                 .max(widest))
         })
     }
@@ -125,7 +128,7 @@ impl DenseLayouts {
             + kv
             + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
             + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
     }
 
     /// The loaded weights' own sizes must be these: admission was made with them.

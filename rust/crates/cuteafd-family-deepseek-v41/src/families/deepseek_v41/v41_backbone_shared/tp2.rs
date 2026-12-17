@@ -396,7 +396,7 @@ impl<'a> RankWave<'a> {
         let up = library.v41_fp8_matrix_plan_info(capacity,5120,1152)?;
         let down = library.v41_fp8_matrix_plan_info(capacity,1152,5120)?;
         Ok(Self::allocation_sizes(up.scratch_bytes as usize, down.scratch_bytes as usize, capacity).into_iter().sum::<usize>()
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
     }
     pub fn device_bytes_for(weights: &Weights<'_>, capacity: u32) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
@@ -411,7 +411,7 @@ impl<'a> RankWave<'a> {
                     weights.device, programs, w2, capacity as usize, TrellisDType::Bf16,
                 )?;
                 Ok(up + down + capacity as usize * (2304 * 3 + 10240)
-                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+                    + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
             }
             _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
         }
@@ -437,7 +437,7 @@ impl<'a> RankWave<'a> {
             let up = v41_trellis_core::scratch_bytes_for_layout(&up_layout, capacity as usize)?;
             let down = v41_trellis_core::scratch_bytes_for_layout(&down_layout, capacity as usize)?;
             return Ok(up + down + capacity as usize * (2304 * 3 + 10240)
-                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD);
+                + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304));
         }
         Self::device_bytes(library, capacity)
     }
@@ -853,9 +853,8 @@ mod shared_storage_tests {
         //    at 64 rows ~6.5 MB (vs ~0.44 MB FP8), at 4096 rows ~162 MB (vs ~27 MB FP8).
         let bytes_64 = Storage::storage_bytes_for_catalog(&library, &catalog, 64, 64)?;
         let bytes_4096 = Storage::storage_bytes_for_catalog(&library, &catalog, 4096, 4096)?;
-        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
-        let planes_64 = 64 * (2304 * 3 + 10240 * 3) + pad;
-        let planes_4096 = 4096 * (2304 * 3 + 10240 * 3) + pad;
+        let planes_64 = 64 * (2304 * 3 + 10240 * 3) + cuteafd_core::aligned_device::aligned_64k_pad(64 * 2304);
+        let planes_4096 = 4096 * (2304 * 3 + 10240 * 3) + cuteafd_core::aligned_device::aligned_64k_pad(4096 * 2304);
         let scratch_64 = v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w1", 0)?, 64)?
             + v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w2", 0)?, 64)?;
         let scratch_4096 = v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w1", 0)?, 4096)?

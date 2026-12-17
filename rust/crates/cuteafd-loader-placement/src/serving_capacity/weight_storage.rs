@@ -47,7 +47,8 @@ impl WeightArenaLayout {
     }
     /// Workspace arena whose interior base is 64 KiB-aligned (`DEVICE_ALIGN_64K`) and whose
     /// named views carry explicit per-view alignments (`>= 256`, power of two). `bytes()` is
-    /// the exact physical `cudaMalloc` size (`view_bytes + 65_536`) charged once in the ledger.
+    /// the exact physical `cudaMalloc` size (`aligned_64k_raw_bytes(view_bytes)`: `+0` for exact
+    /// 2 MiB multiples, `+65_536` otherwise) charged once in the ledger.
     pub fn new_aligned_64k(
         id: impl Into<String>,
         tensors: impl IntoIterator<Item = (String, usize, usize)>,
@@ -209,7 +210,7 @@ mod tests {
 
     #[test]
     fn aligned_64k_arena_charges_exact_padding_and_preserves_per_view_alignment() -> Result<()> {
-        use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_2M_BLOCK, DEVICE_ALIGN_64K};
         let layout = WeightArenaLayout::new_aligned_64k(
             "v41/test",
             [
@@ -223,8 +224,16 @@ mod tests {
         assert_eq!(layout.view("meta").unwrap().offset(), 1024);
         assert_eq!(layout.view("hot_b").unwrap().offset(), DEVICE_ALIGN_64K);
         assert_eq!(layout.view_bytes(), DEVICE_ALIGN_64K + 2048);
-        assert_eq!(layout.bytes(), layout.view_bytes() + DEVICE_ALIGN_64K_PAD);
+        assert_eq!(layout.bytes(), aligned_64k_raw_bytes(layout.view_bytes())?);
         assert_eq!(layout.padding_bytes(), layout.bytes() - (1024 + 64 + 2048));
+        // Exact 2 MiB-multiple view extent skips the +64 KiB backing pad.
+        let exact_2m = WeightArenaLayout::new_aligned_64k(
+            "v41/test-2m",
+            [("hot".into(), DEVICE_ALIGN_2M_BLOCK, DEVICE_ALIGN_64K)],
+        )?;
+        assert_eq!(exact_2m.view_bytes(), DEVICE_ALIGN_2M_BLOCK);
+        assert_eq!(exact_2m.bytes(), DEVICE_ALIGN_2M_BLOCK);
+        assert_eq!(exact_2m.padding_bytes(), 0);
         let renamed = layout.clone().with_id("v41/test.gpu0.1")?;
         assert_eq!(renamed.id(), "v41/test.gpu0.1");
         assert_eq!(renamed.bytes(), layout.bytes());

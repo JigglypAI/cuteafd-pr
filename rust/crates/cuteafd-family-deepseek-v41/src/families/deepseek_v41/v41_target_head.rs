@@ -186,7 +186,7 @@ impl<'a> TargetHeadWave<'a, '_> {
         );
         Ok(V41VocabularyProjection::WORKSPACE_BYTES
             + capacity * STRIDES.iter().sum::<usize>()
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity * STRIDES[3])
             + TargetSamplingWave::device_bytes(capacity, SAMPLING_VOCAB))
     }
     fn b(&self, i: usize) -> CuteafdDeviceBuffer {
@@ -620,7 +620,7 @@ mod sampling_budget_tests {
             assert_eq!(TargetHeadWave::device_bytes(capacity).unwrap(),
                 V41VocabularyProjection::WORKSPACE_BYTES
                     + capacity * (40960 + 16 + 10240 + 10240 + 129280 * 4 + 4 + 4)
-                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+                    + cuteafd_core::aligned_device::aligned_64k_pad(capacity * 10240)
                     + TargetSamplingWave::device_bytes(capacity, 129280));
         }
     }

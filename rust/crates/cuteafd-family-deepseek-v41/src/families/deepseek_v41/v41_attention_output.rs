@@ -242,10 +242,23 @@ impl<'a> AttentionOutputWeights<'a> {
                     )?,
                     None => 0,
                 };
-                let planes: usize = ROW_BYTES.into_iter().map(|n| n * rows as usize).sum();
-                let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES;
-                Ok(wo_a_scratch + wo_b_scratch + staging + planes
-                    + 3 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+                let planes: usize = ROW_BYTES
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let logical = n * rows as usize;
+                        if matches!(i, 0 | 1) {
+                            cuteafd_core::aligned_device::aligned_64k_backing_bytes(logical)
+                        } else {
+                            logical
+                        }
+                    })
+                    .sum();
+                let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES
+                    + cuteafd_core::aligned_device::aligned_64k_pad(
+                        unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
+                    );
+                Ok(wo_a_scratch + wo_b_scratch + staging + planes)
             }
         }
     }
@@ -457,8 +470,18 @@ impl AttentionOutputStorage<'_> {
         let (grouped, down, alpha, planes) = Self::allocation_sizes(
             library.v41_fp8_matrix_plan_info(unit, 32768, 8192)?.scratch_bytes as usize,
             if split { 0 } else { library.v41_fp8_matrix_plan_info(unit, 8192, 5120)?.scratch_bytes as usize }, rows);
-        Ok(grouped + down + alpha + planes.into_iter().sum::<usize>()
-            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+        let planes_total: usize = planes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                if matches!(i, 0 | 1) {
+                    cuteafd_core::aligned_device::aligned_64k_backing_bytes(n)
+                } else {
+                    n
+                }
+            })
+            .sum();
+        Ok(grouped + down + alpha + planes_total)
     }
 }
 impl Drop for AttentionOutputStorage<'_> {

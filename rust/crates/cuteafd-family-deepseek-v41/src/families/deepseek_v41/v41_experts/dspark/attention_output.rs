@@ -105,7 +105,10 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
         )?;
         Ok(scratch
             + capacity as usize * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
-            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 65536)
+            + cuteafd_core::aligned_device::aligned_64k_pad(
+                capacity as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
+            ))
     }
 
     pub fn trellis_device_bytes(
@@ -177,7 +180,7 @@ impl DsparkAttentionOutput<'_, '_> {
         Ok(library.v41_fp8_matrix_plan_info(capacity, 32768, 8192)?.scratch_bytes as usize
             + 4
             + capacity as usize * (65536 + 256)
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 65536))
     }
     pub fn device_bytes(library: &NativeLibrary, capacity: u32) -> Result<usize> {
         DsparkProjection::device_bytes(library, ProjectionKind::OutputB(0), capacity)?

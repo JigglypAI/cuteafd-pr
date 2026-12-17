@@ -115,7 +115,7 @@ pub struct DistributedVocabularyWave<'w, 'a> {
 impl<'w, 'a> DistributedVocabularyWave<'w, 'a> {
     pub fn device_bytes(capacity: usize, split: usize) -> Result<[usize; 2]> {
         ensure!((1..=cuteafd_core::V41_VOCAB_ROWS).contains(&capacity) && (1..129280).contains(&split), "invalid distributed vocabulary geometry");
-        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        let pad = cuteafd_core::aligned_device::aligned_64k_pad(capacity * 10240);
         Ok([V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + split * 4 + 8) + pad,
             V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + (129280 - split) * 4 + 24) + pad])
     }

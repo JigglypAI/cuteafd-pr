@@ -527,10 +527,27 @@ static int reuse_device_storage, reused_device_live;
 void fixture_reuse_device_storage(void) { reuse_device_storage = 1; }
 static uint64_t device_flags = 1;
 void fixture_configure_device_flags(uint64_t flags) { device_flags = flags; }
+static int force_unaligned_2m;
+void fixture_force_unaligned_2m(int enabled) { force_unaligned_2m = enabled; }
+static void *fixture_mmap_aligned_2m(size_t bytes) {
+    const size_t align = (size_t)2 << 20;
+    if (bytes > SIZE_MAX - align) return MAP_FAILED;
+    void *raw = mmap(NULL, bytes + align, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) return MAP_FAILED;
+    uintptr_t base = (uintptr_t)raw;
+    uintptr_t aligned = (base + align - 1) & ~(align - 1);
+    size_t prefix = (size_t)(aligned - base);
+    size_t suffix = align - prefix;
+    if (prefix > 0) munmap(raw, prefix);
+    if (suffix > 0) munmap((void *)(aligned + bytes), suffix);
+    return (void *)aligned;
+}
 struct device_allocation {
     void *ptr;
+    void *backing_ptr;
     size_t bytes;
-    int kind; /* 0: heap, 1: mapped extent, 2: reusable static storage, 3: lazy mapping */
+    int kind; /* 0: heap, 1: mapped extent, 2: reusable static storage, 3: lazy mapping, 4: forced-unaligned mmap */
     struct device_allocation *next;
 };
 static struct device_allocation *device_allocations;
@@ -538,38 +555,58 @@ static struct device_allocation *device_allocations;
 int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_t kind, const char *owner) {
     if (!valid_tag(kind, owner)) return 1;
     int lazy = bytes >= FIXTURE_LAZY_DEVICE_BYTES;
+    int exact_2m = bytes > 0 && (bytes % ((size_t)2 << 20)) == 0;
+    void *backing_ptr = NULL;
+    size_t record_bytes = bytes;
+    int backing = 0;
     if (reuse_device_storage) {
         if (reused_device_live || bytes > sizeof(reused_device_storage)) return 1;
         out->ptr = reused_device_storage;
         reused_device_live = 1;
         memset(out->ptr, 0, bytes);
-    } else if (extent_only) {
-        out->ptr = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+        backing = 2;
+    } else if (exact_2m && force_unaligned_2m) {
+        size_t span = bytes + 65536;
+        void *raw = mmap(NULL, span, PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) return 1;
+        /* Shift by 256 B so ptr % 65_536 != 0 on both 4 KiB and 64 KiB page hosts. */
+        out->ptr = (unsigned char *)raw + 256;
+        backing_ptr = raw;
+        record_bytes = span;
+        backing = 4;
+    } else if (extent_only) {
+        out->ptr = exact_2m ? fixture_mmap_aligned_2m(bytes)
+            : mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (out->ptr == MAP_FAILED) return 1;
         mapped_bytes += bytes;
+        backing = 1;
     } else if (lazy) {
         /* Already zero (operand digests must not read unspecified padding). */
-        out->ptr = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        out->ptr = exact_2m ? fixture_mmap_aligned_2m(bytes)
+            : mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (out->ptr == MAP_FAILED) return 1;
+        backing = 3;
     } else {
         if (posix_memalign(&out->ptr, 256, bytes)) return 1;
         /* Operand digests must not read unspecified padding. */
         memset(out->ptr, 0, bytes);
+        backing = 0;
     }
     out->bytes = bytes;
     out->device_id = current_device;
-    int backing = reuse_device_storage ? 2 : extent_only ? 1 : lazy ? 3 : 0;
     struct device_allocation *record = malloc(sizeof(*record));
     if (!record) {
         if (backing == 2) reused_device_live = 0;
         else if (backing == 1) { munmap(out->ptr, bytes); mapped_bytes -= bytes; }
         else if (backing == 3) munmap(out->ptr, bytes);
+        else if (backing == 4) munmap(backing_ptr, record_bytes);
         else free(out->ptr);
         return 1;
     }
-    *record = (struct device_allocation){out->ptr, bytes, backing, device_allocations};
+    *record = (struct device_allocation){out->ptr, backing_ptr, record_bytes, backing, device_allocations};
     device_allocations = record;
     out->flags = device_flags;
     memory_used[current_device] += bytes;
@@ -683,6 +720,8 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
             mapped_bytes -= buffer->bytes;
         } else if (record->kind == 3) {
             if (munmap(record->ptr, record->bytes)) return 1;
+        } else if (record->kind == 4) {
+            if (munmap(record->backing_ptr, record->bytes)) return 1;
         } else free(buffer->ptr);
         memory_used[buffer->device_id] -= buffer->bytes;
         *slot = record->next;

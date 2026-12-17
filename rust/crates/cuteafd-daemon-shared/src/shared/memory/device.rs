@@ -172,11 +172,13 @@ impl<'a> Allocation<'a> {
         Ok(Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None })
     }
 
-    /// 64 KiB-aligned device allocation on `device` holding `tag` (#898 / #28352):
-    /// over-allocates by `DEVICE_ALIGN_64K_PAD` (65_536 B) so `self.buffer` exposes a
-    /// 64 KiB-aligned interior `[interior_ptr, interior_ptr + logical_bytes)` strictly
-    /// inside the raw `cudaMalloc` backing. `Drop`, `tag()`, and `inventory()` all operate
-    /// on the exact raw backing recorded in `memory_ledger` (`other_bytes == 0`).
+    /// 64 KiB-aligned device allocation on `device` holding `tag` (#898 / #28352, #29156):
+    /// allocates `aligned_64k_raw_bytes(logical_bytes)` (`+0` for non-zero exact 2 MiB multiples,
+    /// `+65_536 B` otherwise) so `self.buffer` exposes a 64 KiB-aligned interior
+    /// `[interior_ptr, interior_ptr + logical_bytes)` strictly inside the raw `cudaMalloc` backing.
+    /// Zero-pad 2 MiB-multiple allocations fail closed and free the raw backing if the driver ever
+    /// returns a pointer with `raw.ptr % 65_536 != 0`. `Drop`, `tag()`, and `inventory()` all
+    /// operate on the exact raw backing recorded in `memory_ledger` (`other_bytes == 0`).
     #[track_caller]
     pub fn aligned_64k(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
@@ -433,7 +435,9 @@ mod allocation_lifetime_tests {
     #[test]
     fn aligned_64k_allocations_are_64k_aligned_and_keep_ledger_and_receipts_exact() -> Result<()> {
         use crate::shared::memory::receipts::Inventory;
-        use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_core::aligned_device::{
+            aligned_64k_pad, aligned_64k_raw_bytes, DEVICE_ALIGN_2M_BLOCK, DEVICE_ALIGN_64K,
+        };
         use cuteafd_core::memory_layout::Category;
         use cuteafd_ffi::memory_ledger::{self, Space};
         use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
@@ -451,9 +455,18 @@ mod allocation_lifetime_tests {
                 .unwrap_or(0)
         };
 
-        for logical in [256usize, 10_240, 65_536, 131_072, 655_360] {
+        for logical in [
+            256usize,
+            10_240,
+            65_536,
+            131_072,
+            655_360,
+            DEVICE_ALIGN_2M_BLOCK,
+            2 * DEVICE_ALIGN_2M_BLOCK,
+            DEVICE_ALIGN_2M_BLOCK + DEVICE_ALIGN_64K,
+        ] {
             let expected_raw = aligned_64k_raw_bytes(logical)?;
-            assert_eq!(expected_raw, logical + DEVICE_ALIGN_64K_PAD);
+            assert_eq!(expected_raw, logical + aligned_64k_pad(logical));
             assert_eq!(owner_bytes(), 0);
 
             let alloc = {
@@ -464,6 +477,9 @@ mod allocation_lifetime_tests {
             assert_eq!(alloc.buffer.bytes, logical);
             assert_eq!(alloc.logical_bytes(), logical);
             assert_eq!(alloc.raw_buffer().bytes, expected_raw);
+            if aligned_64k_pad(logical) == 0 {
+                assert_eq!(alloc.buffer.ptr, alloc.raw_buffer().ptr);
+            }
             assert!(alloc.buffer.ptr as usize >= alloc.raw_buffer().ptr as usize);
             assert!(
                 alloc.buffer.ptr as usize + alloc.buffer.bytes
@@ -500,6 +516,9 @@ mod allocation_lifetime_tests {
             assert_eq!(dev_alloc.buffer.bytes, logical);
             assert_eq!(dev_alloc.logical_bytes(), logical);
             assert_eq!(dev_alloc.raw_buffer().bytes, expected_raw);
+            if aligned_64k_pad(logical) == 0 {
+                assert_eq!(dev_alloc.buffer.ptr, dev_alloc.raw_buffer().ptr);
+            }
             assert_eq!(dev_alloc.tag(), Some(tag));
             assert_eq!(owner_bytes(), expected_raw);
 
@@ -514,6 +533,32 @@ mod allocation_lifetime_tests {
             assert_eq!(memory_ledger::tag_of(raw_addr), None);
             assert_eq!(owner_bytes(), 0);
         }
+
+        // Fail-closed runtime check: if the driver ever returns a non-64 KiB-aligned pointer for a
+        // zero-pad 2 MiB-multiple allocation, both allocators return a clear error and free the raw
+        // backing without leaking ledger bytes.
+        fixture.force_unaligned_2m(&library, true)?;
+        {
+            let _owner = memory_ledger::owner(OWNER);
+            let err = Allocation::aligned_64k(device, DEVICE_ALIGN_2M_BLOCK, tag)
+                .err()
+                .expect("unaligned 2 MiB Allocation::aligned_64k must fail closed");
+            assert!(
+                err.to_string().contains("zero-pad device allocation"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(owner_bytes(), 0, "failed Allocation::aligned_64k must free raw backing");
+
+            let dev_err = crate::shared::memory::DeviceAllocation::aligned_64k(&library, DEVICE_ALIGN_2M_BLOCK, tag)
+                .err()
+                .expect("unaligned 2 MiB DeviceAllocation::aligned_64k must fail closed");
+            assert!(
+                dev_err.to_string().contains("zero-pad device allocation"),
+                "unexpected error: {dev_err:#}"
+            );
+            assert_eq!(owner_bytes(), 0, "failed DeviceAllocation::aligned_64k must free raw backing");
+        }
+        fixture.force_unaligned_2m(&library, false)?;
         Ok(())
     }
 

@@ -164,7 +164,8 @@ impl<'a> IndexQueryWeights<'a> {
                     device, programs, wq_b, capacity as usize, TrellisDType::Bf16,
                 )?;
                 Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
-                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+                    + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
+                    + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
             }
         }
     }
@@ -396,7 +397,8 @@ impl IndexQueryWave<'_, '_> {
             + info.scratch_bytes as usize
             + 4
             + capacity as usize * 23560
-            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
     }
     /// Hook-local BF16 query-rank staging [unit,1280]; attention is copied on our stream.
     pub fn query_rank(&self) -> CuteafdDeviceBuffer {

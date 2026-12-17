@@ -282,12 +282,11 @@ fn expert_workspace(
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false)?;
-        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut routed = routed;
         routed.extend(shared_workspace_of(&programs, rows, reserve)?);
         routed.extend([
-            reserve * 10240 + pad,
-            reserve * 5280 + pad,
+            cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 10240)?,
+            cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 5280)?,
             reserve * 24,
             reserve * 24,
             reserve * 10240,
@@ -401,9 +400,12 @@ pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> an
 
 /// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
 fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64) -> anyhow::Result<Vec<u64>> {
-    let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
     let mut requests = vec![programs.scratch(rows, 5120, 1152)?, programs.scratch(rows, 1152, 5120)?];
-    requests.extend([rows * 1152 * 2, rows * 1152 * 2, rows * 1152 * 2 + pad]);
+    requests.extend([
+        rows * 1152 * 2,
+        rows * 1152 * 2,
+        cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 1152 * 2)?,
+    ]);
     requests.extend([rows * 10240, rows * 10240, reserve * 10240]);
     // An EXL3 shared expert has no `alpha` scalars.
     requests.extend(Some(programs.fp8_only(5120, 1152, 16)).filter(|&bytes| bytes > 0));
@@ -942,7 +944,7 @@ mod tests {
         let manifest = serde_json::json!({"variants":variants});
         assert_eq!(shared_workspace(&manifest,257,188).unwrap(),
             2*(256+256+256+1280)+16+257*((3*1152+5120)*2+5120*4)
-                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64);
+                + cuteafd_core::aligned_device::aligned_64k_pad_u64(257 * 1152 * 2));
         let mut bad = manifest.clone();
         bad["variants"].as_array_mut().unwrap().remove(0);
         assert!(shared_workspace(&bad,257,188).is_err());
@@ -976,5 +978,192 @@ mod tests {
         assert_eq!(phase(&d), [(1, 9 << 30), (0, (2 << 30) + (1 << 29))]);
         d.peer_half = 0;
         assert_eq!(d.load_phase(1).unwrap()[0].gpu, 0);
+    }
+
+    /// Deterministic planner parity proof for #29156: exact non-zero 2 MiB-multiple buffers in
+    /// V4.1 EXL3 MAX (`v41-flash-1214-exl3-max.config`) and Official MAX (`v41-flash-1214-max.config`)
+    /// drop the `+64 KiB` pad, eliminating 2 MiB CUDA block-boundary spills and recovering planned
+    /// KV `pool_tokens` cleanly on fixed synthetic budgets.
+    #[test]
+    fn v41_exact_2m_alignment_recovers_block_slack_and_pool_tokens() -> anyhow::Result<()> {
+        use cuteafd_core::aligned_device::{is_exact_2m_multiple_u64, DEVICE_ALIGN_64K_PAD_U64};
+        use cuteafd_loader_placement::{
+            formats::trellis_core::{CoreProjection, CoreSplit},
+            placement::planner::independent_backing_slack,
+            serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout},
+        };
+        use std::collections::BTreeMap;
+
+        const MIB: u64 = 1 << 20;
+        // Build a minimal valid V41_FP8_AOT manifest covering every V4.1 dense geometry.
+        let shapes = [
+            (5120u64, 1280u64), (1280, 32768), (32768, 8192), (8192, 5120),
+            (5120, 2304), (2304, 5120), (5120, 1152), (1152, 5120),
+            (5120, 512), (1280, 4096), (6144, 25600), (15360, 5120),
+        ];
+        let mut variants = Vec::new();
+        for (k, n) in shapes {
+            let narrow = k == 5120 && matches!(n, 1280 | 512);
+            for c in [1u64, 16, 64, 80, 256, 1024, 4096] {
+                let single_decode = narrow && matches!(c, 1 | 16 | 80);
+                variants.push(serde_json::json!({
+                    "capacity": c, "input_dim": k, "output_dim": n,
+                    "label": format!("v41_{k}_{n}_m{c}"), "scratch_bytes": c + 1,
+                    "expected_m": if single_decode || (!narrow && c <= 80) { 16 } else { c },
+                    "split_k_slices": if single_decode { 4 } else { 1 },
+                    "all_rows": single_decode || (!narrow && c <= 80),
+                    "decode_only": false,
+                }));
+                if narrow && matches!(c, 64 | 256) {
+                    variants.push(serde_json::json!({
+                        "capacity": c, "input_dim": k, "output_dim": n,
+                        "label": format!("v41_{k}_{n}_m{c}_decode"), "scratch_bytes": c + 257,
+                        "expected_m": 16, "split_k_slices": 4, "all_rows": true,
+                        "decode_only": true,
+                    }));
+                }
+            }
+        }
+        let fp8_manifest = serde_json::json!({"variants": variants});
+
+        let mut exl3_core: BTreeMap<String, CoreProjection> = BTreeMap::new();
+        for g in 0..8 {
+            let stem = format!("layers.0.attn.wo_a.slice.{g}");
+            exl3_core.insert(stem.clone(), CoreProjection {
+                stem, shape: [1024, 4096], stored_outputs: 1024, bits: 5,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128,
+                split: CoreSplit::Whole, source_bytes: 0,
+            });
+        }
+        let native_programs = owners::NativePrograms::new(&fp8_manifest, 188)?;
+        let exl3_programs = owners::NativePrograms::new(&fp8_manifest, 188)?.with_core(&exl3_core, true)?;
+
+        let physical_bytes_per_gpu = |demands: &[Demand]| -> anyhow::Result<[u64; 2]> {
+            let mut totals = [0u64; 2];
+            for rank in 0..2 {
+                let mut total = 0u64;
+                for d in demands.iter().filter(|d| usize::from(d.gpu) == rank) {
+                    total += d.bytes + independent_backing_slack(d.requests.iter().copied())?;
+                }
+                totals[rank] = total;
+            }
+            Ok(totals)
+        };
+        let pad_exact_2m = |demands: &[Demand], targets: &[(&str, &[u64])]| -> Vec<Demand> {
+            demands.iter().map(|d| {
+                let Some((_, sizes)) = targets.iter().find(|(g, _)| *g == d.group) else {
+                    return d.clone();
+                };
+                let mut remaining: Vec<u64> = sizes.to_vec();
+                let mut requests = d.requests.clone();
+                for req in &mut requests {
+                    if let Some(pos) = remaining.iter().position(|&s| s == *req) {
+                        assert!(is_exact_2m_multiple_u64(*req), "expected 2 MiB multiple in {}", d.group);
+                        *req += DEVICE_ALIGN_64K_PAD_U64;
+                        remaining.swap_remove(pos);
+                    }
+                }
+                assert!(remaining.is_empty(), "missing exact-2MiB requests {remaining:?} in {}", d.group);
+                Demand::listed(d.gpu, d.category, d.group.clone(), requests, d.basis)
+            }).collect()
+        };
+
+        let config = config();
+
+        // 1) EXL3 MAX (`v41-flash-1214-exl3-max.config`): 2x RTX, decode=64, lanes=2, reserve=2048, unit=2048, slots=1.
+        let exl3_ws_manifest = |rows: u64| serde_json::json!({
+            "capacity": rows, "hidden": 5120, "trellis_lut": {"bytes": 32},
+            "buffers": {
+                "rotation_gate": {"bytes": rows * 10240, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                "fc1_scratch": {"bytes": rows * 4096, "allocation": "fc1_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "fc2_scratch": {"bytes": rows * 2048, "allocation": "fc2_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "fc1": {"bytes": rows * 8192, "allocation": "fc1", "dtype": "torch.float16", "zero_on_create": false},
+                "activated": {"bytes": rows * 4096, "allocation": "activated", "dtype": "torch.float16", "zero_on_create": false},
+                "packed_route_indices": {"bytes": rows * 24, "allocation": "packed_route_indices", "dtype": "torch.int32", "zero_on_create": false},
+                "workspace": {"bytes": 64, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
+            }
+        });
+        let exl3_ws_manifests = [exl3_ws_manifest(1), exl3_ws_manifest(64), exl3_ws_manifest(2048)];
+        let exl3_ws_requests: Vec<u64> = Exl3WorkspaceLayout::from_manifests_with_align(
+            &exl3_ws_manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+        )?.owners.into_iter().map(|o| o.bytes).collect();
+
+        let mut exl3_recovered = exl3_programs.target(64, 2, 2048, 2048, 2, 1, 64, resident::Fp8Head::Packed, false)?;
+        exl3_recovered.extend(exl3_programs.dspark_over(&[], 2048, 64, 64, 2, 5, 2, resident::Fp8Head::Packed)?
+            .into_iter().filter(|d| d.group == "dSpark main context"));
+        for rank in 0..2u8 {
+            let mut routed = exl3_ws_requests.clone();
+            routed.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(2048 * 10240)?);
+            routed.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(2048 * 5280)?);
+            exl3_recovered.push(Demand::listed(rank, Category::Workspace, "exl3 routed workspace", routed, Basis::Formula));
+        }
+        // Every exact-2-MiB buffer that `1c90bb9530` unconditionally padded by +64 KiB:
+        // - lane {0,1} backbone: 64*65536 = 4 MiB (x1 each)
+        // - prefill slots lane: 2048*10240 (20 MiB), 2048*65536 (128 MiB), 2048*16384 (32 MiB), 2048*8192 (16 MiB)
+        // - prefill slots index: 2048*10240 (20 MiB)
+        // - dSpark main context (gpu1): 2048*10240 (20 MiB)
+        // - exl3 routed workspace: 5 shared (20/8/4/16/8 MiB) + m2048 wire (20 MiB) + PeerInputs values (20 MiB) = 7
+        let exl3_padded = pad_exact_2m(&exl3_recovered, &[
+            ("lane 0 backbone", &[64 * 65536]),
+            ("lane 1 backbone", &[64 * 65536]),
+            ("prefill slots lane", &[2048 * 10240, 2048 * 65536, 2048 * 16384, 2048 * 8192]),
+            ("prefill slots index", &[2048 * 10240]),
+            ("dSpark main context", &[2048 * 10240]),
+            ("exl3 routed workspace", &[
+                2048 * 10240, 2048 * 4096, 2048 * 2048, 2048 * 8192, 2048 * 4096,
+                2048 * 10240, 2048 * 10240,
+            ]),
+        ]);
+        let exl3_phys_rec = physical_bytes_per_gpu(&exl3_recovered)?;
+        let exl3_phys_pad = physical_bytes_per_gpu(&exl3_padded)?;
+        assert_eq!(exl3_phys_pad[0] - exl3_phys_rec[0], 14 * 2 * MIB, "EXL3 MAX gpu0 recovers 28 MiB");
+        assert_eq!(exl3_phys_pad[1] - exl3_phys_rec[1], 15 * 2 * MIB, "EXL3 MAX gpu1 recovers 30 MiB");
+
+        let to_owners = |demands: &[Demand]| demands.iter().map(admission::Owner::from_demand).collect::<Vec<_>>();
+        let exl3_free = exl3_phys_rec[0].max(exl3_phys_rec[1]) + (6 << 30);
+        let exl3_admit_rec = admit(&config, 2, to_owners(&exl3_recovered), None, vec![cost(2); 40],
+            Onboard::Layers(0), None, 262_144, 64, 0, false, exl3_free)?;
+        let exl3_admit_pad = admit(&config, 2, to_owners(&exl3_padded), None, vec![cost(2); 40],
+            Onboard::Layers(0), None, 262_144, 64, 0, false, exl3_free)?;
+        assert!(
+            exl3_admit_rec.placement.pool_tokens > exl3_admit_pad.placement.pool_tokens,
+            "EXL3 MAX pool_tokens must recover: {} vs {}",
+            exl3_admit_rec.placement.pool_tokens, exl3_admit_pad.placement.pool_tokens
+        );
+
+        // 2) Official MAX (`v41-flash-1214-max.config`): 2x RTX, decode=64, lanes=2, reserve=8256, unit=2752, slots=3.
+        let official_recovered = native_programs.target(64, 2, 8256, 2752, 2, 3, 64, resident::Fp8Head::Packed, false)?;
+        let official_padded = pad_exact_2m(&official_recovered, &[
+            ("lane 0 backbone", &[64 * 65536]),
+            ("lane 1 backbone", &[64 * 65536]),
+            ("prefill slots lane", &[8256 * 65536]),
+        ]);
+        let off_phys_rec = physical_bytes_per_gpu(&official_recovered)?;
+        let off_phys_pad = physical_bytes_per_gpu(&official_padded)?;
+        assert_eq!(off_phys_pad[0] - off_phys_rec[0], 3 * 2 * MIB, "Official MAX gpu0 recovers 6 MiB");
+        assert_eq!(off_phys_pad[1] - off_phys_rec[1], 3 * 2 * MIB, "Official MAX gpu1 recovers 6 MiB");
+
+        let off_probe_free = off_phys_rec[0].max(off_phys_rec[1]) + (6 << 30);
+        let off_probe = admit(&config, 2, to_owners(&official_recovered), None, vec![cost(2); 40],
+            Onboard::Layers(0), None, 262_144, 64, 0, false, off_probe_free)?;
+        let min_rtx_slack = off_probe.solved.phases.iter()
+            .filter(|p| p.budget.starts_with("rtx"))
+            .map(|p| p.available.saturating_sub(p.owned + p.opaque))
+            .min()
+            .expect("rtx phases");
+        // Set the synthetic card budget tightly on the recovered pool's exact boundary so +6 MiB of
+        // spurious 2 MiB block spills forces a KV step drop.
+        let off_tight_free = off_probe_free - min_rtx_slack;
+        let off_admit_rec = admit(&config, 2, to_owners(&official_recovered), None, vec![cost(2); 40],
+            Onboard::Layers(0), None, 262_144, 64, 0, false, off_tight_free)?;
+        let off_admit_pad = admit(&config, 2, to_owners(&official_padded), None, vec![cost(2); 40],
+            Onboard::Layers(0), None, 262_144, 64, 0, false, off_tight_free)?;
+        assert_eq!(off_admit_rec.placement.pool_tokens, off_probe.placement.pool_tokens);
+        assert!(
+            off_admit_rec.placement.pool_tokens > off_admit_pad.placement.pool_tokens,
+            "Official MAX pool_tokens must recover: {} vs {}",
+            off_admit_rec.placement.pool_tokens, off_admit_pad.placement.pool_tokens
+        );
+        Ok(())
     }
 }

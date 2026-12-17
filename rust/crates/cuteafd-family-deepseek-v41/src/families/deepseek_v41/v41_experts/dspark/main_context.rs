@@ -101,7 +101,7 @@ impl<'weights, 'library> DsparkMainContext<'weights, 'library> {
         }
         Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
             + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240)
             + kv_bytes)
     }
 
@@ -180,7 +180,7 @@ impl DsparkMainContext<'_, '_> {
         );
         Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
             + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240)
             + 3 * DsparkProjection::external_input_bytes(library, ProjectionKind::Kv(0), capacity)?)
     }
     pub fn device_bytes(library: &NativeLibrary, capacity: u32) -> Result<usize> {

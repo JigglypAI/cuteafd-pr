@@ -198,6 +198,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Fault-injection knob: force exact 2 MiB-multiple allocations to return a non-64 KiB-aligned
+    /// pointer (`ptr % 65_536 == 256`) so zero-pad fail-closed checks can be tested deterministically.
+    pub fn force_unaligned_2m(&self, library: &NativeLibrary, enabled: bool) -> Result<()> {
+        // SAFETY: the private fixture export toggles one static fault-injection flag.
+        unsafe { library.lib.get::<unsafe extern "C" fn(i32)>(b"fixture_force_unaligned_2m")?(i32::from(enabled)); }
+        Ok(())
+    }
+
     /// The fake media tower: every free fails, or scratch allocation fails after weights.
     pub fn media_configure(&self, library: &NativeLibrary, free_fails: bool, fail_after_weights: bool) -> Result<()> {
         // SAFETY: the private fixture export updates only its media controls.

@@ -1558,9 +1558,11 @@ mod storage_bytes_tests {
     #[test]
     fn router_storage_bytes_equal_planned_allocations() -> Result<()> {
         for unit in [4096, 2752, 2048] {
-            assert_eq!(BackboneRouterStorage::storage_bytes(8192, unit)?,
-                BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>()
-                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD);
+            let logical = BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>();
+            assert_eq!(
+                BackboneRouterStorage::storage_bytes(8192, unit)?,
+                cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical)?
+            );
         }
         Ok(())
     }

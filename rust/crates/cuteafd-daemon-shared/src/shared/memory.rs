@@ -159,10 +159,12 @@ impl<'a> DeviceAllocation<'a> {
         Ok(Self { library, buffer: library.alloc_device_buffer(bytes, tag)?, backing: None, aligned_raw: None })
     }
 
-    /// 64 KiB-aligned device allocation on the current device holding `tag` (#898 / #28352):
-    /// over-allocates by `DEVICE_ALIGN_64K_PAD` (65_536 B) and exposes the 64 KiB-aligned
-    /// interior `[ptr, ptr + logical_bytes)` in `self.buffer` while charging and freeing the
-    /// exact raw allocation in `memory_ledger` (`other_bytes == 0`).
+    /// 64 KiB-aligned device allocation on the current device holding `tag` (#898 / #28352, #29156):
+    /// allocates `aligned_64k_raw_bytes(logical_bytes)` (`+0` for non-zero exact 2 MiB multiples,
+    /// `+65_536 B` otherwise) and exposes the 64 KiB-aligned interior `[ptr, ptr + logical_bytes)`
+    /// in `self.buffer` while charging and freeing the exact raw allocation in `memory_ledger`
+    /// (`other_bytes == 0`). Zero-pad 2 MiB-multiple allocations fail closed and free the raw
+    /// backing if the driver ever returns a pointer with `raw.ptr % 65_536 != 0`.
     #[track_caller]
     pub fn aligned_64k(library: &'a NativeLibrary, logical_bytes: usize, tag: Tag) -> Result<Self> {
         let raw_bytes = cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical_bytes)?;

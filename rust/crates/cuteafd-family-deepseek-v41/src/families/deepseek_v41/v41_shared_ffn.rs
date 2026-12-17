@@ -62,7 +62,8 @@ impl<'library> SharedFfnStorage<'library> {
         Ok(Self::allocation_sizes(
             library.v41_fp8_matrix_plan_info(unit, 5120, 2304)?.scratch_bytes as usize,
             library.v41_fp8_matrix_plan_info(unit, 2304, 5120)?.scratch_bytes as usize, unit)
-            .into_iter().sum::<usize>() + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            .into_iter().sum::<usize>()
+            + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 4608))
     }
     pub fn trellis_storage_bytes(
         library: &NativeLibrary,
@@ -74,7 +75,8 @@ impl<'library> SharedFfnStorage<'library> {
         let device = Device { library, id: weights[0].payload.buffer.device_id };
         let up = v41_trellis_core::scratch_bytes_for_weights(device, programs, weights[0], unit as usize, TrellisDType::Bf16)?;
         let down = v41_trellis_core::scratch_bytes_for_weights(device, programs, weights[2], unit as usize, TrellisDType::Bf16)?;
-        Ok(up + down + unit as usize * 4608 * 3 + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+        Ok(up + down + unit as usize * 4608 * 3
+            + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 4608))
     }
     pub fn new(library: &'library NativeLibrary, unit: u32) -> Result<Rc<Self>> {
         Self::storage_bytes(library, unit)?;

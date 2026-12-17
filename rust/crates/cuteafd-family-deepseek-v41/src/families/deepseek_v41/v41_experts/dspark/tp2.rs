@@ -89,7 +89,8 @@ impl<'w,'a> RoutedWave<'w,'a> {
     }
     /// BF16 rows, routes and the shared expert's rows on the drafter's card.
     fn root_bytes(capacity:u32)->usize {
-        capacity as usize * (10240 * 2 + 12 * 2) + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+        capacity as usize * (10240 * 2 + 12 * 2)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240)
     }
     /// `[peer, drafter]` bytes of one stage's EXL3 wave; a single card has no peer.
     pub fn exl3_device_bytes(package:&Path,capacity:u32,cards:usize)->Result<[usize;2]> {
@@ -161,15 +162,16 @@ mod exl3_tests {
         write_package(&packages[0], [3, 4], 128, 3, 2304)?;
         write_package(&packages[1], [3, 4], 128, 3, 1152)?;
         for capacity in [1u32, 80, 128, 448] {
-            let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
             let rows = capacity as usize;
-            let root_rows = rows * (2 * 10240 + 2 * 12) + pad;
+            let root_pad = cuteafd_core::aligned_device::aligned_64k_pad(rows * 10240);
+            let wire_pad = cuteafd_core::aligned_device::aligned_64k_pad(rows * 5280);
+            let root_rows = rows * (2 * 10240 + 2 * 12) + root_pad;
             let whole = Exl3Experts::workspace(&packages[0], capacity)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[0], capacity, 1)?,
-                [0, whole + rows * (5280 + 10240) + pad + root_rows]);
+                [0, whole + rows * (5280 + 10240) + wire_pad + root_rows]);
             let half = Exl3Experts::workspace(&packages[1], capacity)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?,
-                [half + rows * (5280 + 24) + pad, half + rows * (5280 + 20480 + 10240 + 10240) + pad + root_rows]);
+                [half + rows * (5280 + 24) + wire_pad, half + rows * (5280 + 20480 + 10240 + 10240) + wire_pad + root_rows]);
             // The shared price is what the shared owners allocate.
             let [peer, home] = pair::Pair::exl3_device_bytes(half, capacity, LAYOUT)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?, [peer, home + RoutedWave::root_bytes(capacity)]);

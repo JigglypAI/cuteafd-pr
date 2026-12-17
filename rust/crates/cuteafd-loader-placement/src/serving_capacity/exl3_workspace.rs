@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Alignment policy for retained EXL3 expert workspace buffers (#898 / #28352).
 ///
-/// `Align64K` over-allocates each SM120 GEMM/activation buffer by `DEVICE_ALIGN_64K_PAD`
-/// (65_536 B) so the exposed device pointer satisfies `ptr % 65_536 == 0` while keeping
-/// every allocated byte accounted once in `memory_ledger`. `Standard` preserves raw 256-byte
-/// `cudaMalloc` sizing for non-V4.1 families and Spark SM121 workers.
+/// `Align64K` sizes each SM120 GEMM/activation buffer via `aligned_64k_raw_bytes_u64`
+/// (`+0` for non-zero exact 2 MiB multiples, `+65_536 B` otherwise) so the exposed device
+/// pointer satisfies `ptr % 65_536 == 0` while keeping every allocated byte accounted once
+/// in `memory_ledger`. `Standard` preserves raw 256-byte `cudaMalloc` sizing for non-V4.1
+/// families and Spark SM121 workers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Exl3WorkspaceAlign {
     #[default]
@@ -606,7 +607,7 @@ mod tests {
 
     #[test]
     fn align_64k_adds_exact_pad_only_to_v41_activation_and_workspace_owners() {
-        use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        use cuteafd_core::aligned_device::{aligned_64k_pad_u64, DEVICE_ALIGN_64K_PAD_U64};
         let manifest = |rows: u64| json!({
             "capacity": rows, "hidden": 5120, "trellis_lut": {"bytes": 32},
             "buffers": {
@@ -622,7 +623,7 @@ mod tests {
         let aligned_layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap();
         // 3 aligned shared owners (rotation_gate, fc1_scratch, fc2_scratch)
         // + 2 capacities * (workspace + wire) = 3 + 4 = 7 aligned owners;
-        // packed_route_indices and trellis_lut stay unpadded.
+        // none are exact 2 MiB multiples at rows=64; packed_route_indices and trellis_lut stay unpadded.
         assert_eq!(
             aligned_layout.bytes().unwrap() - std_layout.bytes().unwrap(),
             7 * DEVICE_ALIGN_64K_PAD_U64
@@ -630,6 +631,20 @@ mod tests {
         assert_eq!(
             exl3_workspace_bytes_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap(),
             aligned_layout.bytes().unwrap()
+        );
+        // At rows=512: fc1_scratch = 2 MiB (exact 2 MiB -> +0 pad), while rotation_gate (5 MiB)
+        // and fc2_scratch (1 MiB) and wire (5 MiB) keep +64 KiB pad.
+        let manifests_2m = [manifest(1), manifest(512)];
+        let std_2m = Exl3WorkspaceLayout::from_manifests_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard).unwrap();
+        let aligned_2m = Exl3WorkspaceLayout::from_manifests_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap();
+        assert_eq!(aligned_64k_pad_u64(512 * 4096), 0);
+        assert_eq!(
+            aligned_2m.bytes().unwrap() - std_2m.bytes().unwrap(),
+            6 * DEVICE_ALIGN_64K_PAD_U64
+        );
+        assert_eq!(
+            exl3_workspace_bytes_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap(),
+            aligned_2m.bytes().unwrap()
         );
         assert_eq!(Exl3WorkspaceAlign::for_rtx_geometry(cuteafd_core::ExpertGeometry::DEEPSEEK_V41), Exl3WorkspaceAlign::Align64K);
         assert_eq!(Exl3WorkspaceAlign::for_rtx_geometry(cuteafd_core::ExpertGeometry::GLM5), Exl3WorkspaceAlign::Standard);

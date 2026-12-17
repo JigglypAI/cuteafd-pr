@@ -106,8 +106,8 @@ impl<'a> PeerInputs<'a> {
     fn allocation_sizes(rows: u32) -> [usize; 4] {
         let [values, wire, ids, routing] = Self::logical_sizes(rows);
         [
-            values + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
-            wire + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+            cuteafd_core::aligned_device::aligned_64k_backing_bytes(values),
+            cuteafd_core::aligned_device::aligned_64k_backing_bytes(wire),
             ids,
             routing,
         ]
@@ -177,7 +177,7 @@ impl<'a> Storage<'a> {
         // Both up projections run the w1 program; gate, up and product are 1152 wide, and the sums leave in BF16.
         Ok(scratch(up)? + scratch(down)?
             + unit as usize * (3 * 2304 + 2 * 10240) + rows as usize * 10240
-            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+            + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 2304))
     }
     fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
         policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {
@@ -1150,7 +1150,12 @@ mod shared_storage_tests {
     }
     #[test]
     fn peer_input_storage_bytes_equal_planned_allocations() {
-        assert_eq!(PeerInputs::allocation_sizes(8192).into_iter().sum::<usize>(),
-            8192 * 15568 + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD);
+        // 8192 * 10240 = 80 MiB (exact 2 MiB multiple -> +0 pad); 8192 * 5280 keeps +64 KiB pad.
+        assert_eq!(
+            PeerInputs::allocation_sizes(8192).into_iter().sum::<usize>(),
+            8192 * 15568
+                + cuteafd_core::aligned_device::aligned_64k_pad(8192 * 10240)
+                + cuteafd_core::aligned_device::aligned_64k_pad(8192 * 5280)
+        );
     }
 }

@@ -603,7 +603,7 @@ mod retained_tests {
     #[test]
     fn packed_aligned_64k_projection_places_rotated_at_64k_boundary_and_charges_exact_backing() -> Result<()> {
         use crate::shared::memory::receipts::Inventory;
-        use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_64K};
         use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
@@ -619,7 +619,7 @@ mod retained_tests {
             assert_eq!(owner.buffer.bytes, layout.packed_rotated_first_bytes()?);
             assert_eq!(owner.buffer.bytes + ROTATED_ALIGN, layout.packed_bytes()?);
             assert_eq!(owner.raw_buffer().bytes, layout.packed_aligned_64k_bytes()?);
-            assert_eq!(owner.raw_buffer().bytes, owner.buffer.bytes + DEVICE_ALIGN_64K_PAD);
+            assert_eq!(owner.raw_buffer().bytes, aligned_64k_raw_bytes(owner.buffer.bytes)?);
             assert_eq!(scratch.buffers["rotated"].ptr as usize, owner.buffer.ptr as usize);
             assert_eq!(scratch.buffers["rotated"].ptr as usize % DEVICE_ALIGN_64K, 0);
 

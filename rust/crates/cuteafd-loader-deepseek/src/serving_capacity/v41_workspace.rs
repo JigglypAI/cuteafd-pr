@@ -93,7 +93,7 @@ pub fn projection(rows: usize, k: usize, n: usize, scratch: usize, owned_input: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+    use cuteafd_core::aligned_device::aligned_64k_raw_bytes;
 
     #[test]
     fn census9_components_match_payloads_and_independent_backing_tails() -> Result<()> {
@@ -166,7 +166,7 @@ mod tests {
                 assert!(planes.iter().all(|view| view.offset() % 256 == 0 && view.bytes() > 0));
                 assert!(planes.windows(2).all(|pair| pair[0].offset() + pair[0].bytes() <= pair[1].offset()));
                 assert_eq!(planes.last().unwrap().offset() + planes.last().unwrap().bytes(), layout.view_bytes());
-                assert_eq!(layout.bytes(), layout.view_bytes() + DEVICE_ALIGN_64K_PAD);
+                assert_eq!(layout.bytes(), aligned_64k_raw_bytes(layout.view_bytes())?);
             }
         }
         Ok(())

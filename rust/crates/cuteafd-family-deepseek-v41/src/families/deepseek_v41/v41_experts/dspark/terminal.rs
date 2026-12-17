@@ -129,7 +129,7 @@ impl DsparkTerminal<'_, '_> {
         );
         Ok(
             capacity * (width * 129280 * 4 * 2 + (width + 2) * 4 + 16 + width * 10240 + width * (40960 + 16))
-                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+                + cuteafd_core::aligned_device::aligned_64k_pad(capacity * width * 10240)
                 + V41VocabularyProjection::WORKSPACE_BYTES,
         )
     }
