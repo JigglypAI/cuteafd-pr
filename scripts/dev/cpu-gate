@@ -301,6 +301,7 @@ INSTALLED_PLANNERS = (
     'installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports',
 )
 MERGE_INSTALLED_PLANNERS = (
+    'openai::chat::mistral::oracle::vendor_tekken_v15',
     'installed_mimo_min_onboarding_is_eligible',
     'installed_launcher_and_direct_config_resolver_parity',
     'families::glm5::weights::inventory_tests::ml4_non_native_index_query_is_refused_before_upload',
