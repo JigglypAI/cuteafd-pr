@@ -894,6 +894,8 @@ def _export_exl3(extra, output, compute=None):
     else:
         profiles = (package.build_profiles(role, geometry) if "--source-package-layouts" in extra
                     else package.profiles_for_role(role, geometry))
+    schedule_params = inspect.signature(package.default_decode_schedule).parameters
+    schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
             cooperative_only = cooperative_cell(width, rows)
@@ -966,7 +968,8 @@ def _export_exl3(extra, output, compute=None):
                         geometry, role, codebook, bits, compact, rows, compute)):
                 options["mul1_routed_decode"] = True
             default_options = dict(options)
-            if (schedule := package.default_decode_schedule(geometry, role, profile, rows, list(bits))) is not None:
+            if (schedule := package.default_decode_schedule(
+                    geometry, role, profile, rows, list(bits), **schedule_kwargs)) is not None:
                 default_options["decode_schedule"] = schedule
             recorded_construction(export, output / profile / f"m{rows}", width, experts, rows, bits, "auto", topk, dtype, **default_options)
             if not compact and codebook != "fitq":

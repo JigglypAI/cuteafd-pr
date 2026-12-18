@@ -148,7 +148,8 @@ class PackageProfileTests(unittest.TestCase):
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
-                      mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False):
+                      mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
+                      ml4_compact_pin=True):
         args = argparse.Namespace(
             hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
@@ -160,6 +161,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned = ModuleType('_pinned_sparkinfer')
         pinned.REVISION = 'fixture-revision'
         caps = ModuleType('_sparkinfer_capabilities')
+        caps.supports_ml4_compact_sm121 = Mock(return_value=ml4_compact_pin)
         caps.require_routed_mul1 = Mock()
         caps.require_routed_mul1_k2p5 = Mock(side_effect=None if mul1_k2p5_pin else ValueError(
             'EXL3 routed-expert MUL1 K=2.5 (tiers 25/3) requires a newer SparkInfer pin '
@@ -963,6 +965,23 @@ class PackageProfileTests(unittest.TestCase):
             self.assertIsNone(package.default_decode_schedule(geometry, 'coordinator', profile, 1,
                                                               list(bits)))
             self.assertIsNone(package.spark_decode_cell(geometry, 'spark', profile, 1, [4, 4]))
+
+    def test_ml4_compact_tp5_decode_requires_sm121_and_synchronized_pin(self):
+        for loopback, supported in ((False, True), (False, False), (True, True)):
+            with self.subTest(loopback=loopback, supported=supported), tempfile.TemporaryDirectory() as temporary:
+                output, manifest, calls, capacities = self.build_fixture(
+                    Path(temporary), 'spark', (4, 5), geometry='ml4', capacities=(1, 80, 128, 256),
+                    compact=True, profiles=('tp5-width1280',), loopback=loopback, ml4_compact_pin=supported)
+                compact = {c.args[3]: c.kwargs for c in calls if c.kwargs.get('compact_weights')}
+                self.assertTrue(set(capacities) <= compact.keys())
+                for capacity, options in compact.items():
+                    if supported and not loopback and capacity in (1, 80):
+                        self.assertEqual(options['blocks_per_sm'], 2)
+                        self.assertEqual(options['decode_schedule'], package.PURE_EVICT_FIRST)
+                    else:
+                        self.assertNotIn('blocks_per_sm', options)
+                        self.assertNotIn('decode_schedule', options)
+                self.assertEqual(package.verify(output, 'fixture-revision'), manifest)
 
     def test_spark_decode_cells_export_and_reverify(self):
         for geometry, bits, profile, compact in (('ml4', (4, 5), 'tp6-width1024', False),

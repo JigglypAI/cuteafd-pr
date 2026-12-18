@@ -45,6 +45,12 @@ def _export_cache_paused():
     return recorder.paused()
 
 
+def supports_ml4_compact_sm121(source: Path | None = None) -> bool:
+    """Only synchronized ML4 compact decode pins advertise this policy."""
+    mixed = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
+    return mixed.is_file() and "ML4_COMPACT_SM121 = True" in mixed.read_text(encoding="utf-8").splitlines()
+
+
 def supports_routed_mul1(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports routed-expert MUL1 kernels."""
     resolved = _default_source(source)

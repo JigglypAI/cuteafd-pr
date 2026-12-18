@@ -723,8 +723,18 @@ def test_mul1_k2p5_probe_needs_the_registered_k2p5_constant(tmp_path, monkeypatc
                 caps.require_routed_mul1_k2p5()
 
 
-def test_ml4_compact_tp5_candidate_is_sm121_decode_only():
+def test_ml4_compact_tp5_candidate_is_sm121_decode_only(tmp_path, monkeypatch):
     tool = load_tool()
+    caps = tool._sparkinfer_capabilities_module()
+    monkeypatch.setattr(caps._pinned(), 'SOURCE', tmp_path)
+    mixed = tmp_path / 'b12x/moe/_shared/kernels/w4a16/mixed_trellis.py'
+    mixed.parent.mkdir(parents=True)
+    assert not caps.supports_ml4_compact_sm121()
+    for text in ('profile_id="ml4_compact_sm121"', '# ML4_COMPACT_SM121 = True', 'ML4_COMPACT_SM121 = False'):
+        mixed.write_text(text)
+        assert not caps.supports_ml4_compact_sm121()
+    mixed.write_text('ML4_COMPACT_SM121 = True\n')
+    assert caps.supports_ml4_compact_sm121()
     profiles = tool.profiles_for_role('spark', 'ml4')
     profile, = [p for p in tool.compact_profiles('ml4', profiles) if p[0].startswith('tp5-')]
     assert profile == ('tp5-compact-width1280', 1280, 128, 4, 'bf16',
@@ -743,6 +753,7 @@ def test_ml4_compact_tp5_candidate_is_sm121_decode_only():
         ('spark', 'tp5-width1280', 80, [4, 5]),
         ('spark', 'tp7-compact-width896', 80, [4, 5]),
         ('spark', profile[0], 80, [4, 6]),
+        ('spark', profile[0], 80, [3, 5]),
         *(('spark', profile[0], cap, [4, 5]) for cap in (16, 128, 256, 1024, 2752)),
     ]:
         args = ('ml4', role, name, capacity, bits)

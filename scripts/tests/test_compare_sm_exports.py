@@ -2545,6 +2545,20 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     return recorded
 
 
+@pytest.mark.parametrize("compute,codebook", [((12, 0), "mcg"), ((12, 1), "mul1"), ((12, 1), "mcg")])
+def test_ml4_compact_schedule_uses_comparison_target(monkeypatch, tmp_path, compute, codebook):
+    package = compare_sm.load_file("test_ml4_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+    monkeypatch.setattr(package, "_sparkinfer_capabilities_module",
+                        lambda: SimpleNamespace(supports_ml4_compact_sm121=lambda: True))
+    extra = ["--geometry", "ml4", "--capacities", "1,80", "--bits", "4,5",
+             "--compact-companions", "--codebook", codebook]
+    exports = _recorded_exl3(monkeypatch, package, extra, tmp_path, compute)
+    tp5 = [json.loads(record)[-1] for name, record in exports if name.startswith("tp5-compact-width1280/m")]
+    assert len(tp5) == 2
+    expected = package.PURE_EVICT_FIRST if compute == (12, 1) and codebook == "mcg" else None
+    assert all(options.get("decode_schedule") == expected for options in tp5)
+
+
 def _shipped_exl3(monkeypatch, package, extra, output):
     """The construction of every variant package_exl3_aot.py compiles for `extra`."""
     class Captured(Exception):

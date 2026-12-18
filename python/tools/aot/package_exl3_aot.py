@@ -1346,6 +1346,9 @@ def spark_decode_cell(geometry: str, role: str, profile: str, capacity: int,
     if (geometry, profile, tuple(bits)) == ('ml4', 'tp5-compact-width1280', (4, 5)):
         if capacity not in (1, 80) or codebook != 'mcg' or compute != (12, 1):
             return None
+        # Earlier pins silently accept two blocks on the cooperative kernel.
+        if not _sparkinfer_capabilities_module().supports_ml4_compact_sm121():
+            return None
         profile = 'tp6-width1024'
     return SPARK_DECODE_CELLS.get((geometry, profile, tuple(bits)))
 
