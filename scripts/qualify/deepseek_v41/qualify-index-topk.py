@@ -88,6 +88,35 @@ def main():
                             'all_invalid_empty':True,'guards':True,'scratch_bytes':scratch.numel()*8})
             print(f'PASS queries={queries} candidates={count}',flush=True)
             del graph,scores,positions,carry,scratch,out
+        # Every possible short prefix, including a zero-length first step-2
+        # row. Replay with changed lengths to catch stale captures and tails.
+        causal=lib.cuteafd_v41_index_causal512
+        causal.argtypes=[C.c_void_p]*3+[C.c_int32,C.c_void_p]
+        causal.restype=C.c_int32
+        lengths=torch.arange(513,device='cuda',dtype=torch.int64)
+        selected=torch.empty(513,512,device='cuda',dtype=torch.int32)
+        blocks=torch.empty(513,2048,device='cuda',dtype=torch.int32)
+        def short(block_ptr):
+            assert causal(lengths.data_ptr(),selected.data_ptr(),block_ptr,513,stream.cuda_stream)==0
+        for with_blocks in (False,True):
+            block_ptr=blocks.data_ptr() if with_blocks else None
+            short(block_ptr)
+            graph=torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph,stream=stream):short(block_ptr)
+            for _ in range(2):
+                lengths.copy_(lengths.flip(0))
+                selected.fill_(-9)
+                blocks.fill_(-9)
+                graph.replay()
+                for buf,step in ((selected,1),(blocks,8)):
+                    if step==8 and not with_blocks:
+                        assert (buf==-9).all().item()
+                        continue
+                    ids=torch.arange(buf.shape[1],device='cuda',dtype=torch.int32)
+                    assert torch.equal(buf,torch.where(ids*step<lengths[:,None],ids,-1))
+            del graph
+        results.append({'queries':513,'causal_prefixes_0_to_512':True,
+                        'changed_lengths_graph_exact':True,'optional_blocks_exact':True})
         # Entire official maximum history, streamed through 64 bounded tiles.
         count=1048576;tile=16384
         scores=(torch.randperm(count,device='cuda').float()//64-count//128)[None]

@@ -3,6 +3,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Complete dense causal searches with finite scores and lengths [queries] in
+// 0..=512. Write ascending I32 IDs [queries,512] and optionally block IDs
+// [queries,2048], both padded with -1. All spans must be disjoint.
+int32_t cuteafd_v41_index_causal512(const uint64_t* lengths,int32_t* output,
+    int32_t* blocks,int32_t queries,void* stream);
 // Merge FP32 scores/U64 logical positions [queries,candidates] into an opaque
 // U64 carry [queries,512]; reset=1 starts a new search without reading old carry.
 // Positions must be unique across this tile AND all previously merged tiles.

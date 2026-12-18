@@ -12,6 +12,18 @@ bool disjoint(const void* a,uint64_t na,const void* b,uint64_t nb) {
   const auto x=reinterpret_cast<uintptr_t>(a),y=reinterpret_cast<uintptr_t>(b);
   return x+na<=y || y+nb<=x;
 }
+// A complete short search has no losers. Publish the same ascending IDs
+// as finish(), including the partial final block, directly from replay data.
+__global__ void causal_ids(const uint64_t* lengths,int32_t* output,int32_t* blocks) {
+  const int row=blockIdx.x;
+  const uint64_t length=lengths[row];
+  for(int i=threadIdx.x;i<512;i+=blockDim.x)
+    output[row*512+i]=uint64_t(i)<length?i:-1;
+  if(blocks) {
+    for(int i=threadIdx.x;i<2048;i+=blockDim.x)
+      blocks[row*2048+i]=uint64_t(i)*8<length?i:-1;
+  }
+}
 template<uint64_t Limit>
 __device__ uint64_t encode(float score,uint64_t pos) {
   if(pos>=Limit || isnan(score) || score==-CUDART_INF_F)return 0;
@@ -109,6 +121,18 @@ static int32_t select(const float* scores,const uint64_t* positions,
     auto* tmp=a;a=b;b=tmp;current=next;
   }
   finish<K,Limit><<<queries,256,0,cuda_stream>>>(a,carry,output,reset);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_v41_index_causal512(const uint64_t* lengths,int32_t* output,
+    int32_t* blocks,int32_t queries,void* stream) {
+  if(queries<1 || queries>4096)return cudaErrorInvalidValue;
+  const uint64_t q=queries;
+  if(!valid(lengths,q*8,8) || !valid(output,q*2048,4) ||
+      !disjoint(lengths,q*8,output,q*2048))return cudaErrorInvalidValue;
+  if(blocks && (!valid(blocks,q*8192,4) || !disjoint(lengths,q*8,blocks,q*8192) ||
+      !disjoint(output,q*2048,blocks,q*8192)))return cudaErrorInvalidValue;
+  causal_ids<<<queries,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(lengths,output,blocks);
   return cudaGetLastError();
 }
 

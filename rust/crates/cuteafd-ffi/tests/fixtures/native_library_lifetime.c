@@ -1790,6 +1790,7 @@ int cuteafd_v41_sparse_attention_split(void) { return 0; }
 int cuteafd_v41_index_scores_initialize(void) { return 0; }
 int cuteafd_v41_index_scores(void) { return 0; }
 int cuteafd_v41_index_scores_overlay(void) { return 0; }
+int cuteafd_v41_index_causal512(void) { return 0; }
 int cuteafd_v41_index_top512(void) { return 0; }
 int cuteafd_v41_index_top2048_blocks(void) { return 0; }
 int cuteafd_v41_kv_pack(void) { return 0; }

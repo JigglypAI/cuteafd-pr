@@ -63,6 +63,10 @@ impl<'a> AsyncAudit<'a> {
     }
 }
 
+fn causal_only(width: usize, tiles: usize, use_candidates: bool, audit: bool) -> bool {
+    width <= 512 && tiles == 1 && !use_candidates && !audit
+}
+
 fn tile_width(max_length: usize, bucket: usize) -> usize {
     max_length.max(1).div_ceil(bucket).saturating_mul(bucket).min(WIDTH)
 }
@@ -457,6 +461,15 @@ impl<'a> IndexSelectionWave<'a> {
         let source = query.layer == 20;
         let follower = use_candidates;
         let stream = self.storage.stream.raw;
+        // The bucket and tile count are part of the graph key. Read each
+        // row's live length on device, including zero-length step-2 prefixes.
+        // Both diagnostic modes still need the original score scratch.
+        if causal_only(width, tiles, follower, self.audit || self.async_audit.is_some()) {
+            // SAFETY: matching compressor proposals cover the full causal prefix.
+            // The retained ID windows and staged lengths are disjoint and ordered.
+            return unsafe { self.storage.top.causal(self.b(1), self.b(9),
+                source.then(|| self.b(12)), rows, stream) };
+        }
         let passes = if follower { 1 } else { tiles };
         for tile in 0..passes {
             unsafe {
@@ -1153,6 +1166,18 @@ mod graph_tests {
             assert_eq!(groups.iter().map(|g| (g.request, g.offset, g.rows)).collect::<Vec<_>>(),
                 vec![(0, 0, 8), (1, 8, 3), (2, 11, 5)]);
         }
+    }
+
+    #[test]
+    fn only_complete_short_searches_skip_scoring() {
+        for length in [0usize, 1, 7, 8, 9, 511, 512, 513, WIDTH, WIDTH + 1] {
+            let width = tile_width(length, DECODE_WIDTH_BUCKET);
+            let tiles = length.div_ceil(width).max(1);
+            assert_eq!(causal_only(width, tiles, false, false), length <= 512);
+            assert!(!causal_only(width, tiles, false, true));
+            assert!(!causal_only(width, tiles, true, false));
+        }
+        assert!(!causal_only(512, 2, false, false));
     }
 
     #[test]

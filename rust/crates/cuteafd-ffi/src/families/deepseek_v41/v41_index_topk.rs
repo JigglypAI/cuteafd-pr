@@ -16,6 +16,7 @@ type TopK = unsafe extern "C" fn(
 ) -> i32;
 pub struct V41IndexTopK<'a> {
     _library: &'a NativeLibrary,
+    causal: unsafe extern "C" fn(*const u64, *mut i32, *mut i32, i32, *mut c_void) -> i32,
     topk: TopK,
     blocks: TopK,
 }
@@ -23,12 +24,46 @@ impl NativeLibrary {
     pub fn v41_index_topk(&self) -> Result<V41IndexTopK<'_>> {
         Ok(V41IndexTopK {
             _library: self,
+            causal: unsafe { *self.lib.get(b"cuteafd_v41_index_causal512")? },
             topk: unsafe { *self.lib.get(b"cuteafd_v41_index_top512")? },
             blocks: unsafe { *self.lib.get(b"cuteafd_v41_index_top2048_blocks")? },
         })
     }
 }
 impl V41IndexTopK<'_> {
+    /// Publish all reachable row IDs and optionally their eight-row block IDs.
+    /// # Safety
+    /// Lengths must cover complete dense causal prefixes of at most 512 finite
+    /// scores. Keep disjoint buffers live on the stream device through completion.
+    pub unsafe fn causal(
+        &self,
+        lengths: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        blocks: Option<CuteafdDeviceBuffer>,
+        queries: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!((1..=4096).contains(&queries), "invalid causal index shape");
+        let valid = |b: CuteafdDeviceBuffer, stride| {
+            !b.ptr.is_null() && b.bytes >= queries * stride && b.device_id == lengths.device_id
+        };
+        ensure!(
+            valid(lengths, 8) && valid(output, 2048) && blocks.is_none_or(|b| valid(b, 8192)),
+            "invalid causal index buffers"
+        );
+        let status = unsafe {
+            (self.causal)(
+                lengths.ptr.cast(),
+                output.ptr.cast(),
+                blocks.map_or(std::ptr::null_mut(), |b| b.ptr.cast()),
+                queries as i32,
+                stream,
+            )
+        };
+        crate::cuda_status_to_result("native causal index selection", status)?;
+        Ok(())
+    }
+
     pub fn scratch_bytes(queries: usize, candidates: usize) -> Result<usize> {
         Self::scratch_for(queries, candidates, 512)
     }
