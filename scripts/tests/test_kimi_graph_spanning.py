@@ -6,6 +6,9 @@ ROOT = Path(__file__).resolve().parents[2]
 FAMILY = ROOT / "rust/crates/cuteafd-family-kimi-k3/src/families/kimi_k3"
 
 
+LATENT_MOE = ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/latent_moe.rs"
+
+
 def test_kimi_site_flags_match_checked_in_classification():
     classification = (FAMILY / "graph_spanning.rs").read_text()
     classes = dict(re.findall(r'\("([^"]+)", Scope::(Declared|Spanning),', classification))
@@ -31,7 +34,8 @@ def test_kimi_peer_publication_and_waits_stay_outside_local_steps():
     heads = layers.split('fn heads(&mut self, layer:', 1)[1].split('fn context(', 1)[0]
     assert heads.index('for rank in 0..2 { self.attention_rank') < heads.index('self.publish(') < heads.index('self.meet(')
     begin = layers.split('fn begin_ffn(&mut self, layer:', 1)[1].split('fn finish_ffn(', 1)[0]
-    assert begin.index('for local in self.local.iter_mut() { local.ffn') < begin.index('self.publish_ffn(')
+    assert begin.index('for local in binding.local.iter_mut() { local.ffn') < begin.index('binding.publish_ffn(')
+    assert begin.index('binding.local[1].ffn(') < begin.index('binding.local[0].ffn(') < begin.index('binding.publish_ffn(')
     spark = (FAMILY / "spark.rs").read_text()
     begin = spark.split('pub fn begin(', 1)[1].split('pub fn has_link(', 1)[0]
     assert 'exchange.send(' in begin
@@ -44,10 +48,23 @@ def test_kimi_peer_publication_and_waits_stay_outside_local_steps():
 
 def test_kimi_shared_ffn_launches_once_per_rank_after_spark_staging():
     layers = (FAMILY / "layers.rs").read_text()
+    latent = LATENT_MOE.read_text()
+    begin_latent = latent.split('pub fn begin_latent_routed<', 1)[1].split('pub fn abort_latent_routed<', 1)[0]
+    assert 'coord.dispatch_spark(' in begin_latent
+    assert '.ffn(' not in begin_latent
+    local_adapter = layers.split('impl crate::shared::latent_moe::LatentCoordinator for LocalLatent', 1)[1].split('struct Tp2Latent', 1)[0]
+    local_dispatch = local_adapter.split('fn dispatch_spark(', 1)[1].split('fn prepare_shared(', 1)[0]
+    assert 'self.binding.routed.begin(' in local_dispatch
+    tp2_adapter = layers.split('impl crate::shared::latent_moe::LatentCoordinator for Tp2Latent', 1)[1].split('fn transfer_plane(', 1)[0]
+    tp2_dispatch = tp2_adapter.split('fn dispatch_spark(', 1)[1].split('fn prepare_shared(', 1)[0]
+    assert 'self.binding.routed.begin(' in tp2_dispatch
+
     tp1 = layers.split('fn begin_local_ffn(', 1)[1].split('fn finish_local_ffn(', 1)[0]
     assert tp1.count('.ffn(') == 1
-    assert tp1.index('self.routed.begin(') < tp1.index('self.local[0].ffn(')
+    assert tp1.index('crate::shared::latent_moe::begin_latent_routed(') < tp1.index('binding.local[0].ffn(')
     tp2 = layers.split('fn begin_ffn(&mut self, layer:', 1)[1].split('fn finish_ffn(', 1)[0]
-    spark = tp2.split('let spark = self.routed.begin(', 1)[1]
-    assert spark.count('.ffn(') == 2
-    assert spark.index('self.local[1].ffn(') < spark.index('self.local[0].ffn(') < spark.index('self.publish_ffn(')
+    assert tp2.index('crate::shared::latent_moe::begin_latent_routed(') < tp2.index('if has_spark {')
+    spark_branch = tp2.split('if has_spark {', 1)[1].split('} else {', 1)[0]
+    assert spark_branch.count('.ffn(') == 2
+    assert spark_branch.index('binding.local[1].ffn(') < spark_branch.index('binding.local[0].ffn(')
+    assert tp2.index('binding.local[0].ffn(') < tp2.index('binding.publish_ffn(')
