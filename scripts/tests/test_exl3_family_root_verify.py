@@ -721,3 +721,30 @@ def test_mul1_k2p5_probe_needs_the_registered_k2p5_constant(tmp_path, monkeypatc
         if not registers:
             with pytest.raises(ValueError, match="requires a newer SparkInfer pin"):
                 caps.require_routed_mul1_k2p5()
+
+
+def test_ml4_compact_tp5_candidate_is_sm121_decode_only():
+    tool = load_tool()
+    profiles = tool.profiles_for_role('spark', 'ml4')
+    profile, = [p for p in tool.compact_profiles('ml4', profiles) if p[0].startswith('tp5-')]
+    assert profile == ('tp5-compact-width1280', 1280, 128, 4, 'bf16',
+                       [f'tp5-compact-rank{i}' for i in range(5)])
+    for capacity in (1, 80):
+        args = ('ml4', 'spark', profile[0], capacity, [4, 5])
+        assert tool.spark_decode_cell(*args) == {
+            'blocks_per_sm': 2, 'tile': (64, 128, 64, 128), 'decode_schedule': tool.PURE_EVICT_FIRST,
+        }
+        assert tool.default_decode_schedule(*args) == tool.PURE_EVICT_FIRST
+        for override in ({'compute': (12, 0)}, {'codebook': 'mul1'}, {'codebook': 'fitq'}):
+            assert tool.spark_decode_cell(*args, **override) is None
+            assert tool.default_decode_schedule(*args, **override) is None
+    for role, name, capacity, bits in [
+        ('coordinator', profile[0], 1, [4, 5]),
+        ('spark', 'tp5-width1280', 80, [4, 5]),
+        ('spark', 'tp7-compact-width896', 80, [4, 5]),
+        ('spark', profile[0], 80, [4, 6]),
+        *(('spark', profile[0], cap, [4, 5]) for cap in (16, 128, 256, 1024, 2752)),
+    ]:
+        args = ('ml4', role, name, capacity, bits)
+        assert tool.spark_decode_cell(*args) is None
+        assert tool.default_decode_schedule(*args) is None
