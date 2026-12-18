@@ -308,6 +308,11 @@ pub struct Resolved {
     pub growth_headroom: Option<u64>,
 }
 
+impl Resolved {
+    /// Whether this rank selected an explicit total, irrespective of the adaptive margin.
+    pub fn is_user_total(&self) -> bool { self.base_source == USER }
+}
+
 #[derive(Clone, Copy)]
 enum Value { Bytes(u64), Percent(u64) }
 impl Value {

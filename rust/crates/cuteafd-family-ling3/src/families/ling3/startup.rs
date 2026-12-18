@@ -174,6 +174,7 @@ fn settings(
     let pinned = args.engine.max_context.is_some_and(|tokens| tokens > 0);
     let (spark_ingress, _, _) = spark_format_contract(format);
     recipe::Settings {
+        target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         device_sampling: args.token_select == crate::shared::token_io::SelectPlacement::Device,
         context: p::Context::resolve(context, pinned.then_some(context)),
         pool: args.pool_tokens, target: None, slots: resolved.concurrency as u64, marks: prefix.marks,

@@ -214,7 +214,7 @@ fn tiny_layouts_fit_rankwise_and_stay_sizing_only() {
 
 fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record: cuteafd_core::MlaKvLayout) -> recipe::Settings {
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
-        device_sampling: true,
+        device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
         replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
@@ -230,6 +230,8 @@ fn census_requires_the_measured_layout() {
     s.mtp = false;
     let measured = |request: &recipe::Settings| recipe::measured_graph_layout(&cfg, 1, 4, true, request);
     assert!(measured(&s));
+    assert!(measured(&recipe::Settings { device_sampling: false, marks: 0, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { target_head: p::serving::BlasHead::Gemm, ..s.clone() }));
     assert!(measured(&recipe::Settings { graph_buckets: BucketsMode::Off, ..s.clone() }));
     for (ranks, sparks, k4) in [(2, 4, true), (1, 3, true), (1, 4, false)] {
         assert!(!recipe::measured_graph_layout(&cfg, ranks, sparks, k4, &s));
@@ -257,9 +259,18 @@ fn installed_k4_census_tracks_the_selected_onboard_count() {
     let mut s = settings(cfg, 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
     s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
     s.mtp = false;
+    // Also run in isolated processes with a 512 MiB total or 4 MiB extra/cap.
+    let total = std::env::var_os("CUTEAFD_GPU_GRAPH_RESERVE").is_some();
+    let extra = std::env::var_os("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA").is_some();
+    let cap = std::env::var_os("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA_CAP").is_some();
     for (pin, expected) in [(p::Pin::Auto, 0), (p::Pin::Exact(0), 0), (p::Pin::Exact(4), 4)] {
         s.onboard = pin;
-        let solved = recipe::solve(cfg, &inv, &s, budgets(1, 4, 110 * GIB)).unwrap();
+        let result = recipe::solve(cfg, &inv, &s, budgets(1, 4, 110 * GIB));
+        if expected == 0 && (extra || cap) {
+            assert!(result.unwrap_err().to_string().contains("not supported with working-set graph sizing"));
+            continue;
+        }
+        let solved = result.unwrap();
         let placed = recipe::execution(cfg, &inv, &s, &solved).unwrap();
         assert_eq!(placed.onboard_layers, expected);
         let policy = recipe::graph_policy(cfg, &inv, &s, 0, placed.onboard_layers).unwrap();
@@ -267,8 +278,10 @@ fn installed_k4_census_tracks_the_selected_onboard_count() {
         let charged = owners.next().unwrap();
         assert!(owners.next().is_none());
         assert_eq!(charged.bytes, policy.bytes);
-        assert_eq!(charged.assumed, expected > 0);
-        assert_eq!(policy.bytes, if expected == 0 { 542 << 20 } else { 1536 << 20 });
+        assert_eq!(charged.assumed, expected > 0 && !total);
+        assert_eq!(policy.is_user_total(), total);
+        let mib = if total { 512 } else if expected == 0 { 538 } else if extra { 1540 } else { 1536 };
+        assert_eq!(policy.bytes, mib << 20);
         assert_eq!(policy.growth_headroom, (expected == 0).then_some(40 << 20));
     }
 }
@@ -1212,7 +1225,7 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
     let inv = placement::inventory(&model, &input, 1, 2).unwrap();
     let settings = recipe::Settings {
         context: p::Context::pinned(4096), pool: Some(4096), target: None, slots: 4, marks: 8,
-        device_sampling: true,
+        device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
         record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),
         mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,

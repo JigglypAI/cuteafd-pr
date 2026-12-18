@@ -66,6 +66,7 @@ pub struct Settings {
     pub marks: u64,
     pub decode_rows: u64,
     pub device_sampling: bool,
+    pub target_head: p::serving::BlasHead,
     pub prefill: p::PrefillShape,
     pub record: cuteafd_core::MlaKvLayout,
     pub state: KdaState,
@@ -94,7 +95,9 @@ pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usiz
         BucketsMode::Auto => !BUCKETS_QUALIFIED,
         BucketsMode::Off => true,
     };
-    s.graphs && exact && gpus == 1 && sparks == 4 && k4
+    // The head program is captured. Token selection follows the head, and retained
+    // marks only size prefix storage. Neither enters execution::section_key.
+    s.graphs && exact && s.target_head.lt() && gpus == 1 && sparks == 4 && k4
         && !s.mtp && !s.vision && s.prefill.rows == 2752 && s.prefill.waves == 3
         && s.slots == 16 && s.decode_rows == 64 && s.context.maximum == 262_144
         && s.record == cuteafd_core::MlaKvLayout::Fp8 && s.state == KdaState::F32
@@ -108,27 +111,17 @@ pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usiz
 
 /// #767, SM120 K4 revision 42ac67f2, jobs #27431 and #27433. The 3,056 startup
 /// captures held 402 MiB from Ready through short and 32K C1 and C4/C16.
-/// Live decode grew by zero. The 100 MiB floor dominates 20% of W1.
-/// Seed the observed 40 MiB adaptive margin (already doubled and rounded).
-/// Per-key trace bytes are amortized shares and cannot price this margin.
+/// No decode step added captures. The 40 MiB adaptive margin already
+/// includes doubling the 20 MiB largest observed growth.
 pub fn graph_policy(cfg: &Ling3Config, inv: &Inventory, s: &Settings, gpu: usize, onboard: usize)
     -> Result<placement::graph_reserve::Resolved, placement::graph_reserve::Error> {
-    use placement::graph_reserve::{current_envelope_bytes, disabled};
+    use placement::graph_reserve::{current_envelope_bytes, current_working_set, disabled, WorkingSet};
 
     if !s.graphs { return Ok(disabled(gpu)); }
-    if onboard != 0 || !measured_graph_layout(cfg, inv.gpus, inv.sparks, inv.spark_k4, s) {
-        return current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[inv.gpus - 1]);
+    if onboard == 0 && measured_graph_layout(cfg, inv.gpus, inv.sparks, inv.spark_k4, s) {
+        return current_working_set(gpu, WorkingSet { w1: 402 << 20, step_growth: 0, capture_growth: 20 << 20 });
     }
-
-    const SOFT: u64 = (402 + 100) << 20;
-    const MARGIN: u64 = 40 << 20;
-    // Retain Ling's explicit total, extra and cap semantics.
-    let mut policy = current_envelope_bytes(gpu, SOFT + MARGIN)?;
-    if policy.base_source != "user override" {
-        policy.source = "Ling K4 C16 exact-row census (#767)";
-        policy.growth_headroom = Some(MARGIN);
-    }
-    Ok(policy)
+    current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[inv.gpus - 1])
 }
 
 fn invalid(what: impl Into<String>) -> Refusal { Refusal::InvalidFact(what.into()) }
@@ -339,9 +332,8 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             // Auto may fall back to RTX onboarding. Only the zero-layer choice has a census.
             let policy = |count| graph_policy(cfg, inv, s, gpu, count)
                 .map_err(|error| invalid(format!("ling3 graph reserve: {error}")));
-            let zero = policy(0)?;
             let mut charge = |graph: placement::graph_reserve::Resolved, activation| {
-                let assumed = graph.growth_headroom.is_none() && graph.base_source != "user override";
+                let assumed = graph.growth_headroom.is_none() && !graph.is_user_total();
                 let source = if assumed { GRAPH_SOURCE } else { graph.source };
                 let allowance = p::Allowance { location: Location::coordinator(gpu as u8), bytes: graph.bytes,
                     lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
@@ -349,12 +341,15 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 components.push(Component { activation, bytes: ByteCurve::fixed(graph.bytes, maximum),
                     kind: ComponentKind::Allowance(allowance) });
             };
-            if zero.growth_headroom.is_some() {
-                charge(zero, Activation::choice(onboard, 0));
-                let clauses = (1..counts.len()).map(|option| vec![p::Choice { variable: onboard, option }]).collect();
-                charge(policy(1)?, Activation { clauses });
-            } else {
-                charge(zero, Activation::always());
+            match s.onboard {
+                // Never resolve the working-set policy for a pinned nonzero count.
+                p::Pin::Exact(n) => charge(policy(n as usize)?, Activation::always()),
+                p::Pin::Auto if measured_graph_layout(cfg, gpus, inv.sparks, inv.spark_k4, s) => {
+                    charge(policy(0)?, Activation::choice(onboard, 0));
+                    let clauses = (1..counts.len()).map(|option| vec![p::Choice { variable: onboard, option }]).collect();
+                    charge(policy(1)?, Activation { clauses });
+                }
+                p::Pin::Auto => charge(policy(0)?, Activation::always()),
             }
         }
     }

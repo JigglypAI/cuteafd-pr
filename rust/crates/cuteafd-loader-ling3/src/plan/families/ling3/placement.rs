@@ -146,7 +146,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         cuteafd_core::SparkIngress::Bf16
     };
     let settings = recipe::Settings {
-        device_sampling: true,
+        device_sampling: true, target_head: opts.bf16_target_head,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: report.vision != cuteafd_loader_plan::plan::MediaMode::Off,
