@@ -24,8 +24,11 @@ Run [the gate recipes](../../scripts/bench/kits/gate/matrix-nemochonk.json)
 through [wip-cards](../wip-cards.md) with matched prompts on the same GPU.
 Inspect baseline `cache_exact` and `spec_lossless`, all ten
 `spec_lossless_set` cases, `structured` and `tool_eval`. Exercise C64 with
-`cuteafd bench --panels context_load --context-lengths 256 --context-levels 64`
-on the max server. Check Responses and Messages separately on the gateway.
+`cuteafd bench --panels concurrency` on the max server and check the C64
+point for request errors. The `context_load` prewarm ends in an assistant
+message, which Tekken v15 rejects. Check Responses and Messages separately
+on the gateway. Request adaptive thinking on Messages because this model
+always reasons.
 
 Run [qualify-prefix-cache.py](../../scripts/qualify/qualify-prefix-cache.py)
 in `reference` mode with `PREFIX_CACHE_ENTRIES=0`, then `check` with the same

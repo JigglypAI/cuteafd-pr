@@ -2645,7 +2645,9 @@ def test_nemochonk_qualification_cards():
     for entry, name in zip(entries, names):
         assert entry['family'] == 'nemochonk'
         assert Path(entry['config']) == ROOT / 'examples/configs' / f'{name}.config'
-        assert entry['profile'] == 'panels:baseline,spec_lossless_set,structured,tool_eval'
+        panels = set(entry['profile'].removeprefix('panels:').split(','))
+        assert {'baseline', 'spec_lossless_set', 'structured', 'tool_eval'} <= panels
+        assert ('concurrency' in panels) == name.endswith('-max')
         assert cards.card_layout(entry, {}) == ([1], [])
     for key, default, alternative in [('GQA_KV_CACHE', 'fp8', 'bf16'), ('DRAFT_KV_CACHE', 'bf16', 'fp8')]:
         assert not cards.opt_in_kv_format('nemochonk', key, default, 'mtp')

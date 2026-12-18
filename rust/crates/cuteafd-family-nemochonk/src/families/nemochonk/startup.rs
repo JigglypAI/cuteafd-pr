@@ -736,8 +736,13 @@ pub(super) fn with_runtime<T>(
         shape.check_rank(&gdp_layout, dsa_layout)?;
     }
 
+    if drafting {
+        use crate::shared::draft::report::{self, Kind, Placement};
+        let lead = solved.decisions.draft_home.context("NemoChonk MTP has no admitted home")?;
+        report::publish(report::admitted(Kind::Mtp, Placement::Whole, lead, &physical, &solved)?);
+    }
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
-        .value("core-view", resolved.core_mode.label())
+        .value("core-view", resolved.core_view.name())
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries)
         .publish();
