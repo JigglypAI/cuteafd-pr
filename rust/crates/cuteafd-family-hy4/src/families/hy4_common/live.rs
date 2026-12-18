@@ -9,7 +9,8 @@
 //! the native trellis / FP8 projections their #309 live routes and the router its
 //! `cuteafd_router_select_live` form, all at `B` rows with the wave's `DecodeStepHeader`
 //! (uploaded with the wave metadata on the rank stream before every replay) as
-//! `live_rows_ptr`. Local EXL3 experts, host joins (DSA top-k outside `DsaSpark`, TP2
+//! `live_rows_ptr`. Hy4-flash may include local EXL3 experts if every
+//! rank has a matching live program for the entire rung. Other local EXL3 experts, host joins (DSA top-k outside `DsaSpark`, TP2
 //! peer/context exchanges, Spark expert exchange), the head and DFly2 stay at the host
 //! live count outside the bucketed graphs: the shared
 //! [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] rule.

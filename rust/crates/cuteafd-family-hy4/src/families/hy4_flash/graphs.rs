@@ -50,8 +50,8 @@ pub enum Section {
     FfnFinish,
     /// Rank-0 final layer post-FFN combine + norm + iHC post + terminal `hc_head`.
     Tail,
-    /// A bucketed step's local EXL3 experts (+ narrow, expert usage), which have no live
-    /// kernel: keyed and captured at the exact live rows right after the bucketed section
+    /// Local EXL3 experts (+ narrow, expert usage) for a rung without full live coverage.
+    /// Keyed and captured at the exact live rows right after the bucketed section
     /// that routes them. Exact-row steps keep them fused in `SwaLocal` / `DsaLocalPost` /
     /// `FfnFrontend`.
     LocalExperts,
@@ -665,7 +665,8 @@ mod tests {
     /// Launches report a raw CUDA code through the shared conversion, whose text carries it.
     #[test]
     fn converted_cuda_codes_keep_their_capture_and_memory_meaning() {
-        for context in ["EXL3 core launch", "EXL3 sum launch", "EXL3 route launch"] {
+        for context in ["EXL3 core launch", "EXL3 sum launch", "EXL3 route launch",
+            "EXL3 live core launch", "EXL3 live sum launch", "EXL3 live route launch", "EXL3 live wire decoding"] {
             for code in 1..1000 {
                 let error = cuteafd_ffi::cuda_status_to_result(context, code).unwrap_err();
                 assert_eq!(is_capture_specific_recording_error(&error), (900..=908).contains(&code), "{error:#}");

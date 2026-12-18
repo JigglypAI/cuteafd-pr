@@ -51,7 +51,7 @@ const CENSUS: &[(Hy4GraphLayout, usize, WorkingSet)] = &[
 
 // Zero-waste bucketed decode graphs (#648, `--decode-graph-buckets`): the rank-local target
 // sections key the shared rung (1/4/8/16/32/48/64); Tail, DFly2 and the local EXL3 experts
-// (`LocalExperts`, one exact-row section per MoE layer: no live-row EXL3 kernel exists) keep
+// (`LocalExperts`, one exact-row section per MoE layer in this measurement) keep
 // exact rows. Census at db45b6fe29 (2026-12-12, same recipe and slot as an exact-row arm
 // measured beside it, which reproduced the table above: 784 and 976 / 948 MiB): W1 444 MiB on
 // `Exl3Min` and 444 / 416 MiB on `Exl3Max`, 0 evictions, pass 2 capture- and eager-free,

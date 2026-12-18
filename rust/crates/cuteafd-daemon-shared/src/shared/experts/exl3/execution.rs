@@ -333,6 +333,11 @@ struct Manifest {
     blocks_per_sm: usize,
     buffers: BTreeMap<String, Buffer>,
     objects: Vec<Object>,
+    tile: Option<Vec<usize>>,
+    route_blocks: Option<usize>,
+    decode_capacity: Option<bool>,
+    header_core: Option<Object>,
+    header_sum: Option<Object>,
     trellis_lut: Asset,
     route_preparation: Option<RouteManifest>,
     descriptor_rows: Option<usize>,
@@ -409,6 +414,25 @@ fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static s
 }
 
 impl Manifest {
+    // The m80 twins must consume the very same bindings as canonical
+    // decode. An older package, or any unmatched companion, stays exact.
+    fn hy4_m80_tables(&self) -> bool {
+        let same = |base: &Object, twin: &Option<Object>, name: &str| {
+            twin.as_ref().is_some_and(|t| t.label == name
+                && t.pointer_slots == base.pointer_slots && t.scalar_slots == base.scalar_slots)
+        };
+        self.compute == Some([12, 0]) && self.capacity == 80 && self.hidden == 1536
+            && matches!(self.intermediate, 768 | 1536) && self.experts == 512 && self.top_k == 16
+            && self.bits == [4, 5] && self.codebook.as_deref() == Some("mul1")
+            && self.decode_capacity == Some(true) && self.route_blocks == Some(704)
+            && self.tile.as_deref() == Some(&[64, 256, 64, 256]) && self.route_block == 8
+            && self.blocks_per_sm == 1 && self.swiglu_limit == Some(10.0)
+            && !self.direct && !self.row_addresses && self.output_dtype == "fp32"
+            && self.objects.len() == 2
+            && same(&self.objects[0], &self.header_core, "v41_exl3_headercore")
+            && same(&self.objects[1], &self.header_sum, "v41_exl3_headersum")
+    }
+
     /// The segment arena geometry, after requiring the recorded region list
     /// at the compiled maximum to equal the shared formula exactly (a drifted
     /// formula or export refuses to load).
@@ -2253,6 +2277,15 @@ impl<'a> Exl3Execution<'a> {
         self.fused_sum
     }
 
+    pub(crate) fn hy4_header_ready(&self) -> bool {
+        let owner = &self.modules.owner;
+        self.wire.is_some() && owner.wire.as_ref().is_some_and(|w| w.supports_hy4_live())
+            && owner.routes.as_ref().is_some_and(|r| owner.kernel.supports_header_core(r))
+            && owner.kernel.supports_header_sum() && owner.meta.hy4_m80_tables()
+            && self.layers.iter().all(|l| l.mix.is_none() && l.sum.is_some() && l.output_slot == Some(1)
+                && l.local_experts == 512 && l.svh.bytes >= 1024 * 1536 * 2)
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -2361,7 +2394,7 @@ impl<'a> Exl3Execution<'a> {
         output: CuteafdDeviceBuffer,
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_rows_into(layer, inputs, false, rows, stream, output) }
+        unsafe { self.launch_rows_into(layer, inputs, false, rows, stream, output, None) }
     }
 
     /// [`Self::launch_layer_into`] of rows that already carry the layer's input mix ([`Self::premix`]):
@@ -2372,7 +2405,7 @@ impl<'a> Exl3Execution<'a> {
     pub unsafe fn launch_mixed_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
         stream: *mut c_void, output: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_rows_into(layer, inputs, true, rows, stream, output) }
+        unsafe { self.launch_rows_into(layer, inputs, true, rows, stream, output, None) }
     }
 
     /// [`Self::launch_mixed_into`] the arena's token output.
@@ -2395,8 +2428,12 @@ impl<'a> Exl3Execution<'a> {
         Ok(self.wire.as_ref().map(WireBuffer::buffer).or(mixer.plane).map(|rows| super::Premix { mix, rows }))
     }
 
-    unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], mixed: bool, rows: usize,
-        stream: *mut c_void, output: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
+    /// # Safety
+    /// Same contract as launch_layer_into. For live dispatch, retain and publish
+    /// the rank header on the launch stream before every replay.
+    pub(crate) unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], mixed: bool, rows: usize,
+        stream: *mut c_void, output: CuteafdDeviceBuffer,
+        live: Option<(usize, cuteafd_ffi::DecodeStepHeaderDeviceRef)>) -> Result<CuteafdDeviceBuffer> {
         let mut inputs = inputs;
         let mut output = output;
         ensure!(!self.row_addresses, "EXL3 segment programs launch only merged waves");
@@ -2437,8 +2474,12 @@ impl<'a> Exl3Execution<'a> {
         } else {
             if let Some(decoded) = &self.wire {
                 let decoded_buf = decoded.buffer();
-                self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?
-                    .decode(inputs[0], decoded_buf, rows, stream)?;
+                let wire = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
+                if let Some((n, step)) = live {
+                    wire.decode_hy4_live(inputs[0], decoded_buf, n, rows, step, stream)?;
+                } else {
+                    wire.decode(inputs[0], decoded_buf, rows, stream)?;
+                }
                 inputs[0] = decoded_buf;
             }
             if let Some(mix) = binding.mix {
@@ -2453,7 +2494,9 @@ impl<'a> Exl3Execution<'a> {
             // Router views may expose only live IDs; metadata scratch retains
             // its compiled capacity while all input reads are live-row bounded.
             self.route_bytes[0] = inputs[1].bytes as u64;
-            routes.launch(&self.route_pointers, &self.route_bytes, rows as i32, stream)?;
+            if live.is_none() {
+                routes.launch(&self.route_pointers, &self.route_bytes, rows as i32, stream)?;
+            }
         }
         binding.core.bind(&inputs, rows);
         if let Some(slot) = binding.core_output_slot { binding.core.pointers[slot] = output.ptr; }
@@ -2474,11 +2517,29 @@ impl<'a> Exl3Execution<'a> {
         // Every resident peer waiter on this device must run on this producer
         // stream or behind its completion event; one independent spinner can
         // prevent the entire cooperative grid from becoming resident forever.
-        self.modules.owner.kernel
-            .launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
-        if let Some(sum) = sum {
-            self.modules.owner.kernel
-                .launch_sum(&sum.pointers, &sum.scalars, stream)?;
+        let owner = &self.modules.owner;
+        if let Some((n, step)) = live {
+            let routes = owner.routes.as_ref().context("missing Hy4 m80 routes")?;
+            let sum = sum.context("missing Hy4 m80 sum")?;
+            let views = std::array::from_fn(|i| CuteafdDeviceBuffer {
+                ptr: self.route_pointers[i], bytes: self.route_bytes[i] as usize,
+                device_id: self.device, flags: 0,
+            });
+            let epilogue = [binding.fc2, output, inputs[2], inputs[1], binding.expert_map, binding.svh];
+            ensure!(sum.pointers == epilogue.map(|b| b.ptr) && sum.scalars == [1024, 512, rows as i32],
+                "Hy4 live sum differs from bound exact operands");
+            // SAFETY: paired launch uses the canonical layer's retained weights,
+            // workspace, rank stream and bound operands. No separate route launch.
+            unsafe {
+                owner.kernel.launch_header_core(routes, &views, &binding.core.pointers,
+                    &binding.core.scalars, step, n, stream)?;
+                owner.kernel.launch_header_sum(&epilogue, step, n, rows, stream)?;
+            }
+        } else {
+            owner.kernel.launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
+            if let Some(sum) = sum {
+                owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
+            }
         }
         output.bytes = rows * self.hidden * self.output_element_bytes;
         Ok(output)
@@ -2632,6 +2693,45 @@ mod tests {
         assert!(target(Some(buffer(0x4000, 256)), 512, None).is_err() && target(Some(arena), 513, None).is_err()
             && target(Some(arena), 0, None).is_err()
             && target(Some(CuteafdDeviceBuffer { device_id: 1, ..arena }), 512, None).is_err());
+    }
+
+    #[test]
+    #[ignore = "pinned Hy4-Flash coordinator m80 AOT and stock placement inputs"]
+    fn installed_hy4_flash_m80_table_identity() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_TEST_HY4_M80")?);
+        let stock = PathBuf::from(std::env::var("CUTEAFD_PROGRAM_MANIFEST")?);
+        for tp in [1, 2] {
+            let stock_dir = stock.parent().unwrap().join("exl3/exl3-hy4f-k45-mul1")
+                .join(format!("rtx-tp{tp}/m80"));
+            let live_dir = root.join(format!("tp{tp}"));
+            let read = |dir: &Path| -> Result<Manifest> {
+                Ok(serde_json::from_slice(&std::fs::read(dir.join("v41_exl3.json"))?)?)
+            };
+            let base = read(&stock_dir)?;
+            let mut meta = read(&live_dir)?;
+            assert!(!base.hy4_m80_tables());
+            assert!(meta.hy4_m80_tables());
+            meta.validate_native_contract()?;
+            assert_eq!(meta.intermediate, 1536 / tp);
+            for (a, b) in meta.objects.iter().zip(&base.objects) {
+                assert_eq!(a.pointer_slots, b.pointer_slots);
+                assert_eq!(a.scalar_slots, b.scalar_slots);
+            }
+            let plan = |dir: &Path| Exl3Execution::plan(dir, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum);
+            assert_eq!(plan(&live_dir)?, plan(&stock_dir)?);
+            let core = meta.header_core.as_mut().unwrap();
+            core.pointer_slots.swap(18, 19);
+            assert!(!meta.hy4_m80_tables());
+            meta.header_core.as_mut().unwrap().pointer_slots.swap(18, 19);
+            meta.header_sum.as_mut().unwrap().scalar_slots.swap(0, 1);
+            assert!(!meta.hy4_m80_tables());
+            meta.header_sum.as_mut().unwrap().scalar_slots.swap(0, 1);
+            assert!(meta.hy4_m80_tables());
+            meta.tile = base.tile.map(|mut tile| { tile[0] /= 2; tile });
+            assert!(!meta.hy4_m80_tables());
+            println!("TP{tp} paired and exact m80 workspace bytes = {}", plan(&live_dir)?);
+        }
+        Ok(())
     }
 
     /// A GLM Flash TP2 FITQ merged-wave program (#659), as the CPU export of the

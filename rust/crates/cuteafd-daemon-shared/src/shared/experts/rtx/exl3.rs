@@ -1111,6 +1111,40 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
 }
 
 impl Exl3Tp2<'_> {
+    /// Consult the exact selector for each reachable width at graph setup.
+    pub fn hy4_header_available(&self, rows: usize) -> Result<bool> {
+        if self.geometry != ExpertGeometry::HY4_FLASH || self.selection != RtxSelectionPolicy::CanonicalDecode
+            || !(2..=80).contains(&rows) || rows > self.max_rows {
+            return Ok(false);
+        }
+        let selected = self.execution_index(rows)?;
+        Ok(self.executions.as_ref().context("uninitialized Hy4 rank")?[selected].hy4_header_ready())
+    }
+
+    /// # Safety
+    /// As for enqueue. The complete rung must have passed hy4_header_available
+    /// on this lane. Inputs cover the bucket. Retain the wave header through
+    /// all captured replays and publish on this stream before each execution.
+    pub unsafe fn enqueue_hy4_header(&mut self, layer: usize, rows: usize, bucket: usize,
+        step: cuteafd_ffi::DecodeStepHeaderDeviceRef, inputs: [CuteafdDeviceBuffer; 3],
+        stream: *mut c_void) -> Result<()> {
+        let result = (|| {
+            ensure!(self.geometry == ExpertGeometry::HY4_FLASH && (2..=bucket).contains(&rows)
+                && bucket <= 80 && bucket <= self.max_rows, "invalid Hy4 m80 header launch");
+            let selected = self.execution_index(rows)?;
+            let index = super::resident_index(&self.layers, layer)?;
+            let output = self.output.as_ref().context("missing Hy4 output")?.buffer;
+            let execution = &mut self.executions.as_mut().context("missing Hy4 execution")?[selected];
+            ensure!(execution.capacity() == 80, "noncanonical Hy4 m80 launch");
+            self.device.run(|| {
+                // SAFETY: caller owns the stream and every bucket-sized operand.
+                unsafe { execution.launch_rows_into(index, inputs, false, bucket, stream, output, Some((rows, step))) }
+            })
+        })();
+        // Reuse the exact path's completion marker, including partial errors.
+        self.completion.finish(result.map(|_| ()), stream, &mut || ())
+    }
+
     /// Enqueue native FP32 token sums into the admitted caller-owned region;
     /// the EXL3 epilogue writes it directly without a BF16 round trip.
     ///

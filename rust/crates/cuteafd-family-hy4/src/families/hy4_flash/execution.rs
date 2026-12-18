@@ -903,8 +903,7 @@ impl<'a> RankRuntime<'a> {
         self.device.run(|| self.live.with_header(header, work))
     }
 
-    /// A bucketed step's local EXL3 experts and their expert-usage tally, which have no live
-    /// kernel: one exact-row `LocalExperts` section at the live `rows`, enqueued right after
+    /// A rung without full live expert coverage keeps one exact-row `LocalExperts` section at the live `rows`, enqueued right after
     /// the bucketed section that routed them (the same stream order as the fused exact-row
     /// sections).
     #[allow(clippy::too_many_arguments)]
@@ -1701,6 +1700,28 @@ impl<'a> RankRuntime<'a> {
         }
     }
 
+    /// Called inside the already-open router section. Cache hits submit no
+    /// host expert work. Use the same retained header as the router.
+    fn fused_exl3(&self, layer: usize, gpus: usize, batch: &ActiveBatch, skip: bool) -> Result<()> {
+        if !batch.bucketed { return self.local_exl3(layer, gpus, batch.rows, skip); }
+        let header = self.live.step_header().context("missing Hy4 expert header")?;
+        let (rows, bucket, stream) = (batch.rows, batch.graph_rows, self.stream.raw);
+        let mut guard = self.onboarded_experts.borrow_mut();
+        let experts = guard.as_mut().context("missing Hy4 live expert lane")?;
+        let inputs = [self.shared.wire_in.buffer, self.shared.route_ids.buffer, self.shared.route_weights.buffer];
+        // SAFETY: the entire rung selected canonical m80 on every rank.
+        // The rank graph bank drains before scratch, modules and event drop.
+        unsafe {
+            experts.enqueue_hy4_header(layer, rows, bucket, header, inputs, stream)?;
+            if gpus == 1 {
+                self.narrow.as_ref().context("missing Hy4 live expert narrow")?.launch_live(
+                    experts.output(), self.shared.routed_latent.buffer.ptr, bucket, LATENT_H,
+                    header.live_rows_ptr(), stream)?;
+            }
+        }
+        Ok(())
+    }
+
     fn local_exl3(&self, layer: usize, gpus: usize, rows: usize, skip_routed_experts: bool) -> Result<()> {
         // SAFETY: all buffers live through stream drain.
         unsafe {
@@ -2203,6 +2224,7 @@ pub struct Hy4Engine<'a> {
     graph_state: DecodeGraphState,
     /// The bucketed decode width when `--decode-graph-buckets` resolved active, else `None`.
     live_width: Option<usize>,
+    live_experts: super::expert_routes::LiveExperts,
     /// Whether `configure_graphs` charged the bucketed census (#648).
     buckets_charged: bool,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
@@ -2614,6 +2636,7 @@ impl<'a> Hy4Engine<'a> {
             graphs_enabled: Cell::new(false),
             graph_state: DecodeGraphState::Off,
             live_width: None,
+            live_experts: Default::default(),
             buckets_charged: false,
             graph_cycles: RefCell::new(None),
             swa_pt_host,
@@ -2983,13 +3006,26 @@ impl<'a> Hy4Engine<'a> {
                     .collect()
             },
         )?;
+        self.live_experts = Default::default();
         if let Some(width) = width {
+            if mode == DecodeGraphBuckets::On {
+                self.live_experts = super::expert_routes::LiveExperts::plan(width, |rows| {
+                    for r in &self.ranks {
+                        let guard = r.onboarded_experts.borrow();
+                        let Some(experts) = guard.as_ref() else { return Ok(false); };
+                        if !experts.hy4_header_available(rows)? { return Ok(false); }
+                    }
+                    Ok(!self.ranks.is_empty())
+                })?;
+            }
             for r in &mut self.ranks {
                 let live = r.device.run(|| LivePrograms::load(programs, &live_section_programs(&r.programs)))?;
                 r.live = live;
                 r.narrow = Some(r.device.run(|| r.device.library.f32_bf16_narrow())?);
             }
-            tracing::info!(width, rungs = ?live::ladder(width), "Hy4-flash bucketed decode graphs active");
+            let expert_rungs: Vec<_> = live::ladder(width).into_iter()
+                .filter(|&bucket| self.live_experts.folds(bucket)).collect();
+            tracing::info!(width, rungs = ?live::ladder(width), ?expert_rungs, "Hy4-flash bucketed decode graphs active");
         }
         // Admission charged the bucketed census only for a launch whose installed twins it
         // proved; exact rows under that smaller reserve would evict, so refuse instead.
@@ -5590,9 +5626,7 @@ impl<'a> Hy4Engine<'a> {
             // Bucketed step: every target section keys at the rung and launches its live
             // twins there under the rank's step header; exact-row steps keep `rows`.
             let grows = batch.graph_rows;
-            // Local EXL3 experts have no live kernel: a bucketed step moves them (and their
-            // usage tally) out of the fused section into an exact-row `LocalExperts` section.
-            let split_experts = batch.bucketed && !is_dense;
+            let split_experts = batch.bucketed && !is_dense && !self.live_experts.folds(grows);
             if gpus == 1 && local_ffn_route {
                 let r = &self.ranks[0];
                 let hdr = batch.header(r);
@@ -5620,8 +5654,8 @@ impl<'a> Hy4Engine<'a> {
                                 } else {
                                     r.moe_router_shared(&p, 1, wave_slot, grows, routed_scale, phase)?;
                                     if !split_experts {
-                                        r.local_exl3(layer, 1, rows, skip_routed)?;
-                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                        r.fused_exl3(layer, 1, batch, skip_routed)?;
+                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)?;
                                     }
                                 }
                                 Ok(())
@@ -5663,8 +5697,8 @@ impl<'a> Hy4Engine<'a> {
                                 } else {
                                     r.moe_router_shared(&p, 1, wave_slot, grows, routed_scale, phase)?;
                                     if !split_experts {
-                                        r.local_exl3(layer, 1, rows, skip_routed)?;
-                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                        r.fused_exl3(layer, 1, batch, skip_routed)?;
+                                        r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)?;
                                     }
                                 }
                                 Ok(())
@@ -6238,9 +6272,7 @@ impl<'a> Hy4Engine<'a> {
         }
 
         if batch.graphed {
-            // Local EXL3 experts have no live kernel: a bucketed step runs them (and the usage
-            // tally) in an exact-row `LocalExperts` section right after the bucketed frontend.
-            let split_experts = batch.bucketed;
+            let split_experts = batch.bucketed && !self.live_experts.folds(grows);
             for (rank, r) in self.ranks.iter().enumerate() {
                 let recv_ptr = attn_recv[rank];
                 let hdr = batch.header(r);
@@ -6259,9 +6291,9 @@ impl<'a> Hy4Engine<'a> {
                             }
                             r.moe_router_shared(&p, gpus, wave_slot, grows, routed_scale, phase)?;
                             if !split_experts {
-                                r.local_exl3(layer, gpus, rows, skip_routed)?;
+                                r.fused_exl3(layer, gpus, batch, skip_routed)?;
                                 if rank == 0 {
-                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
+                                    r.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, grows)?;
                                 }
                             }
                             Ok(())
@@ -7866,10 +7898,10 @@ mod tests {
         assert_eq!(graphed.matches("r.graphs.run(").count(), 8);
         assert!(!graphed.contains("GraphKey::new(layer, rows,") && !graphed.contains("GraphKey::with_prev_ffn(layer, rows,"));
         // Local experts leave the fused section only in a bucketed step.
-        assert!(graphed.contains("let split_experts = batch.bucketed && !is_dense;"));
+        assert!(graphed.contains("let split_experts = batch.bucketed && !is_dense && !self.live_experts.folds(grows);"));
         assert_eq!(graphed.matches("if !split_experts {\n").count(), 2);
         let local = prod.split("fn run_layer_local_ffn(").nth(1).unwrap().split("fn project_head_tile(").next().unwrap();
-        assert!(local.contains("let split_experts = batch.bucketed;"));
+        assert!(local.contains("let split_experts = batch.bucketed && !self.live_experts.folds(grows);"));
         // The head and the deferred FFN finish keep exact-row keys.
         let head = prod.split("fn finish_head(").nth(1).unwrap().split("fn run_units(").next().unwrap();
         assert!(head.contains("GraphKey::with_prev_ffn(prev.layer, rows, GraphSection::Tail, true)"));

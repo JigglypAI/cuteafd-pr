@@ -1,5 +1,6 @@
 //! Owned mixed EXL3 AOT module. Captured graphs and borrowed device buffers must
 //! be released/drained before dropping this owner on its original CUDA thread.
+
 use super::sealed_library::{ModuleLibrary, SealedLibrary};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
@@ -106,6 +107,8 @@ impl V41Exl3Info {
 }
 
 type Launch = unsafe extern "C" fn(*mut c_void, *const *mut c_void, *const i32, *mut c_void) -> i32;
+type HeaderCore = unsafe extern "C" fn(*mut c_void, *const *mut c_void, *const i32, *const u32, i32, *mut c_void) -> i32;
+type HeaderSum = unsafe extern "C" fn(*mut c_void, *const *mut c_void, *const i32, *const u32, *mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
 pub struct V41Exl3Kernel {
@@ -116,6 +119,8 @@ pub struct V41Exl3Kernel {
     core: Launch,
     /// Absent exactly when the core finalizes the top-k sum (`sum_pointers == 0`).
     sum: Option<Launch>,
+    header_sum: Option<HeaderSum>,
+    header_core: Option<HeaderCore>,
     destroy: Destroy,
     _owner_thread: PhantomData<Rc<()>>,
 }
@@ -159,6 +164,19 @@ impl V41Exl3Kernel {
         } else {
             Some(*library.get::<Launch>(b"cuteafd_exl3_sum")?)
         };
+        let header_sum = library.get::<HeaderSum>(b"cuteafd_exl3_sum_header_cap").ok().map(|s| *s);
+        if header_sum.is_some() {
+            ensure!(info.hidden == 1536 && matches!(info.intermediate, 768 | 1536)
+                && info.experts == 512 && info.topk == 16 && matches!(info.capacity, 16 | 80 | 128)
+                && info.bits == [4, 5, 0, 0] && info.output_element_bytes == 4
+                && info.sum_pointers == 6 && info.sum_scalars == 3,
+                "invalid Hy4-Flash header sum ABI");
+        }
+        let header_core = library.get::<HeaderCore>(b"cuteafd_exl3_core_header_cap").ok().map(|s| *s);
+        if header_core.is_some() {
+            ensure!(header_sum.is_some() && info.capacity == 80 && info.core_pointers == 32
+                && info.core_scalars == 11, "invalid Hy4-Flash header core ABI");
+        }
         let mut context = std::ptr::null_mut();
         let status = create(&mut context);
         ensure!(
@@ -172,6 +190,8 @@ impl V41Exl3Kernel {
             info,
             core,
             sum,
+            header_sum,
+            header_core,
             destroy,
             _owner_thread: PhantomData,
         })
@@ -207,6 +227,108 @@ impl V41Exl3Kernel {
             stream,
         );
         crate::cuda_status_to_result("EXL3 core launch", status)
+    }
+
+    /// Only the canonical m80 decode twin may consume this route table.
+    /// An exact module, a standalone sum or a different packer stays exact.
+    pub fn supports_header_core(&self, routes: &V41Exl3Routes) -> bool {
+        self.header_core.is_some() && routes.supports_header() && routes.header_capacity == Some(80)
+    }
+
+    /// Prepare packed routes and launch their core with the same published
+    /// count. A caller must follow with the matching header sum.
+    ///
+    /// # Safety
+    /// The exact m80 core tables must meet [Self::launch_core]'s contract for
+    /// the bucket. The route views must satisfy [V41Exl3Routes::launch_header].
+    /// BF16 inputs must already be ready on this stream. Retain the header
+    /// and all storage through replay and drain on partial submission errors.
+    pub unsafe fn launch_header_core(
+        &self,
+        routes: &V41Exl3Routes,
+        route_views: &[crate::CuteafdDeviceBuffer; 7],
+        pointers: &[*mut c_void],
+        scalars: &[i32],
+        step: crate::DecodeStepHeaderDeviceRef,
+        rows: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(self.supports_header_core(routes), "EXL3 needs paired m80 header routes and core");
+        let core = self.header_core.context("missing m80 header core")?;
+        ensure!(pointers.len() == 32 && scalars.len() == 11, "EXL3 header core slot mismatch");
+        let bucket = usize::try_from(scalars[4])?;
+        ensure!((2..=80).contains(&rows) && bucket <= 80 && scalars[5] >= 89
+            && [scalars[0], scalars[1], scalars[10]] == [512; 3], "invalid m80 header core bounds");
+        let device = route_views[0].device_id;
+        crate::DecodeStepHeader::new(rows, bucket, false)?;
+        ensure!(step.device_id() == device && !stream.is_null(), "invalid EXL3 header device or stream");
+        let header = step;
+        ensure!(pointers.iter().all(|p| !p.is_null() && *p != header.buffer().ptr)
+            && route_views.iter().all(|b| b.device_id == device && b.flags == 0),
+            "invalid EXL3 header core storage");
+        // IDs, map, packed indices, block experts and count in manifest order.
+        for (view, index) in route_views.iter().zip([19, 23, 18, 20, 21]) {
+            ensure!(view.ptr == pointers[index], "EXL3 route/core view mismatch at {index}");
+        }
+        // SAFETY: Validated paired symbols, shared slots and header. Caller
+        // owns both tables for the duration of stream work and replay.
+        unsafe {
+            routes.launch_header(&route_views.map(|b| b.ptr), &route_views.map(|b| b.bytes as u64),
+                rows, bucket, step, device, stream)?;
+            let status = core(self.context.as_ptr(), pointers.as_ptr(), scalars.as_ptr(),
+                header.live_rows_ptr(), device, stream);
+            crate::cuda_status_to_result("EXL3 live core launch", status)?;
+        }
+        Ok(())
+    }
+
+    /// Epilogue capability only. The producing core and route stages
+    /// independently need compatible live-row implementations.
+    pub fn supports_header_sum(&self) -> bool {
+        self.header_sum.is_some()
+    }
+
+    /// Launch the mapped, full-rotation Hy4-Flash FP32 epilogue.
+    ///
+    /// # Safety
+    /// Same lifetime and ordering requirements as [Self::launch_sum].
+    /// Buffers are FC2, output, weights, route IDs, expert map and SVH.
+    /// Retain the step's wave allocation through all captured uses.
+    pub unsafe fn launch_header_sum(
+        &self,
+        buffers: &[crate::CuteafdDeviceBuffer; 6],
+        step: crate::DecodeStepHeaderDeviceRef,
+        rows: usize,
+        bucket: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let sum = self.header_sum.context("EXL3 module has no header sum")?;
+        ensure!(bucket <= self.info.capacity, "EXL3 header sum exceeds capacity");
+        let device = buffers[0].device_id;
+        crate::DecodeStepHeader::new(rows, bucket, false)?;
+        ensure!(step.device_id() == device && !stream.is_null(), "invalid EXL3 header device or stream");
+        let header = step;
+        let mut ranges = [(0usize, 0usize); 7];
+        ranges[0] = (header.address(), header.address() + 16);
+        let sizes = [bucket * 16 * 1536 * 2, bucket * 1536 * 4, bucket * 16 * 4,
+            bucket * 16 * 4, 512 * 4, 1024 * 1536 * 2];
+        for (i, (&buf, size)) in buffers.iter().zip(sizes).enumerate() {
+            let start = buf.ptr as usize;
+            let align = [16, 16, 4, 4, 4, 16][i];
+            ensure!(start != 0 && start.is_multiple_of(align) && buf.bytes >= size
+                && buf.device_id == device && buf.flags == 0, "invalid EXL3 header sum buffer {i}");
+            let end = start.checked_add(size).context("EXL3 header sum buffer overflow")?;
+            ensure!(ranges[..=i].iter().all(|&(lo, hi)| start >= hi || end <= lo),
+                "overlapping EXL3 header sum buffer {i}");
+            ranges[i + 1] = (start, end);
+        }
+        let pointers = buffers.map(|b| b.ptr);
+        let scalars = [1024, 512, bucket as i32];
+        // SAFETY: The dedicated symbol takes the exact six pointers and
+        // three scalars, followed by the published device header and stream.
+        let status = unsafe { sum(self.context.as_ptr(), pointers.as_ptr(), scalars.as_ptr(),
+            header.live_rows_ptr(), stream) };
+        crate::cuda_status_to_result("EXL3 live sum launch", status)
     }
 
     /// # Safety
@@ -248,12 +370,18 @@ fn check_route_initialization(status: i32) -> Result<()> {
     Ok(())
 }
 
+type HeaderRouteLaunch = unsafe extern "C" fn(
+    *mut c_void, *const *mut c_void, *const u64, i32, *const u32, *mut c_void,
+) -> i32;
+
 /// Native route preparation, owned on the creating CUDA thread/context.
 pub struct V41Exl3Routes {
     _library: ModuleLibrary,
     context: NonNull<c_void>,
     launch:
         unsafe extern "C" fn(*mut c_void, *const *mut c_void, *const u64, i32, *mut c_void) -> i32,
+    header_launch: Option<HeaderRouteLaunch>,
+    header_capacity: Option<i32>,
     destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     _owner_thread: PhantomData<Rc<()>>,
 }
@@ -279,6 +407,12 @@ impl V41Exl3Routes {
         let create = *library
             .get::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(b"cuteafd_exl3_routes_create")?;
         let launch = *library.get(b"cuteafd_exl3_routes_launch")?;
+        // Distinct from historical scalar-first route packages. Probe once
+        // outside capture and retain the symbol with the authenticated owner.
+        let header_launch = library.get::<HeaderRouteLaunch>(b"cuteafd_exl3_routes_launch_header_cap")
+            .ok().map(|symbol| *symbol);
+        let header_capacity = library.get::<unsafe extern "C" fn() -> i32>(
+            b"cuteafd_exl3_routes_header_capacity").ok().map(|query| query());
         let destroy = *library.get(b"cuteafd_exl3_routes_destroy")?;
         let mut context = std::ptr::null_mut();
         let status = create(&mut context);
@@ -287,10 +421,42 @@ impl V41Exl3Routes {
             _library: owner,
             context: NonNull::new(context).context("null EXL3 route context")?,
             launch,
+            header_launch,
+            header_capacity,
             destroy,
             _owner_thread: PhantomData,
         })
     }
+    /// Route preparation only. This says nothing about the wire, core or sum kernels.
+    pub fn supports_header(&self) -> bool {
+        self.header_launch.is_some()
+    }
+
+    /// # Safety
+    /// The seven buffers must satisfy [`Self::launch`] for the whole bucket.
+    /// The disjoint step header must be on the owning device and remain live
+    /// through replay. Publish it on the same stream before consuming routes.
+    pub unsafe fn launch_header(
+        &self,
+        pointers: &[*mut c_void; 7],
+        bytes: &[u64; 7],
+        live_rows: usize,
+        bucket_rows: usize,
+        step: crate::DecodeStepHeaderDeviceRef,
+        device: i32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let launch = self.header_launch.context("EXL3 routes have no header/cap entry point")?;
+        crate::DecodeStepHeader::new(live_rows, bucket_rows, false)?;
+        ensure!(step.device_id() == device && !stream.is_null(), "invalid EXL3 header device or stream");
+        let header = step;
+        let bucket_rows = i32::try_from(bucket_rows)?;
+        // SAFETY: The caller owns the bucket-sized views and validated header.
+        let status = unsafe { launch(self.context.as_ptr(), pointers.as_ptr(), bytes.as_ptr(),
+            bucket_rows, header.live_rows_ptr(), stream) };
+        crate::cuda_status_to_result("EXL3 live route launch", status)
+    }
+
     /// # Safety
     /// Seven int32 buffers in manifest order, correctly sized/aligned, distinct,
     /// on the owning device and alive through all uses of this stream/graph.
