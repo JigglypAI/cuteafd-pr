@@ -250,6 +250,7 @@ impl RankStep<'_> {
                 product("MoE router logits stage", &[rows, experts, 4])?,
                 product("MoE topk ids stage", &[rows, topk, 4])?,
                 product("MoE topk weights stage", &[rows, topk, 4])?,
+                product("MoE wire quant stage", &[rows, latent + latent / 32])?,
             ],
         )?;
         Ok(gdp_stage.max(dsa_stage).max(ffn_stage))
@@ -420,6 +421,7 @@ pub fn mtp_planes(
             product("MTP router logits stage", &[decode_rows, experts, 4])?,
             product("MTP topk ids stage", &[decode_rows, moe_topk, 4])?,
             product("MTP topk weights stage", &[decode_rows, moe_topk, 4])?,
+            product("MTP wire quant stage", &[decode_rows, latent + latent / 32])?,
         ],
     )?;
 
