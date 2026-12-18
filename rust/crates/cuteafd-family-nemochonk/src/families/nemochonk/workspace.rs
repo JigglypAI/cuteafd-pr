@@ -169,6 +169,10 @@ impl<'a> Workspace<'a> {
         self.last_indexer_block.set(Some(block_idx));
     }
 
+    pub fn restore_last_indexer_block(&self, saved: Option<usize>) {
+        self.last_indexer_block.set(saved);
+    }
+
     /// # Safety
     /// `stream` is live on this workspace's device, which is current; `self` outlives
     /// all stream work referencing the reserved upload planes.

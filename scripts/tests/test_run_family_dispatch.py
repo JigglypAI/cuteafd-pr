@@ -6271,3 +6271,24 @@ def test_nemochonk_prefill_packing_dispatch(tmp_path):
     bad = _nemochonk_launch(tmp_path / "bad_mode", "PREFILL_PACKING=auto\n")
     assert bad.returncode == 2 and "PREFILL_PACKING must be unrestricted or exact" in bad.stderr, bad.stderr
     assert "serve-nemochonk --snapshot" not in bad.stderr
+
+
+def test_nemochonk_decode_graphs_default_on_and_prewarm_flags(tmp_path):
+    """#989: NemoChonk defaults DECODE_GRAPHS=on and GRAPH_PREWARM=on, forwarding explicit off overrides."""
+    default_res = _nemochonk_launch(tmp_path / "default")
+    assert default_res.returncode == 0, default_res.stderr
+    lines = default_res.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--decode-graphs") == "on", plan
+    assert _kv_flag(serve, "--decode-graphs") == "true", serve
+    assert "--graph-no-prewarm" not in serve, serve
+
+    off_res = _nemochonk_launch(tmp_path / "off", "DECODE_GRAPHS=off\nGRAPH_PREWARM=off\n")
+    assert off_res.returncode == 0, off_res.stderr
+    olines = off_res.stderr.splitlines()
+    oplan = next(line for line in olines if "cuteafd plan " in line)
+    oserve = next(line for line in olines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(oplan, "--decode-graphs") == "off", oplan
+    assert _kv_flag(oserve, "--decode-graphs") == "false", oserve
+    assert "--graph-no-prewarm" in oserve, oserve

@@ -14,7 +14,7 @@ use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{scheduler as common, Encoder},
-    token_io::{DeviceLogits, RowSelect, SelectBatch, SelectPlacement, TokenSelector},
+    token_io::{DeviceLogits, SelectPlacement, TokenSelector},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -78,6 +78,12 @@ pub trait Execution<'a> {
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
     fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>>;
+    fn replayed(&self) -> u64 {
+        0
+    }
+    fn exact_row_graphs(&self) -> bool {
+        false
+    }
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
     fn begin_packed_unit(
         &mut self,
@@ -101,6 +107,9 @@ pub trait Execution<'a> {
         0
     }
     fn mtp_update(&mut self, _: Source, _: &[Catchup]) -> Result<()> {
+        bail!("NemoChonk has no admitted MTP drafter")
+    }
+    fn mtp_draft_device(&mut self, _: &[Propose]) -> Result<Vec<Vec<u32>>> {
         bail!("NemoChonk has no admitted MTP drafter")
     }
     fn mtp_draft(
@@ -639,6 +648,9 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     pub(super) fn shape(&self) -> Shape {
         self.shape
     }
+    pub(super) fn replayed(&self) -> u64 {
+        self.execution.borrow().replayed()
+    }
 
     pub(super) fn cache_with_host(
         &self,
@@ -807,6 +819,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         })
     }
 
+    pub(super) fn propose_device_raw(&self, proposals: &[Propose]) -> Result<Vec<Vec<u32>>> {
+        self.submit(|e| e.mtp_draft_device(proposals))
+    }
+
     pub(super) fn propose_raw(
         &self,
         proposals: &[Propose],
@@ -815,14 +831,13 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         self.submit(|e| e.mtp_draft(proposals, select))
     }
 
-    fn propose(
+    fn build_proposals(
         &self,
         sequences: &[common::DraftSeq<'_, Placement, NemoChonkDraft>],
-        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
-    ) -> Result<Vec<Vec<u32>>> {
+    ) -> Result<Vec<Propose>> {
         let depth = self.execution.borrow().drafter();
         ensure!(depth > 0, "NemoChonk has no admitted drafter");
-        let proposals = sequences
+        sequences
             .iter()
             .map(|s| -> Result<Propose> {
                 ensure!(
@@ -843,8 +858,15 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                     },
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.propose_raw(&proposals, select)
+            .collect()
+    }
+
+    fn propose_device(
+        &self,
+        sequences: &[common::DraftSeq<'_, Placement, NemoChonkDraft>],
+    ) -> Result<Vec<Vec<u32>>> {
+        let proposals = self.build_proposals(sequences)?;
+        self.propose_device_raw(&proposals)
     }
 }
 
@@ -1149,6 +1171,14 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.execution.borrow().verify_explore_bucket(rows)
     }
 
+    fn verify_row_shape(&self, rows: usize, anchors: usize) -> usize {
+        if self.execution.borrow().exact_row_graphs() {
+            common::exact_row_shape(rows, anchors)
+        } else {
+            rows
+        }
+    }
+
     fn verify_attention_trace(
         &self,
         contexts: &[Vec<usize>],
@@ -1176,27 +1206,10 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         &self,
         sequences: &mut [common::DraftSeq<'_, Placement, NemoChonkDraft>],
         timing: &mut common::DraftTiming,
-        selector: &mut TokenSelector<'_>,
+        _selector: &mut TokenSelector<'_>,
     ) -> Result<Vec<Vec<u32>>> {
         let begin = std::time::Instant::now();
-        let drafts = self.propose(sequences, &mut |logits, positions| {
-            let batch = SelectBatch {
-                rows: positions
-                    .iter()
-                    .map(|&position| RowSelect {
-                        sampling: cuteafd_core::TargetSamplingParams::greedy(),
-                        position,
-                        mask: None,
-                        logprob: false,
-                    })
-                    .collect(),
-            };
-            selector
-                .select(logits, &batch)?
-                .into_iter()
-                .map(|row| Ok(row?.token))
-                .collect()
-        })?;
+        let drafts = self.propose_device(sequences)?;
         timing.steps += 1;
         timing.seconds += begin.elapsed().as_secs_f64();
         Ok(drafts)
@@ -1263,6 +1276,8 @@ pub fn schedule<'a, E: Execution<'a>>(
     select: SelectPlacement,
     initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let coverage = adapter.execution.borrow().coverage();
+    let _coverage_session = coverage.as_deref().map(|coverage| coverage.session());
     let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
     let drafts = match adapter.execution.borrow().drafter() {
         0 => common::Drafts::None,
