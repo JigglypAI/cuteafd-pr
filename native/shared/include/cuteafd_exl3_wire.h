@@ -17,7 +17,8 @@ int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
     uint64_t input_bytes, uint16_t* output, uint64_t output_bytes,
     uint32_t rows, void* stream);
 /* Hy4-Flash only. As above with 1536 columns and a bucket of 2..80.
- * live is the device step header published on stream before every replay.
+ * live is a disjoint 16-byte device step header aligned to 16 bytes and
+ * published on stream before every replay. Clamp its signed count to [0,bucket].
  * Retain the header through graph destruction. Inactive rows are untouched. */
 int32_t cuteafd_exl3_wire_decode_live(void* handle, const uint8_t* input,
     uint64_t input_bytes, uint16_t* output, uint64_t output_bytes,

@@ -14,9 +14,11 @@ template<uint64_t Hidden, bool Live = false>
 __global__ void decode_wire(const uint8_t* input, __nv_bfloat16* output, uint64_t elements,
                             const uint32_t* live) {
   if constexpr (Live) {
-    const uint32_t n = *live;
-    if (n == 0 || n > elements / Hidden) return;
-    elements = uint64_t(n) * Hidden;
+    // Match the signed clamp in route packing, the expert core and the sum.
+    const int32_t raw = static_cast<int32_t>(*live);
+    if (raw <= 0) return;
+    const uint64_t requested = uint64_t(raw) * Hidden;
+    if (requested < elements) elements = requested;
   }
   constexpr uint64_t kRow = Hidden + Hidden / 32;
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -52,14 +54,18 @@ static int32_t decode(void* handle, const uint8_t* input,
   if (in % 16 || out % 16 || input_bytes < in_size || output_bytes < out_size ||
       in > UINTPTR_MAX - in_size || out > UINTPTR_MAX - out_size ||
       (in < out + out_size && out < in + in_size)) return cudaErrorInvalidValue;
+  if (live) {
+    const auto addr = reinterpret_cast<uintptr_t>(live);
+    if (hidden != 1536 || rows < 2 || rows > 80 || addr % 16 || addr > UINTPTR_MAX - 16 ||
+        (addr < in + in_size && in < addr + 16) || (addr < out + out_size && out < addr + 16))
+      return cudaErrorInvalidValue;
+  }
   int device = -1; auto status = cudaGetDevice(&device);
   if (status != cudaSuccess) return status;
   if (device != static_cast<Context*>(handle)->device) return cudaErrorInvalidDevice;
   const uint64_t elements = uint64_t(rows) * hidden;
   const unsigned blocks = static_cast<unsigned>((elements + 255) / 256);
   if (live) {
-    if (hidden != 1536 || rows < 2 || rows > 80 || reinterpret_cast<uintptr_t>(live) % 4)
-      return cudaErrorInvalidValue;
     decode_wire<1536, true><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         input, reinterpret_cast<__nv_bfloat16*>(output), elements, live);
     return cudaGetLastError();

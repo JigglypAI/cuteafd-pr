@@ -304,7 +304,7 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
-For private Hy4-flash coordinator builds, `CUTEAFD_WIP_HY4F_LIVE_CORE=ON` adds m80 live-row EXL3 core and sum programs to K4/K5 MUL1 exports. The build default is `OFF`. Serving uses the paired programs only with `DECODE_GRAPH_BUCKETS=on` and complete rank coverage. Startup logs list the bucket widths that include experts in `expert_rungs`. Unpaired or mixed rungs retain exact expert execution.
+For private Hy4-flash coordinator builds, `CUTEAFD_WIP_HY4F_LIVE_CORE=ON` adds m80 live-row EXL3 route, core, and sum programs to K4/K5 MUL1 exports. The build default is `OFF`. Serving uses the paired programs only with `DECODE_GRAPH_BUCKETS=on` and complete rank coverage. Startup logs list the bucket widths that include experts in `expert_rungs`. Unpaired or mixed rungs retain exact expert execution.
 
 Optional levers that are off by default and trade precision or host resources
 for speed or memory at serve time. Every entry starts from the checkpoint's

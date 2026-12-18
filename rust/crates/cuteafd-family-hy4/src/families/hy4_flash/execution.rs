@@ -1704,6 +1704,7 @@ impl<'a> RankRuntime<'a> {
     /// host expert work. Use the same retained header as the router.
     fn fused_exl3(&self, layer: usize, gpus: usize, batch: &ActiveBatch, skip: bool) -> Result<()> {
         if !batch.bucketed { return self.local_exl3(layer, gpus, batch.rows, skip); }
+        ensure!(!skip, "Hy4 live experts cannot run with --skip-routed-experts");
         let header = self.live.step_header().context("missing Hy4 expert header")?;
         let (rows, bucket, stream) = (batch.rows, batch.graph_rows, self.stream.raw);
         let mut guard = self.onboarded_experts.borrow_mut();

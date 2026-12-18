@@ -413,7 +413,15 @@ fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static s
     })
 }
 
+// The m80 persistent workspace needs 4 + 704/2 words at four words per CTA.
+// Both the compiled grid and the device clamp must cover these with one CTA/SM.
+const HY4_M80_MIN_SMS: usize = 89;
+
 impl Manifest {
+    fn hy4_m80_eligible(&self, device_sms: impl FnOnce() -> Result<usize>) -> bool {
+        self.hy4_m80_tables() && device_sms().is_ok_and(|sms| sms >= HY4_M80_MIN_SMS)
+    }
+
     // The m80 twins must consume the very same bindings as canonical
     // decode. An older package, or any unmatched companion, stays exact.
     fn hy4_m80_tables(&self) -> bool {
@@ -426,7 +434,7 @@ impl Manifest {
             && self.bits == [4, 5] && self.codebook.as_deref() == Some("mul1")
             && self.decode_capacity == Some(true) && self.route_blocks == Some(704)
             && self.tile.as_deref() == Some(&[64, 256, 64, 256]) && self.route_block == 8
-            && self.blocks_per_sm == 1 && self.swiglu_limit == Some(10.0)
+            && self.sms >= HY4_M80_MIN_SMS && self.blocks_per_sm == 1 && self.swiglu_limit == Some(10.0)
             && !self.direct && !self.row_addresses && self.output_dtype == "fp32"
             && self.objects.len() == 2
             && same(&self.objects[0], &self.header_core, "v41_exl3_headercore")
@@ -1429,6 +1437,7 @@ pub struct Exl3Modules<'a> {
     owner: crate::shared::memory::device::DeviceOwner<'a, LoadedModules<'a>>,
 }
 struct LoadedModules<'a> {
+    hy4_m80_eligible: bool,
     directory: PathBuf,
     /// Sealed exports: the explicit geometry native info and residency are
     /// validated against, and the authenticated trellis LUT bytes.
@@ -1601,7 +1610,10 @@ impl<'a> Exl3Modules<'a> {
             let wire = if format == Exl3InputFormat::Fp8K32 && !core_reads_wire {
                 Some(library.v41_exl3_wire()?)
             } else { None };
-            Ok(LoadedModules { directory: directory.to_owned(), sealed, meta, format, kernel, routes, wire })
+            // Query while device.own has this rank's CUDA device current. A missing
+            // count only disables the optional graph path, leaving exact execution.
+            let hy4_m80_eligible = meta.hy4_m80_eligible(|| library.sm_count());
+            Ok(LoadedModules { directory: directory.to_owned(), sealed, meta, format, kernel, routes, wire, hy4_m80_eligible })
         })?;
         Ok(Self { owner })
     }
@@ -2281,7 +2293,7 @@ impl<'a> Exl3Execution<'a> {
         let owner = &self.modules.owner;
         self.wire.is_some() && owner.wire.as_ref().is_some_and(|w| w.supports_hy4_live())
             && owner.routes.as_ref().is_some_and(|r| owner.kernel.supports_header_core(r))
-            && owner.kernel.supports_header_sum() && owner.meta.hy4_m80_tables()
+            && owner.kernel.supports_header_sum() && owner.hy4_m80_eligible
             && self.layers.iter().all(|l| l.mix.is_none() && l.sum.is_some() && l.output_slot == Some(1)
                 && l.local_experts == 512 && l.svh.bytes >= 1024 * 1536 * 2)
     }
@@ -2709,8 +2721,18 @@ mod tests {
             };
             let base = read(&stock_dir)?;
             let mut meta = read(&live_dir)?;
-            assert!(!base.hy4_m80_tables());
-            assert!(meta.hy4_m80_tables());
+            assert!(!base.hy4_m80_eligible(|| panic!("stock modules need no device query")));
+            assert!(meta.hy4_m80_eligible(|| Ok(188)));
+            assert!(!meta.hy4_m80_eligible(|| anyhow::bail!("SM count unavailable")));
+            let compiled = meta.sms;
+            for export in [84, 88, 89, 188] {
+                meta.sms = export;
+                for device in [70, 84, 88, 89, 170, 188] {
+                    assert_eq!(meta.hy4_m80_eligible(|| Ok(device)), export >= 89 && device >= 89,
+                        "TP{tp} m80 eligibility at {export} export SMs and {device} device SMs");
+                }
+            }
+            meta.sms = compiled;
             meta.validate_native_contract()?;
             assert_eq!(meta.intermediate, 1536 / tp);
             for (a, b) in meta.objects.iter().zip(&base.objects) {

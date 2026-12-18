@@ -47,3 +47,12 @@ fn a_missing_width_keeps_its_entire_graph_key_exact() -> Result<()> {
     assert!(!LiveExperts::default().folds(64));
     Ok(())
 }
+
+#[test]
+fn one_ineligible_rank_keeps_all_local_experts_exact() -> Result<()> {
+    for rank_support in [[true, false], [false, true], [false, false]] {
+        let plan = LiveExperts::plan(64, |_| Ok(rank_support.into_iter().all(|ok| ok)))?;
+        assert!((1..=64).all(|rows| !plan.folds(rows)));
+    }
+    Ok(())
+}
