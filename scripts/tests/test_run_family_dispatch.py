@@ -4630,8 +4630,9 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
     (QWEN_MOE_1RTX_ONE_SPARK, (0,), "DECODE_GRAPHS=off\nDRAFT_KV_CACHE=i8\n", 1, "dflash2"),
     (QWEN_MOE_1RTX_ONE_SPARK, (0,), "DECODE_GRAPHS=off\nSPECULATOR=mtp\n", 1, "mtp"),
+    (QWEN_MOE_1RTX_ONE_SPARK, (0,), "DECODE_GRAPHS=on\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=on\n", 1, "off"),
-    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "mtp"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", 1, "mtp"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 2, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\nSPECULATOR=off\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
@@ -4678,7 +4679,10 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
         assert "--mtp" not in serve, serve
     else:
         assert "--draft" not in serve and "--drafter-snapshot" not in plan
+        assert "--draft-kv-cache" not in serve, serve
         if expected == "mtp":
+            if requested == "auto" and "DRAFT_KV_CACHE=i8" in configured:
+                assert plan[plan.index("--draft-kv-cache") + 1] == "i8", plan
             assert serve[serve.index("--mtp") + 1] == "3", serve
         else:
             assert "--mtp" not in serve, serve
