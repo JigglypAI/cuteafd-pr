@@ -3,7 +3,7 @@
 //! mounting -> `check_usage` -> shared scheduler.
 use super::{
     execution::{Mount, NemoChonkExecution},
-    experts::{self, MtpExperts, RoutedExperts, SparkExperts},
+    experts::{self, MtpExperts, MtpExpertsBackend, RoutedExperts, SparkExperts},
     mtp::MtpPages,
     options::Resolved,
     programs, ready, scheduler,
@@ -12,7 +12,11 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
-    experts::fp8::Fp8Modules,
+    experts::{
+        exl3::execution::Exl3Prefill,
+        fp8::Fp8Modules,
+        rtx::{exl3::Exl3Tp2, RtxSelectionPolicy},
+    },
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{
         device::{Allocation, Device, Stream},
@@ -22,17 +26,18 @@ use crate::shared::{
     prefix::{PrefixArgs, Reader},
     spark_intake::SparkLink,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_core::{
     memory_policy::MemoryPolicy, prefix::mark_slots_with_host, spark_reply, ExpertGeometry,
+    SparkIngress,
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         cache::{self, GdpLayout},
         config::NemoChonkConfig,
-        weights::head_rank,
+        weights::{head_rank, RoutedBackend},
         workspace,
     },
     placement::families::nemochonk as recipe,
@@ -40,6 +45,7 @@ use cuteafd_loader_nemochonk::{
     serving_capacity::nemochonk_graphs,
 };
 use cuteafd_loader_placement::{
+    formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     placement::{self, planner as p, OnboardSetting, SparkWorkingSet},
     OfficialV41Catalog,
 };
@@ -69,7 +75,7 @@ pub enum LayoutError {
     PartialOnboard,
     #[error("NemoChonk --rtx-expert-layers {requested} exceeds {available} available routed layers")]
     ExcessOnboard { requested: usize, available: usize },
-    #[error("NemoChonk checkpoint lacks ungated MXFP4 routed expert catalog")]
+    #[error("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog")]
     MissingExperts,
 }
 
@@ -78,7 +84,7 @@ pub(super) struct Layout<'a> {
     pub peers: &'a [std::net::SocketAddr],
     pub onboard: OnboardSetting,
     pub routed_layers: usize,
-    pub has_mxfp4_experts: bool,
+    pub has_supported_experts: bool,
     pub replies: spark_reply::SparkReplyFormats,
 }
 
@@ -94,7 +100,7 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
         spark_replies: layout.replies,
         prefill_waves: resolved.prefill.waves,
     })?;
-    if !layout.has_mxfp4_experts {
+    if !layout.has_supported_experts {
         return Err(LayoutError::MissingExperts);
     }
     if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() {
@@ -220,6 +226,7 @@ fn onboard_pin(setting: OnboardSetting, routed_layers: usize, has_sparks: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings(
     args: &ServeArgs,
     cfg: &NemoChonkConfig,
@@ -228,6 +235,7 @@ fn settings(
     host_total: u64,
     rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
+    trellis_plan: Option<workspace::TrellisScratchBytes>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|t| t > 0);
@@ -264,6 +272,10 @@ fn settings(
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
         rtx_expert_workspace,
         mtp_expert_workspace,
+        fitq_prefill: resolved.fitq_prefill,
+        trellis_scratch: trellis_plan.map(|t| vec![t.body; resolved.ranks()]),
+        head_trellis_scratch: trellis_plan.map(|t| t.head),
+        mtp_trellis_scratch: trellis_plan.map(|t| t.mtp),
     }
 }
 
@@ -324,11 +336,30 @@ pub(super) fn with_runtime<T>(
     } = request;
     let checkpoint = input.checkpoint();
     let catalog = input.expert_catalog()?;
-    let fp8_tensors = catalog
-        .fp8()
-        .context("NemoChonk checkpoint lacks MXFP4 routed expert catalog")?;
+    let routed_backend = if let Some(fp8) = catalog.fp8() {
+        ensure!(
+            fp8.format() == ExpertFormat::Mxfp4 && !fp8.is_gated(),
+            "NemoChonk routed experts must be ungated OCP MXFP4 (found {:?}, gated={})",
+            fp8.format(),
+            fp8.is_gated()
+        );
+        RoutedBackend::Mxfp4
+    } else if let Some(exl3) = catalog.exl3() {
+        let input_rotation = exl3
+            .target_input_rotations()
+            .into_iter()
+            .next()
+            .unwrap_or(128);
+        RoutedBackend::Exl3 {
+            codebook: exl3.codebook(),
+            tiers: exl3.decoder_tiers().to_vec(),
+            input_rotation,
+        }
+    } else {
+        bail!("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog");
+    };
     let geom = geometry(cfg, catalog)?;
-    let names = programs::required_program_names(cfg, &resolved)?;
+    let mut names = programs::required_program_names(cfg, &resolved)?;
     let drafting = resolved.mtp > 0;
     let peers = args.peers.as_slice();
 
@@ -362,6 +393,9 @@ pub(super) fn with_runtime<T>(
         .iter()
         .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
         .collect::<Result<_>>()?;
+    let (compact_names, trellis_plan) =
+        programs::compact_core_plan(&progs[0], cfg, checkpoint, &resolved, drafting)?;
+    names.extend(compact_names);
     let missing: Vec<&str> = names
         .iter()
         .map(String::as_str)
@@ -398,27 +432,108 @@ pub(super) fn with_runtime<T>(
     let max_expert_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
     let onboard_may_run =
         peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
-    let rtx_expert_ws = onboard_may_run
-        .then(|| {
-            RoutedExperts::plan_trunk_workspace(
-                &physical,
-                fp8_tensors,
+    // In hybrid MC `original`/`fp8-compact` views, trunk experts are EXL3/FITQ while MTP layer 0
+    // remains native ungated MXFP4; read layer `cfg.n_layers` from the selected checkpoint view.
+    let mtp_is_exl3 = catalog.exl3().is_some() && catalog.routed_experts().draft_stages > 0;
+    let hybrid_mtp_fp8 = if drafting && routed_backend.is_exl3() && !mtp_is_exl3 {
+        let first_sub = trunk_sublayers
+            .first()
+            .copied()
+            .context("NemoChonk config has no routed MoE blocks")?;
+        let mtp_shape = cuteafd_loader_io::RoutedExpertShape {
+            layers: cfg.n_layers,
+            first_layer: first_sub,
+            experts: cfg.moe.num_experts,
+            topk: cfg.moe.num_experts_per_tok,
+            hidden: cfg.moe.expert_latent_dim,
+            intermediate: cfg.moe.expert_hidden_dim,
+            draft_stages: 1,
+            draft_experts: cfg.moe.num_experts,
+            activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+        };
+        let tensors = Fp8ExpertTensors::read_layer_with_checkpoint(checkpoint, mtp_shape, cfg.n_layers)?;
+        ensure!(
+            tensors.format() == ExpertFormat::Mxfp4 && !tensors.is_gated(),
+            "NemoChonk hybrid MC MTP experts must be ungated OCP MXFP4"
+        );
+        Some(tensors)
+    } else {
+        None
+    };
+
+    let exl3_pkg = match &routed_backend {
+        RoutedBackend::Exl3 { codebook, tiers, .. }
+            if onboard_may_run || (drafting && mtp_is_exl3) =>
+        {
+            Some(experts::exl3_package_directory(
                 &args.native_lib,
-                &trunk_sublayers,
-                max_expert_rows,
-            )
+                cfg,
+                *codebook,
+                tiers,
+                1,
+            )?)
+        }
+        _ => None,
+    };
+
+    let rtx_expert_ws = if onboard_may_run {
+        Some(match &routed_backend {
+            RoutedBackend::Mxfp4 => {
+                let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                RoutedExperts::plan_trunk_workspace(
+                    &physical,
+                    fp8_tensors,
+                    &args.native_lib,
+                    &trunk_sublayers,
+                    max_expert_rows,
+                )?
+            }
+            RoutedBackend::Exl3 { .. } => {
+                ensure!(
+                    ranks == 1,
+                    "NemoChonk EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
+                );
+                let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+                workspace::RtxExpertWorkspace {
+                    scratch: RoutedExperts::plan_trunk_exl3_workspace_bytes(
+                        pkg,
+                        geom,
+                        max_expert_rows,
+                        Exl3Prefill::A16,
+                    )?,
+                    output: 0,
+                }
+            }
         })
-        .transpose()?;
-    let mtp_expert_ws = drafting
-        .then(|| {
+    } else {
+        None
+    };
+    let mtp_expert_ws = if drafting {
+        Some(if mtp_is_exl3 {
+            let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+            workspace::RtxExpertWorkspace {
+                scratch: MtpExpertsBackend::plan_exl3_workspace_bytes(
+                    pkg,
+                    geom,
+                    resolved.decode_rows,
+                )?,
+                output: 0,
+            }
+        } else {
+            let mtp_fp8 = hybrid_mtp_fp8
+                .as_ref()
+                .or_else(|| catalog.fp8())
+                .context("NemoChonk MTP MXFP4 expert catalog missing")?;
             MtpExperts::plan_workspace(
-                fp8_tensors,
+                mtp_fp8,
                 &args.native_lib,
                 cfg.n_layers,
                 resolved.decode_rows,
-            )
+            )?
         })
-        .transpose()?;
+    } else {
+        None
+    };
     let settings = settings(
         args,
         cfg,
@@ -427,9 +542,11 @@ pub(super) fn with_runtime<T>(
         host.0,
         rtx_expert_ws,
         mtp_expert_ws,
+        trellis_plan,
     );
 
     let mut preloaded_trunk_fp8: Vec<Option<Fp8Modules>> = (0..ranks).map(|_| None).collect();
+    let mut preloaded_trunk_exl3 = None;
     let mut preloaded_mtp_fp8 = None;
     let first_trunk_sublayer = *trunk_sublayers
         .first()
@@ -456,18 +573,38 @@ pub(super) fn with_runtime<T>(
                     .require_plane_reduction(u32::try_from(peers.len())?)?;
             }
             if onboard_may_run {
-                preloaded_trunk_fp8[rank] = Some(experts::preload_modules(
-                    &args.native_lib,
-                    fp8_tensors,
-                    first_trunk_sublayer,
-                    ranks,
-                    rank,
-                )?);
+                match &routed_backend {
+                    RoutedBackend::Mxfp4 => {
+                        let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                        preloaded_trunk_fp8[rank] = Some(experts::preload_modules(
+                            &args.native_lib,
+                            fp8_tensors,
+                            first_trunk_sublayer,
+                            ranks,
+                            rank,
+                        )?);
+                    }
+                    RoutedBackend::Exl3 { .. } if rank == 0 => {
+                        let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+                        preloaded_trunk_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                            devices[0],
+                            pkg,
+                            max_expert_rows,
+                            geom,
+                            RtxSelectionPolicy::CanonicalDecode,
+                        )?);
+                    }
+                    RoutedBackend::Exl3 { .. } => {}
+                }
             }
-            if drafting && rank == head {
+            if drafting && rank == head && !mtp_is_exl3 {
+                let mtp_fp8 = hybrid_mtp_fp8
+                    .as_ref()
+                    .or_else(|| catalog.fp8())
+                    .context("NemoChonk MTP MXFP4 expert catalog missing")?;
                 preloaded_mtp_fp8 = Some(experts::preload_modules(
                     &args.native_lib,
-                    fp8_tensors,
+                    mtp_fp8,
                     cfg.n_layers,
                     1,
                     0,
@@ -563,7 +700,7 @@ pub(super) fn with_runtime<T>(
         None
     } else {
         Some(
-            recipe::spark_link(cfg, peers.len(), &settings)
+            recipe::spark_link_for(cfg, peers.len(), &settings, inv.spark_ingress())
                 .map_err(refused)?
                 .into_iter()
                 .next()
@@ -575,11 +712,10 @@ pub(super) fn with_runtime<T>(
             .view
             .as_ref()
             .context("NemoChonk Spark admission requires selected checkpoint view")?;
-        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
-            "nemochonk",
-            &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?
-                .exports(),
-            Some(u32::try_from(resolved.decode_rows)?),
+        let executions = recipe::spark_executions_for(
+            cfg,
+            &routed_backend,
+            resolved.decode_rows as u64,
             resolved.prefill.unit_rows,
             resolved.prefill.waves,
         )?;
@@ -599,6 +735,7 @@ pub(super) fn with_runtime<T>(
             model,
             None,
         )?
+        .with_fitq_prefill(Some(catalog), resolved.routed_prefill)
         .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), onboard)?)?;
         let expected =
             recipe::expected_spark_assignments(cfg, &inv, &settings, onboard).map_err(refused)?;
@@ -608,7 +745,7 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load MXFP4 shards.
+    // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load their shards.
     let rank_weights: Vec<RankWeights<'_>> = load_while_admitting(pending, || {
         (0..ranks)
             .map(|rank| {
@@ -665,29 +802,53 @@ pub(super) fn with_runtime<T>(
         );
     }
 
-    // Mount optional onboarded RTX MXFP4 trunk prefix (`Whole` on 1×RTX, balanced `Fp8MoeTp2` on 2×RTX).
+    // Mount optional onboarded RTX trunk prefix (`Whole`/`Fp8MoeTp2` for MXFP4 or `Exl3Tp2` for EXL3/FITQ).
     let trunk_experts = if rtx_sublayers.is_empty() {
         drop(preloaded_trunk_fp8);
+        drop(preloaded_trunk_exl3);
         None
     } else {
         let trunk_budgets: Vec<usize> = devices
             .iter()
             .map(|d| Ok(d.run(|| library.cuda_allocatable_memory_info())?.0))
             .collect::<Result<_>>()?;
-        let loaded = RoutedExperts::load_trunk(
-            &devices,
-            fp8_tensors,
-            &args.native_lib,
-            rtx_sublayers,
-            max_expert_rows,
-            &trunk_budgets,
-            preloaded_trunk_fp8,
-        )?;
+        let loaded = match &routed_backend {
+            RoutedBackend::Mxfp4 => {
+                let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                RoutedExperts::load_trunk(
+                    &devices,
+                    fp8_tensors,
+                    &args.native_lib,
+                    rtx_sublayers,
+                    max_expert_rows,
+                    &trunk_budgets,
+                    preloaded_trunk_fp8,
+                )?
+            }
+            RoutedBackend::Exl3 { .. } => {
+                ensure!(
+                    ranks == 1,
+                    "NemoChonk EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
+                );
+                let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+                RoutedExperts::load_trunk_exl3(
+                    devices[0],
+                    catalog,
+                    pkg,
+                    rtx_sublayers,
+                    cfg.moe.expert_latent_dim,
+                    max_expert_rows,
+                    trunk_budgets[0],
+                    Exl3Prefill::A16,
+                    preloaded_trunk_exl3.take(),
+                )?
+            }
+        };
         if let Some(charged) = rtx_expert_ws {
             let charged_total = charged.total()?;
             ensure!(
                 loaded.workspace_bytes() as u64 == charged_total,
-                "NemoChonk onboarded RTX MXFP4 workspace {} B differs from charged {charged_total} B (scratch={}, output={})",
+                "NemoChonk onboarded RTX routed-expert workspace {} B differs from charged {charged_total} B (scratch={}, output={})",
                 loaded.workspace_bytes(),
                 charged.scratch,
                 charged.output
@@ -700,16 +861,43 @@ pub(super) fn with_runtime<T>(
     let (mtp_weights, mtp_experts) = if drafting {
         let mtp_w = RankWeights::load_mtp(head_device, checkpoint, cfg, resolved.core_mode, ranks)?;
         let mtp_budget = head_device.run(|| library.cuda_allocatable_memory_info())?.0;
-        let dir = experts::package_directory(&args.native_lib, 1);
-        let mtp_exp = MtpExperts::load(
-            head_device,
-            fp8_tensors,
-            &dir,
-            cfg.n_layers,
-            resolved.decode_rows,
-            mtp_budget,
-            preloaded_mtp_fp8.take(),
-        )?;
+        let mtp_exp = if mtp_is_exl3 {
+            let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+            MtpExpertsBackend::load_exl3(
+                head_device,
+                catalog,
+                pkg,
+                cfg.n_layers,
+                cfg.moe.expert_latent_dim,
+                resolved.decode_rows,
+                mtp_budget,
+            )?
+        } else {
+            let mtp_fp8 = hybrid_mtp_fp8
+                .as_ref()
+                .or_else(|| catalog.fp8())
+                .context("NemoChonk MTP MXFP4 expert catalog missing")?;
+            let dir = experts::package_directory(&args.native_lib, 1);
+            MtpExpertsBackend::Mxfp4(MtpExperts::load(
+                head_device,
+                mtp_fp8,
+                &dir,
+                cfg.n_layers,
+                resolved.decode_rows,
+                mtp_budget,
+                preloaded_mtp_fp8.take(),
+            )?)
+        };
+        if let Some(charged) = mtp_expert_ws {
+            let charged_total = charged.total()?;
+            ensure!(
+                mtp_exp.workspace_bytes() as u64 == charged_total,
+                "NemoChonk MTP expert workspace {} B differs from charged {charged_total} B (scratch={}, output={})",
+                mtp_exp.workspace_bytes(),
+                charged.scratch,
+                charged.output
+            );
+        }
         (Some(mtp_w), Some(mtp_exp))
     } else {
         drop(preloaded_mtp_fp8);
@@ -743,6 +931,7 @@ pub(super) fn with_runtime<T>(
 
     let device0 = devices[0];
     let spark_experts = if let Some(layout) = spark_link_layout {
+        let ingress = inv.spark_ingress();
         let mut link = device0.run(|| {
             SparkLink::prepared(
                 &library,
@@ -756,25 +945,28 @@ pub(super) fn with_runtime<T>(
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
         let waves = usize::try_from(resolved.prefill.waves)?;
         let boot_rows = unit_rows.max(resolved.decode_rows);
-        let latent_geom = experts::latent_geometry(cfg)?;
-        let boot_shape = latent_geom.bootstrap_shape(
-            boot_rows,
-            boot_rows,
-            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
-            true,
-        )?;
+        let latent_geom = experts::latent_geometry_for(cfg, ingress)?;
+        let boot_dtype = match ingress {
+            SparkIngress::Bf16 => ExpertV2Dtype::Bf16,
+            _ => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        };
+        let boot_shape = latent_geom.bootstrap_shape(boot_rows, boot_rows, boot_dtype, true)?;
         device0.run(|| link.bootstrap(&boot_shape))?;
         ensure!(
             link.installed_grouping()?.len() == peers.len(),
             "NemoChonk Spark bootstrap requires installed grouping from all {} admitted ranks",
             peers.len()
         );
-        let slot_bytes =
-            usize::try_from(workspace::spark_wire_request_slot_bytes(cfg, resolved.prefill.unit_rows)?)?;
-        let logical_bytes = usize::try_from(workspace::spark_wire_request_logical_bytes(
+        let slot_bytes = usize::try_from(workspace::spark_wire_request_slot_bytes_for(
+            cfg,
+            resolved.prefill.unit_rows,
+            ingress,
+        )?)?;
+        let logical_bytes = usize::try_from(workspace::spark_wire_request_logical_bytes_for(
             cfg,
             resolved.prefill.unit_rows,
             resolved.prefill.waves,
+            ingress,
         )?)?;
         let charged_wire = recipe::spark_wire_request_owner(&solved)?;
         let wire_alloc = Allocation::aligned_64k(
@@ -799,9 +991,11 @@ pub(super) fn with_runtime<T>(
                 waves,
             )?
         };
-        Some(SparkExperts::new(
+        Some(SparkExperts::new_with_ingress(
             link,
+            &library,
             cfg,
+            ingress,
             PLACEMENT_VERSION,
             resolved.decode_rows,
             resolved.decode_rows,
@@ -977,7 +1171,7 @@ mod tests {
             peers: &[],
             onboard: OnboardSetting::Auto,
             routed_layers: routed,
-            has_mxfp4_experts: true,
+            has_supported_experts: true,
             replies: Default::default(),
         };
         assert_eq!(check(&resolved, &base), Ok(()));
@@ -1030,7 +1224,7 @@ mod tests {
             peers: &peers,
             onboard: OnboardSetting::Auto,
             routed_layers: routed,
-            has_mxfp4_experts: true,
+            has_supported_experts: true,
             replies: Default::default(),
         };
         assert_eq!(check(&resolved, &base), Ok(()));
@@ -1197,6 +1391,10 @@ mod tests {
             peer_diagnostics: false,
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
+            fitq_prefill: Default::default(),
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),

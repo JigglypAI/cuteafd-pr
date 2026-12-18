@@ -463,6 +463,7 @@ fn build_target<'r, 'a>(
         library,
         head_rank: head,
         decode_phase: &ranks[head].decode,
+        target_weights: &ranks[head].weights,
         embedding: embed,
         head_weight: ranks[head].weights.head()?,
         logits,
@@ -520,6 +521,7 @@ impl<'a> NemoChonkExecution<'a> {
         let graph_state = DecodeGraphState::effective(resolved.decode_graphs, reserves.iter().copied());
         let step_plan = StepPlan::build(cfg, num_ranks, |sublayer| experts.has_trunk(sublayer))?;
 
+        let body_rows = unit_rows.max(decode_rows);
         let mut ranks = Vec::with_capacity(num_ranks);
         for (rank_idx, mount) in mounts.into_iter().enumerate() {
             let Mount {
@@ -535,8 +537,38 @@ impl<'a> NemoChonkExecution<'a> {
             let sm_count = device.run(|| library.sm_count())? as usize;
             let drafter = gdp.commit_operands().is_ok();
             let (decode, prefill, commit) = device.run(|| {
-                let decode = PhasePrograms::bind(programs, geom, resolved, NemoChonkMqaMode::Decode)?;
-                let prefill = PhasePrograms::bind(programs, geom, resolved, NemoChonkMqaMode::Prefill)?;
+                let trellis = resolved
+                    .core_mode
+                    .is_trellis()
+                    .then(|| {
+                        programs::TrellisPrograms::bind_trunk(
+                            device,
+                            programs,
+                            &weights,
+                            body_rows,
+                            decode_rows,
+                        )
+                        .map(Rc::new)
+                    })
+                    .transpose()?;
+                let decode = PhasePrograms::bind(
+                    programs,
+                    cfg,
+                    geom,
+                    resolved,
+                    &weights,
+                    trellis.clone(),
+                    NemoChonkMqaMode::Decode,
+                )?;
+                let prefill = PhasePrograms::bind(
+                    programs,
+                    cfg,
+                    geom,
+                    resolved,
+                    &weights,
+                    trellis,
+                    NemoChonkMqaMode::Prefill,
+                )?;
                 let commit = drafter
                     .then(|| programs::bind_gdp_commit(programs, cfg, geom, &decode.gdp_core, decode_rows))
                     .transpose()?;
@@ -727,7 +759,7 @@ impl<'a> NemoChonkExecution<'a> {
         );
         ensure!(
             self.experts.has_mtp(),
-            "NemoChonk MTP requires mounted mtp_layers.0 MXFP4 routed experts"
+            "NemoChonk MTP requires mounted mtp_layers.0 routed experts"
         );
         ensure!(
             Rc::ptr_eq(pages.stream(), &self.ranks[head].stream),
@@ -738,10 +770,10 @@ impl<'a> NemoChonkExecution<'a> {
             "NemoChonk MTP page pool differs from target DSA page pool"
         );
         let geom = programs::geometry(&self.cfg, self.ranks.len())?;
-        let mtp_progs = self.ranks[head]
-            .stream
-            .device
-            .run(|| MtpPrograms::bind(programs, geom, &self.resolved))?;
+        let head_dev = self.ranks[head].stream.device;
+        let mtp_progs = head_dev.run(|| {
+            MtpPrograms::bind(head_dev, programs, geom, &self.resolved, &weights)
+        })?;
         let capture = usize::try_from(self.resolved.prefill.unit_rows * self.resolved.prefill.waves)?;
         let mtp = NemoChonkMtp::new(
             &self.cfg,
@@ -1575,10 +1607,11 @@ impl<'a> NemoChonkExecution<'a> {
         let ctx = self.step_ctx(head, false, slot, unit_rows);
         let x_rows = ctx.ws.rows("x", rows.start, count, self.cfg.dim, 2)?;
         let out_logits = view(self.logits.buffer, 0, count * self.cfg.vocab_size * 4)?;
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| unsafe { ctx.lm_head(count, x_rows, out_logits) })?;
+        self.ranks[head].stream.device.run(|| {
+            // SAFETY: `device.run` selects `head`; `x_rows` and `out_logits` are bounds-checked
+            // views on `head`'s device retained through stream completion.
+            unsafe { ctx.lm_head(count, x_rows, out_logits) }
+        })?;
         Ok(DeviceLogits {
             ptr: out_logits.ptr,
             rows: count,

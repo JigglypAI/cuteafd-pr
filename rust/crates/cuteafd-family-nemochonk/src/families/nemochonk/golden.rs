@@ -2513,7 +2513,11 @@ fn run(args: &GoldenArgs) -> Result<()> {
     {
         serve_args.engine.media.vision = cuteafd_loader_plan::plan::MediaMode::Off;
     }
-    let input = PlanInput::open_with_families(&serve_args.snapshot, cuteafd_loader_nemochonk::FAMILIES)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+        &serve_args.snapshot,
+        serve_args.engine.core_view,
+    )?;
+    let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
     let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
     let (resolved, prefix) = serve::checked(&serve_args, &input, &cfg)?;
 

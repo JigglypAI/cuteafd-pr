@@ -19,12 +19,12 @@ use super::{
     experts::RoutedExperts,
     graphs::{JoinedGraphs, Key, Route, MTP_DRAFT_STEP_SECTION, MTP_RECORDS_SECTION},
     layers::{
-        project_linear, rotated_inputs_bytes, run_dsa_attention, run_dsa_records_only, DsaBatch,
-        LocalLatentCoord, SLOT_EH_IN,
+        project_head, project_linear, rotated_inputs_bytes, run_dsa_attention,
+        run_dsa_records_only, CompactOverrides, DsaBatch, LocalLatentCoord, SLOT_EH_IN,
     },
     programs::{MtpPrograms, PhasePrograms},
     state::indexer_page_slices,
-    weights::{MtpCoreWeights, RankWeights},
+    weights::{LinearWeight, MtpCoreWeights, RankWeights},
     workspace::{MtpDraftStaging, Workspace},
 };
 use crate::shared::{
@@ -45,8 +45,7 @@ use cuteafd_engine::{
     prefix::{DraftPageAttachment, DraftPageId, TailCopy},
 };
 use cuteafd_ffi::{
-    nemochonk::{AddRmsNormBatch, NemoChonkProjectionOutput},
-    CuteafdDeviceBuffer as Buffer, NativeLibrary,
+    nemochonk::AddRmsNormBatch, CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_nemochonk::families::nemochonk::{cache, config::NemoChonkConfig};
@@ -472,8 +471,9 @@ pub struct Target<'r, 'a> {
     pub library: &'a NativeLibrary,
     pub head_rank: usize,
     pub decode_phase: &'r PhasePrograms<'a>,
+    pub target_weights: &'r RankWeights<'a>,
     pub embedding: TargetEmbed<'r, 'a>,
-    pub head_weight: Buffer,
+    pub head_weight: LinearWeight,
     pub logits: Buffer,
     pub vocab: usize,
     /// Target decode workspace final-normed hidden rows (`x`) from the last verify/decode step.
@@ -542,7 +542,7 @@ pub(super) fn shifted_media_chunk(
 /// Native 1-layer MoE MTP executor mounted on the head GPU.
 pub struct NemoChonkMtp<'a> {
     pub pages: Rc<MtpPages<'a>>,
-    _weights: RankWeights<'a>,
+    weights: RankWeights<'a>,
     core: MtpCoreWeights,
     progs: MtpPrograms<'a>,
     ws: Workspace<'a>,
@@ -576,7 +576,7 @@ impl<'a> NemoChonkMtp<'a> {
         })?;
         Ok(Self {
             pages,
-            _weights: weights,
+            weights,
             core,
             progs,
             ws,
@@ -585,6 +585,13 @@ impl<'a> NemoChonkMtp<'a> {
             cfg: cfg.clone(),
             context,
         })
+    }
+
+    fn compact(&self) -> CompactOverrides<'_, 'a> {
+        CompactOverrides {
+            trellis: self.progs.trellis.as_ref(),
+            block_fp8: self.progs.block_fp8.as_ref(),
+        }
     }
 
     pub fn capture_rows(&self, first: usize, rows: usize) -> Result<Buffer> {
@@ -897,6 +904,8 @@ impl<'a> NemoChonkMtp<'a> {
             lib.copy_d2d_2d_async(eh_right, 2 * pitch, extra, pitch, pitch, rows, stream)?;
             project_linear(
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.ws,
                 rows,
                 t.sm_count,
@@ -946,6 +955,8 @@ impl<'a> NemoChonkMtp<'a> {
             run_dsa_records_only(
                 &self.cfg,
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.progs.kv_write,
                 &self.ws,
                 &self.core.dsa,
@@ -1028,6 +1039,8 @@ impl<'a> NemoChonkMtp<'a> {
             run_dsa_attention(
                 &self.cfg,
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.progs.kv_write,
                 &self.progs.sparse_mqa,
                 &self.ws,
@@ -1119,6 +1132,8 @@ impl<'a> NemoChonkMtp<'a> {
                 t.decode_phase,
                 &self.progs.clamped_relu2_shared,
                 shared_w,
+                &self.weights,
+                self.compact(),
                 &self.ws,
                 self.core.moe,
                 experts,
@@ -1142,16 +1157,22 @@ impl<'a> NemoChonkMtp<'a> {
             "NemoChonk MTP logits buffer smaller than {rows} x {}",
             t.vocab
         );
-        let head = t
-            .decode_phase
-            .bf16(d, t.vocab, NemoChonkProjectionOutput::F32)?;
         let draft_argmax = self.ws.rows("draft.argmax", 0, rows, 1, 4)?;
         let draft_status = self.ws.rows("draft.argmax_status", 0, rows, 1, 4)?;
         // SAFETY: `t.logits.bytes >= rows * t.vocab * 4` was checked above; `x`, `draft_argmax`,
         // and `draft_status` are live bounds-checked views in `self.ws` and `t.head_weight` is
         // resident on `stream`'s device.
         unsafe {
-            head.launch(rows, x, t.head_weight, t.logits, stream)?;
+            project_head(
+                t.decode_phase,
+                t.target_weights,
+                &self.ws,
+                rows,
+                t.head_weight,
+                x,
+                t.logits,
+                stream,
+            )?;
             t.library.cuda_logits_greedy_f32_async(
                 t.logits.ptr,
                 rows,
@@ -1870,7 +1891,6 @@ mod tests {
         Ok(())
     }
 
-<<<<<<< HEAD
     struct NoopOrder;
     impl PageOrder for NoopOrder {
         fn enqueue(&self, _: &[TailCopy]) -> Result<()> {

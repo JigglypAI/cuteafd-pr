@@ -4,8 +4,8 @@
 //! primitives reused verbatim by `mtp.rs`.
 use super::{
     experts::{RoutedExperts, SparkWave},
-    programs::PhasePrograms,
-    weights::{ClampedFfnWeights, DsaWeights, LinearWeight, MoeCoreWeights, RankWeights},
+    programs::{BlockFp8Programs, PhasePrograms, TrellisPrograms},
+    weights::{ClampedFfnWeights, DsaWeights, GdpQkv, LinearWeight, MoeCoreWeights, RankWeights},
     workspace::Workspace,
 };
 use crate::shared::{
@@ -206,8 +206,17 @@ pub unsafe fn upload_rotated_inputs(
     unsafe { ws.upload(library, "rotated_inputs", &bytes, stream) }
 }
 
-/// Project `input -> out` using either plain BF16 (`original` or unquantized linears)
-/// or Ask #301 OCP MXFP8 W8A8 (`fp8-compact`: `mxfp8_quant` -> `mxfp8_proj` -> `f32_narrow_pack`).
+/// Optional compact-core program overrides (used by MTP so `mtp_layers.0` uses its own
+/// `MtpPrograms` trellis scratch & block-FP8 bindings rather than trunk's).
+#[derive(Clone, Copy, Default)]
+pub struct CompactOverrides<'r, 'a> {
+    pub trellis: Option<&'r TrellisPrograms<'a>>,
+    pub block_fp8: Option<&'r BlockFp8Programs<'a>>,
+}
+
+/// Project `input -> out` using plain BF16 (`original` or unquantized linears),
+/// Ask #301 OCP MXFP8 W8A8 (plain Nano `fp8-compact`), MC block-128 FP8 (`Fp8Block128`),
+/// or MC dense EXL3/FITQ trellis (`k8-compact` / `k6-compact`).
 ///
 /// When `reuse_quantized_records == true`, skips `mxfp8_quant` and reuses `scratch[0..rec_bytes]`
 /// from the preceding sibling projection over the identical `input_slot` and `k`.
@@ -217,6 +226,8 @@ pub unsafe fn upload_rotated_inputs(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn project_linear(
     phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    compact: CompactOverrides<'_, '_>,
     ws: &Workspace<'_>,
     rows: usize,
     sm_count: usize,
@@ -291,6 +302,71 @@ pub unsafe fn project_linear(
             unsafe { narrow.launch(rows, 0, f32_out, out, stream)? };
             Ok(())
         }
+        LinearWeight::BlockFp8 { values, scales, k, n } => {
+            let fp8 = compact
+                .block_fp8
+                .or(phase.block_fp8.as_ref())
+                .context("BlockFp8 linear weight mounted without bound Fp8Projections")?;
+            // SAFETY: caller guarantees live operand buffers on `stream`'s device; `ws.plane("scratch")`
+            // holds at least 256 B of block-FP8 scratch ordered on `stream`.
+            unsafe {
+                fp8.launch_body(ws.plane("scratch")?, rows, k, n, input, values, scales, out, stream)
+            }
+        }
+        LinearWeight::Trellis { index, .. } => {
+            let trellis = compact
+                .trellis
+                .or(phase.trellis.as_deref())
+                .context("Trellis linear weight mounted without bound TrellisPrograms")?;
+            let w = weights.trellis_weight(index)?;
+            let decode = phase.mode == NemoChonkMqaMode::Decode;
+            trellis.launch_body(w, rows, input, out, decode, stream)
+        }
+    }
+}
+
+/// Project `input` (`BF16 [rows, dim]`) through the vocabulary head (`output`) into FP32 `logits`
+/// (`F32 [rows, vocab]`) across BF16, MC `fp8-compact`, and MC `k8-compact`/`k6-compact` views.
+///
+/// # Safety
+/// All operand buffers are live on `stream`'s device and retained until stream drain.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn project_head(
+    phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    ws: &Workspace<'_>,
+    rows: usize,
+    head: LinearWeight,
+    input: Buffer,
+    logits: Buffer,
+    stream: *mut c_void,
+) -> Result<()> {
+    match head {
+        LinearWeight::Bf16 { weight, k, n } => {
+            let proj = phase.bf16(k, n, NemoChonkProjectionOutput::F32)?;
+            // SAFETY: `proj` matches `(k, n)` BF16->F32; caller guarantees live operand buffers on `stream`.
+            unsafe { proj.launch(rows, input, weight, logits, stream)? };
+            Ok(())
+        }
+        LinearWeight::BlockFp8 { values, scales, k, n } => {
+            let fp8 = phase
+                .block_fp8
+                .as_ref()
+                .context("BlockFp8 head mounted without bound Fp8Projections")?;
+            // SAFETY: caller guarantees live operand buffers on `stream`; `ws.plane("scratch")` holds FP8 scratch.
+            unsafe {
+                fp8.launch_head(ws.plane("scratch")?, rows, k, n, input, values, scales, logits, stream)
+            }
+        }
+        LinearWeight::Trellis { index, .. } => {
+            let trellis = phase
+                .trellis
+                .as_deref()
+                .context("Trellis head mounted without bound TrellisPrograms")?;
+            let w = weights.trellis_weight(index)?;
+            trellis.launch_head(w, rows, input, logits, stream)
+        }
+        LinearWeight::Mxfp8 { .. } => bail!("NemoChonk vocabulary head is never MXFP8"),
     }
 }
 
@@ -362,6 +438,9 @@ pub unsafe fn project_linear_f32(
                 )?;
             }
             Ok(())
+        }
+        LinearWeight::BlockFp8 { .. } | LinearWeight::Trellis { .. } => {
+            bail!("NemoChonk TP2 FP32 partial projection is not yet implemented for BlockFp8/Trellis core")
         }
     }
 }
@@ -448,6 +527,8 @@ pub unsafe fn init_wide_residual(
 pub unsafe fn run_dsa_records_only(
     cfg: &NemoChonkConfig,
     phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    compact: CompactOverrides<'_, '_>,
     kv_write: &NemoChonkKvCacheWrite<'_>,
     ws: &Workspace<'_>,
     dsa_w: &DsaWeights,
@@ -466,8 +547,8 @@ pub unsafe fn run_dsa_records_only(
     // SAFETY: `x`, `slots`, and carved stage slices (`k`, `v`, `idx_k`) are disjoint bounds-checked
     // views in `ws`; caller guarantees `dsa_w` weights and `dsa_batch` caches are live on `stream`'s device.
     unsafe {
-        project_linear(phase, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, false, stream)?;
-        project_linear(phase, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
+        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, false, stream)?;
+        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
         kv_write.launch(
             KvCacheWriteBatch {
                 rows,
@@ -539,6 +620,8 @@ pub fn check_dsa_indexer_reuse(
 pub unsafe fn run_dsa_attention(
     cfg: &NemoChonkConfig,
     phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    compact: CompactOverrides<'_, '_>,
     kv_write: &NemoChonkKvCacheWrite<'_>,
     sparse_mqa: &NemoChonkSparseMqa<'_>,
     ws: &Workspace<'_>,
@@ -581,9 +664,9 @@ pub unsafe fn run_dsa_attention(
     // `topk_indices` provenance fail-closed; caller guarantees weights, caches, and `out` live on `stream`.
     unsafe {
         // Q, K, V share input `x` (`SLOT_X`); under `fp8-compact` only `wq` runs `mxfp8_quant`.
-        project_linear(phase, ws, rows, sm_count, dsa_w.wq, x, SLOT_X, q, false, stream)?;
-        project_linear(phase, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, true, stream)?;
-        project_linear(phase, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
+        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wq, x, SLOT_X, q, false, stream)?;
+        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, true, stream)?;
+        project_linear(phase, weights, compact, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
         kv_write.launch(
             KvCacheWriteBatch {
                 rows,
@@ -611,7 +694,7 @@ pub unsafe fn run_dsa_attention(
                 q_normed,
                 stream,
             )?;
-            project_linear(phase, ws, rows, sm_count, idx_w.wq_b, q_normed, SLOT_DSA_QN, idx_q, false, stream)?;
+            project_linear(phase, weights, compact, ws, rows, sm_count, idx_w.wq_b, q_normed, SLOT_DSA_QN, idx_q, false, stream)?;
             phase
                 .bf16(d, cfg.dsa.head_dim, NemoChonkProjectionOutput::Bf16)?
                 .launch(rows, x, idx_w.wk, idx_k, stream)?;
@@ -750,7 +833,20 @@ pub unsafe fn run_dsa_attention(
                 )?;
             }
         }
-        project_linear(phase, ws, rows, sm_count, dsa_w.wo, o, SLOT_DSA_O, out, false, stream)?;
+        project_linear(
+            phase,
+            weights,
+            compact,
+            ws,
+            rows,
+            sm_count,
+            dsa_w.wo,
+            o,
+            SLOT_DSA_O,
+            out,
+            false,
+            stream,
+        )?;
     }
     Ok(())
 }
@@ -762,6 +858,8 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub cfg: &'r NemoChonkConfig,
     pub phase: &'r PhasePrograms<'a>,
     pub clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
+    pub weights: &'r RankWeights<'a>,
+    pub compact: CompactOverrides<'r, 'a>,
     pub ws: &'r Workspace<'a>,
     pub moe: MoeCoreWeights,
     pub experts: &'r mut RoutedExperts<'a>,
@@ -835,6 +933,8 @@ where
         phase: &'r PhasePrograms<'a>,
         clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
         shared_w: usize,
+        weights: &'r RankWeights<'a>,
+        compact: CompactOverrides<'r, 'a>,
         ws: &'r Workspace<'a>,
         moe: MoeCoreWeights,
         experts: &'r mut RoutedExperts<'a>,
@@ -857,6 +957,8 @@ where
             cfg,
             phase,
             clamped_relu2_shared,
+            weights,
+            compact,
             ws,
             moe,
             experts,
@@ -995,6 +1097,8 @@ where
         unsafe {
             project_linear(
                 self.phase,
+                self.weights,
+                self.compact,
                 self.ws,
                 self.rows,
                 self.sm_count,
@@ -1009,6 +1113,8 @@ where
                 .launch(self.rows, self.act, self.act, self.stream)?;
             project_linear(
                 self.phase,
+                self.weights,
+                self.compact,
                 self.ws,
                 self.rows,
                 self.sm_count,
@@ -1214,7 +1320,7 @@ impl<'a> StepCtx<'_, 'a> {
         let sub = block.mixer_sublayer;
         let ranks = self.phase.ranks;
         let x = self.ws.rows("x", 0, self.rows, d, 2)?;
-        let gw = self.weights.gdp(sub)?;
+        let gw = self.weights.gdp(self.cfg, sub)?;
         let g = &self.cfg.gdp;
         ensure!(
             ranks > 0
@@ -1240,21 +1346,67 @@ impl<'a> StepCtx<'_, 'a> {
         let (mixed_qkv, gate, gdp_out, beta_logits, decay) = (st[0], st[1], st[2], st[3], st[4]);
         let slots = self.ws.rows("gdp.slots", 0, self.rows, 1, 4)?;
         let seq_first = self.ws.rows("gdp.first", 0, self.rows, 1, 4)?;
-        let wo_out = if f32_out {
-            NemoChonkProjectionOutput::F32
-        } else {
-            NemoChonkProjectionOutput::Bf16
-        };
+        let compact = CompactOverrides::default();
         // SAFETY: `x`, `slots`, `seq_first`, and carved stage planes (`mixed_qkv..decay`) are
         // disjoint bounds-checked views of `self.ws`; caller guarantees `gw`, GDP state `b`, and
         // `out` live on `self.stream`'s device and outlive queued work.
         unsafe {
-            self.phase
-                .bf16(d, conv_w, NemoChonkProjectionOutput::Bf16)?
-                .launch(self.rows, x, gw.wqkv, mixed_qkv, self.stream)?;
-            self.phase
-                .bf16(d, out_w, NemoChonkProjectionOutput::Bf16)?
-                .launch(self.rows, x, gw.wo_gate, gate, self.stream)?;
+            match gw.qkv {
+                GdpQkv::Fused(wqkv) => {
+                    self.phase
+                        .bf16(d, conv_w, NemoChonkProjectionOutput::Bf16)?
+                        .launch(self.rows, x, wqkv, mixed_qkv, self.stream)?;
+                }
+                GdpQkv::Split { wq, wk, wv } => {
+                    let (q_dim, k_dim, v_dim) = (g.q_dim() / ranks, g.k_dim() / ranks, g.v_dim() / ranks);
+                    if self.rows == 1 {
+                        let q_out = view(mixed_qkv, 0, q_dim * 2)?;
+                        let k_out = view(mixed_qkv, q_dim * 2, k_dim * 2)?;
+                        let v_out = view(mixed_qkv, (q_dim + k_dim) * 2, v_dim * 2)?;
+                        project_linear(self.phase, self.weights, compact, self.ws, 1, self.sm_count, wq, x, SLOT_X, q_out, false, self.stream)?;
+                        project_linear(self.phase, self.weights, compact, self.ws, 1, self.sm_count, wk, x, SLOT_X, k_out, false, self.stream)?;
+                        project_linear(self.phase, self.weights, compact, self.ws, 1, self.sm_count, wv, x, SLOT_X, v_out, false, self.stream)?;
+                    } else {
+                        // Leave scratch[0..256] disjoint for BlockFp8 256-byte scratch.
+                        let scratch = self.ws.plane("scratch")?;
+                        let dst_pitch = conv_w * 2;
+                        for (proj, col_off, part_dim) in [
+                            (wq, 0usize, q_dim),
+                            (wk, q_dim, k_dim),
+                            (wv, q_dim + k_dim, v_dim),
+                        ] {
+                            let part_pitch = part_dim * 2;
+                            let part_out = view(scratch, 256, self.rows * part_pitch)?;
+                            project_linear(self.phase, self.weights, compact, self.ws, self.rows, self.sm_count, proj, x, SLOT_X, part_out, false, self.stream)?;
+                            let dst_off = col_off * 2;
+                            let dst = view(mixed_qkv, dst_off, mixed_qkv.bytes - dst_off)?;
+                            self.library.copy_d2d_2d_async(
+                                dst,
+                                dst_pitch,
+                                part_out,
+                                part_pitch,
+                                part_pitch,
+                                self.rows,
+                                self.stream,
+                            )?;
+                        }
+                    }
+                }
+            }
+            project_linear(
+                self.phase,
+                self.weights,
+                compact,
+                self.ws,
+                self.rows,
+                self.sm_count,
+                gw.wo_gate,
+                x,
+                SLOT_X,
+                gate,
+                false,
+                self.stream,
+            )?;
             self.phase
                 .bf16(d, heads, NemoChonkProjectionOutput::Bf16)?
                 .launch(self.rows, x, gw.w_decay, decay, self.stream)?;
@@ -1286,9 +1438,35 @@ impl<'a> StepCtx<'_, 'a> {
                 },
                 self.stream,
             )?;
-            self.phase
-                .bf16(out_w, d, wo_out)?
-                .launch(self.rows, gdp_out, gw.wo, out, self.stream)?;
+            if f32_out {
+                project_linear_f32(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    gw.wo,
+                    gdp_out,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            } else {
+                project_linear(
+                    self.phase,
+                    self.weights,
+                    compact,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    gw.wo,
+                    gdp_out,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1317,6 +1495,8 @@ impl<'a> StepCtx<'_, 'a> {
             run_dsa_attention(
                 self.cfg,
                 self.phase,
+                self.weights,
+                CompactOverrides::default(),
                 &self.phase.kv_write,
                 &self.phase.sparse_mqa,
                 self.ws,
@@ -1442,6 +1622,8 @@ impl<'a> StepCtx<'_, 'a> {
             )?;
             project_linear(
                 self.phase,
+                self.weights,
+                CompactOverrides::default(),
                 self.ws,
                 self.rows,
                 self.sm_count,
@@ -1471,6 +1653,8 @@ impl<'a> StepCtx<'_, 'a> {
             } else {
                 project_linear(
                     self.phase,
+                    self.weights,
+                    CompactOverrides::default(),
                     self.ws,
                     self.rows,
                     self.sm_count,
@@ -1582,6 +1766,8 @@ impl<'a> StepCtx<'_, 'a> {
         unsafe {
             project_linear(
                 self.phase,
+                self.weights,
+                CompactOverrides::default(),
                 self.ws,
                 self.rows,
                 self.sm_count,
@@ -1611,6 +1797,8 @@ impl<'a> StepCtx<'_, 'a> {
             } else {
                 project_linear(
                     self.phase,
+                    self.weights,
+                    CompactOverrides::default(),
                     self.ws,
                     self.rows,
                     self.sm_count,
@@ -1807,6 +1995,8 @@ impl<'a> StepCtx<'_, 'a> {
                         self.phase,
                         &self.phase.clamped_relu2_shared,
                         shared_w,
+                        self.weights,
+                        CompactOverrides::default(),
                         self.ws,
                         moe_w,
                         experts,
@@ -1994,13 +2184,20 @@ impl<'a> StepCtx<'_, 'a> {
         x_rows: Buffer,
         logits: Buffer,
     ) -> Result<()> {
-        let proj = self
-            .phase
-            .bf16(self.cfg.dim, self.cfg.vocab_size, NemoChonkProjectionOutput::F32)?;
-        // SAFETY: `proj` matches `(dim, vocab_size)` BF16->F32; caller guarantees `x_rows`,
-        // `head_weight`, and `logits` are live, appropriately sized buffers on `self.stream`.
-        unsafe { proj.launch(count, x_rows, self.weights.head()?, logits, self.stream)? };
-        Ok(())
+        // SAFETY: caller guarantees `x_rows`, head weights, and `logits` are live, appropriately
+        // sized buffers on `self.stream`'s device retained through completion.
+        unsafe {
+            project_head(
+                self.phase,
+                self.weights,
+                self.ws,
+                count,
+                self.weights.head()?,
+                x_rows,
+                logits,
+                self.stream,
+            )
+        }
     }
 }
 
