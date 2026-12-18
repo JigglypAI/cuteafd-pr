@@ -941,8 +941,15 @@ pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)
     }
     manifest["families"]["dense_trellis_k6"] = json!({"abi_version": 1, "row_policies": policies, "v41_programs": own});
     let list = manifest["programs"].as_array_mut().unwrap();
-    // The planner only looks for them by name.
-    list.extend(own.iter().map(|name| json!({"name": format!("dense_trellis_k6_{name}")})));
+    // Fused V4.1 MUL1 decode programs must record capacity_rows=128 and geometry.exact_row_cap=128 (#912 Stage 1).
+    list.extend(own.iter().map(|name| {
+        if name.starts_with("v41_mul1_decode_") {
+            json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": 128,
+                "geometry": {"exact_row_cap": 128}})
+        } else {
+            json!({"name": format!("dense_trellis_k6_{name}")})
+        }
+    }));
     for (name, mut entry) in entries {
         entry["name"] = json!(format!("dense_trellis_k6_{name}"));
         entry["capacity_rows"] = json!(4096);
