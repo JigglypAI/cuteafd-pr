@@ -2795,6 +2795,8 @@ mod probed_decode_tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum HintEvent {
+        Prefill(i32, Option<u32>),
+        Restore(i32, usize, u32),
         Hint(Vec<(Vec<u32>, Vec<u32>)>),
         Draft,
         Shape(usize, usize, usize),
@@ -2872,11 +2874,17 @@ mod probed_decode_tests {
         fn log_table_stats(&self, _: &str) {}
         fn prefill_device(&self, _: &mut Placed, _: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool)
             -> Result<Option<DeviceLogits>> { unreachable!() }
+        fn open_draft_at_points(&self) -> bool { true }
+        fn restore_draft(&self, placement: &Placed, end: usize, tokens: &[u32], _: &mut Draft) -> Result<()> {
+            self.hint_events.borrow_mut().push(HintEvent::Restore(placement.slot, end, tokens[end]));
+            Ok(())
+        }
         fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placed, Draft>],
             _: &cuteafd_engine::prefix::RefPagePool,
             _: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome)
             -> Result<Vec<Result<()>>> {
             for member in sequences {
+                self.hint_events.borrow_mut().push(HintEvent::Prefill(member.placement.slot, member.next));
                 member.placement.len += member.tokens.len();
             }
             self.packed.take().expect("missing packed fixture outcome")
@@ -2948,6 +2956,44 @@ mod probed_decode_tests {
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
             ticket: console::Ticket::new(slot as u64, 0, None), loop_abort, looped: false }, receive)
+    }
+
+    #[test]
+    fn packed_predictor_holds_only_the_marked_members_next_token() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        engine.packed.replace(Some(Ok(vec![Ok(()), Ok(())])));
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut receivers = Vec::new();
+        let mut group = Vec::new();
+        for slot in 0..2 {
+            let (active, rx) = request(&dir, slot, None);
+            receivers.push(rx);
+            let tokens = vec![1 + slot as u32; 72];
+            let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 0, slot })?.placement;
+            let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+            let points = if slot == 0 { vec![(0, 64)] } else { vec![] };
+            group.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
+                plan: PointPlan { chunks: vec![64, 72], points }, chunks: 0, failure: PrefillFailure::Local,
+                placement, capacity: active.capacity, lease: active.lease, seq: Draft,
+                logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
+                busy: 0.0, phases: [0.0; 2], id: slot as u64, ticket: active.ticket });
+        }
+        for outcome in prefill_group(&engine, &family, &mut cache, &mut selector, &mut group, true) {
+            assert!(matches!(outcome?, Chunk::More));
+        }
+        assert_eq!(cache.peek(&group[0].tokens, true), 64);
+        assert_eq!(cache.peek(&group[1].tokens, true), 0);
+        assert_eq!(*engine.hint_events.borrow(), [
+            HintEvent::Prefill(0, None), HintEvent::Prefill(1, Some(2)), HintEvent::Restore(0, 64, 1)]);
+        Ok(())
     }
 
     #[test]
