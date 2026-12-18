@@ -1708,7 +1708,7 @@ pub(super) fn log_runtime_base(lib: &cuteafd_ffi::NativeLibrary, admitted: &Admi
     Ok(())
 }
 
-mod backing;
+pub(super) mod backing;
 use crate::shared::prefix::cuda_copy::StagedChunks;
 
 fn stage_prefix(lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>, args: &crate::cli::NativeServeArgs,

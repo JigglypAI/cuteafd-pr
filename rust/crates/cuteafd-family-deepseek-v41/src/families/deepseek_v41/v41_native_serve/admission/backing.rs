@@ -74,9 +74,106 @@ pub(super) fn additional(live: Granularity, planned: u64, pending: &[u64]) -> Re
         .and_then(|n| n.checked_add(rounded - small)).context("V4.1 request backing")
 }
 
+/// Only the peer has an isolated measurement interval. The coordinator opens
+/// three snapshot streams in the cache constructor, with independent backing.
+pub(in super::super) struct PeerCacheSample {
+    used: u64,
+    direct: u64,
+    rounding: Granularity,
+}
+
+impl PeerCacheSample {
+    pub(in super::super) fn capture(device: crate::shared::memory::device::Device<'_>) -> Result<Self> {
+        use cuteafd_ffi::memory_ledger::{Space, snapshot};
+        ensure!(device.id == 1, "KV peer measurement requires the non-snapshot device");
+        let (free, total) = device.run(|| Ok(device.library.cuda_memory_info()?))?;
+        let ledger = snapshot();
+        Ok(Self {
+            used: total.checked_sub(free).context("invalid device memory sample")? as u64,
+            direct: ledger.total(Space::Device, device.id) as u64,
+            rounding: ledger.granularity.get(&(Space::Device, device.id)).copied().unwrap_or_default(),
+        })
+    }
+
+    /// A fragmented small-request pool can already have space that the
+    /// sizes-only forecast cannot see. Keep all independent blocks and the
+    /// pre-pool backing. Replace just the incremental cost of the KV requests.
+    fn backing(&self, after: &Self, pending: &[u64], pre: u64) -> Result<u64> {
+        let page = SM120_ALLOCATION_GRANULARITY_BYTES;
+        let raw = pending.iter().sum::<u64>();
+        let small = pending.iter().filter(|&&n| !independent_request(n)).sum::<u64>();
+        let independent = raw - small + independent_backing_slack(pending.iter().copied())?;
+        let physical = after.used.checked_sub(self.used).context("V4.1 peer occupancy fell during KV allocation")?;
+        ensure!(after.direct.checked_sub(self.direct) == Some(raw)
+            && after.rounding.small_bytes.checked_sub(self.rounding.small_bytes) == Some(small as usize)
+            && after.rounding.large_requests.checked_sub(self.rounding.large_requests)
+                == Some(pending.iter().filter(|&&n| independent_request(n)).count()),
+            "V4.1 peer KV allocation ledger differs from requests");
+        ensure!(physical % page == 0 && physical >= independent && physical <= independent + small.next_multiple_of(page),
+            "V4.1 inconsistent peer KV growth {physical} for {independent} independent and {small} pooled bytes");
+        pre.checked_add(physical).and_then(|n| n.checked_sub(raw)).context("V4.1 invalid measured KV backing")
+    }
+
+    pub(in super::super) fn apply(&self, after: Self, pool: &mut super::Admitted, slots: usize, replicated: bool)
+        -> Result<()> {
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{
+            BACKING_OWNER, pre_pool_tails, whole_gpu_reserve,
+        };
+        use cuteafd_loader_placement::placement::planner::{evaluate, Location};
+        if whole_gpu_reserve() { return Ok(()); }
+        let pending = &requests(2, slots, pool.pages[0], replicated, pool.spark_host_cache_active())?[1];
+        let plan = &mut pool.solved;
+        let arenas = pre_pool_tails(&plan.facts, 1)?;
+        let pre = additional(self.rounding, arenas, &[])?;
+        let forecast = additional(self.rounding, arenas, pending)?;
+        let measured = self.backing(&after, pending, pre)?;
+        tracing::info!(gpu = 1, raw_bytes = after.direct - self.direct, physical_bytes = after.used - self.used,
+            forecast, measured, "V4.1 peer KV allocation backing");
+        if forecast == measured { return Ok(()); }
+        let location = Location::coordinator(1);
+        let owner = plan.facts.allocations.iter_mut().find(|a| a.location == location && a.group == BACKING_OWNER)
+            .context("missing peer allocation backing")?;
+        ensure!(owner.bytes == forecast, "V4.1 peer backing changed since pool adoption");
+        owner.bytes = measured;
+        owner.shape = vec![measured];
+        plan.phases = evaluate(&plan.facts, &plan.budgets)?;
+        pool.placement.items[1] = plan.items(location)?;
+        cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exl3_27449_peer_reuses_live_backing_only_for_pooled_requests() -> Result<()> {
+        // Both #27449 arms, C32, 4272 pages and 112 private tails.
+        let pending = &requests(2, 32, 4384, false, false)?[1];
+        let before = PeerCacheSample {
+            used: 98_708_029_440, direct: 97_602_703_996,
+            rounding: Granularity { small_bytes: 59_039_740, large_requests: 330, tail: 231_853_440 + 1_777_668 },
+        };
+        let mut after = PeerCacheSample {
+            used: 99_553_181_696, direct: 98_445_567_868,
+            rounding: Granularity { small_bytes: 60_880_124, large_requests: 354, tail: 231_853_440 + 6_163_204 },
+        };
+        let pre = additional(before.rounding, 231_853_440, &[])?;
+        let forecast = additional(before.rounding, 231_853_440, pending)?;
+        assert_eq!(forecast, 6_163_204);
+        assert_eq!(before.backing(&after, pending, pre)?, 4_066_052);
+        after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
+        assert_eq!(before.backing(&after, pending, pre)?, forecast);
+        after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
+        assert!(before.backing(&after, pending, pre).is_err());
+        after.used -= 3 * SM120_ALLOCATION_GRANULARITY_BYTES;
+        assert!(before.backing(&after, pending, pre).is_err());
+        after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
+        after.direct -= 1;
+        assert!(before.backing(&after, pending, pre).is_err());
+        Ok(())
+    }
 
     #[test]
     fn backing_matches_physical_requests_at_boundaries() -> Result<()> {

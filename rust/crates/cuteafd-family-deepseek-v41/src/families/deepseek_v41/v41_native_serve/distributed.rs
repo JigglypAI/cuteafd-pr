@@ -595,6 +595,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
         rtx_expert_layers=expert_layers,"dual RTX cache reservation after fixed allocations");
     let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session)?;
+    let peer = admission::backing::PeerCacheSample::capture(devices[1])?;
     let mut requests = if args.tp2_attention {
         Requests::new_replicated_with_dmabuf(
             &lib,
@@ -616,6 +617,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             dmabuf_kv,
         )?
     };
+    peer.apply(admission::backing::PeerCacheSample::capture(devices[1])?,
+        &mut pool, args.concurrency as usize, args.tp2_attention)?;
     pass.configure_cache_replicas(requests.cache())?;
     if let Some(second) = &mut second { second.configure_cache_replicas(requests.cache())?; }
     for (slot, _) in &mut prefill_slots.slots { slot.configure_cache_replicas(requests.cache())?; }
