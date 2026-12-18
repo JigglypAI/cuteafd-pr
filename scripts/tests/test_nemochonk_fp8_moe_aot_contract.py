@@ -151,6 +151,9 @@ def test_verify_accepts_and_validates_clamped_relu2_manifests(tmp_path: Path):
                     "abi_version": packager.ABI_VERSION, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
                     "segments": segments, "reply_producers": [],
                     "capacities": [{"capacity": 128, "scratch_bytes": 4096}],
+                    "decode_recipe": [
+                        {"capacity": 128, "recipe": {"up": {"k": 1}, "down": {"k": 1}, "combine": {"slots": 8}}},
+                    ],
                     "prefill_forms": {"w8a16": [], "w8a8": []},
                 }
             },
@@ -250,6 +253,7 @@ void _mlir_prog_seg(void** args, int32_t num_args) {
             "stem": "prog_m128", "capacity": 128, "scratch": 4096, "form": "auto",
             "segmented": False, "minimum_rows": 0, "act_row_bytes": 4224, "core_only": False,
             "entry": "_mlir_prog_m128",
+            "decode_recipe": {"up": {"k": 1}, "down": {"k": 1}, "combine": {"slots": 8}},
             "arithmetic_routes": [{"end_rows": 128, "route_id": 3}],
             "weight_read_grouping": {"contract": "exact_grouping", "segments": [{"end_rows": 128, "group_rows": 128}]},
         },
