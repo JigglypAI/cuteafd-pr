@@ -419,6 +419,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
     }
     // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
+    fn open_draft_at_points(&self) -> bool { !self.block() }
     fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }
     fn snapshot_compatible(&self, saved: &Self::Meta, frontier: usize, neural: bool) -> bool {
         !neural || self.block() || saved.supports_predictors(frontier)

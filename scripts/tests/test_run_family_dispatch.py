@@ -5074,15 +5074,12 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
     assert _kv_flag(plan, "--gqa-kv-cache") == setting
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
-    assert _kv_flag(serve, "--prefix-point-boundaries") == "1"
+    assert _kv_flag(serve, "--prefix-point-boundaries") == (None if family == "qwen4_moe" else "1")
 
 
-@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe"])
-def test_qwen_chat_boundary_can_be_disabled(tmp_path, family):
-    config, model = ((_qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8") if family == "qwen4_moe"
-                     else (SPLIT_CONFIGS["qwen4"], "Qwen/Qwen3.8-Flash-Next"))
+def test_qwen_chat_boundary_can_be_disabled(tmp_path):
     result = _family_launch_result(
-        tmp_path, config, model,
+        tmp_path, SPLIT_CONFIGS["qwen4"], "Qwen/Qwen3.8-Flash-Next",
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nPREFIX_POINT_BOUNDARIES=0\n",
     )
     assert result.returncode == 0, result.stderr

@@ -137,6 +137,9 @@ pub trait Backend<'a> {
     }
     /// Plan all frontiers before prefill so windowed drafters can skip dead chunks.
     fn plan_draft_context(&self, _placement: &Self::Placement, _end: usize, _points: &[usize]) -> Result<()> { Ok(()) }
+    /// A shifted predictor must not consume the first token outside a snapshot.
+    /// At a planned chunk-end mark, prefill as for prompt end and restore after capture.
+    fn open_draft_at_points(&self) -> bool { false }
     fn needs_snapshot_filter(&self, _neural: bool) -> bool { false }
     fn snapshot_compatible(&self, _saved: &Self::Meta, _frontier: usize, _neural: bool) -> bool { true }
     /// Start reading a prompt's token-table rows ahead of its prefill:
@@ -901,7 +904,10 @@ mod readiness_tests {
         assert!(next.starts_with(&first[..boundary]));
         // The live scheduler must use these points and retain all three frontiers.
         let source = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1;
-        for fragment in ["prefix.points()", "&p.keys.tokens()[..point]", "retain_prompt(", "SnapshotKind::Turn"] {
+        assert!(open_draft_point(&plan, 0, boundary, true));
+        assert!(!open_draft_point(&plan, 0, boundary, false));
+        assert!(!open_draft_point(&plan, 1, tokens.len(), true));
+        for fragment in ["prefix.points()", "finish_point(", "retain_prompt(", "SnapshotKind::Turn"] {
             assert!(source.contains(fragment), "scheduler lost {fragment}");
         }
         Ok(())
@@ -1104,6 +1110,31 @@ pub fn observe_prefill<T>(body: impl FnOnce() -> Result<T>) -> Result<(T, usize)
     Ok((result?, units.unwrap_or(1)))
 }
 
+fn open_draft_point(plan: &PointPlan, chunk: usize, end: usize, enabled: bool) -> bool {
+    enabled && plan.points.contains(&(chunk, end))
+}
+
+// Packed and single-sequence prefill share the ordering. Even when capture is skipped
+// (cold probe, full cache), the live predictor must consume the held token exactly once.
+fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    p: &mut Prefill<'_, B::Placement, B::Draft>, neural: bool) -> Result<()> {
+    for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
+        cache.capture_session(p.ticket.session());
+        if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
+            p.keys.spans(), &p.placement, After::default()) {
+            tracing::warn!("snapshot point {point} not retained: {error:#}");
+        }
+    }
+    if open_draft_point(&p.plan, p.chunks, p.done, effective_neural(neural, &p.job.probe) && engine.open_draft_at_points()) {
+        p.seq = B::Draft::default();
+        engine.restore_draft(&p.placement, p.done, &p.tokens, &mut p.seq)
+            .inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+    }
+    p.chunks += 1;
+    Ok(())
+}
+
 fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, selector: &mut TokenSelector<'a>,
     group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
@@ -1119,10 +1150,11 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         let mut sequences = Vec::with_capacity(group.len());
         let mut outputs = Vec::with_capacity(group.len());
         for (p, &end) in group.iter_mut().zip(&ends) {
+            let open = open_draft_point(&p.plan, p.chunks, end, effective_neural(neural, &p.job.probe) && engine.open_draft_at_points());
             let Prefill { job, constraint, tokens, done, placement, seq, first, prompt_row, resume, .. } = p;
             let start = placement.len();
             sequences.push(PrefillSeq { placement, tokens: &tokens[*done..end], start,
-                next: tokens.get(end).copied(), draft: seq, neural: effective_neural(neural, &job.probe) });
+                next: if open { None } else { tokens.get(end).copied() }, draft: seq, neural: effective_neural(neural, &job.probe) });
             outputs.push((&*job, constraint, first, prompt_row, tokens.len(), end, *resume));
         }
         observe_prefill(|| engine.prefill_packed(&mut sequences, cache.pool(), &mut |i, logits| {
@@ -1167,14 +1199,7 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
             if let Some(units) = units.filter(|_| end == p.tokens.len()) {
                 probe::prefill_units(&p.job.probe, units);
             }
-            for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
-                cache.capture_session(p.ticket.session());
-                if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
-                    p.keys.spans(), &p.placement, After::default()) {
-                    tracing::warn!("snapshot point {point} not retained: {error:#}");
-                }
-            }
-            p.chunks += 1;
+            finish_point(engine, family, cache, p, neural)?;
             Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
         }).collect()
 }
@@ -1545,8 +1570,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         };
                     }
                     if effective_neural(neural, &p.job.probe) {
-                        engine.prefill_draft(&p.placement, start, chunk, p.tokens.get(end).copied(),
-                            &mut p.seq)?;
+                        let open = open_draft_point(&p.plan, p.chunks, end, engine.open_draft_at_points());
+                        let next = if open { None } else { p.tokens.get(end).copied() };
+                        engine.prefill_draft(&p.placement, start, chunk, next, &mut p.seq)?;
                     }
                     Ok(Ok(()))
                 });
@@ -1555,15 +1581,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let outcome = result.inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
                 p.commit_chunk(end, outcome)?;
                 p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
-                // Intermediate snapshot points this chunk ends at (off unless configured).
-                for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
-                    cache.capture_session(p.ticket.session());
-                    if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, &p.keys.tokens()[..point], p.keys.spans(), &p.placement,
-                        After::default()) {
-                        tracing::warn!("snapshot point {point} not retained: {error:#}");
-                    }
-                }
-                p.chunks += 1;
+                finish_point(engine, &family, &mut cache, p, neural)?;
                 Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
