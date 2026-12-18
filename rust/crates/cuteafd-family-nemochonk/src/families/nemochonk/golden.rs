@@ -1014,11 +1014,27 @@ fn run_prompts(
     if let Some(dir) = dump_dir {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // golden-run compares this receipt across prefill wave counts, alongside
+    // the full generation / MTP logits. Capture the state before any proposal.
+    let mut frontiers = BTreeMap::new();
     let mut results = Vec::with_capacity(prompts.len());
     for entry in prompts {
         let capacity = entry.input_ids.len() + max_new_tokens + PAGE_ROWS;
         let mut p = harness.open_cold(0, capacity)?;
         let pos0 = harness.prefill_last_host(&mut p, &entry.input_ids)?;
+        if dump_dir.is_some() {
+            let mut state = harness.state_digest(&p)?;
+            let mut hash = Sha256::new();
+            for value in &pos0 {
+                hash.update(value.to_le_bytes());
+            }
+            state.insert("prefill_logits".into(), hex_digest(hash));
+            ensure!(
+                frontiers.insert(&entry.id, state).is_none(),
+                "duplicate dump prompt id {:?}",
+                entry.id
+            );
+        }
         let (tok0, _) = argmax_f32(&pos0)?;
         let pos0_top5 = top5_f32(&pos0);
 
@@ -1173,6 +1189,12 @@ fn run_prompts(
             mtp_logits_file,
             bisect_blocks,
         });
+    }
+    if let Some(dir) = dump_dir {
+        fs::write(
+            dir.join("logits-sha256.json"),
+            serde_json::to_vec_pretty(&frontiers)?,
+        )?;
     }
     Ok(results)
 }

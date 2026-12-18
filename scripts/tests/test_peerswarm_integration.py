@@ -149,3 +149,30 @@ def test_golden_run_takes_a_seed_gpu_lock():
     assert golden.sm121_locks('kakapo') == ['kakapo', 'kakapo-gpu']
     assert golden.sm121_locks('cassowary') == ['cassowary', 'cassowary-gpu']
     assert golden.sm121_locks('rhea') == ['rhea']
+
+
+def test_golden_run_consolidated_mistral_snapshot(tmp_path):
+    golden = _load_script('golden-run', REPO / 'scripts/bench/golden-run.py')
+    snapshot = tmp_path / 'models--org--nano/snapshots/rev'
+    snapshot.mkdir(parents=True)
+    (snapshot / 'params.json').write_text(json.dumps({'vocab_size': 262144}))
+    assert golden.resolve_model('org/nano@rev', hub=tmp_path)[0] == snapshot
+    assert golden.vocab_size(snapshot) == 262144
+    args = ['--snapshot', '{snapshot}', '--dump-dir', '{out}/data']
+    assert golden.golden_args('nemochonk', args) == ['nemochonk-golden', *args]
+    (snapshot / 'config.json').write_text(json.dumps({'text_config': {'vocab_size': 32000}}))
+    assert golden.vocab_size(snapshot) == 32000
+
+
+def test_nemochonk_wave_pair_requires_logits_and_frontier_receipts(tmp_path, monkeypatch):
+    golden = _load_script('golden-run', REPO / 'scripts/bench/golden-run.py')
+    monkeypatch.setattr(golden, 'numpy_python', lambda: None)
+    state = dict(root=tmp_path, family='nemochonk', mode='golden')
+    for arm in ('one', 'three'):
+        (tmp_path / arm / 'r1').mkdir(parents=True)
+        (tmp_path / arm / 'r1/p_gen_logits.bin').touch()
+    result, = golden.compare_pairs(state, [('one', 'three')], 1)
+    assert 'missing NemoChonk prefill frontier receipt' in result['error']
+    (tmp_path / 'one/r1/p_mtp_logits.bin').touch()
+    result, = golden.compare_pairs(state, [('one', 'three')], 1)
+    assert 'mismatched NemoChonk logits dumps' in result['error']

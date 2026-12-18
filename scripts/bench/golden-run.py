@@ -3,7 +3,7 @@
 on raptor's RTX GPUs, optionally against real expert workers on Sparks, or a native
 test or command on one Spark's GB10 GPU (SM121, --sm121-host).
 
-  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|mimo|qwen4|qwen35|step5|kimi|muse|minimax|ergo|ling3|lfm3 \\
+  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|mimo|qwen4|qwen35|step5|kimi|muse|minimax|ergo|ling3|lfm3|nemochonk \\
       --model HF_ID_OR_SNAPSHOT_DIR --arm A=WIP_INSTANCE:SLOT [--arm B=...] \\
       [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1] [--repeats N] \\
       [--timeout SECONDS] [--preflight CMD] [--compare-logits A:B] \\
@@ -104,7 +104,7 @@ state, sampled power limit and draw). summary.md lists exit codes and the key lo
 (admission, logits digests, agreement/top-1, resume verdicts, test results, errors),
 the workers' readiness and errors, plus each --compare-logits A:B result: byte
 equality, then max |diff|, KL and top-1 over rows (vocab from the checkpoint's
-config.json, or --vocab). Comparisons are report-only unless --require-identical,
+config.json or params.json, or --vocab). Comparisons are report-only unless --require-identical,
 which exits 1 when any pair is not byte-identical. Both layouts a golden writes are compared: a flat
 `*logits*.bin` dump and the per-row safetensors directory (row-NNNNNNNN.safetensors
 plus manifest.jsonl) that Kimi and the shared probe write; for the row layout the
@@ -144,7 +144,8 @@ SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 
                'step5': 'step5-golden', 'muse': 'muse-golden', 'kimi': 'kimi-golden',
                'minimax': 'minimax-golden', 'inkling2': 'inkling2-golden',
                'inkling2_mini': 'inkling2-mini-golden', 'hy4f': 'hy4f-golden', 'hy4': 'hy4-golden',
-               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'lfm3': 'lfm3-golden'}
+               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'lfm3': 'lfm3-golden',
+               'nemochonk': 'nemochonk-golden'}
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 ROW_FILE = re.compile(r'row-[0-9]+\.safetensors\Z')
 ENV_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -400,8 +401,8 @@ def validate_golden_arm_args(state, name, arm):
     snap_val = option_value(argv[1:], '--snapshot')
     if snap_val is not None:
         snap_path = Path(snap_val)
-        if not (snap_path.is_dir() and (snap_path / 'config.json').is_file()):
-            raise ValueError(f'arm {name}: --snapshot {snap_val!r} is not a checkpoint directory with config.json')
+        if not (snap_path.is_dir() and checkpoint_config(snap_path).is_file()):
+            raise ValueError(f'arm {name}: --snapshot {snap_val!r} is not a checkpoint directory with config.json or params.json')
         if state.get('sparks') and snap_path.resolve() != Path(state['snapshot']).resolve():
             raise ValueError(f"arm {name}: --snapshot {snap_val!r} disagrees with Spark worker --model snapshot "
                              f"{state['snapshot_container']!r}")
@@ -640,7 +641,7 @@ left=[n for n in json.loads(names) if n in ps]
 if left: fail('container '+left[0]+' already exists (a previous run left it; inspect, save its logs and docker rm -f it)')
 hub=os.path.realpath(home/'.cache/huggingface/hub')
 snapshot=snap_abs if snap_rel=='-' else os.path.join(hub,snap_rel)
-if not os.path.isfile(os.path.join(snapshot,'config.json')): fail('checkpoint not visible: '+snapshot)
+if not any(os.path.isfile(os.path.join(snapshot,name)) for name in ('config.json','params.json')): fail('checkpoint not visible: '+snapshot)
 sv=subprocess.run(['bash','-c','source "$1"; release_serving_docker_args; printf "%s\\0" "${RELEASE_SERVING_ARGS[@]}"','x',str(ws/'scripts/lib/release-common.sh')],capture_output=True)
 if sv.returncode: fail('release_serving_docker_args failed: '+sv.stderr.decode(errors='replace').strip()[-300:])
 packages={}
@@ -1160,6 +1161,13 @@ def hub_root():
     return Path(os.environ.get('CUTEAFD_HF_HUB', default)).resolve()
 
 
+def checkpoint_config(snapshot):
+    # Match the loader's plain view, including consolidated Mistral snapshots.
+    config = Path(snapshot) / 'config.json'
+    params = Path(snapshot) / 'params.json'
+    return config if config.is_file() or not params.is_file() else params
+
+
 def resolve_model(model, hub=None):
     """(host snapshot dir, container path, extra read-only mounts)."""
     hub = hub or hub_root()
@@ -1176,19 +1184,20 @@ def resolve_model(model, hub=None):
             revision = ref.read_text().strip()
         path = root / 'snapshots' / revision
     path = path.resolve()
-    if not (path / 'config.json').is_file():
-        raise ValueError(f'{path} has no config.json')
+    if not checkpoint_config(path).is_file():
+        raise ValueError(f'{path} has no config.json or params.json')
     if path.is_relative_to(namespace_root()):
         return path, str(path), []
     return path, str(path), [str(path)]
 
 
 def vocab_size(snapshot):
-    config = json.loads((Path(snapshot) / 'config.json').read_text())
+    path = checkpoint_config(snapshot)
+    config = json.loads(path.read_text())
     for scope in (config, config.get('text_config') or {}, config.get('language_config') or {}):
         if isinstance(scope.get('vocab_size'), int):
             return scope['vocab_size']
-    raise ValueError(f'{snapshot}/config.json has no vocab_size; pass --vocab')
+    raise ValueError(f'{path} has no vocab_size; pass --vocab')
 
 
 IMAGE_ROOTS = (Path('/usr'), Path('/bin'), Path('/sbin'), Path('/lib'), Path('/lib64'),
@@ -1888,6 +1897,18 @@ def compare_pairs(state, pairs, repeats):
     for a, b in pairs:
         for repeat in range(1, repeats + 1):
             da, db = Path(state['root']) / a / f'r{repeat}', Path(state['root']) / b / f'r{repeat}'
+            # Older Nano goldens only emitted logits. A wave comparison also
+            # requires the pre-proposal GDP, DSA and MTP frontier receipt.
+            if state.get('family') == 'nemochonk' and state.get('mode') == 'golden':
+                left, right = logits_files(da), logits_files(db)
+                if left != right or not any(f.endswith('_gen_logits.bin') for f in left):
+                    results.append(dict(a=a, b=b, repeat=repeat, file=None,
+                                        error='missing or mismatched NemoChonk logits dumps'))
+                    continue
+                if not logits_digest_files(da) or not logits_digest_files(db):
+                    results.append(dict(a=a, b=b, repeat=repeat, file='logits-sha256.json',
+                                        error='missing NemoChonk prefill frontier receipt'))
+                    continue
             if state.get('expected_kv_records') is not None:
                 receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'
                 receipt.unlink(missing_ok=True)
@@ -2314,7 +2335,7 @@ def main(argv=None):
                         help="preregister each arm's full ordered KV owner manifest for a native golden pair")
     parser.add_argument('--require-identical', action='store_true',
                         help='exit 1 unless every --compare-logits pair is byte-identical (comparisons are otherwise report-only)')
-    parser.add_argument('--vocab', type=int, help='logits row width (default: the checkpoint config.json vocab_size)')
+    parser.add_argument('--vocab', type=int, help='logits row width (default: the checkpoint vocab_size)')
     parser.add_argument('--overwrite', action='store_true', help='replace an earlier golden/ of this task')
     parser.add_argument('--dry-run', action='store_true', help='run the checks, report locks and worker core-view args, take no locks')
     parser.add_argument('--preflight-only', action='store_true', help='run the CPU checks and exit (0 = pass)')
@@ -2343,7 +2364,7 @@ def main(argv=None):
                 raise ValueError('KV record pairing needs native coordinator goldens and read-only fixtures')
             declaration_bytes = args.expect_kv_records.read_bytes()
             expected = golden_kv_records.expectations(declaration_bytes, arms, pairs)
-            state['vocab_source'] = '--vocab' if args.vocab else str(Path(state['snapshot']) / 'config.json')
+            state['vocab_source'] = '--vocab' if args.vocab else str(checkpoint_config(state['snapshot']))
             state['expected_kv_file_sha256'] = hashlib.sha256(declaration_bytes).hexdigest()
             state['expected_kv_records'] = expected
             state['expected_kv_sha256'] = {arm: golden_kv_records.declaration_hash(record) for arm, record in expected.items()}
