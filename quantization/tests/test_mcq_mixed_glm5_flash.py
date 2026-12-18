@@ -5,6 +5,10 @@ from pathlib import Path
 import sys
 
 import pytest
+
+pytestmark = pytest.mark.skip(
+    reason="Disabled per operator directive (#31689/#31709): full CPU FITQ quantization runs belong outside cpu-gate"
+)
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

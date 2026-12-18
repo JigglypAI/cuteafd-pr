@@ -6,6 +6,10 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.skip(
+    reason="Disabled per operator directive (#31689/#31709): full CPU FITQ quantization runs belong outside cpu-gate"
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_vendor_overlay as overlay  # noqa: E402
