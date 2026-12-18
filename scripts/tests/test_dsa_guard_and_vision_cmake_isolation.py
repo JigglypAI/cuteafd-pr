@@ -1125,6 +1125,7 @@ sys.path[:0] = [str(ROOT / "python/tools/aot"), str(ROOT / "python/tools/lib")]
 pinned = types.ModuleType("_pinned_sparkinfer")
 pinned.REVISION = "drift-test"
 pinned.LOCK_DATA = {{"revision": "drift-test", "source_tree_sha256": "0" * 64}}
+pinned.SOURCE = ROOT / "third_party/sparkinfer"
 sys.modules["_pinned_sparkinfer"] = pinned
 
 import _dsa_topk_match as matcher
