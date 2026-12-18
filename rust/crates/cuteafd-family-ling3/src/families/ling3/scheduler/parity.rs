@@ -22,7 +22,7 @@ const SLOTS: usize = 16;
 const MARKS: usize = 256;
 const NEW: usize = 90;
 const SHAPE: Shape = Shape { unit_rows: 64, waves: 3, context: 4096, slots: SLOTS, decode_rows: 64,
-    host_prefix_bytes: 0, rope: None };
+    host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
 
 fn mix(a: u64, b: u64) -> u64 {
     let mut x = (a ^ b.rotate_left(32)).wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -168,6 +168,11 @@ impl<'a> Execution<'a> for HostLing<'a> {
         self.capture.resize(self.capture.len().max(unit.rows.end), 0);
         self.capture[unit.rows.clone()].copy_from_slice(&x);
         self.units[unit.slot] = x;
+        Ok(())
+    }
+    fn packed_members(&self) -> usize { SLOTS }
+    fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        self.units[unit.slot] = self.run(tables, tokens, false);
         Ok(())
     }
     fn attention(&mut self, _: usize, _: &Unit) -> Result<()> { Ok(()) }
@@ -483,6 +488,79 @@ fn prompts(sequences: usize) -> Vec<Vec<u32>> {
         .map(|(index, rows)| (0..rows).map(|row| token(mix(index as u64 + 1, row))).collect()).collect()
 }
 
+#[test]
+fn packed_continuations_use_member_state_and_refuse_invalid_groups_before_writes() -> Result<()> {
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let mut cfg = super::super::options::tests::config();
+    cfg.layers = 1;
+    let banks = Rc::new(RefCell::new(Banks { slots: vec![State::default(); SLOTS], ..Default::default() }));
+    let execution = HostLing { library: &library, banks: Rc::clone(&banks), drafter: None,
+        graphs: false, units: Default::default(), x: vec![], replay: vec![], verified: None, capture: vec![],
+        truth: BTreeMap::new() };
+    let mut adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
+        execution: RefCell::new(execution), library: &library, shape: Shape { unit_rows: 1024, ..SHAPE },
+        profile: RefCell::new([0.; 2]) };
+    let limits = adapter.checked_packed_limits()?.unwrap();
+    assert_eq!((limits.rows, limits.chunk_rows), (64, 64));
+    let budget = adapter.packed_table_budget().unwrap();
+    let mut pool = RefPagePool::new(PAGES, 64);
+    let (mut a, mut b) = (adapter.placement(pool.alloc(2)?, 4), adapter.placement(pool.alloc(2)?, 9));
+    let entries = adapter.packed_table_entries(&a);
+    assert_eq!(entries, [SHAPE.context.div_ceil(PAGE_ROWS), 0]);
+    assert!(budget.fits([entries; SLOTS]));
+    assert!(!budget.fits([entries; SLOTS + 1]));
+    let (mut da, mut db) = (LingDraft::default(), LingDraft::default());
+    let inputs = prompts(4);
+    let (x, y) = (&inputs[2], &inputs[3]);
+    adapter.prefill_device(&mut a, &x[..63], 0, &pool)?;
+    adapter.prefill_device(&mut b, &y[..3], 0, &pool)?;
+    let mut pair = [
+        common::PrefillSeq { placement: &mut a, tokens: &x[63..], start: 63, next: None, draft: &mut da, neural: false },
+        common::PrefillSeq { placement: &mut b, tokens: &y[3..66], start: 3, next: Some(y[66]), draft: &mut db, neural: false },
+    ];
+    fn refused<'a>(adapter: &Adapter<'_, 'a, HostLing<'a>>, pair: &mut [common::PrefillSeq<'_, Placement, LingDraft>],
+        pool: &RefPagePool) {
+        assert!(adapter.prefill_packed(pair, pool, &mut |_, _| unreachable!()).is_err());
+        assert_eq!((pair[0].placement.len, pair[1].placement.len), (63, 3));
+        assert_eq!(adapter.execution.borrow().banks.borrow().records.len(), 66);
+    }
+    refused(&adapter, &mut pair, &pool); // 65 rows in a wide singleton unit.
+    pair[1].tokens = &y[3..65];
+    pair[1].next = Some(y[65]);
+    pair[1].placement.slot = 4;
+    refused(&adapter, &mut pair, &pool);
+    pair[1].placement.slot = 9;
+    let page = pair[1].placement.pages[1];
+    pair[1].placement.pages[1] = pair[0].placement.pages[1];
+    refused(&adapter, &mut pair, &pool);
+    pair[1].placement.pages[1] = page;
+    pair[1].neural = true;
+    refused(&adapter, &mut pair, &pool);
+    pair[1].neural = false;
+    adapter.shape.context = 65;
+    refused(&adapter, &mut pair, &pool);
+    adapter.shape.context = SHAPE.context;
+    adapter.shape.record = cuteafd_core::MlaKvLayout::I4m;
+    refused(&adapter, &mut pair, &pool);
+    adapter.shape.record = SHAPE.record;
+    adapter.shape.mtp = 1;
+    refused(&adapter, &mut pair, &pool);
+    adapter.shape.mtp = 0;
+    let mut heads = Vec::new();
+    let outcomes = adapter.prefill_packed(&mut pair, &pool, &mut |i, logits| {
+        heads.push((i, logits.rows));
+        Ok(Err(anyhow::anyhow!("member disconnected")))
+    })?;
+    assert_eq!(heads, [(0, 1)]);
+    assert!(outcomes[0].is_err() && outcomes[1].is_ok());
+    assert_eq!((a.len, b.len, db.anchor), (65, 65, Some(y[65])));
+    assert_eq!(adapter.execution.borrow().units[0], [&cold(x)[63..], &cold(&y[..65])[3..]].concat());
+    adapter.prefill_device(&mut b, &y[65..100], 1, &pool)?;
+    assert_eq!(adapter.execution.borrow().x, cold(&y[..100])[99..]);
+    Ok(())
+}
+
 /// Three turns: the prompts, each conversation continued, and each first prompt branched again.
 fn check(case: Case) -> Result<()> {
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -500,6 +578,7 @@ fn check(case: Case) -> Result<()> {
         truth: BTreeMap::new() };
     let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
         execution: RefCell::new(execution), library: &library, shape: SHAPE, profile: RefCell::new([0.; 2]) };
+    if drafter.is_some() { assert!(adapter.packed_limits().is_none()); }
     let family = HostPrefix { banks, drafter };
     let entries = if case.prefix { MARKS } else { 0 };
     let cache = Cache::new(family.layout(), PrefixConfig { entries, mark_slots: entries, keep_logits: false,

@@ -15,15 +15,14 @@
 //! [`LingDraft`] holds each request's anchor; every target row it commits (prefill,
 //! decode, scoring, the kept rows of a verify) updates the NextN cache canonically,
 //! and each round's chains are rolled back before the verify. Packed
-//! multi-request prefill is refused (the shared default): it needs per-segment
-//! KDA state tables in the chunked core and per-segment MLA extend metadata,
-//! neither of which the stage-2 execution has qualified; each request prefills
-//! alone through its own multi-wave units.
+//! prefill requires an executor with per-segment MLA tables and KDA state.
+//! The native executor admits one sequence per unit and stays on its exact path.
 pub use super::prefix::Placement;
 use super::{mtp::{Catchup, MtpPages, Propose, Source}, options::Resolved, prefix::LingPrefix, state::{KdaBank, MlaBank}};
 use crate::shared::{
     decode_graph::census::LaunchCoverage,
-    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
+    prefill_packing::{self, Limits, MemberOutcome, TableBudget},
+    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{scheduler as common, Encoder},
@@ -100,6 +99,12 @@ pub trait Execution<'a> {
     fn replayed(&self) -> u64 { 0 }
     /// Embed `tokens` (the unit's rows) at positions from `p.len + unit.rows.start`.
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    /// Number of full-context MLA table rows admitted per unit for unrestricted
+    /// packing. Only opt in with qualified per-segment KDA and MLA programs.
+    fn packed_members(&self) -> usize { 1 }
+    fn begin_packed(&mut self, _: &Unit, _: &super::execution::Tables, _: &[u32]) -> Result<()> {
+        bail!("Ling execution does not support segmented prefill")
+    }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()>;
     fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket>;
@@ -148,6 +153,9 @@ pub struct Shape {
     pub slots: usize,
     pub decode_rows: usize,
     pub host_prefix_bytes: u64,
+    pub record: cuteafd_core::MlaKvLayout,
+    pub mtp: usize,
+    pub kda_state: cache::KdaState,
     /// [`super::rope::Rope::identity`] of the launch, named in every snapshot identity.
     pub rope: Option<[u64; 2]>,
 }
@@ -157,18 +165,27 @@ impl Shape {
         let shape = Self { unit_rows: usize::try_from(resolved.prefill.unit_rows)?,
             waves: usize::try_from(resolved.prefill.waves)?, context: resolved.context,
             slots: resolved.concurrency, decode_rows: resolved.decode_rows, host_prefix_bytes,
-            rope: resolved.rope.identity()? };
+            record: resolved.record, mtp: resolved.mtp, kda_state: resolved.kda_state, rope: resolved.rope.identity()? };
         shape.validate()?;
         Ok(shape)
     }
 
     fn validate(self) -> Result<()> {
+        ensure!(!self.record.is_bms(), "Ling prefill has no native BMS page writer");
         ensure!(self.unit_rows > 0 && self.unit_rows <= cuteafd_ffi::ling3::MAX_PREFILL_ROWS
             && self.unit_rows % PAGE_ROWS == 0 && (1..=super::options::MAX_WAVES as usize).contains(&self.waves)
             && self.context > 0 && (1..=64).contains(&self.slots)
             && matches!(self.decode_rows as u64, cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS)
             && self.slots <= self.decode_rows,
             "Ling runtime shape {self:?} differs from the admitted lane capacities");
+        Ok(())
+    }
+
+    pub(super) fn check_rank(self, state: &super::state::StateLayout, mla: &super::state::PageLayout) -> Result<()> {
+        ensure!(state.slots() == self.slots && state.decode_rows() == self.decode_rows
+            && state.kda().state == self.kda_state, "Ling KDA rank capacity or precision differs from launch");
+        ensure!(mla.record() == self.record && mla.pages() >= self.context.div_ceil(PAGE_ROWS),
+            "Ling MLA rank format or capacity differs from launch");
         Ok(())
     }
 
@@ -223,14 +240,20 @@ fn kept_rows(verified: &[common::Verified<'_, Placement, LingDraft, ()>], decode
     }).collect()
 }
 
+enum Input<'p> {
+    Single(&'p Placement),
+    Packed(&'p super::execution::Tables),
+}
+
 enum PrefillSink<'s> {
     Last,
     Scoring(probe::ScoringRows<'s>),
+    Packed(&'s mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome, &'s mut Vec<Result<()>>),
 }
 
 struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     execution: &'e mut E,
-    placement: &'p Placement,
+    input: Input<'p>,
     tokens: &'p [u32],
     logit_rows: usize,
     head_rows: usize,
@@ -243,7 +266,10 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     type Ticket = E::Ticket;
     fn route(&self, layer: usize) -> FfnRoute { self.execution.route(layer) }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.execution.begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()])
+        match self.input {
+            Input::Single(p) => self.execution.begin_prefill_unit(unit, p, &self.tokens[unit.rows.clone()]),
+            Input::Packed(tables) => self.execution.begin_packed(unit, tables, self.tokens),
+        }
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> { self.execution.attention(layer, unit) }
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> { self.execution.local_ffn(layer, unit) }
@@ -258,9 +284,16 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
         // Score the requested suffix while this unit's hidden rows are live.
         let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
         let end = unit.rows.end;
-        if first >= end { return Ok(()); }
         let local = |at: usize| at - unit.rows.start;
         match &mut self.sink {
+            PrefillSink::Packed(on_logits, outcomes) => {
+                **outcomes = prefill_packing::finish_members_selected(unit.segments.len(),
+                    |i| unit.segments[i].head, |i| {
+                        let end = unit.segments[i].rows.end;
+                        self.execution.head(unit, end - 1..end)
+                    }, *on_logits)?;
+            }
+            _ if first >= end => return Ok(()),
             PrefillSink::Scoring(scoring) => {
                 for at in (first..end).step_by(self.head_rows) {
                     let tail = (at + self.head_rows).min(end);
@@ -303,11 +336,14 @@ pub struct Adapter<'r, 'a, E: Execution<'a>> {
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     pub fn new(cfg: &'r Ling3Config, owners: Owners<'a>, execution: E, shape: Shape) -> Result<Self> {
         shape.validate()?;
+        ensure!(shape.mtp == execution.drafter() && owners.mtp.is_some() == (shape.mtp > 0),
+            "Ling NextN pages and execution must be admitted together");
         let ranks = owners.kda.len();
-        ensure!(matches!(ranks, 1 | 2) && owners.mla.len() == ranks && owners.readers.len() == ranks
-            && owners.kda.iter().all(|bank| bank.layout().slots() == shape.slots
-                && bank.layout().decode_rows() == shape.decode_rows),
+        ensure!(matches!(ranks, 1 | 2) && owners.mla.len() == ranks && owners.readers.len() == ranks,
             "Ling adapter rank owners differ from the runtime shape");
+        for (kda, mla) in owners.kda.iter().zip(&owners.mla) {
+            shape.check_rank(kda.layout(), mla.layout())?;
+        }
         Ok(Self { cfg, owners, library: execution.library(), execution: RefCell::new(execution), shape,
             profile: RefCell::new([0.; 2]) })
     }
@@ -333,7 +369,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             self.shape.waves);
         let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.layers)?;
         let logits = self.submit(|execution| {
-            let mut hooks = Hooks { execution, placement: p, tokens, logit_rows, head_rows: self.shape.decode_rows,
+            let mut hooks = Hooks { execution, input: Input::Single(p), tokens, logit_rows, head_rows: self.shape.decode_rows,
                 sink, logits: None, library: self.library };
             prefill_pipeline::run_prefill_units(&mut hooks, &units, waves)?;
             let logits = hooks.logits.take();
@@ -469,6 +505,71 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         -> Result<Option<DeviceLogits>> {
         validate_append(pool, p, tokens.len())?;
         self.prefill(p, tokens, self.shape.waves, rows, PrefillSink::Last)
+    }
+    fn packed_limits(&self) -> Option<Limits> {
+        let execution = self.execution.borrow();
+        if self.shape.slots < 2 || execution.packed_members() < 2 || execution.drafter() > 0
+            || self.shape.mtp > 0 || self.owners.mtp.is_some() || self.shape.record.is_bms() { return None; }
+        let rows = self.shape.unit_rows.min(
+            cuteafd_loader_ling3::families::ling3::workspace::KDA_CHUNK_ROWS as usize);
+        Some(Limits { rows, chunk_rows: rows, max_context: self.shape.context, taps: None })
+    }
+    fn packed_table_budget(&self) -> Option<TableBudget> {
+        self.packed_limits()?;
+        let members = self.shape.slots.min(self.execution.borrow().packed_members());
+        Some(TableBudget([members * self.shape.context.div_ceil(PAGE_ROWS), 0]))
+    }
+    // Tables::build pads all members to the widest page row. Charge a full
+    // row per member, even when members share physical prefix pages.
+    fn packed_table_entries(&self, _: &Placement) -> [usize; 2] { [self.shape.context.div_ceil(PAGE_ROWS), 0] }
+    fn prefill_packed(&self, sequences: &mut [common::PrefillSeq<'_, Placement, LingDraft>], pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
+        let limits = self.packed_limits().context("Ling packed prefill is not admitted")?;
+        let budget = self.packed_table_budget().context("Ling packed tables are not admitted")?;
+        ensure!(sequences.len() >= 2 && budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
+            "Ling packed member count exceeds admitted tables or slots");
+        let chunks = sequences.iter().map(|s| (s.start, s.tokens.len())).collect::<Vec<_>>();
+        let segments = prefill_packing::plan(&chunks, &limits)?;
+        let mut slots = std::collections::HashSet::new();
+        let mut writes = std::collections::HashSet::new();
+        let mut reads = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        let mut tokens = Vec::new();
+        let mut unit = Unit::single(0..segments.last().context("empty Ling packed unit")?.end_row(), self.cfg.layers);
+        for (sequence, (s, segment)) in sequences.iter().zip(segments).enumerate() {
+            let p = &*s.placement;
+            let end = s.start + s.tokens.len();
+            ensure!(p.len == s.start && (s.next.is_none() || end < limits.max_context),
+                "Ling packed member has a stale frontier or continuation beyond context");
+            ensure!(!s.neural && p.media_spans.is_empty(), "Ling packing requires text without a drafter");
+            ensure!(p.slot < self.shape.slots && slots.insert(p.slot), "Ling packed KDA slot invalid or repeated");
+            validate_append(pool, p, s.tokens.len())?;
+            let first = s.start / PAGE_ROWS;
+            reads.extend(p.pages[..first].iter().copied());
+            ensure!(p.pages[first..end.div_ceil(PAGE_ROWS)].iter().all(|id| writes.insert(*id)),
+                "Ling packed MLA writes share a page");
+            rows.push((p.slot, s.start, p.pages.as_slice(), s.tokens.len()));
+            tokens.extend_from_slice(s.tokens);
+            let terminal = s.next.is_none();
+            unit.segments.push(UnitSegment { sequence, rows: segment.first..segment.end_row(),
+                tokens: s.start..end, prompt_end: terminal, snapshot: false, head: terminal });
+        }
+        ensure!(reads.is_disjoint(&writes), "Ling packed MLA writes alias another prefix");
+        let tables = super::execution::Tables::build(&rows)?;
+        let outcomes = self.submit(|execution| {
+            let mut outcomes = Vec::new();
+            let mut hooks = Hooks { execution, input: Input::Packed(&tables), tokens: &tokens, logit_rows: 0,
+                head_rows: self.shape.decode_rows, sink: PrefillSink::Packed(on_logits, &mut outcomes),
+                logits: None, library: self.library };
+            prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
+            execution.complete()?;
+            Ok(outcomes)
+        })?;
+        for s in sequences {
+            s.placement.len += s.tokens.len();
+            s.draft.anchor = s.next;
+        }
+        Ok(outcomes)
     }
     fn streamed_prefill_scoring(&self) -> bool { true }
     fn prefill_scoring(&self, p: &mut Placement, tokens: &[u32], rows: usize, position: usize,
@@ -727,7 +828,7 @@ mod tests {
     }
 
     const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
-        host_prefix_bytes: 0, rope: None };
+        host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
 
     fn with_adapter(layers: usize, dense: usize,
         test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {

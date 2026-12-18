@@ -188,6 +188,21 @@ fn settings(
     }
 }
 
+/// Check the charged layouts against the scheduler before publishing launch inputs.
+fn rank_layouts(cfg: &Ling3Config, shape: scheduler::Shape, settings: &recipe::Settings, ranks: usize, pages: usize)
+    -> Result<Vec<(StateLayout, PageLayout)>> {
+    ensure!(settings.mtp == (shape.mtp > 0), "Ling planned NextN replay differs from launch");
+    ensure!(settings.prefill.rows == shape.unit_rows as u64 && settings.prefill.waves == shape.waves as u64,
+        "Ling planned prefill capacity differs from launch");
+    (0..ranks).map(|rank| {
+        let state = StateLayout::new(cfg, ranks, settings.state, usize::try_from(settings.slots)?,
+            usize::try_from(settings.marks)?, usize::try_from(settings.decode_rows)?, settings.mtp)?;
+        let cache = PageLayout::new(cfg, rank, ranks, settings.record, pages)?;
+        shape.check_rank(&state, &cache)?;
+        Ok((state, cache))
+    }).collect()
+}
+
 /// The coordinator GPUs' measured budgets, one per Spark rank, then the host's.
 fn budgets(gpus: &[cuteafd_core::RuntimeSample], sparks: &[u64], host: (u64, u64), headroom: u64) -> Vec<p::Budget> {
     let (total, available) = host;
@@ -445,6 +460,10 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let (solved, placed) = place(cfg, input, &settings, ranks, peers.len(),
         budgets(&inventory.gpus, &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
+    let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
+    let shape = scheduler::Shape::new(&resolved, quota)?;
+    let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
+    let layouts = rank_layouts(cfg, shape, &settings, ranks, pages)?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
@@ -466,7 +485,6 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
             Ok(graph_reserve::disabled(rank))
         }
     }).collect::<std::result::Result<Vec<_>, _>>()?;
-    let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
     super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, &reserves)?;
     let pending = if spark_layers.is_empty() {
         None
@@ -530,7 +548,6 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         Ok((layer, RtxExperts::new(Box::new(experts))?))
     }).transpose()?;
 
-    let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
     let mut streams = Vec::with_capacity(ranks);
     let mut kdas = Vec::with_capacity(ranks);
     let mut mlas = Vec::with_capacity(ranks);
@@ -538,10 +555,9 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let mut readers = Vec::with_capacity(ranks);
     for (rank, ((&device, weights), reserve)) in devices.iter().zip(rank_weights).zip(reserves).enumerate() {
         let stream = Rc::new(Stream::new(device)?);
-        let kda = Rc::new(StateLayout::new(cfg, ranks, resolved.kda_state, resolved.concurrency,
-            usize::try_from(settings.marks)?, resolved.decode_rows, drafting)?
-            .allocate(rank, device, vec![Rc::clone(&stream)])?);
-        let mla = Rc::new(PageLayout::new(cfg, rank, ranks, resolved.record, pages)?.allocate(rank, device)?);
+        let (state, cache) = &layouts[rank];
+        let kda = Rc::new(state.allocate(rank, device, vec![Rc::clone(&stream)])?);
+        let mla = Rc::new(cache.allocate(rank, device)?);
         mounts.push(Mount { programs: &programs[rank], weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
             stream: Rc::clone(&stream), graph_reserve: reserve });
         readers.push(vec![Reader { device: device.id, stream: stream.raw }]);
@@ -588,7 +604,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     crate::shared::memory_report::release_load_staging(&library)?;
     execution.prewarm_graphs()?;
     let owners = scheduler::Owners { kda: kdas, mla: mlas, readers, mtp };
-    let adapter = scheduler::Adapter::new(cfg, owners, execution, scheduler::Shape::new(&resolved, quota)?)?;
+    let adapter = scheduler::Adapter::new(cfg, owners, execution, shape)?;
     // The shared TokenSelector allocates on the calling thread's device and reads logits from the head rank.
     let head = *devices.last().context("Ling head device")?;
     library.cuda_set_device(head.id)?;
@@ -716,6 +732,31 @@ mod tests {
         assert_eq!(pair.len(), 2 + 4 + 1);
         assert_eq!((pair[0].id.as_str(), pair[1].id.as_str()), ("rtx0", "rtx1"));
         assert_eq!(pair[1].locations, vec![p::Location::coordinator(1)]);
+    }
+
+    #[test]
+    fn scheduler_checks_each_rank_against_charged_capacity() -> Result<()> {
+        let cfg = super::super::options::tests::config();
+        let (args, resolved) = launch(&["--split-device", "1"], 4)?;
+        let mut plan = settings(&args, &cfg, &resolved, PrefixOwners { marks: 2, host: None },
+            LingRoutedFormat::Exl3K45Mul1);
+        let shape = scheduler::Shape::new(&resolved, 0)?;
+        let pages = shape.context.div_ceil(cache::PAGE_ROWS as usize);
+        let admit = |plan: &recipe::Settings, pages| rank_layouts(&cfg, shape, plan, 2, pages);
+        assert_eq!(admit(&plan, pages)?.len(), 2);
+        assert!(admit(&plan, pages - 1).is_err());
+        plan.record = cuteafd_core::MlaKvLayout::I8;
+        assert!(admit(&plan, pages).is_err());
+        plan.record = resolved.record;
+        plan.decode_rows = 128;
+        assert!(admit(&plan, pages).is_err());
+        plan.decode_rows = resolved.decode_rows as u64;
+        plan.mtp = true;
+        assert!(admit(&plan, pages).is_err());
+        plan.mtp = false;
+        plan.prefill.waves += 1;
+        assert!(admit(&plan, pages).is_err());
+        Ok(())
     }
 
     /// `--mtp` reaches the placement, the prefix pages and the program set; off asks for nothing.
@@ -902,6 +943,8 @@ mod tests {
             LingRoutedFormat::Exl3K45Mul1);
         let (solved, placed) = place(&cfg, &input, &settings, 1, 4,
             budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
+        let shape = scheduler::Shape::new(&resolved, 0)?;
+        rank_layouts(&cfg, shape, &settings, 1, usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?)?;
         let owners = recipe::spark_execution_owners(&solved, 4, 0)?;
         for (assignment, owner) in admission.assignments_for_test().iter().zip(&owners) {
             let id = format!("ling3.spark{}.experts.0", assignment.rank);
@@ -953,9 +996,9 @@ mod tests {
         fixture.configure_memory(&library, 0, 95 << 30)?;
         let device = Device { library: &library, id: 0 };
         let stream = Rc::new(Stream::new(device)?);
-        let kda = StateLayout::new(&cfg, 1, resolved.kda_state, resolved.concurrency, usize::try_from(settings.marks)?,
-            resolved.decode_rows, true)?;
         let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
+        let layouts = rank_layouts(&cfg, scheduler::Shape::new(&resolved, 0)?, &settings, 1, pages)?;
+        let (kda, _) = &layouts[0];
         let drafts = MtpPages::new(&cfg, resolved.record, pages, resolved.concurrency, resolved.context,
             resolved.decode_rows, Rc::clone(&stream))?;
         let step = super::super::workspace::Workspace::mtp(device, &cfg, resolved.context, resolved.decode_rows,

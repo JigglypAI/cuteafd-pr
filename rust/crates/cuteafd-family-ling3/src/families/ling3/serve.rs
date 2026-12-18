@@ -308,8 +308,8 @@ mod tests {
             .split_once("pub(super) fn serve(").unwrap();
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("startup lacks {needle}"));
         let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "check_device(",
-            "InventoryPhase::PreWeight", "place(",
-            "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
+            "InventoryPhase::PreWeight", "place(", "rank_layouts(", "ready::publish_inputs(",
+            "SparkAdmission::plan_view(", "RankWeights::load(", "state.allocate(", "SparkLink::prepared(", "LingExecution::new(",
             "release_load_staging(", "execution.prewarm_graphs()", "run(Runtime {"];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");
         let at = |needle: &str| serve.find(needle).unwrap_or_else(|| panic!("serve lacks {needle}"));
