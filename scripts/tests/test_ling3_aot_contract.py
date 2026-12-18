@@ -914,9 +914,18 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
     assert release.derive(ROOT, matrix, "ling3", {key: "OFF"})[0][key] == "ON"
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())
     _, _, args = jobs["all"][0]
-    assert "ling3" in args[args.index("--geometry") + 1].split(",")
+    geometries = args[args.index("--geometry") + 1].split(",")
+    assert geometries.count("ling3") == geometries.count("ling32") == 1
     assert "ling3" not in json.dumps(jobs["v4"])
+    single, dual = release.requirements(ROOT, matrix, "ling3")
+    assert [single] == release.requirements(ROOT, matrix, "ling3-export")
+    assert [dual] == release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
+    assert (single["dual"], single["spark_tp"]) == (False, 4)
+    assert (dual["dual"], dual["spark_tp"]) == (True, 6)
+    assert dual["programs"] == ["ling3", "ling32", "native_attention"]
+    assert single["ling_spark_contract"] == dual["ling_spark_contract"]
     payload = json.loads(matrix.read_text())
+    payload.pop("export_only_entries")
     candidate = tmp_path / "matrix.json"
     for world in (0, 2, 3, 4, 6, 5):
         payload["entries"][0]["set"]["SPARK_COUNT"] = str(world)
@@ -929,11 +938,6 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
         assert entry["spark_tp"] == (world or 1)
         assert entry["programs"] == ["ling3", "native_attention"]
         assert entry["ling_spark_contract"] == release.ling_spark_contract(ROOT)
-    payload["entries"][0]["set"].update(RTX_GPUS="2", SPARK_COUNT="4")
-    candidate.write_text(json.dumps(payload))
-    entry_2x, = release.requirements(ROOT, candidate, "ling3")
-    assert entry_2x["dual"] is True
-    assert entry_2x["programs"] == ["ling3", "ling32", "native_attention"]
 
 
 def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
@@ -963,10 +967,16 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
     ling.publish_kit("rtx", sealed_banks(manifest.parent, rtx), rtx)
     wanted = release.requirements(ROOT, matrix, "ling3")
     release.check_inventory(tmp_path, "coordinator", wanted, symbols)
-    wanted_2x = [dict(wanted[0], dual=True, programs=["ling3", "ling32", "native_attention"])]
+    wanted_2x = release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
     release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)
     with pytest.raises(ValueError, match="installed Ling symbols"):
         release.check_inventory(tmp_path, "coordinator", wanted, symbols - {programs[0]["entry"]})
+    tp1_names = release.ling_coordinator_names()
+    tp1 = [program for program in programs if program["name"] in tp1_names]
+    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=tp1)))
+    release.check_inventory(tmp_path, "coordinator", release.requirements(ROOT, matrix, "ling3-export"), symbols)
+    with pytest.raises(ValueError, match="missing program families .*ling32"):
+        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
     with pytest.raises(ValueError, match="missing Ling programs"):
         release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)

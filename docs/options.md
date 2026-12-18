@@ -13,7 +13,9 @@ For Ling development builds, run
 `CUTEAFD_RELEASE_MATRIX=scripts/bench/release-smoke-ling3.json ./build.sh --scope ling3`.
 This enables `CUTEAFD_RELEASE_LING3_AOT=ON` for one or two RTX (`ling3` + `ling32`)
 and packages RTX onboarding/NextN banks alongside Spark TP2, TP3, TP4 and TP6
-(EXL3 K4 and official FP8) together. The default shipping matrix leaves it off.
+(EXL3 K4 and official FP8) together. The family scope checks both the one-RTX
+K4 and two-RTX FP8 inventories. Select `--scope ling3-export` or
+`--scope ling3-fp8-2x-export` to check just one. The default shipping matrix leaves it off.
 Ling remains planned pending qualification (2× RTX TP2 is opt-in via `RTX_GPUS=2`
 until hardware-qualified).
 
