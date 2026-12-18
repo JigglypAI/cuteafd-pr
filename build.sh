@@ -1158,11 +1158,21 @@ for host_isa in x86-64-v4; do
 done
 docker cp "$coordinator_container:/opt/cuteafd/lib/exl3" "$repo_root/dist/coordinator/exl3"
 docker cp "$coordinator_container:/opt/cuteafd/lib/fp8" "$repo_root/dist/coordinator/fp8"
-if [[ -f "$artifact_dir/PROGRAMS.spark.json" ]]; then
+# Ling banks are resolved relative to the role's primary union, independently of PMUL.
+dist_share=()
+dist_unions=()
+if [[ -f "$artifact_dir/PROGRAMS.spark.json" || "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
+  dist_share+=(PROGRAMS.json)
+  dist_unions+=(coordinator/share/PROGRAMS.json spark-expert/share/PROGRAMS.json)
+  [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" != ON ]] || dist_share+=(ling3)
   mkdir -p "$repo_root/dist/coordinator/share"
-  for union in PROGRAMS.json PROGRAMS.spark.json; do
-    docker cp "$coordinator_container:/opt/cuteafd/share/$union" "$repo_root/dist/coordinator/share/$union"
+  for entry in "${dist_share[@]}"; do
+    docker cp "$coordinator_container:/opt/cuteafd/share/$entry" "$repo_root/dist/coordinator/share/$entry"
   done
+  if [[ -f "$artifact_dir/PROGRAMS.spark.json" ]]; then
+    dist_unions+=(coordinator/share/PROGRAMS.spark.json)
+    docker cp "$coordinator_container:/opt/cuteafd/share/PROGRAMS.spark.json" "$repo_root/dist/coordinator/share/PROGRAMS.spark.json"
+  fi
 fi
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_AOT.json"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$repo_root/dist/coordinator/V41_EXPERT_WORKSPACES"
@@ -1193,7 +1203,7 @@ docker rm "$coordinator_container" >/dev/null
 coordinator_container=""
 
 release_ssh "$seed_host" bash -s -- \
-  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" "$([[ -f "$artifact_dir/PROGRAMS.spark.json" ]] && echo pmul || echo base)" <<'REMOTE'
+  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" ${dist_share[@]+"${dist_share[@]}"} <<'REMOTE'
 set -euo pipefail
 image="$1"
 destination="$2"
@@ -1206,10 +1216,10 @@ docker cp "$container:/opt/cuteafd/lib/libcuteafd_native.so" "$destination/libcu
 docker cp "$container:/opt/cuteafd/lib/libcuteafd_kernels.so" "$destination/libcuteafd_kernels.so"
 docker cp "$container:/opt/cuteafd/lib/exl3" "$destination/exl3"
 docker cp "$container:/opt/cuteafd/lib/fp8" "$destination/fp8"
-if [[ "$3" == pmul ]]; then
+for entry in "${@:3}"; do
   mkdir -p "$destination/share"
-  docker cp "$container:/opt/cuteafd/share/PROGRAMS.json" "$destination/share/PROGRAMS.json"
-fi
+  docker cp "$container:/opt/cuteafd/share/$entry" "$destination/share/$entry"
+done
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$destination/V41_EXPERT_AOT.json"
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$destination/V41_EXPERT_WORKSPACES"
 docker cp "$container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$destination/V41_EXPERT_TP_AOT.json"
@@ -1301,10 +1311,11 @@ for role in coordinator spark-expert; do
 done
 (
   cd "$repo_root/dist"
-  pmul_files=()
-  [[ ! -f coordinator/share/PROGRAMS.spark.json ]] ||
-    pmul_files+=(coordinator/share/PROGRAMS.json coordinator/share/PROGRAMS.spark.json spark-expert/share/PROGRAMS.json)
-  sha256sum ${pmul_files[@]+"${pmul_files[@]}"} \
+  if [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
+    python3 "$repo_root/scripts/build/package-ling3-spark.py" --verify --rtx --manifest coordinator/share/PROGRAMS.json
+    python3 "$repo_root/scripts/build/package-ling3-spark.py" --verify --worlds 2,3,4,6 --manifest spark-expert/share/PROGRAMS.json
+  fi
+  sha256sum \
     coordinator/cuteafd coordinator/libcuteafd_native.so coordinator/libcuteafd_kernels.so coordinator/x86-64-v4/cuteafd coordinator/x86-64-v4/libcuteafd_native.so coordinator/V41_EXPERT_AOT.json coordinator/V41_EXPERT_TP_AOT.json coordinator/V41_FP8_AOT.json \
     coordinator/THIRD_PARTY_NOTICES.md \
     coordinator/SPARKINFER_PROVENANCE.json \
@@ -1324,6 +1335,13 @@ done
     $(find coordinator/V41_EXPERT_WORKSPACES spark-expert/V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
     "${dist_exl3_manifests[@]}" \
     "${dist_source_manifest[@]}" >SHA256SUMS
+  if (( ${#dist_unions[@]} )); then
+    sha256sum "${dist_unions[@]}" >>SHA256SUMS
+  fi
+  if [[ "${CUTEAFD_RELEASE_LING3_AOT:-OFF}" == ON ]]; then
+    find coordinator/share/ling3 spark-expert/share/ling3 -type f -print0 |
+      LC_ALL=C sort -z | xargs -0 sha256sum >>SHA256SUMS
+  fi
   sha256sum -c SHA256SUMS
 )
 verify_local_source_manifest
