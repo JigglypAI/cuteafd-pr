@@ -85,8 +85,162 @@ __device__ __forceinline__ uint64_t locate(const cuteafd_v41_sparse_kv_t& v,cons
   const uint64_t physical=uint64_t(v.pages[pos/256])*256+pos%256;
   return physical<v.source_capacity?((2ull<<62)|physical):UINT64_MAX;
 }
+// One warp owns eight heads for the entire row. K Q^T and V^T P put
+// the same pair of heads in each lane, so a warp can do the whole
+// online softmax without exchanging partial sums with its neighbours.
+struct PrefillWarp {
+  uint32_t q[32][2];
+  float acc[32][4];
+  float maximum[2], sum[2];
+
+  __device__ void init(const __nv_bfloat16* query) {
+    const int lane=threadIdx.x%32;
+    const auto* head=query+((threadIdx.x/32)*8+lane/4)*512;
+#pragma unroll
+    for(int k=0;k<32;++k) {
+      const auto* pair=reinterpret_cast<const uint32_t*>(head+16*k)+(lane%4);
+      q[k][0]=pair[0];
+      q[k][1]=pair[4];
+#pragma unroll
+      for(int i=0;i<4;++i)acc[k][i]=0;
+    }
+    maximum[0]=maximum[1]=-1e30f;
+    sum[0]=sum[1]=0;
+  }
+
+  __device__ static void mma(float (&c)[4],const uint32_t (&a)[4],const uint32_t (&b)[2]) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3])
+        : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b[0]),"r"(b[1]));
+  }
+
+  __device__ void tile(const __nv_bfloat16* kv,const uint64_t* refs,__nv_bfloat16* scratch) {
+    const int lane=threadIdx.x%32;
+    auto* p=scratch+(threadIdx.x/32)*64*8;
+    float scores[4][4]={};
+#pragma unroll
+    for(int k=0;k<32;++k) {
+#pragma unroll
+      for(int j=0;j<4;++j) {
+        uint32_t a[4];
+        const auto* row=kv+(j*16+lane%16)*kKvStride+k*16+(lane/16)*8;
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(a[0]),"=r"(a[1]),"=r"(a[2]),"=r"(a[3])
+            : "r"(uint32_t(__cvta_generic_to_shared(row))) : "memory");
+        mma(scores[j],a,q[k]);
+      }
+    }
+#pragma unroll
+    for(int h=0;h<2;++h) {
+      float prob[8],m=maximum[h];
+#pragma unroll
+      for(int j=0;j<8;++j) {
+        const int key=8*j+lane/4;
+        prob[j]=refs[key]!=UINT64_MAX?scores[j/2][2*(j%2)+h]*0.04419417382415922f:-CUDART_INF_F;
+        m=fmaxf(m,prob[j]);
+      }
+#pragma unroll
+      for(int n=16;n>=4;n/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,n));
+      const float scale=expf(maximum[h]-m);
+      maximum[h]=m;
+#pragma unroll
+      for(int j=0;j<8;++j) {
+        prob[j]=expf(prob[j]-m);
+        p[(8*j+lane/4)*8+(lane%4)*2+h]=__float2bfloat16_rn(prob[j]);
+      }
+      // Match the original XOR tree over keys 32,16,8,4,2,1. The first
+      // three steps are lane-local, then key bit 0 is lane bit 2.
+#pragma unroll
+      for(int n=4;n;n/=2) {
+#pragma unroll
+        for(int j=0;j<n;++j)prob[j]=__fadd_rn(prob[j],prob[j+n]);
+      }
+#pragma unroll
+      for(int n=16;n>=4;n/=2)prob[0]=__fadd_rn(prob[0],__shfl_xor_sync(0xffffffffu,prob[0],n));
+      sum[h]=fmaf(sum[h],scale,prob[0]);
+#pragma unroll
+      for(int j=0;j<32;++j) {
+        acc[j][h]=__fmul_rn(acc[j][h],scale);
+        acc[j][h+2]=__fmul_rn(acc[j][h+2],scale);
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for(int k=0;k<64;k+=16) {
+      uint32_t b[2];
+      asm("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+          : "=r"(b[0]),"=r"(b[1])
+          : "r"(uint32_t(__cvta_generic_to_shared(p+(k+lane%16)*8))) : "memory");
+#pragma unroll
+      for(int j=0;j<32;++j) {
+        uint32_t a[4];
+        const auto* row=kv+(k+lane%8+(lane/16)*8)*kKvStride+j*16+((lane/8)%2)*8;
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(a[0]),"=r"(a[1]),"=r"(a[2]),"=r"(a[3])
+            : "r"(uint32_t(__cvta_generic_to_shared(row))) : "memory");
+        mma(acc[j],a,b);
+      }
+    }
+  }
+
+  __device__ void finish(const float* sink,__nv_bfloat16* output,__nv_bfloat16* scratch) {
+    const int lane=threadIdx.x%32, first=(threadIdx.x/32)*8;
+    // Transpose into the retired KV allocation for coalesced output.
+#pragma unroll
+    for(int h=0;h<2;++h) {
+      const int head=first+(lane%4)*2+h;
+      const float divisor=sum[h]+expf(sink[head]-maximum[h]);
+#pragma unroll
+      for(int j=0;j<64;++j)
+        scratch[head*kKvStride+j*8+lane/4]=__float2bfloat16_rn(acc[j/2][2*(j%2)+h]/divisor);
+    }
+    __syncwarp();
+    for(int i=lane;i<512;i+=32) {
+      const int head=first+i/64;
+      *reinterpret_cast<uint4*>(output+head*512+(i%64)*8)=
+          *reinterpret_cast<const uint4*>(scratch+head*kKvStride+(i%64)*8);
+    }
+  }
+};
+
+// 96 KiB per CTA: decoded KV, warp-local P, up to 128+512 references,
+// and the next compressed tile (16 value vectors + 2 scale vectors/key).
+constexpr int kPrefillBytes=kKvBytes+64*64*2+640*8+64*(256+32);
+
+__device__ __forceinline__ void stage_fp4(const cuteafd_v41_sparse_kv_t& v,
+    const uint64_t* refs,uint8_t* packed) {
+  const int lane=threadIdx.x%32;
+#pragma unroll 2
+  for(int key=threadIdx.x/32;key<64;key+=8) {
+    const auto ref=refs[key];
+    if(ref!=UINT64_MAX && lane<18) {
+      const int tag=ref>>62;
+      const uint64_t physical=ref&((1ull<<62)-1);
+      const uint8_t* src=lane<16?v.values[tag]+physical*256+lane*16:
+          v.scales[tag]+physical*32+(lane-16)*16;
+      const auto dst=uint32_t(__cvta_generic_to_shared(packed+key*288+lane*16));
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst),"l"(src) : "memory");
+    }
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+__device__ __forceinline__ void unpack_fp4(const uint64_t* refs,const uint8_t* packed,
+    __nv_bfloat16* kv) {
+  const int lane=threadIdx.x%32;
+  for(int key=threadIdx.x/32;key<64;key+=8) {
+    const auto* src=packed+key*288;
+#pragma unroll
+    for(int col=lane*4;col<512;col+=128) {
+      *reinterpret_cast<uint64_t*>(kv+key*kKvStride+col)=refs[key]==UINT64_MAX?0:
+          packed_fp4_quad(*reinterpret_cast<const uint16_t*>(src+col/2),src[256+col/16]);
+    }
+  }
+}
+
 // Grid-constant descriptor avoids a per-thread copy for dynamic source indexing.
-template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Heads=64>
+template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Heads=64,bool RegQ=false>
 __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* query,const float* sink,
     const uint64_t* metadata,const int32_t* selected,__nv_bfloat16* output,
     int width,const __grid_constant__ cuteafd_v41_sparse_kv_t uniform_view,float* partial,
@@ -99,10 +253,11 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     const uint64_t position=metadata[uint64_t(blockIdx.x)*10+3];
     width=position<127?int(position+1):128;
   }
+  static_assert(!RegQ || (!Split && !Batched && Groups==2 && SourceFP4 && Heads==64));
   static_assert(Groups==1 || Groups==2 || Groups==4);
   static_assert((Heads==32 || Heads==64) && Groups*16<=Heads);
   static_assert(!Split || Groups==1);
-  // Each 128-thread group owns 16 heads; all groups share one decoded KV tile.
+  // WMMA assigns 16 heads per 128-thread group. RegQ assigns eight per warp.
   const int subgroup=Groups==1?0:threadIdx.x/128;
   const int row=blockIdx.x,group=blockIdx.y*Groups+subgroup;
   const uint64_t partial_base=((uint64_t(row)*gridDim.z+blockIdx.z)*Heads+group*16)*514;
@@ -122,7 +277,9 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     m[8]<=v.source_proposal_capacity && (!m[7] || (m[8]<v.source_proposal_capacity &&
       m[7]-1<=(v.source_proposal_capacity-1-m[8])/m[9]));
   if(!valid) {
-    if constexpr(Split) {
+    if constexpr(RegQ) {
+      for(int i=global_tid;i<64*512;i+=256)output[uint64_t(row)*64*512+i]=__float2bfloat16(0);
+    } else if constexpr(Split) {
       for(int i=tid;i<16*514;i+=128)partial[partial_base+i]=i%514==513?-1.0f:0.0f;
     } else {
       for(int i=tid;i<16*512;i+=128)output[base+i]=__float2bfloat16(0);
@@ -136,7 +293,7 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
   auto* probability=reinterpret_cast<__nv_bfloat16*>(scratch);
   auto* maximum=reinterpret_cast<float*>(memory+kKvBytes+(Groups==1?kOutputBytes:Groups*kScoreBytes+subgroup*192));
   float* sum=maximum+16;float* rescale=sum+16;
-  if(tid<16){maximum[tid]=-1e30f;sum[tid]=0;}
+  if(!RegQ && tid<16){maximum[tid]=-1e30f;sum[tid]=0;}
   wmma::fragment<wmma::accumulator,16,16,16,float> acc[8];
 #pragma unroll
   for(int t=0;t<8;++t)wmma::fill_fragment(acc[t],0.0f);
@@ -147,16 +304,41 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
   const int tiles=(count+63)/64, per_part=Split?(tiles+gridDim.z-1)/gridDim.z:tiles;
   const int first=Split?blockIdx.z*per_part*64:0;
   const int last=Split?min(count,int(blockIdx.z+1)*per_part*64):count;
+  // The prefill specialization uses one 256-thread CTA for all 64 heads.
+  // Reuse the full CTA's score scratch for P, followed by resolved references
+  // and one packed FP4 tile. The decoded tile is shared with the normal path.
+  PrefillWarp prefill;
+  auto* prefill_p=kv+64*kKvStride;
+  uint8_t* packed_tile=nullptr;
+  bool pipeline=false;
+  if constexpr(RegQ) {
+    refs=reinterpret_cast<uint64_t*>(prefill_p+64*64);
+    packed_tile=reinterpret_cast<uint8_t*>(refs+640);
+    pipeline=((uintptr_t(v.values[2])|uintptr_t(v.values[3])|
+        uintptr_t(v.scales[2])|uintptr_t(v.scales[3]))&15)==0;
+    for(int key=global_tid;key<640;key+=256)refs[key]=key<count?
+        locate(v,m,selected+uint64_t(row)*512,key,width,window_begin):UINT64_MAX;
+    prefill.init(query+uint64_t(row)*64*512);
+    __syncthreads();
+  }
   for(int start=first;start<last;start+=64) {
-    if(global_tid<64)refs[global_tid]=start+global_tid<count?locate(v,m,
-      v.compressed?selected+uint64_t(row)*512:nullptr,start+global_tid,width,window_begin):UINT64_MAX;
-    // An entirely masked tile contributes zero probability and leaves both
-    // online-softmax state and accumulators unchanged. Vote over the same
-    // resolved references used below; valid entries may occur after empty tiles.
-    if(!__syncthreads_or(global_tid<64 && refs[global_tid]!=UINT64_MAX))continue;
-    // A warp stages four contiguous FP8 values per lane, reusing each
+    bool active=true,staged=false;
+    if constexpr(RegQ) {
+      staged=pipeline && start>=width;
+      if(staged)asm volatile("cp.async.wait_group 0;" ::: "memory");
+      active=__syncthreads_or(global_tid<64 && refs[global_tid]!=UINT64_MAX);
+      if(active && staged)unpack_fp4(refs,packed_tile,kv);
+    } else {
+      if(global_tid<64)refs[global_tid]=start+global_tid<count?locate(v,m,
+        v.compressed?selected+uint64_t(row)*512:nullptr,start+global_tid,width,window_begin):UINT64_MAX;
+      // An entirely masked tile contributes zero probability and leaves both
+      // online-softmax state and accumulators unchanged. Vote over the same
+      // resolved references used below; valid entries may occur after empty tiles.
+      if(!__syncthreads_or(global_tid<64 && refs[global_tid]!=UINT64_MAX))continue;
+    }
+    // A warp stages four contiguous values per lane, reusing each
     // resolved key pointer. Preserve unaligned byte-addressed ABI inputs.
-    for(int key=global_tid/32;key<64;key+=4*Groups) {
+    if(active && !staged)for(int key=global_tid/32;key<64;key+=4*Groups) {
       const uint64_t ref=refs[key];
       for(int block=0;block<4;++block) {
         const int col=block*128+lane*4;
@@ -197,6 +379,16 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
       }
     }
     __syncthreads();
+    if constexpr(RegQ) {
+      // Issue the next compressed tile only after every warp has consumed
+      // the previous packed buffer. Mixed SWA/FP4 tiles use the normal load.
+      if(pipeline && start+64>=width && start+64<count)
+        stage_fp4(v,refs+64,packed_tile);
+      if(active)prefill.tile(kv,refs,prefill_p);
+      refs+=64;
+      __syncthreads();
+      continue;
+    }
     // Each warp computes one 16-key score tile in the original K order.
     {
       wmma::fragment<wmma::accumulator,16,16,16,float> scores;
@@ -265,7 +457,9 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     }
     __syncthreads();
   }
-  if constexpr(Groups==4) {
+  if constexpr(RegQ) {
+    prefill.finish(sink,output+uint64_t(row)*64*512,kv);
+  } else if constexpr(Groups==4) {
     // Two groups fit in the retired KV tile. Drain both pairs before reuse.
 #pragma unroll
     for(int first_group=0;first_group<4;first_group+=2) {
@@ -351,6 +545,11 @@ extern "C" int32_t cuteafd_v41_sparse_attention_initialize(void) {
   const auto aot_status=cuteafd_v41_attention_aot_initialize();
   if(aot_status!=cudaSuccess)return aot_status;
 #endif
+#ifdef CUTEAFD_V41_PREFILL_REG_Q
+  const auto pilot=cudaFuncSetAttribute(attend<false,2,true,false,64,true>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize,kPrefillBytes);
+  if(pilot!=cudaSuccess)return pilot;
+#endif
   const auto status=initialize_format<false>();
   return status==cudaSuccess?initialize_format<true>():status;
 }
@@ -358,6 +557,17 @@ template<bool FP4,int Heads=64> static int32_t dispatch_attention(const uint16_t
     const uint64_t* metadata,const int32_t* selected,uint16_t* output,int32_t rows,
     int32_t window_width,const cuteafd_v41_sparse_kv_t& v,void* stream,float* partial,
     int parts,const uint64_t* window_begins) {
+#ifdef CUTEAFD_V41_PREFILL_REG_Q
+  if constexpr(FP4 && Heads==64) {
+    // The runtime decode/verify cap can never exceed V41_VOCAB_ROWS.
+    if(!partial && rows>CUTEAFD_V41_VOCAB_ROWS) {
+      attend<false,2,true,false,64,true><<<rows,256,kPrefillBytes,reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const __nv_bfloat16*>(query),sink,metadata,selected,
+        reinterpret_cast<__nv_bfloat16*>(output),window_width,v,nullptr,window_begins);
+      return cudaGetLastError();
+    }
+  }
+#endif
   if(partial) {
     attend<true,1,FP4,false,Heads><<<dim3(rows,Heads/16,parts),128,kSharedBytes,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(query),sink,metadata,selected,

@@ -19,6 +19,10 @@ parser.add_argument("--fp4-source", action="store_true",
                     help="Candidate uses FP4 source rows; default baseline is the test-only decoded-BF16 reader")
 parser.add_argument("--baseline-fp4-source", action="store_true",
                     help="With --fp4-source, compare two FP4 kernels using identical packed source buffers")
+parser.add_argument("--high-page", action="store_true",
+                    help="Map only candidate FP4 source rows past 4 GiB and compare against low pages")
+parser.add_argument("--cold-window", action="store_true",
+                    help="Start at position zero to exercise all causal widths and mixed KV tiles")
 parser.add_argument("--window-begin", type=int,
                     help="Exercise bounded replay with this device lower bound (2049 tests invalid metadata)")
 parser.add_argument("--repeats", type=int, default=20,
@@ -29,6 +33,9 @@ parser.add_argument("--parts", type=int, choices=range(0, 11), default=0,
 args = parser.parse_args()
 if args.baseline_fp4_source and not args.fp4_source:
     parser.error("--baseline-fp4-source requires --fp4-source")
+if args.high_page and (not args.baseline_fp4_source or args.window_only):
+    parser.error("--high-page requires --baseline-fp4-source and compressed source rows")
+window_end = 0 if args.cold_window else 2048
 if not args.rows or min(args.rows) < 1 or max(args.rows) > 4096:
     parser.error("rows must be between 1 and 4096")
 if args.repeats < 1:parser.error("repeats must be positive")
@@ -90,11 +97,11 @@ for rows in args.rows:
             factor=scales[i].view(torch.float8_e4m3fn).float().repeat_interleave(16,dim=1)
             decoded[i-2].copy_((lut[nibbles]*factor).bfloat16())
     if args.fp4_source:decode_source()
-    end = torch.tensor([2048], dtype=torch.uint64, device="cuda")
+    end = torch.tensor([window_end], dtype=torch.uint64, device="cuda")
     source_end = torch.tensor([512], dtype=torch.uint64, device="cuda")
     pages = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
     meta = torch.tensor(
-        [[2048, 0, rows, 2048 + r, 0, 512, 512, 0, 0, 1] for r in range(rows)],
+        [[window_end, 0, rows, window_end + r, 0, 512, 512, 0, 0, 1] for r in range(rows)],
         dtype=torch.uint64,
         device="cuda",
     )
@@ -119,6 +126,19 @@ for rows in args.rows:
         reference_view.compressed=int(not args.window_only)
         reference_view.values[2]=decoded[0].data_ptr()
         reference_view.values[3]=decoded[1].data_ptr()
+
+    if args.high_page:
+        page_offset = 65536  # 256 FP4 rows/page, 256 bytes/row
+        row_offset = page_offset * 256
+        high_pages = pages + page_offset
+        high_values = values[2].new_empty((row_offset + 768, 256))
+        high_scales = scales[2].new_empty((row_offset + 768, 32))
+        high_values[row_offset:].copy_(values[2])
+        high_scales[row_offset:].copy_(scales[2])
+        v.pages = high_pages.data_ptr()
+        v.values[2] = high_values.data_ptr()
+        v.scales[2] = high_scales.data_ptr()
+        v.source_capacity = row_offset + 768
 
     def launch(i):
         fn=libs[i].cuteafd_v41_sparse_attention_bounded if args.window_begin is not None else (libs[i].cuteafd_v41_sparse_attention if args.parts==0 else libs[i].cuteafd_v41_sparse_attention_split)
@@ -164,7 +184,7 @@ for rows in args.rows:
             for scale in scales[2:]:scale.fill_(56)
         meta.copy_(
             torch.tensor(
-                [[2048, 0, rows, 2048 + r, 0, 512, 512, 0, 0, 1] for r in range(rows)],
+                [[window_end, 0, rows, window_end + r, 0, 512, 512, 0, 0, 1] for r in range(rows)],
                 dtype=torch.uint64,
                 device="cuda",
             )
@@ -184,7 +204,7 @@ for rows in args.rows:
             meta.copy_(
                 torch.tensor(
                     [
-                        [2048, 0, rows, 2048 + r, 0, 514, 512, 2, origin, stride]
+                        [window_end, 0, rows, window_end + r, 0, 514, 512, 2, origin, stride]
                         for r in range(rows)
                     ],
                     dtype=torch.uint64,
@@ -202,8 +222,10 @@ for rows in args.rows:
                     ).expand_as(scale)
                 )
         if args.fp4_source:decode_source()
+        if args.high_page:
+            high_scales[row_offset:].copy_(scales[2])
         selected.copy_(s)
-        end.fill_(2047 if pattern == "stale" else 2048)
+        end.fill_(window_end + int(pattern == "stale"))
         for g in graphs:
             g.replay()
         torch.cuda.synchronize()
@@ -234,6 +256,8 @@ for rows in args.rows:
                 window_only=args.window_only,
                 fp4_source=args.fp4_source,
                 baseline_fp4_source=args.baseline_fp4_source,
+                high_page=args.high_page,
+                cold_window=args.cold_window,
                 window_begin=args.window_begin,
                 timing_repeats=args.repeats,
                 baseline_us=elapsed[0],

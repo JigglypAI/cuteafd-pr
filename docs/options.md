@@ -309,6 +309,12 @@ stated hardware or marked unmeasured. Debug, profiling and capacity knobs are
 documented in their own sections, not here. A PR that adds an optional,
 default-off performance lever adds its row here in the same PR (AGENTS.md).
 
+**V4.1 native build pilot.** Configure CMake with
+`-DCUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON` (default `OFF`) to keep queries and
+FP32 accumulators in registers during unsplit 64-head FP4-source prefill above
+the compiled verify ceiling (256 rows). This build option preserves the existing
+64-key softmax order. Full-model throughput and fidelity remain unqualified.
+
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |

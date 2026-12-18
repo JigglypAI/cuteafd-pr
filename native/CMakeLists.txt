@@ -134,6 +134,7 @@ if((CUTEAFD_ENABLE_V41_HC_LAGGED_AOT OR CUTEAFD_ENABLE_V41_NARROW_AOT) AND NOT C
   message(FATAL_ERROR "Candidate mHC/narrow AOT requires V4.1 FP8 AOT")
 endif()
 option(CUTEAFD_ENABLE_V41_ATTENTION_AOT "Build candidate direct V4.1 attention AOT kernels" OFF)
+option(CUTEAFD_ENABLE_V41_PREFILL_REG_Q "Pilot register-resident V4.1 FP4 sparse prefill" OFF)
 option(CUTEAFD_ENABLE_RDMA "Build RDMA helper components when libibverbs is available" OFF)
 option(CUTEAFD_ENABLE_NCCL "Build multi-node NCCL helper components" OFF)
 option(CUTEAFD_ENABLE_XGRAMMAR "Build constrained-decoding grammar support" ON)
@@ -618,6 +619,10 @@ if(CUTEAFD_ENABLE_V41_ATTENTION_AOT)
   target_compile_definitions(cuteafd_native PRIVATE CUTEAFD_HAVE_V41_ATTENTION_AOT=1)
   add_dependencies(cuteafd_native cuteafd_v41_attention_export cuteafd_v41_attention_heads32_export)
   target_include_directories(cuteafd_native PRIVATE "${CUTEAFD_V41_ATTENTION_DIR}")
+endif()
+if(CUTEAFD_ENABLE_V41_PREFILL_REG_Q)
+  set_property(SOURCE families/deepseek_v41/cuda/v41_sparse_attention.cu APPEND PROPERTY
+    COMPILE_DEFINITIONS CUTEAFD_V41_PREFILL_REG_Q=1)
 endif()
 if(CUTEAFD_ENABLE_V41_FP8_AOT)
   # Packed FP8->BF16 conversion requires the SM120 architecture-specific ISA.
