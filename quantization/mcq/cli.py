@@ -56,8 +56,8 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # 128 x 128 (MCG, MUL1) cannot take it.
 # And ``expert_widths``, two widths of the codebook such as [3, 4] or [4, 4.5]: the routed-expert matrices of the one
 # package take them, chosen inside the pass (``allocate``). ``expert_target`` is the mean of every decoder layer, such as
-# 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. ``expert_bits``
-# stays the width of a drafter's experts. Several pairs, such as [[3, 3.5], [3, 4]], make one package each with the same
+# 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. A drafter's (MTP)
+# experts are a layer like any other: the same share, chosen from their own Hessians. Several pairs, such as [[3, 3.5], [3, 4]], make one package each with the same
 # mean; a matrix is encoded once per width that any of them gives it.
 OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target")
 LONG_CONTEXT = ("full", "windowed")
