@@ -1,14 +1,14 @@
-//! Mistral instruct chat (tekken control tokens): the checkpoint's own
-//! `chat_template.jinja`, which renders exactly as `mistral_common`'s v15
-//! instruct tokenizer does, and the `[THINK]`/`[TOOL_CALLS]name[ARGS]{json}`
-//! output grammar Mistral's vLLM parsers read.
-//!
-//! The encoding is selected from the checkpoint itself ([`MistralEncoding::recognizes`]):
-//! its tokenizer carries the Mistral control tokens and its template renders them.
+//! Mistral instruct chat. Native Tekken v15 snapshots supply the encoder
+//! settings and ranks together. HF snapshots such as Large 4 supply a Jinja
+//! template. Both use the same Mistral output grammar and parser.
 pub mod parser;
 pub mod prompt;
+pub(crate) mod tekken;
+#[cfg(test)]
+mod oracle;
 
 use anyhow::{bail, Context, Result};
+use cuteafd_loader_io::{cached_tokenizer, tokenizer::tekken as native};
 use serde_json::Value;
 use std::path::Path;
 
@@ -38,24 +38,46 @@ pub struct MistralTokenIds {
 
 #[derive(Debug)]
 pub struct MistralEncoding {
-    template: ChatTemplate,
+    renderer: Renderer,
     tokens: MistralTokenIds,
-    bos_token: String,
-    eos_token: String,
+}
+
+#[derive(Debug)]
+enum Renderer {
+    Template { template: ChatTemplate, bos_token: String, eos_token: String },
+    Tekken(native::Settings),
 }
 
 impl MistralEncoding {
-    /// The template always renders a reasoning effort; it has no thinking-off form.
+    pub(crate) fn tekken_settings(&self) -> Option<&native::Settings> {
+        match &self.renderer {
+            Renderer::Tekken(settings) => Some(settings),
+            Renderer::Template { .. } => None,
+        }
+    }
+
+    pub(crate) fn effort(&self, body: &Value) -> Result<Option<String>, String> {
+        match &self.renderer {
+            Renderer::Tekken(settings) => tekken::effort(body, settings).map(Some),
+            Renderer::Template { .. } => prompt::effort(body),
+        }
+    }
+
+    /// Both checkpoint formats require an effort. JSON null selects the default.
     pub fn supports_thinking_off(&self) -> bool { false }
 
     pub fn new(source: impl Into<String>, tokens: MistralTokenIds, bos_token: String, eos_token: String) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "Mistral EOS token list must not be empty");
-        Ok(Self { template: ChatTemplate::new(source).context("compile Mistral chat template")?, tokens, bos_token, eos_token })
+        let template = ChatTemplate::new(source).context("compile Mistral chat template")?;
+        Ok(Self { renderer: Renderer::Template { template, bos_token, eos_token }, tokens })
     }
 
-    /// Whether `snapshot` speaks this chat contract: its tokenizer has the
-    /// Mistral instruct and tool-call control tokens and its template emits them.
+    /// Native snapshots must validate the embedded v15 contract. HF snapshots
+    /// must advertise Mistral controls in both the template and tokenizer.
     pub fn recognizes(snapshot: &Path) -> Result<bool> {
+        if native::present(snapshot) {
+            return Ok(cached_tokenizer(snapshot)?.tekken_settings().is_some());
+        }
         let Ok(source) = read_template(snapshot) else { return Ok(false) };
         if ![THINK_OPEN, TOOL_CALLS, ARGS, INST_CLOSE].iter().all(|marker| source.contains(marker)) {
             return Ok(false);
@@ -68,6 +90,16 @@ impl MistralEncoding {
 
     /// Read the checkpoint's own template and tokenizer headers, without side files.
     pub fn from_snapshot(snapshot: &Path) -> Result<Self> {
+        if native::present(snapshot) {
+            let tokenizer = cached_tokenizer(snapshot)?;
+            let settings = tokenizer.tekken_settings().context("missing Tekken v15 settings")?;
+            // The native loader validated every fixed v15 marker and rank.
+            let tokens = MistralTokenIds {
+                eos: vec![2], think: [34,35], tool_calls: 9, args: 32,
+                turn_markers: tokenizer.added_token_ids(&TURN_MARKERS),
+            };
+            return Ok(Self { renderer: Renderer::Tekken(settings.clone()), tokens });
+        }
         let source = read_template(snapshot)?;
         let config = read_json(&snapshot.join("tokenizer_config.json"))?;
         let tokenizer = read_json(&snapshot.join("tokenizer.json"))?;
@@ -102,8 +134,20 @@ impl MistralEncoding {
     pub fn tokens(&self) -> &MistralTokenIds { &self.tokens }
 
     pub fn render(&self, body: &Value, options: &MistralPromptOptions) -> Result<String, String> {
-        let context = prompt::template_context(body, options, &self.bos_token, &self.eos_token)?;
-        self.template.render(&context).map_err(|error| format!("Mistral chat template: {error:#}"))
+        self.render_prompt(body, options).map(|(text, _)| text)
+    }
+
+    /// Native prompts carry exact BPE field boundaries. HF templates use
+    /// the shared shield to recover literal spans after rendering.
+    pub(crate) fn render_prompt(&self, body: &Value, options: &MistralPromptOptions)
+        -> Result<(String, Option<cuteafd_loader_io::LiteralSpans>), String> {
+        match &self.renderer {
+            Renderer::Tekken(settings) => tekken::render(body, options, settings).map(|p| (p.text, Some(p.literals))),
+            Renderer::Template { template, bos_token, eos_token } => {
+                let context = prompt::template_context(body, options, bos_token, eos_token)?;
+                template.render(&context).map(|text| (text, None)).map_err(|error| format!("Mistral chat template: {error:#}"))
+            }
+        }
     }
 
     pub fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {

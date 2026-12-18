@@ -407,9 +407,12 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     }
     // Thinking: an explicit switch wins, then an effort; the chat default
     // (thinking on) applies otherwise.
+    let tekken = matches!(&profile.encoding, ModelEncoding::Mistral(enc) if enc.tekken_settings().is_some());
     let effort = turn.reasoning.effort.as_deref().map(|e| match (e, &profile.encoding) {
         // The V4.1 adapter knows low/high/xhigh/max; medium is its high.
         ("medium", ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41) => "high",
+        // Native Tekken validates the supplied effort against its own settings.
+        (e, _) if tekken => e,
         // The Mistral template and ERNIE renderer know low/medium/high only.
         ("xhigh" | "max", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "high",
         ("minimal", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "low",
@@ -430,7 +433,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
             if enabled {
                 if let Some(e) = effort.filter(|e| {
-                    !matches!(*e, "none")
+                    (tekken || !matches!(*e, "none"))
                         && !(matches!(profile.encoding, ModelEncoding::Qwen4Moe(_)) && *e == "off")
                 }) {
                     body["reasoning_effort"] = json!(e);

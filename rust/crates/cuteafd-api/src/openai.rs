@@ -58,7 +58,7 @@ pub enum ModelEncoding {
     Step5(Arc<step5::Step5Encoding>),
     /// Muse Spark: the checkpoint's template and recipient-addressed messages.
     Muse(Arc<muse::MuseEncoding>),
-    /// Mistral instruct (tekken): the checkpoint's chat template, `[THINK]` reasoning
+    /// Mistral instruct (native Tekken or HF template), `[THINK]` reasoning
     /// and `[TOOL_CALLS]name[ARGS]{json}` calls.
     Mistral(Arc<mistral::MistralEncoding>),
     MiniMax(Arc<minimax::MiniMaxEncoding>),
@@ -798,7 +798,7 @@ impl Templated {
             }
             // The template renders an effort, never thinking off; the model may still answer
             // without a `[THINK]` block, so output starts as content.
-            Self::Mistral(_) => Ok(glm5::GlmThinking { enabled: true, effort: mistral::prompt::effort(body)? }),
+            Self::Mistral(encoding) => Ok(glm5::GlmThinking { enabled: true, effort: encoding.effort(body)? }),
             Self::MiniMax(_) => Ok(glm5::GlmThinking { enabled: true, effort: minimax::prompt::effort(body)? }),
             Self::Inkling(_) => {
                 let effort = inkling2::prompt::effort(body)?;
@@ -1010,6 +1010,10 @@ fn build_shielded(
     } else {
         None
     };
+    let tekken = match &profile.encoding {
+        ModelEncoding::Mistral(encoding) => encoding.tekken_settings(),
+        _ => None,
+    };
     let arg_mode = match &profile.encoding {
         ModelEncoding::DeepseekV41
             if profile.v41_turns == deepseek::v41_turns::V41Turns::DropCompleted =>
@@ -1019,12 +1023,12 @@ fn build_shielded(
         ModelEncoding::Mistral(_) => literals::JsonArgMode::StringAndObject,
         _ => literals::JsonArgMode::ObjectOnly,
     };
-    // Kimi shields while rendering. ERNIE's renderer and DeepSeek V4.1 1214's
+    // Kimi shields while rendering. Tekken, ERNIE and DeepSeek V4.1 1214's
     // isolated renderer keep every non-control segment one uninterrupted
     // literal run, as their checkpoints encode it; marker-only spans would
     // split those BPE runs at marker boundaries. Ergo shields the final
     // template inputs, including tool definitions, without touching tool-result ids.
-    if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
+    if !v41_isolated && tekken.is_none() && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
         shield.messages(&mut body, &profile.literal_tokens, arg_mode);
     }
     let audio_sources = if profile.capabilities.audio {
@@ -1164,6 +1168,7 @@ fn build_shielded(
     if matches!(&glm_request, Some((Templated::Qwen4Moe(_), _, _))) {
         if let Some(object) = body.as_object_mut() { object.remove("thinking"); }
     }
+    if tekken.is_some() { mistral::tekken::prepare_adapter(&mut body); }
     let mut parsed: ChatCompletionRequest = serde_json::from_value(body).map_err(Rejection::bad)?;
     let include_usage = parsed.include_usage();
     let parallel = parsed.parallel_tool_calls.unwrap_or(true);
@@ -1198,7 +1203,13 @@ fn build_shielded(
         }
     };
     let max_tokens = limits.requested_output(converted.inference_options.max_tokens).map_err(Rejection::bad)?;
-    let response_validator = constraints::response_validator(response_format.as_ref()).map_err(Rejection::bad)?;
+    // Tekken retains the user's schema in the prompt even when the
+    // output grammar permits any JSON object or array.
+    let tekken_format = if tekken.is_some() {
+        mistral::tekken::grammar_override(response_format.as_ref()).map_err(Rejection::bad)?
+    } else { None };
+    let output_format = tekken_format.as_ref().or(response_format.as_ref());
+    let response_validator = constraints::response_validator(output_format).map_err(Rejection::bad)?;
     let tool_constraints = {
         let syntax = match &glm_request {
             Some((Templated::Glm(_) | Templated::Ling3(_), _, _)) => tools::ToolSyntax::GlmXml,
@@ -1226,7 +1237,7 @@ fn build_shielded(
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
             constraints::response_constraint(response_format.clone(), false, tool_constraints.as_ref(), 0),
         (ModelEncoding::Muse(_), _) => constraints::muse_response_constraint(response_format.clone(), tool_constraints.as_ref()),
-        (ModelEncoding::Mistral(encoding), _) => constraints::mistral_response_constraint(response_format.clone(),
+        (ModelEncoding::Mistral(encoding), _) => constraints::mistral_response_constraint(output_format.cloned(),
             tool_constraints.as_ref(), encoding.tokens().think),
         (ModelEncoding::MiniMax(encoding), _) => constraints::minimax_response_constraint(response_format.clone(),
             tool_constraints.as_ref(), encoding.tokens().think),
@@ -1261,9 +1272,9 @@ fn build_shielded(
     let mut response_format = response_format;
     // Shield tool schemas and response_format on prompt-rendering copies only,
     // after validation, ToolConstraints, and output parsers captured originals.
-    // Ergo, Kimi, and Ling3 shield them in render_literals; ERNIE and Qwen4Moe
+    // Ergo, Kimi, and Ling3 shield them in render_literals; Tekken, ERNIE and Qwen4Moe
     // emit direct literal spans.
-    let prompt_tools_shielded = glm_request.as_mut().is_some_and(|(encoding, raw, _)| {
+    let prompt_tools_shielded = tekken.is_none() && glm_request.as_mut().is_some_and(|(encoding, raw, _)| {
         if matches!(
             encoding,
             Templated::Ergo(_)
@@ -1433,7 +1444,9 @@ fn build_shielded(
                 tool_names: prompt_tool_names,
                 response_format };
             let prompt = if expanded_media_probe { String::new() } else {
-                encoding.render(&raw, &options).map_err(Rejection::bad)?
+                let (prompt, spans) = encoding.render_prompt(&raw, &options).map_err(Rejection::bad)?;
+                direct_literals = spans;
+                prompt
             };
             let parser = mistral::MistralOutputParser::with_stream_args(mistral::MistralParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
