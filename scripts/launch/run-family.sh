@@ -2311,8 +2311,8 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
 # on 2 RTX it drafts beside the head on the first card) for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`)
 # KV caches; a missing drafter checkpoint fails launch with its download command rather than silently serving
-# without speculation. Spark-expert layouts keep the planner's automatic choice (native MTP on
-# qualified non-BMS FP8 layouts per #557, otherwise off). Explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
+# without speculation. With Spark experts, use the planner's checkpoint-qualified
+# choice of DFlash2 (#732), native MTP (#557) or off. Explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
 # and 0..=8 Sparks across both non-BMS and BMS KV (native MTP stays refused on BMS per RFC #402 C2).
 # The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
 # COORDINATOR_SPLIT=off keeps the first alone.
@@ -2526,6 +2526,22 @@ if [[ $family == mimo_v2 ]]; then
     esac
   done
 fi
+# Explicit and planner-selected Qwen4 MoE drafters share the same snapshot and ring.
+qwen4_moe_dflash2_args() {
+  local drafter draft_revision
+  drafter="$(get SPECULATOR_MODEL_ID)"
+  drafter="${drafter:-$default_drafter}"
+  draft_revision="$(get SPECULATOR_MODEL_REVISION)"
+  if [[ -z "$draft_revision" && "$drafter" == "$default_drafter" ]]; then
+    draft_revision=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
+  fi
+  if ! draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" || [[ ! -f "$draft_snapshot/config.json" ]]; then
+    echo "missing config.json in drafter snapshot $drafter${draft_revision:+@$draft_revision} ($draft_snapshot)" >&2
+    echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2
+    exit 1
+  fi
+  draft_args+=(--draft "$draft_snapshot" --draft-kv-cache "$qwen4_draft_kv")
+}
 mtp_depth=1
 [[ "$family" != step5 && "$family" != ling3 && "$family" != nemochonk ]] || mtp_depth=3
 case "$speculator" in
@@ -2539,6 +2555,8 @@ case "$speculator" in
       : # Bundled native drafter; --dspark is supplied with family args.
     elif [[ $speculator == dspark && ( $family == deepseek_v4 || $checkpoint_family == mistral_large4 ) ]]; then
       dspark_args=(--dspark)
+    elif [[ "$family" == qwen4_moe ]]; then
+      qwen4_moe_dflash2_args
     elif [[ -n "$drafter" ]]; then
       draft_revision="$(get SPECULATOR_MODEL_REVISION)"
       if [[ -z "$draft_revision" && "$family:$speculator" == kimi_k3:dspark && "$drafter" == "$default_drafter" ]]; then
@@ -2550,9 +2568,6 @@ case "$speculator" in
       if [[ -z "$draft_revision" && $family == muse_spark && $drafter == nvidia/Muse-Spark-Open-816B-A42B-DFlash2 ]]; then
         draft_revision=22e2669e4c60689f9bff0749a34d9d8e59ce7cd6
       fi
-      if [[ -z "$draft_revision" && $family == qwen4_moe && $drafter == RadixArk/Qwen4-35B-A3B-Dflash2 ]]; then
-        draft_revision=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
-      fi
       if [[ -z "$draft_revision" && $family:$speculator == qwen3_5:dspark && $drafter == RadixArk/Qwen3.8-27B-DSpark ]]; then
         draft_revision=85ef153be924f17ce4bf62726954eeaa4a73e854
       fi
@@ -2561,11 +2576,6 @@ case "$speculator" in
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
-      if [[ "$family" == qwen4_moe && ! -f "$draft_snapshot/config.json" ]]; then
-        echo "missing config.json in drafter snapshot $drafter${draft_revision:+@$draft_revision} ($draft_snapshot)" >&2
-        echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2
-        exit 1
-      fi
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
@@ -2592,9 +2602,6 @@ if [[ "$family" == qwen4_moe ]]; then
     off) ;;
     *) release_die "QWEN4_MOE_PREFIX_DRAFT must be on or off" ;;
   esac
-  if [[ "$speculator" == dflash2 ]]; then
-    draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
-  fi
 fi
 draft_model_args=${#draft_args[@]}
 draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"
@@ -3460,8 +3467,11 @@ audio_encoder_hash=""
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
-    plan_draft_args+=(--drafter-snapshot "$draft_snapshot" --draft-kv-cache "$qwen4_draft_kv")
+    plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
     [[ "$qwen4_warm_prefix" != on ]] || plan_draft_args+=(--qwen4-moe-prefix-draft)
+  fi
+  if [[ "$family:$speculator" == qwen4_moe:dflash2 || "$family:$speculator" == qwen4_moe:auto ]]; then
+    plan_draft_args+=(--draft-kv-cache "$qwen4_draft_kv")
   fi
   # Read the effective serve argv, including family modes that enable auto.
   plan_host_cache=0
@@ -3812,8 +3822,12 @@ audio_encoder_hash=""
     release_die "deployment plan requested Spark Remote Engram roles for $family, but its serve CLI does not accept --engram-peers in this build"
   fi
   if [[ "$family:$speculator" == qwen4:auto || "$family:$speculator" == qwen4_moe:auto ]]; then
-    speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$deployment_json")" ||
+    speculator="$(jq -er --arg family "$family" '.speculator | select(. == "mtp" or . == "off" or ($family == "qwen4_moe" and . == "dflash2"))' <<<"$deployment_json")" ||
       release_die "Qwen deployment does not name a resolved speculator"
+    if [[ "$speculator" == dflash2 ]]; then
+      qwen4_moe_dflash2_args
+      nest_snapshots_available "$draft_snapshot"
+    fi
     echo "Qwen planner selected SPECULATOR=$speculator (admitted Spark expert world $spark_expert_world)"
   fi
   if [[ "$family:$speculator" == qwen4:mtp || "$family:$speculator" == qwen4_moe:mtp ]]; then

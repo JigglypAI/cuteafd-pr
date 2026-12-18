@@ -1906,7 +1906,8 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
         else "off") if family == "qwen4" and value("--speculator") == "auto" else
         (("dflash2" if (1 <= gpus <= 2 and expert_world == 0) else "off")
          if "i4m" in value("--gqa-kv-cache", "fp8") else
-         ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1
+         (("dflash2" if gpus == 1 and expert_world == 1 else "mtp")
+          if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1
           and config.get("quantization_config", {}).get("quant_method") == "fp8"
           and qwen_mtp_layout else "off"))
         if family == "qwen4_moe" and value("--speculator") == "auto" else
@@ -4592,6 +4593,7 @@ QWEN_MOE_2RTX_LOCAL = "RTX_GPUS=2\nCOORDINATOR_GPUS=0,1\nATTENTION_PLACEMENT=lay
 QWEN_MOE_1RTX_SPARKS = "RTX_GPUS=1\nSPARK_COUNT=6\nEXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n"
 
 
+QWEN_MOE_1RTX_ONE_SPARK = QWEN_MOE_1RTX_SPARKS.replace("SPARK_COUNT=6", "SPARK_COUNT=1")
 QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
 
 
@@ -4621,6 +4623,8 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_1RTX_ONE_SPARK, (0,), "DECODE_GRAPHS=off\nDRAFT_KV_CACHE=i8\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_ONE_SPARK, (0,), "DECODE_GRAPHS=off\nSPECULATOR=mtp\n", 1, "mtp"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=on\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "mtp"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 2, "off"),
@@ -4636,7 +4640,7 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
 def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
     """Qwen4 MoE on its qualified 1 or 2 RTX / no-Spark layouts defaults to the pinned external
     DFlash2 drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the
-    planner's automatic selection, including native MTP on the FP8 Spark layout (#557)."""
+    planner's selection of DFlash2 on one Spark (#732) or MTP on two through six (#557)."""
     config = _qwen4_moe_config()
     excerpt = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json").read_text())
     for section in ("vision_config", "quantization_config"):
@@ -4649,16 +4653,22 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
     plan = shlex.split(next(line for line in result.stderr.splitlines()
                             if "cuteafd plan" in line and "--deployment" in line))
     serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    planned_dflash = expected == "dflash2" and "EXPERT_BACKEND=spark" in layout
     requested = next((value for value in ("mtp", "off") if f"SPECULATOR={value}" in configured),
-                     "dflash2" if expected == "dflash2" else "auto")
+                     "dflash2" if expected == "dflash2" and not planned_dflash else "auto")
     assert plan[plan.index("--speculator") + 1] == requested, plan
     is_bms = "i4m" in configured
     note = ("drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=off overrides it"
             if is_bms else
             "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it")
-    assert (note in result.stderr) == (expected == "dflash2"), result.stderr
+    assert (note in result.stderr) == (requested == "dflash2"), result.stderr
     if expected == "dflash2":
-        assert plan[plan.index("--drafter-snapshot") + 1].endswith(QWEN_MOE_DFLASH2), plan
+        if planned_dflash:
+            assert "--drafter-snapshot" not in plan
+            assert "Qwen planner selected SPECULATOR=dflash2" in result.stderr + result.stdout
+            assert plan[plan.index("--draft-kv-cache") + 1] == serve[serve.index("--draft-kv-cache") + 1]
+        else:
+            assert plan[plan.index("--drafter-snapshot") + 1].endswith(QWEN_MOE_DFLASH2), plan
         assert serve[serve.index("--draft") + 1].endswith(QWEN_MOE_DFLASH2), serve
         assert "--mtp" not in serve, serve
     else:

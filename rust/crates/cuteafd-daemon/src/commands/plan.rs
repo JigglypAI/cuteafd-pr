@@ -2319,7 +2319,7 @@ fn qwen4_moe_bms_dflash2_layout_qualified(
 
 /// Keep Gate A (#333) and add only the graph-off FP8 text layouts measured in #557.
 /// Spark capacity alone cannot tell us which width or onboard split will be admitted.
-fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::path::Path) -> Result<bool> {
+fn qwen4_moe_non_bms_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::path::Path) -> Result<bool> {
     use cuteafd_loader_qwen4::{families::qwen4::moe_fp8::Publication, families::qwen4::moe_fp8::Qwen4MoeFp8};
     use cuteafd_loader_placement::placement::OnboardSetting;
     use cuteafd_loader_plan::plan::MediaMode;
@@ -2456,12 +2456,15 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "ling3" if args.native_mtp_layers > 0 && ling3_has_mtp(snapshot)? => "mtp",
         // NemoChonk drafts with its bundled native 1-layer DSA+LatentMoE MTP layer by default (#962).
         "nemochonk" if args.native_mtp_layers > 0 && nemochonk_has_mtp(snapshot)? => "mtp",
-        // Qwen4 MoE drafts with its native MTP by default only on qualified non-BMS layouts (#551),
-        // and only for the single-MTP-layer checkpoints its planner and resident loader accept.
+        // Qwen4 MoE auto drafting requires a qualified non-BMS layout (#551, #557)
+        // and a checkpoint with exactly one native MTP layer.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")
             && args.native_mtp_layers > 0
-            && qwen4_moe_mtp_layout_qualified(args, checkpoint_model_id(args, cfg), snapshot)? => "mtp",
+            && qwen4_moe_non_bms_layout_qualified(args, checkpoint_model_id(args, cfg), snapshot)? => {
+                // #732 qualified DFlash2 with all routed layers on one Spark.
+                if args.rtx == 1 && args.spark_ranks == Some(1) { "dflash2" } else { "mtp" }
+            }
         // Qwen4 MoE BMS KV caches (i4m, i8:i4m, i4mr) refuse native MTP (RFC #402 C2) and
         // default SPECULATOR=auto to the external DFlash2 drafter on qualified 0-Spark layouts
         // (1..=2 RTX, 0 Sparks); Spark-expert BMS layouts keep auto -> off until qualified on
@@ -6656,7 +6659,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_auto_mtp_default_is_scoped_to_qualified_layouts() {
+    fn qwen4_moe_auto_drafter_is_scoped_to_qualified_layouts() {
         let target = tempfile::tempdir().unwrap();
         let path = target.path().join("config.json");
         let mut config = qwen4_moe_fp8_config();
@@ -6699,6 +6702,7 @@ mod tests {
         let check = |mut request: PlanArgs, expected: &str| {
             resolve_speculator(&mut request, target.path(), "qwen4_moe", &Default::default()).unwrap();
             assert_eq!(request.speculator, expected);
+            assert_eq!(request.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
         };
         // Local Gate A permits row KV formats. Neither ordinary nor rotated
         // BMS pages can accompany native speculation, even on the FP8 publication.
@@ -6717,9 +6721,20 @@ mod tests {
         check(bf16, "off");
         fp8.rtx = 1;
         fp8.rtx_expert_layers = Some(OnboardSetting::Layers(0));
+        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+        let home = tempfile::tempdir().unwrap();
+        fp8.hf_home = Some(home.path().to_path_buf());
+        fp8.spark_ranks = Some(1);
+        let err = resolve_speculator(&mut fp8.clone(), target.path(), "qwen4_moe", &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("nest hf download"));
+        let pinned = home.path().join("hub").join(format!("models--{}", MODEL_ID.replace('/', "--")))
+            .join("snapshots").join(REVISION);
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(pinned.join("config.json"), include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json")).unwrap();
         for ranks in 1..=6 {
             fp8.spark_ranks = Some(ranks);
-            check(fp8.clone(), "mtp");
+            check(fp8.clone(), if ranks == 1 { "dflash2" } else { "mtp" });
+            check(PlanArgs { speculator: "mtp".into(), ..fp8.clone() }, "mtp");
             for kv in [Kv::I4m, Kv::I8I4m, Kv::I4mr, Kv::I8I4mr] {
                 let mut bms = fp8.clone();
                 bms.kv.qwen = kv;
