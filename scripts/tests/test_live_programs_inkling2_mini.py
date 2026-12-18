@@ -191,6 +191,18 @@ def test_mini_twins_cover_every_program_the_bucketed_graph_launches(mini):
     assert [o.name for o in exact_quant.operands] == ["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"]
 
 
+def test_mini_fp8_ring_keeps_all_exact_readers_without_live_rows(mini):
+    scope, _ = mini
+    readers = [(suffix, factory()) for _, suffix, _, _, factory in _worklist(scope)
+               if suffix.startswith("local_attention_") and "_fp8_" in suffix]
+    assert readers == [
+        (f"local_attention_{route}_fp8_v2_m{rows}",
+         ("compile_inkling2_attention_aot", (_Geometry(),),
+          dict(kind="local", route=route, max_rows=rows, kv_format="fp8")))
+        for route, rows in (("decode", 64), ("prefill", 4096), ("decode", 128))
+    ]
+
+
 def test_mini_wide_decode_exports_no_attention_twin(mini):
     scope, live = mini
     names = {f"{family}_{suffix}" for family, suffix, *_ in live.inkling2_mini_live_twins(_worklist(scope, 128))}
