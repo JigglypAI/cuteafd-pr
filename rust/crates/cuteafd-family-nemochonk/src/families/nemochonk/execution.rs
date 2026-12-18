@@ -41,6 +41,7 @@ use crate::shared::{
     token_io::{DeviceLogits, TokenSelector},
 };
 use anyhow::{bail, ensure, Context, Result};
+use cuteafd_engine::media::{MediaChunk, RequestMedia};
 use cuteafd_ffi::{
     nemochonk::{GdpCommitBatch, NemoChonkGdpCommit, NemoChonkMqaMode},
     programs::Programs,
@@ -830,7 +831,14 @@ impl<'a> NemoChonkExecution<'a> {
         Ok(())
     }
 
-    fn embed_wide(&self, decode: bool, unit_slot: usize, lane: usize, tokens: &[u32]) -> Result<()> {
+    fn embed_wide(
+        &self,
+        decode: bool,
+        unit_slot: usize,
+        lane: usize,
+        tokens: &[u32],
+        media: &MediaChunk,
+    ) -> Result<()> {
         let lib = self.library;
         let rows = tokens.len();
         let d = self.cfg.dim;
@@ -847,6 +855,20 @@ impl<'a> NemoChonkExecution<'a> {
         let wide0 = ws0.rows("wide_residual", 0, rows, wr_dim, 2)?;
         r0.stream.device.run(|| {
             embedding.embed(tokens, ids0, 1, embed0, r0.stream.raw)?;
+            if !media.indices.is_empty() {
+                // `x` (`[rows, dim]` BF16) and `stage` are unused until block 0.
+                let features = ws0.rows("x", 0, rows, d, 2)?;
+                let indices = view(ws0.plane("stage")?, 0, rows * 4)?;
+                crate::shared::vision::still::inject(
+                    &r0.stream,
+                    media,
+                    features,
+                    indices,
+                    embed0,
+                    rows,
+                    d,
+                )?;
+            }
             // SAFETY: `embed0` (`delta`) and `wide0` are disjoint step planes on rank 0.
             unsafe { init_wide_residual(lib, &self.cfg, embed0, wide0, rows, r0.stream.raw) }
         })?;
@@ -2194,9 +2216,8 @@ impl<'a> NemoChonkExecution<'a> {
         );
         let tables = Tables::prefill(p.slot, p.len, &p.pages, rows)?;
         self.upload_tables(false, 0, &tables)?;
-        self.embed_wide(false, 0, 0, tokens)?;
+        self.embed_wide(false, 0, 0, tokens, &MediaChunk::default())?;
         let head = self.head_rank();
-
         for block_idx in 0..self.cfg.blocks.len() {
             self.run_mixer_all(block_idx, false, 0, 0, rows, 1, tables.table_width, 0, &[], false)?;
             self.run_ffn_all(block_idx, false, 0, 0, rows, ExpertV2SourceKind::Prefill)?;
@@ -2452,7 +2473,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         Ok(offsets)
     }
 
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+    fn begin_prefill_unit(
+        &mut self,
+        unit: &Unit,
+        p: &Placement,
+        tokens: &[u32],
+        media: &MediaChunk,
+    ) -> Result<()> {
         ensure!(
             unit.slot < self.ranks[0].units.len(),
             "NemoChonk unit slot {} outside admitted waves",
@@ -2463,7 +2490,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let start = p.len + unit.rows.start;
         let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
         self.upload_tables(false, unit.slot, &tables)?;
-        self.embed_wide(false, unit.slot, unit.slot, tokens)?;
+        self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
         self.unit_state[unit.slot] = Some(UnitState {
             rows,
             pages: tables.table_width,
@@ -2500,7 +2527,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             cursor += seg.rows;
         }
         self.upload_tables(false, unit.slot, &tables)?;
-        self.embed_wide(false, unit.slot, unit.slot, tokens)?;
+        self.embed_wide(false, unit.slot, unit.slot, tokens, &MediaChunk::default())?;
         self.unit_state[unit.slot] = Some(UnitState {
             rows,
             pages: 0,
@@ -2684,7 +2711,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         Ok(())
     }
 
-    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+    fn verify(
+        &mut self,
+        sequences: &[(&mut Placement, &[u32])],
+        step: Step,
+        media: &MediaChunk,
+    ) -> Result<DeviceLogits> {
         ensure!(
             self.verified.is_none(),
             "NemoChonk speculative verify started before previous verify accepted"
@@ -2717,7 +2749,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .collect();
         let lane = self.decode_lane();
         self.upload_tables(true, 0, &tables)?;
-        self.embed_wide(true, 0, lane, &tokens)?;
+        self.embed_wide(true, 0, lane, &tokens, media)?;
 
         let cycle = step
             .mode
@@ -2871,7 +2903,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         }
     }
 
-    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+    fn mtp_update(
+        &mut self,
+        source: Source,
+        catchups: &[Catchup],
+        slot_media: &[Option<RequestMedia>],
+    ) -> Result<()> {
         let head = self.head_rank();
         let target = self.target()?;
         let mtp = self
@@ -2881,7 +2918,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.ranks[head]
             .stream
             .device
-            .run(|| mtp.update(&target, source, catchups))
+            .run(|| mtp.update(&target, source, catchups, slot_media))
     }
 
     fn mtp_draft_device(&mut self, proposals: &[Propose]) -> Result<Vec<Vec<u32>>> {
