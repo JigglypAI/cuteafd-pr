@@ -73,7 +73,7 @@ fn from_ranks(snapshot: &Path, pattern: &str, reserved: usize, expected_base: Op
     ensure!(expected_base.is_none_or(|expected| expected == base), "unexpected base vocabulary of {base} ranks");
     ensure!(named.keys().all(|id| (base..base + reserved).contains(id)),
         "named special tokens must lie in the reserved range {base}..{}", base + reserved);
-    Ok(build(&ranks, (base..base + reserved)
+    Ok(build(&ranks, 0, (base..base + reserved)
         .map(|id| (id, named.get(&id).cloned().unwrap_or_else(|| format!("<|reserved_token_{id}|>"))))
         .collect(), pattern))
 }
@@ -108,14 +108,14 @@ fn byte_chars() -> [char; 256] {
 /// Byte-level BPE whose merges reproduce TikToken: each multi-byte token's
 /// merge is the pair its own bytes reach by merging lowest ranks first,
 /// restricted to ranks below its own.
-fn build(ranks: &[Vec<u8>], specials: Vec<(usize, String)>, pattern: &str) -> Value {
+pub(super) fn build(ranks: &[Vec<u8>], rank_offset: usize, specials: Vec<(usize, String)>, pattern: &str) -> Value {
     let chars = byte_chars();
     let text = |bytes: &[u8]| bytes.iter().map(|b| chars[*b as usize]).collect::<String>();
     let index: HashMap<&[u8], usize> = ranks.iter().enumerate().map(|(rank, token)| (token.as_slice(), rank)).collect();
     let mut vocab = serde_json::Map::with_capacity(ranks.len());
     let mut merges = Vec::with_capacity(ranks.len());
     for (rank, token) in ranks.iter().enumerate() {
-        vocab.insert(text(token), json!(rank));
+        vocab.insert(text(token), json!(rank + rank_offset));
         if token.len() < 2 { continue; }
         let mut parts: Vec<&[u8]> = (0..token.len()).map(|i| &token[i..i + 1]).collect();
         loop {
@@ -130,6 +130,11 @@ fn build(ranks: &[Vec<u8>], specials: Vec<(usize, String)>, pattern: &str) -> Va
         }
         // A well-formed TikToken vocabulary always ends in exactly two parts.
         if let [left, right] = parts[..] { merges.push(json!([text(left), text(right)])); }
+    }
+    // Tekken reserves the first IDs. Include them in the model vocabulary
+    // so added-token registration reuses those IDs instead of appending them.
+    for (id, spelling) in specials.iter().filter(|(id, _)| *id < rank_offset) {
+        vocab.insert(spelling.clone(), json!(id));
     }
     let added: Vec<Value> = specials.iter().map(|(id, content)| json!({"id": id, "content": content,
         "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true})).collect();
@@ -168,7 +173,7 @@ mod tests {
     fn merges_replay_rank_order() {
         // Bytes a b c, then "ab" (rank 3), "bc" (4), "abc" (5): abc merges as ab + c.
         let ranks: Vec<Vec<u8>> = [&b"a"[..], b"b", b"c", b"ab", b"bc", b"abc"].iter().map(|t| t.to_vec()).collect();
-        let doc = build(&ranks, vec![(6, "<|x|>".into())], r"\S+|\s+");
+        let doc = build(&ranks, 0, vec![(6, "<|x|>".into())], r"\S+|\s+");
         let merges = doc["model"]["merges"].as_array().unwrap();
         assert_eq!(merges, &vec![json!(["a", "b"]), json!(["b", "c"]), json!(["ab", "c"])]);
         let tokenizer: tokenizers::Tokenizer = serde_json::from_value(doc).unwrap();

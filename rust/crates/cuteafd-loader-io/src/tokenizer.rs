@@ -28,6 +28,7 @@ pub struct TokenizerDecodeSummary {
 pub struct LoadedTokenizer {
     tokenizer_path: String,
     tokenizer: tokenizers::Tokenizer,
+    tekken: Option<tekken::Settings>,
     /// Long texts by pieces between added tokens; `None` when this tokenizer does not extract
     /// its added tokens by content alone.
     pieces: Option<pieces::Pieces>,
@@ -154,6 +155,12 @@ impl StreamingTokenDecoder {
 impl LoadedTokenizer {
     pub fn from_snapshot(snapshot_path: &Path) -> Result<Self> {
         let path = snapshot_path.join("tokenizer.json");
+        if tekken::present(snapshot_path) {
+            let (tokenizer, settings) = tekken::load(snapshot_path)?;
+            let mut loaded = Self::from_tokenizer(&snapshot_path.join("tekken.json"), tokenizer);
+            loaded.tekken = Some(settings);
+            return Ok(loaded);
+        }
         if !path.is_file() && tiktoken::present(snapshot_path) {
             return Self::from_tiktoken_snapshot(snapshot_path);
         }
@@ -164,28 +171,31 @@ impl LoadedTokenizer {
     pub fn from_tiktoken_snapshot(snapshot_path: &Path) -> Result<Self> {
         let tokenizer_path = snapshot_path.join("tiktoken.model");
         let tokenizer = tiktoken::load(snapshot_path)?;
-        let pieces = pieces::Pieces::new(&tokenizer);
-        Ok(Self {
-            tokenizer_path: tokenizer_path.display().to_string(),
-            tokenizer,
-            pieces,
-            kept: pieces::PieceCache::default(),
-            literal: OnceLock::new(),
-        })
+        Ok(Self::from_tokenizer(&tokenizer_path, tokenizer))
     }
 
     /// Load an explicitly named tokenizer document through the same tokenizer representation.
     pub fn from_file(path: &Path) -> Result<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(path)
             .map_err(|error| anyhow::anyhow!("loading tokenizer {}: {error}", path.display()))?;
+        Ok(Self::from_tokenizer(path, tokenizer))
+    }
+
+    fn from_tokenizer(path: &Path, tokenizer: tokenizers::Tokenizer) -> Self {
         let pieces = pieces::Pieces::new(&tokenizer);
-        Ok(Self {
+        Self {
             tokenizer_path: path.display().to_string(),
             tokenizer,
+            tekken: None,
             pieces,
             kept: pieces::PieceCache::default(),
             literal: OnceLock::new(),
-        })
+        }
+    }
+
+    /// Validated settings from the same document as the loaded byte ranks.
+    pub fn tekken_settings(&self) -> Option<&tekken::Settings> {
+        self.tekken.as_ref()
     }
 
     /// The loaded vocabulary and byte-decoder metadata consumed by native grammar compilation.
@@ -391,6 +401,7 @@ impl LoadedTokenizer {
 mod pieces;
 #[doc(hidden)]
 pub mod testing;
+pub mod tekken;
 pub mod tiktoken;
 
 #[cfg(test)]
