@@ -2938,6 +2938,23 @@ where
     }
 }
 
+/// A matched EOS or length-limited draft can itself be a committed KV input.
+/// Its prediction is beyond the last emitted token and belongs only to the
+/// retained frontier. Probe rows correspond one-for-one to emitted tokens.
+fn record_verification_rows(probe: &cuteafd_api::openai::probe::Probe,
+    decision: &cuteafd_core::GreedyVerification, generated: usize, position: usize,
+    next: &ScoreRows, offset: usize,
+) -> Result<()> {
+    let remaining = probe.spec.record_rows.saturating_sub(generated);
+    for j in 0..decision.emitted.len().min(remaining) {
+        if !next.has_row_logits(offset + j) {
+            break;
+        }
+        probe.row(position + j, &next.retain(offset + j)?.logits()?);
+    }
+    Ok(())
+}
+
 fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     requests: &Requests<'a>, active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     next: &ScoreRows, draft: Option<&DraftRuntime<'_, 'a, C>>, verify_us: u64,
@@ -3015,14 +3032,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
                 verify_us,
                 "native draft policy observation");
         }
-        if let Some(probe) = request.job.probe.as_ref().filter(|p| request.generated < p.spec.record_rows) {
-            // Rows of the tokens this round keeps (the round downloaded every row).
-            for j in 0..decision.accepted_inputs as usize {
-                if request.generated + j >= probe.spec.record_rows || !next.has_row_logits(offset + j) {
-                    break;
-                }
-                probe.row(request.tokens.len() + j, &next.retain(offset + j)?.logits()?);
-            }
+        if let Some(probe) = &request.job.probe {
+            record_verification_rows(probe, &decision, request.generated, request.tokens.len(), next, offset)?;
         }
         accepted_drafts += decision.accepted_inputs - 1;
         emitted += decision.emitted.len();
@@ -3566,6 +3577,33 @@ mod sampling_tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn verification_probe_records_only_emitted_predictions() -> Result<()> {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let batch = ScoreRows::new(VOCAB, rows(4))?;
+        // A second lane member starts at batch offset 1. Match the final
+        // draft at EOS or the length limit, or finish with a correction/bonus.
+        for (last, target, remaining, committed, emitted) in [
+            (1, 1, 44, 3, 2), (7, 7, 2, 3, 2), (7, 1, 44, 2, 2), (7, 7, 44, 3, 3),
+        ] {
+            let decision = cuteafd_core::verify_dspark_greedy(&[10699, 32, last], &[32, target, 1], 1, remaining).unwrap();
+            assert_eq!(decision.accepted_inputs, committed);
+            assert_eq!(decision.emitted.len(), emitted);
+            for limit in [84, 85, 128] {
+                let probe = Probe::new(ProbeSpec { record_rows: limit, ..Default::default() });
+                record_verification_rows(&probe, &decision, 84, 1567, &batch, 1)?;
+                let record = probe.record();
+                assert_eq!(record.rows.len(), emitted.min(limit - 84));
+                for (j, row) in record.rows.iter().enumerate() {
+                    assert_eq!(row.position, 1567 + j);
+                    assert_eq!(row.hash, cuteafd_api::openai::probe::summarize(
+                        row.position, &batch.retain(1 + j)?.logits()?, 1, &[]).hash);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Two members in one round: the anchor row offsets differ from the
