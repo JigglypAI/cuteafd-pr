@@ -23,6 +23,8 @@ parser.add_argument("--high-page", action="store_true",
                     help="Map only candidate FP4 source rows past 4 GiB and compare against low pages")
 parser.add_argument("--cold-window", action="store_true",
                     help="Start at position zero to exercise all causal widths and mixed KV tiles")
+parser.add_argument("--window-width", type=int, choices=(0, 128), default=0,
+                    help="Use automatic per-row causal widths (0) or a fixed 128-key SWA tile")
 parser.add_argument("--window-begin", type=int,
                     help="Exercise bounded replay with this device lower bound (2049 tests invalid metadata)")
 parser.add_argument("--repeats", type=int, default=20,
@@ -150,7 +152,7 @@ for rows in args.rows:
             selected.data_ptr(),
             out[i].data_ptr(),
             rows,
-            0,
+            args.window_width,
             C.byref(reference_view if i==0 else v),
             torch.cuda.current_stream().cuda_stream,
             *tail,
@@ -258,6 +260,7 @@ for rows in args.rows:
                 baseline_fp4_source=args.baseline_fp4_source,
                 high_page=args.high_page,
                 cold_window=args.cold_window,
+                window_width=args.window_width,
                 window_begin=args.window_begin,
                 timing_repeats=args.repeats,
                 baseline_us=elapsed[0],

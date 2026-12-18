@@ -309,12 +309,6 @@ stated hardware or marked unmeasured. Debug, profiling and capacity knobs are
 documented in their own sections, not here. A PR that adds an optional,
 default-off performance lever adds its row here in the same PR (AGENTS.md).
 
-**V4.1 native build pilot.** Configure CMake with
-`-DCUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON` (default `OFF`) to keep queries and
-FP32 accumulators in registers during unsplit 64-head FP4-source prefill above
-the compiled verify ceiling (256 rows). This build option preserves the existing
-64-key softmax order. Full-model throughput and fidelity remain unqualified.
-
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |
@@ -353,6 +347,12 @@ the compiled verify ceiling (256 rows). This build option preserves the existing
 | `SPARK_DECODE_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per decode wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
 | `SPARK_DECODE_REPLY_FORMAT`, `SPARK_PREFILL_REPLY_FORMAT` | Ergo | `SPARK_DECODE_REPLY_FORMAT=i8`, `i6`, `fp8` or `nvfp4` (unset = BF16); prefill `bf16`, `i8`, `i6`, `fp8` or `nvfp4` (unset = `i6` with `SPARK_REPLY_TRANSFORM=mean` on EXL3 packages with a `reply_ref` sidecar, else `i8`); `i6` on EXL3 experts only, and as prefill with `mean` unless `SPARK_REPLY_TRANSFORM=off` | Fewer reply bytes per Spark wave: `i8` 8,576, `fp8` 8,448, `i6` 6,416, `nvfp4` (row-scaled) 4,624 against BF16's 16,384 per record. `ergo-mc-k8-compact-min`, 8K prefill (2026-12-10): BF16 505, `i8` 605, `nvfp4` 797 tok/s; the default `i6` with `mean` against `i8` on a later build (2026-12-15, #18093): 2,309 against 1,807 tok/s. `i6` decode replies are unmeasured. Decode `i8` is opt-in (#591): on the same card (2026-12-11, one matched pair, code sweep C1/C4/C16) it is slower at C1, `SPECULATOR=off` 16.77/31.37/74.68 to 15.85/31.20/78.17 tok/s (−5.4%/−0.5%/+4.7%); with dSpark 20.76/34.90/78.71 to 17.90/36.42/75.28 (output text differs); spec-lossless 10/10 at C1 and C8. | Standard-v2 against BF16 replies, which before #838 scored its decode section through the prefill reply format as well, so the decode-shaped numbers here measure prefill replies: `i8` decode-shaped ΔKL −0.0003, KL upper95 0.0027, top-1 loss +0.0018 (passes the extra-optimization gate); `i6` prefill replies against `i8` (2026-12-14, `ERGO_SPARK_EXL3=rank`, one launch per arm): prefill ΔKL +0.0096, KL upper95 0.0136, decode-shaped +0.0062, 0.0102 (plain `i6` fails; the default `i6` with `mean` is under `SPARK_REPLY_TRANSFORM`); `fp8` decode-shaped KL upper95 0.0058 (fails); `nvfp4` ΔKL +0.020 to +0.026 in both phases (fails). MXFP4 experts refuse `nvfp4`. MXFP4 `i8` prefill replies **fail** the gate (`ergo-mxfp4-min`, 2026-12-11: prefill ΔKL +0.0041, KL upper95 0.0084; 8K prefill 545 to 816 tok/s, 1.50x) and are the MXFP4 default anyway by TJ's decision #214; `SPARK_PREFILL_REPLY_FORMAT=bf16` opts out. |
 | `ENGRAM_WARM` | V4.1, Qwen4, Hy4-flash | `ENGRAM_WARM=on` (unset = off) | After readiness, reads mapped Engram / PLE n-gram tables into page cache on a background thread so per-token table reads hit RAM on stores with slow random reads (DeepSeek V4.1 both Engram tables; Qwen4 Flash Next & Qwen4 35B MoE PLE table; Hy4-flash all 4 FP8 Engram tables). Unmeasured. | Host page cache equal to the table bytes (about 203 GB for official V4.1, the checkpoint PLE shards for Qwen4 / Qwen4 MoE, or ~61.5 GiB across the 4 FP8 Engram tables for Hy4-flash), reclaimable; skipped when free memory is below the tables plus 16 GiB. |
+
+Build-time pilots require a native rebuild. Configure these options with CMake.
+
+| CMake option | Family | Enable | Effect | Cost |
+| --- | --- | --- | --- | --- |
+| `CUTEAFD_ENABLE_V41_PREFILL_REG_Q` | V4.1 | `-DCUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON` (default `OFF`) | Keeps queries and FP32 accumulators in registers and stages packed FP4 tiles for unsplit 64-head FP4-source prefill above the V4.1 draft-vocabulary row ceiling (`V41_VOCAB_ROWS`, 256). Preserves 64-key softmax order. | 96 KiB of dynamic shared memory per CTA and 246 registers per thread on SM120 with CUDA 13.2. Full-model routes and SM121 remain unqualified. |
 
 Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
 qualification with the `qwen4` live AOT exports. The selected weights and KV layout

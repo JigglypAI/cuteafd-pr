@@ -161,6 +161,26 @@ fn validate_plan_installation(installed: bool, graph_count: usize, pending: bool
     Ok(())
 }
 
+// Bits 0..7 cover split, one-, two- and four-group launches for each cache
+// format. Descriptor batches use 8..9. Only wide 64-head FP4 launches can
+// select the register-Q pilot. Its build switch is native-only, so reserve
+// bit 10 even when the library uses four groups on both sides of the boundary.
+fn sparse_warmup_bit<const HEADS: usize>(rows: usize, source: bool, batched: bool) -> u16 {
+    if batched {
+        return 1 << (8 + usize::from(source));
+    }
+    if HEADS == 64 && source && rows > cuteafd_core::V41_VOCAB_ROWS {
+        return 1 << 10;
+    }
+    let recipe = match rows {
+        0..=16 => 0,
+        17..=127 => 1,
+        128..=255 => 2,
+        _ => 3,
+    };
+    1 << (recipe + 4 * usize::from(source))
+}
+
 /// Exact-pointer (non-descriptor) keys at decode-band rows come only from short
 /// prefill and replay passes: they embed one request's cache and proposal
 /// addresses and never repeat. Capturing them filled the per-layer bank and
@@ -841,15 +861,13 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                 retained=self.graph_count(layer), key=?fingerprint,
                 "graph cache miss");
             tracing::debug!(target: "cuteafd::timing", layer, rows, batched = batch.is_some(), "sparse graph capture");
-            // Native dispatch has four row recipes per cache format: split,
-            // unsplit single-group, two-group and four-group. Changing pointers
-            // or launch dimensions does not require executing a warmed recipe
-            // again before capture.
-            let needed = if batch.is_some() { 1u16 << (8 + usize::from(selected.is_some())) } else { launches.iter().fold(0u16, |mask, launch| {
-                let recipe = if launch.rows <= 16 { 0 } else if launch.rows < 128 { 1 }
-                    else if launch.rows < 256 { 2 } else { 3 };
-                mask | (1 << (recipe + 4 * usize::from(launch.source.is_some())))
-            }) };
+            let needed = if batch.is_some() {
+                sparse_warmup_bit::<HEADS>(rows, selected.is_some(), true)
+            } else {
+                launches.iter().fold(0u16, |mask, launch| {
+                    mask | sparse_warmup_bit::<HEADS>(launch.rows, launch.source.is_some(), false)
+                })
+            };
             let needs_warmup = tail.is_some() || self.warmed_kernels & needed != needed;
             let mut plan = ColdSparse { layer, rows, sink, launches, selected, batch, fingerprint, needed, tail_identity,
                 ticket: ticket.expect("capture miss reserved a ticket") };
@@ -954,6 +972,32 @@ mod plan_installation_tests {
         assert!(validate_plan_installation(false, 1, false, 64, 64).is_err());
         assert!(validate_plan_installation(false, 0, true, 64, 64).is_err());
         assert!(validate_plan_installation(false, 0, false, 6, 64).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sparse_warmup_tests {
+    use super::sparse_warmup_bit;
+
+    #[test]
+    fn register_q_has_a_distinct_warmup_before_capture() {
+        let limit = cuteafd_core::V41_VOCAB_ROWS;
+        let wide = sparse_warmup_bit::<64>(limit + 1, true, false);
+        assert_eq!(wide.count_ones(), 1);
+        assert_eq!(wide, sparse_warmup_bit::<64>(2752, true, false));
+        let mut prior = 0u16;
+        for source in [false, true] {
+            for rows in [16, 17, 128, limit] {
+                prior |= sparse_warmup_bit::<64>(rows, source, false);
+            }
+            prior |= sparse_warmup_bit::<64>(limit, source, true);
+            assert_eq!(sparse_warmup_bit::<32>(limit, source, false),
+                sparse_warmup_bit::<32>(limit + 1, source, false));
+        }
+        assert_eq!(prior.count_ones(), 10);
+        assert_eq!(prior & wide, 0);
+        assert_eq!(sparse_warmup_bit::<64>(limit, false, false),
+            sparse_warmup_bit::<64>(limit + 1, false, false));
     }
 }
 
