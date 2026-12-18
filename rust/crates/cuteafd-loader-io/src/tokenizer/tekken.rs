@@ -148,3 +148,64 @@ pub(super) fn load(snapshot: &Path) -> Result<(tokenizers::Tokenizer, Settings)>
     let tokenizer = serde_json::from_value(doc).context("building Tekken v15 tokenizer")?;
     Ok((tokenizer, model_settings_builder))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{tiktoken, LoadedTokenizer};
+    use serde_json::{json, Value};
+    use std::fs;
+
+    #[test]
+    fn tekken_v15_prefix() -> anyhow::Result<()> {
+        // scripts/qualify/nemochonk/tekken-goldens.py extracts a prefix
+        // shared by both Preview snapshots and checks IDs on the full vocab.
+        let fixture: Value = serde_json::from_str(include_str!("tekken_v15_prefix.json"))?;
+        let base = fixture["config"]["default_num_special_tokens"].as_u64().unwrap() as usize;
+        let mut names: Vec<_> = (0..base).map(|id| format!("<SPECIAL_{id}>")).collect();
+        for (name, rank) in fixture["controls"].as_object().unwrap() {
+            names[rank.as_u64().unwrap() as usize] = name.clone();
+        }
+        let specials: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| json!({"rank":rank,"token_str":name}))
+            .collect();
+        let vocab: Vec<_> = fixture["bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(rank, bytes)| json!({"rank":rank,"token_bytes":bytes}))
+            .collect();
+        let mut doc = json!({"config":fixture["config"],"model_settings_builder":fixture["model_settings_builder"],
+            "special_tokens":specials,"vocab":vocab});
+        let dir = tempfile::tempdir()?;
+        let snapshot = dir.path();
+        let path = snapshot.join("tekken.json");
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        fs::write(snapshot.join("tiktoken.model"), "")?;
+        fs::write(snapshot.join("tokenization_kimi.py"), "")?;
+        assert!(super::present(snapshot) && tiktoken::present(snapshot));
+        let loaded = LoadedTokenizer::from_snapshot(snapshot)?;
+        assert_eq!(loaded.added_token_ids(&["<s>", "[INST]"]), [1, 3]);
+        let ids = loaded.encode_ordinary(fixture["text"].as_str().unwrap())?;
+        assert_eq!(json!(ids), fixture["tokens"]);
+
+        doc["config"]["version"] = json!("v14");
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert!(super::read(snapshot)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unsupported Tekken version"));
+        doc["config"]["version"] = json!("v15");
+        doc["special_tokens"][base - 1]["token_str"] = json!("A");
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert!(super::load(snapshot)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate Tekken"));
+        Ok(())
+    }
+}

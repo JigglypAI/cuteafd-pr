@@ -12,6 +12,7 @@ use deepseek_recipe::{
 };
 use futures::StreamExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 
 async fn complete(mut built: Built, output: &str) -> anyhow::Result<Value> {
@@ -55,7 +56,14 @@ async fn check_parser(case: &Value, tokenizer: &LoadedTokenizer, built: Built) {
     let args = |call: &Value| serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
     for (actual, expected) in calls.iter().zip(expected) {
         assert_eq!(actual["function"]["name"], expected["function"]["name"]);
-        assert_eq!(args(actual), args(expected));
+        assert_eq!(
+            args(actual),
+            if expected["function"]["arguments"] == "" {
+                json!({})
+            } else {
+                args(expected)
+            }
+        );
     }
 }
 
@@ -95,6 +103,28 @@ async fn vendor_tekken_v15() {
             assert_eq!(json!(tokens), case["tokens"], "{text}");
             assert_eq!(tokenizer.decode_ids(&tokens, false).unwrap().text, text);
         }
+        // Hash the length-prefixed ID sequences to keep the 4096 vendor
+        // expectations compact and preserve boundaries between examples.
+        let seeds: Vec<String> = serde_json::from_value(g["mixed"]["seeds"].clone()).unwrap();
+        let mut digest = Sha256::new();
+        for a in &seeds {
+            for b in &seeds {
+                for c in &seeds {
+                    let tokens = tokenizer.encode_ordinary(&format!("{a}{b}{c}")).unwrap();
+                    digest.update((tokens.len() as u32).to_le_bytes());
+                    for token in tokens {
+                        digest.update(token.to_le_bytes());
+                    }
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", digest.finalize()), g["mixed"]["sha256"]);
+        let grammar: Value = serde_json::from_str(&tokenizer.grammar_tokenizer_json().unwrap()).unwrap();
+        let vocab = grammar["model"]["vocab"].as_object().unwrap();
+        assert_eq!(vocab.len(), 262144);
+        for (id, name) in names.iter().enumerate() {
+            assert_eq!(vocab[*name], id);
+        }
         let request = |body| build(&profile, NativeLimits::default(), &Default::default(), body);
         for switch in [
             json!({"thinking":{"type":"disabled"}}),
@@ -106,9 +136,21 @@ async fn vendor_tekken_v15() {
             body.as_object_mut()
                 .unwrap()
                 .extend(switch.as_object().unwrap().clone());
-            assert!(request(body).is_err());
+            assert!(request(body)
+                .err()
+                .unwrap()
+                .message
+                .contains("does not support disabling thinking"));
         }
-        for value in ["low", "high", "max", "medium", "none"] {
+        for (value, mapped) in [
+            ("low", "low"),
+            ("high", "high"),
+            ("max", "max"),
+            ("medium", "high"),
+            ("minimal", "low"),
+            ("xhigh", "max"),
+            ("none", "none"),
+        ] {
             let mut turn = TurnRequest {
                 items: vec![Item::Message {
                     role: Role::User,
@@ -120,8 +162,8 @@ async fn vendor_tekken_v15() {
             for enabled in [None, Some(true)] {
                 turn.reasoning.enabled = enabled;
                 let body = openai::engine::chat_body(&turn, &profile).unwrap();
-                assert_eq!(body["reasoning_effort"], value);
-                assert_eq!(request(body).is_ok(), matches!(value, "low" | "high" | "max"));
+                assert_eq!(body["reasoning_effort"], mapped);
+                assert_eq!(request(body).is_ok(), mapped != "none");
             }
         }
         let mut counts = [0; 4];
@@ -130,7 +172,11 @@ async fn vendor_tekken_v15() {
             body["model"] = json!(profile.id);
             let result = request(body.clone());
             if case.get("error").is_some() {
-                assert!(result.is_err(), "expected rejection for {name}");
+                assert_eq!(
+                    result.err().map(|e| e.status.as_u16()),
+                    Some(400),
+                    "expected rejection for {name}"
+                );
                 counts[1] += 1;
                 continue;
             }
@@ -158,9 +204,9 @@ async fn vendor_tekken_v15() {
             }
             counts[0] += 1;
         }
-        assert_eq!(counts, [28, 11, 18, 4]);
+        assert_eq!(counts, [36, 17, 18, 5]);
         println!(
-            "{} 1000 controls, 23 BPE, {} chat prompts, {} rejections, {} grammar and {} parser passes",
+            "{} 1000 controls, 4119 BPE, {} chat prompts, {} rejections, {} grammar and {} parser passes",
             path.display(),
             counts[0],
             counts[1],

@@ -6,6 +6,8 @@ Run with mistral-common[image]==2.0.0rc1 (as in Mistral's Preview vLLM fork):
 """
 
 import argparse
+import hashlib
+import itertools
 import json
 from copy import deepcopy
 from importlib.metadata import version
@@ -17,10 +19,12 @@ from mistral_common.protocol.instruct.request import (
     ChatCompletionRequest,
     SchemaRenderingMode,
 )
+from mistral_common.protocol.instruct.validator import ValidationMode
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 OUT = Path(__file__).resolve().parents[3] / "rust/crates/cuteafd-api/src/openai/chat/mistral/fixtures/tekken_v15.json"
+LOADER = Path(__file__).resolve().parents[3] / "rust/crates/cuteafd-loader-io/src/tokenizer/tekken_v15_prefix.json"
 REVS = {
     "Nano-95B-A7B": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
     "Flash-422B-A24B": "418b84aa0a1f4c912fe220f544f515a44b259389",
@@ -34,14 +38,19 @@ def msg(role, content, **kw):
 def cases(literal):
     user = msg("user", "Where is the nearest station?")
     system = msg("system", "Reply in French.\n")
-    for effort in [None, "low", "high", "max", "none", "medium", "minimal", "nope"]:
+    for effort in [None, "low", "high", "max", "none", "medium", "minimal", "nope", "HIGH", "xhigh"]:
         yield (
             effort or "default",
             dict(messages=[user], **({"reasoning_effort": effort} if effort else {})),
-            effort in ("none", "medium", "minimal", "nope"),
+            effort in ("none", "medium", "minimal", "nope", "HIGH", "xhigh"),
         )
+    yield "kwargs_effort", {"messages": [user], "chat_template_kwargs": {"reasoning_effort": "max"}}, False
     yield "null", {"messages": [user], "reasoning_effort": None}, False
     assistant = msg("assistant", "Hello")
+    thinking = msg("assistant", None, reasoning_content="T")
+    yield "thinking_then_text", {"messages": [user, thinking, assistant, user]}, False
+    yield "text_then_thinking", {"messages": [user, assistant, thinking, user]}, False
+    yield "system_after_assistant", {"messages": [user, assistant, system, user]}, True
     yield "short_turn", {"messages": [system]}, False
     yield "adjacent_user", {"messages": [user, user]}, False
     yield "adjacent_assistant", {"messages": [user, assistant, assistant, user]}, False
@@ -100,6 +109,21 @@ def cases(literal):
             *[msg("tool", text, tool_call_id=i) for i in ids],
         ]
 
+    for name, params in [
+        ("no_parameters", {}),
+        ("null_parameters", {"parameters": None}),
+        ("invalid_parameters", {"parameters": "bad"}),
+    ]:
+        tool = {"type": "function", "function": {"name": "station", **params}}
+        yield name, {"messages": [user], "tools": [tool]}, name == "invalid_parameters"
+    no_args = history(["abc"], "ok")
+    no_args[2]["tool_calls"][0]["function"]["arguments"] = ""
+    yield "empty_args", {"messages": no_args, "tools": [{"type": "function", "function": {"name": "station"}}]}, False
+    calls = history(["abc"], "ok")
+    yield "text_then_call", {"messages": [*calls[:2], assistant, *calls[2:]], "tools": tools}, False
+    yield "call_then_text", {"messages": [*calls[:3], assistant, calls[-1]], "tools": tools}, False
+    yield "system_after_tool", {"messages": [*calls, system, user], "tools": tools}, True
+    yield "partial_results", {"messages": history(["abc", "def"], "ok")[:-1], "tools": tools}, True
     yield "tools", {"messages": [system, user], "tools": tools}, False
     for name, ids, text in [
         ("single", ["Abc123456"], "Île"),
@@ -174,12 +198,40 @@ def run(file):
         ]
         + ["123456789012345"[:i] for i in range(1, 16)]
     ]
+    seeds = [
+        "\n",
+        "\t  ",
+        " \r\n",
+        "12345678901234",
+        "４٢७",
+        "fn foo(x: &str)",
+        "::{};",
+        "👩🏿‍🚀",
+        "élève",
+        "é",
+        "德語",
+        "नमस्ते",
+        "أهلا",
+        "I'm",
+        "[INST]",
+        "a" * 65,
+    ]
+    digest = hashlib.sha256()
+    for parts in itertools.product(seeds, repeat=3):
+        ids = encode("".join(parts))
+        for n in (len(ids), *ids):
+            digest.update(n.to_bytes(4, "little"))
     results = {}
     for name, request, negative in cases(literal):
         result = results[name] = {"request": request}
         try:
             req = ChatCompletionRequest.from_openai(**deepcopy(request))
             tokens = tokenizer.encode_chat_completion(req).tokens
+            if name == "partial_results":
+                # Test mode allows incomplete histories. Match the vendor server.
+                serving = MistralTokenizer.from_file(file, mode=ValidationMode.serving)
+                req.model = "NemoChonk"
+                serving.encode_chat_completion(req)
         except (ValueError, MistralCommonException) as exc:
             if not negative:
                 print(name, flush=True)
@@ -189,7 +241,7 @@ def run(file):
         assert not negative, name
         grammar = req.response_format.get_schema(SchemaRenderingMode.grammar) if req.response_format else None
         result.update(tokens=tokens, rendered=tokenizer.decode(tokens, SpecialTokenPolicy.KEEP), grammar=grammar)
-        if name in ("single", "parallel", "literal_tool", "short_id"):
+        if name in ("single", "parallel", "literal_tool", "short_id", "empty_args"):
             start = tokens.index(9)
             result["assistant_tokens"] = tokens[start : tokens.index(2, start) + 1]
             assert 33 not in tokens
@@ -214,9 +266,26 @@ def run(file):
         assert [i for i in results[a]["tokens"] if i < 1000] == [i for i in results[b]["tokens"] if i < 1000]
     # Preserve control order and every nested JSON key order. Omit the
     # predictable reserve placeholders after checking the vendor assigned IDs.
+    # Keep the real special IDs, byte alphabet and first two space merges for
+    # a portable loader test. Expected IDs still come from the full tokenizer.
+    prefix = [rank["token_bytes"] for rank in meta["vocab"][:258]]
+    size = len(controls) + len(prefix)
+    text = "A    "
+    ids = encode(text)
+    assert max(ids) < size
+    named = {name: rank for name, rank in controls.items() if name != f"<SPECIAL_{rank}>"}
     return {
-        "controls": {name: rank for name, rank in controls.items() if name != f"<SPECIAL_{rank}>"},
+        "prefix": {
+            "config": {**meta["config"], "default_vocab_size": size, "num_vocab_tokens": size},
+            "model_settings_builder": meta["model_settings_builder"],
+            "controls": named,
+            "bytes": prefix,
+            "text": text,
+            "tokens": ids,
+        },
+        "controls": named,
         "plain": plain,
+        "mixed": {"seeds": seeds, "sha256": digest.hexdigest()},
         "cases": results,
     }
 
@@ -235,10 +304,12 @@ def main():
     fields = {
         "mistral_common": dump(version("mistral-common")),
         "snapshots": dump(snapshots),
+        "mixed": dump(nano["mixed"]),
         "controls": dump(nano["controls"]),
         "plain": "[\n" + ",\n".join(map(dump, nano["plain"])) + "\n]",
         "cases": "{\n" + ",\n".join(dump(k) + ":" + dump(v) for k, v in nano["cases"].items()) + "\n}",
     }
+    LOADER.write_text(dump(nano["prefix"]) + "\n", encoding="utf-8")
     OUT.write_text("{\n" + ",\n".join(dump(k) + ":" + v for k, v in fields.items()) + "\n}\n", encoding="utf-8")
 
 

@@ -411,7 +411,10 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     let effort = turn.reasoning.effort.as_deref().map(|e| match (e, &profile.encoding) {
         // The V4.1 adapter knows low/high/xhigh/max; medium is its high.
         ("medium", ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41) => "high",
-        // Native Tekken validates the supplied effort against its own settings.
+        // Translate gateway effort names only. Direct chat validates the checkpoint enum.
+        ("medium", _) if tekken => "high",
+        ("minimal", _) if tekken => "low",
+        ("xhigh", _) if tekken => "max",
         (e, _) if tekken => e,
         // The Mistral template and ERNIE renderer know low/medium/high only.
         ("xhigh" | "max", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "high",

@@ -1168,7 +1168,7 @@ fn build_shielded(
     if matches!(&glm_request, Some((Templated::Qwen4Moe(_), _, _))) {
         if let Some(object) = body.as_object_mut() { object.remove("thinking"); }
     }
-    if tekken.is_some() { mistral::tekken::prepare_adapter(&mut body); }
+    if tekken.is_some() { mistral::tekken::prepare_adapter(&mut body).map_err(Rejection::bad)?; }
     let mut parsed: ChatCompletionRequest = serde_json::from_value(body).map_err(Rejection::bad)?;
     let include_usage = parsed.include_usage();
     let parallel = parsed.parallel_tool_calls.unwrap_or(true);
