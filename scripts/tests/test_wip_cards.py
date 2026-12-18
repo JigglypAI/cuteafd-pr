@@ -2637,3 +2637,16 @@ def test_wip_sh_direct_1spark_and_multispark_across_families(tmp_path):
         'ergo-6s', 'FAMILY=ergo\nMODEL_ID=wrldsuksgo2mars/Ergo-EXL3-K4-MC', 6,
         ('WIP AOT scopes (ergo):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=ergo:exl3=6', 'Spark hosts (6): ostrich,dodo,emu,kiwi,rhea,moa'),
     )
+
+
+def test_nemochonk_qualification_cards():
+    names = ['nemochonk-nano-mxfp4-min', 'nemochonk-nano-mxfp4-max']
+    entries = cards.load_cards(ROOT / 'scripts/bench/kits/gate', names)
+    for entry, name in zip(entries, names):
+        assert entry['family'] == 'nemochonk'
+        assert Path(entry['config']) == ROOT / 'examples/configs' / f'{name}.config'
+        assert entry['profile'] == 'panels:baseline,spec_lossless_set,structured,tool_eval'
+        assert cards.card_layout(entry, {}) == ([1], [])
+    for key, default, alternative in [('GQA_KV_CACHE', 'fp8', 'bf16'), ('DRAFT_KV_CACHE', 'bf16', 'fp8')]:
+        assert not cards.opt_in_kv_format('nemochonk', key, default, 'mtp')
+        assert cards.opt_in_kv_format('nemochonk', key, alternative, 'mtp')

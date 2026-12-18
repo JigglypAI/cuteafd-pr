@@ -1,0 +1,52 @@
+# NemoChonk Nano text qualification
+
+The [min](../../examples/configs/nemochonk-nano-mxfp4-min.config) and
+[max](../../examples/configs/nemochonk-nano-mxfp4-max.config) recipes pin
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` to
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`. Both use one 96 GB RTX PRO
+6000 Blackwell and local MXFP4 experts. Min requests 16 sequences and 64
+decode rows. Max exercises the capacity limit of 64 sequences and 128
+decode rows. These are qualification targets. Release cards are pending.
+
+Use the original consolidated snapshot with `params.json`,
+`consolidated.safetensors.index.json`, the indexed shards and `tekken.json`.
+A coordinator build must include the Nano SM120 programs and the
+`fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
+
+The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
+cache and eager decode. Auto speculation selects three MTP steps when the
+checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
+frontiers. See [launch options](../options.md#nemochonk-nano).
+
+## Shared gates
+
+Run [the gate recipes](../../scripts/bench/kits/gate/matrix-nemochonk.json)
+through [wip-cards](../wip-cards.md) with matched prompts on the same GPU.
+Inspect baseline `cache_exact` and `spec_lossless`, all ten
+`spec_lossless_set` cases, `structured` and `tool_eval`. Exercise C64 with
+`cuteafd bench --panels context_load --context-lengths 256 --context-levels 64`
+on the max server. Check Responses and Messages separately on the gateway.
+
+Run [qualify-prefix-cache.py](../../scripts/qualify/qualify-prefix-cache.py)
+in `reference` mode with `PREFIX_CACHE_ENTRIES=0`, then `check` with the same
+model, prompts and generation settings on a fresh cache-enabled server.
+Check whole-prompt hits, repeated replies, turn reuse and idle page and mark
+counts after cancellation.
+
+For prefill invariance, use the same sealed coordinator slot in both arms.
+Set `SLOT` to `INSTANCE:SLOT` and `PROMPTS` to the absolute path of the
+checkpoint's reference prompts JSON. Include a prompt longer than 3072
+tokens to exercise a full three-wave span and a tail.
+
+```bash
+python3 scripts/bench/golden-run.py --task nano-waves --family nemochonk \
+  --model mistralai/NemoChonk-Nano-95B-A7B-Preview@734979ee6f2e51b194a223139ce58b00f7a6dde2 \
+  --rdma --gpus 1 --arm "one=$SLOT" --arm "three=$SLOT" \
+  --arm-arg one:--prefill-waves=1 --arm-arg three:--prefill-waves=3 \
+  --compare-logits one:three --require-identical -- \
+  --snapshot '{snapshot}' --prompts-json "$PROMPTS" --prefill-rows 1024 --dump-dir '{out}/dump'
+```
+
+Require matching generated and draft logits plus the `logits-sha256.json`
+receipt. It hashes the final prefill logits, GDP state, DSA KV and indexer,
+and active MTP frontier, KV, indexer and pending sidecar before drafting.

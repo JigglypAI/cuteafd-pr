@@ -1792,6 +1792,9 @@ def value(flag, default=None):
 check_exl3_prefill(value("--exl3-prefill"))
 config = json.loads(os.environ["STUB_CHECKPOINT"])
 config_path = os.environ["STUB_CONFIG_PATH"]
+params_path = os.path.join(os.path.dirname(config_path), "params.json")
+if not os.path.isfile(config_path) and os.path.isfile(params_path):
+    config_path = params_path
 if value("--core-view") in ("k6-compact", "k8-compact"):
     bits = value("--core-view")[1]
     config_path = os.path.join(os.path.dirname(config_path), f"config.k{bits}.json")
@@ -6068,7 +6071,7 @@ def _nemochonk_launch(tmp_path: Path, extra: str = "", *, with_mtp: bool = True,
     cfg = _nemochonk_config(with_mtp=with_mtp)
     ckpt = tmp_path / "nemochonk_ckpt"
     ckpt.mkdir(parents=True)
-    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "params.json").write_text(json.dumps(cfg))
     if mtp_weights == "index":
         (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
             {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
@@ -6081,6 +6084,22 @@ def _nemochonk_launch(tmp_path: Path, extra: str = "", *, with_mtp: bool = True,
         tmp_path, cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + extra,
         extra_args=("--wip", "nemochonk-test"), checkpoint_source=ckpt,
     )
+
+
+@pytest.mark.parametrize("profile,concurrency,rows", [("min", 16, 64), ("max", 64, 128)])
+def test_nemochonk_qualification_configs(tmp_path, profile, concurrency, rows):
+    config = ROOT / f"examples/configs/nemochonk-nano-mxfp4-{profile}.config"
+    values = dict(line.split("=", 1) for line in config.read_text().splitlines() if line and not line.startswith("#"))
+    assert values.pop("MODEL_ID") == NEMOCHONK_MODEL
+    assert values.pop("MODEL_REVISION") == "734979ee6f2e51b194a223139ce58b00f7a6dde2"
+    for line in NEMOCHONK_KEYS.splitlines():
+        key, value = line.split("=")
+        assert values.pop(key) == value
+    result = _nemochonk_launch(tmp_path, "".join(f"{k}={v}\n" for k, v in values.items()))
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert f"--max-sequences {concurrency}" in serve and f"--decode-rows {rows}" in serve
+    assert "--mtp 3" in serve
 
 
 def test_nemochonk_explicit_embedding_gpu_does_not_forward_embedding_placement(tmp_path):

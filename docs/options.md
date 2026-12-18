@@ -851,6 +851,15 @@ bundled dSpark context rings (3 x 128 x 528 B per slot) are FP8 only:
 `DRAFT_KV_CACHE=bf16` is refused because `v41_dspark_attention` reads FP8 rings.
 Per-slot state is charged for all 64 decode slots, not the default concurrency.
 
+### NemoChonk Nano
+
+The [Nano text qualification recipes](models/nemochonk.md) use one RTX,
+local experts, the original core and eager decode (`DECODE_GRAPHS=off`).
+`CONCURRENCY` accepts 1–64 and `DECODE_ROWS` accepts 64 or 128.
+`GQA_KV_CACHE` defaults to `fp8` and `DRAFT_KV_CACHE` to `bf16`. Both
+accept `fp8` and `bf16`. Keep `PREFIX_PARTIAL=off`. `SPECULATOR=auto`
+uses native MTP when present, with `SPECULATOR_DEPTH` from 1 to 3.
+
 ### Amazon Ergo
 
 Amazon Ergo (`ergo`; see [Ergo](models/ergo.md)) supports native MXFP4

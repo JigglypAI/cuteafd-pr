@@ -1,0 +1,36 @@
+{
+  "build": "gate",
+  "profile": "panels:baseline,spec_lossless_set,structured,tool_eval",
+  "defaults": {
+    "timeout_s": 2400,
+    "run_timeout_s": 3600
+  },
+  "entries": [
+    {
+      "name": "nemochonk-nano-mxfp4-min",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-mxfp4-min.config",
+      "gpus": [
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "ADDR": "127.0.0.1:8896",
+        "COORDINATOR_GPUS": "1"
+      }
+    },
+    {
+      "name": "nemochonk-nano-mxfp4-max",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-mxfp4-max.config",
+      "gpus": [
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "ADDR": "127.0.0.1:8897",
+        "COORDINATOR_GPUS": "1"
+      }
+    }
+  ]
+}

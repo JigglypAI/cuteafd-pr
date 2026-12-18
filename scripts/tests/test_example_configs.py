@@ -31,7 +31,8 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-fitqp-k4-mc",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
-QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
+QUALIFICATION = {"nemochonk-nano-mxfp4-min.config", "nemochonk-nano-mxfp4-max.config",
+                 "lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
                  "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
@@ -2249,3 +2250,16 @@ def test_script_environment_owns_private_repositories_and_build_roots(fake_repo,
     host = json.loads(sim_cluster.env()["CUTEAFD_TEST_HOST"])
     assert host["gpu_count"] == 2 and host["spark_count"] == 6
     assert host["gpu_bytes"] == 101_973_491_712
+
+
+def test_plain_config_fallback_respects_config_priority_and_compact_views(tmp_path):
+    revision = keys(ERGO_MC_MIN)["MODEL_REVISION"]
+    hf = _ergo_mc_hub(tmp_path, revision, ("params.json",))
+    result = _config_family(ERGO_MC_MIN, hf, "CORE_VIEW=original")
+    assert result.returncode == 0 and result.stdout == "ergo\n"
+    result = _config_family(ERGO_MC_MIN, hf)
+    assert result.returncode == 2 and "has no config.k6.json" in result.stderr
+    snapshot = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / revision
+    (snapshot / "config.json").write_text(json.dumps(DSV4))
+    result = _config_family(ERGO_MC_MIN, hf, "CORE_VIEW=original")
+    assert result.returncode == 0 and result.stdout == "deepseek_v4\n"

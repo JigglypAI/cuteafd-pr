@@ -3271,7 +3271,7 @@ def verify_rows(verify):
 KV_DEFAULTS = {
     'GQA_KV_CACHE': {
         'i8': {'mimo_v2', 'muse_spark', 'qwen3_5', 'qwen3_8', 'inkling2', 'inkling2_mini'},
-        'fp8': {'qwen4', 'qwen4_moe', 'step5', 'minimax_m3', 'ergo', 'lfm3'},
+        'fp8': {'qwen4', 'qwen4_moe', 'step5', 'minimax_m3', 'ergo', 'lfm3', 'nemochonk'},
     },
     'MLA_KV_CACHE': {
         'fp8': {'glm5', 'glm5_flash', 'mistral_large4', 'kimi_k3', 'hy4'},
@@ -3284,7 +3284,7 @@ KV_DEFAULTS = {
     'DRAFT_KV_CACHE': {
         'fp8': {'glm5', 'glm5_flash', 'mistral_large4', 'kimi_k3', 'muse_spark', 'inkling2', 'inkling2_mini'},
         'i8': {'mimo_v2'},
-        'bf16': {'minimax_m3'},
+        'bf16': {'minimax_m3', 'nemochonk'},
     },
 }
 KV_FORMATS = {
