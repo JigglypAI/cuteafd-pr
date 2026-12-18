@@ -401,17 +401,59 @@ fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
     assert!(catalog.tensor("model.layers.8.mlp.experts.0.gate_proj.weight").is_ok());
     assert_eq!(model.activation(8, false), Some(FfnActivation::SiluFp32Once));
     let inv = placement::inventory(&model, &input, 1, 2).unwrap();
-    // Gate/up: trellis [16, 32, 64] and svh [512] slice; suh [256] and the marker
-    // stay whole. Down: trellis [32, 16, 64] and suh [512] slice; svh [256] stays.
-    // Each region pads to 256: 65536 + 512 + 1024 + 256 whole, 32768 + 512 + 512 + 256 half.
-    let layer = &inv.routed[0];
-    assert_eq!(layer.whole.padded, 16 * 3 * 67_328);
-    assert!(layer.whole.padded - layer.whole.bytes() < 256);
-    assert_eq!(layer.halves.padded, 16 * 3 * 34_048);
-    assert_eq!(layer.spark.iter().map(|packed| packed.bytes()).collect::<Vec<_>>(),
-        manifest.resident_arena_bytes_all_ranks(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer.layer), 2, true).unwrap());
+    for layer in &inv.routed {
+        let id = cuteafd_loader_placement::V41Exl3Layer::Backbone(layer.layer);
+        for (world, packed) in [(1, layer.whole), (2, layer.halves)] {
+            for rank in 0..world {
+                let resident = catalog.exl3_spark_residency(id, world, rank).unwrap();
+                assert_eq!(resident.tiers, [4]);
+                assert_eq!(packed.bytes(), resident.device_arena_layout().unwrap().1 as u64);
+            }
+        }
+        assert_eq!(layer.spark.iter().map(|packed| packed.bytes()).collect::<Vec<_>>(),
+            manifest.resident_arena_bytes_all_ranks(id, 2, true).unwrap());
+    }
     let s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
     recipe::solve(model.cfg(), &inv, &s, budgets(1, 2, 110 * GIB)).unwrap();
+}
+
+/// Compare the admitted RTX prefix with the packed regions mounted by LingExl3::load.
+#[test]
+#[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT"]
+fn installed_k4_onboarding_matches_decoder_arenas() {
+    use cuteafd_loader_placement::{serving_capacity::WeightArenaLayout, V41Exl3Layer::Backbone};
+    let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").unwrap();
+    let input = PlanInput::open_with_families(std::path::Path::new(&snapshot), crate::FAMILIES).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+    let cfg = model.cfg();
+    let mut s = settings(cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.mtp = false;
+    s.onboard = p::Pin::Exact(4);
+    for gpus in [1, 2] {
+        let inv = placement::header_inventory(cfg, &input, false, gpus, 4).unwrap();
+        let solved = recipe::solve(cfg, &inv, &s, budgets(gpus, 4, 110 * GIB)).unwrap();
+        let placed = recipe::execution(cfg, &inv, &s, &solved).unwrap();
+        assert_eq!(placed.onboard_layers, 4);
+        for rank in 0..gpus {
+            let id = format!("ling3.r{rank}.experts.4");
+            let regions = cfg.routed_layers().into_iter().take(4).map(|layer| {
+                let resident = catalog.exl3_spark_residency(Backbone(layer), gpus, rank).unwrap();
+                assert_eq!(resident.tiers, [4]);
+                (layer.to_string(), resident.device_arena_layout().unwrap().1)
+            });
+            let expected = WeightArenaLayout::new(id.clone(), regions).unwrap().bytes() as u64;
+            let peak = placed.tp2.as_ref().map_or(placed.expert_ranges[rank].peak_bytes, |pair| pair.peak_bytes[rank]);
+            let mut owners = solved.facts.allocations.iter().filter(|a| a.id == id);
+            let admitted = owners.next().unwrap();
+            assert!(owners.next().is_none(), "duplicate {id}");
+            assert_eq!(admitted.location, p::Location::coordinator(rank as u8));
+            assert_eq!(admitted.lifetime, p::Lifetime::RESIDENT);
+            eprintln!("TP{gpus} {id}: admitted {}, decoder {expected}", admitted.bytes);
+            assert_eq!(admitted.bytes, expected);
+            assert_eq!(peak, expected);
+        }
+    }
 }
 
 fn official_snapshot() -> std::path::PathBuf {

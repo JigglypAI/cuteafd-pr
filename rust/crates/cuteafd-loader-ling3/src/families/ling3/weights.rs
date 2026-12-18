@@ -1,13 +1,9 @@
 //! Ling-3.2-flash tensor ownership: which coordinator rank (or Spark slice)
 //! holds which header bytes, exactly.
 //!
-//! Every byte count here is a safetensors header's `byte_length` or an exact
-//! fraction of it: a TP2 split halves a tensor along an even axis, and a
-//! routed expert's Spark/RTX slice keeps `width / intermediate` of each member
-//! with an intermediate axis (FP8 weight rows or columns and their 128-block
-//! scales, EXL3 trellis tiles and the `suh`/`svh` side of that axis) and the
-//! whole of every member without one (the other side's `suh`/`svh`, the codebook
-//! marker). Slices are whole 128-row blocks ([`cuteafd_core::tp_units::LayerShard`]).
+//! FP8 slices keep whole 128-row blocks of the weight and its scales.
+//! EXL3 owners pack one page-rounded decoder arena per routed layer,
+//! including rotation planes and descriptors, on both RTX and Spark.
 use anyhow::{bail, ensure, Context, Result};
 
 use super::config::{Ling3Attention, Ling3Config};
@@ -198,6 +194,22 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
     };
     let half = intermediate / 2;
     ensure!(half % BLOCK == 0, "Ling routed width {intermediate} has no whole-block TP2 halves");
+    if let Some(manifest) = exl3 {
+        // LingExl3::load selects BackboneExl3Tp even on RTX. Each packed region
+        // is the balanced decoder layout, independent of the on-disk tensor order.
+        for entry in &mut layers {
+            let layer = cuteafd_loader_placement::V41Exl3Layer::Backbone(entry.layer);
+            entry.whole.push(manifest.resident_arena_bytes(layer, 1, 0, true)?);
+            let halves = manifest.resident_arena_bytes_all_ranks(layer, 2, true)?;
+            ensure!(halves[0] == halves[1], "Ling routed layer {} has unequal TP2 decoder extents", entry.layer);
+            entry.halves.push(halves[0]);
+            if world > 0 {
+                let bytes = manifest.resident_arena_bytes_all_ranks(layer, world, true)?;
+                for (rank, bytes) in entry.spark.iter_mut().zip(bytes) { rank.push(bytes); }
+            }
+        }
+        return Ok(layers);
+    }
     let mut widths = std::collections::BTreeMap::new();
     let mut found = 0usize;
     for (name, shape, bytes) in tensors {
@@ -206,8 +218,7 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
         found += 1;
         entry.whole.push(*bytes);
         entry.halves.push(slice_bytes(name, shape, *bytes, intermediate, half)?);
-        // The K4 backbone packs by decoder tier.
-        if world > 0 && exl3.is_none() {
+        if world > 0 {
             let widths: &Vec<usize> = match widths.entry(layer) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(shards(layer)?),
@@ -218,13 +229,7 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
         }
     }
     ensure!(found > 0, "Ling checkpoint has no routed expert headers");
-    for entry in &mut layers {
-        if world > 0 {
-            if let Some(manifest) = exl3 {
-                let bytes = manifest.resident_arena_bytes_all_ranks(cuteafd_loader_placement::V41Exl3Layer::Backbone(entry.layer), world, true)?;
-                for (rank, bytes) in entry.spark.iter_mut().zip(bytes) { rank.push(bytes); }
-            }
-        }
+    for entry in &layers {
         ensure!(entry.whole.padded > 0, "Ling routed layer {} has no expert headers", entry.layer);
     }
     Ok(layers)
