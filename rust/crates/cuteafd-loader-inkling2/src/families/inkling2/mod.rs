@@ -21,8 +21,8 @@ pub const DEFAULT_SWA_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaR
 
 /// Whether an Inkling 2 (`mini == false`) or Inkling 2 Mini launch resolves zero-waste
 /// bucketed decode graphs (#650), so admission charges the bucketed graph census: graphs on,
-/// `on` or a qualified `auto`, at most 64 decode rows, a non-BMS global record, an `i8` /
-/// `bf16` SWA record, and the family's complete package proof ([`live_twins::proof`],
+/// `on` or a qualified `auto`, at most 64 decode rows, a non-BMS global record, an `i8`,
+/// `fp8`, or `bf16` SWA record, and the family's complete package proof ([`live_twins::proof`],
 /// [`super::inkling2_mini::live_twins::proof`]). The engine's startup decision
 /// (`cuteafd-daemon` `families/inkling2*/live.rs` `decide`) reads the same proof.
 pub fn buckets_resolved(mini: bool, mode: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode,
@@ -86,7 +86,7 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
 }
 
 /// Require the exact native writers and readers the rank will bind before charging their code.
-pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, mini: bool,
+pub fn validate_target_records(manifest: Option<&serde_json::Value>, mini: bool,
     parts: usize, decode_rows: usize, global: cuteafd_core::GqaRowServingLayout,
     swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<()> {
     execution::validate_swa_format(swa)?;
@@ -110,7 +110,7 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
     let capacity = if decode_rows > 64 { 128 } else { 64 };
     let mut required = std::collections::BTreeSet::new();
     for (kind, record) in [("local", swa), ("global", global)] {
-        if record.legacy().is_some() && !(kind == "local" && record == cuteafd_core::GqaRowServingLayout::Fp8) { continue; }
+        if record == cuteafd_core::GqaRowServingLayout::Bf16 || (kind == "global" && record.legacy().is_some()) { continue; }
         let tag = record.program_tag();
         for precision in ["bf16", "f32"] {
             required.insert(format!("{family}_kv_pack_{tag}_{precision}_v2{suffix}"));
@@ -136,7 +136,7 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
 }
 
 /// Candidate inventory for an exact native Inkling BMS head partition.
-/// Runtime admission remains fail-closed in `validate_integer_target_records`.
+/// Runtime admission remains fail-closed in `validate_target_records`.
 pub fn bms_target_names(mini: bool, parts: usize, decode_rows: usize,
     layout: cuteafd_core::GqaBmsKvLayout) -> anyhow::Result<Vec<String>> {
     cuteafd_ffi::inkling2::records::BmsGeometry::new(mini, parts, layout)?;
@@ -206,7 +206,7 @@ mod program_selection_tests {
             for mini in [false, true] {
                 for parts in if mini { vec![1] } else { vec![1, 2] } {
                     for rows in [64, 128] {
-                        assert!(validate_integer_target_records(Some(&manifest), mini, parts,
+                        assert!(validate_target_records(Some(&manifest), mini, parts,
                             rows, layout, Layout::I8).unwrap_err().to_string().contains("BMS"));
                     }
                 }
@@ -244,7 +244,7 @@ mod program_selection_tests {
             for (layout, global) in [(GqaBmsKvLayout::I4m,Layout::I4m), (GqaBmsKvLayout::I8I4m,Layout::I8I4m)] {
                 for rows in [64, 128] {
                     validate_bms_target_records(Some(&manifest),mini,parts,rows,layout)?;
-                    let err = validate_integer_target_records(Some(&manifest),mini,parts,rows,global,Layout::I8).unwrap_err();
+                    let err = validate_target_records(Some(&manifest),mini,parts,rows,global,Layout::I8).unwrap_err();
                     assert!(err.downcast_ref::<BmsEngineNotWired>().is_some(), "{err}");
                     for (index, entry) in entries.iter().enumerate() {
                         let name = entry["name"].as_str().unwrap();
@@ -272,7 +272,7 @@ mod program_selection_tests {
         // Actual Pin 54 compiler records, including the unrelated Small TP2 local-ring reader.
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/inkling2_integer_records.json"))?;
-        let validate = |m: &serde_json::Value| super::validate_integer_target_records(
+        let validate = |m: &serde_json::Value| super::validate_target_records(
             Some(m), true, 1, 128, Layout::I8I4, Layout::Bf16);
         validate(&manifest)?;
         let entries = manifest["programs"].as_array().unwrap();
@@ -301,8 +301,8 @@ mod program_selection_tests {
             corrupt["programs"][index]["geometry"]["record_bytes"] = 2144.into();
             assert!(validate(&corrupt).is_err(), "{name} record geometry");
         }
-        assert!(super::validate_integer_target_records(None, true, 1, 64, Layout::I8I4, Layout::Bf16).is_err());
-        super::validate_integer_target_records(None, true, 1, 64, Layout::Fp8, Layout::Bf16)?;
+        assert!(super::validate_target_records(None, true, 1, 64, Layout::I8I4, Layout::Bf16).is_err());
+        super::validate_target_records(None, true, 1, 64, Layout::Fp8, Layout::Bf16)?;
         Ok(())
     }
 
@@ -313,7 +313,7 @@ mod program_selection_tests {
         let mut manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
         for (mini, parts) in [(false, 1), (false, 2), (true, 1)] {
             for rows in [64, 128] {
-                let validate = |m: &serde_json::Value| super::validate_integer_target_records(
+                let validate = |m: &serde_json::Value| super::validate_target_records(
                     Some(m), mini, parts, rows, Layout::I8, Layout::Fp8);
                 validate(&manifest)?;
                 let programs = manifest["programs"].as_array().unwrap();

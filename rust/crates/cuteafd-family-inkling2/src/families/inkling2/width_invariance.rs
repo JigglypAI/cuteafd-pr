@@ -709,7 +709,7 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
             let candidate = CandidateAdmission::small(&cfg, ranks, layout, args.swa_format, shape)?;
             bms_plan::validate_manifest(&candidate, Some(&manifest), &bms_plan::pinned_revision()?)?;
         } else {
-            inkling2::validate_integer_target_records(Some(&manifest), false, ranks,
+            inkling2::validate_target_records(Some(&manifest), false, ranks,
                 args.decode_rows as usize, args.kv_format, args.swa_format)?;
         }
         println!("Inkling width headers verified ranks={ranks} format={:?} extent={extent}", args.kv_format);

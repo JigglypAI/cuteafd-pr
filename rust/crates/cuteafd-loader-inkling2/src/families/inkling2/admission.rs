@@ -475,8 +475,8 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         && request.manifest.is_none()
         && (request.kv_format, request.swa_format) == (super::DEFAULT_KV, super::DEFAULT_SWA_KV);
     if candidate.is_none() && !bare_default_plan {
-        super::validate_integer_target_records(request.manifest.as_deref(), false, parts, decode_rows as usize,
-            request.kv_format, request.swa_format).map_err(|e| refused(e.to_string(), "Install matching Inkling integer KV exports."))?;
+        super::validate_target_records(request.manifest.as_deref(), false, parts, decode_rows as usize,
+            request.kv_format, request.swa_format).map_err(|e| refused(e.to_string(), "Install matching Inkling KV exports."))?;
     }
     let body_rows = shape.rows.max(u64::from(decode_rows)) as usize;
     let program_sets = match (&request.coordinator, request.manifest.as_deref()) {
@@ -649,7 +649,7 @@ mod mark_tests {
         let root = super::super::config::tests::release_config();
         let cfg = Inkling2Config::from_hf(&root)?;
         let draft = RecurrentBlockConfig::from_hf(&root)?;
-        for swa in [GqaRowServingLayout::Bf16, GqaRowServingLayout::I8] {
+        for swa in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8, GqaRowServingLayout::I8] {
             for (ranks, placement) in [(1, AttentionPlacement::Heads), (2, AttentionPlacement::Heads),
                 (2, AttentionPlacement::Context), (2, AttentionPlacement::Layers)] {
                 let modes = shared::layer_modes(&cfg, ranks, placement);

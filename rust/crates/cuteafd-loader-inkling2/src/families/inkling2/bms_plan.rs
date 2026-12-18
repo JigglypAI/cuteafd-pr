@@ -23,7 +23,7 @@ pub fn validate_manifest(candidate:&CandidateAdmission, manifest:Option<&Value>,
     let manifest=manifest.context("Inkling BMS requires full pinned native manifest")?;
     candidate.validate_manifest(manifest,revision)?;
     for rank in &candidate.ranks {
-        super::validate_integer_target_records(Some(manifest),rank.mini,rank.parts,
+        super::validate_target_records(Some(manifest),rank.mini,rank.parts,
             rank.shape.decode_rows,format_pair(rank.layout)?.0,rank.swa_format)?;
     }
     Ok(())

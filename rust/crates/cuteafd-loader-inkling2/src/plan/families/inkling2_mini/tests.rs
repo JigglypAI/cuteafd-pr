@@ -358,6 +358,7 @@ fn mini_opt_in_refusals_are_typed() -> anyhow::Result<()> {
             check(kv,L::I8,false,MediaMode::Off,None,true,Some(0),64,p).unwrap_err(),
             check(kv,L::I8,false,MediaMode::Off,Some(D::Bf16),false,Some(0),64,p).unwrap_err(),
             check(kv,L::Bf16,false,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),
+            check(kv,L::Fp8,false,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),
             check(kv,L::I8,false,MediaMode::Off,None,false,Some(0),64,PrefillShape {rows:64,waves:2}).unwrap_err(),
         ] { assert!(err.downcast_ref::<BmsEngineNotWired>().is_some(),"{err:#}"); }
         assert_eq!(check(kv,L::I8,false,MediaMode::Off,None,false,Some(0),128,p).unwrap_err()

@@ -581,7 +581,7 @@ mod tests {
                     assert!(plan.validate_manifest(&raw,revision).is_err());
                     // Public admission stays a typed refusal even with all
                     // actual linked native records available.
-                    assert!(super::super::validate_integer_target_records(Some(&manifest),rank.mini,rank.parts,
+                    assert!(super::super::validate_target_records(Some(&manifest),rank.mini,rank.parts,
                         rank.shape.decode_rows,rank.serving_format()?,rank.swa_format)
                         .unwrap_err().downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
                 }

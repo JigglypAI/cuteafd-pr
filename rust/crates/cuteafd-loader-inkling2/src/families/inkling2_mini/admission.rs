@@ -268,9 +268,9 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         && (request.kv_format, request.swa_format)
             == (crate::families::inkling2::DEFAULT_KV, crate::families::inkling2::DEFAULT_SWA_KV);
     if candidate.is_none() && !bare_default_plan {
-        crate::families::inkling2::validate_integer_target_records(request.manifest.as_deref(), true, 1,
+        crate::families::inkling2::validate_target_records(request.manifest.as_deref(), true, 1,
             decode_rows as usize, request.kv_format, request.swa_format)
-            .map_err(|e| refused(e.to_string(), "Install matching Inkling Mini integer KV exports."))?;
+            .map_err(|e| refused(e.to_string(), "Install matching Inkling Mini KV exports."))?;
     }
     let allow_fallback = matches!(request.coordinator, Coordinator::Planned { .. });
     let local = local_package(
