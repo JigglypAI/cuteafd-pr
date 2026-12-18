@@ -1722,6 +1722,14 @@ def _compile_exl3_variant(args, target_compute, raw: Path, width, experts, capac
     labels = export_objects(meta)
     if tuple(entry['label'] for entry in meta['objects']) != labels:
         raise ValueError(f'EXL3 export objects disagree with its fused-sum record: {raw}')
+    if 'header_sum' in meta:
+        if labels != EXL3_OBJECTS or meta['header_sum']['label'] != 'v41_exl3_headersum':
+            raise ValueError('unexpected optional EXL3 header sum')
+        labels = (*labels, 'v41_exl3_headersum')
+    if 'header_core' in meta:
+        if 'header_sum' not in meta or meta['header_core']['label'] != 'v41_exl3_headercore':
+            raise ValueError('unexpected optional EXL3 header core')
+        labels = (*labels, 'v41_exl3_headercore')
     for label in labels:
         verify_object_target(raw / f'{label}.o', target_compute)
     for command in variant_link_commands(args, raw, raw, meta['requires_route_preparation'], labels):
@@ -1988,6 +1996,10 @@ def build(args: argparse.Namespace) -> None:
     check_codebook(geometry, codebook, args.bits, args.role)
     hidden = GEOMETRIES[geometry][0]
     capacities = package_capacities(geometry, args.capacities)
+    live_hy4 = getattr(args, 'hy4f_live_core', False)
+    if live_hy4 and ((geometry, args.role, codebook, tuple(args.bits)) !=
+                     ('hy4f', 'coordinator', 'mul1', (4, 5)) or 80 not in capacities):
+        raise ValueError('--hy4f-live-core requires coordinator Hy4-Flash MUL1 K4/K5 with m80')
     if geometry in FP32_REPLY_GEOMETRIES and args.role == 'spark' and getattr(args, 'loopback', False):
         raise ValueError('native ERNIE Spark packages require SM121')
     all_counts = getattr(args, 'all_spark_counts', False)
@@ -2133,6 +2145,10 @@ def build(args: argparse.Namespace) -> None:
                 if (schedule_hint := default_decode_schedule(
                         geometry, args.role, profile, capacity, args.bits)) is not None:
                     default_options = {**default_options, 'decode_schedule': schedule_hint}
+                if live_hy4 and capacity == 80:
+                    # Keep the default tile, reduction and exact programs. The additional
+                    # device-count entries get a distinct export and program-cache key.
+                    default_options = dict(default_options, live_core=True, routing='packed')
                 exports = [(None, default_options)]
                 # Decode-schedule variants were measured on MCG/MUL1 decode specializations.
                 for schedule, schedule_options in ([] if compact or codebook == 'fitq' else decode_schedule_variants(
@@ -2218,6 +2234,13 @@ def build(args: argparse.Namespace) -> None:
             meta, runtime_files = compiled[key]
             source = unique[key][0]
             width, experts, capacity, topk, dtype, run_options, destinations, schedule, requested = item
+            if run_options.get('live_core'):
+                # Cache hits must supply the same three device-count entry points.
+                route = json.loads((source / 'routes/v41_exl3_routes.json').read_bytes())
+                if (route.get('live_route_abi') != 'header_cap_rows'
+                        or meta.get('header_core', {}).get('label') != 'v41_exl3_headercore'
+                        or meta.get('header_sum', {}).get('label') != 'v41_exl3_headersum'):
+                    raise ValueError('incomplete Hy4-Flash live m80 package')
             for destination in destinations:
                 directory = f'{destination}/m{capacity}' + ('' if schedule is None else f'-{schedule}')
                 for name in runtime_files:
@@ -2300,6 +2323,8 @@ def main() -> None:
     create.add_argument('--role', choices=('spark', 'coordinator'), required=True)
     create.add_argument('--geometry', choices=sorted(GEOMETRIES), default='dsv4p',
                         help='Routed-expert geometry (cuteafd_core::ExpertGeometry::family)')
+    create.add_argument('--hy4f-live-core', action='store_true',
+                        help='Add the optional Hy4-Flash m80 device-count route, core and sum to RTX exports')
     create.add_argument('--all-spark-counts', action='store_true',
                         help='Opt in to all nonempty H128 Spark TP profiles (1..8)')
     create.add_argument('--compact-companions', action='store_true',

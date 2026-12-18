@@ -10,8 +10,14 @@ namespace {
 struct Context { int device; };
 // Rows are Hidden E4M3 bytes then Hidden/32 UE8M0 scales; Hidden is the process
 // expert hidden size (cuteafd_set_expert_hidden), a constant per instantiation.
-template<uint64_t Hidden>
-__global__ void decode_wire(const uint8_t* input, __nv_bfloat16* output, uint64_t elements) {
+template<uint64_t Hidden, bool Live = false>
+__global__ void decode_wire(const uint8_t* input, __nv_bfloat16* output, uint64_t elements,
+                            const uint32_t* live) {
+  if constexpr (Live) {
+    const uint32_t n = *live;
+    if (n == 0 || n > elements / Hidden) return;
+    elements = uint64_t(n) * Hidden;
+  }
   constexpr uint64_t kRow = Hidden + Hidden / 32;
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
@@ -37,8 +43,8 @@ extern "C" int32_t cuteafd_exl3_wire_initialize(void** out) {
 extern "C" void cuteafd_exl3_wire_destroy(void* handle) {
   delete static_cast<Context*>(handle);
 }
-extern "C" int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
-    uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t rows, void* stream) {
+static int32_t decode(void* handle, const uint8_t* input,
+    uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t rows, const uint32_t* live, void* stream) {
   if (!handle || !input || !output || rows < 1 || rows > 4096) return cudaErrorInvalidValue;
   const uint64_t hidden = cuteafd_expert_hidden();
   const uint64_t in_size = uint64_t(rows) * (hidden + hidden / 32), out_size = uint64_t(rows) * hidden * 2;
@@ -51,9 +57,28 @@ extern "C" int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
   if (device != static_cast<Context*>(handle)->device) return cudaErrorInvalidDevice;
   const uint64_t elements = uint64_t(rows) * hidden;
   const unsigned blocks = static_cast<unsigned>((elements + 255) / 256);
+  if (live) {
+    if (hidden != 1536 || rows < 2 || rows > 80 || reinterpret_cast<uintptr_t>(live) % 4)
+      return cudaErrorInvalidValue;
+    decode_wire<1536, true><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        input, reinterpret_cast<__nv_bfloat16*>(output), elements, live);
+    return cudaGetLastError();
+  }
   CUTEAFD_WITH_HIDDEN(hidden, decode_wire<kHidden><<<blocks < 1024 ? blocks : 1024, 256, 0,
-      static_cast<cudaStream_t>(stream)>>>(input, reinterpret_cast<__nv_bfloat16*>(output), elements));
+      static_cast<cudaStream_t>(stream)>>>(input, reinterpret_cast<__nv_bfloat16*>(output), elements, nullptr));
   return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
+    uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t rows, void* stream) {
+  return decode(handle, input, input_bytes, output, output_bytes, rows, nullptr, stream);
+}
+
+extern "C" int32_t cuteafd_exl3_wire_decode_live(void* handle, const uint8_t* input,
+    uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t bucket,
+    const uint32_t* live, void* stream) {
+  if (!live) return cudaErrorInvalidValue;
+  return decode(handle, input, input_bytes, output, output_bytes, bucket, live, stream);
 }
 
 namespace {

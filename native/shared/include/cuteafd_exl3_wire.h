@@ -16,6 +16,12 @@ void cuteafd_exl3_wire_destroy(void* handle);
 int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
     uint64_t input_bytes, uint16_t* output, uint64_t output_bytes,
     uint32_t rows, void* stream);
+/* Hy4-Flash only. As above with 1536 columns and a bucket of 2..80.
+ * live is the device step header published on stream before every replay.
+ * Retain the header through graph destruction. Inactive rows are untouched. */
+int32_t cuteafd_exl3_wire_decode_live(void* handle, const uint8_t* input,
+    uint64_t input_bytes, uint16_t* output, uint64_t output_bytes,
+    uint32_t bucket, const uint32_t* live, void* stream);
 /* Ergo K4 compact resident packing. Exact bytes, no widening. Source is
  * selected-rank K16/N16 order, destination H128-unit-major. Distinct buffers
  * must be live on the current device through stream completion. */

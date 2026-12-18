@@ -87,6 +87,8 @@ done
 # Official-only WIP builds may skip the EXL3 quantization AOT entirely. The
 # default stays ON so every existing slot and script is byte-compatible; the
 # native expert path does not require the EXL3 package.
+hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
+case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
@@ -345,6 +347,7 @@ wip_native_key() {
       "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
       "$exlr8_aot" "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
     printf 'host-isas %s\n' "${host_isas[*]}"
+    [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then
       printf 'exlr8-families %s\n' "$(_wip_sorted_tokens "${CUTEAFD_WIP_EXLR8_FAMILIES:-}")"
@@ -452,6 +455,7 @@ cmake \
   -DCUTEAFD_GENERIC_SPARK_COUNTS="${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
   -DCUTEAFD_FP8_MOE_BF16_FAMILIES="$bf16_families" \
   -DCUTEAFD_ENABLE_V41_NVFP4_AOT="$v41_nvfp4_aot" \
+  -DCUTEAFD_HY4F_LIVE_CORE="$hy4f_live_core" \
   -DCUTEAFD_ENABLE_EXL3_PACKAGES="$exl3_aot" \
   -DCUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT="$v41_coordinator_aot" \
   -DCUTEAFD_ENABLE_V41_TP2_EXPERT_AOT="$v41_coordinator_aot" \

@@ -54,6 +54,88 @@ def mul1_a8_form(launch, buffers, layouts: dict, objects: list[dict]) -> str:
     return MUL1_A8_FORM
 
 
+def _hy4_flash_sum_options(capacity):
+    # The mixed launch uses two 512-slot weight banks and one 512-entry
+    # route alphabet. Both TP shards reduce to the full 1536-channel output.
+    if capacity not in (16, 80, 128):
+        raise ValueError("unsupported Hy4-Flash sum capacity")
+    return dict(m=capacity, topk=16, hidden_size=1536, element_dtype="fp16",
+                full_rotation=True, full_rotation_output_dtype="fp32",
+                num_experts=1024, route_num_experts=512, use_expert_map=True,
+                live_rows=True, vectorized_bf16_store=capacity <= 80)
+
+
+def _check_header_sum(manifest, entry):
+    _hy4_flash_sum_options(manifest['capacity'])
+    if (manifest['compute'] != [12, 0] or manifest['hidden'] != 1536
+            or manifest['intermediate'] not in (768, 1536) or manifest['top_k'] != 16
+            or manifest['experts'] != 512 or manifest['bits'] != [4, 5]
+            or manifest.get('codebook') != 'mul1' or manifest['output_dtype'] != 'fp32'
+            or manifest.get('fc2_dtype', 'fp16') != 'fp16' or manifest['direct']
+            or manifest.get('route_block', 8) != 8 or manifest.get('activations', 'a16') != 'a16'
+            or not manifest.get('decode_capacity') or manifest.get('fitq_ws_a16_fused_sum')
+            or manifest.get('row_addresses') or manifest.get('warp_specialized')):
+        raise ValueError("header sum requires a packed Hy4-Flash SM120 decode export")
+    # CuTe preserves __call__ order. The count pointer follows the stream,
+    # unlike the Triton route kernels. Do not infer compatibility by arity.
+    params = ['void *' + name + '_ptr' for name in
+              ('fc2', 'output', 'topk_weights', 'route_expert_ids', 'expert_map', 'svh')]
+    params += ['int32_t weight_num_experts', 'int32_t route_num_experts',
+               'int32_t active_m', 'cudaStream_t stream']
+    if (entry['label'] != 'v41_exl3_headersum'
+            or entry['wrapper'] != 'cute_dsl_cuteafd_v41_exl3_headersum_wrapper'
+            or entry['parameters'] != ['cuteafd_v41_exl3_headersum_Kernel_Module_t *module',
+                                        *params, 'void *live_rows_ptr']
+            or manifest['objects'][1]['parameters'][1:] != params):
+        raise ValueError("incompatible Hy4-Flash header sum ABI")
+
+
+def _hy4_flash_header_core(exact, options):
+    """Compile a twin of the canonical packed m80 decode program only."""
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
+
+    if (exact.size_m != 80 or exact.max_m_blocks != 704 or exact.hidden_size != 1536
+            or exact.intermediate_size not in (768, 1536) or exact.top_k != 16
+            or exact.trellis_codebook != 'mul1' or (exact.tier0_bits, exact.tier1_bits) != (4, 5)
+            or exact.compact_weights or exact.row_addresses or exact.warp_specialized
+            or exact.live_rows or exact.direct_topk_routes or exact.broadcast_suh
+            or exact.input_format != 'bf16' or exact.activation != 'silu'
+            or options['swiglu_limit'] != 10.0 or options['route_num_experts'] != 512
+            or tuple(options['force_tile_config']) != (64, 256, 64, 256)):
+        raise ValueError('header core requires canonical Hy4-Flash m80')
+    twin = compile_mixed_trellis(**options, live_rows=True)
+    if (not twin.live_rows or not twin.topk_sum.live_rows or twin.compiled is exact.compiled
+            or any(getattr(exact, f.name) != getattr(twin, f.name) for f in fields(exact)
+                   if f.name not in ('compiled', 'topk_sum', 'live_rows', 'trellis_lut'))):
+        raise ValueError('incompatible Hy4-Flash core twin')
+    return twin
+
+
+def _check_header_core(manifest, entry):
+    if ('header_sum' not in manifest or manifest['capacity'] != 80
+            or manifest['tile'] != [64, 256, 64, 256] or manifest['route_blocks'] != 704
+            or manifest['swiglu_limit'] != 10.0 or manifest['blocks_per_sm'] != 1
+            or manifest.get('input_format', 'bf16') != 'bf16'):
+        raise ValueError('header core requires canonical m80 and header sum')
+    exact = manifest['objects'][0]['parameters']
+    params = [p.replace('cuteafd_v41_exl3_core_', 'cuteafd_v41_exl3_headercore_') for p in exact]
+    # Rust reuses exact pointer/scalar tables. Pin the route and scalar
+    # positions used for cross-checks before any route work is submitted.
+    names = [p.split('*')[-1] for p in exact[1:33]]
+    scalars = ['tier0_num_experts', 'tier1_num_experts', 'tier0_fc2_experts',
+               'tier1_fc2_experts', 'active_m', 'grid_x', 'tier0_gate_experts',
+               'tier1_gate_experts', 'tier0_up_experts', 'tier1_up_experts', 'route_num_experts']
+    tail = ['int32_t '+name for name in scalars]
+    tail.insert(6, 'cudaStream_t stream')
+    if (entry['label'] != 'v41_exl3_headercore'
+            or entry['wrapper'] != 'cute_dsl_cuteafd_v41_exl3_headercore_wrapper'
+            or entry['parameters'] != [*params, 'void *live_rows_ptr']
+            or exact[33:] != tail or len(names) != 32
+            or [names[i] for i in (19, 23, 18, 20, 21)] != ['raw_topk_ids', 'global_to_combined_ptr',
+                'packed_route_indices', 'block_expert_ids', 'packed_route_count']):
+        raise ValueError('incompatible Hy4-Flash header core ABI')
+
+
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
     if len(manifest['bits']) != 2:
@@ -75,6 +157,15 @@ def write_bridge(output: Path, manifest: dict) -> None:
         raise ValueError(f'EXL3 bridge objects must be core and sum, or a fused-sum core: {labels}')
     if (labels == ['v41_exl3_core']) != bool(manifest.get('fitq_ws_a16_fused_sum')):
         raise ValueError('EXL3 bridge has no sum object only for a fused-sum core')
+    entries = list(manifest['objects'])
+    if 'header_sum' in manifest:
+        _check_header_sum(manifest, manifest['header_sum'])
+        entries.append(manifest['header_sum'])
+        labels.append(entries[-1]['label'])
+    if 'header_core' in manifest:
+        _check_header_core(manifest, manifest['header_core'])
+        entries.append(manifest['header_core'])
+        labels.append(entries[-1]['label'])
     roles = [label.rsplit('_', 1)[1] for label in labels]
     lines = ['#include <new>', '#include <mutex>', *[f'#include "{label}.h"' for label in labels],
         'struct Context { int device; int32_t grid_cap; };',
@@ -84,7 +175,7 @@ def write_bridge(output: Path, manifest: dict) -> None:
         'static void unload_modules() { '
         + ' '.join(f'if (modules.{role}.module) cudaLibraryUnload(modules.{role}.module);' for role in reversed(roles))
         + ' ' + ' '.join(f'modules.{role}.module = nullptr;' for role in reversed(roles)) + ' }']
-    for entry in manifest['objects']:
+    for entry in entries:
         label = entry['label']; role = label.rsplit('_', 1)[1]
         lines += [f'static int load_{role}(int device) {{',
             f'cudaLibrary_t* library = &modules.{role}.module; cudaError_t status = cudaSuccess;',
@@ -106,11 +197,13 @@ def write_bridge(output: Path, manifest: dict) -> None:
         f'if (major != {manifest["compute"][0]} || minor != {manifest["compute"][1]} || sms < 1 || sms > {manifest["sms"]}) {{ delete ctx; return int(cudaErrorInvalidDevice); }}',
         f'ctx->grid_cap = sms * {manifest["blocks_per_sm"]};',
         'std::lock_guard<std::mutex> lock(modules.mutex);',
-        'int error = load_core(ctx->device);' + (' if (!error) error = load_sum(ctx->device);' if 'sum' in roles else ''),
+        'int error = load_core(ctx->device);' + (' if (!error) error = load_sum(ctx->device);' if 'sum' in roles else '')
+        + (' if (!error) error = load_headersum(ctx->device);' if 'headersum' in roles else '')
+        + (' if (!error) error = load_headercore(ctx->device);' if 'headercore' in roles else ''),
         'if (error) { if (!modules.users) unload_modules(); delete ctx; return error; }',
         '++modules.users; *out = ctx; return 0; }',
         'extern "C" void cuteafd_exl3_destroy(void* opaque) { auto* ctx = static_cast<Context*>(opaque); if (!ctx) return; std::lock_guard<std::mutex> lock(modules.mutex); if (--modules.users == 0) unload_modules(); delete ctx; }']
-    for entry in manifest['objects']:
+    for entry in entries:
         role = entry['label'].rsplit('_', 1)[1]
         args = [f'&modules.{role}']; declarations = []; checks = []; pointers = []; scalars = []
         for parameter in entry['parameters'][1:]:
@@ -119,6 +212,14 @@ def write_bridge(output: Path, manifest: dict) -> None:
             type_name, name = match[1].strip(), match[2]
             if type_name == 'cudaStream_t':
                 args.append('static_cast<cudaStream_t>(stream)')
+            elif role == 'headercore' and name == 'live_rows_ptr':
+                args.append('header')
+                # 704 packed blocks use two per state word plus four header
+                # words. The pin allocates four words per runtime SM.
+                checks += ['if (!header || reinterpret_cast<uintptr_t>(header) % 16 || ordinal != device || s[0] != 512 || s[1] != 512 || s[10] != 512 || s[4] < 2 || s[5] < 89 || ctx->grid_cap < 89) return int(cudaErrorInvalidValue);']
+            elif role == 'headersum' and name == 'live_rows_ptr':
+                args.append('header')
+                checks += ['if (!header || reinterpret_cast<uintptr_t>(header) % 16 || s[0] != 1024 || s[1] != 512) return int(cudaErrorInvalidValue);']
             elif type_name == 'int32_t':
                 index = len(scalars); scalars.append(name); args.append(f's[{index}]')
                 if name == 'active_m': checks.append(f'if (s[{index}] < 1 || s[{index}] > {manifest["capacity"]}) return int(cudaErrorInvalidValue);')
@@ -138,7 +239,11 @@ def write_bridge(output: Path, manifest: dict) -> None:
                     declarations.append(f'{tensor_type} {name}{{p[{index}]}};'); args.append('&' + name)
             else: raise ValueError(f'unsupported native parameter {parameter}')
         entry['pointer_slots'] = pointers; entry['scalar_slots'] = scalars
-        lines += [f'extern "C" int cuteafd_exl3_{role}(void* opaque, void* const* p, const int32_t* s, void* stream) {{',
+        symbol = 'sum_header_cap' if role == 'headersum' else role
+        extra = 'void* header, ' if role == 'headersum' else ''
+        if role == 'headercore':
+            symbol, extra = 'core_header_cap', 'void* header, int32_t ordinal, '
+        lines += [f'extern "C" int cuteafd_exl3_{symbol}(void* opaque, void* const* p, const int32_t* s, {extra}void* stream) {{',
             'if (!opaque || !p || !s) return int(cudaErrorInvalidValue); auto* ctx = static_cast<Context*>(opaque);',
             'int device = -1; if (cudaGetDevice(&device) != cudaSuccess || device != ctx->device) return int(cudaErrorInvalidDevice);',
             *checks, *declarations, f'return {entry["wrapper"]}({", ".join(args)});', '}']
@@ -369,7 +474,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
-           mul1_routed_decode: bool = False) -> dict:
+           mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False) -> dict:
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -673,6 +778,22 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     programs = [("v41_exl3_core", launch.compiled)]
     if not fused_sum:
         programs.append(("v41_exl3_sum", launch.topk_sum.compiled))
+    if live_sum or live_core:
+        from b12x.moe._shared.kernels.w4a16.kernel import compile_w4a16_topk_sum
+        if (fused_sum or direct or row_addresses or warp_specialized or codebook != "mul1"
+                or (props.major, props.minor) != (12, 0) or bits != (4, 5)
+                or (experts, hidden, topk, route_block) != (512, 1536, 16, 8)
+                or intermediate not in (768, 1536) or fc2_dtype != "fp16"
+                or output_dtype != "fp32" or activations != "a16" or launch.broadcast_svh):
+            raise ValueError("header sum requires a packed Hy4-Flash SM120 decode export")
+        if live_core:
+            core = _hy4_flash_header_core(launch, dict(options, direct_topk_routes=direct,
+                force_blocks_per_sm=blocks_per_sm, **rotation, **schedule))
+            programs.append(("v41_exl3_headercore", core.compiled))
+            twin = core.topk_sum
+        else:
+            twin = compile_w4a16_topk_sum(**_hy4_flash_sum_options(capacity))
+        programs.append(("v41_exl3_headersum", twin.compiled))
     for label, compiled in programs:
         compiled.export_to_c(str(output), label, "cuteafd_" + label)
         header = (output / (label + ".h")).read_text()
@@ -789,6 +910,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["mul1_routed_decode"] = True
     if ling_identity is not None:
         manifest["ling_class"] = ling_identity.identity()
+    if live_sum or live_core:
+        # Keep the exact object list and info words intact for existing owners.
+        manifest['header_sum'] = objects.pop()
+        if live_core:
+            manifest['header_core'] = objects.pop()
     write_bridge(output, manifest)
     if row_addresses:
         bindings = {'rotation_input_ptr': 'input', 'output_ptr': 'output', 'fc2_ptr': 'fc2'}
@@ -796,7 +922,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             obj['pointer_bindings'] = [bindings.get(name, name) for name in obj.get('pointer_slots', [])]
     if not direct:
         from export_b12x_exl3_routes_aot import export as export_routes
-        route_manifest = export_routes(output / 'routes', capacity, experts, topk, block_m)
+        route_manifest = export_routes(output / 'routes', capacity, experts, topk, block_m,
+                                       **({'live_rows': True} if live_core else {}))
+        if live_core and route_manifest.get('live_route_abi') != 'header_cap_rows':
+            raise ValueError('header core requires device-count route preparation')
         for name in ('packed_route_indices', 'block_expert_ids', 'packed_route_count', 'expert_offsets', 'expert_counts'):
             if route_manifest['buffers'][name]['bytes'] > layouts[name]['bytes']:
                 raise ValueError(f'mixed execution buffer {name} cannot hold route preparation')

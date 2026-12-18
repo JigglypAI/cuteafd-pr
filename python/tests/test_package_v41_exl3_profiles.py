@@ -148,9 +148,9 @@ class PackageProfileTests(unittest.TestCase):
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
-                      mul1_k2p5_pin=True, mul1_sm120_decode_pin=True):
+                      mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False):
         args = argparse.Namespace(
-            fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
+            hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
@@ -199,7 +199,7 @@ class PackageProfileTests(unittest.TestCase):
         struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
 
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
-            expected_routing = 'packed' if geometry == 'ergo' else 'auto'
+            expected_routing = 'packed' if geometry == 'ergo' or options.get('live_core') else 'auto'
             self.assertEqual(routing, expected_routing)
             key_options = {**options, 'routing': routing} if routing != 'auto' else options
             key = (width, experts, capacity, topk, dtype, json.dumps(key_options, sort_keys=True))
@@ -213,6 +213,11 @@ class PackageProfileTests(unittest.TestCase):
                         compute=compute, sparkinfer_revision=pinned.REVISION)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
+            if hy4f_live_core and capacity == 80:
+                self.assertIs(options['live_core'], True)
+                for field, label in [('header_core', 'v41_exl3_headercore'), ('header_sum', 'v41_exl3_headersum')]:
+                    meta[field] = dict(label=label)
+                    (raw / f'{label}.o').write_bytes(image)
             meta['objects'] = [dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')]
             # Preserve the policy's options in the fake export record.
             allowed = {'tile', 'blocks_per_sm', 'route_block',
@@ -223,6 +228,8 @@ class PackageProfileTests(unittest.TestCase):
                        'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
+            if hy4f_live_core and capacity == 80:
+                allowed.add('live_core')
             self.assertLessEqual(set(options), allowed,
                                  'unexpected option consumed by the fake export')
             if 'activation' in options:
@@ -300,7 +307,8 @@ class PackageProfileTests(unittest.TestCase):
                 routes = raw / 'routes'
                 routes.mkdir()
                 route_manifest = routes / 'v41_exl3_routes.json'
-                route_manifest.write_text('{}')
+                route_manifest.write_text(json.dumps(
+                    {'live_route_abi': 'header_cap_rows'} if options.get('live_core') else {}))
                 meta['route_preparation'] = dict(manifest='routes/v41_exl3_routes.json',
                                                   sha256=package.digest(route_manifest))
             (raw / 'v41_exl3.json').write_text(json.dumps(meta))
@@ -2067,6 +2075,20 @@ class PackageProfileTests(unittest.TestCase):
             self.assertTrue(all(c.kwargs.get('codebook') == 'mul1' for c in calls))
             self.assertTrue(all(c.kwargs.get('hidden') == 1536 for c in calls))
             self.assertTrue(all('swiglu_limit' not in c.kwargs for c in calls))
+
+            self.assertFalse(any('live_core' in c.kwargs for c in calls))
+
+    def test_hy4f_live_core_only_on_requested_coordinator_m80(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, calls, _ = self.build_fixture(Path(d), 'coordinator', (4, 5), geometry='hy4f',
+                capacities=(1, 16, 80, 128, 1024), codebook='mul1', hy4f_live_core=True)
+            live = [(c.args[1], c.args[3], c.args[5]) for c in calls if c.kwargs.get('live_core')]
+            self.assertEqual(sorted(live), [(768, 80, 'packed'), (1536, 80, 'packed')])
+        for role, geometry, caps in [('spark', 'hy4f', (1, 80)), ('coordinator', 'hy4', (1, 80)),
+                                     ('coordinator', 'hy4f', (1, 16))]:
+            with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(ValueError, 'hy4f-live-core'):
+                self.build_fixture(Path(d), role, (4, 5), geometry=geometry, capacities=caps,
+                                   codebook='mul1', hy4f_live_core=True)
 
     def test_qwen4moe_geometry_profiles_and_codebooks(self):
         # Qwen4-35B-A3B MC: cuteafd_core ExpertGeometry::QWEN4_MOE ("qwen4moe").

@@ -225,6 +225,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|q-a8")
   endif()
+  if(CUTEAFD_HY4F_LIVE_CORE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND entry STREQUAL "hy4f:exl3-k45-mul1")
+    list(APPEND CUTEAFD_EXL3_PROFILE_ARGS --hy4f-live-core)
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|hy4f-live-core")
+  endif()
   file(GENERATE OUTPUT "${CUTEAFD_EXL3_CONFIG_STAMP}" CONTENT "${CUTEAFD_EXL3_CONFIG_KEY}\n")
   add_custom_command(
     OUTPUT "${CUTEAFD_EXL3_PACKAGE}/manifest.json"
