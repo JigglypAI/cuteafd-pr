@@ -444,13 +444,44 @@ fn refusals_name_the_missing_owner() {
 
 /// EXL3 K4 MUL1 routed experts (the plain package, #515) open beside the FP8
 /// core and slice by their own headers.
-#[test]
-fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
-    let dir = tempfile::tempdir().unwrap();
+fn tiny_k4_config() -> Value {
     let mut config = tiny_config();
     config["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
         "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
             "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    config
+}
+
+#[test]
+fn exl3_k4_missing_routed_layer_is_rejected_before_placement() {
+    let config = tiny_k4_config();
+    let mut tensors = tiny_tensors(true, true);
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_snapshot(dir.path(), &config, &tensors, None);
+    let mut catalog = Ling3.read_expert_catalog(dir.path(), &config, None).unwrap().unwrap();
+    let manifest = catalog.exl3_mut().unwrap();
+    let cfg = Ling3Config::from_hf(&config).unwrap();
+    // Warm all resident byte counts before removing an interior layer. Cached
+    // layouts must never bypass projection validation on the next plan.
+    weights::routed_layers(&cfg, &[], 2, Some(manifest)).unwrap();
+    let prefix = "model.layers.4.mlp.experts.";
+    manifest.projections.retain(|name, _| !name.starts_with(prefix));
+    let err = weights::routed_layers(&cfg, &[], 2, Some(manifest)).unwrap_err();
+    assert!(format!("{err:#}").contains("missing EXL3 resident projection"), "{err:#}");
+
+    // Reject the same omission at the checkpoint boundary, with core, shared
+    // experts and the native NextN layer still present.
+    tensors.retain(|t| !t.0.starts_with(prefix));
+    let broken = tempfile::tempdir().unwrap();
+    testing::write_snapshot(broken.path(), &config, &tensors, None);
+    let err = Ling3.read_expert_catalog(broken.path(), &config, None).unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains(&format!("checkpoint lacks {prefix}")), "{err:#}");
+}
+
+#[test]
+fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tiny_k4_config();
     testing::write_snapshot(dir.path(), &config, &tiny_tensors(true, true), None);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
@@ -888,10 +919,7 @@ fn explicit_heads_attention_on_two_rtx_is_refused() {
 fn native_serving_admission_checks_coordinator_shapes_and_spark_only_replies() {
     use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
     let exl3_dir = tempfile::tempdir().unwrap();
-    let mut exl3_cfg = tiny_config();
-    exl3_cfg["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
-        "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    let exl3_cfg = tiny_k4_config();
     testing::write_snapshot(exl3_dir.path(), &exl3_cfg, &tiny_tensors(false, true), None);
     let fp8_dir = tiny_snapshot(false);
 
@@ -1080,10 +1108,7 @@ fn ling_k4_layer_rotation_catalog_and_residency_agree() {
     use crate::families::ling3::routed::*;
     use cuteafd_loader_placement::V41Exl3Layer::Backbone;
     let dir = tempfile::tempdir().unwrap();
-    let mut config = tiny_config();
-    config["quantization_config"] = json!({"quant_method": "exl3", "format": "exl3", "bits": 4, "codebook": "mul1",
-        "native_quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128], "modules_to_not_convert": []}});
+    let config = tiny_k4_config();
     testing::write_snapshot(dir.path(), &config, &tiny_tensors(true, true), None);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let catalog = input.expert_catalog().unwrap();
