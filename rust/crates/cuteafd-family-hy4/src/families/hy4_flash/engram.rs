@@ -705,6 +705,7 @@ mod tests {
             engram_staging_bytes: shape.staging_bytes() as u64,
             engram_scratch_bytes: 0,
             resident_weight_limit: None,
+            fused_mul1_head: false,
         })
     }
 
