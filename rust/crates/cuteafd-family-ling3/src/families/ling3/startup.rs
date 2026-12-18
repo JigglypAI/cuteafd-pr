@@ -182,7 +182,8 @@ fn settings(
         record: resolved.record, state: resolved.kda_state,
         onboard: onboard_pin(args.rtx_expert_layers, cfg.routed_layers().len()),
         mtp: resolved.mtp > 0, vision: false,
-        graphs: resolved.decode_graphs, host_prefix: prefix.host, replies: spark_reply::requested(),
+        graphs: resolved.decode_graphs, graph_buckets: resolved.buckets.into(),
+        host_prefix: prefix.host, replies: spark_reply::requested(),
         spark_ingress,
         weight_limit: None, peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     }
@@ -239,12 +240,14 @@ fn place(
     ranks: usize,
     sparks: usize,
     budgets: Vec<p::Budget>,
-) -> Result<(p::ResolvedPlan, placement::Placement)> {
+) -> Result<(p::ResolvedPlan, placement::Placement, Vec<graph_reserve::Resolved>)> {
     let facts = plan::header_inventory(cfg, input, settings.mtp, ranks, sparks)?;
     let refused = |refusal: p::Refusal| anyhow::anyhow!("Ling placement refused: {refusal}");
     let solved = recipe::solve(cfg, &facts, settings, budgets).map_err(refused)?;
     let placed = recipe::execution(cfg, &facts, settings, &solved).map_err(refused)?;
-    Ok((solved, placed))
+    let reserves = (0..ranks).map(|rank| recipe::graph_policy(cfg, &facts, settings, rank, placed.onboard_layers))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((solved, placed, reserves))
 }
 
 /// What every Spark rank is asked to run and hold: class-bank endpoints for the non-onboarded suffix.
@@ -457,7 +460,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         Ok(())
     })?;
 
-    let (solved, placed) = place(cfg, input, &settings, ranks, peers.len(),
+    let (solved, placed, reserves) = place(cfg, input, &settings, ranks, peers.len(),
         budgets(&inventory.gpus, &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
     let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
@@ -478,13 +481,6 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let config = TcpTransportConfig::default();
     let working = SparkWorkingSet { rtx_layers: rtx_layers.to_vec(), spark_layers: spark_layers.to_vec(),
         spark_ranks: peers.len(), prefill_lanes: 1 };
-    let reserves: Vec<graph_reserve::Resolved> = (0..ranks).map(|rank| {
-        if resolved.decode_graphs {
-            graph_reserve::current_envelope_bytes(rank, recipe::PROVISIONAL_GRAPHS[ranks - 1])
-        } else {
-            Ok(graph_reserve::disabled(rank))
-        }
-    }).collect::<std::result::Result<Vec<_>, _>>()?;
     super::ready::publish_inputs(args, library.loaded_path(), &inventory, &solved, &resolved, &working, quota, &reserves)?;
     let pending = if spark_layers.is_empty() {
         None
@@ -884,7 +880,7 @@ mod tests {
             let mut request = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
             request.pool = Some(13_011_264);
-            let (plan, _) = place(&cfg, &input, &request, 1, 4,
+            let (plan, _, _) = place(&cfg, &input, &request, 1, 4,
                 budgets(&[sample.clone()], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             assert_eq!(plan.pool_tokens, 13_011_264);
             let charge = |source: &str| plan.facts.allowances.iter().filter(|a|
@@ -941,7 +937,7 @@ mod tests {
         let host = (256 * GIB, 200 * GIB);
         let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
             LingRoutedFormat::Exl3K45Mul1);
-        let (solved, placed) = place(&cfg, &input, &settings, 1, 4,
+        let (solved, placed, _) = place(&cfg, &input, &settings, 1, 4,
             budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
         let shape = scheduler::Shape::new(&resolved, 0)?;
         rank_layouts(&cfg, shape, &settings, 1, usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?)?;
@@ -978,7 +974,7 @@ mod tests {
             let host = (256 * GIB, 200 * GIB);
             let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
-            let (solved, _) = place(&cfg, &input, &settings, 1, 4,
+            let (solved, _, _) = place(&cfg, &input, &settings, 1, 4,
                 budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             Ok((resolved, settings, solved))
         };

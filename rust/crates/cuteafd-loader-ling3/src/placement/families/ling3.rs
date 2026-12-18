@@ -21,7 +21,7 @@
 //! | `ling3.spark{r}.io.*` | Spark ranks | worker exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
 //! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
-//! | graph envelope | each GPU | provisional assumed allowance until the W1 census |
+//! | graph envelope | each GPU | K4 C16 census or provisional envelope |
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::planner::Activation, placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::Refusal, placement::planner::Variable, placement::FfnMode, placement::LayerMode, serving_capacity::WeightArenaLayout};
 use crate::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::cache::MlaPages, families::ling3::weights::head_rank, families::ling3::weights::RoutedLayer, families::ling3::workspace, families::ling3::workspace::RankStep, families::ling3::Ling3Config};
 use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
@@ -74,6 +74,7 @@ pub struct Settings {
     pub mtp: bool,
     pub vision: bool,
     pub graphs: bool,
+    pub graph_buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode,
     /// Host-tier prefix quota and chunk.
     pub host_prefix: Option<(u64, u64)>,
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
@@ -81,6 +82,53 @@ pub struct Settings {
     pub spark_ingress: cuteafd_core::SparkIngress,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
+}
+
+/// Keep placement and the daemon's Auto decision synchronized.
+pub const BUCKETS_QUALIFIED: bool = false;
+
+pub(crate) fn measured_graph_layout(cfg: &Ling3Config, gpus: usize, sparks: usize, k4: bool, s: &Settings) -> bool {
+    use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+    let exact = match s.graph_buckets {
+        BucketsMode::On => false,
+        BucketsMode::Auto => !BUCKETS_QUALIFIED,
+        BucketsMode::Off => true,
+    };
+    s.graphs && exact && gpus == 1 && sparks == 4 && k4
+        && !s.mtp && !s.vision && s.prefill.rows == 2752 && s.prefill.waves == 3
+        && s.slots == 16 && s.decode_rows == 64 && s.context.maximum == 262_144
+        && s.record == cuteafd_core::MlaKvLayout::Fp8 && s.state == KdaState::F32
+        && s.spark_ingress == cuteafd_core::SparkIngress::Bf16 && !s.replies.can_compress()
+        && cfg.dense_intermediate == 10240 && cfg.shared_intermediate == 1280 && cfg.moe_intermediate == 1280
+        && cfg.layers == 72 && cfg.hidden == 4096
+        && cfg.vocab == 157_184 && cfg.heads == 64 && cfg.experts == 512 && cfg.topk == 8
+        && cfg.q_lora_rank == 1536 && cfg.kv_lora_rank == 512 && cfg.kda_head_dim == 128
+        && cfg.first_dense == 4 && cfg.mla_layers().into_iter().eq((7..72).step_by(8))
+}
+
+/// #767, SM120 K4 revision 42ac67f2, jobs #27431 and #27433. The 3,056 startup
+/// captures held 402 MiB from Ready through short and 32K C1 and C4/C16.
+/// Live decode grew by zero. The 100 MiB floor dominates 20% of W1.
+/// Seed the observed 40 MiB adaptive margin (already doubled and rounded).
+/// Per-key trace bytes are amortized shares and cannot price this margin.
+pub fn graph_policy(cfg: &Ling3Config, inv: &Inventory, s: &Settings, gpu: usize, onboard: usize)
+    -> Result<placement::graph_reserve::Resolved, placement::graph_reserve::Error> {
+    use placement::graph_reserve::{current_envelope_bytes, disabled};
+
+    if !s.graphs { return Ok(disabled(gpu)); }
+    if onboard != 0 || !measured_graph_layout(cfg, inv.gpus, inv.sparks, inv.spark_k4, s) {
+        return current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[inv.gpus - 1]);
+    }
+
+    const SOFT: u64 = (402 + 100) << 20;
+    const MARGIN: u64 = 40 << 20;
+    // Retain Ling's explicit total, extra and cap semantics.
+    let mut policy = current_envelope_bytes(gpu, SOFT + MARGIN)?;
+    if policy.base_source != "user override" {
+        policy.source = "Ling K4 C16 exact-row census (#767)";
+        policy.growth_headroom = Some(MARGIN);
+    }
+    Ok(policy)
 }
 
 fn invalid(what: impl Into<String>) -> Refusal { Refusal::InvalidFact(what.into()) }
@@ -133,7 +181,6 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let page_rows = cache::PAGE_ROWS;
     let rows = s.prefill.rows;
     let mut components = Vec::new();
-    let mut allowances = Vec::new();
     let live = Lifetime::TARGET;
     for gpu in 0..gpus {
         let location = Location::coordinator(gpu as u8);
@@ -211,16 +258,6 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             kind: ComponentKind::PhysicalAllowance(p::Allowance { location, bytes: slabs,
                 lifetime: Lifetime::RESIDENT, assumed: false,
                 source: format!("ling3/driver-stream-slabs/gpu{gpu} ({streams} live streams)") }) });
-        if s.graphs {
-            let graph = placement::graph_reserve::current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[gpus - 1])
-                .map_err(|error| invalid(format!("ling3 graph reserve: {error}")))?;
-            let assumed = graph.base_source != "user override";
-            let source = if assumed { GRAPH_SOURCE } else { graph.source };
-            allowances.push(p::Allowance { location, bytes: graph.bytes,
-                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
-                source: placement::graph_reserve::source(&format!("ling3.graphs.{gpu}; {source}")),
-                assumed });
-        }
     }
     // TP2 residual hops reuse the PeerExchange slots charged above.
     components.extend(p::serving::SelectorOwners { location: Location::coordinator(head as u8),
@@ -233,12 +270,6 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             .allocations("ling3.host-prefix", p::serving::ServingOwners::LIFETIME)?.into_iter()
             .map(|owner| { let bytes = owner.bytes; Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum) }));
     }
-    for allowance in allowances {
-        let bytes = allowance.bytes;
-        components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-            kind: ComponentKind::Allowance(allowance) });
-    }
-
     let mut variables = vec![
         Variable::AttentionProfiles { layers: (0..cfg.layers).collect(), values: vec![modes(cfg, gpus)] },
         Variable::Prefill(vec![s.prefill]),
@@ -303,6 +334,30 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let onboard = variables.len();
     variables.push(Variable::Onboard { layers: inv.routed.iter().map(|l| l.layer).collect(),
         destination: (0..gpus as u8).collect(), counts: counts.clone() });
+    if s.graphs {
+        for gpu in 0..gpus {
+            // Auto may fall back to RTX onboarding. Only the zero-layer choice has a census.
+            let policy = |count| graph_policy(cfg, inv, s, gpu, count)
+                .map_err(|error| invalid(format!("ling3 graph reserve: {error}")));
+            let zero = policy(0)?;
+            let mut charge = |graph: placement::graph_reserve::Resolved, activation| {
+                let assumed = graph.growth_headroom.is_none() && graph.base_source != "user override";
+                let source = if assumed { GRAPH_SOURCE } else { graph.source };
+                let allowance = p::Allowance { location: Location::coordinator(gpu as u8), bytes: graph.bytes,
+                    lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                    source: placement::graph_reserve::source(&format!("ling3.graphs.{gpu}; {source}")), assumed };
+                components.push(Component { activation, bytes: ByteCurve::fixed(graph.bytes, maximum),
+                    kind: ComponentKind::Allowance(allowance) });
+            };
+            if zero.growth_headroom.is_some() {
+                charge(zero, Activation::choice(onboard, 0));
+                let clauses = (1..counts.len()).map(|option| vec![p::Choice { variable: onboard, option }]).collect();
+                charge(policy(1)?, Activation { clauses });
+            } else {
+                charge(zero, Activation::always());
+            }
+        }
+    }
     if inv.sparks > 0 {
         variables.push(Variable::ExpertHome { layers: inv.routed.iter().map(|l| l.layer).collect(),
             rank_sets: vec![(0..inv.sparks as u8).collect()] });

@@ -1,6 +1,7 @@
 //! Ling-3.2-flash descriptor and placement tests: a tiny-config checkpoint for
 //! every owner and refusal, and the official release's headers (installed).
 use super::*;
+use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 use crate::{families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::cache::MlaPages};
 use cuteafd_loader_placement::placement::planner as p;
 use crate::placement::families::ling3 as recipe;
@@ -215,9 +216,61 @@ fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record:
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
         device_sampling: true,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
-        onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, host_prefix: None,
+        onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
         replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
         weight_limit: None, peer_diagnostics: false }
+}
+
+#[test]
+fn census_requires_the_measured_layout() {
+    let config = serde_json::from_str(include_str!("../../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap();
+    let cfg = Ling3Config::from_hf(&config).unwrap();
+    let mut s = settings(&cfg, 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
+    s.mtp = false;
+    let measured = |request: &recipe::Settings| recipe::measured_graph_layout(&cfg, 1, 4, true, request);
+    assert!(measured(&s));
+    assert!(measured(&recipe::Settings { graph_buckets: BucketsMode::Off, ..s.clone() }));
+    for (ranks, sparks, k4) in [(2, 4, true), (1, 3, true), (1, 4, false)] {
+        assert!(!recipe::measured_graph_layout(&cfg, ranks, sparks, k4, &s));
+    }
+    assert!(!measured(&recipe::Settings { mtp: true, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { graphs: false, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { vision: true, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { slots: 4, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { decode_rows: 128, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { prefill: p::PrefillShape { rows: 64, waves: 3 }, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { record: cuteafd_core::MlaKvLayout::Bf16, ..s.clone() }));
+    assert!(!measured(&recipe::Settings { context: p::Context::automatic(1 << 20), ..s.clone() }));
+    assert!(!measured(&recipe::Settings { graph_buckets: BucketsMode::On, ..s }));
+}
+
+#[test]
+#[ignore = "needs CUTEAFD_LING3_K4_SNAPSHOT"]
+fn installed_k4_census_tracks_the_selected_onboard_count() {
+    use cuteafd_loader_placement::placement::graph_reserve;
+    let snapshot = std::env::var_os("CUTEAFD_LING3_K4_SNAPSHOT").unwrap();
+    let input = PlanInput::open_with_families(std::path::Path::new(&snapshot), crate::FAMILIES).unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+    let cfg = model.cfg();
+    let inv = placement::header_inventory(cfg, &input, false, 1, 4).unwrap();
+    let mut s = settings(cfg, 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
+    s.mtp = false;
+    for (pin, expected) in [(p::Pin::Auto, 0), (p::Pin::Exact(0), 0), (p::Pin::Exact(4), 4)] {
+        s.onboard = pin;
+        let solved = recipe::solve(cfg, &inv, &s, budgets(1, 4, 110 * GIB)).unwrap();
+        let placed = recipe::execution(cfg, &inv, &s, &solved).unwrap();
+        assert_eq!(placed.onboard_layers, expected);
+        let policy = recipe::graph_policy(cfg, &inv, &s, 0, placed.onboard_layers).unwrap();
+        let mut owners = solved.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source));
+        let charged = owners.next().unwrap();
+        assert!(owners.next().is_none());
+        assert_eq!(charged.bytes, policy.bytes);
+        assert_eq!(charged.assumed, expected > 0);
+        assert_eq!(policy.bytes, if expected == 0 { 542 << 20 } else { 1536 << 20 });
+        assert_eq!(policy.growth_headroom, (expected == 0).then_some(40 << 20));
+    }
 }
 
 fn budgets(gpus: usize, sparks: usize, spark_bytes: u64) -> Vec<p::Budget> {
@@ -1162,7 +1215,7 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
         device_sampling: true,
         decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
         record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),
-        mtp: true, vision: false, graphs: true, host_prefix: None,
+        mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
         replies: Default::default(), spark_ingress: cuteafd_core::SparkIngress::Bf16,
         weight_limit: None, peer_diagnostics: false,
     };

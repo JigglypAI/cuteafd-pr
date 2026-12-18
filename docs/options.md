@@ -2020,6 +2020,15 @@ run `scripts/dev/graph-prewarm-from-trace.py --family ling3 --ranks 1 --trace
 trace.json --output census.json` on a settled `GRAPH_TRACE` snapshot.
 The reported physical charge is specific to that run.
 
+Ling-3.2-flash EXL3 K4 reserves 542 MiB for exact-row decode on one RTX
+with four Sparks hosting all routed layers. This covers 16 sequences, 64
+decode rows, 3 × 2,752 prefill rows, 262,144 context tokens, FP8 MLA,
+FP32 KDA and BF16 Spark transfers, with vision and speculation off.
+The full ladder held 402 MiB through 32K C1 and C16 traffic. The soft
+limit adds 100 MiB and the hard limit adds 40 MiB of measured capture
+headroom. Other layouts retain 1,536 MiB on one RTX or 1,792 MiB per RTX
+on two. Explicit graph reserve totals, extras and caps still apply.
+
 `MLA_KV_CACHE=i4m`/`i4m:i8` and `GQA_KV_CACHE=i4m`/`i8:i4m` name the Design B
 block-mean (BMS) page formats: K1 `i4` token records plus one `sealkv_i4` mean header
 per 16 tokens on every `i4` component (MLA latent; GQA K and V for `i4m`, V for

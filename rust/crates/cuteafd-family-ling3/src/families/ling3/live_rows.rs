@@ -29,7 +29,7 @@ pub const FAMILY: &str = "ling3";
 /// Whether Ling bucketed decode graphs have cleared bitwise `spec == decode`, fidelity,
 /// graph VRAM and ABBA qualification on hardware. Until then the default `auto` keeps
 /// exact-row keys; only an explicit `on` captures live buckets.
-pub const QUALIFIED: bool = false;
+pub const QUALIFIED: bool = cuteafd_loader_ling3::placement::families::ling3::BUCKETS_QUALIFIED;
 
 /// Norm and head share an exact-row graph outside the bucket. Selection stays eager.
 pub const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;

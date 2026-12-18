@@ -150,7 +150,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: report.vision != cuteafd_loader_plan::plan::MediaMode::Off,
-        graphs: opts.decode_graphs, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
+        graphs: opts.decode_graphs, graph_buckets: opts.decode_graph_buckets, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     };
@@ -226,7 +226,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             if gpus == 1 { "whole layers" } else { "TP2 halves" }),
         format!("Spark: LayerShard slices of routed layers {}..={}; widest rank {:.1} GiB",
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
-        "Provisional owners include step workspaces, default decode graphs, Spark execution outside admitted \
+        "Provisional owners include step workspaces, unmeasured graph layouts, Spark execution outside admitted \
             K4/FP8 class banks and vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
             else { "Sizing only: serve-ling3 binds 1–2 RTX with EXL3 K4 or official FP8 experts (RTX onboarding + Sparks; zero-Spark only fits tiny fixtures; NextN MTP on 1 RTX), no vision, BMS or compressed replies (#506/#508/#768)." }.into(),
