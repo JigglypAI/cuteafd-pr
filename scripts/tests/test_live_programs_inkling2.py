@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
 # Non-BMS record tags, including the ``i8`` / ``i8`` launcher defaults.
 GLOBAL = ("bf16", "fp8", "i8", "i8_i4", "i4")
-LOCAL = ("bf16", "i8")
+LOCAL = ("bf16", "fp8", "i8")
 BUILDERS = ("inkling2_attention_programs", "inkling2_producer_programs", "inkling_fir_programs",
             "inkling2_input_quant_program")
 

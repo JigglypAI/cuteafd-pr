@@ -8,7 +8,7 @@ The twins of every program a bucketed Inkling decode/verify section launches
 (``cuteafd-loader`` ``families/inkling2/live_twins.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Inkling programs, for one GPU and the two-GPU head split:
 
-- decode attention for every non-BMS record: local ``bf16``/``i8`` and global
+- decode attention for every non-BMS record: local ``bf16``/``fp8``/``i8`` and global
   ``bf16``/``fp8``/``i8``/``i8:i4``/``i4`` (the integer entries come from
   ``export_b12x_p3d_k3``), ``m{decode_rows}`` and ``m128``, whole and ``_tp2`` head
   sets (never a prefill route);
@@ -43,7 +43,7 @@ from live_programs._shared import append_live_twins
 FAMILY = "inkling2"
 # Non-BMS record tags (``kv_format.replace(":", "_")``); BMS ``i4m`` / ``i8_i4m`` never match.
 GLOBAL_TAGS = "bf16|fp8|i8|i8_i4|i4"
-LOCAL_TAGS = "bf16|i8"
+LOCAL_TAGS = "bf16|fp8|i8"
 ATTENTION = re.compile(
     rf"^(local_attention_decode_({LOCAL_TAGS})|global_attention_decode_({GLOBAL_TAGS}))_v2_m\d+(_tp2)?$")
 FIR = re.compile(r"^conv_(static|dynamic)_h\d+_f32_(strided|replay|replay_m128)$")

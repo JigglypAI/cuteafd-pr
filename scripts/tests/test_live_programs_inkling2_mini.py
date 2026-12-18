@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
 # Non-BMS record tags, including the ``i8`` / ``i8`` launcher defaults.
 GLOBAL = ("bf16", "fp8", "i8", "i8_i4", "i4")
-LOCAL = ("bf16", "i8")
-INTEGER = ("i8", "i8_i4", "i4")
+LOCAL = ("bf16", "fp8", "i8")
+UNFUSED = ("fp8", "i8", "i8_i4", "i4")
 BUILDERS = ("inkling2_mini_attention_programs", "inkling2_mini_producer_programs", "inkling2_mini_fir_programs",
             "inkling2_mini_input_quant_program")
 
@@ -148,7 +148,7 @@ def _required():
     out |= {f"inkling2_mini_post_mlp_conv_residual_{route}_live" for route in ("replay", "strided")}
     out |= {f"inkling2_mini_attn_prep_{record}_{route}_live" for record in ("local_bf16", "global_fp8", "global_bf16")
             for route in ("replay", "strided")}
-    out |= {f"inkling2_mini_kv_pack_{tag}_bf16_v2_live" for tag in INTEGER}
+    out |= {f"inkling2_mini_kv_pack_{tag}_bf16_v2_live" for tag in UNFUSED}
     out |= {f"inkling2_conv_{kind}_h1024_f32_{route}_live" for kind in ("static", "dynamic")
             for route in ("strided", "replay")}
     out |= {f"inkling2_mini_local_attention_decode_{tag}_v2_m64_live" for tag in LOCAL}
@@ -163,7 +163,7 @@ def test_mini_twins_cover_every_program_the_bucketed_graph_launches(mini):
     by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
     assert len(by_name) == len(twins), "deduplicated"
     # Exactly the daemon's required family twins: never a prefill or m128 attention, an
-    # F32 or stock producer, the h2304 FIR, an F32 or BF16/FP8 KV writer, the wide router,
+    # F32 or stock producer, the h2304 FIR, an F32 or BF16 KV writer, the wide router,
     # the replay commit, or a BMS writer, reader or seal.
     assert set(by_name) == _required()
     bms = {f"{family}_{suffix}" for family, suffix, *_ in work if "i4m" in suffix}

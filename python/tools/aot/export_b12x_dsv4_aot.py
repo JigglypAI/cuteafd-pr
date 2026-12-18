@@ -880,7 +880,7 @@ def inkling2_attention_programs(decode_rows: int, prefill_rows: int):
         g = dataclasses.replace(INKLING2_SMALL, heads=24, kv_heads=4) if parts == 2 else INKLING2_SMALL
         suffix = "_tp2" if parts == 2 else ""
         for kind in ("local", "global"):
-            for kv_format in (("bf16", "fp8") if kind == "global" else ("bf16",)):
+            for kv_format in ("bf16", "fp8"):
                 for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
                     params = dict(kind=kind, route=route, max_rows=rows, kv_format=kv_format)
                     compiler = partial(compile_inkling2_attention_aot, **params)
@@ -893,7 +893,7 @@ def inkling2_attention_programs(decode_rows: int, prefill_rows: int):
             g = dataclasses.replace(INKLING2_SMALL, heads=24, kv_heads=4) if parts == 2 else INKLING2_SMALL
             suffix = "_tp2" if parts == 2 else ""
             for kind in ("local", "global"):
-                for kv_format in (("bf16", "fp8") if kind == "global" else ("bf16",)):
+                for kv_format in ("bf16", "fp8"):
                     params = dict(kind=kind, route="decode", max_rows=128, kv_format=kv_format)
                     compiler = partial(compile_inkling2_attention_aot, **params)
                     if parts == 2:
@@ -1003,7 +1003,7 @@ def inkling2_mini_attention_programs(decode_rows: int, prefill_rows: int):
 
     result = []
     for kind in ("local", "global"):
-        for kv_format in (("bf16", "fp8") if kind == "global" else ("bf16",)):
+        for kv_format in ("bf16", "fp8"):
             for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
                 params = dict(kind=kind, route=route, max_rows=rows, kv_format=kv_format)
                 result.append((f"{kind}_attention_{route}_{kv_format}_v2_m{rows}",
@@ -1011,7 +1011,7 @@ def inkling2_mini_attention_programs(decode_rows: int, prefill_rows: int):
                                partial(compile_inkling2_attention_aot, INKLING2_MINI, **params)))
     if decode_rows < 128:
         for kind in ("local", "global"):
-            for kv_format in (("bf16", "fp8") if kind == "global" else ("bf16",)):
+            for kv_format in ("bf16", "fp8"):
                 params = dict(kind=kind, route="decode", max_rows=128, kv_format=kv_format)
                 result.append((f"{kind}_attention_decode_{kv_format}_v2_m128",
                                "attention", params,

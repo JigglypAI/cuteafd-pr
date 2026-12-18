@@ -8,7 +8,7 @@ The twins of every program the monolithic 48-visit bucketed decode/verify graph 
 (``cuteafd-daemon`` ``families/inkling2_mini/live.rs``), already in the worklist from
 ``export_b12x_dsv4_aot``'s Mini programs, at the ``DECODE_ROWS <= 64`` decode capacity:
 
-- decode attention ``m64`` for every non-BMS record: local ``bf16``/``i8`` and global
+- decode attention ``m64`` for every non-BMS record: local ``bf16``/``fp8``/``i8`` and global
   ``bf16``/``fp8``/``i8``/``i8:i4``/``i4`` (the integer entries come from
   ``export_b12x_p3d_k3``), never a prefill route and never ``m128`` (wide decode stays exact);
 - the fused per-visit glue: fast norm, AttnRes + norm, fast loop blend norm, residual pair
@@ -16,7 +16,7 @@ The twins of every program the monolithic 48-visit bucketed decode/verify graph 
   attention-input projections, ``attn_prep`` (local ``bf16``, global ``fp8``/``bf16``,
   replay and strided), the post-attention and post-MLP FIR residuals, the ``rows <= 64``
   router and the BF16 output gate;
-- the integer-KV attention input (records ``attn_prep`` does not fuse: SWA ``i8`` and
+- the unfused attention input (SWA ``fp8``/``i8`` and
   global ``i8``/``i8:i4``/``i4``): BF16 clips, the BF16 value norm, the BF16-input KV
   writers and the ``h1024`` strided and replay FIR (family ``inkling2``);
 - the expert input quantizer;
@@ -26,7 +26,7 @@ The twins of every program the monolithic 48-visit bucketed decode/verify graph 
 
 Not twinned, because the bucketed graph never launches them: the stock ``loop_pair_norm``,
 ``loop_blend_norm`` and ``residual_*`` producers, the ``h2304`` FIR (post-attention and
-post-MLP FIR are fused), F32 producers, the BF16/FP8 KV writers (``attn_prep`` packs those),
+post-MLP FIR are fused), F32 producers, the BF16 KV writers (``attn_prep`` packs those),
 ``fast_router`` (above 64 rows) and every BMS writer, reader or seal (``on`` refuses BMS).
 
 A twin is the exact entry's own ``functools.partial`` with ``live_rows=True``: the exact
@@ -45,8 +45,8 @@ from live_programs._shared import append_live_twins
 FAMILY = "inkling2_mini"
 # Non-BMS record tags (``kv_format.replace(":", "_")``); BMS ``i4m`` / ``i8_i4m`` never match.
 GLOBAL_TAGS = "bf16|fp8|i8|i8_i4|i4"
-LOCAL_TAGS = "bf16|i8"
-INTEGER_TAGS = "i8|i8_i4|i4"
+LOCAL_TAGS = "bf16|fp8|i8"
+UNFUSED_TAGS = "fp8|i8|i8_i4|i4"
 ATTENTION = re.compile(
     rf"^(local_attention_decode_({LOCAL_TAGS})|global_attention_decode_({GLOBAL_TAGS}))_v2_m64$")
 PRODUCERS = re.compile(
@@ -56,8 +56,8 @@ PRODUCERS = re.compile(
     r"|post_attn_conv_(start|cont)_(replay|strided)|post_mlp_conv_residual_(replay|strided)"
     r"|router_e128_k8|gate_h3072_bf16"
     r"|clip_(local|global)_[qr]_bf16|clip_local_k_bf16|norm_v_h8_d128_bf16"
-    rf"|kv_pack_({INTEGER_TAGS})_bf16_v2)$")
-# The integer-KV K/V convolutions: static (local) and dynamic (global) ``h1024`` FIR.
+    rf"|kv_pack_({UNFUSED_TAGS})_bf16_v2)$")
+# The unfused K/V convolutions: static (local) and dynamic (global) ``h1024`` FIR.
 FIR = re.compile(r"^conv_(static|dynamic)_h1024_f32_(strided|replay)$")
 QUANT = "expert_input_quant"
 # Shared BF16 projections the graph launches at bucket rows: ``(K, N, output)``.
