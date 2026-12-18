@@ -3244,7 +3244,9 @@ mod tests {
                 .sum();
             let ws = {
                 let _owner = memory_ledger::owner(OWNER);
-                Exl3Workspace::with_manifests_aligned(&library, &pers, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K)?
+                Exl3Workspace::with_manifests_aligned(
+                    &library, &pers, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+                )?
             };
             assert_eq!(ws.bytes(), expected_shared, "width={width}: planner == runtime workspace bytes");
             assert_eq!(owner_bytes(), expected_shared, "width={width}: ledger == planned workspace bytes");
