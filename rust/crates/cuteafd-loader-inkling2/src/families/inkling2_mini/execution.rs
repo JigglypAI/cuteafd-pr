@@ -481,7 +481,7 @@ mod tests {
     use crate::families::inkling2_mini::config::tests::release_config;
 
     #[test]
-    fn mini_integer_swa_preserves_global_pages_and_changes_all_48_slot_marks() -> Result<()> {
+    fn mini_scaled_swa_preserves_global_pages_and_changes_all_48_slot_marks() -> Result<()> {
         use GqaRowServingLayout::*;
         let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
         let legacy = MiniCacheLayout::with_format(&cfg, 3, 17, Fp8)?;
@@ -496,6 +496,14 @@ mod tests {
         assert_eq!(integer.prefix_identity(None).kv, legacy.prefix_identity(None).kv);
         assert_ne!(integer.prefix_identity(None), legacy.prefix_identity(None));
         assert_eq!(integer.prefix_identity(None).swa.unwrap().record_bytes(), Some(2144));
+        let scaled = MiniCacheLayout::with_formats(&cfg, 3, 17, Fp8, Fp8)?;
+        assert_eq!(scaled.ring_record_bytes(), 2112);
+        assert_eq!(scaled.ring_stride_records(), integer.ring_stride_records());
+        assert_eq!((scaled.page_bytes, &scaled.conv), (integer.page_bytes, &integer.conv));
+        assert_ne!(scaled.prefix_identity(None), integer.prefix_identity(None));
+        assert_eq!(scaled.prefix_identity(None).swa.unwrap().record_bytes(), Some(2112));
+        let step = MiniUnitLayout::serving_formats(&cfg, 64, 1024, Fp8, Fp8, 3)?;
+        assert_eq!(step.buffers["kv_step"], 64 * scaled.ring_record_bytes());
         let unit = MiniUnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3)?;
         assert_eq!(unit.buffers["kv_step"], 64 * 2144);
         assert!(MiniCacheLayout::with_formats(&cfg, 3, 17, Fp8, I4).is_err());

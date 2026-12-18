@@ -5,11 +5,10 @@ use cuteafd_core::GqaRowServingLayout;
 use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 
-/// Shipping SWA rings retain BF16; global GQA is selected independently.
+/// Unspecified internal layouts retain BF16; global GQA is selected independently.
 pub const RING_LAYOUT: GqaRowServingLayout = GqaRowServingLayout::Bf16;
 
-/// The frozen Inkling local attention exports only BF16 and i8. Selecting a
-/// global integer format never implicitly changes the local ring.
+/// Selecting a global format never implicitly changes the local ring.
 pub fn swa_layout(precision: cuteafd_core::KvPrecision) -> Result<GqaRowServingLayout> {
     use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
     let format = GqaRowServingLayout::resolve(GqaKvFormat::uniform(precision))?;
@@ -18,8 +17,8 @@ pub fn swa_layout(precision: cuteafd_core::KvPrecision) -> Result<GqaRowServingL
 }
 
 pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
-    ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8),
-        "Inkling native SWA ring supports only bf16 or i8");
+    ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8 | GqaRowServingLayout::Fp8),
+        "Inkling native SWA ring supports only bf16, i8 or fp8");
     Ok(())
 }
 
@@ -206,7 +205,7 @@ impl SequenceLayout {
         swa_format: GqaRowServingLayout) -> Result<Self> {
         validate_swa_format(swa_format)?;
         ensure!(swa_format == RING_LAYOUT || (cfg.kv_heads, cfg.head_dim) == (8, 128),
-            "Inkling native integer SWA requires released KV head geometry");
+            "Inkling native scaled SWA requires released KV head geometry");
         ensure!(matches!(kv_parts, 1 | 2) && cfg.kv_heads > 0
             && cfg.kv_heads % kv_parts == 0 && cfg.head_dim > 0 && cfg.hidden > 0
             && cfg.sconv_kernel > 1, "Inkling sequence state geometry");
@@ -404,7 +403,7 @@ mod tests {
         Inkling2Config::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json")).unwrap()).unwrap()
     }
     #[test]
-    fn independent_integer_swa_ring_and_mark_identity() -> Result<()> {
+    fn independent_scaled_swa_ring_and_mark_identity() -> Result<()> {
         use GqaRowServingLayout::*;
         let cfg = cfg();
         for parts in [1, 2] {
@@ -421,11 +420,19 @@ mod tests {
             assert_ne!(integer.prefix_identity(parts, None), legacy.prefix_identity(parts, None));
             assert_eq!(legacy.prefix_identity(parts, None).swa, None);
             assert_eq!(integer.prefix_identity(parts, None).swa.unwrap().record_bytes(), Some(2144));
+            let scaled = CacheLayout::with_formats(&cfg, 3, 17, Fp8, Fp8, parts)?;
+            assert_eq!(scaled.ring_record_bytes(), 2112 / parts);
+            assert_eq!(scaled.ring_stride_records(), integer.ring_stride_records());
+            assert_eq!((scaled.page_bytes, &scaled.conv), (integer.page_bytes, &integer.conv));
+            assert_ne!(scaled.prefix_identity(parts, None), integer.prefix_identity(parts, None));
+            assert_eq!(scaled.prefix_identity(parts, None).swa.unwrap().record_bytes(), Some(2112));
+            let step = UnitLayout::serving_formats(&cfg, 64, 1024, Fp8, Fp8, 3, parts)?;
+            assert_eq!(step.buffers["kv_step"], 64 * scaled.ring_record_bytes());
             let unit = UnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3, parts)?;
             assert_eq!(unit.buffers["kv_step"], 64 * integer.ring_record_bytes());
             assert!(!unit.buffers.contains_key("ring"));
         }
-        for unsupported in [Fp8, I8I4, I4] {
+        for unsupported in [I8I4, I4, I4m, I8I4m, I4mr, I8I4mr] {
             assert!(CacheLayout::with_formats(&cfg, 3, 17, Fp8, unsupported, 1).is_err());
         }
         Ok(())

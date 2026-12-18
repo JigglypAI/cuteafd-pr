@@ -58,7 +58,7 @@ pub struct LiveFacts {
 
 /// Why this launch cannot bucket: BMS pages stay exact-row and wide (`DECODE_ROWS > 64`)
 /// decode is unqualified. Every non-BMS global record (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`,
-/// including the `i8` default) and both SWA records (`bf16`, the `i8` default) have decode
+/// including the `i8` default) and all SWA records (`bf16`, `fp8`, the `i8` default) have decode
 /// attention and KV writer twins. Graphs off and a zero reserve are the shared resolver's
 /// [`DecodeGraphState`] reasons.
 pub fn ineligible(kv_format: Kv, swa_format: Kv, decode_rows: usize) -> Vec<String> {
@@ -66,8 +66,8 @@ pub fn ineligible(kv_format: Kv, swa_format: Kv, decode_rows: usize) -> Vec<Stri
     if kv_format.bms_layout().is_some() {
         out.push(format!("BMS KV format {} requires exact-row execution (live_rows=False)", kv_format.label()));
     }
-    if !matches!(swa_format, Kv::Bf16 | Kv::I8) {
-        out.push(format!("SWA_KV_CACHE={} has no *_live decode twins; use i8 or bf16", swa_format.label()));
+    if !matches!(swa_format, Kv::Bf16 | Kv::I8 | Kv::Fp8) {
+        out.push(format!("SWA_KV_CACHE={} has no *_live decode twins; use i8, bf16 or fp8", swa_format.label()));
     }
     if decode_rows > LIVE_DECODE_ROWS {
         out.push(format!("DECODE_ROWS={decode_rows} live decode buckets are unqualified (the m128 *_live twins \
@@ -262,7 +262,7 @@ mod tests {
             assert!(!decide(DecodeGraphBuckets::Auto, &facts)?);
         }
         for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
-            for swa in [Kv::Bf16, Kv::I8] {
+            for swa in [Kv::Bf16, Kv::I8, Kv::Fp8] {
                 assert!(ineligible(kv, swa, 64).is_empty() && ineligible(kv, swa, 17).is_empty(), "{kv:?}/{swa:?}");
             }
         }

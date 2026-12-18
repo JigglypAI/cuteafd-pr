@@ -38,11 +38,11 @@ pub fn buckets_resolved(mini: bool, mode: cuteafd_loader_placement::serving_capa
 }
 
 /// The record and width rule both Inkling families bucket under (#650): BMS pages, SWA
-/// records other than `i8` / `bf16` and more than 64 decode rows stay exact-row.
+/// records other than `i8` / `bf16` / `fp8` and more than 64 decode rows stay exact-row.
 pub fn buckets_eligible(global: cuteafd_core::GqaRowServingLayout, swa: cuteafd_core::GqaRowServingLayout,
     decode_rows: usize) -> bool {
     use cuteafd_core::GqaRowServingLayout as Layout;
-    global.bms_layout().is_none() && matches!(swa, Layout::Bf16 | Layout::I8) && decode_rows <= 64
+    global.bms_layout().is_none() && matches!(swa, Layout::Bf16 | Layout::I8 | Layout::Fp8) && decode_rows <= 64
 }
 
 /// Record-dependent target exports must agree with the selected global
@@ -102,7 +102,7 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
         }.into());
     }
     execution::validate_global_format(global)?;
-    if global.legacy().is_some() && swa.legacy().is_some() {
+    if global.legacy().is_some() && swa == cuteafd_core::GqaRowServingLayout::Bf16 {
         return Ok(());
     }
     let family = if mini { "inkling2_mini" } else { "inkling2" };
@@ -110,7 +110,7 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
     let capacity = if decode_rows > 64 { 128 } else { 64 };
     let mut required = std::collections::BTreeSet::new();
     for (kind, record) in [("local", swa), ("global", global)] {
-        if record.legacy().is_some() { continue; }
+        if record.legacy().is_some() && !(kind == "local" && record == cuteafd_core::GqaRowServingLayout::Fp8) { continue; }
         let tag = record.program_tag();
         for precision in ["bf16", "f32"] {
             required.insert(format!("{family}_kv_pack_{tag}_{precision}_v2{suffix}"));
@@ -122,15 +122,15 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
         }
     }
     let entries = manifest.and_then(|m| m["programs"].as_array())
-        .ok_or_else(|| anyhow::anyhow!("{family}: integer target requires a native program manifest"))?;
+        .ok_or_else(|| anyhow::anyhow!("{family}: target requires a native program manifest"))?;
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
         let Some(name) = entry["name"].as_str().filter(|n| required.contains(*n)) else { continue; };
-        anyhow::ensure!(seen.insert(name), "{family}: duplicate selected integer target export {name}");
+        anyhow::ensure!(seen.insert(name), "{family}: duplicate selected target export {name}");
         cuteafd_ffi::inkling2::records::validate_entry(name, entry)?;
     }
     for name in required {
-        anyhow::ensure!(seen.contains(name.as_str()), "{family}: missing selected integer target export {name}");
+        anyhow::ensure!(seen.contains(name.as_str()), "{family}: missing selected target export {name}");
     }
     Ok(())
 }
@@ -307,13 +307,47 @@ mod program_selection_tests {
     }
 
     #[test]
+    #[ignore = "requires the installed Inkling SM120 manifest"]
+    fn installed_fp8_ring_requires_each_selected_writer_and_reader() -> anyhow::Result<()> {
+        let bytes = std::fs::read(std::env::var("CUTEAFD_INKLING_PROGRAMS")?)?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        for (mini, parts) in [(false, 1), (false, 2), (true, 1)] {
+            for rows in [64, 128] {
+                let validate = |m: &serde_json::Value| super::validate_integer_target_records(
+                    Some(m), mini, parts, rows, Layout::I8, Layout::Fp8);
+                validate(&manifest)?;
+                let programs = manifest["programs"].as_array().unwrap();
+                let mut selected = Vec::new();
+                for (index, entry) in programs.iter().enumerate() {
+                    let name = entry["name"].as_str().unwrap();
+                    if name.contains("_fp8_") && (name.contains("_local_attention_") || name.contains("_kv_pack_"))
+                        && selected_target_program(name, mini, parts, rows, Layout::I8, Layout::Fp8) {
+                        selected.push(index);
+                    }
+                }
+                assert_eq!(selected.len(), if mini && rows == 128 { 5 } else { 4 });
+                for index in selected {
+                    let entry = manifest["programs"].as_array_mut().unwrap().remove(index);
+                    let name = entry["name"].as_str().unwrap();
+                    assert!(validate(&manifest).unwrap_err().to_string().contains(name), "{name}");
+                    manifest["programs"].as_array_mut().unwrap().insert(index, entry);
+                    let scale_offset = manifest["programs"][index]["geometry"]["scale_offset"].take();
+                    assert!(validate(&manifest).is_err(), "{name}", name = manifest["programs"][index]["name"]);
+                    manifest["programs"][index]["geometry"]["scale_offset"] = scale_offset;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn target_record_inventory_keeps_only_bound_global_ring_and_capacity() {
         for mini in [false, true] {
             for parts in if mini { vec![1] } else { vec![1, 2] } {
                 let family = if mini { "inkling2_mini" } else { "inkling2" };
                 let tp = if parts == 2 { "_tp2" } else { "" };
                 for &format in Layout::ALL {
-                    for swa in [Layout::Bf16, Layout::I8] {
+                    for swa in [Layout::Bf16, Layout::I8, Layout::Fp8] {
                         let keep = |op: &str| selected_target_program(&format!("{family}_{op}"), mini, parts, 128, format, swa);
                         for &variant in Layout::ALL {
                             let tag = variant.program_tag();

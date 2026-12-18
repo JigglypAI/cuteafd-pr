@@ -3956,6 +3956,8 @@ mod tests {
         assert_eq!(resolved_kv("ergo", &[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().ergo,
             cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats { full: ServingRow::I8, sliding: ServingRow::Bf16 });
         for family in ["inkling2", "inkling2_mini"] {
+            let kv = resolved_kv(family, &[("SWA_KV_CACHE", "fp8")]).unwrap();
+            assert_eq!((kv.inkling, kv.inkling_swa), (ServingRow::I8, ServingRow::Fp8), "{family}");
             assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
         }
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")]).unwrap().mimo;
@@ -4071,9 +4073,6 @@ mod tests {
         // A windowed mtp_dspark ring has no i4 record.
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i8:i8")]).contains("DRAFT_KV_CACHE"));
-        for family in ["inkling2", "inkling2_mini"] {
-            assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("Inkling SWA"), "{family}");
-        }
         // NoPE records refuse a RoPE component; RoPE families have no non-BF16 RoPE layout yet.
         assert!(refused("glm5_flash", &[("MLA_KV_CACHE", "fp8:i8")]).contains("NoPE"));
         for family in ["kimi_k3", "hy4", "glm5", "mistral_large4"] {

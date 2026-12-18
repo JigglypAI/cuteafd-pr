@@ -875,8 +875,8 @@ mod p3c_prep_tests {
 pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, sliding: Option<GqaRowServingLayout>)
     -> Result<(), KvFormatError> {
     let swa = sliding.map(|layout| match layout {
-        GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8 => Ok(layout.format().k),
-        _ => Err(KvFormatError::Unsupported { cache: "Inkling SWA", choice: layout.to_string(), supported: "bf16, i8" }),
+        GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8 | GqaRowServingLayout::Fp8 => Ok(layout.format().k),
+        _ => Err(KvFormatError::Unsupported { cache: "Inkling SWA", choice: layout.to_string(), supported: "bf16, i8, fp8" }),
     }).transpose()?;
     require_p3d_kv_serving(family, &KvFormatSet { gqa: Some(target.format()), swa, ..Default::default() }, None)
 }
@@ -902,9 +902,9 @@ pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&st
     }
     if inkling {
         if let Some(swa) = set.swa {
-            if !matches!(swa, Bf16 | I8) {
+            if !matches!(swa, Bf16 | I8 | Fp8) {
                 return Err(KvFormatError::Unsupported {
-                    cache: "Inkling SWA", choice: swa.to_string(), supported: "bf16, i8",
+                    cache: "Inkling SWA", choice: swa.to_string(), supported: "bf16, i8, fp8",
                 });
             }
         }

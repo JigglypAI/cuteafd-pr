@@ -233,7 +233,7 @@ fn mini_default_i8_allows_bare_header_only_plan_while_manifest_and_non_default_i
     with_manifest.layout.as_mut().unwrap().workspace_manifest = Some(empty_manifest);
     let refused = input.plan(&with_manifest).unwrap();
     assert!(!refused.placement_supported, "expected manifest-backed default i8/i8 to fail closed");
-    assert!(refused.hints.iter().any(|h| h.what.contains("missing selected integer target export")),
+    assert!(refused.hints.iter().any(|h| h.what.contains("missing selected target export")),
         "{:?}", refused.hints);
 }
 

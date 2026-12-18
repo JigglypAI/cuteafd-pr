@@ -604,15 +604,21 @@ mod tests {
 
     #[test]
     fn persistent_cache_marks_copy_exact_bytes_and_fence_only_registered_readers() -> Result<()> {
-        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Bf16)
+        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Bf16, cuteafd_core::GqaRowServingLayout::Bf16)
     }
 
     #[test]
     fn fp8_cache_marks_and_tail_scales_restore_byte_exactly() -> Result<()> {
-        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Fp8)
+        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Fp8, cuteafd_core::GqaRowServingLayout::Bf16)
     }
 
-    fn cache_mark_oracle(format: cuteafd_core::GqaRowServingLayout) -> Result<()> {
+    #[test]
+    fn scaled_fp8_swa_marks_restore_ring_and_fir_bytes_with_i8_pages() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        cache_mark_oracle(Layout::I8, Layout::Fp8)
+    }
+
+    fn cache_mark_oracle(format: cuteafd_core::GqaRowServingLayout, swa: cuteafd_core::GqaRowServingLayout) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -622,7 +628,7 @@ mod tests {
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
         cfg.layers = 2;
         cfg.local = vec![true, false];
-        let cache = CacheBank::new(vec![reader.clone()], CacheLayout::with_format(&cfg, 2, 3, format)?, 1)?;
+        let cache = CacheBank::new(vec![reader.clone()], CacheLayout::with_formats(&cfg, 2, 3, format, swa, 1)?, 1)?;
         let state = cache.rings_for_sequence(0)?;
         let pattern = (0..state.bytes).map(|byte| (byte.wrapping_mul(17) % 251) as u8).collect::<Vec<_>>();
         let conv = cache.conv_for_sequence(0)?;
@@ -651,7 +657,7 @@ mod tests {
         let mut restored_page = vec![0; page.bytes];
         library.copy_d2h_quiescent(&mut restored_page, cache.page(1, 2)?)?;
         assert_eq!(restored_page, page_pattern);
-        let unit = super::super::owners::UnitOwner::new(reader, UnitLayout::serving(&cfg, 64, 256)?)?;
+        let unit = super::super::owners::UnitOwner::new(reader, UnitLayout::serving_formats(&cfg, 64, 256, format, swa, 2, 1)?)?;
         assert!(unit.bind(&cache, 1, 0).is_ok());
         use super::super::owners::UnitBuffers;
         let segment = unit.segment(&cache, 1, 0, 7..19)?;
@@ -671,7 +677,7 @@ mod tests {
         assert!(unit.bind(&cache, 0, 2).is_err());
         let stranger = Rc::new(Stream::new(device)?);
         assert!(cache.require_reader(&stranger).is_err());
-        let unit = super::super::owners::UnitOwner::new(stranger, UnitLayout::serving(&cfg, 64, 256)?)?;
+        let unit = super::super::owners::UnitOwner::new(stranger, UnitLayout::serving_formats(&cfg, 64, 256, format, swa, 2, 1)?)?;
         assert!(unit.bind(&cache, 0, 0).is_err());
         assert!(cache.field(0, 1, "ring").is_err());
         assert!(cache.copy_page(0, 0).is_err());

@@ -530,6 +530,11 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default == "family default"
                 assert "Mistral Large 4 only: `DRAFT_KV_CACHE=bf16` or `i8`" in lever["enable"]
                 assert kv_caches("glm5", "mistral_large4")[key] == ["fp8", "bf16", "i8"]
+            elif key == "SWA_KV_CACHE" and lever["families"] == ["Inkling", "Inkling Mini"]:
+                assert default == "family default"
+                assert "`SWA_KV_CACHE=fp8` (default `i8`)" in lever["enable"]
+                for family in ("inkling2", "inkling2_mini"):
+                    assert kv_caches(family)[key] == ["i8", "bf16", "fp8"]
             elif key == "DRAFT_KV_CACHE" and lever["families"] == ["Inkling", "Inkling Mini"]:
                 assert default == "family default"
                 assert "`DRAFT_KV_CACHE=i8`" in lever["enable"]
@@ -1032,7 +1037,7 @@ def test_ernie_and_hy4_bms_pages_are_opt_in_with_defaults_unchanged():
 def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():
     for family in ("inkling2", "inkling2_mini"):
         assert kv_caches(family) == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"] + (["i4m", "i8:i4m"] if family == "inkling2_mini" else []),
-                                     "SWA_KV_CACHE": ["i8", "bf16"], "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
+                                     "SWA_KV_CACHE": ["i8", "bf16", "fp8"], "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher
