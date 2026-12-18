@@ -3,7 +3,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// Complete dense causal searches with finite scores and lengths [queries] in
+// Select every causal row regardless of score, including NaN and -inf,
+// unlike the scored reduction which drops those values. Lengths [queries] in
 // 0..=512. Write ascending I32 IDs [queries,512] and optionally block IDs
 // [queries,2048], both padded with -1. All spans must be disjoint.
 int32_t cuteafd_v41_index_causal512(const uint64_t* lengths,int32_t* output,

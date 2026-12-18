@@ -17,6 +17,7 @@ bool disjoint(const void* a,uint64_t na,const void* b,uint64_t nb) {
 __global__ void causal_ids(const uint64_t* lengths,int32_t* output,int32_t* blocks) {
   const int row=blockIdx.x;
   const uint64_t length=lengths[row];
+  if(length>512) __trap();  // A stale short graph must never truncate the prefix.
   for(int i=threadIdx.x;i<512;i+=blockDim.x)
     output[row*512+i]=uint64_t(i)<length?i:-1;
   if(blocks) {

@@ -33,8 +33,9 @@ impl NativeLibrary {
 impl V41IndexTopK<'_> {
     /// Publish all reachable row IDs and optionally their eight-row block IDs.
     /// # Safety
-    /// Lengths must cover complete dense causal prefixes of at most 512 finite
-    /// scores. Keep disjoint buffers live on the stream device through completion.
+    /// Lengths must cover complete dense causal prefixes of at most 512 rows.
+    /// All causal IDs are retained regardless of score, even NaN or -inf.
+    /// Keep disjoint buffers live on the stream device through completion.
     pub unsafe fn causal(
         &self,
         lengths: CuteafdDeviceBuffer,

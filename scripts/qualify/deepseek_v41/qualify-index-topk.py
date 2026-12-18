@@ -98,6 +98,18 @@ def main():
         blocks=torch.empty(513,2048,device='cuda',dtype=torch.int32)
         def short(block_ptr):
             assert causal(lengths.data_ptr(),selected.data_ptr(),block_ptr,513,stream.cuda_stream)==0
+        block_top=lib.cuteafd_v41_index_top2048_blocks
+        block_top.argtypes=top.argtypes
+        block_top.restype=C.c_int32
+        def scored(fn,values,k):
+            queries,count=values.shape
+            positions=torch.arange(count,device='cuda',dtype=torch.int64).repeat(queries,1)
+            carry=torch.empty(queries,k,device='cuda',dtype=torch.int64)
+            scratch=torch.empty(queries,k*2,device='cuda',dtype=torch.int64)
+            output=torch.empty(queries,k,device='cuda',dtype=torch.int32)
+            assert fn(values.data_ptr(),positions.data_ptr(),carry.data_ptr(),scratch.data_ptr(),
+                      scratch.numel()*8,output.data_ptr(),queries,count,1,stream.cuda_stream)==0
+            return output
         for with_blocks in (False,True):
             block_ptr=blocks.data_ptr() if with_blocks else None
             short(block_ptr)
@@ -108,6 +120,13 @@ def main():
                 selected.fill_(-9)
                 blocks.fill_(-9)
                 graph.replay()
+                # Compare the mixed wave with the scored path, including partial final blocks.
+                finite=torch.randn(513,512,device='cuda')
+                finite.masked_fill_(torch.arange(512,device='cuda')>=lengths[:,None],-float('inf'))
+                assert torch.equal(selected,scored(top,finite,512))
+                if with_blocks:
+                    maxima=finite.view(513,64,8).amax(-1)
+                    assert torch.equal(blocks,scored(block_top,maxima,2048))
                 for buf,step in ((selected,1),(blocks,8)):
                     if step==8 and not with_blocks:
                         assert (buf==-9).all().item()
@@ -116,7 +135,8 @@ def main():
                     assert torch.equal(buf,torch.where(ids*step<lengths[:,None],ids,-1))
             del graph
         results.append({'queries':513,'causal_prefixes_0_to_512':True,
-                        'changed_lengths_graph_exact':True,'optional_blocks_exact':True})
+                        'changed_lengths_graph_exact':True,'optional_blocks_exact':True,
+                        'scored_ids_exact':True,'scored_blocks_exact':True})
         # Entire official maximum history, streamed through 64 bounded tiles.
         count=1048576;tile=16384
         scores=(torch.randperm(count,device='cuda').float()//64-count//128)[None]
