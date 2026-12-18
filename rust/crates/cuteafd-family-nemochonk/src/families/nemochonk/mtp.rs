@@ -708,25 +708,27 @@ impl<'a> NemoChonkMtp<'a> {
                         let tok_bytes: Vec<u8> =
                             tables.tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
                         let r0_tokens_plane = rank0_ws.plane("tokens")?;
-                        rank0_device.run(|| unsafe {
+                        rank0_device.run(|| {
                             // SAFETY: portable pinned staging step 0 -> `rank0_ws.tokens` ordered on `rank0_stream`.
-                            self.draft_staging.upload(
-                                lib,
-                                step,
-                                "tokens",
-                                r0_tokens_plane,
-                                &tok_bytes,
-                                *rank0_stream,
-                            )?;
-                            embedding.embed_device_ids(
-                                r0_tokens,
-                                None,
-                                rows,
-                                1,
-                                None,
-                                r0_embed,
-                                *rank0_stream,
-                            )
+                            unsafe {
+                                self.draft_staging.upload(
+                                    lib,
+                                    step,
+                                    "tokens",
+                                    r0_tokens_plane,
+                                    &tok_bytes,
+                                    *rank0_stream,
+                                )?;
+                                embedding.embed_device_ids(
+                                    r0_tokens,
+                                    None,
+                                    rows,
+                                    1,
+                                    None,
+                                    r0_embed,
+                                    *rank0_stream,
+                                )
+                            }
                         })?;
                     } else {
                         rank0_device.run(|| {
@@ -1497,30 +1499,46 @@ unsafe fn stage_mtp_table_uploads(
 ) -> Result<()> {
     for (plane, data) in tables.encoded() {
         match staged {
-            Some((draft_staging, step)) => unsafe {
-                draft_staging.upload(lib, step, plane, ws.plane(plane)?, &data, stream)?;
-            },
-            None => unsafe {
-                ws.upload(lib, plane, &data, stream)?;
-            },
+            Some((draft_staging, step)) => {
+                // SAFETY: caller ensures `ws`/`stream` belong to the current device and step's
+                // staging slice has no live concurrent GPU reader.
+                unsafe {
+                    draft_staging.upload(lib, step, plane, ws.plane(plane)?, &data, stream)?;
+                }
+            }
+            None => {
+                // SAFETY: caller ensures `ws`/`stream` belong to the current device with prior
+                // readers ordered on `stream`.
+                unsafe {
+                    ws.upload(lib, plane, &data, stream)?;
+                }
+            }
         }
     }
     if mxfp8 {
         let bytes = rotated_inputs_bytes(ws, cfg, idx_heads, tables.tokens.len())?;
         match staged {
-            Some((draft_staging, step)) => unsafe {
-                draft_staging.upload(
-                    lib,
-                    step,
-                    "rotated_inputs",
-                    ws.plane("rotated_inputs")?,
-                    &bytes,
-                    stream,
-                )?;
-            },
-            None => unsafe {
-                ws.upload(lib, "rotated_inputs", &bytes, stream)?;
-            },
+            Some((draft_staging, step)) => {
+                // SAFETY: caller ensures `ws`/`stream` belong to the current device and step's
+                // `rotated_inputs` staging slice has no live concurrent GPU reader.
+                unsafe {
+                    draft_staging.upload(
+                        lib,
+                        step,
+                        "rotated_inputs",
+                        ws.plane("rotated_inputs")?,
+                        &bytes,
+                        stream,
+                    )?;
+                }
+            }
+            None => {
+                // SAFETY: caller ensures `ws`/`stream` belong to the current device with prior
+                // readers ordered on `stream`.
+                unsafe {
+                    ws.upload(lib, "rotated_inputs", &bytes, stream)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1540,10 +1558,16 @@ unsafe fn stage_mtp_gather_index(
 ) -> Result<()> {
     let bytes: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
     match staged {
-        Some((draft_staging, step)) => unsafe {
-            draft_staging.upload(lib, step, "draft.index", dst, &bytes, stream)
-        },
-        None => unsafe { lib.copy_h2d_reserved(dst, &bytes, stream) },
+        Some((draft_staging, step)) => {
+            // SAFETY: caller ensures `dst`/`stream` belong to the current device and step's
+            // `draft.index` staging slice has no live concurrent GPU reader.
+            unsafe { draft_staging.upload(lib, step, "draft.index", dst, &bytes, stream) }
+        }
+        None => {
+            // SAFETY: caller ensures `dst`/`stream` belong to the current device with prior
+            // readers ordered on `stream`.
+            unsafe { lib.copy_h2d_reserved(dst, &bytes, stream) }
+        }
     }
 }
 
@@ -2014,6 +2038,8 @@ mod tests {
             loader_ws::mtp_draft_staging_bytes(&cfg, decode_rows as u64, context as u64)?;
         assert_eq!(local_staging.total_bytes() as u64, expected_staging);
         assert_eq!(tp2_staging.total_bytes() as u64, expected_staging);
+        // SAFETY: fixture device 0 owns `ws`, `rank0_ws`, `stream`, and `peer_stream` for the
+        // duration of this test.
         unsafe {
             ws.reserve_mtp_uploads(&library, stream.raw)?;
             rank0_ws.reserve_mtp_uploads(&library, peer_stream.raw)?;
@@ -2022,6 +2048,7 @@ mod tests {
         // Negative control: reusing `ws.upload` (`copy_h2d_reserved`) twice without a drain MUST
         // trigger `cudaEventSynchronize` ('S' + 'L') in the fixture, proving this test detects waits.
         let before_ctrl = fixture.events()?;
+        // SAFETY: `ws` and `stream` are live on fixture device 0; `stream.drain()` follows below.
         unsafe {
             ws.upload(&library, "seqlens", &1i32.to_le_bytes(), stream.raw)?;
             ws.upload(&library, "seqlens", &2i32.to_le_bytes(), stream.raw)?;
@@ -2052,6 +2079,7 @@ mod tests {
         // depth-3 shrinking-gather draft round (`depths = [2, 1, 3]`, anchors `[100, 200, 300]`,
         // gathers `[None, Some([0, 2]), Some([1])]`) via production `run_device_draft_round`.
         let catchup_tables = MtpTables::build(&[(row(3, 3), &[0])], 16, context / PAGE)?;
+        // SAFETY: `ws` and `stream` are live on fixture device 0 and drained at the end of Phase 1.
         unsafe {
             stage_mtp_table_uploads(
                 &library,
@@ -2085,6 +2113,8 @@ mod tests {
             &local_proposals,
             |step, _off, rows, _inputs, prev_rows, gather_index| {
                 let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                // SAFETY: each `(step, plane)` slice in `local_staging` is disjoint and drained by
+                // `run_device_draft_round` before release.
                 unsafe {
                     stage_mtp_table_uploads(
                         &library,
@@ -2164,6 +2194,8 @@ mod tests {
         // payloads (`depths = [1, 2, 2, 3]`, anchors `[401, 502, 603, 704]`, non-identity gathers
         // `[None, Some([1, 2, 3]), Some([2])]`), staging head tables on `stream` and rank-0 tokens /
         // gather indices ONLY once per `(step, plane)` on `peer_stream`.
+        // SAFETY: `ws`, `rank0_ws`, `stream`, and `peer_stream` are live on fixture device 0 and
+        // drained after Phase 2 below.
         unsafe {
             stage_mtp_table_uploads(
                 &library,
@@ -2193,6 +2225,8 @@ mod tests {
             &tp2_proposals,
             &mut |step, rows, _inputs, prev_rows, gather_index| {
                 let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                // SAFETY: each `(step, plane)` slice in `tp2_staging` is disjoint and drained
+                // before `tp2_staging` is released at the end of Phase 2.
                 unsafe {
                     stage_mtp_table_uploads(
                         &library,

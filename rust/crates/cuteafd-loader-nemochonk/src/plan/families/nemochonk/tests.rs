@@ -2010,7 +2010,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
             },
         },
     ];
-    let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets).unwrap();
+    let (solved, _, _) = recipe::solve(&cfg, &inv, &settings, budgets).unwrap();
     for gpu in 0..2 {
         let scratch = solved
             .facts

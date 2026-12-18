@@ -639,6 +639,8 @@ mod tests {
             let ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
             let staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
             assert_eq!(staging.state(), DraftStagingState::Idle);
+            // SAFETY: fixture device 0, `ws`, `staging`, and `stream` are live; test drops
+            // `staging` while `InFlight`/`Dirty` to verify quarantine retention.
             unsafe {
                 staging.upload(
                     &library,
@@ -677,6 +679,8 @@ mod tests {
             let stream = Stream::new(device)?;
             let ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
             let staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+            // SAFETY: fixture device 0, `ws`, `staging`, and `stream` are live; `stream.drain()`
+            // completes before `mark_drained()` and `drop(staging)`.
             unsafe {
                 staging.upload(
                     &library,

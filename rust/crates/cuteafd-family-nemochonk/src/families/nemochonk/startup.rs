@@ -1418,7 +1418,7 @@ mod tests {
                     peers: &[],
                     onboard: OnboardSetting::Auto,
                     routed_layers: nano_config().moe_blocks().len(),
-                    has_mxfp4_experts: true,
+                    has_supported_experts: true,
                     replies: Default::default(),
                 }
             ),
@@ -1753,7 +1753,10 @@ mod tests {
             kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
             onboard: p::Pin::Exact(onboard as u64),
             mtp: true,
-            vision: MediaMode::Off,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
             graphs: false,
             host_prefix: None,
             replies: Default::default(),
@@ -1784,7 +1787,7 @@ mod tests {
                 },
             },
         ];
-        let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets)
+        let (solved, _, _) = recipe::solve(&cfg, &inv, &settings, budgets)
             .map_err(|r| anyhow::anyhow!("{r}"))?;
         let owners = recipe::spark_execution_owners(&solved, 2, onboard)?;
         assert_eq!(owners, spark_exl3_ws);

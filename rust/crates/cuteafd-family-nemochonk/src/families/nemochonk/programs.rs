@@ -637,6 +637,11 @@ impl<'a> BlockFp8Programs<'a> {
             .collect()
     }
 
+    /// Launch the block-128 FP8 body linear GEMM on `stream`.
+    ///
+    /// # Safety
+    /// `input`, `values`, `scales`, `out`, `scratch_plane`, and `stream` belong to the current
+    /// device and remain valid until `stream` completes; operand extents match `(rows, k, n)`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch_body(
         &self,
@@ -652,6 +657,8 @@ impl<'a> BlockFp8Programs<'a> {
     ) -> Result<()> {
         let need = self.body.scratch_bytes(k, n)?.max(256);
         let scratch = view(scratch_plane, 0, need)?;
+        // SAFETY: caller upholds device/stream/buffer validity and `(rows, k, n)` geometry;
+        // `scratch` is bounds-checked via `view` above.
         unsafe {
             self.body
                 .launch(input.ptr, values.ptr, scales.ptr, out, scratch, rows, k, n, stream)
@@ -659,6 +666,11 @@ impl<'a> BlockFp8Programs<'a> {
         Ok(())
     }
 
+    /// Launch the block-128 FP8 LM-head GEMM on `stream`.
+    ///
+    /// # Safety
+    /// `input`, `values`, `scales`, `logits`, `scratch_plane`, and `stream` belong to the current
+    /// device and remain valid until `stream` completes; operand extents match `(rows, k, n)`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch_head(
         &self,
@@ -678,6 +690,8 @@ impl<'a> BlockFp8Programs<'a> {
             .context("block-128 FP8 head program not bound")?;
         let need = head.scratch_bytes(k, n)?.max(256);
         let scratch = view(scratch_plane, 0, need)?;
+        // SAFETY: caller upholds device/stream/buffer validity and `(rows, k, n)` geometry;
+        // `scratch` is bounds-checked via `view` above.
         unsafe {
             head.launch(input.ptr, values.ptr, scales.ptr, logits, scratch, rows, k, n, stream)
         }?;

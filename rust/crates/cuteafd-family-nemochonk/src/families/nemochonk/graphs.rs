@@ -312,11 +312,14 @@ impl<'a> RankGraphs<'a> {
             return segment(state);
         }
         let saved = checkpoint(state);
-        // SAFETY: capture executes no device work; rollback restores host state on failure/decline.
         let recorded = decode_graph::capture_transaction(
             state,
             saved,
-            |state| unsafe { self.record(key, stream, state, &mut segment) },
+            |state| {
+                // SAFETY: capture executes no device work; rollback restores host state on
+                // failure or decline, and caller upholds the `JoinedGraphs::run` contract.
+                unsafe { self.record(key, stream, state, &mut segment) }
+            },
             rollback,
         );
         match recorded {
@@ -486,10 +489,10 @@ impl<'a> JoinedGraphs<'a> {
             .ranks
             .get(rank)
             .ok_or_else(|| anyhow::anyhow!("NemoChonk graph rank {rank} outside owners"))?;
-        // SAFETY: forwarded contract.
-        owner
-            .device
-            .run(|| unsafe { owner.run(key, stream, state, checkpoint, segment, rollback) })
+        owner.device.run(|| {
+            // SAFETY: caller upholds the `JoinedGraphs::run` persistent-storage contract for `rank`.
+            unsafe { owner.run(key, stream, state, checkpoint, segment, rollback) }
+        })
     }
 
     /// # Safety
@@ -611,6 +614,7 @@ mod tests {
         let mut runs = 0u32;
         fixture.configure_capture_nodes(&library, 4)?;
         // Startup warm records without launching or running eager fallback.
+        // SAFETY: fixture device 0 and `stream` are live; closure only touches local test state.
         unsafe {
             graphs.begin_warm(Cycle::Decode)?;
             for _ in 0..2 {
@@ -634,6 +638,7 @@ mod tests {
         assert_eq!((runs, graphs.progress(), graphs.replayed()), (0, 1, 0));
 
         // Serving hit replays without running host closure.
+        // SAFETY: fixture device 0 and `stream` are live; captured key uses persistent test fixture.
         unsafe {
             graphs.begin(Cycle::Decode)?;
             graphs.run(
@@ -659,6 +664,7 @@ mod tests {
         let small = Key { rows: 8, ..key };
         let mut count = 0u32;
         for expected in [1, 2, 3] {
+            // SAFETY: fixture device 0 and `stream` are live; closure only touches local test counter.
             unsafe {
                 graphs.begin(Cycle::Decode)?;
                 graphs.run(
@@ -682,6 +688,7 @@ mod tests {
         fixture.configure_capture_nodes(&library, 4)?;
         let failing = Key { rows: 16, ..key };
         let mut state = 7u32;
+        // SAFETY: fixture device 0 and `stream` are live; error path closes capture and rolls back `state`.
         let res = unsafe {
             graphs.begin(Cycle::Decode)?;
             let r = graphs.run(
@@ -703,6 +710,7 @@ mod tests {
         assert_eq!(state, 7);
 
         stream.drain()?;
+        // SAFETY: `stream` drained immediately above before clearing test graph state.
         unsafe { graphs.clear_drained() }
     }
 
@@ -794,6 +802,7 @@ mod tests {
         let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
         let mut eager_runs = 0u32;
         for &w in &widths {
+            // SAFETY: fixture device 0 and `stream` are live; startup warm captures test keys only.
             unsafe {
                 graphs.begin_warm(Cycle::Decode)?;
                 for key in section_keys(w, 1) {
@@ -824,6 +833,7 @@ mod tests {
         // Token 8192 (stride 128): all 4 sections replay, 0 eager runs, 0 new captures.
         let (w_8192, mtp_w_8192) = decode_and_mtp_widths(8191, pool, table)?;
         assert_eq!((w_8192, mtp_w_8192), (128, 128));
+        // SAFETY: fixture device 0 and `stream` are live; warmed keys replay on persistent fixture.
         unsafe {
             graphs.begin(Cycle::Decode)?;
             for key in section_keys(w_8192, 1) {
@@ -849,6 +859,7 @@ mod tests {
         let (w_8193, mtp_w_8193) = decode_and_mtp_widths(8192, pool, table)?;
         assert_eq!((w_8193, mtp_w_8193), (256, 256));
         for pass in 1..=3u32 {
+            // SAFETY: fixture device 0 and `stream` are live; sealed bank replays/runs eagerly without capture.
             unsafe {
                 graphs.begin(Cycle::Decode)?;
                 for key in section_keys(w_8193, 1) {
@@ -877,6 +888,7 @@ mod tests {
             assert_eq!(graphs.replayed(), 4 + 2 * u64::from(pass));
         }
         stream.drain()?;
+        // SAFETY: `stream` drained immediately above before clearing test graph state.
         unsafe { graphs.clear_drained()? };
 
         // 2. GRAPH_PREWARM=off: unsealed; crossing 8192 -> 8193 captures lazily on first miss and
@@ -894,6 +906,7 @@ mod tests {
             (8192usize, 6u64, 14u64), // repeat 2 at 8193: replays all 4
         ] {
             let (w, _) = decode_and_mtp_widths(pos, pool, table)?;
+            // SAFETY: fixture device 0 and `stream` are live; lazy capture uses persistent test fixture.
             unsafe {
                 lazy.begin(Cycle::Decode)?;
                 for key in section_keys(w, 1) {
@@ -919,6 +932,7 @@ mod tests {
             );
         }
         stream.drain()?;
+        // SAFETY: `stream` drained immediately above before clearing test graph state.
         unsafe { lazy.clear_drained() }
     }
 
@@ -949,6 +963,7 @@ mod tests {
             let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
             let mut runs = 0u32;
             for &w in &widths {
+                // SAFETY: fixture device 0 and `stream` are live; startup warm captures test keys only.
                 unsafe {
                     graphs.begin_warm(Cycle::Decode)?;
                     for key in section_keys(w, 1) {
@@ -967,6 +982,7 @@ mod tests {
                     let (w, mtp_w) = decode_and_mtp_widths(pos, pool, table)?;
                     assert_eq!(w, mtp_w);
                     assert!(widths.contains(&w), "pool={pool} pos={pos} width={w} not in {widths:?}");
+                    // SAFETY: fixture device 0 and `stream` are live; warmed keys replay on persistent fixture.
                     unsafe {
                         graphs.begin(Cycle::Decode)?;
                         for key in section_keys(w, 1) {
@@ -978,6 +994,7 @@ mod tests {
                 assert_eq!((graphs.progress(), runs), (prewarm_cap, 0), "pool={pool} pass={pass}");
             }
             stream.drain()?;
+            // SAFETY: `stream` drained immediately above before clearing test graph state.
             unsafe { graphs.clear_drained()? };
         }
 
@@ -994,6 +1011,7 @@ mod tests {
         let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
         let mut eager_runs = 0u32;
         for &w in &widths {
+            // SAFETY: fixture device 0 and `stream` are live; startup warm captures test keys only.
             unsafe {
                 graphs.begin_warm(Cycle::Decode)?;
                 for key in section_keys(w, 1) {
@@ -1010,6 +1028,7 @@ mod tests {
         for pass in 1..=3u32 {
             let (w, _) = decode_and_mtp_widths(8192, pool, table)?;
             assert_eq!(w, 150);
+            // SAFETY: fixture device 0 and `stream` are live; sealed bank replays/runs eagerly without capture.
             unsafe {
                 graphs.begin(Cycle::Decode)?;
                 for key in section_keys(w, 1) {
@@ -1022,6 +1041,7 @@ mod tests {
             assert_eq!(graphs.replayed(), 2 * u64::from(pass));
         }
         stream.drain()?;
+        // SAFETY: `stream` drained immediately above before clearing test graph state.
         unsafe { graphs.clear_drained()? };
 
         // B2. GRAPH_PREWARM=off: unsealed -> stride 150 captures lazily on pass 1 and replays on passes 2 & 3.
@@ -1031,6 +1051,7 @@ mod tests {
         for (pass, expected_cap, expected_rep) in [(1, 4u64, 0u64), (2, 4u64, 4u64), (3, 4u64, 8u64)] {
             let (w, _) = decode_and_mtp_widths(8192, pool, table)?;
             assert_eq!(w, 150);
+            // SAFETY: fixture device 0 and `stream` are live; lazy capture uses persistent test fixture.
             unsafe {
                 lazy.begin(Cycle::Decode)?;
                 for key in section_keys(w, 1) {
@@ -1041,6 +1062,7 @@ mod tests {
             assert_eq!((lazy.progress(), lazy.replayed()), (expected_cap, expected_rep), "off pass {pass}");
         }
         stream.drain()?;
+        // SAFETY: `stream` drained immediately above before clearing test graph state.
         unsafe { lazy.clear_drained() }
     }
 }

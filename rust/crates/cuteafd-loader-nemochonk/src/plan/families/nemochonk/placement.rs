@@ -22,6 +22,7 @@ use crate::families::nemochonk::{
     config::{is_nemochonk_exl3_config, CoreNumericsMode, NemoChonkConfig},
     core,
     weights::{self, MtpExpertBackend, RoutedBackend},
+    workspace,
 };
 use crate::placement::families::nemochonk as recipe;
 use std::collections::BTreeMap;

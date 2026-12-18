@@ -1671,7 +1671,10 @@ impl<'a> NemoChonkExecution<'a> {
         let shared_w = ctx.ffn_act_width(false)?;
 
         rank.stream.device.run(|| match op {
-            LocalOp::WideReadMixer { block } => unsafe { ctx.wide_read_mixer(block) },
+            LocalOp::WideReadMixer { block } => {
+                // SAFETY: `device.run` selects `rank_idx`; `ctx` holds live rank workspace/weights ordered on `stream`.
+                unsafe { ctx.wide_read_mixer(block) }
+            }
             LocalOp::GdpBody { block, f32_out } => {
                 let layer = rank.gdp.layer(block)?;
                 let replay = match layer.replay {
@@ -1694,6 +1697,7 @@ impl<'a> NemoChonkExecution<'a> {
                 } else {
                     ws.rows("delta", 0, rows, d, 2)?
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `b` and `out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_gdp_body(block, b, out, f32_out) }
             }
             LocalOp::DsaBody {
@@ -1712,6 +1716,7 @@ impl<'a> NemoChonkExecution<'a> {
                     segments: &[],
                 };
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                // SAFETY: `device.run` selects `rank_idx`; `dsa` caches and `delta` belong to `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_dsa_body(block, dsa, delta) }
             }
             LocalOp::ReduceAttnToDelta => {
@@ -1720,6 +1725,7 @@ impl<'a> NemoChonkExecution<'a> {
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let peer_f32 = view(peer.recv_buffer(rank_idx, attn)?, 0, f32_bytes)?;
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `delta` are bounds-checked buffers on `rank_idx` ordered on `stream`.
                 unsafe {
                     reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
                 }
@@ -1731,6 +1737,7 @@ impl<'a> NemoChonkExecution<'a> {
                 } else {
                     ws.rows("delta", 0, rows, d, 2)?
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `src` is a bounds-checked BF16 view on `rank_idx` ordered on `stream`.
                 unsafe { ctx.wide_write_mixer(block, src) }
             }
             LocalOp::DenseBody { block, f32_out } => {
@@ -1739,6 +1746,7 @@ impl<'a> NemoChonkExecution<'a> {
                 } else {
                     ws.rows("delta", 0, rows, d, 2)?
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `out` is a bounds-checked view on `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_dense_body(block, out, f32_out) }
             }
             LocalOp::ReduceFfnToDelta => {
@@ -1747,19 +1755,27 @@ impl<'a> NemoChonkExecution<'a> {
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `delta` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
                     reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
                 }
             }
             LocalOp::WideWriteDense { block } => {
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                // SAFETY: `device.run` selects `rank_idx`; `delta` is a bounds-checked BF16 view on `rank_idx` ordered on `stream`.
                 unsafe { ctx.wide_write_ffn(block, delta, None) }
             }
-            LocalOp::MoeOnboardedTp1 { block } => unsafe { ctx.run_ffn(block, kind, None, experts) },
-            LocalOp::MoeWideRead { sublayer } => unsafe {
-                let _ = ctx.run_moe_wide_read(sublayer)?;
-                Ok(())
-            },
+            LocalOp::MoeOnboardedTp1 { block } => {
+                // SAFETY: `device.run` selects `rank_idx`; `ctx` and `experts` own live buffers on `rank_idx` ordered on `stream`.
+                unsafe { ctx.run_ffn(block, kind, None, experts) }
+            }
+            LocalOp::MoeWideRead { sublayer } => {
+                // SAFETY: `device.run` selects `rank_idx`; `ctx` holds live rank workspace/weights ordered on `stream`.
+                unsafe {
+                    let _ = ctx.run_moe_wide_read(sublayer)?;
+                    Ok(())
+                }
+            }
             LocalOp::MoeRouteAndDown {
                 sublayer,
                 from_shortcut,
@@ -1769,6 +1785,7 @@ impl<'a> NemoChonkExecution<'a> {
                 } else {
                     ws.rows("x", 0, rows, d, 2)?
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `routed_in` is a bounds-checked view on `rank_idx` ordered on `stream`.
                 unsafe {
                     let _ = ctx.run_moe_route_and_down(sublayer, routed_in)?;
                 }
@@ -1781,6 +1798,7 @@ impl<'a> NemoChonkExecution<'a> {
                 } else {
                     carve_ffn_stage(ws, cfg, shared_w, rows)?[1]
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `x` and `out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_shared_body(sublayer, x, out, f32_out) }
             }
             LocalOp::ReduceSharedFfn => {
@@ -1789,6 +1807,7 @@ impl<'a> NemoChonkExecution<'a> {
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let shared_out = carve_ffn_stage(ws, cfg, shared_w, rows)?[1];
                 let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
+                // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `shared_out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
                     reduce_f32_to_bf16(
                         phase, ws, rank_idx, partial, peer_f32, shared_out, rows * d, stream,
@@ -1802,6 +1821,7 @@ impl<'a> NemoChonkExecution<'a> {
                 let mut abort = || {
                     let _ = peer_ref.publish_abort();
                 };
+                // SAFETY: `device.run` selects `rank_idx`; `latent_down`, `ids`, `weights`, and expert shards reside on `rank_idx` ordered on `stream`.
                 unsafe {
                     let _ = experts.run_trunk_tp2_rank(
                         rank_idx,
@@ -1851,6 +1871,7 @@ impl<'a> NemoChonkExecution<'a> {
                     latent_sum
                 };
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                // SAFETY: `device.run` selects `rank_idx`; `latent_in`, `latent_sum`, `delta`, and `shared_out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
                     let normed = ctx.run_moe_latent_norm(sublayer, latent_in, latent_sum)?;
                     ctx.run_moe_up_proj(sublayer, normed, delta)?;
@@ -1860,6 +1881,7 @@ impl<'a> NemoChonkExecution<'a> {
             LocalOp::ReadoutAndHead => {
                 let x_rows = ws.rows("x", 0, rows, d, 2)?;
                 let out_logits = view(logits_buf, 0, rows * cfg.vocab_size * 4)?;
+                // SAFETY: `device.run` selects `rank_idx`; `x_rows` and `out_logits` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
                     ctx.readout_final()?;
                     ctx.lm_head(rows, x_rows, out_logits)
@@ -1953,20 +1975,23 @@ impl<'a> NemoChonkExecution<'a> {
                                 let st0 = carve_ffn_stage(ws0, cfg, shared_w, rows)?;
                                 let (latent_down, latent_sum, ids, weights, wire_quant) =
                                     (st0[2], st0[3], st0[5], st0[6], st0[7]);
-                                let dispatched = r0.stream.device.run(|| unsafe {
-                                    experts.dispatch_spark(
-                                        &r0.decode.expert_input_quant,
-                                        r0.sm_count,
-                                        sublayer,
-                                        rows,
-                                        kind,
-                                        None,
-                                        latent_down,
-                                        (ids, weights),
-                                        wire_quant,
-                                        latent_sum,
-                                        r0.stream.raw,
-                                    )
+                                let dispatched = r0.stream.device.run(|| {
+                                    // SAFETY: `device.run` selects rank 0; all stage views and `r0.stream` are live until `SparkLand`.
+                                    unsafe {
+                                        experts.dispatch_spark(
+                                            &r0.decode.expert_input_quant,
+                                            r0.sm_count,
+                                            sublayer,
+                                            rows,
+                                            kind,
+                                            None,
+                                            latent_down,
+                                            (ids, weights),
+                                            wire_quant,
+                                            latent_sum,
+                                            r0.stream.raw,
+                                        )
+                                    }
                                 })?;
                                 wave = Some(dispatched);
                             }
@@ -1986,8 +2011,9 @@ impl<'a> NemoChonkExecution<'a> {
                                     * cfg.moe.num_shared_experts)
                                     / ranks.len();
                                 let latent_sum = carve_ffn_stage(ws0, cfg, shared_w, rows)?[3];
-                                r0.stream.device.run(|| unsafe {
-                                    experts.land_spark(landed, latent_sum, r0.stream.raw)
+                                r0.stream.device.run(|| {
+                                    // SAFETY: `device.run` selects rank 0; `latent_sum` is a live disjoint BF16 buffer ordered on `r0.stream`.
+                                    unsafe { experts.land_spark(landed, latent_sum, r0.stream.raw) }
                                 })?;
                             }
                         }
@@ -2192,6 +2218,7 @@ impl<'a> NemoChonkExecution<'a> {
                 //    so random accepted-token sums `1..=decode_rows` never trigger steady-state captures.
                 if w_idx == 0 && self.mtp.is_some() {
                     for rows in (slots + 1)..=capacity {
+                        // SAFETY: startup warm captures only persistent rank storage on each rank's local lane stream.
                         unsafe {
                             self.graphs
                                 .as_mut()
@@ -2499,9 +2526,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let lib = self.library;
         for rank in &self.ranks {
             let stream = rank.stream.raw;
-            rank.stream
-                .device
-                .run(|| unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) })?;
+            rank.stream.device.run(|| {
+                // SAFETY: `device.run` selects `rank`; `decode_ws.page_table` was reserved on `rank.stream` and `bytes` fits within capacity.
+                unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) }
+            })?;
         }
         Ok(offsets)
     }
@@ -3942,15 +3970,18 @@ pub(super) mod tests {
                     "unexpected reuse error: {reuse_idle:#}"
                 );
                 let reuse_used = dev1
-                    .run(|| unsafe {
-                        draft_staging.upload(
-                            &library,
-                            0,
-                            "seqlens",
-                            ws1.plane("seqlens")?,
-                            &1i32.to_le_bytes(),
-                            stream1.raw,
-                        )
+                    .run(|| {
+                        // SAFETY: fixture device 1, `ws1`, `draft_staging`, and `stream1` are live; call asserts Dirty state rejects reuse.
+                        unsafe {
+                            draft_staging.upload(
+                                &library,
+                                0,
+                                "seqlens",
+                                ws1.plane("seqlens")?,
+                                &1i32.to_le_bytes(),
+                                stream1.raw,
+                            )
+                        }
                     })
                     .unwrap_err();
                 assert!(
@@ -3958,15 +3989,18 @@ pub(super) mod tests {
                     "dirty staging must refuse step-0 reuse: {reuse_used:#}"
                 );
                 let reuse_untouched = dev1
-                    .run(|| unsafe {
-                        draft_staging.upload(
-                            &library,
-                            2,
-                            "seqlens",
-                            ws1.plane("seqlens")?,
-                            &2i32.to_le_bytes(),
-                            stream1.raw,
-                        )
+                    .run(|| {
+                        // SAFETY: fixture device 1, `ws1`, `draft_staging`, and `stream1` are live; call asserts Dirty state rejects reuse.
+                        unsafe {
+                            draft_staging.upload(
+                                &library,
+                                2,
+                                "seqlens",
+                                ws1.plane("seqlens")?,
+                                &2i32.to_le_bytes(),
+                                stream1.raw,
+                            )
+                        }
                     })
                     .unwrap_err();
                 assert!(
@@ -4063,26 +4097,32 @@ pub(super) mod tests {
                     |step, _off, rows, _inputs, prev_rows, _gather_index| {
                         if step == 0 {
                             let tables = MtpTables::build(rows, 16, context / PAGE)?;
-                            dev1.run(|| unsafe {
-                                draft_staging.upload(
-                                    &library,
-                                    step,
-                                    "seqlens",
-                                    ws1.plane("seqlens")?,
-                                    &tables.seqlens[0].to_le_bytes(),
-                                    stream1.raw,
-                                )
+                            dev1.run(|| {
+                                // SAFETY: fixture device 1, `ws1`, `draft_staging`, and `stream1` are live for this test round.
+                                unsafe {
+                                    draft_staging.upload(
+                                        &library,
+                                        step,
+                                        "seqlens",
+                                        ws1.plane("seqlens")?,
+                                        &tables.seqlens[0].to_le_bytes(),
+                                        stream1.raw,
+                                    )
+                                }
                             })?;
                             assert!(prev_rows.is_none());
-                            dev0.run(|| unsafe {
-                                draft_staging.upload(
-                                    &library,
-                                    step,
-                                    "tokens",
-                                    ws0.plane("tokens")?,
-                                    &tables.tokens[0].to_le_bytes(),
-                                    stream0.raw,
-                                )
+                            dev0.run(|| {
+                                // SAFETY: fixture device 0, `ws0`, `draft_staging`, and `stream0` are live for this test round.
+                                unsafe {
+                                    draft_staging.upload(
+                                        &library,
+                                        step,
+                                        "tokens",
+                                        ws0.plane("tokens")?,
+                                        &tables.tokens[0].to_le_bytes(),
+                                        stream0.raw,
+                                    )
+                                }
                             })?;
                             // Queue an unmatched peer wait on head rank 1 (simulating step-0 rank 0
                             // failing before publishing `ffn_slot`); draining head before
@@ -4192,25 +4232,31 @@ pub(super) mod tests {
                 |step, _off, rows, _, _, _| {
                     if step == 0 {
                         let tables = MtpTables::build(rows, 16, context / PAGE)?;
-                        dev1.run(|| unsafe {
-                            draft_staging.upload(
-                                &library,
-                                step,
-                                "seqlens",
-                                ws1.plane("seqlens")?,
-                                &tables.seqlens[0].to_le_bytes(),
-                                stream1.raw,
-                            )
+                        dev1.run(|| {
+                            // SAFETY: fixture device 1, `ws1`, `draft_staging`, and `stream1` are live for this test round.
+                            unsafe {
+                                draft_staging.upload(
+                                    &library,
+                                    step,
+                                    "seqlens",
+                                    ws1.plane("seqlens")?,
+                                    &tables.seqlens[0].to_le_bytes(),
+                                    stream1.raw,
+                                )
+                            }
                         })?;
-                        dev0.run(|| unsafe {
-                            draft_staging.upload(
-                                &library,
-                                step,
-                                "tokens",
-                                ws0.plane("tokens")?,
-                                &tables.tokens[0].to_le_bytes(),
-                                stream0.raw,
-                            )
+                        dev0.run(|| {
+                            // SAFETY: fixture device 0, `ws0`, `draft_staging`, and `stream0` are live for this test round.
+                            unsafe {
+                                draft_staging.upload(
+                                    &library,
+                                    step,
+                                    "tokens",
+                                    ws0.plane("tokens")?,
+                                    &tables.tokens[0].to_le_bytes(),
+                                    stream0.raw,
+                                )
+                            }
                         })?;
                         Ok(())
                     } else {
@@ -4270,15 +4316,18 @@ pub(super) mod tests {
             draft_staging.finish_terminal(true);
             assert_eq!(draft_staging.state(), DraftStagingState::Retained);
             assert!(dev1
-                .run(|| unsafe {
-                    draft_staging.upload(
-                        &library,
-                        1,
-                        "seqlens",
-                        ws1.plane("seqlens")?,
-                        &1i32.to_le_bytes(),
-                        stream1.raw,
-                    )
+                .run(|| {
+                    // SAFETY: fixture device 1, `ws1`, `draft_staging`, and `stream1` are live; call asserts Retained state rejects reuse.
+                    unsafe {
+                        draft_staging.upload(
+                            &library,
+                            1,
+                            "seqlens",
+                            ws1.plane("seqlens")?,
+                            &1i32.to_le_bytes(),
+                            stream1.raw,
+                        )
+                    }
                 })
                 .is_err());
 
@@ -4320,6 +4369,7 @@ pub(super) mod tests {
                 |step, _off, rows, _, _, _| {
                     if step == 0 {
                         let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                        // SAFETY: fixture device 0, `ws0`, `draft_staging`, and `stream0` are live for this test round.
                         unsafe {
                             draft_staging.upload(
                                 &library,
