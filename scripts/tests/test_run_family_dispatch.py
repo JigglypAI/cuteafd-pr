@@ -2684,7 +2684,10 @@ def test_coordinator_launch_matching_ignores_serve_in_worker_paths(path, command
 def capture_real_eight_rank_launch(snapshot: Path, deployment_path: Path, temporary: Path) -> dict:
     """Rust contract supplies actual headers/deployment; only hardware is stubbed."""
     deployment = json.loads(deployment_path.read_text())
-    config = json.loads((snapshot / "config.json").read_text())
+    cfg_path = snapshot / "config.json"
+    if not cfg_path.is_file():
+        cfg_path = snapshot / "params.json"
+    config = json.loads(cfg_path.read_text())
     family = deployment["family"]
     # Never probe a live server's default port on the shared gate host (#1048).
     with socket.socket() as listener:

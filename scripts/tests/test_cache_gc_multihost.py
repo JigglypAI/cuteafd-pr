@@ -12632,7 +12632,7 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
         assert str(agent.real(host_roots[h_rep['host']])) in cands, h_rep
 
 
-def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(cluster):
+def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(cluster, monkeypatch):
     """Item #979 Fix 3: Safe, age-gated (>=48h) unused Docker image & build-cache GC:
     - Enforces --plan-in for --apply --class docker;
     - Enforces >=48h minimum age floor even when --older-than-hours 3 is requested;
@@ -12779,53 +12779,57 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     )
 
     plan_dk = cluster['tmp'] / 'plan_979_docker.json'
-    # Pass --older-than-hours 3 to prove the 48h Docker floor STILL protects img_young (30h)!
-    ec_p, rep_p = mh.run_multihost_gc(
-        cache_root=root, config_path=cluster['config'], hosts_spec='local',
-        cleanup_class='docker', older_than_hours=3.0, allow_busy=True,
-        apply=False, plan_out=plan_dk, now_utc=FIXED_NOW,
-        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
-    )
-    assert ec_p == 0, rep_p
-    ph = rep_p['hosts'][0]
-    cand_img_ids = {c['id'] for c in ph['candidates'] if c['kind'] == 'docker_image'}
-    expected_planned = {
-        img_ergo_old['Id'], img_rc['Id'],
-        img_old_rel['Id'], img_old_tc['Id'], img_prev_dev['Id'], img_retag_race['Id'],
-    }
-    assert cand_img_ids == expected_planned, cand_img_ids
-    bc_cands = [c for c in ph['candidates'] if c['kind'] == 'docker_build_cache']
-    assert len(bc_cands) == 1 and bc_cands[0]['meta']['until_hours'] == 48
-    assert bc_cands[0]['bytes'] == 2_500_000_000
+    # Isolate fake-docker plan/apply from concurrent host `docker build` processes;
+    # Subcase B explicitly tests `_active_docker_build_pids`.
+    with monkeypatch.context() as mp:
+        mp.setattr(agent, '_active_docker_build_pids', lambda *a, **kw: [])
+        # Pass --older-than-hours 3 to prove the 48h Docker floor STILL protects img_young (30h)!
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='docker', older_than_hours=3.0, allow_busy=True,
+            apply=False, plan_out=plan_dk, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
+        assert ec_p == 0, rep_p
+        ph = rep_p['hosts'][0]
+        cand_img_ids = {c['id'] for c in ph['candidates'] if c['kind'] == 'docker_image'}
+        expected_planned = {
+            img_ergo_old['Id'], img_rc['Id'],
+            img_old_rel['Id'], img_old_tc['Id'], img_prev_dev['Id'], img_retag_race['Id'],
+        }
+        assert cand_img_ids == expected_planned, cand_img_ids
+        bc_cands = [c for c in ph['candidates'] if c['kind'] == 'docker_build_cache']
+        assert len(bc_cands) == 1 and bc_cands[0]['meta']['until_hours'] == 48
+        assert bc_cands[0]['bytes'] == 2_500_000_000
 
-    kept_by_id = {k.get('id'): k['reason_keys'] for k in ph['kept'] if k.get('kind') == 'docker_image'}
-    assert 'parent_of_kept_image' in kept_by_id[img_parent['Id']]
-    assert 'used_by_container' in kept_by_id[img_running['Id']]
-    assert 'used_by_container' in kept_by_id[img_kept_exited['Id']]
-    assert 'protected_latest_tag' in kept_by_id[img_latest['Id']]
-    assert 'protected_current_release_tag' in kept_by_id[img_cur_rel['Id']]
-    assert 'protected_current_dev_toolchain' in kept_by_id[img_cur_tc['Id']]
-    assert 'protected_base_image' in kept_by_id[img_nvcr['Id']]
-    assert 'protected_base_image_digest' in kept_by_id[img_base_dig['Id']]
-    assert 'protected_base_image' in kept_by_id[img_sudo['Id']]
-    assert 'protected_dev_image_tag' in kept_by_id[img_si['Id']]
-    assert 'unmanaged_non_cuteafd_image' in kept_by_id[img_nginx['Id']]
-    assert 'referenced_by_active_ref' in kept_by_id[img_job_ref['Id']]
-    assert 'evidence_pin' in kept_by_id[img_pinned['Id']]
-    assert 'within_docker_grace_window' in kept_by_id[img_young['Id']]
-    assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling['Id']]
-    assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling_none['Id']]
+        kept_by_id = {k.get('id'): k['reason_keys'] for k in ph['kept'] if k.get('kind') == 'docker_image'}
+        assert 'parent_of_kept_image' in kept_by_id[img_parent['Id']]
+        assert 'used_by_container' in kept_by_id[img_running['Id']]
+        assert 'used_by_container' in kept_by_id[img_kept_exited['Id']]
+        assert 'protected_latest_tag' in kept_by_id[img_latest['Id']]
+        assert 'protected_current_release_tag' in kept_by_id[img_cur_rel['Id']]
+        assert 'protected_current_dev_toolchain' in kept_by_id[img_cur_tc['Id']]
+        assert 'protected_base_image' in kept_by_id[img_nvcr['Id']]
+        assert 'protected_base_image_digest' in kept_by_id[img_base_dig['Id']]
+        assert 'protected_base_image' in kept_by_id[img_sudo['Id']]
+        assert 'protected_dev_image_tag' in kept_by_id[img_si['Id']]
+        assert 'unmanaged_non_cuteafd_image' in kept_by_id[img_nginx['Id']]
+        assert 'referenced_by_active_ref' in kept_by_id[img_job_ref['Id']]
+        assert 'evidence_pin' in kept_by_id[img_pinned['Id']]
+        assert 'within_docker_grace_window' in kept_by_id[img_young['Id']]
+        assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling['Id']]
+        assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling_none['Id']]
 
-    # Apply reviewed plan -> 5 stale tagged images + build cache removed; retag_race KEPT by live
-    # re-inspect; dangling images NEVER passed to `docker image rm`!
-    ec_a, rep_a = mh.run_multihost_gc(
-        cache_root=root, config_path=cluster['config'], hosts_spec='local',
-        cleanup_class='docker', older_than_hours=3.0, allow_busy=True,
-        apply=True, actor='agy', plan_in=plan_dk, now_utc=FIXED_NOW,
-        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
-    )
+        # Apply reviewed plan -> 5 stale tagged images + build cache removed; retag_race KEPT by live
+        # re-inspect; dangling images NEVER passed to `docker image rm`!
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='docker', older_than_hours=3.0, allow_busy=True,
+            apply=True, actor='agy', plan_in=plan_dk, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        )
     assert ec_a == 0, rep_a
     st_after = json.loads(dk_state.read_text(encoding='utf-8'))
     assert set(st_after['removed_images']) == (expected_planned - {img_retag_race['Id']})
