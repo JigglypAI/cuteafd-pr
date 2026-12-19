@@ -1,6 +1,5 @@
 //! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
-//! MUL1 and FITQ K4 experts (#610), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619)
-//! and K2.5 (t2p5, width key 25, #631), each with the MTP module's routed experts in
+//! MUL1 and FITQ K4 experts, MCG and MUL1 K2, each with the MTP routed experts in
 //! source BF16 fused stacks (no engine path: DFlash2 speculates). The loader, catalog,
 //! plan and the QwenMoe recipe's EXL3 routed owners at CORE_VIEW=original on 1 and 2 RTX,
 //! the K8/K6 compact trellis core views' header inventory and plan acceptance, and
@@ -308,7 +307,7 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
 /// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
-/// sizes the FITQ A8 prefill exports (t4/q4k6, and SyAv t2/t3 since #629); MCG and MUL1 price
+/// sizes the FITQ A8 prefill exports (t4/q4k6); MCG and MUL1 price
 /// the A16 workspace whatever it says.
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
@@ -538,9 +537,7 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spark placement by format: the K4 packages (#614), FITQ SyAv K2/K3 (#726) and the FITQ Q
-/// pairs (#830) take Spark ranks at 1, 2 or 4, while MCG/MUL1 K2 and FITQ t2p5 remain refused by name until their Spark
-/// layouts exist (#630, #631).
+/// K4 packages take 1, 2 or 4 Spark ranks. MCG/MUL1 K2 have no Spark layouts.
 #[test]
 fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> anyhow::Result<()> {
     for quant in &QUANTS {
@@ -563,8 +560,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
 }
 
 /// EXL3_PREFILL follows the installed package's A8 prefill programs, not a width list
-/// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/q4k6 and SyAv t2/t3)
-/// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
+/// The FITQ package binds its A8 siblings when present. The same package without them
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
 #[test]
 fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()> {

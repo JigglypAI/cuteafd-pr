@@ -1,5 +1,5 @@
 //! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691, #726, #830): an MC quant's
-//! K4 and FITQ K2/K3 (SyAv or Q) routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
+//! K4 routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
 //! executor on the coordinators' onboarded prefix and, with Spark ranks at an even world
 //! (1, 2 or 4; no compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
 //!

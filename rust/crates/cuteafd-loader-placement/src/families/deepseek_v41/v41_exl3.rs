@@ -65,7 +65,7 @@ impl V41Exl3Projection {
         ]
     }
 
-    /// Bytes of one stored 16x16 trellis tile (80 for half-rate K=2.5 FITQ t2p5 / MUL1 K2.5,
+    /// Bytes of one stored 16x16 trellis tile (80 for half-rate K=2.5 FITQ q3k2p5 / MUL1 K2.5,
     /// `32 * bits` otherwise).
     pub fn tile_bytes(&self) -> usize {
         cuteafd_loader_io::formats::exl3_storage::tile_bytes(self.bits)
@@ -350,7 +350,7 @@ pub fn decoder_family(
     if bits.contains(&EXL3_K2P5) {
         if let Some(bad) = projections.values().find(|p| p.codebook != Exl3Codebook::Mul1) {
             anyhow::bail!(
-                "unsupported: EXL3 K2p5 routed expert {} uses {} codebook (requires MUL1 or FITQ)",
+                "unsupported: EXL3 K2p5 routed expert {} uses {} codebook (requires MUL1)",
                 bad.name,
                 bad.codebook.marker()
             );
@@ -624,7 +624,7 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
             cuteafd_loader_io::formats::exl3_storage::parse_storage_metadata(path, bytes, Some(derived))?
         };
         normalize_legacy_names(&mut manifest);
-        // The map names the FITQ Q codes the headers derive as t2 / t3 widths.
+        // Cross-check the compact storage names against their tile identities.
         cuteafd_loader_io::formats::exl3_storage::adopt_declared_codes(derived, &manifest)
             .with_context(|| format!("checking {file}"))?;
         let derived = &*derived;
@@ -1383,10 +1383,10 @@ mod tests {
         assert!(error.contains("256-wide input rotation") && error.contains("this model run 128 only"), "{error}");
     }
 
-    /// FITQ routed experts load their row scales and always resolve the (4,6)
+    /// FITQ routed experts load their row scales and always resolve the (4,1046)
     /// decoder pair, whatever the family's preferred MCG/MUL1 pair is.
     #[test]
-    fn fitq_routed_experts_resolve_k46_and_validate_row_scales() {
+    fn fitq_routed_experts_resolve_k4_q4k6_and_validate_row_scales() {
         let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
             "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
         for (bits, preferred) in [(4, &[3, 4][..]), (4, &[4, 5]), (4, &[])] {

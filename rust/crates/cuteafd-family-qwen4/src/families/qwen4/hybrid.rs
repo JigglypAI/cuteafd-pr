@@ -270,7 +270,7 @@ impl Opened {
         // Qwen4 MoE MC quants (#610) run the same shared EXL3 executor as Flash Next, over
         // the exl3-qwen4moe packages: BF16 token rows in (no FP8 wire), one static bind
         // capacity per rank, and a FITQ checkpoint's int8 prefill exports by default whenever its
-        // package ships them (t4/t6 and SyAv t2/t3 alike, `rtx_onboard::exl3_routed_prefill`).
+        // package ships them (t4/q4k6, `rtx_onboard::exl3_routed_prefill`).
         let moe = self.cfg.architecture == super::Qwen4Architecture::Moe;
         ensure!(!moe || catalog.exl3().is_some(), "Qwen4 MoE expert catalogs are MC EXL3 only");
         let geometry = if moe { cuteafd_core::ExpertGeometry::QWEN4_MOE } else { cuteafd_core::ExpertGeometry::QWEN4 };

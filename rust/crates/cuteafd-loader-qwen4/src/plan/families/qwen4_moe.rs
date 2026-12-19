@@ -1,7 +1,7 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, FITQ SyAv K2/K3 or K2.5, on the shared
+//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, on the shared
 //! EXL3 executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619, #631), or the
 //! original BF16 keep-list converted to block FP8 at load (fp8-compact, #613). Placement
 //! is the shared `QwenMoe` recipe. A layout without a hardware result serves and warns (`measured`).
@@ -154,7 +154,7 @@ impl Family for Qwen4Moe {
                 "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 or \
                     MC EXL3 storage".to_string(),
                 format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; MC quants \
-                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ), K2 (MCG or MUL1) or FITQ SyAv K2/K3 on the \
+                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ), or K2 (MCG or MUL1) on the \
                     exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
@@ -420,9 +420,7 @@ impl FamilyModel for Model {
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
             let package = mc_package(bits, codebook)?;
             return Some(ExpertContract {
-                // Spark ranks take the even worlds of the K4 and FITQ K2/K3 (SyAv or Q) exl3-qwen4moe
-                // packages (1, 2 or 4): no compact storage. MCG/MUL1 K2 and FITQ t2p5 have no
-                // Spark layouts yet (#630, #631).
+                // Spark ranks require an even H128 split of the K4 package.
                 spark_worlds: cuteafd_loader_placement::plan::experts_core::spark_worlds(&package, self.cfg.moe_intermediate),
                 package,
                 block: 128,

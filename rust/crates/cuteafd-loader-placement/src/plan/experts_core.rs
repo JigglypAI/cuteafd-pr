@@ -127,7 +127,7 @@ pub enum SparkRecipeRefusal {
     UnevenFitq { package: String, world: usize },
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
     UnevenWorld { package: String, world: usize },
-    #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 and FITQ t2p5 EXL3 experts have no Spark layouts yet (#630, #631); the packager builds their even-world SM121 exports, but every routed layer stays on the RTX coordinators (--spark-ranks 0). The K4 packages, FITQ SyAv K2/K3 and the FITQ Q pairs run on 1, 2 or 4 Sparks (#614, #726, #830)")]
+    #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 EXL3 experts have no Spark layouts yet (#630). Use RTX coordinators (--spark-ranks 0). K4 packages run on 1, 2 or 4 Sparks.")]
     Qwen4MoeK23Spark { package: String, world: usize },
 }
 
