@@ -9,8 +9,8 @@ use crate::families::deepseek_v41::{
 };
 use cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_requests;
 
-use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::MeasuredOccupancy;
-use cuteafd_loader_placement::placement::planner::Refusal;
+use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{BACKING_OWNER, MeasuredOccupancy};
+use cuteafd_loader_placement::placement::planner::{Budget, Facts, Location, PhaseBudget, Refusal, evaluate};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
@@ -74,8 +74,10 @@ pub(super) fn additional(live: Granularity, planned: u64, pending: &[u64]) -> Re
         .and_then(|n| n.checked_add(rounded - small)).context("V4.1 request backing")
 }
 
-/// Only the peer has an isolated measurement interval. The coordinator opens
-/// three snapshot streams in the cache constructor, with independent backing.
+/// Requires exclusive use of GPU1 during cache construction. CUDA free memory
+/// reflects allocations by every context, while the ledger covers this process.
+/// GPU0 keeps its forecast because the constructor also opens three snapshot
+/// streams there, so its occupancy delta includes unrelated stream backing.
 pub(in super::super) struct PeerCacheSample {
     used: u64,
     direct: u64,
@@ -117,9 +119,8 @@ impl PeerCacheSample {
     pub(in super::super) fn apply(&self, after: Self, pool: &mut super::Admitted, slots: usize, replicated: bool)
         -> Result<()> {
         use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{
-            BACKING_OWNER, pre_pool_tails, whole_gpu_reserve,
+            pre_pool_tails, whole_gpu_reserve,
         };
-        use cuteafd_loader_placement::placement::planner::{evaluate, Location};
         if whole_gpu_reserve() { return Ok(()); }
         let pending = &requests(2, slots, pool.pages[0], replicated, pool.spark_host_cache_active())?[1];
         let plan = &mut pool.solved;
@@ -130,22 +131,69 @@ impl PeerCacheSample {
         tracing::info!(gpu = 1, raw_bytes = after.direct - self.direct, physical_bytes = after.used - self.used,
             forecast, measured, "V4.1 peer KV allocation backing");
         if forecast == measured { return Ok(()); }
-        let location = Location::coordinator(1);
-        let owner = plan.facts.allocations.iter_mut().find(|a| a.location == location && a.group == BACKING_OWNER)
-            .context("missing peer allocation backing")?;
-        ensure!(owner.bytes == forecast, "V4.1 peer backing changed since pool adoption");
-        owner.bytes = measured;
-        owner.shape = vec![measured];
-        plan.phases = evaluate(&plan.facts, &plan.budgets)?;
-        pool.placement.items[1] = plan.items(location)?;
+        plan.phases = reprice_peer(&mut plan.facts, &plan.budgets, forecast, measured)?;
+        pool.placement.items[1] = plan.items(Location::coordinator(1))?;
         cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
         Ok(())
     }
 }
 
+fn reprice_peer(facts: &mut Facts, budgets: &[Budget], forecast: u64, measured: u64)
+    -> Result<Vec<PhaseBudget>> {
+    let owner = facts.allocations.iter_mut()
+        .find(|a| a.location == Location::coordinator(1) && a.group == BACKING_OWNER)
+        .context("missing peer allocation backing")?;
+    ensure!(owner.bytes == forecast, "V4.1 peer backing changed since pool adoption");
+    owner.bytes = measured;
+    owner.shape = vec![measured];
+    let phases = evaluate(facts, budgets);
+    if measured > forecast {
+        return phases.with_context(|| format!(
+            "V4.1 GPU1 measured KV backing ({measured} bytes) exceeded the admitted forecast \
+             ({forecast} bytes) by {} bytes after allocation. Check exclusive GPU1 use and the KV pool size",
+            measured - forecast));
+    }
+    Ok(phases?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_backing_overrun_preserves_capacity_refusal() -> Result<()> {
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader_placement::placement::planner::{Allocation, Baseline, Lifetime, Phase, PhaseOrder};
+        let peer = Location::coordinator(1);
+        let forecast = 4_066_052;
+        let measured = forecast + SM120_ALLOCATION_GRANULARITY_BYTES;
+        let mut facts = Facts {
+            phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            allocations: vec![Allocation::buffer("v41.measured.1.0", peer, forecast,
+                Lifetime { first: Phase::Ready, last: Phase::Growth }, Category::Runtime, BACKING_OWNER)],
+            resident_weights: vec![], deferred: vec![], sequential: vec![], reservations: vec![],
+            allowances: vec![], driver_page_tables: vec![], allocation_granularity: vec![],
+        };
+        let mut budgets = [Budget {
+            id: "GPU1".into(), locations: vec![peer], physical_bytes: measured, logical_bytes: forecast,
+            baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false }, headroom: 0,
+        }];
+        evaluate(&facts, &budgets)?;
+        let error = reprice_peer(&mut facts.clone(), &budgets, forecast, measured).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("GPU1 measured KV backing (6163204 bytes)"));
+        assert!(message.contains("exceeded the admitted forecast (4066052 bytes) by 2097152 bytes"));
+        assert!(matches!(error.downcast_ref::<Refusal>(),
+            Some(Refusal::Capacity { phase: Phase::Ready, required, available, .. })
+                if *required == measured && *available == forecast));
+
+        // A larger measurement still fits when there is room in the admitted budget.
+        budgets[0].logical_bytes = measured;
+        reprice_peer(&mut facts, &budgets, forecast, measured)?;
+        assert_eq!(facts.allocations[0].bytes, measured);
+        assert_eq!(facts.allocations[0].shape, [measured]);
+        Ok(())
+    }
 
     #[test]
     fn exl3_27449_peer_reuses_live_backing_only_for_pooled_requests() -> Result<()> {
