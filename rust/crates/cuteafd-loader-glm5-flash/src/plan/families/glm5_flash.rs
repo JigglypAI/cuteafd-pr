@@ -136,7 +136,7 @@ impl Family for GlmFlash {
                 cfg.layers,
                 ranks,
                 index,
-                options.glmf_kda_state.bytes(),
+                options.kda_state.bytes(),
                 glmf_program_rows,
                 attention,
                 0,
@@ -567,7 +567,7 @@ impl FamilyModel for GlmFlashModel {
         let cfg = self.cache_cfg.clone().with_kv_cache(options.mla_kv).map_err(|_| CacheGeometryError::Unsupported {
             family: "glm5_flash", what: "an MLA RoPE storage choice for NoPE records" })?;
         glm_flash_rank_cache_geometry_rows(&cfg, cfg.layers, options.coordinator_ranks,
-            options.glmf_index, options.kda_state_bytes, if options.decode_rows > 64 { 128 } else { 64 }).map(Some)
+            options.glmf_index, options.kda_state.bytes(), if options.decode_rows > 64 { 128 } else { 64 }).map(Some)
     }
 
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {

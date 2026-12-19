@@ -101,6 +101,37 @@ pub fn concurrency_matrix_case() -> (tempfile::TempDir, PlanOptions) {
 }
 
 #[test]
+fn kda_storage_stays_typed_through_cache_geometry_and_placement() {
+    use cuteafd_loader_placement::{family_options::KdaStateStorage, serving_capacity::CacheOptions};
+    let dir = tiny_snapshot(false);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let model = crate::FAMILIES.iter().find(|family| family.detect(input.checkpoint()))
+        .unwrap().open(input.checkpoint()).unwrap();
+    let mut options = cluster(1, 2);
+    let geometry = |kda_state| model.cache_geometry(CacheOptions {
+        coordinator_ranks: 1, kda_state, ..Default::default()
+    });
+    for (state, width) in [(KdaStateStorage::F32, 4), (KdaStateStorage::Bf16, 2)] {
+        let layout = options.layout.as_mut().unwrap();
+        layout.concurrency = 16;
+        layout.kda_state = state;
+        let report = input.plan(&options).unwrap();
+        let memory = report.memory_layout.unwrap();
+        let bytes = |group| memory.devices[0].items.iter().find(|i| i.group == group).unwrap().bytes;
+        let recurrent = bytes("KDA recurrent state (CONCURRENCY slots)");
+        assert_eq!(recurrent, 16 * 6 * 4 * 128 * 128 * width);
+        let slot = geometry(state).unwrap().unwrap().ranks[0].active_state_per_sequence_bytes;
+        assert_eq!(slot * 16, recurrent + bytes("KDA short-conv state (CONCURRENCY slots)"));
+    }
+    let tile = KdaStateStorage::Bf16Tile;
+    assert_eq!(tile.bytes(), KdaStateStorage::Bf16.bytes());
+    let reason = "Ling KDA state must be f32 or bf16";
+    assert!(geometry(tile).unwrap_err().to_string().contains(reason));
+    options.layout.as_mut().unwrap().kda_state = tile;
+    assert!(refused_naming(&input.plan(&options).unwrap(), reason));
+}
+
+#[test]
 fn tiny_checkpoint_detects_opens_and_reports_every_missing_kernel() {
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
@@ -1062,8 +1093,22 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
     for gpus in [1usize, 2] {
         let s = settings(&cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::I4m);
         let plan = solve(gpus, 2, &s, 110 * GIB).unwrap();
-        let draft = cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges::new(1, 16, 64, s.prefill.rows).unwrap();
-        for (name, bytes) in draft.owners().unwrap() {
+        // Ling sizing currently stages one launch unit, independently of
+        // wave count. The target splits two MLA layers, the drafter owns one.
+        let expected = |layers| [
+            (cuteafd_core::KV_BMS_STAGING_OWNER, 16 * layers * 64 * 512 * 2),
+            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (16 + 1024 / 64) * 16),
+            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 1024 * 512 * 2),
+            (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + 1024) * 4),
+        ];
+        for gpu in 0..gpus {
+            for (name, bytes) in expected(2 / gpus as u64) {
+                let id = format!("ling3.r{gpu}.bms.{name}");
+                assert_eq!(owner(&plan, &id), bytes, "{id}");
+            }
+        }
+        assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.contains(".bms.")).count(), (gpus + 1) * 4);
+        for (name, bytes) in expected(1) {
             let id = format!("ling3.mtp.bms.{name}");
             let allocation = plan.facts.allocations.iter().find(|a| a.id == id)
                 .unwrap_or_else(|| panic!("{id} not charged"));
@@ -1351,7 +1396,7 @@ fn tp2_stream_slabs_charge_peer_abort_stream_on_both_coordinator_gpus() {
 #[test]
 fn cache_geometry_matches_record_and_replay_admission() {
     use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
-    use cuteafd_loader_placement::family_options::GlmfKdaState;
+    use cuteafd_loader_placement::family_options::KdaStateStorage;
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     for ranks in [1, 2] {
@@ -1365,7 +1410,7 @@ fn cache_geometry_matches_record_and_replay_admission() {
             layout.native_mtp_layers = 1;
             layout.concurrency = 32;
             layout.mla_kv = record;
-            layout.glmf_kda_state = GlmfKdaState::Bf16;
+            layout.kda_state = KdaStateStorage::Bf16;
             let report = input.plan(&options).unwrap();
             let cache = report.cache_requirements.unwrap();
             assert_eq!(report.sizing_admitted, supported, "{record} {rows}: {:?}", report.hints);

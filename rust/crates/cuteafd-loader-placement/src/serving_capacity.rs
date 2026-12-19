@@ -157,8 +157,8 @@ pub struct CacheOptions {
     pub prefill_span_rows: u64,
     /// GLM 5.3 Flash's DSA index cache.
     pub glmf_index: GlmfIndexCache,
-    /// Bytes of one GLM Flash KDA recurrent-state element: 4 (FP32) or 2 (`--kda-state bf16`).
-    pub kda_state_bytes: u64,
+    /// Retain the rounding mode until the family validates its KDA kernels.
+    pub kda_state: crate::family_options::KdaStateStorage,
     /// Per-lane verify/decode rows (`DECODE_ROWS` / `--decode-rows`, default 64).
     pub decode_rows: u64,
 }
@@ -184,7 +184,7 @@ impl Default for CacheOptions {
             prefill_rows: 4096,
             prefill_span_rows: 0,
             glmf_index: GlmfIndexCache::Keys,
-            kda_state_bytes: 4,
+            kda_state: Default::default(),
             decode_rows: 64,
         }
     }

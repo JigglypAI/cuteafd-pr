@@ -59,7 +59,7 @@ use cuteafd_ffi::{
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
-use std::{ffi::c_void, rc::Rc};
+use std::rc::Rc;
 
 /// Chained drafts per round: the family's native NextN block (`plan` `decode_rows`).
 pub const DRAFTS: usize = 3;
@@ -255,7 +255,6 @@ fn layout_identity(cfg: &Ling3Config, record: MlaKvLayout, pool_pages: usize) ->
 /// What one NextN call borrows from the target on the one coordinator GPU.
 pub struct Target<'r, 'a> {
     pub library: &'a NativeLibrary,
-    pub stream: *mut c_void,
     pub embedding: &'r TokenEmbedding<'a>,
     pub head: &'r VocabularyHead<'a>,
     pub head_weight: Buffer,

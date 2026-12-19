@@ -207,10 +207,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             representation.output_shard = false;
         }
         representation.head = representation.head.resolve(exlr8.is_some() || core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"), ranks);
-        let state = options.glmf_kda_state;
-        anyhow::ensure!(!native_mask.kda || state == cuteafd_loader_placement::family_options::GlmfKdaState::F32,
+        let state = options.kda_state;
+        anyhow::ensure!(!native_mask.kda || state == cuteafd_loader_placement::family_options::KdaStateStorage::F32,
             "native Flash requires F32 KDA state programs");
-        anyhow::ensure!(state == cuteafd_loader_placement::family_options::GlmfKdaState::F32 || ranks == 1,
+        anyhow::ensure!(state == cuteafd_loader_placement::family_options::KdaStateStorage::F32 || ranks == 1,
             "BF16 KDA state needs one GPU; head-split BF16 state is not yet qualified");
         notes.push(format!("KDA projections: {}, state: {state:?}; shared target/draft head: {}",
             if exlr8.is_some() { "native EXLR8" } else if native_mask.kda { "selected trellis core" } else if representation.kda_fp8 { "FP8" } else { "BF16" },
@@ -801,7 +801,7 @@ mod tests {
                 let planned = glmf_step_workspace(&selected, &checkpoint, &ExpertPlacement::Local, 1,
                     4096, 1 << 20, 64, 0, true, true,
                     resident::GlmfRepresentation { kda_fp8: false, head: resident::GlmfHeadFormat::Bf16, output_shard: false }, false, true, false,
-                    cuteafd_loader_placement::family_options::GlmfKdaState::F32, Some(native)).unwrap();
+                    cuteafd_loader_placement::family_options::KdaStateStorage::F32, Some(native)).unwrap();
                 // Runtime narrows individual specs, independently of the planner's manifest adapter.
                 let lookup = |name: &str| {
                     let entry = raw["programs"].as_array()?.iter().find(|p| p["name"] == name)?;
@@ -834,7 +834,7 @@ const GLM_FLASH_ENCODER_SCRATCH_BYTES: u64 = 791_907_584;
 fn glmf_step_workspace(manifest: &serde_json::Value, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, placement: &ExpertPlacement,
     lanes: u64, rows: u64, context: u64, decode_rows: u64, shared_records: u64, index_compact: bool, split: bool,
     repr: cuteafd_loader_placement::family_options::GlmfRepresentation, expanded: bool, rtx_experts: bool, fp32_partials: bool,
-    kda_state: cuteafd_loader_placement::family_options::GlmfKdaState,
+    kda_state: cuteafd_loader_placement::family_options::KdaStateStorage,
     native: Option<crate::serving_capacity::GlmfCoreScratch>) -> Option<Vec<crate::placement::families::glm5_flash::GlmfBufferDemand>> {
     use crate::{serving_capacity::glmf_manifest_scratch, serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_table_pages, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
     let cfg = crate::families::glm5_flash::GlmNextConfig::from_hf(&checkpoint.config).ok()?;

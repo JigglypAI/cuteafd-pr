@@ -102,7 +102,6 @@ pub struct MlaKernels<'a> {
 
 /// Every program one phase of one rank launches, bound once by name.
 pub struct Kernels<'a> {
-    pub capacity: usize,
     pub decode: bool,
     /// `*_live` twins: launches take the rung as `rows` and a trailing `live_rows_ptr`.
     pub live: bool,
@@ -200,7 +199,6 @@ impl<'a> Kernels<'a> {
         }).transpose()?;
         let library = programs.library();
         Ok(Self {
-            capacity,
             decode,
             live,
             ranks,

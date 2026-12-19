@@ -90,7 +90,7 @@ pub struct LayoutOptions {
     /// Loaded projection/head formats; defaults match the launcher.
     pub glmf_representation: cuteafd_loader_placement::family_options::GlmfRepresentation,
     /// Recurrent state precision, including active slots, prefix marks and program scratch.
-    pub glmf_kda_state: cuteafd_loader_placement::family_options::GlmfKdaState,
+    pub kda_state: cuteafd_loader_placement::family_options::KdaStateStorage,
     /// Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`): where it runs, the plan charges the A8 programs.
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// Expanded KDA head-split prefill; the launcher enables it.
@@ -417,7 +417,7 @@ impl Default for LayoutOptions {
             exlr8_prefill_pin: None,
             decode_rows: super::decode_rows::DEFAULT_DECODE_ROWS,
             glmf_representation: Default::default(),
-            glmf_kda_state: Default::default(),
+            kda_state: Default::default(),
             fitq_prefill: Default::default(),
             glmf_prefill_expanded: true,
             glmf_index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys,
@@ -1786,7 +1786,7 @@ pub fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, 
         hy4_flash_kv: options.hy4_flash_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv, ergo_kv: options.ergo_kv,
         prefill_rows: report.prefill_unit_rows.unwrap_or(admitted_rows.unwrap_or(shape.prefill_rows)),
         prefill_span_rows: admitted_rows.unwrap_or(0),
-        glmf_index: options.glmf_index, kda_state_bytes: options.glmf_kda_state.bytes(),
+        glmf_index: options.glmf_index, kda_state: options.kda_state,
         decode_rows: u64::from(options.decode_rows), ..Default::default() };
     // Qwen's dual-owner layout partitions whole layers. Its host snapshot
     // concatenates those owners, so its aggregate is the single-owner geometry.

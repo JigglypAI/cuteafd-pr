@@ -44,10 +44,10 @@ pub fn carve(step: &RankStep<'_>, phase: Phase, rows: usize) -> Result<(Vec<(&'s
 /// One phase's step workspace on one rank.
 pub struct Workspace<'a> {
     pub owner: &'static str,
-    pub phase: Phase,
     /// Row capacity of every activation plane.
     pub rows: usize,
-    allocation: Allocation<'a>,
+    // Keep the carved plane views backed for the workspace lifetime.
+    _allocation: Allocation<'a>,
     planes: BTreeMap<&'static str, Buffer>,
 }
 
@@ -65,7 +65,7 @@ impl<'a> Workspace<'a> {
         let allocation = Allocation::new(device, bytes, Tag::workspace(owner))?;
         let planes = carved.into_iter().map(|(plane, offset, bytes)|
             Ok((plane, crate::shared::prefix::view(allocation.buffer, offset, bytes)?))).collect::<Result<_>>()?;
-        Ok(Self { owner, phase, rows, allocation, planes })
+        Ok(Self { owner, rows, _allocation: allocation, planes })
     }
 
     /// The NextN step owner (`ling3.mtp.scratch`, one allocation): the whole-head decode planes
@@ -85,11 +85,11 @@ impl<'a> Workspace<'a> {
         let allocation = Allocation::new(device, total, Tag::workspace(owner))?;
         let planes = carved.into_iter().map(|(plane, offset, bytes)|
             Ok((plane, crate::shared::prefix::view(allocation.buffer, offset, bytes)?))).collect::<Result<_>>()?;
-        Ok(Self { owner, phase: Phase::Decode, rows, allocation, planes })
+        Ok(Self { owner, rows, _allocation: allocation, planes })
     }
 
     #[cfg(test)]
-    pub fn bytes(&self) -> usize { self.allocation.buffer.bytes }
+    pub fn bytes(&self) -> usize { self._allocation.buffer.bytes }
 
     pub fn plane(&self, plane: &'static str) -> Result<Buffer> {
         Ok(*self.planes.get(plane).ok_or(WorkspaceError::Plane { owner: self.owner, plane })?)

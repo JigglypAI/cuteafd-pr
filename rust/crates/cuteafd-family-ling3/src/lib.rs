@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub use cuteafd_daemon_shared::shared;
 
 #[cfg(not(test))]

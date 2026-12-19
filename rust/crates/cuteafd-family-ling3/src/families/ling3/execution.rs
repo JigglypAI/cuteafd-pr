@@ -1074,7 +1074,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 /// What a NextN call borrows from the one coordinator rank.
 fn target<'r, 'a>(core: &'r Core<'a>, graphs: Option<&'r JoinedGraphs<'a>>) -> Result<mtp::Target<'r, 'a>> {
     let rank = &core.ranks[0];
-    Ok(mtp::Target { library: core.library, stream: rank.stream.raw,
+    Ok(mtp::Target { library: core.library,
         embedding: rank.weights.embedding.as_ref().context("Ling rank 0 holds the embedding")?, head: &core.head,
         head_weight: rank.weights.head()?, logits: core.logits.buffer, vocab: core.cfg.vocab,
         verify: rank.decode_ws.plane("x")?, graphs })

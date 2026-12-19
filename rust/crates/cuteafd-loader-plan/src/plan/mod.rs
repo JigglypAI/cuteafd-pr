@@ -1682,7 +1682,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         cache_options.decode_rows = u64::from(report.decode_rows);
         if let Some(layout) = &options.layout {
             cache_options.mla_kv = layout.mla_kv;
-            cache_options.kda_state_bytes = layout.glmf_kda_state.bytes();
+            cache_options.kda_state = layout.kda_state;
         }
     }
     match crate::serving_capacity::cache_requirements_with(model, &checkpoint.config, cache_options) {

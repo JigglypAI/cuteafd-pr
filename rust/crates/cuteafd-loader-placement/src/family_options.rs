@@ -1021,10 +1021,10 @@ impl ErnieKvFormats {
 pub const INKLING_DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::I8;
 pub const INKLING_DEFAULT_SWA_KV: GqaRowServingLayout = GqaRowServingLayout::I8;
 
-/// The storage of GLM 5.3 Flash's KDA recurrent state (`--kda-state`). Every KDA program computes
-/// in FP32; a BF16 state has programs of its own.
+/// Recurrent KDA state in GLM Flash and Ling plans. GLM Flash alone has a
+/// tile-rounded BF16 program. Retain that distinction until family validation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GlmfKdaState {
+pub enum KdaStateStorage {
     #[default]
     F32,
     /// BF16, rounded where each chunked-prefill window stores it.
@@ -1033,7 +1033,7 @@ pub enum GlmfKdaState {
     Bf16Tile,
 }
 
-impl GlmfKdaState {
+impl KdaStateStorage {
     /// Bytes of one recurrent-state element: 4 (FP32) or 2 (BF16).
     pub fn bytes(self) -> u64 {
         if self == Self::F32 { 4 } else { 2 }

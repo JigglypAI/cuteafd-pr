@@ -128,7 +128,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 glmf_representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation {
                     kda_fp8: args.kda_fp8 != crate::families::glm5_flash::fp8::KdaFp8::Off,
                     head: args.head_format, ..Default::default() },
-                glmf_kda_state: args.kda_state.into(),
+                kda_state: args.kda_state.into(),
                 fitq_prefill: args.fitq_prefill,
                 glmf_index: args.index_cache.unwrap_or(crate::families::glm5_flash::engine::IndexCache::Keys).into(),
                 glmf_pool_marks: args.prefix_marks == crate::families::glm5_flash::prefix::PrefixMarks::Pool,
@@ -7941,7 +7941,10 @@ mod tests {
                     ("packed", GlmfHeadFormat::Packed), ("fp8", GlmfHeadFormat::Fp8), ("bf16", GlmfHeadFormat::Bf16)] {
                     let args = parse(&["--kda-state", state, "--kda-fp8", kda, "--fp8-head", head]);
                     let layout = options(&args).unwrap().layout.unwrap();
-                    assert_eq!(layout.glmf_kda_state.bytes(), if state == "f32" { 4 } else { 2 });
+                    assert_eq!(layout.kda_state.bytes(), if state == "f32" { 4 } else { 2 });
+                    assert_eq!(layout.kda_state.program("m4096"), match state {
+                        "f32" => "kda_m4096", "bf16" => "kda_s16_m4096", _ => "kda_s16t_m4096",
+                    });
                     assert_eq!(layout.glmf_representation.kda_fp8, kda != "off");
                     assert_eq!(layout.glmf_representation.head, format);
                 }

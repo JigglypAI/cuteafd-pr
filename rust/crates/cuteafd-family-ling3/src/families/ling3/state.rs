@@ -250,8 +250,6 @@ impl PageLayout {
     pub fn owned_layers(&self) -> impl Iterator<Item = usize> + '_ {
         self.owned.iter().enumerate().filter_map(|(layer, owned)| owned.map(|_| layer))
     }
-    /// One layer's page (64 records, BMS headers included).
-    pub fn layer_page_bytes(&self) -> usize { self.page_bytes }
     /// This rank's bytes per pool page, over every owned layer.
     pub fn page_bytes(&self) -> usize { self.owned_layers().count() * self.page_bytes }
 

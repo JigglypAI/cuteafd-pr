@@ -4585,7 +4585,7 @@ fn glm5_flash_layout_charges_the_engine_step_workspaces_and_headroom() {
             rtx_bytes: vec![32 << 30], drafter_bytes: 256 << 20, context_tokens: 131_072,
             workspace_manifest: Some(manifest_path.to_path_buf()),
             glmf_representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation {
-                kda_fp8: fp8, ..Default::default() }, glmf_kda_state: state,
+                kda_fp8: fp8, ..Default::default() }, kda_state: state,
             ..Default::default() }), ..sparks(4) };
         plan(dir.path(), &options).unwrap().memory_layout.unwrap()
     };
@@ -4597,17 +4597,17 @@ fn glm5_flash_layout_charges_the_engine_step_workspaces_and_headroom() {
     }
     let s16_path = dir.path().join("S16.json");
     std::fs::write(&s16_path, s16.to_string()).unwrap();
-    use cuteafd_loader_placement::family_options::GlmfKdaState;
-    let f32 = planned(GlmfKdaState::F32, false, &s16_path);
-    let bf16 = planned(GlmfKdaState::Bf16, false, &s16_path);
-    let tile = planned(GlmfKdaState::Bf16Tile, false, &s16_path);
+    use cuteafd_loader_placement::family_options::KdaStateStorage;
+    let f32 = planned(KdaStateStorage::F32, false, &s16_path);
+    let bf16 = planned(KdaStateStorage::Bf16, false, &s16_path);
+    let tile = planned(KdaStateStorage::Bf16Tile, false, &s16_path);
     // State, not the grown KV pool: the pool absorbs whatever memory the
     // precision leaves, so it must not mask the state comparison.
     let state_bytes = |memory: &cuteafd_core::memory_layout::MemoryLayout| memory.devices[0].items.iter()
         .filter(|i| i.category == Category::Kv && i.group != "KV pool").map(|i| i.bytes).sum::<u64>();
     assert!(state_bytes(&f32) > state_bytes(&bf16));
     assert_eq!(state_bytes(&bf16), state_bytes(&tile));
-    let w8_s16 = planned(GlmfKdaState::Bf16, true, &s16_path);
+    let w8_s16 = planned(KdaStateStorage::Bf16, true, &s16_path);
     assert!(!w8_s16.devices[0].items.is_empty(), "{:?}", w8_s16.notes);
     assert_eq!(state_bytes(&w8_s16), state_bytes(&bf16));
     let weights = |m: &cuteafd_core::memory_layout::MemoryLayout| m.devices[0].items.iter()
@@ -4617,13 +4617,13 @@ fn glm5_flash_layout_charges_the_engine_step_workspaces_and_headroom() {
     missing_s16["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "glmf_kda_w8_s16_m4096");
     let missing_s16_path = dir.path().join("MISSING-W8-S16.json");
     std::fs::write(&missing_s16_path, missing_s16.to_string()).unwrap();
-    assert!(planned(GlmfKdaState::Bf16, true, &missing_s16_path).notes.iter()
+    assert!(planned(KdaStateStorage::Bf16, true, &missing_s16_path).notes.iter()
         .any(|n| n.contains("lacks the requested step scratch")));
     let mut missing = s16.clone();
     missing["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "glmf_kda_w8_m4096");
     let missing_path = dir.path().join("MISSING-W8.json");
     std::fs::write(&missing_path, missing.to_string()).unwrap();
-    assert!(planned(GlmfKdaState::F32, true, &missing_path).notes.iter()
+    assert!(planned(KdaStateStorage::F32, true, &missing_path).notes.iter()
         .any(|n| n.contains("lacks the requested step scratch")));
     // Without a manifest: the one-GPU allowance, never below the default lanes' rows in flight.
     let options = |lanes: u64, rows: u64| PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), drafter_bytes: 256 << 20, rtx_bytes: vec![32 << 30],

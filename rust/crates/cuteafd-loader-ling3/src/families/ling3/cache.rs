@@ -39,6 +39,16 @@ pub enum KdaState {
 }
 
 impl KdaState {
+    pub(crate) const fn from_storage(state: cuteafd_loader_placement::family_options::KdaStateStorage)
+        -> std::result::Result<Self, &'static str> {
+        use cuteafd_loader_placement::family_options::KdaStateStorage;
+        match state {
+            KdaStateStorage::F32 => Ok(Self::F32),
+            KdaStateStorage::Bf16 => Ok(Self::Bf16),
+            KdaStateStorage::Bf16Tile => Err("Ling KDA state must be f32 or bf16"),
+        }
+    }
+
     pub const fn bytes(self) -> u64 { match self { Self::F32 => 4, Self::Bf16 => 2 } }
     pub const fn label(self) -> &'static str { match self { Self::F32 => "fp32", Self::Bf16 => "bf16" } }
 }

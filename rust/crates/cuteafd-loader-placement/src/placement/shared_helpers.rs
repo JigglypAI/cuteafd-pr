@@ -5,7 +5,7 @@ use cuteafd_core::{OwnerBytes, OwnerExtent};
 
 use super::{
     planner::{Baseline, Budget, Location},
-    reserve, PlacementError,
+    reserve,
 };
 
 pub const GLM_DECODE_ROWS: u64 = 64;
@@ -38,64 +38,6 @@ pub fn program_families(base: &str, split: bool) -> Vec<String> {
     std::iter::once(base.to_string())
         .chain(split.then(|| format!("{base}2")))
         .collect()
-}
-
-/// BMS staging/seal owners shared by GLM 5.3 Flash and Ling-3.2-flash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GlmfBmsCharges {
-    pub staging: cuteafd_core::BmsStaging,
-    pub list: cuteafd_core::BmsSealList,
-    pub launch: cuteafd_core::BmsLaunchRows,
-    /// Rows of the two staging-slot tables: the decode step's, then the widest launch's.
-    pub slot_rows: [usize; 2],
-}
-
-impl GlmfBmsCharges {
-    pub fn new(mla: u64, slots: u64, decode_rows: u64, launch_rows: u64) -> Result<Self, PlacementError> {
-        let int = |n: u64| usize::try_from(n).map_err(|_| PlacementError::Overflow("GLM Flash BMS owners"));
-        let bms = |error: cuteafd_core::BmsError| {
-            PlacementError::Inventory(match error {
-                cuteafd_core::BmsError::DecodeRows(_) => {
-                    "GLM Flash BMS pages need DECODE_ROWS of at most 64"
-                }
-                _ => "GLM Flash BMS owner geometry",
-            })
-        };
-        let (decode, rows) = (int(decode_rows)?, int(launch_rows.max(decode_rows))?);
-        let staging =
-            cuteafd_core::BmsStaging::new(int(slots)?, int(mla)?, cuteafd_core::KV_BMS_MLA_CHANNELS, decode)
-                .map_err(bms)?;
-        let list = cuteafd_core::BmsSealList::new(int(slots)?, rows).map_err(bms)?;
-        Ok(Self {
-            staging,
-            list,
-            launch: cuteafd_core::BmsLaunchRows {
-                rows,
-                channels: cuteafd_core::KV_BMS_MLA_CHANNELS,
-            },
-            slot_rows: [decode, rows],
-        })
-    }
-
-    pub fn slot_bytes(&self) -> Result<u64, PlacementError> {
-        let rows = self.slot_rows[0]
-            .checked_add(self.slot_rows[1])
-            .ok_or(PlacementError::Overflow("GLM Flash BMS slot tables"))?;
-        u64::try_from(rows)
-            .ok()
-            .and_then(|rows| rows.checked_mul(4))
-            .ok_or(PlacementError::Overflow("GLM Flash BMS slot tables"))
-    }
-
-    pub fn owners(&self) -> Result<Vec<(&'static str, u64)>, PlacementError> {
-        let bms = |_: cuteafd_core::BmsError| PlacementError::Inventory("GLM Flash BMS owner geometry");
-        Ok(vec![
-            (cuteafd_core::KV_BMS_STAGING_OWNER, self.staging.bytes().map_err(bms)?),
-            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, self.list.bytes().map_err(bms)?),
-            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, self.launch.bytes().map_err(bms)?),
-            (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, self.slot_bytes()?),
-        ])
-    }
 }
 
 /// Bundled vision tower output width for Qwen4 MoE (`Qwen4-35B-A3B-FP8`).

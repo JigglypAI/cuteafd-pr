@@ -102,7 +102,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let slots = opts.resolved_concurrency("ling3");
     cuteafd_core::concurrency::validate("ling3", slots)?;
     ensure!(opts.state_slots.is_none_or(|n| n == slots), "Ling KDA state slots follow CONCURRENCY ({slots})");
-    let state = if opts.glmf_kda_state.bytes() == 2 { KdaState::Bf16 } else { KdaState::F32 };
+    let state = KdaState::from_storage(opts.kda_state).map_err(anyhow::Error::msg)?;
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
 

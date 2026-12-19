@@ -63,7 +63,7 @@ use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
 use cuteafd_loader_glm5_flash::{serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
-use cuteafd_loader_placement::family_options::GlmfKdaState;
+use cuteafd_loader_placement::family_options::KdaStateStorage;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
@@ -452,20 +452,16 @@ impl KdaState {
 
     /// Bytes of one state element.
     pub fn bytes(self) -> usize {
-        if self == Self::F32 { 4 } else { 2 }
+        KdaStateStorage::from(self).bytes() as usize
     }
 
     /// The `glmf_kda_*` program of capacity `cap` (`m64`, `m4096`) for this state.
     pub fn program(self, cap: &str) -> String {
-        match (self, cap) {
-            (Self::F32, _) => format!("kda_{cap}"),
-            (Self::Bf16Tile, "m4096") => format!("kda_s16t_{cap}"),
-            _ => format!("kda_s16_{cap}"),
-        }
+        KdaStateStorage::from(self).program(cap)
     }
 
     pub fn w8_program(self, cap: &str) -> String {
-        GlmfKdaState::from(self).w8_program(cap)
+        KdaStateStorage::from(self).w8_program(cap)
     }
 
     /// The verify-by-replay commit program for this state.
@@ -480,7 +476,7 @@ impl KdaState {
     }
 }
 
-impl From<KdaState> for GlmfKdaState {
+impl From<KdaState> for KdaStateStorage {
     fn from(state: KdaState) -> Self {
         match state {
             KdaState::F32 => Self::F32,
@@ -5966,7 +5962,7 @@ mod prefill_lane_tests {
             ["kda_commit_c", "kda_commit_c_s16", "kda_commit_c_s16"]);
         // The loader's step scratch (`GlmfScratchOptions::kda_state`) charges the programs the steps launch.
         for state in [KdaState::F32, KdaState::Bf16, KdaState::Bf16Tile] {
-            let loader = super::GlmfKdaState::from(state);
+            let loader = super::KdaStateStorage::from(state);
             assert_eq!(loader.w8_program("m64"), state.w8_program("m64"));
             assert_eq!(loader.w8_program("m4096"), state.w8_program("m4096"));
             assert_eq!((loader.program("m64"), loader.program("m4096"), loader.bytes()),

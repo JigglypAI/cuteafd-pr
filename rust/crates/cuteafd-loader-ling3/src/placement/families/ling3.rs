@@ -205,12 +205,9 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             owners.push((at(&format!("unit.{wave}")), step.unit_bytes(rows).map_err(refusal)?, Category::Workspace,
                 "prefill unit planes and program scratch"));
         }
-        if mla.layers > 0 && s.record.is_bms() {
-            let bms = cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges::new(mla.layers, s.slots,
-                s.decode_rows, rows).map_err(|error| invalid(format!("ling3 BMS owners: {error}")))?;
-            for (name, bytes) in bms.owners().map_err(|error| invalid(format!("ling3 BMS owners: {error}")))? {
-                owners.push((at(&format!("bms.{name}")), bytes, Category::Kv, "BMS staging and seal owners"));
-            }
+        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, mla.layers, s.slots, s.decode_rows, rows)
+            .map_err(|error| invalid(format!("ling3 BMS owners: {error}")))? {
+            owners.push((at(&format!("bms.{name}")), bytes, Category::Kv, "BMS staging and seal owners"));
         }
         if gpus == 2 {
             // The pair exchange's receive slots: an attention and an FFN slot of F32 hidden rows
@@ -290,13 +287,10 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         }
         // BMS draft pages: the NextN layer stages and seals its own open pages, so it
         // carries a private BMS owner set (one MLA layer) beside the target layers'.
-        if s.record.is_bms() {
-            let bms = cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges::new(1, s.slots, s.decode_rows, rows)
-                .map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))?;
-            for (name, bytes) in bms.owners().map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))? {
-                components.extend(fixed(format!("ling3.mtp.bms.{name}"), location, bytes, draft, Category::Drafter,
-                    "MTP BMS staging and seal owners", maximum));
-            }
+        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, 1, s.slots, s.decode_rows, rows)
+            .map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))? {
+            components.extend(fixed(format!("ling3.mtp.bms.{name}"), location, bytes, draft, Category::Drafter,
+                "MTP BMS staging and seal owners", maximum));
         }
         components.extend(p::weight_arena_extent_components("ling3.mtp.experts", experts.bytes() as u64, location,
             draft, maximum, MemoryKind::DrafterWeights)?);
@@ -543,14 +537,6 @@ pub fn modes(cfg: &Ling3Config, gpus: usize) -> Vec<LayerMode> {
     }).collect()
 }
 
-/// Residual hops: F32 hidden rows (provisional until the L8 engine fixes the
-/// residual dtype), from GPU 0's embedding to the head GPU.
-pub fn hop_spec(cfg: &Ling3Config, s: &Settings, gpus: usize) -> placement::HopSpec {
-    placement::HopSpec { storage: placement::HopStorage::ReceiveSlots, row_bytes: cfg.hidden as u64 * 4,
-        rows: s.prefill.rows.max(s.decode_rows), lanes: s.prefill.waves, entry_gpu: 0, head_gpu: head_rank(gpus) as u8,
-        terminal: if gpus == 1 { placement::TerminalHome::AttentionOwner } else { placement::TerminalHome::Head } }
-}
-
 /// The executable placement a solve resolved: layer modes, expert homes
 /// (ordered onboarding prefix, whole on one GPU or TP2 halves on a pair),
 /// residual homes and hops, and every charged item per GPU.
@@ -575,7 +561,10 @@ pub fn execution(cfg: &Ling3Config, inv: &Inventory, s: &Settings, solved: &p::R
         experts: if !cfg.is_moe(layer) { ExpertHome::Dense }
             else if local.contains(&layer) { if pair { ExpertHome::RtxTp2 } else { ExpertHome::RtxWhole { gpu: 0 } } }
             else { ExpertHome::Spark } }).collect();
-    let spec = hop_spec(cfg, s, gpus);
+    // F32 residuals use the already charged peer receive slots.
+    let spec = placement::HopSpec { storage: placement::HopStorage::ReceiveSlots, row_bytes: cfg.hidden as u64 * 4,
+        rows: s.prefill.rows.max(s.decode_rows), lanes: s.prefill.waves, entry_gpu: 0, head_gpu: head_rank(gpus) as u8,
+        terminal: if gpus == 1 { placement::TerminalHome::AttentionOwner } else { placement::TerminalHome::Head } };
     let attention = if pair { AttentionPlacement::Layers } else { AttentionPlacement::Heads };
     let placement = placement::Placement {
         pool_tokens: solved.pool_tokens,

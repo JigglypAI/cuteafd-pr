@@ -615,7 +615,8 @@ impl FamilyModel for Model {
         if !matches!(ranks, 1 | 2) {
             return Err(CacheGeometryError::Unsupported { family: "ling3", what: "one RTX or a two-RTX KDA head split" });
         }
-        let state = if options.kda_state_bytes == 2 { cache::KdaState::Bf16 } else { cache::KdaState::F32 };
+        let state = cache::KdaState::from_storage(options.kda_state)
+            .map_err(|what| CacheGeometryError::Unsupported { family: "ling3", what })?;
         let rows = options.decode_rows.max(1);
         let geometry = (0..ranks).map(|rank| cache::rank_geometry(&self.cfg, rank, ranks, options.mla_kv, state, rows))
             .collect::<Result<Vec<_>>>()

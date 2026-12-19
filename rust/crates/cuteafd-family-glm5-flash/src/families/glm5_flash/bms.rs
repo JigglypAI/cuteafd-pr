@@ -1,7 +1,7 @@
 //! GLM 5.3 Flash's BMS latent pages (`MLA_KV_CACHE=i4m`; RFC #402 with the #411 page amendment,
 //! #419 stage 1): one GPU's open-page staging, launch rows, seal list and writer staging-slot
 //! tables (each allocated under its named owner, byte-exact against admission's
-//! [`GlmfBmsCharges`]), the bound seal programs of Flash's one NoPE latent page geometry, and the
+//! [`BmsCharges`]), the bound seal programs of Flash's one NoPE latent page geometry, and the
 //! BMS operands of each step.
 //!
 //! Flash's MLA layers (11 of 45, between its KDA layers) each own their latent: a BMS page is the
@@ -36,7 +36,7 @@ use cuteafd_core::{BmsMarkSegment, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OW
 use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
-use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfBmsCharges;
+use cuteafd_loader_placement::placement::bms::BmsCharges;
 use std::ffi::c_void;
 use std::ops::Range;
 
@@ -86,7 +86,7 @@ pub struct GlmfBms<'a> {
     /// The bound open-page writer: checked and loaded, never launched (the writers are fused).
     _writer: MlaOpenWrite<'a>,
     ordinals: MlaOrdinals,
-    charges: GlmfBmsCharges,
+    charges: BmsCharges,
     /// Per ordinal, its staging layer on this GPU (the held ordinals in order).
     staging_layer: Vec<Option<usize>>,
     staging: Allocation<'a>,
@@ -114,7 +114,7 @@ impl<'a> GlmfBms<'a> {
         let staging_layer: Vec<Option<usize>> = ordinals.view(holds).iter()
             .map(|layer| layer.map(|_| { held += 1; held - 1 })).collect();
         ensure!(held > 0, "GLM Flash BMS launch without a resident MLA layer");
-        let charges = GlmfBmsCharges::new(held as u64, slots as u64, decode_rows as u64, (unit_rows * waves) as u64)
+        let charges = BmsCharges::new(held as u64, slots as u64, decode_rows as u64, (unit_rows * waves) as u64)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let region_rows = unit_rows.max(decode_rows);
         ensure!(charges.staging.layers == held && charges.staging.slots == slots && region_rows <= charges.launch.rows,
@@ -167,7 +167,7 @@ impl<'a> GlmfBms<'a> {
     }
 
     /// Staging layer `layer`'s address at slot 0 (`[slots][layer][64][512]` BF16).
-    fn staging_at(staging: &Allocation<'_>, charges: GlmfBmsCharges, layer: Option<usize>) -> Result<*mut c_void> {
+    fn staging_at(staging: &Allocation<'_>, charges: BmsCharges, layer: Option<usize>) -> Result<*mut c_void> {
         let offset = layer.and_then(|layer| charges.staging.offset(0, layer)).context("GLM Flash BMS layer past its staging")?;
         Ok(staging.buffer.ptr.wrapping_byte_add(offset))
     }
@@ -314,7 +314,7 @@ mod tests {
         let owner = page_programs("glmf", cfg.kv_cache, [false])[0].owner;
         assert_eq!(owner.page().stride(), cfg.records_bytes(64));
         for (slots, mla) in [(1, 11), (8, 11), (130, 11), (16, 5)] {
-            let charges = GlmfBmsCharges::new(mla, slots, 64, 4096).unwrap();
+            let charges = BmsCharges::new(mla, slots, 64, 4096).unwrap();
             let stride = crate::shared::bms_kernels::staging_slot_stride(charges.staging).unwrap();
             assert_eq!(stride, (mla * 64 * 512) as i64);
             assert!(MlaBmsProgram::OpenWrite.scalars_valid(&[stride, 1, 1]) && MlaBmsProgram::Seal.scalars_valid(&[stride, 1, 1]));
@@ -330,7 +330,7 @@ mod tests {
             assert_eq!(charges.staging.offset(slots as usize - 1, 0), Some(segment.bytes() * (slots as usize - 1)));
             assert_eq!(charges.staging.offset(slots as usize, 0), None);
         }
-        assert!(GlmfBmsCharges::new(11, 8, 128, 4096).is_err(), "no wide-decode BMS writer");
+        assert!(BmsCharges::new(11, 8, 128, 4096).is_err(), "no wide-decode BMS writer");
     }
 
     /// The writers' `staging_slots` plane: a prefill row stages unless its unit seals its page from

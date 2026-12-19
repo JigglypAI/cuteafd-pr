@@ -115,21 +115,23 @@ mod fixed_record_tests {
         assert_eq!(bms.ranks[0].persistent_unit_bytes, plain.ranks[0].persistent_unit_bytes + mla * 4 * headers as u64);
         assert_eq!(bms.ranks[0].retained_mark_bytes, plain.ranks[0].retained_mark_bytes + mla * 64 * 512 * 2);
         assert_eq!(cuteafd_loader_glm5_flash::serving_capacity::glm_flash_bms_mark_segment(&glmf, mla), 0);
-        let owners = cuteafd_loader_glm5_flash::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 64, 3 * 4096).unwrap();
+        use cuteafd_loader_placement::placement::bms::BmsCharges;
+        assert!(BmsCharges::owners_for(cfg.kv_cache, 0, 8, 128, 4096).unwrap().is_empty());
+        let owners = BmsCharges::owners_for(cfg.kv_cache, mla, 8, 64, 3 * 4096).unwrap();
         assert_eq!(owners, [(cuteafd_core::KV_BMS_STAGING_OWNER, 8 * mla * 64 * 512 * 2),
             (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (8 + 3 * 4096 / 64) * 16),
             (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 3 * 4096 * 512 * 2),
             // The writers' staging-slot tables: one decode step's 64 rows and the launch rows.
             (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + 3 * 4096) * 4)]);
         // The engine allocates from the same charges.
-        let charges = cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges::new(mla, 8, 64, 3 * 4096).unwrap();
+        let charges = BmsCharges::new(mla, 8, 64, 3 * 4096).unwrap();
         assert_eq!(charges.owners().unwrap(), owners);
         assert_eq!((charges.slot_rows, charges.launch.rows, charges.staging.slots, charges.staging.layers),
             ([64, 3 * 4096], 3 * 4096, 8, mla as usize));
-        assert_eq!(cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges::new(mla, 8, 64, 0).unwrap().slot_rows, [64, 64],
+        assert_eq!(BmsCharges::new(mla, 8, 64, 0).unwrap().slot_rows, [64, 64],
             "no prefill: one decode step's launch rows");
-        assert!(cuteafd_loader_glm5_flash::placement::families::glm5_flash::glmf_bms_owners(&glmf, mla, 8, 64, 4096).unwrap().is_empty());
-        assert!(cuteafd_loader_glm5_flash::placement::families::glm5_flash::glmf_bms_owners(&cfg, mla, 8, 128, 4096).is_err(),
+        assert!(BmsCharges::owners_for(glmf.kv_cache, mla, 8, 64, 4096).unwrap().is_empty());
+        assert!(BmsCharges::owners_for(cfg.kv_cache, mla, 8, 128, 4096).is_err(),
             "BMS pages need DECODE_ROWS of at most 64");
     }
 }

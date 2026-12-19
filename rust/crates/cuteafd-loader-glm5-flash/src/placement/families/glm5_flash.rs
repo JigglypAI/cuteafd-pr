@@ -453,23 +453,6 @@ pub struct GlmfFacts {
     pub drafter_requests: Option<DrafterRequests>,
 }
 
-/// A BMS launch's (`MLA_KV_CACHE=i4m`) named owners on a GPU holding `mla` MLA layers (RFC #402
-/// C4): [`GlmfBmsCharges::owners`] of `slots` state slots, `decode_rows`-row decode steps and
-/// `launch_rows` launch rows. None for another record or a GPU holding no MLA layer.
-pub fn glmf_bms_owners(cfg: &GlmNextConfig, mla: u64, slots: u64, decode_rows: u64, launch_rows: u64)
-    -> Result<Vec<(&'static str, u64)>, PlacementError> {
-    if !cfg.kv_cache.is_bms() || mla == 0 { return Ok(Vec::new()); }
-    GlmfBmsCharges::new(mla, slots, decode_rows, launch_rows)?.owners()
-}
-
-/// One GPU's BMS charges of a GLM 5.3 Flash launch (RFC #402 C4), the one source of both
-/// admission ([`glmf_bms_owners`]) and the engine's allocations: the open-page staging of every
-/// KDA state slot (a request stages its open page in its state slot) over the GPU's MLA layers,
-/// the seal list, the BF16 launch rows of its widest launch (every in-flight prefill unit's rows,
-/// at least one decode step's), and the fused writers' `i32` staging-slot tables of one decode
-/// step and of the widest launch.
-pub use cuteafd_loader_placement::placement::shared_helpers::GlmfBmsCharges;
-
 pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     let ranks = i.gpus.len();
     if !(1..=2).contains(&ranks) || i.layers == 0 || i.layers > i.cfg.layers
@@ -543,7 +526,8 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
         fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Kv, "DSA index tails and replay",
             mul(tails, i.state_slots)? + index_replay, Basis::Formula));
         fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Kv, "commit tables", g.fixed_state_bytes, Basis::Formula));
-        for (owner, bytes) in glmf_bms_owners(i.cfg, local_mla, i.state_slots, i.decode_rows, i.prefill_rows * prefill_lanes as u64)? {
+        for (owner, bytes) in cuteafd_loader_placement::placement::bms::BmsCharges::owners_for(
+            i.cfg.kv_cache, local_mla, i.state_slots, i.decode_rows, i.prefill_rows * prefill_lanes as u64)? {
             // The writers' staging-slot tables are step tables, the rest KV state.
             let category = if owner == cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER { Category::Workspace } else { Category::Kv };
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, category, owner, bytes, Basis::Formula));

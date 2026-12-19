@@ -12,9 +12,9 @@
 //! workspaces, layers, routed experts, head); then the static step plan with
 //! its decode graph sections and the TP2 pair exchange (`plan`, `graphs`,
 //! `live_rows`); the native NextN drafter over the shared NextN cache protocol
-//! (`mtp`, `shared::speculation::nextn`). `startup` binds one RTX with every routed layer on Sparks, speculator
-//! off; the pair, RTX expert, BMS and drafter owners have no non-test caller until their layouts serve.
-#![allow(dead_code)]
+//! (`mtp`, `shared::speculation::nextn`).
+//! Startup supports one or two RTX ranks with Spark and onboarded experts.
+//! BMS pages remain sizing-only.
 pub mod execution;
 pub mod experts;
 pub mod golden;

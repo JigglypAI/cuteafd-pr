@@ -118,7 +118,8 @@ pub struct NextnWeights {
 
 pub struct RankWeights<'a> {
     pub rank: usize,
-    arena: DeviceWeightArena<'a>,
+    // Keep the backing storage alive for the views and embedding.
+    _arena: DeviceWeightArena<'a>,
     views: BTreeMap<String, Allocation<'a>>,
     /// The token table (rank 0).
     pub embedding: Option<TokenEmbedding<'a>>,
@@ -170,11 +171,9 @@ impl<'a> RankWeights<'a> {
                 }
                 None => (None, mount(&dense)?),
             };
-            Ok(Self { rank, arena, views, embedding })
+            Ok(Self { rank, _arena: arena, views, embedding })
         })
     }
-
-    pub fn layout(&self) -> &WeightArenaLayout { self.arena.layout() }
 
     pub fn get(&self, name: &str) -> Result<Buffer> {
         Ok(self.views.get(name).with_context(|| format!("Ling rank {} holds no weight {name}", self.rank))?.buffer)

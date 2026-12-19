@@ -67,7 +67,7 @@ pub struct GlmfScratchOptions {
     /// producers, whose scratch also holds the step's key | gate rows.
     pub index_compact: bool,
     /// The KDA recurrent state (`--kda-state`): which KDA programs the steps launch.
-    pub kda_state: GlmfKdaState,
+    pub kda_state: KdaStateStorage,
 }
 
 /// Fused projection groups fully replaced by separately admitted native core stages.
@@ -96,7 +96,7 @@ pub fn glmf_core_step_scratch(lookup: impl Fn(&str) -> Option<u64>, cfg: &GlmNex
     }, rows, decode)
 }
 
-pub use cuteafd_loader_placement::family_options::GlmfKdaState;
+pub use cuteafd_loader_placement::family_options::KdaStateStorage;
 
 /// A step's scratch: the largest of its programs' (with the KDA output shard's
 /// joined heads after it), and the index top-k's own, which stays zeroed.
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn w8_bf16_state_charges_only_the_selected_projection_program() {
         let cfg = glm53_flash();
-        for state in [GlmfKdaState::Bf16, GlmfKdaState::Bf16Tile] {
+        for state in [KdaStateStorage::Bf16, KdaStateStorage::Bf16Tile] {
             let options = GlmfScratchOptions { kda_w8: true, kda_state: state, ..Default::default() };
             for (rows, decode, cap) in [(64, true, "m64"), (4096, false, "m4096")] {
                 let selected = format!("glmf_{}", state.w8_program(cap));
@@ -594,8 +594,8 @@ mod tests {
     #[test]
     fn a_bf16_kda_state_charges_its_programs_and_needs_them() {
         let cfg = glm53_flash();
-        let bf16 = GlmfScratchOptions { kda_state: GlmfKdaState::Bf16, ..Default::default() };
-        let tile = GlmfScratchOptions { kda_state: GlmfKdaState::Bf16Tile, ..Default::default() };
+        let bf16 = GlmfScratchOptions { kda_state: KdaStateStorage::Bf16, ..Default::default() };
+        let tile = GlmfScratchOptions { kda_state: KdaStateStorage::Bf16Tile, ..Default::default() };
         // A build whose BF16-state programs take the FP32 programs' scratch: the workspaces do not move.
         let with = |name: &str| match name {
             "glmf_kda_s16_m64" => lookup("glmf_kda_m64"),
@@ -616,7 +616,7 @@ mod tests {
             GlmfMissingProgram("glmf_kda_s16_m64".into()));
         assert_eq!(glmf_step_scratch(lookup, &cfg, tile, 4096, false).unwrap_err(),
             GlmfMissingProgram("glmf_kda_s16t_m4096".into()));
-        assert_eq!([GlmfKdaState::F32, GlmfKdaState::Bf16, GlmfKdaState::Bf16Tile].map(GlmfKdaState::bytes), [4, 2, 2]);
+        assert_eq!([KdaStateStorage::F32, KdaStateStorage::Bf16, KdaStateStorage::Bf16Tile].map(KdaStateStorage::bytes), [4, 2, 2]);
     }
 
     #[test]
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(glmf_step_scratch(lookup, &cfg, GlmfScratchOptions::default(), 128, true).unwrap_err(),
             GlmfMissingProgram("glmf_mhc_post_pre_m128".into()));
         // The state and index cache select their wide programs as they select the 64-row ones.
-        let compact = GlmfScratchOptions { index_compact: true, kda_state: GlmfKdaState::Bf16, kda_w8: true,
+        let compact = GlmfScratchOptions { index_compact: true, kda_state: KdaStateStorage::Bf16, kda_w8: true,
             ..Default::default() };
         assert_eq!(glmf_step_scratch(wide_lookup, &cfg, compact, 128, true).unwrap(),
             GlmfScratch { programs: 26_214_400, topk: 17_304_576 });
