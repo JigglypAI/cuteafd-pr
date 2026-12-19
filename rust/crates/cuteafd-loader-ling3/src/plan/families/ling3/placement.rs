@@ -9,7 +9,7 @@ use super::Model;
 use crate::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::weights, families::ling3::Ling3Config};
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::AttentionPlacement};
 use crate::placement::families::ling3 as recipe;
-use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanInput, plan::PlanReport, plan::SolvedPhaseLedger};
+use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode, plan::ExpertPlacement, plan::PlanInput, plan::PlanReport, plan::SolvedPhaseLedger};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -19,11 +19,38 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
 }
 
 /// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
-pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize) -> Result<recipe::Inventory> {
-    header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)
+pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize,
+    mode: MediaMode) -> Result<recipe::Inventory> {
+    use crate::families::ling3::vision::{is_vision_tensor, LingVisionPlan, MAX_MERGED_ROWS};
+    let mut inventory = header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)?;
+    let checkpoint = input.checkpoint();
+    if mode == MediaMode::Off || (mode == MediaMode::Auto && model.cfg().vision.is_none()
+        && !checkpoint.tensors.iter().any(|t| is_vision_tensor(&t.meta.name))) {
+        return Ok(inventory);
+    }
+    // Size a single encoder. Auto keeps the bundled tower on Spark 0 whenever
+    // expert ranks exist. Explicit requests cannot migrate to a different device.
+    let location = match mode {
+        MediaMode::Auto if sparks == 0 => p::Location::coordinator(0),
+        MediaMode::Rtx(gpu) => {
+            let gpu = gpu.unwrap_or(0);
+            ensure!(gpu < gpus, "Ling vision RTX {gpu} outside {gpus} GPUs");
+            p::Location::coordinator(u8::try_from(gpu)?)
+        }
+        MediaMode::Auto | MediaMode::Spark(_) => {
+            let rank = if let MediaMode::Spark(Some(rank)) = mode { rank } else { 0 };
+            ensure!(rank < sparks, "Ling vision Spark {rank} outside {sparks} ranks");
+            p::Location { device: p::Device::Spark(u8::try_from(rank)?), domain: p::Domain::Managed }
+        }
+        MediaMode::Off => unreachable!(),
+    };
+    let tower = LingVisionPlan::from_headers(&checkpoint.config, checkpoint.tensors.iter().map(|t| &t.meta),
+        MAX_MERGED_ROWS)?;
+    inventory.vision = Some((location, tower));
+    Ok(inventory)
 }
 
-/// [`inventory`] from a checkpoint's headers alone (plan and serve); `mtp` adds the NextN drafter.
+/// Text inventory shared with serve-ling3. The unqualified encoder is added only for offline sizing.
 pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: usize, sparks: usize)
     -> Result<recipe::Inventory> {
     let checkpoint = input.checkpoint();
@@ -49,11 +76,7 @@ pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: u
             &[cfg.mtp_layer()], 1, 0, Slicing::Padded)?)?;
         Ok((layer, experts))
     }).transpose()?;
-    let vision: Vec<(String, usize)> = tensors.iter()
-        .filter(|(name, _, _)| weights::part(cfg, name) == Some(weights::Part::Vision))
-        .map(|(name, _, bytes)| Ok((name.clone(), usize::try_from(*bytes)?))).collect::<Result<_>>()?;
-    let vision = (!vision.is_empty()).then(|| WeightArenaLayout::new("ling3.vision.weights", vision)).transpose()?;
-    Ok(recipe::Inventory { gpus, sparks, targets, routed, mtp, vision, spark_k4: exl3.is_some() })
+    Ok(recipe::Inventory { gpus, sparks, targets, routed, mtp, vision: None, spark_k4: exl3.is_some() })
 }
 
 pub(super) fn layout(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut LayoutOptions,
@@ -104,7 +127,8 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     ensure!(opts.state_slots.is_none_or(|n| n == slots), "Ling KDA state slots follow CONCURRENCY ({slots})");
     let state = KdaState::from_storage(opts.kda_state).map_err(anyhow::Error::msg)?;
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
-    let inv = inventory(model, input, gpus, sparks)?;
+    let inv = inventory(model, input, gpus, sparks, report.vision)?;
+    ensure!(inv.vision.is_none() || opts.vision_replicas == 1, "Ling sizing requires one vision encoder");
 
     // Context, retained marks and the host prefix tier.
     let ceiling = cfg.max_position;
@@ -149,7 +173,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         device_sampling: true, target_head: opts.bf16_target_head,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
-        record: opts.mla_kv, state, onboard, mtp, vision: report.vision != cuteafd_loader_plan::plan::MediaMode::Off,
+        record: opts.mla_kv, state, onboard, mtp, vision: inv.vision.is_some(),
         graphs: opts.decode_graphs, graph_buckets: opts.decode_graph_buckets, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
@@ -191,6 +215,10 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let routed_bytes: u64 = inv.routed.iter().map(|l| l.whole.bytes()).sum();
     report.bytes_by_owner.insert("coordinator target arenas".into(), inv.targets.iter().map(|t| t.bytes() as u64).sum());
     report.bytes_by_owner.insert("routed expert weights".into(), routed_bytes);
+    if let Some((_, tower)) = &inv.vision {
+        report.bytes_by_owner.insert(tower.weights.id().into(), tower.weights.bytes() as u64);
+        report.bytes_by_owner.insert(tower.scratch.id().into(), tower.scratch.bytes() as u64);
+    }
     report.spark_rank_share = if routed_bytes == 0 { 0.0 } else { widest as f64 / routed_bytes as f64 };
     report.solved_spark_expert_layers = Some(inv.routed[onboarded..].iter().map(|l| l.layer as u32)
         .filter(|_| sparks > 0).collect());
@@ -213,7 +241,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let replies_ok = !sparks_serve || !settings.replies.can_compress();
     let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len()) || sparks_serve;
     let mtp_ok = gpus == 1 || !settings.mtp;
-    let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && !settings.vision
+    let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && report.vision == MediaMode::Off
         && coordinator_decode_shape_ok && spark_decode_rows_ok && replies_ok && !settings.record.is_bms()
         && supported_package;
     report.native_serving_admitted = report.sizing_admitted && served;

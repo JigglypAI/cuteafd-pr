@@ -330,7 +330,7 @@ fn solve(gpus: usize, sparks: usize, s: &recipe::Settings, spark_bytes: u64) -> 
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
-    let inv = placement::inventory(&model, &input, gpus, sparks).unwrap();
+    let inv = placement::inventory(&model, &input, gpus, sparks, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     recipe::solve(model.cfg(), &inv, s, budgets(gpus, sparks, spark_bytes))
 }
 
@@ -528,7 +528,7 @@ fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
     assert!(catalog.fp8().is_none());
     assert!(catalog.tensor("model.layers.8.mlp.experts.0.gate_proj.weight").is_ok());
     assert_eq!(model.activation(8, false), Some(FfnActivation::SiluFp32Once));
-    let inv = placement::inventory(&model, &input, 1, 2).unwrap();
+    let inv = placement::inventory(&model, &input, 1, 2, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     for layer in &inv.routed {
         let id = cuteafd_loader_placement::V41Exl3Layer::Backbone(layer.layer);
         for (world, packed) in [(1, layer.whole), (2, layer.halves)] {
@@ -621,13 +621,16 @@ fn installed_ling3_min_and_max_layouts_from_bound_owners() {
     let input = PlanInput::open_with_families(&official_snapshot(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
     assert_eq!(model.cfg().mla_layers().len(), 9);
-    let inventory = placement::inventory(&model, &input, 2, 6).unwrap();
+    let inventory = placement::inventory(&model, &input, 2, 6, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     let routed: u64 = inventory.routed.iter().map(|l| l.whole.bytes()).sum();
     assert!((540..560).contains(&(routed / 1_000_000_000)), "FP8 routed experts {routed}");
     let plan = |gpus, sparks, c, marks| standard_plan(&input, gpus, sparks, c, marks);
     // Max: 2 RTX + 6 Sparks holds C64 with 80 device marks at 128 verify rows (MTP and vision on).
     let max = plan(2, 6, 64, Some(80));
     assert!(max.fits && max.sizing_admitted && !max.executable(), "max: {:?}", max.hints);
+    assert!(!max.wip_launchable());
+    assert_eq!(max.bytes_by_owner["ling3.vision.weights"], 903_927_880);
+    assert_eq!(max.bytes_by_owner["ling3.vision.scratch"], 791_153_920);
     assert!(max.memory_layout.as_ref().unwrap().pool_tokens >= 2 << 20);
     // Min: one RTX needs five Sparks for the FP8 experts (509 GiB fits on 5x110 GiB Sparks with
     // onboard=0); four Sparks with MTP+vision on 1 RTX refuses naming the Spark expert owner,
@@ -675,7 +678,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     testing::write_snapshot(dir.path(), &config, &tensors, None);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
-    let inventory = placement::inventory(&model, &input, 1, 3).unwrap();
+    let inventory = placement::inventory(&model, &input, 1, 3, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     let routed: u64 = inventory.routed.iter().map(|l| l.whole.bytes()).sum();
     assert!((270..285).contains(&(routed / 1_000_000_000)), "K4 routed experts {routed}");
     let plan = |gpus, sparks, c, marks| standard_plan(&input, gpus, sparks, c, marks);
@@ -1050,7 +1053,7 @@ fn capacity_witness_names_phase_live_owners_and_marks_choice_owners() {
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
-    let inv = placement::inventory(&model, &input, 1, 2).unwrap();
+    let inv = placement::inventory(&model, &input, 1, 2, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     let mut tight = budgets(1, 2, 110 * GIB);
     let context = cuteafd_loader_placement::placement::ArchContext::coordinator(96 * GIB, None).context_bytes;
     tight[0] = recipe::planned_budget(0, context + cuteafd_loader_placement::placement::reserve::gpu("ling3") + (1 << 20));
@@ -1292,7 +1295,7 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
-    let inv = placement::inventory(&model, &input, 1, 2).unwrap();
+    let inv = placement::inventory(&model, &input, 1, 2, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     let settings = recipe::Settings {
         context: p::Context::pinned(4096), pool: Some(4096), target: None, slots: 4, marks: 8,
         device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
@@ -1431,5 +1434,76 @@ fn cache_geometry_matches_record_and_replay_admission() {
                 assert_eq!(cost.persistent_unit_bytes, mla.page_bytes());
             }
         }
+    }
+}
+
+#[test]
+fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_short() {
+    use cuteafd_loader_plan::plan::MediaMode;
+    let input = PlanInput::open_with_families(&official_snapshot(), crate::FAMILIES).unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+    let cfg = model.cfg();
+    let inventory = |mode| placement::inventory(&model, &input, 2, 6, mode);
+    let inv = inventory(MediaMode::Auto).unwrap();
+    let mut request = settings(cfg, 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    request.onboard = p::Pin::Exact(0);
+    request.mtp = false;
+    request.graphs = false;
+    request.pool = Some(65536);
+    request.context = p::Context::resolve(cfg.max_position, Some(65536));
+    let mut limits = budgets(2, 6, 110 * GIB);
+    let off = recipe::solve(cfg, &inv, &request, limits.clone()).unwrap();
+    request.vision = true;
+    let on = recipe::solve(cfg, &inv, &request, limits.clone()).unwrap();
+    let spark = |rank| p::Location { device: p::Device::Spark(rank), domain: p::Domain::Managed };
+    let owners = [("ling3.vision.weights", 903_927_880, p::Lifetime::RESIDENT),
+        ("ling3.vision.scratch", 791_153_920, p::Lifetime::TARGET)];
+    for (id, bytes, life) in owners {
+        let mut matching = on.facts.allocations.iter().filter(|a| a.id == id);
+        let a = matching.next().unwrap();
+        assert_eq!((a.location, a.bytes, a.lifetime), (spark(0), bytes, life));
+        assert!(matching.next().is_none());
+        assert!(off.facts.allocations.iter().all(|a| a.id != id));
+    }
+    let mut peak = 0;
+    for phase in &on.phases {
+        let prior = off.phases.iter().find(|r| r.budget == phase.budget && r.phase == phase.phase).unwrap();
+        let delta: u64 = owners.iter().filter(|(_, _, lifetime)| phase.budget == "spark0"
+            && lifetime.contains(phase.phase, on.facts.phase_order)).map(|(_, bytes, _)| bytes).sum();
+        assert_eq!(phase.owned, prior.owned + delta, "{} {:?}", phase.budget, phase.phase);
+        if phase.budget == "spark0" { peak = peak.max(phase.owned + phase.opaque); }
+    }
+    let exact = peak + limits[2].headroom;
+    limits[2] = recipe::spark_budget(0, exact);
+    recipe::solve(cfg, &inv, &request, limits.clone()).unwrap();
+    limits[2] = recipe::spark_budget(0, exact - 1);
+    let short = recipe::solve(cfg, &inv, &request, limits).unwrap_err();
+    let reason = match short {
+        p::Refusal::FullContextShortfall { limiting, .. } => *limiting,
+        other => other,
+    };
+    let p::Refusal::Capacity { budget, owners, .. } = reason else { panic!("{reason:?}") };
+    assert_eq!(budget, "spark0");
+    assert!(owners.iter().any(|o| o.contains("ling3.vision.scratch")), "{owners:?}");
+    eprintln!("Ling still Spark 0 exact {exact}, refused {}, peak {peak}", exact - 1);
+    let text = inventory(MediaMode::Off).unwrap();
+    assert!(text.vision.is_none());
+    let missing = recipe::solve(cfg, &text, &request, budgets(2, 6, 110 * GIB)).unwrap_err();
+    assert!(missing.to_string().contains("missing Ling still tower inventory"), "{missing}");
+    let local = placement::inventory(&model, &input, 2, 0, MediaMode::Auto).unwrap();
+    assert_eq!(local.vision.unwrap().0, p::Location::coordinator(0));
+    let mut replicas = cluster(2, 6);
+    replicas.layout.as_mut().unwrap().vision_replicas = 2;
+    let refused = input.plan(&replicas).unwrap();
+    assert!(!refused.fits && refused.hints.iter().any(|h| h.what.contains("one vision encoder")),
+        "{:?}", refused.hints);
+    assert!(inventory(MediaMode::Spark(Some(6))).is_err());
+    assert!(inventory(MediaMode::Rtx(Some(2))).is_err());
+    for (mode, expected) in [(MediaMode::Spark(Some(2)), spark(2)),
+        (MediaMode::Rtx(Some(1)), p::Location::coordinator(1))] {
+        let chosen = inventory(mode).unwrap();
+        let plan = recipe::solve(cfg, &chosen, &request, budgets(2, 6, 110 * GIB)).unwrap();
+        let scratch = plan.facts.allocations.iter().find(|a| a.id == "ling3.vision.scratch").unwrap();
+        assert_eq!(scratch.location, expected);
     }
 }

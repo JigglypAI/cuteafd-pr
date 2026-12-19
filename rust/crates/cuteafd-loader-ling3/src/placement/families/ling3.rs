@@ -20,7 +20,7 @@
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
 //! | `ling3.spark{r}.io.*` | Spark ranks | worker exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
-//! | `ling3.vision.*` | Spark rank 0, else GPU 0 | header-exact tower + projector arena and scratch |
+//! | `ling3.vision.*` | selected rank (auto: Spark 0, else GPU 0) | planned tower + projector arena and scratch |
 //! | graph envelope | each GPU | K4 C16 census or provisional envelope |
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::planner::Activation, placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::Refusal, placement::planner::Variable, placement::FfnMode, placement::LayerMode, serving_capacity::WeightArenaLayout};
 use crate::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::cache::MlaPages, families::ling3::weights::head_rank, families::ling3::weights::RoutedLayer, families::ling3::workspace, families::ling3::workspace::RankStep, families::ling3::Ling3Config};
@@ -50,8 +50,8 @@ pub struct Inventory {
     pub routed: Vec<RoutedLayer>,
     /// The NextN drafter's arena and its FP8 routed experts' arena, both on the head GPU.
     pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
-    /// Vision tower + projector arena.
-    pub vision: Option<WeightArenaLayout>,
+    /// Sizing only. Both backings belong to the same still encoder.
+    pub vision: Option<(Location, crate::families::ling3::vision::LingVisionPlan)>,
 }
 
 /// One admission request's settings.
@@ -300,20 +300,22 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 "MTP routed expert workspace", maximum));
         }
     }
-    if let Some(arena) = inv.vision.as_ref().filter(|_| s.vision) {
-        let location = if inv.sparks > 0 { spark(0) } else { Location::coordinator(0) };
-        let bytes = arena.bytes() as u64;
-        let scratch = cuteafd_loader_placement::placement::shared_helpers::qwen_vision_scratch_bytes(
-            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64, cfg.hidden);
-        if inv.sparks > 0 {
-            components.extend(fixed("ling3.vision.weights", location, bytes, Lifetime::RESIDENT, Category::Weights,
-                "vision tower and projector", maximum));
-        } else {
-            components.extend(p::weight_arena_components(arena, location, Lifetime::RESIDENT, maximum,
-                MemoryKind::Weights)?);
+    if s.vision {
+        let (location, tower) = inv.vision.as_ref().ok_or_else(|| invalid("missing Ling still tower inventory"))?;
+        let weights = &tower.weights;
+        match *location {
+            Location { device: Device::Spark(rank), domain: Domain::Managed } if usize::from(rank) < inv.sparks => {
+                components.extend(fixed(weights.id(), *location, weights.bytes() as u64, Lifetime::RESIDENT,
+                    Category::Weights, "vision tower and projector", maximum));
+            }
+            Location { device: Device::Coordinator(gpu), domain: Domain::Device } if usize::from(gpu) < gpus => {
+                components.extend(p::weight_arena_components(weights, *location, Lifetime::RESIDENT, maximum,
+                    MemoryKind::Weights)?);
+            }
+            _ => return Err(invalid("Ling vision owner outside selected topology")),
         }
-        components.extend(fixed("ling3.vision.scratch", location, scratch, live, Category::Workspace,
-            "vision encoder scratch (Qwen3-VL tower, provisional #510)", maximum));
+        components.extend(fixed(tower.scratch.id(), *location, tower.scratch.bytes() as u64, live,
+            Category::Workspace, "Ling still tower and external projector scratch (provisional #510)", maximum));
     }
 
     // Onboarding: one ordered prefix profile; the rest stay on the Spark ranks.

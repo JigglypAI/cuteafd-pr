@@ -139,7 +139,7 @@ impl LingVisionPlan {
         // The frequency table is one explicitly named region, not checkpoint bytes.
         // PackedWeightRegions keeps the final extent raw, matching Qwen.
         regions.push(("rotary.inv_freq".into(), 18 * 4));
-        let weights = WeightArenaLayout::new("ling3/vision", regions)?;
+        let weights = WeightArenaLayout::new("ling3.vision.weights", regions)?;
         let offset = |name: &str| -> Result<u64> {
             Ok(u64::try_from(
                 weights
@@ -266,7 +266,7 @@ fn proposed_scratch(rows: usize) -> Result<WeightArenaLayout> {
         ("blas", BLAS_BYTES),
     ];
     WeightArenaLayout::new(
-        "ling3/vision/scratch",
+        "ling3.vision.scratch",
         sizes.into_iter().map(|(name, bytes)| (name.into(), bytes)),
     )
 }
