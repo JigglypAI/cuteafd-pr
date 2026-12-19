@@ -3,7 +3,7 @@ use crate::shared::{
     prefill_packing::PackingMode,
     prefix::{HostBudget, PrefixArgs, Toggle},
 };
-use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+use cuteafd_core::{GqaKvFormat, KvFormatError, KvPrecision};
 use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         config::{CoreNumericsMode, NemoChonkConfig},
@@ -48,10 +48,10 @@ pub struct Args {
     pub max_sequences: u8,
     /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default or `bf16` 1024 B).
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
-    pub dsa_kv: GqaRowServingLayout,
+    pub dsa_kv: GqaKvFormat,
     /// `DRAFT_KV_CACHE`: native MTP DSA KV format (`bf16` 1024 B default or `fp8` 528 B).
     #[arg(long = "draft-kv-cache", default_value = "bf16")]
-    pub draft_kv: GqaPlaneKvLayout,
+    pub draft_kv: KvPrecision,
     /// Coordinator GPU ordinal.
     #[arg(long, default_value_t = 0)]
     pub device: i32,
@@ -105,6 +105,8 @@ pub enum OptionError {
     Plan(#[from] PlanError),
     #[error(transparent)]
     Capability(#[from] ServingRefusal),
+    #[error(transparent)]
+    Kv(#[from] KvFormatError),
     #[error("--split-device {0} must name a second coordinator GPU, not --device")]
     SplitDevice(i32),
     #[error("--max-context-tokens {requested} exceeds max_position_embeddings {maximum}")]
@@ -217,10 +219,7 @@ pub fn resolve_for_checkpoint(
         }
         devices.push(split);
     }
-    let kv = NemoChonkKvFormats {
-        dsa: args.dsa_kv,
-        draft: args.draft_kv,
-    };
+    let kv = NemoChonkKvFormats::resolve(Some(args.dsa_kv), Some(args.draft_kv))?;
     let mut prefix = args.prefix.clone();
     prefix.resolve_entries(usize::from(args.max_sequences));
     let host_bytes = match prefix.host_cache_bytes {
@@ -494,6 +493,7 @@ pub fn resolve_for_checkpoint(
 pub(super) mod tests {
     use super::*;
     use clap::Parser;
+    use cuteafd_core::GqaRowServingLayout;
 
     #[derive(clap::Parser)]
     struct Cli {
@@ -603,6 +603,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn kv_options_match_planner_and_reject_integer_rows_even_with_mtp_off() {
+        let nano = nano_config();
+        for target in ["fp8", "bf16:bf16", "i8", "i8:i4", "i4", "i8:i4m", "i4m", "i8:i4mr", "i4mr"] {
+            for draft in ["bf16", "fp8", "i8", "i4"] {
+                let args = parse(&[
+                    "--host-cache-bytes", "0", "--mtp", "0",
+                    "--gqa-kv-cache", target, "--draft-kv-cache", draft,
+                ]);
+                let runtime = resolve(&args, &nano, true, 0);
+                if matches!(target, "fp8" | "bf16:bf16") && matches!(draft, "bf16" | "fp8") {
+                    let kv = runtime.unwrap().kv;
+                    assert_eq!(kv.dsa.label(), target.split(':').next().unwrap());
+                    assert_eq!(kv.draft.label(), draft);
+                } else {
+                    assert!(
+                        matches!(runtime, Err(OptionError::Kv(KvFormatError::Unsupported { .. }))),
+                        "target={target}, draft={draft}: {runtime:?}"
+                    );
+                }
+            }
+        }
+        // Single-valued draft keys reject page formats and pairs during parsing.
+        for draft in ["i4m", "i4mr", "fp8:fp8", "i8:i4"] {
+            assert!(try_parse(&["--draft-kv-cache", draft]).is_err());
+        }
+    }
+
+    #[test]
     fn tp2_and_deferred_options_resolve_and_refuse_via_shared_capability_check() {
         let nano = nano_config();
         let tp2 = resolve(
@@ -627,22 +655,6 @@ pub(super) mod tests {
         )
         .unwrap();
         assert!(with_graphs.decode_graphs);
-        assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i8"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I8)))
-        ));
-        assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i8:i4"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I8I4)))
-        ));
-        assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i4"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I4)))
-        ));
-        assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--draft-kv-cache", "i8"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::UnsupportedDraftKv(GqaPlaneKvLayout::I8)))
-        ));
         // Default --host-cache-bytes=auto with active prefix entries fails closed.
         assert!(matches!(
             resolve(&parse(&[]), &nano, true, 0),

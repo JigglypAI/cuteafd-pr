@@ -61,8 +61,8 @@ impl Lfm3KvFormats {
 
 // ---- NemoChonk ----
 
-/// NemoChonk DSA trunk KV (`bf16`, `fp8` [528 B native block-128 row], `i8`, `i8:i4`, `i4`)
-/// and native MTP drafter KV ring (`bf16` default, `fp8`, `i8`).
+/// NemoChonk DSA and native MTP formats with both KV write and sparse MQA programs.
+/// Integer row sizing alone does not provide a serving path or BMS page sealing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkKvFormats {
     pub dsa: GqaRowServingLayout,
@@ -86,40 +86,28 @@ impl NemoChonkKvFormats {
         draft: Option<KvPrecision>,
     ) -> Result<Self, KvFormatError> {
         let dsa = match dsa {
-            Some(format) => {
-                // `DsaPages::new` rejects every BMS layout; refuse them explicitly
-                // at option resolution rather than deferring to planning/serving.
-                if format.k.bms() || format.v.bms() {
-                    return Err(KvFormatError::Unsupported {
-                        cache: "NemoChonk DSA",
-                        choice: format.to_string(),
-                        supported: "bf16, fp8, i8, i8:i4, i4",
-                    });
-                }
-                let layout = GqaRowServingLayout::resolve(format)?;
-                if layout.bms_layout().is_some() {
-                    return Err(KvFormatError::Unsupported {
-                        cache: "NemoChonk DSA",
-                        choice: format.to_string(),
-                        supported: "bf16, fp8, i8, i8:i4, i4",
-                    });
-                }
-                layout
-            }
             None => Self::DEFAULT.dsa,
+            Some(format) if format == GqaKvFormat::uniform(KvPrecision::Fp8) => GqaRowServingLayout::Fp8,
+            Some(format) if format == GqaKvFormat::uniform(KvPrecision::Bf16) => GqaRowServingLayout::Bf16,
+            Some(format) => {
+                return Err(KvFormatError::Unsupported {
+                    cache: "NemoChonk GQA_KV_CACHE",
+                    choice: format.to_string(),
+                    supported: "fp8, bf16",
+                });
+            }
         };
         let draft = match draft {
+            None => Self::DEFAULT.draft,
             Some(KvPrecision::Bf16) => GqaPlaneKvLayout::Bf16,
             Some(KvPrecision::Fp8) => GqaPlaneKvLayout::Fp8,
-            Some(KvPrecision::I8) => GqaPlaneKvLayout::I8,
-            Some(other @ (KvPrecision::I4 | KvPrecision::I4m | KvPrecision::I4mr)) => {
+            Some(other) => {
                 return Err(KvFormatError::Unsupported {
                     cache: "NemoChonk DRAFT_KV_CACHE",
                     choice: other.to_string(),
-                    supported: "bf16, fp8, i8",
+                    supported: "bf16, fp8",
                 });
             }
-            None => Self::DEFAULT.draft,
         };
         Ok(Self { dsa, draft })
     }
@@ -1318,11 +1306,6 @@ mod nemochonk_kv_tests {
             ("bf16:bf16", GqaRowServingLayout::Bf16),
             ("fp8", GqaRowServingLayout::Fp8),
             ("fp8:fp8", GqaRowServingLayout::Fp8),
-            ("i8", GqaRowServingLayout::I8),
-            ("i8:i8", GqaRowServingLayout::I8),
-            ("i8:i4", GqaRowServingLayout::I8I4),
-            ("i4", GqaRowServingLayout::I4),
-            ("i4:i4", GqaRowServingLayout::I4),
         ] {
             let fmt: GqaKvFormat = raw.parse().unwrap();
             let resolved = NemoChonkKvFormats::resolve(Some(fmt), None).unwrap();
@@ -1330,9 +1313,13 @@ mod nemochonk_kv_tests {
             assert_eq!(resolved.draft, GqaPlaneKvLayout::Bf16, "DSA {raw} default draft");
         }
 
-        // Every BMS variant (unrotated and rotated) and unsupported split pair must fail
-        // closed at option resolution, matching `DsaPages::new`.
+        // K1, BMS and mixed precision rows have no NemoChonk serving programs.
         for rejected in [
+            "i8",
+            "i8:i8",
+            "i8:i4",
+            "i4",
+            "i4:i4",
             "i4m",
             "i4m:i4m",
             "i8:i4m",
@@ -1353,16 +1340,14 @@ mod nemochonk_kv_tests {
             );
         }
 
-        // Native MTP drafter KV supports bf16, fp8, i8 and rejects i4 / BMS.
         for (precision, expected) in [
             (KvPrecision::Bf16, GqaPlaneKvLayout::Bf16),
             (KvPrecision::Fp8, GqaPlaneKvLayout::Fp8),
-            (KvPrecision::I8, GqaPlaneKvLayout::I8),
         ] {
             let resolved = NemoChonkKvFormats::resolve(None, Some(precision)).unwrap();
             assert_eq!(resolved.draft, expected, "draft {precision}");
         }
-        for rejected in [KvPrecision::I4, KvPrecision::I4m, KvPrecision::I4mr] {
+        for rejected in [KvPrecision::I8, KvPrecision::I4, KvPrecision::I4m, KvPrecision::I4mr] {
             let err = NemoChonkKvFormats::resolve(None, Some(rejected)).unwrap_err();
             assert!(
                 matches!(err, KvFormatError::Unsupported { .. }),

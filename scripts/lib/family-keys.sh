@@ -70,7 +70,7 @@ family_kv_caches() {
     # BMS pages (i4m, i4m:i8) wait for their first hardware run with the engine (#506).
     ling3) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
     lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
-    nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8' ;;
+    nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
   esac
 }
 # MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.

@@ -304,6 +304,11 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
+NemoChonk's [target and draft KV settings](#attention-and-kv) are independent.
+FP8 uses 528 bytes per row including scales, compared with 1,024 bytes for BF16,
+excluding the indexer. The speed and quality effects of overriding either default
+are unmeasured.
+
 For private Hy4-flash coordinator builds, `CUTEAFD_WIP_HY4F_LIVE_CORE=ON` adds m80 live-row EXL3 route, core, and sum programs to K4/K5 MUL1 exports. The build default is `OFF`. Serving uses the paired programs only with `DECODE_GRAPH_BUCKETS=on` and complete rank coverage. Startup logs list the bucket widths that include experts in `expert_rungs`. Unpaired or mixed rungs retain exact expert execution.
 
 Optional levers that are off by default and trade precision or host resources
@@ -1459,6 +1464,11 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 | `HOST_CACHE_PLACEMENT` | `auto` | `auto`, `local`, `spark` | Prefix-cache host tier backing (`--host-cache-placement`). `auto` and `local` are accepted across all families (`local` pins coordinator host RAM; non-V4.1 families always resolve `auto` to `local`). On DeepSeek V4.1, `auto` prefers `local` whenever coordinator host admission fits the `HOST_CACHE_BYTES` quota (using the exact same host budget as the admission solver): local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free (earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately). When coordinator host admission cannot fit the quota locally, `auto` promotes to 2 MiB-striped Spark `remote-arena/kv` if Spark attic has headroom for the full stripe-aligned quota after protecting an otherwise-fitting `ENGRAM_PLACEMENT=auto` (or explicit `spark`), all Spark peers share one coordinator RDMA endpoint, and every participating coordinator GPU passes `GpuLandingProbe::usable()`, emitting a structured `[UNQUALIFIED_WORK]` warning (`target="cuteafd::unqualified_work"`, `area="host_cache_placement"`) on every `auto -> spark` promotion and staying `local` with an explicit reason whenever Spark attic is short, Engram would be starved, or RDMA/GPUDirect prechecks fail. If live Spark `remote-arena/kv` setup or attachment fails under `auto` before any Spark commit or after confirmed all-rank Spark cleanup, startup falls back cleanly to `off` (no host tier, retaining full host-off GPU prefix snapshots via the full host-off device mark slot count — at least 2 — reserved when `auto` promotes to `spark`, emitting a warning and republishing `host-cache-placement=off`). Explicit `spark` is supported for DeepSeek V4.1 only (rejected fail-closed for all other families), keeps 2 device staging marks, preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`), and fails closed unless Sparks are present, every participating coordinator GPU passes `GpuLandingProbe::usable()`, snapshot allocations are 4 KiB dma-buf exportable, and every Spark rank commits its `remote-arena/kv` grant. |
 
 ## Attention and KV
+
+NemoChonk Nano and Flash store DSA target rows in `fp8` by default
+(`GQA_KV_CACHE=bf16` selects BF16) and native MTP rows in `bf16` by default
+(`DRAFT_KV_CACHE=fp8` selects FP8). Both caches require matching K and V
+precision. The launcher, planner and server reject integer K1 and BMS formats.
 
 The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results remain in the [benchmark archive](../benchmarks/README.md#v5-hqa-comparison).
 

@@ -1,5 +1,7 @@
 //! NemoChonk state and cache owners, rankwise, in exact padded layouts (RFC §4.2B).
 //!
+//! K1 integer rows below are sizing-only. Serving supports FP8 and BF16.
+//!
 //! | Owner (per coordinator rank) | Sized by | Bytes |
 //! |---|---|---|
 //! | GDP recurrent state `S` (FP32) | `CONCURRENCY` state slots | `n_gdp x H/rank x v_dim x qk_dim x 4` per slot |
@@ -112,7 +114,7 @@ pub fn dsa_kv_record_bytes(
 ) -> Result<u64> {
     ensure!(
         layout.bms_layout().is_none(),
-        "NemoChonk DSA KV does not support BMS layout {} yet; use bf16, fp8, i8, i8:i4, or i4",
+        "NemoChonk DSA KV does not support BMS layout {}. Use fp8 or bf16",
         layout.label()
     );
     ensure!(kv_heads > 0, "NemoChonk DSA kv_heads must be positive");
