@@ -1212,7 +1212,7 @@ mod tests {
         assert_eq!(named["format"]["type"], "sequence");
         assert_eq!(
             named["format"]["elements"][0],
-            json!({"type":"any_tokens","exclude_tokens":[custom_ids.think_close]})
+            json!({"type":"any_text","excludes":["</think:opensource>"]})
         );
         assert_eq!(
             named["format"]["elements"][1],

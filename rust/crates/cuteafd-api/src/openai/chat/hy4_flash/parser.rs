@@ -34,6 +34,7 @@ pub struct Hy4ParserOptions {
 enum Mode {
     Reasoning,
     Content,
+    JsonAnswer,
     CallsBlock,
     CallName,
     ArgKey,
@@ -61,6 +62,7 @@ pub struct Hy4OutputParser {
     calls: usize,
     stop: Option<GlmStop>,
     stream_args: ArgStream,
+    json_answer: bool,
 }
 
 impl Hy4OutputParser {
@@ -83,7 +85,19 @@ impl Hy4OutputParser {
             calls: 0,
             stop: None,
             stream_args: ArgStream::new(stream_args),
+            json_answer: false,
         }
+    }
+
+    pub(crate) fn with_json_answer(mut self, enabled: bool) -> Self {
+        self.json_answer = enabled;
+        self
+    }
+
+    // Native control tokens stop generation before text decoding. Inside a
+    // JSON answer their ordinary text spellings are literal data.
+    fn stop_markers(&self) -> &'static [&'static str] {
+        if self.mode == Mode::JsonAnswer { &[] } else { &STOP_MARKERS }
     }
 
     fn tools_enabled(&self) -> bool {
@@ -127,7 +141,7 @@ impl Hy4OutputParser {
             }
         }
         if include_stops {
-            for &m in &STOP_MARKERS {
+            for &m in self.stop_markers() {
                 if let Some(pos) = self.pending.find(m) {
                     if best.is_none_or(|(b, _, _)| pos < b) {
                         best = Some((pos, m, true));
@@ -154,7 +168,7 @@ impl Hy4OutputParser {
             .unwrap_or(0);
         if include_stops {
             hold = hold.max(
-                STOP_MARKERS
+                self.stop_markers()
                     .iter()
                     .map(|&m| held_prefix(&self.pending, m))
                     .max()
@@ -237,9 +251,16 @@ impl Hy4OutputParser {
                 }
                 false
             }
-            Mode::Content => {
-                let markers: &[&str] = if self.tools_enabled() {
-                    &[THINK_OPEN, TOOL_CALLS_OPEN, TOOL_CALL_OPEN]
+            Mode::Content | Mode::JsonAnswer => {
+                // After reasoning the grammar chooses either a complete JSON
+                // value or an XML tool block. Only the latter starts with '<'.
+                if self.mode == Mode::Content && self.json_answer
+                    && self.pending.trim_start().starts_with(|c| c != '<')
+                {
+                    self.mode = Mode::JsonAnswer;
+                }
+                let markers: &[&str] = if self.mode == Mode::JsonAnswer {
+                    &[]
                 } else {
                     &[THINK_OPEN, TOOL_CALLS_OPEN, TOOL_CALL_OPEN]
                 };

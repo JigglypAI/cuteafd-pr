@@ -1,0 +1,171 @@
+//! Check the shared reasoning boundary against the actual parser and tokenizer
+//! selected by each installed profile. Hy4's tool scenarios live in tests.
+use super::*;
+use anyhow::Context;
+use axum::{body::Body, http::Request};
+use cuteafd_api::openai::{self, ModelEncoding as Encoding, ModelProfile, NativeLimits, chat::*};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn native_reasoning_close_matches_parser() -> Result<()> {
+    let (Some(path), Some(home)) = (
+        std::env::var_os("CUTEAFD_NATIVE_LIB"),
+        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"),
+    ) else {
+        return Ok(());
+    };
+    // SAFETY: the native DSO outlives the local grammar compilers and matchers.
+    let library = unsafe { NativeLibrary::load(path)? };
+    for (name, revision) in [
+        (
+            "deepseek-ai--DeepSeek-V4-Flash-0731",
+            "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+        ),
+        (
+            "zai-org--GLM-5.3-Flash",
+            "eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
+        ),
+        (
+            "inclusionAI--Ling-3.2-flash",
+            "e3042e5f03c61d012b1574a0956bb03b16f464fc",
+        ),
+        (
+            "Qwen--Qwen3.8-Flash-Next",
+            "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+        ),
+        (
+            "Qwen--Qwen4-35B-A3B",
+            "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+        ),
+        (
+            "LiquidAI--LFM3-1.7B",
+            "1da06bec6a819da10b54c67e5c90972b46d81871",
+        ),
+        (
+            "stepfun-ai--Step-5-Preview",
+            "364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
+        ),
+        (
+            "Amazon-FMR--Ergo",
+            "746d7568105afa62f08e88f7632cef007897e1be",
+        ),
+        (
+            "baidu--ERNIE-5.5-Flash-Preview-BF16",
+            "33a9925b17506c5ff57accac2b31a6520c951c4e",
+        ),
+    ] {
+        let snapshot =
+            PathBuf::from(&home).join(format!("hub/models--{name}/snapshots/{revision}"));
+        if !snapshot.exists() {
+            continue;
+        }
+        eprintln!("checking {name}");
+        let p = &snapshot;
+        let (encoding, close) = match name {
+            "deepseek-ai--DeepSeek-V4-Flash-0731" => (Encoding::DeepseekV4, "</think>"),
+            "zai-org--GLM-5.3-Flash" => (
+                Encoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "inclusionAI--Ling-3.2-flash" => (
+                Encoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "Qwen--Qwen3.8-Flash-Next" => (
+                Encoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "Qwen--Qwen4-35B-A3B" => (
+                Encoding::Qwen4Moe(Arc::new(qwen4_moe::Qwen4MoeEncoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "LiquidAI--LFM3-1.7B" => (
+                Encoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "stepfun-ai--Step-5-Preview" => (
+                Encoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(p)?)),
+                "</think>",
+            ),
+            "Amazon-FMR--Ergo" => (
+                Encoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(p)?)),
+                "<ctrl2>",
+            ),
+            "baidu--ERNIE-5.5-Flash-Preview-BF16" => (
+                Encoding::Ernie55Flash(Arc::new(ernie55_flash::ErnieEncoding::from_snapshot(p)?)),
+                "</ernie:think>",
+            ),
+            _ => unreachable!(),
+        };
+        let id_parser = encoding.requires_generated_token_ids();
+        let config: Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+        let vocab = config["text_config"]["vocab_size"]
+            .as_u64()
+            .or_else(|| config["vocab_size"].as_u64())
+            .context("vocab size")? as usize;
+        let mut compiler = Compiler::with_vocab(
+            &library,
+            snapshot.join("tokenizer.json"),
+            vocab,
+            encoding.eos_token_ids(),
+        );
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(p)?;
+        let ids = tokenizer.encode_ids(close)?;
+        assert_eq!(ids.len(), 1, "{name}");
+        let mut spelled = tokenizer.encode_ids("<")?;
+        spelled.extend(tokenizer.encode_ids(&close[1..])?);
+        assert!(!spelled.contains(&ids[0]) && spelled.len() > 1);
+        assert_eq!(tokenizer.decode_ids(&spelled, false)?.text, close);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = openai::router_for_model(
+            tx,
+            NativeLimits::default(),
+            Arc::new(std::sync::Mutex::new(Value::Null)),
+            std::time::Duration::from_secs(25),
+            openai::ConsoleHub::disabled(),
+            ModelProfile::new(name, encoding),
+        );
+        let body = json!({"model":name,"messages":[{"role":"user","content":"What is 2 + 2?"}],"thinking":{"type":"enabled"},"response_format":{"type":"regex","regex":"4"}});
+        let task = tokio::spawn(
+            app.oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))?,
+            ),
+        );
+        let job = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await?
+            .context("no request")?;
+        task.abort();
+        let spec = job.constraint.context("missing grammar")?;
+        let mut state = compiler.matcher(&spec)?;
+        let last = spelled.pop().unwrap();
+        for id in spelled {
+            state.accept(id)?;
+        }
+        let permitted = state
+            .mask()?
+            .is_none_or(|bits| bits[last as usize / 32] & (1 << (last % 32)) != 0);
+        assert_eq!(permitted, id_parser, "{name} spelled final piece");
+        assert_eq!(
+            state.matcher.fork()?.accept_token(last)?,
+            id_parser,
+            "{name}"
+        );
+        // Partial lookalike and ordinary prose must still permit the control ID.
+        for id in tokenizer.encode_ids("x>")? {
+            state.accept(id)?;
+        }
+        state.accept(ids[0])?;
+        for id in tokenizer.encode_ids("4")? {
+            state.accept(id)?;
+        }
+        assert!(state.matcher.is_completed()?);
+        eprintln!(
+            "close verified {name} token={} id_parser={id_parser}",
+            ids[0]
+        );
+    }
+    Ok(())
+}

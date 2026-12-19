@@ -119,21 +119,22 @@ impl ModelEncoding {
         }
     }
 
-    fn think_close_token_id(&self) -> Option<u32> {
-        match self {
-            Self::DeepseekV4 | Self::DeepseekV41 => Some(DEEPSEEK_THINK_CLOSE_TOKEN_ID),
-            Self::Glm(encoding) => Some(encoding.tokens().think_close),
-            Self::Qwen(encoding) => Some(encoding.tokens().think_close),
-            Self::Lfm3(encoding) => Some(encoding.tokens().think_close),
-            Self::Qwen4Moe(_) => Some(248069),
-            Self::Kimi(_) | Self::Mistral(_) | Self::MiniMax(_) | Self::Inkling(_) => None,
-            Self::Step5(encoding) => Some(encoding.tokens().think_close),
-            Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
-            Self::Ernie55Flash(encoding) => Some(encoding.think_close_token_id()),
-            Self::Ling3(encoding) => Some(encoding.tokens().think_close),
-            Self::Ergo(encoding) => Some(encoding.tokens().think_close),
-            Self::Muse(_) => None,
-        }
+    fn reasoning_close(&self) -> Option<constraints::ReasoningClose> {
+        use constraints::ReasoningClose::{Text, Token};
+        Some(match self {
+            Self::DeepseekV4 | Self::DeepseekV41 => Text(DEEPSEEK_THINK_CLOSE_TOKEN_ID, "</think>"),
+            Self::Glm(encoding) => Text(encoding.tokens().think_close, glm5::parser::THINK_CLOSE),
+            Self::Qwen(encoding) => Text(encoding.tokens().think_close, qwen4::parser::THINK_CLOSE),
+            Self::Lfm3(encoding) => Text(encoding.tokens().think_close, lfm3::parser::THINK_CLOSE),
+            Self::Step5(encoding) => Text(encoding.tokens().think_close, qwen4::parser::THINK_CLOSE),
+            Self::Hy4Flash(encoding) => Text(encoding.tokens().think_close, hy4_flash::THINK_CLOSE),
+            Self::Ernie55Flash(encoding) => Text(encoding.think_close_token_id(), ernie55_flash::THINK_END),
+            Self::Ergo(encoding) => Text(encoding.tokens().think_close, ergo::THINK_CLOSE),
+            Self::Qwen4Moe(_) => Token(qwen4_moe::output::THINK_CLOSE),
+            // Separate channel grammars below.
+            Self::Kimi(_) | Self::Mistral(_) | Self::MiniMax(_) | Self::Inkling(_) |
+            Self::Ling3(_) | Self::Muse(_) => return None,
+        })
     }
 }
 
@@ -1229,20 +1230,20 @@ fn build_shielded(
             converted.conversation.tool_choice, selection.required, parallel,
             assistance || response_format.as_ref().is_some_and(|v| v["type"] != "text"), syntax).map_err(Rejection::bad)?
     };
-    let constraint = match (&profile.encoding, profile.encoding.think_close_token_id()) {
+    let constraint = match (&profile.encoding, profile.encoding.reasoning_close()) {
         (ModelEncoding::Inkling(_), _) => constraints::inkling_response_constraint(response_format.clone(), tool_constraints.as_ref()),
         (ModelEncoding::Ling3(encoding), _) => constraints::ling_response_constraint(response_format.clone(),
             converted.conversation.thinking_mode, tool_constraints.as_ref(),
-            encoding.tokens().think_close, encoding.tokens().tool_call[0]),
+            encoding.tokens().think_close),
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
-            constraints::response_constraint(response_format.clone(), false, tool_constraints.as_ref(), 0),
+            constraints::response_constraint(response_format.clone(), tool_constraints.as_ref(), None),
         (ModelEncoding::Muse(_), _) => constraints::muse_response_constraint(response_format.clone(), tool_constraints.as_ref()),
         (ModelEncoding::Mistral(encoding), _) => constraints::mistral_response_constraint(output_format.cloned(),
             tool_constraints.as_ref(), encoding.tokens().think),
         (ModelEncoding::MiniMax(encoding), _) => constraints::minimax_response_constraint(response_format.clone(),
             tool_constraints.as_ref(), encoding.tokens().think),
-        (_, Some(token)) => constraints::response_constraint(response_format.clone(), converted.conversation.thinking_mode,
-            tool_constraints.as_ref(), token),
+        (_, Some(close)) => constraints::response_constraint(response_format.clone(), tool_constraints.as_ref(),
+            converted.conversation.thinking_mode.then_some(close)),
         (_, None) => constraints::kimi_response_constraint(response_format.clone(), converted.conversation.thinking_mode,
             tool_constraints.as_ref()),
     }.map_err(Rejection::bad)?;
@@ -1382,7 +1383,8 @@ fn build_shielded(
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions {
                 thinking: thinking.enabled, tools: tools_offered.then(|| converted.conversation.tools.clone()),
-                stop_sequences: stop_sequences.clone(), id: id.clone() }, stream_args).with_ling_roles();
+                stop_sequences: stop_sequences.clone(), id: id.clone() }, stream_args).with_ling_roles()
+                .with_json_answer(response_validator.is_some());
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
@@ -1400,7 +1402,8 @@ fn build_shielded(
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: converted.parsing_options.stop_sequences.clone(), id: id.clone() }, stream_args);
+                stop_sequences: converted.parsing_options.stop_sequences.clone(), id: id.clone() }, stream_args)
+                .with_json_answer(response_validator.is_some());
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
@@ -1474,7 +1477,7 @@ fn build_shielded(
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone(),
-                id: id.clone() }, stream_args);
+                id: id.clone() }, stream_args).with_json_answer(response_validator.is_some());
             (prompt, Vec::new(), OutputProcessor::Hy4Flash(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::MiniMax(encoding), raw, _thinking)) => {

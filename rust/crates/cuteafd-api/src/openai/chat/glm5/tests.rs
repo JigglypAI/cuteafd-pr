@@ -838,6 +838,35 @@ fn an_unreadable_argument_returns_its_whole_call_as_content() {
 }
 
 #[test]
+fn glm_json_markers_remain_literal_across_every_split() {
+    for (ling, role) in [(false, "<|user|>"), (true, "<|role_end|>")] {
+        check_json_markers(ling, role);
+    }
+}
+
+fn check_json_markers(ling: bool, role: &str) {
+    let answer = json!({"history": TYPED_CALLS, "turn": role, "example": GLMRT_CALLS}).to_string();
+    let wire = format!("{answer}{role}ignored");
+    for stop in [None, Some("<tool_call>"), Some("<tool_call>lookup")] {
+        let mut opts = options(false, Some(tools()));
+        opts.stop_sequences = stop.into_iter().map(String::from).collect();
+        let (text, end) = match stop {
+            Some(s) => (&answer[..answer.find(s).unwrap()], GlmStop::Sequence(s.into())),
+            None => (answer.as_str(), GlmStop::Marker(role.into())),
+        };
+        let expected = Projection { content: text.into(), stop: Some(end), ..Default::default() };
+        for (index, _) in wire.char_indices() {
+            let mut parser = GlmOutputParser::new(opts.clone()).with_json_answer(true);
+            if ling { parser = parser.with_ling_roles(); }
+            let mut chunks = parser.push(&wire[..index]);
+            chunks.extend(parser.push(&wire[index..]));
+            chunks.extend(parser.finish());
+            assert_eq!(project(&chunks, parser.stop().cloned()), expected, "split at {index}, stop {stop:?}");
+        }
+    }
+}
+
+#[test]
 fn turn_markers_and_client_stop_sequences_end_output() {
     let projection = parse_everywhere(&options(true, Some(tools())),
         "Call it.</think><tool_call>lookup<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call><|observation|>ignored");
@@ -1009,7 +1038,7 @@ mod router {
                 let grammar: Value = serde_json::from_str(&job.constraint.as_ref().unwrap().0).unwrap();
                 let format = &grammar["format"];
                 assert_eq!((format["type"].as_str(), format["elements"][1]["token"].as_u64()), (Some("sequence"), Some(154_842)));
-                assert_eq!(format["elements"][0]["exclude_tokens"], json!([154_842]));
+                assert_eq!(format["elements"][0], json!({"type":"any_text","excludes":["</think>"]}));
                 let calls = &format["elements"][2];
                 assert_eq!((calls["type"].as_str(), calls["at_least_one"].as_bool(), calls["stop_after_first"].as_bool()),
                     (Some("tags_with_separator"), Some(true), Some(true)));

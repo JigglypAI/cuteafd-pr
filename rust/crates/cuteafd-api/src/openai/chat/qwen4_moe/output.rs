@@ -34,7 +34,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-const THINK_CLOSE: u32 = 248069;
+pub(crate) const THINK_CLOSE: u32 = 248069;
 pub(crate) const TOOL_OPEN: u32 = 248058;
 pub(crate) const TOOL_CLOSE: u32 = 248059;
 

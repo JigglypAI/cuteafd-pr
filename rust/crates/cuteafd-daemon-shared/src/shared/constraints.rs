@@ -229,6 +229,11 @@ impl State<'_> {
 }
 
 #[cfg(test)]
+mod reasoning;
+#[cfg(test)]
+mod fragmented;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -806,6 +811,7 @@ mod tests {
             assert_eq!(tokenizer.encode_ids("</").unwrap(), vec![358], "{label}");
             assert_eq!(tokenizer.encode_ids("<a").unwrap(), vec![24_011], "{label}");
 
+            let spelled_close = spelled_variants(&tokenizer, hy4_flash::THINK_CLOSE, ids.think_close);
             let spelled_calls_open = spelled_variants(&tokenizer, hy4_flash::TOOL_CALLS_OPEN, t.tool_calls[0]);
             let spelled_call_open = spelled_variants(&tokenizer, hy4_flash::TOOL_CALL_OPEN, t.tool_call[0]);
 
@@ -1115,6 +1121,14 @@ mod tests {
                             }
                         }
                         Step::ThinkClose => {
+                            for (kind, spelling) in &spelled_close {
+                                assert_eq!(
+                                    try_accept_sequence(&state.matcher, vocab, spelling),
+                                    Some(spelling.len() - 1),
+                                    "{ctx}: spelled reasoning close {kind} {spelling:?}"
+                                );
+                            }
+                            eprintln!("{ctx}: three spelled reasoning closes refused at completion");
                             expected_wire.push_str(hy4_flash::THINK_CLOSE);
                             let mask = state.mask().unwrap().map(|m| m.to_vec());
                             if let Some(ref m) = mask {
@@ -1379,19 +1393,55 @@ mod tests {
                     assert!(plain.terminated());
                 }
 
-                // In auto + response_format=json_object, also confirm the JSON-object branch
-                // accepts valid JSON, refuses spelled openers, completes to EOS, and returns 200.
-                if sc.is_json_object {
-                    let (mut json_rx, json_task) = spawn_request(&sc.req_body);
+                // A spelled opener cannot select the tool branch. Inside a JSON
+                // string the very same BPE pieces are legal answer content.
+                if !sc.is_json_object {
+                    continue;
+                }
+                let answers = [
+                    r#"{"a":"<tool_calls:opensource>"}"#,
+                    r#"{"city":"Paris","ok":true,"a":"<tool_calls:opensource>","b":"<tool_call:opensource>"}"#,
+                    r#"{"a":"</think:opensource><think:opensource><tool_calls:opensource><tool_call:opensource>"}"#,
+                ];
+                for (answer, stream) in answers.into_iter().flat_map(|a| [(a, false), (a, true)]) {
+                    let joint = answer.contains(hy4_flash::THINK_CLOSE);
+                    let mut body = sc.req_body.clone();
+                    body["stream"] = json!(stream);
+                    if joint {
+                        body["response_format"] = json!({"type":"json_schema","json_schema":{
+                            "name":"quoted_controls","strict":true,"schema":{
+                                "type":"object","properties":{"a":{"type":"string"}},
+                                "required":["a"],"additionalProperties":false
+                            }
+                        }});
+                    }
+                    let (mut json_rx, json_task) = spawn_request(&body);
                     let json_req = tokio::time::timeout(std::time::Duration::from_secs(30), json_rx.recv())
                         .await
                         .unwrap()
                         .unwrap();
                     let json_spec = json_req.constraint.as_ref().expect("json_object+tools must be constrained");
                     let mut jm = compiler.matcher(json_spec).unwrap();
-                    let json_wire = "Answering directly in JSON.</think:opensource>{\"city\":\"Paris\",\"ok\":true}";
-                    let json_toks = tokenizer.encode_ids(json_wire).unwrap();
+                    let prefix = "Answering directly in JSON.</think:opensource>";
+                    let mut json_toks = tokenizer.encode_ids(prefix).unwrap();
+                    for ch in answer.chars() {
+                        json_toks.extend(tokenizer.encode_ids(&ch.to_string()).unwrap());
+                    }
+                    assert!(!json_toks.iter().any(|id| *id == t.tool_calls[0] || *id == t.tool_call[0]));
+                    assert_eq!(json_toks.iter().filter(|&&id| id == ids.think_close).count(), 1);
+                    let (_, chars) = spelled_close.iter().find(|(kind, _)| *kind == "chars").unwrap();
+                    assert_eq!(json_toks.windows(chars.len()).any(|w| w == chars.as_slice()), joint);
+                    let json_wire = tokenizer.decode_ids(&json_toks, false).unwrap().text;
+                    assert_eq!(json_wire, format!("{prefix}{answer}"));
                     for &tok in &json_toks {
+                        if tok == ids.think_close {
+                            // The same pieces are prohibited in reasoning and literal
+                            // data in the schema-constrained string below.
+                            assert_eq!(try_accept_sequence(&jm.matcher, vocab, chars), Some(chars.len() - 1));
+                        }
+                        if let Some(mask) = jm.mask().unwrap() {
+                            assert!(is_allowed(mask, tok), "{ctx}: JSON branch masked {tok}");
+                        }
                         jm.accept(tok).unwrap();
                         if tok == ids.think_close {
                             assert_openers_refused(&jm.matcher, &format!("{ctx}@json-branch-post-think"), true);
@@ -1410,15 +1460,13 @@ mod tests {
                             prompt_usage: openai::PromptUsage { prompt_tokens: 10, prompt_cache_hit_tokens: 0 },
                         }))
                         .unwrap();
-                    for ch in json_wire.chars() {
-                        json_req
-                            .events
-                            .send(Ok(openai::InferenceChunk::Text {
-                                content: ch.to_string(),
-                                content_tokens: 1,
-                            }))
-                            .unwrap();
+                    let mut decoder = tokenizer.stream_decoder(false);
+                    for &tok in &json_toks {
+                        if let Some(content) = decoder.step(tok).unwrap() {
+                            json_req.events.send(Ok(openai::InferenceChunk::Text { content, content_tokens: 1 })).unwrap();
+                        }
                     }
+                    assert!(decoder.finish().unwrap().is_none());
                     json_req
                         .events
                         .send(Ok(openai::InferenceChunk::Finish {
@@ -1428,9 +1476,29 @@ mod tests {
                     let json_resp = json_task.await.unwrap();
                     assert_eq!(json_resp.status(), axum::http::StatusCode::OK, "{ctx}: json branch HTTP 200");
                     let json_bytes = axum::body::to_bytes(json_resp.into_body(), 1 << 20).await.unwrap();
-                    let json_body: Value = serde_json::from_slice(&json_bytes).unwrap();
-                    assert_eq!(json_body["choices"][0]["message"]["content"], "{\"city\":\"Paris\",\"ok\":true}");
-                    assert!(json_body["choices"][0]["message"]["tool_calls"].is_null());
+                    if stream {
+                        let sse = std::str::from_utf8(&json_bytes).unwrap();
+                        assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+                        let mut visible = String::new();
+                        let mut reason = String::new();
+                        for data in sse.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                            if data == "[DONE]" { continue; }
+                            let frame: Value = serde_json::from_str(data).unwrap();
+                            let delta = &frame["choices"][0]["delta"];
+                            assert!(delta["tool_calls"].is_null(), "{frame}");
+                            visible.push_str(delta["content"].as_str().unwrap_or_default());
+                            reason.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+                        }
+                        assert_eq!(visible, answer);
+                        assert_eq!(reason, "Answering directly in JSON.");
+                    } else {
+                        let json_body: Value = serde_json::from_slice(&json_bytes).unwrap();
+                        let message = &json_body["choices"][0]["message"];
+                        assert_eq!(message["content"], answer);
+                        assert_eq!(message["reasoning_content"], "Answering directly in JSON.");
+                        assert!(message["tool_calls"].is_null());
+                    }
+                    eprintln!("{ctx} json quoted tags joint={joint} stream={stream} accepted");
                 }
             }
         }

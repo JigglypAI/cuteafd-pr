@@ -75,6 +75,24 @@ enum Mode { Reasoning, Content, Name, Key, ValueStart, Value, KeyOrEnd, Skip, Lo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence }
 
+// Track only decoded answer text. Delimiters in reasoning or XML tool
+// arguments have their own parser modes. A backslash can end a chunk.
+#[derive(Debug, Clone, Copy)]
+enum JsonString { Outside, Quoted, Escape }
+
+impl JsonString {
+    fn consume(&mut self, text: &str) {
+        for byte in text.bytes() {
+            *self = match (*self, byte) {
+                (Self::Outside, b'"') | (Self::Escape, _) => Self::Quoted,
+                (Self::Quoted, b'\\') => Self::Escape,
+                (Self::Quoted, b'"') => Self::Outside,
+                (state, _) => state,
+            };
+        }
+    }
+}
+
 /// A call being read; nothing of it goes out before its closing tag.
 #[derive(Debug, Default)]
 struct Call {
@@ -102,6 +120,7 @@ pub struct GlmOutputParser {
     /// Ling shares GLM XML argument syntax but has native role delimiters and
     /// permits a tool call to end reasoning without an explicit close.
     ling_roles: bool,
+    json_answer: Option<JsonString>,
     pending: String,
     call: Option<Call>,
     calls: usize,
@@ -126,9 +145,14 @@ impl GlmOutputParser {
     pub fn with_stream_args(mut options: GlmParserOptions, stream_args: bool) -> Self {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
-        Self { options, mode, ling_roles: false, pending: String::new(), call: None, calls: 0, content_started: false,
+        Self { options, mode, ling_roles: false, json_answer: None, pending: String::new(), call: None, calls: 0, content_started: false,
             held_whitespace: String::new(), stop: None, stream_args: ArgStream::new(stream_args),
             streamed: false }
+    }
+
+    pub(crate) fn with_json_answer(mut self, enabled: bool) -> Self {
+        self.json_answer = enabled.then_some(JsonString::Outside);
+        self
     }
 
     pub(crate) fn with_ling_roles(mut self) -> Self {
@@ -220,8 +244,25 @@ impl GlmOutputParser {
         };
         let marker = marker.to_owned();
         let text: String = self.pending.drain(..index).collect();
-        self.pending.drain(..length);
         self.emit_text(text, out);
+        if self.mode == Mode::Content && kind != Marker::Sequence
+            && matches!(self.json_answer, Some(JsonString::Quoted))
+        {
+            // A decoded XML spelling inside a JSON string is data. Keep
+            // client stops active, even if one overlaps the opening '<'.
+            for seq in &self.options.stop_sequences {
+                if self.pending.starts_with(seq.as_str()) {
+                    self.halt(GlmStop::Sequence(seq.clone()));
+                    return false;
+                }
+                if !finishing && seq.starts_with(&self.pending) { return false; }
+            }
+            debug_assert!(marker.starts_with('<'));
+            self.pending.drain(..1);
+            self.emit_content("<", out);
+            return true;
+        }
+        self.pending.drain(..length);
         match kind {
             Marker::ThinkOpen => self.mode = Mode::Reasoning,
             Marker::ThinkClose => self.mode = Mode::Content,
@@ -249,6 +290,7 @@ impl GlmOutputParser {
             out.push(OutputChunk::Reasoning { content: text });
             return;
         }
+        if let Some(json) = &mut self.json_answer { json.consume(&text); }
         if self.calls == 0 { self.emit_content(&text, out); }
     }
 

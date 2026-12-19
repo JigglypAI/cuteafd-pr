@@ -143,7 +143,7 @@ fn structured_and_assisted_calls_cannot_bypass_reasoning_boundary() {
     assert!(built.prompt.contains("You must call at least one provided function."));
     assert!(!built.stop_token_ids.contains(&156896));
     let grammar: Value = serde_json::from_str(&built.constraint.unwrap().0).unwrap();
-    assert_eq!(grammar["format"]["elements"][0]["exclude_tokens"], json!([156904,156896]));
+    assert_eq!(grammar["format"]["elements"][0]["excludes"], json!(["</think>","<tool_call>"]));
     assert_eq!(grammar["format"]["elements"][1]["type"], "or");
     assert!(grammar.to_string().contains("glm_xml"));
     let mut disabled = body.clone();

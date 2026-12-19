@@ -184,3 +184,38 @@ fn hy4_from_snapshot_resolves_all_eight_tool_tokens_and_fails_closed_when_missin
         );
     }
 }
+
+#[test]
+fn hy4_json_answer_preserves_literal_xml_and_client_stops() {
+    use crate::openai::chat::glm5::parser::GlmStop;
+    let tool = ToolDefinition {
+        name: "read_file".into(),
+        description: None,
+        strict: None,
+        parameters: json!({"type":"object","properties":{}}),
+    };
+    let call = "<tool_calls:opensource><tool_call:opensource>read_file</tool_call:opensource></tool_calls:opensource>";
+    // json_schema also permits non-object roots. Split on every character
+    // boundary, including inside the escaped quote and the explicit stop.
+    for value in [json!({"a":super::TOOL_CALLS_OPEN}), json!([call, super::THINK_OPEN]),
+        json!(format!("中文 \"{call}\" {}", super::TOOL_RESPONSE_OPEN))] {
+        let answer = format!("  {value}");
+        let wire = format!("{answer}ENDignored");
+        for (cut, _) in wire.char_indices() {
+            let mut parser = Hy4OutputParser::new(Hy4ParserOptions {
+                tools: Some(vec![tool.clone()]), stop_sequences: vec!["END".into()], ..Default::default()
+            }).with_json_answer(true);
+            let mut chunks = parser.push(&wire[..cut]);
+            chunks.extend(parser.push(&wire[cut..]));
+            chunks.extend(parser.finish());
+            let mut text = String::new();
+            for chunk in chunks {
+                let OutputChunk::Raw { content } = chunk else { panic!("unexpected XML routing at {cut}") };
+                text.push_str(&content);
+            }
+            assert_eq!(text, answer, "split at {cut}");
+            assert_eq!(parser.tool_calls(), 0);
+            assert!(matches!(parser.stop(), Some(GlmStop::Sequence(seq)) if seq == "END"));
+        }
+    }
+}

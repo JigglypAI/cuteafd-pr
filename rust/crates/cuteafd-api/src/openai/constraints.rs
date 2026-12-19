@@ -5,10 +5,16 @@ use serde_json::{json, Value};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NativeConstraint(pub String);
 
-/// Compose the answer format, tool calls and (when thinking) a reasoning
-/// prefix ending at `think_close_token`.
-pub(super) fn response_constraint(format: Option<Value>, thinking: bool, tools: Option<&super::tools::ToolConstraints>,
-    think_close_token: u32) -> Result<Option<NativeConstraint>> {
+/// Match the parser's actual input. Text parsers see a delimiter even when
+/// BPE spells it in pieces. ID parsers keep such prose in the reasoning.
+pub(super) enum ReasoningClose {
+    Text(u32, &'static str),
+    Token(u32),
+}
+
+/// Compose the answer format, tool calls and optional reasoning prefix.
+pub(super) fn response_constraint(format: Option<Value>, tools: Option<&super::tools::ToolConstraints>,
+    close: Option<ReasoningClose>) -> Result<Option<NativeConstraint>> {
     let content = match format.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str) {
         None if format.is_none() => None,
         Some("text") => None,
@@ -39,10 +45,13 @@ pub(super) fn response_constraint(format: Option<Value>, thinking: bool, tools: 
         (Some(answer), _) => answer,
         (None, None) => return Ok(None),
     };
-    let format = if thinking {
-        json!({"type":"sequence", "elements":[
-            {"type":"any_tokens", "exclude_tokens":[think_close_token]},
-            {"type":"token", "token":think_close_token}, content]})
+    let format = if let Some(close) = close {
+        // Only the canonical token may cross into the constrained answer.
+        let (token, reasoning) = match close {
+            ReasoningClose::Text(id, text) => (id, json!({"type":"any_text", "excludes":[text]})),
+            ReasoningClose::Token(id) => (id, json!({"type":"any_tokens", "exclude_tokens":[id]})),
+        };
+        json!({"type":"sequence", "elements":[reasoning, {"type":"token", "token":token}, content]})
     } else { content };
     Ok(Some(NativeConstraint(serde_json::to_string(&json!({"type":"structural_tag", "format":format}))?)))
 }
@@ -51,9 +60,9 @@ pub(super) fn response_constraint(format: Option<Value>, thinking: bool, tools: 
 /// wildcard excludes both delimiters, so an assisted call cannot hide inside
 /// unconstrained reasoning and evade its tool schema.
 pub(super) fn ling_response_constraint(format: Option<Value>, thinking: bool,
-    tools: Option<&super::tools::ToolConstraints>, think_close: u32, tool_open: u32)
+    tools: Option<&super::tools::ToolConstraints>, think_close: u32)
     -> Result<Option<NativeConstraint>> {
-    let Some(constraint) = response_constraint(format, false, tools, 0)? else { return Ok(None) };
+    let Some(constraint) = response_constraint(format, tools, None)? else { return Ok(None) };
     if !thinking { return Ok(Some(constraint)); }
     let content = serde_json::from_str::<Value>(&constraint.0)?["format"].take();
     let close = json!({"type":"sequence","elements":[{"type":"token","token":think_close},content]});
@@ -62,7 +71,7 @@ pub(super) fn ling_response_constraint(format: Option<Value>, thinking: bool,
         None => close,
     };
     let format = json!({"type":"sequence","elements":[
-        {"type":"any_tokens","exclude_tokens":[think_close,tool_open]},continuation]});
+        {"type":"any_text","excludes":[super::chat::glm5::parser::THINK_CLOSE,super::chat::glm5::parser::TOOL_CALL]},continuation]});
     Ok(Some(NativeConstraint(serde_json::to_string(&json!({"type":"structural_tag","format":format}))?)))
 }
 
@@ -71,7 +80,7 @@ pub(super) fn ling_response_constraint(format: Option<Value>, thinking: bool,
 /// the other families.
 pub(super) fn mistral_response_constraint(format: Option<Value>, tools: Option<&super::tools::ToolConstraints>,
     think: [u32; 2]) -> Result<Option<NativeConstraint>> {
-    let Some(constraint) = response_constraint(format, false, tools, 0)? else { return Ok(None) };
+    let Some(constraint) = response_constraint(format, tools, None)? else { return Ok(None) };
     let content = serde_json::from_str::<Value>(&constraint.0)?["format"].take();
     let reasoning = json!({"type":"optional", "content":{"type":"sequence", "elements":[
         {"type":"token", "token":think[0]},
@@ -85,7 +94,7 @@ pub(super) fn mistral_response_constraint(format: Option<Value>, tools: Option<&
 /// prefix. Each reasoning/text/call channel closes independently; EOS ends the turn.
 pub(super) fn inkling_response_constraint(format: Option<Value>, tools: Option<&super::tools::ToolConstraints>)
     -> Result<Option<NativeConstraint>> {
-    let answer = response_constraint(format, false, None, 0)?
+    let answer = response_constraint(format, None, None)?
         .map(|constraint| serde_json::from_str::<Value>(&constraint.0).map(|mut v| v["format"].take()))
         .transpose()?;
     let tools = tools.filter(|tools| tools.format.is_some());
@@ -109,7 +118,7 @@ pub(super) fn inkling_response_constraint(format: Option<Value>, tools: Option<&
 /// MiniMax adaptively emits reasoning, a bare close prefix or neither.
 pub(super) fn minimax_response_constraint(format: Option<Value>, tools: Option<&super::tools::ToolConstraints>,
     think: [u32; 2]) -> Result<Option<NativeConstraint>> {
-    let Some(constraint) = response_constraint(format, false, tools, 0)? else { return Ok(None) };
+    let Some(constraint) = response_constraint(format, tools, None)? else { return Ok(None) };
     let content = serde_json::from_str::<Value>(&constraint.0)?["format"].take();
     let reasoning = json!({"type":"optional", "content":{"type":"or", "elements":[
         {"type":"token", "token":think[1]},
@@ -123,7 +132,7 @@ pub(super) fn minimax_response_constraint(format: Option<Value>, tools: Option<&
 /// boundary as a string; `<|close|>` alone also closes arguments and calls.
 pub(super) fn kimi_response_constraint(format: Option<Value>, thinking: bool,
     tools: Option<&super::tools::ToolConstraints>) -> Result<Option<NativeConstraint>> {
-    let answer = response_constraint(format, false, None, 0)?
+    let answer = response_constraint(format, None, None)?
         .map(|constraint| serde_json::from_str::<Value>(&constraint.0).map(|mut v| v["format"].take()))
         .transpose()?;
     let tools = tools.filter(|tools| tools.format.is_some());
@@ -154,7 +163,7 @@ pub(super) fn kimi_response_constraint(format: Option<Value>, thinking: bool,
 /// accepted where the grammar completes. Without a constraint, `Ok(None)`.
 pub(super) fn muse_response_constraint(format: Option<Value>, tools: Option<&super::tools::ToolConstraints>)
     -> Result<Option<NativeConstraint>> {
-    let answer = response_constraint(format, false, None, 0)?
+    let answer = response_constraint(format, None, None)?
         .map(|constraint| serde_json::from_str::<Value>(&constraint.0).map(|mut v| v["format"].take()))
         .transpose()?;
     let tools = tools.filter(|tools| tools.format.is_some());
@@ -209,14 +218,15 @@ mod tests {
     fn schema_survives_conversion_and_reasoning_wrap() {
         let schema = json!({"type":"object", "properties":{"value":{"const":"allowed"}}, "required":["value"]});
         for thinking in [false, true] {
-            let result = response_constraint(Some(json!({"type":"json_schema", "json_schema":{"schema":schema,"strict":false}})), thinking, None, 128822).unwrap().unwrap();
+            let result = response_constraint(Some(json!({"type":"json_schema", "json_schema":{"schema":schema,"strict":false}})), None,
+                thinking.then_some(ReasoningClose::Text(128822, "</think>"))).unwrap().unwrap();
             let encoded: Value = serde_json::from_str(&result.0).unwrap();
             let content = if thinking { &encoded["format"]["elements"][2] } else { &encoded["format"] };
             assert_eq!(content["json_schema"], schema);
             assert_eq!(content["strict"], false);
         }
-        assert!(response_constraint(Some(json!({"type":"json_schema"})), false, None, 128822).is_err());
-        assert!(response_constraint(Some(json!({"type":"json_schema","json_schema":{"schema":{"type":"invalid"}}})), false, None, 128822).is_err());
+        assert!(response_constraint(Some(json!({"type":"json_schema"})), None, None).is_err());
+        assert!(response_constraint(Some(json!({"type":"json_schema","json_schema":{"schema":{"type":"invalid"}}})), None, None).is_err());
     }
     #[test]
     fn validation_respects_modern_and_declared_legacy_tuple_dialects() {
