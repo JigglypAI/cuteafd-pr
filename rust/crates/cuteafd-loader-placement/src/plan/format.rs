@@ -296,7 +296,7 @@ impl QuantOperand {
     /// FITQ is excluded: only GLM Flash runs FITQ routed experts, and it reads
     /// [`Self::exl3_codebook`] for them.
     pub fn exl3_routed(&self) -> Option<(usize, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook)> {
-        self.exl3_codebook().filter(|&(_, codebook)| codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+        self.exl3_codebook().filter(|&(_, codebook)| !codebook.is_fitq())
     }
 
     /// EXL3 trellis bits and the marker-selected codebook (`mcg`, `mul1` or `fitq`).
@@ -691,7 +691,7 @@ fn fp4(members: &BTreeMap<String, &CheckpointTensor>, weight: &cuteafd_loader_io
 
 /// An EXL3 projection: `trellis` I16 `[K/16, N/16, 16 * bits]`, `suh` F16
 /// `[K]`, `svh` F16 `[N]` and one `mcg`/`mul1`/`fitq` I32 `[]` or `[1]` marker
-/// (a `fitq` module also stores `fitq_srow` F16 `[N]`).
+/// (a `fitq` module also stores `fitq_srow` F16 or F32 `[N]`).
 /// The marker remains in companions so routed contracts can require MCG.
 /// 3INST and packed `su`/`sv` stay unsupported, named by tensor.
 fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOperand, Malformed> {
@@ -718,7 +718,7 @@ fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOpe
         global_scale: None,
         input_scale: None,
         companions: [module.codebook.marker(), "suh", "svh"].into_iter()
-            .chain((module.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq).then_some("fitq_srow"))
+            .chain((module.codebook.is_fitq()).then_some("fitq_srow"))
             .map(Into::into).collect(),
         expert_scale: None,
     })

@@ -94,14 +94,14 @@ mod tests {
         assert!(mul1_layout.validate(&0xcbac1fedu32.to_le_bytes()).is_err());
         mul1_layout.validate(&0x83dcd12du32.to_le_bytes())?;
 
-        // FITQ markers hold the projection's tier width, not a multiplier.
+        // FITQ markers hold the projection's code key.
         let fitq_layout = ValidationLayout {
-            entries: vec![("projection.fitq".into(), cuteafd_loader_io::Exl3Codebook::Fitq.marker_value(6))],
+            entries: vec![("projection.fitq".into(), cuteafd_loader_io::Exl3Codebook::Fitq.marker_value(1046))],
             base: 0,
         };
         assert!(fitq_layout.validate(&4u32.to_le_bytes()).is_err());
         assert!(fitq_layout.validate(&0u32.to_le_bytes()).is_err());
-        fitq_layout.validate(&6u32.to_le_bytes())?;
+        fitq_layout.validate(&1046u32.to_le_bytes())?;
         Ok(())
     }
 }

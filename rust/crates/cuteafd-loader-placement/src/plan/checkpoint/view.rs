@@ -30,8 +30,6 @@ pub struct CheckpointView {
     engram_fp8: Option<Arc<EngramFp8>>,
     exl3_codebook: Option<Exl3CodebookDeclaration>,
     reply_ref: Option<Arc<ReplyRef>>,
-    /// The package's FITQ `codes.json` (the units of its Q codes), bound into the fingerprint.
-    fitq_codes: Option<Arc<Vec<u8>>>,
     companion: Option<Arc<super::Companion>>,
     /// This checkpoint's own tensors a companion's stand in for, with their shards.
     replaced: Arc<BTreeMap<String, String>>,
@@ -120,6 +118,13 @@ fn read_selected_config(
     }
     let config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    if let Some(text) = config.pointer("/text_config/quantization_config") {
+        let top = &config["quantization_config"];
+        if top["codebook"] == "fitq" || text["codebook"] == "fitq" {
+            ensure!(top["codebook"] == text["codebook"] && top.get("fitq_format") == text.get("fitq_format"),
+                "{config_name}: nested and top-level FITQ codebook or fitq_format disagree");
+        }
+    }
     if variant.is_none() && mode == CoreView::Fp8Compact {
         if super::header_policy::is_nemochonk_config(&config) {
             ensure!(
@@ -290,7 +295,6 @@ impl CheckpointView {
             bind("exlr8-v4-manifest-sha256", v4.sha256.as_bytes());
         }
         let mut quantize_config = None;
-        let mut stores_fitq_q = false;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {
             let path = snapshot.join(name);
             let bytes = if name == config_name { config_bytes.clone() } else { metadata_bytes(&path)? };
@@ -300,10 +304,6 @@ impl CheckpointView {
             };
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
-            // The parsed storage map keeps the FITQ codes it names; q4k6, a core code, has no unit to read.
-            stores_fitq_q |= name != config_name && value.get("tensor_storage").and_then(Value::as_object)
-                .is_some_and(|modules| modules.values().any(|module| module["codebook"].as_str()
-                    .is_some_and(|code| cuteafd_loader_io::formats::exl3_storage::fitq_q_key(code).is_some())));
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let weight_map = if snapshot.join(&index_name).is_file() {
@@ -345,21 +345,13 @@ impl CheckpointView {
             };
             bind("nemochonk-mxfp8-core", b"e4m3-ue8m0-block1x32");
         }
-        // A package's FITQ Q code units live in its codes.json; every view that stores a Q code reads and
-        // binds it. In any other view such a file means nothing, so it is neither opened nor bound.
-        let codes_path = snapshot.join(cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON);
-        let fitq_codes = if stores_fitq_q && codes_path.is_file() {
-            let bytes = metadata_bytes(&codes_path)?;
-            bind(cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON, &bytes);
-            Some(Arc::new(bytes))
-        } else { None };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
         let reply_ref = mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new);
         Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
-            reply_ref, metadata_digests, fitq_codes, companion: None, replaced: Arc::default(),
+            reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
             classification_headers: Arc::default() })
     }
 
@@ -467,8 +459,6 @@ impl CheckpointView {
     pub fn mode(&self) -> CoreView { self.mode }
     pub fn original_core_dtype(&self) -> Option<&str> { self.original_core_dtype.as_deref() }
     pub fn is_mc(&self) -> bool { self.metadata_digests.contains_key(MC_MANIFEST) }
-    /// The bytes of the package's FITQ `codes.json`, when it has one.
-    pub fn fitq_codes(&self) -> Option<&[u8]> { self.fitq_codes.as_deref().map(Vec::as_slice) }
     /// The core view this checkpoint serves, when it declares views at all (an MC checkpoint
     /// with `cuteafd-mc.json`). A plain checkpoint has only its own core: `None`, not
     /// `original`, so nothing downstream labels it with a view it cannot switch.
@@ -516,27 +506,6 @@ impl CheckpointView {
 mod tests {
     use super::*;
 
-    /// `codes.json` holds the units of Q codes. A storage map that names only q4k6 has none to read: the file,
-    /// even a broken one, is neither opened nor part of the view's identity.
-    #[test]
-    fn only_a_view_that_stores_a_q_code_reads_codes_json() {
-        let view = |codebook: &str, codes: Option<&str>| {
-            let dir = tempfile::tempdir().unwrap();
-            let write = |name: &str, value: String| std::fs::write(dir.path().join(name), value).unwrap();
-            write("config.json", serde_json::json!({"model_type": "qwen4_moe"}).to_string());
-            write("quantize_config.json", serde_json::json!({"bits": 4, "tensor_storage":
-                {"m.up_proj": {"quant_format": "exl3", "codebook": codebook, "stored_tensors": {}}}}).to_string());
-            if let Some(codes) = codes { write("codes.json", codes.into()); }
-            CheckpointView::select(dir.path(), CoreView::Original).unwrap()
-        };
-        for codebook in ["fitq_q4k6", "fitq_t6"] {
-            let with = view(codebook, Some("not JSON"));
-            assert!(with.fitq_codes().is_none() && with.fingerprint == view(codebook, None).fingerprint, "{codebook}");
-        }
-        let code = cuteafd_loader_io::Exl3Codebook::Fitq.native_name(1023);
-        assert_eq!(view(code, Some("{}")).fitq_codes(), Some(&b"{}"[..]), "{code}");
-    }
-
     #[test]
     fn dense_block_checksums_propagates_poisoned_lock_as_error() {
         let view = CheckpointView {
@@ -563,7 +532,6 @@ mod tests {
             engram_fp8: None,
             exl3_codebook: None,
             reply_ref: None,
-            fitq_codes: None,
             companion: None,
             replaced: Arc::default(),
             classification_headers: Arc::default(),
@@ -576,6 +544,22 @@ mod tests {
         .join();
         let err = view.dense_block_checksums("language_model.model.embed_tokens.weight").unwrap_err();
         assert!(err.to_string().contains("dense block checksums lock poisoned"), "{err:#}");
+    }
+
+    #[test]
+    fn fitq_top_and_nested_format_must_agree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = crate::plan::testing::kimi_k3_config();
+        let q = serde_json::json!({"quant_method":"exl3", "bits":4, "codebook":"fitq", "fitq_format":3});
+        cfg["quantization_config"] = q.clone();
+        cfg["text_config"]["quantization_config"] = q;
+        for fmt in [3, 2] {
+            cfg["text_config"]["quantization_config"]["fitq_format"] = fmt.into();
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg)?)?;
+            let selected = read_selected_config(dir.path(), CoreView::Original);
+            assert_eq!(selected.is_ok(), fmt == 3);
+        }
+        Ok(())
     }
 
     #[test]

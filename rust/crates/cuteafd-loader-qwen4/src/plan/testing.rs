@@ -258,9 +258,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft,
-        cuteafd_loader_io::formats::exl3_storage::fitq_q(bits).then_some(bits));
-    if cuteafd_loader_io::formats::exl3_storage::fitq_q(bits) { write_fitq_codes(dir, &[(1022, 0.5), (1023, 0.25), (1032, 0.1328258514404297), (1033, 0.11967027932405472)]); }
+    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST);

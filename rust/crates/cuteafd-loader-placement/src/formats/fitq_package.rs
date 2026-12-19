@@ -37,7 +37,7 @@ impl Layer {
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         ensure!(
             pair.iter().all(
-                |&k| !matches!(k, 8 | FITQ_Q4K6) && Exl3Codebook::Fitq.native_name(k) != "fitq"
+                |&k| k != 8 && Exl3Codebook::Fitq.native_name(k) != "fitq"
             ),
             "invalid routed code"
         );
@@ -45,7 +45,7 @@ impl Layer {
             matches!(
                 trellis_width(pair[1]).checked_sub(trellis_width(pair[0])),
                 Some(8 | 16)
-            ),
+            ) || pair == [4, FITQ_Q4K6],
             "invalid ordered FITQ pair"
         );
         ensure!(
@@ -88,8 +88,8 @@ pub fn plan_file(
 /// Input headers and tensor_storage must both contain just routed projections.
 /// GLM names drafter layers like backbone layers, so the model's num_hidden_layers
 /// is needed to keep drafter-only codes out of the base width check.
-/// A layer may use a single code, or two distinct rates up to one bit apart.
-/// Existing executable packages (including legacy 4+6) use their own decoder policy.
+/// A layer may use a single code, the canonical K4 pair, or two rates up to one bit apart.
+/// Existing executable packages (including 4+q4k6) use their own decoder policy.
 pub fn plan(
     headers: &[SafetensorsTensorMetadata],
     metadata: &Value,
@@ -123,7 +123,7 @@ fn plan_map(
             .context("missing routed layer")?;
         let key = module.bits;
         ensure!(
-            !matches!(key, 8 | FITQ_Q4K6),
+            key != 8,
             "{name}: unsupported routed code {}",
             bits_tag(key)
         );
@@ -136,7 +136,7 @@ fn plan_map(
             ensure!(entry.codes.len() <= 2, "{layer}: more than two FITQ codes");
             if let [lo, hi] = entry.codes.as_slice() {
                 ensure!(
-                    matches!(trellis_width(*hi) - trellis_width(*lo), 8 | 16),
+                    matches!(trellis_width(*hi) - trellis_width(*lo), 8 | 16) || [*lo, *hi] == [4, FITQ_Q4K6],
                     "{layer}: invalid FITQ pair {} + {}",
                     bits_tag(*lo),
                     bits_tag(*hi)
@@ -148,7 +148,7 @@ fn plan_map(
         for (field, bytes) in [
             (&mut entry.trellis, trellis_bytes(k, n, key) as u64),
             (&mut entry.signs, 2 * (k as u64 + n as u64)),
-            (&mut entry.row_scales, 2 * n as u64),
+            (&mut entry.row_scales, module.codebook.row_scale_bytes(n) as u64),
             (&mut entry.markers, 4),
         ] {
             add(field, bytes)?;
@@ -168,7 +168,7 @@ mod tests {
     use super::*;
     use cuteafd_core::DType;
     use cuteafd_loader_io::formats::exl3_storage::{
-        bits_per_weight, Exl3Codebook, FITQ_Q2K3, FITQ_Q2K3P5, FITQ_Q3K3,
+        bits_per_weight, Exl3Codebook, FITQ_Q2K3P5,
     };
     use serde_json::json;
     use std::{fs, path::PathBuf};
@@ -350,36 +350,29 @@ mod tests {
                 map["tensor_storage"][&name] = entry;
             }
             let plan = plan_headers(&members, &map, 1)?;
-            require_no_dispatch(&members, &map)?;
+            if keys != [4, FITQ_Q4K6] { require_no_dispatch(&members, &map)?; }
             Ok::<_, anyhow::Error>(plan)
         };
-        for low in [3, FITQ_Q2K3, FITQ_Q3K3] {
-            let mixed = pair(&[4, low])?;
-            let layer = &mixed[LAYER];
-            assert_eq!(layer.codes, [low, 4]);
-            assert_eq!((layer.trellis, layer.stored_bytes), (57344, 60424));
-            println!("3+4 header plan {layer:?}");
-        }
-        assert_eq!(pair(&[FITQ_Q2K3P5, 3])?[LAYER].codes, [3, FITQ_Q2K3P5]);
-        let q3_half = pair(&[FITQ_Q3K3, 10325])?;
-        assert_eq!(q3_half[LAYER].codes, [10325, FITQ_Q3K3]);
+        let q3_half = pair(&[FITQ_Q2K3P5, 10325])?;
+        assert_eq!(q3_half[LAYER].codes, [10325, FITQ_Q2K3P5]);
         assert_eq!(
-            q3_half[LAYER].occupied_tiers([10325, FITQ_Q3K3])?,
+            q3_half[LAYER].occupied_tiers([10325, FITQ_Q2K3P5])?,
             [true, true]
         );
         for keys in [
             [4, 10345],
             [10345, 1035],
             [1035, 10355],
-            [10355, 6],
-            [1035, 6],
+            [4, 1046],
+            [10355, 1046],
+            [1035, 1046],
         ] {
             assert_eq!(pair(&keys)?[LAYER].occupied_tiers(keys)?, [true, true]);
         }
         for invalid in [
             &[3, 6][..],
             &[25, 10325],
-            &[3, FITQ_Q3K3],
+            &[3, 1033],
             &[3, FITQ_Q2K3P5, 4],
             &[3, 8],
         ] {
@@ -389,14 +382,14 @@ mod tests {
     }
 
     #[test]
-    fn reject_swapped_2_and_3p5_bit_markers() -> Result<()> {
+    fn reject_swapped_or_retired_fitq_markers() -> Result<()> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
         let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
         let metadata: Value =
             serde_json::from_slice(&fs::read(root.join("quantize_config.json"))?)?;
         let mut modules = checked_map(&headers, &metadata)?;
         let marker = headers.iter().find(|h| h.name.ends_with(".fitq")).unwrap();
-        for (code, wrong) in [(FITQ_Q2K3P5, 2), (2, FITQ_Q2K3P5)] {
+        for (code, wrong) in [(FITQ_Q2K3P5, 10325), (10325, FITQ_Q2K3P5), (2020, 1032), (2030, 1033), (2020, 2), (2030, 3)] {
             let module = modules.values_mut().next().unwrap();
             module.bits = code;
             module.tensors.get_mut("trellis").unwrap().shape[2] = trellis_width(code);
@@ -416,6 +409,49 @@ mod tests {
         Ok(())
     }
 
+    /// Sweep only metadata on the recorded H128 projection. Payload fidelity is
+    /// checked separately against encoder output.
+    #[test]
+    fn fitq_format3_streams_charge_native_tiles_and_f32_rows() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{derive_storage_map, fitq_fixed_factor, parse_storage_metadata};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
+        let config = root.join("quantize_config.json");
+        let stem = "model.language_model.layers.0.mlp.experts.0.up_proj";
+        for (rate, key, code, words, half) in [(2, 2020, "fitq_fq2", 32, 0x3d80_4030),
+                                               (3, 2030, "fitq_fq3", 48, 0x3d98_a01c)] {
+            let mut headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
+            let mut metadata: Value = serde_json::from_slice(&fs::read(&config)?)?;
+            metadata["bits"] = json!(rate);
+            metadata["fitq_format"] = json!(3);
+            let entry = &mut metadata["tensor_storage"][stem];
+            entry["bits_per_weight"] = json!(rate);
+            entry["codebook"] = json!(code);
+            for h in &mut headers {
+                let t = &mut entry["stored_tensors"][&h.name];
+                if h.name.ends_with(".trellis") {
+                    h.shape[2] = words;
+                    h.byte_length = (2 * h.shape.iter().product::<usize>()) as u64;
+                    t["shape"] = json!(h.shape);
+                } else if h.name.ends_with(".fitq_srow") {
+                    h.dtype = DType::F32;
+                    h.byte_length = 4 * h.shape[0] as u64;
+                    t["torch_dtype"] = json!("float32");
+                }
+            }
+            let derived = derive_storage_map(&headers)?;
+            parse_storage_metadata(&config, &serde_json::to_vec(&metadata)?, Some(&derived))?;
+            let plan = plan_headers(&headers, &metadata, 1)?;
+            let layer = &plan["model.language_model.layers.0.mlp"];
+            assert_eq!(layer.codes, [key]);
+            assert_eq!(layer.row_scales, 128 * 4);
+            assert_eq!(layer.stored_bytes, 128 * 128 * rate / 8 + 2 * 256 + 128 * 4 + 4);
+            assert_eq!(fitq_fixed_factor(key), Some(half));
+            metadata["fitq_format"] = json!(2);
+            assert!(plan_headers(&headers, &metadata, 1).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn q3_half_identity_requires_matching_name_and_marker() -> Result<()> {
         use cuteafd_loader_io::{
@@ -423,7 +459,6 @@ mod tests {
                 exl3_contract::check_routed_header_widths,
                 exl3_storage::{
                     adopt_declared_codes, derive_storage_map, parse_storage_metadata, FITQ_Q3K2P5,
-                    FITQ_T2P5,
                 },
             },
             read_safetensors_metadata,
@@ -496,16 +531,8 @@ mod tests {
         }
         let mut legacy = metadata.clone();
         legacy["tensor_storage"][stem]["codebook"] = json!("fitq_t2p5");
-        assert_eq!(parse(&legacy)?[stem].bits, FITQ_T2P5);
-        let old = plan_headers(&headers, &legacy, 1)?;
-        assert_eq!(old[name].codes, [FITQ_T2P5]);
-        assert_eq!(old[name].stored_bytes, baseline[name].stored_bytes);
-        assert_eq!(old[name].occupied_tiers([25, 3])?, [true, false]);
-        assert!(old[name].occupied_tiers([10325, 1033]).is_err());
-        // The name alone suffices for a header estimate. The payload reader
-        // must reject conflicts in both directions even at identical size.
-        let mismatch = plan(&headers, &legacy, 1, |h| Ok(read(h))).unwrap_err();
-        ensure!(mismatch.to_string().contains("marker 10325 disagrees"));
+        assert!(parse(&legacy).is_err());
+        assert!(plan_headers(&headers, &legacy, 1).is_err());
         let mismatch = plan(&headers, &metadata, 1, |h| {
             Ok(if h.name.ends_with(".fitq") {
                 25u32.to_le_bytes().to_vec()

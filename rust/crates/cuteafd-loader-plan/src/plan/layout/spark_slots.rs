@@ -251,7 +251,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
         let segment_width = working.selected_ranks().contains(&rank)
             .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
-        let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
+        let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
         let resolved = catalog.worker_prefill_by_codebook(requested)?;
         return Ok((exl3_owner_bytes_for(family, geometry, extent, segment_width, fitq)?, resolved));
     }
@@ -306,7 +306,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
 fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
-    if (codebook == cuteafd_loader_io::Exl3Codebook::Fitq || resolved.routed())
+    if (codebook.is_fitq() || resolved.routed())
         && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
         tracing::info!(%requested, %resolved, %package, "EXL3 Spark routed prefill plan");
     }
@@ -346,7 +346,7 @@ fn select_recorded_exl3_manifests(
     } else {
         rows.iter().filter(matches_shape).collect()
     };
-    let row = if matching.len() > 1 {
+    let row = if matching.len() > 1 || (keyed_by_codebook && codebook.is_some_and(|cb| cb.is_fitq())) {
         let t = tiers.with_context(|| format!(
             "EXL3 owner census for {family} {} width{width} compact={compact} requires explicit tiers",
             codebook.map_or("default", cuteafd_loader_io::Exl3Codebook::marker)
@@ -656,7 +656,10 @@ pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     let (manifests, fitq_prefill) = select_recorded_exl3_manifests(
         rows, family, geometry, width, compact, codebook, tiers, &capacities, requested,
     )?;
-    validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
+    // Static rows describe scratch shared by both scale widths. Installed packages
+    // still require the exact checkpoint codebook and scale width.
+    validate_exl3_owner_manifests(&manifests, geometry, width, compact,
+        codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book), tiers, &capacities, fitq_prefill)?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
 }
 
@@ -810,11 +813,19 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-/// Whether a package of these decoder tiers ships a merged-wave program where its layout allows one. No kernel
-/// decodes the half-rate tier through row addresses, in any codebook (`segment_export_options` of
-/// package_exl3_aot.py).
+/// Mirror segment_export_options in package_exl3_aot.py. Half-rate EXL3 and
+/// FITQ tiers with row headers have no row-addressed kernel.
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
-    !tiers.contains(&cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
+    use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, fitq_srow_header_bytes};
+    tiers.iter().all(|&b| b != EXL3_K2P5 && fitq_srow_header_bytes(b) == 0)
+}
+
+#[test]
+fn segment_eligibility_matches_fitq_exporter() {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_SPLIT_TIERS, FITQ_Q3K2P5, FITQ_Q2K3P5};
+    assert!(exl3_tiers_have_segments(&FITQ_SPLIT_TIERS));
+    assert!(!exl3_tiers_have_segments(&[FITQ_FQ2, FITQ_FQ3]));
+    assert!(!exl3_tiers_have_segments(&[FITQ_Q3K2P5, FITQ_Q2K3P5]));
 }
 
 /// [`exl3_segment_width`] of the package `catalog` runs.
@@ -1014,7 +1025,7 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
         _ => None,
     };
     let family = family.to_owned();
-    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
+    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
     Ok(move |extent| {
         if let Some(artifacts) = &artifacts {
             return mxfp4_owner_bytes(geometry, artifacts, coded, extent);

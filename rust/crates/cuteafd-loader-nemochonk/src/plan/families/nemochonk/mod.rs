@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_io::formats::exl3_storage::{
-    tier_tag, Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS, FITQ_Q3K3,
-    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+    tier_tag, Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
+    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
 };
 use cuteafd_loader_placement::{
     families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse,
@@ -51,16 +51,20 @@ pub static NEMOCHONK: NemoChonk = NemoChonk;
 /// Preferred EXL3/FITQ routed decoder tier pairs for NemoChonk (#993).
 /// Ordered with mixed `2.5+3.5` (`[FITQ_Q3K2P5, FITQ_Q2K3P5]`) first so both
 /// `FITQp-K2.75-MC` and uniform `2.5` / `3.5` FITQp checkpoints resolve to `[10325, 10235]`,
-/// followed by other valid format-2 half-step FITQ pairs and standard MCG/MUL1 pairs.
+/// followed by canonical FITQ 2.0 pairs (`FITQ_ROUTED_PAIRS`) and standard MCG/MUL1 pairs.
 pub const NEMOCHONK_EXL3_PREFERRED_TIERS: &[usize] = &[
     FITQ_Q3K2P5, FITQ_Q2K3P5,
-    FITQ_Q3K2P5, FITQ_Q3K3,
-    3, FITQ_Q2K3P5,
+    4, FITQ_Q4K6,
+    FITQ_FQ2, FITQ_FQ3,
+    FITQ_FQ2, FITQ_Q3K2P5,
+    FITQ_Q3K2P5, FITQ_FQ3,
+    FITQ_FQ3, FITQ_Q2K3P5,
+    FITQ_FQ3, 4,
     FITQ_Q2K3P5, 4,
+    FITQ_Q2K3P5, FITQ_Q3K4P5,
     4, FITQ_Q3K4P5,
+    4, FITQ_Q3K5,
     FITQ_Q3K4P5, FITQ_Q3K5,
-    FITQ_Q3K5, FITQ_Q3K5P5,
-    FITQ_Q3K5P5, 6,
     2, 3,
     4, 5,
     5, 6,
@@ -758,7 +762,7 @@ impl FamilyModel for Model {
             }
             let expected_exl3_companions: Vec<&str> = [codebook.marker(), "suh", "svh"]
                 .into_iter()
-                .chain((codebook == Exl3Codebook::Fitq).then_some("fitq_srow"))
+                .chain(codebook.is_fitq().then_some("fitq_srow"))
                 .collect();
             if !operand
                 .companions
@@ -772,7 +776,7 @@ impl FamilyModel for Model {
                 ));
             }
             if let Some(declared) = self.exl3_codebook {
-                if codebook != declared {
+                if codebook.marker_book() != declared.marker_book() {
                     return Err(format!(
                         "{stem}: EXL3 codebook {} does not match checkpoint codebook {}",
                         codebook.marker(),

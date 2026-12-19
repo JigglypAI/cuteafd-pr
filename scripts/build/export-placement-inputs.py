@@ -169,12 +169,8 @@ def export_jobs(ernie55f_target=False):
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
                     "inkling2_mini:mxfp8", "inkling2_mini:nvfp4a4", "hy4f:exl3-k45-mul1",
                     "hy4:exl3-k45-mul1"))
-    # GLM 5.3 Flash MC-FITQ routed experts (t4/t6 tiers): no live card yet. Needs a
-    # SparkInfer pin with routed FITQ (require_routed_fitq), i.e. pin bump #2 or later.
-    experts.add("glmf:exl3-k46-fitq")
-    # Both Qwen4 MoE FITQ K2/K3 packages, the SyAv pair and the Q3 pair (FITQp, #830), whichever
-    # of them the example configs name.
-    experts.update(("qwen4moe:exl3-k23-fitq", "qwen4moe:exl3-k23q3-fitq"))
+    # Published K4 checkpoints share t4/q4k6 tiers with FP16 row scales.
+    experts.update(("glmf:exl3-k4q4k6-fitq", "qwen4moe:exl3-k4q4k6-fitq"))
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
     # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
     experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
@@ -189,19 +185,21 @@ def export_jobs(ernie55f_target=False):
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
         "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,qwen4moe,v41,nemochonk",
-        "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
+        "--fitq-srow-bytes", "2", "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
         if kind.startswith("exl3-k"):
             # exl3-k<bits>[-mul1|-fitq]: the routed-expert codebook package suffix.
             codebook = next((c for c in ("mul1", "fitq") if kind.endswith(f"-{c}")), None)
             bits = kind.removesuffix(f"-{codebook}").removeprefix("exl3-k")
-            # The FITQ Q3 pair's tiers are its code ids, and it ships INT8 prefill (exl3.cmake);
-            # 2p53 encodes the K=2.5 + K=3 pair (width token 25 + 3).
-            q3 = kind == "exl3-k23q3-fitq"
-            tiers = ["25", "3"] if bits == "2p53" else ["1032", "1033"] if q3 else list(bits)
+            tiers = ["25", "3"] if bits == "2p53" else list(bits)
             suffix = f"-{codebook}" if codebook else ""
-            codebook_args = ["--codebook", codebook, *(["--fitq-q-a8"] if q3 else [])] if codebook else []
+            codebook_args = ["--codebook", codebook] if codebook else []
+            if codebook == "fitq":
+                registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
+                pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
+                tiers = list(map(str, pair))
+                codebook_args += ["--fitq-srow-bytes", "2"]
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

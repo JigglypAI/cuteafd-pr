@@ -273,7 +273,7 @@ impl<'a> Qwen4Engine<'a> {
             if projections.contains_key(&k) { continue; }
             let mut projection = Projection::load_rotated(programs, k.0, k.1, 1, k.3, k.2, k.4, sizing.body_rows,
                 TrellisDType::Bf16)?;
-            if fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq {
+            if fitq_prefill.dense() && weights.codebook.is_fitq() {
                 projection.program.bind_a8(programs)
                     .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
@@ -773,7 +773,7 @@ mod tests {
         assert!(!linear.contains("rows <") && !linear.contains("rows >"), "the route never reads the row count");
         assert!(linear.contains("live_rows_ptr.get().is_null()"), "compact projections refuse live graphs");
         let rank = source.split("fn compact_rank(").nth(1).unwrap().split("fn compact_core(").next().unwrap();
-        assert!(rank.contains("fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq"));
+        assert!(rank.contains("fitq_prefill.dense() && weights.codebook.is_fitq()"));
         assert!(rank.contains("== admitted.projections[index]") && rank.contains("== admitted.stages[index]"),
             "every slot is the admitted extent before it allocates");
     }

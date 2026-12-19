@@ -1045,49 +1045,15 @@ mod tests {
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
             }
         }
-        // FITQ SyAv K2/K3 (#726) resolves its own SM121 census row across all even worlds
-        // (TP4 Exact scratch is -194_560 bytes vs K4/K6 across m256/m1024/m2048/m2752 because
-        // SyAv uses tile_fc2=256 and half the private arrive-finalize counters), while missing
-        // tiers, MCG/MUL1 K2/K3, and FITQ t2p5 fail closed.
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3};
-        // The plain WS A16 buffers with a separate sum, as MCG/MUL1.
-        const Q_EXACT: [(usize, u64); 3] = [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)];
-        const Q_INT8: [(usize, u64); 3] = [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)];
-        for (bits, exact_by_world, a8_by_world) in [
-            (2usize, [(1usize, 198_722_628u64), (2, 164_971_076), (4, 148_150_340)],
-                [(1usize, 54_186_804u64), (2, 47_149_876), (4, 43_807_540)]),
-            (3usize, [(1, 198_722_628), (2, 164_971_076), (4, 148_150_340)],
-                [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
-            // The FITQ Q pairs (#830). K2 and K3 share the k23q3 package, which ships A8 programs. The k23q2
-            // package ships none, so the default int8 policy prices the A16 programs it runs.
-            (FITQ_Q3K2, Q_EXACT, Q_INT8),
-            (FITQ_Q3K3, Q_EXACT, Q_INT8),
-            (FITQ_Q2K3, Q_EXACT, Q_EXACT),
-        ] {
-            let snap = tempfile::tempdir()?;
-            testing::write_qwen4_moe_mc_snapshot(snap.path(), "fitq", bits);
-            let catalog = crate::read_expert_catalog_view(&CheckpointView::select(snap.path(), CoreView::Original)?)?;
-            for ((world, exact_scratch), (_, int8_scratch)) in exact_by_world.into_iter().zip(a8_by_world) {
-                let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![0],
-                    spark_ranks: world, prefill_lanes: 1 };
-                let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
-                assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
-                    "fitq K{bits} TP{world} default");
-                // The mode returned for the workers' selection is the one the bytes are priced at.
-                let resolved = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill, Request::Auto, None)?.1;
-                assert_eq!(resolved, if int8_scratch == exact_scratch { Policy::Exact } else { Policy::Int8 });
-                let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
-                    Request::Exact, None)?;
-                assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
-                    "fitq K{bits} TP{world} exact");
-                let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
-                let (dec_exact, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
-                    Request::Exact, None)?;
-                assert_eq!(dec_default, dec_exact, "fitq K{bits} TP{world} decode");
-                assert_eq!(dec_default.io, expected_io_64, "fitq K{bits} TP{world} decode BF16 io");
+        // Row scales live in weights. The same recorded scratch serves both formats.
+        for world in [1, 2, 4] {
+            for (extent, policy) in [(decode, Request::Exact), (prefill, Request::Auto), (prefill, Request::Exact)] {
+                let price = |cb| recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 512 / world as u32,
+                    world, false, Some(cb), Some(&[4, 1046]), policy, extent);
+                assert_eq!(price(Exl3Codebook::Fitq)?, price(Exl3Codebook::FitqF32)?);
             }
         }
-        // Missing tiers on tier-keyed FITQ, MCG/MUL1 K2/K3, and FITQ t2p5 all fail closed.
+        // Missing or retired FITQ tiers and MCG/MUL1 K2/K3 all fail closed.
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
             Some(Exl3Codebook::Fitq), None, Request::Auto, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,

@@ -2942,6 +2942,7 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
                 "input_format": "bf16",
                 "activation": "clamped_relu2",
                 "codebook": "fitq",
+                "fitq_srow_bytes": 2,
                 "bits": tiers,
                 "swiglu_limit": null,
                 "sparkinfer_revision": "test",

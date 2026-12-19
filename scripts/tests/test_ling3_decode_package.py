@@ -218,7 +218,8 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
     path = ROOT / "python/tools/aot/export_b12x_exl3_aot.py"
     module = ast.parse(path.read_text()).body
     node = next(n for n in module if isinstance(n, ast.FunctionDef) and n.name == "export")
-    # The module's own FITQ and MUL1 tier constants (#631 t2p5, #887 k2p5), which export() reads.
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    registry = next(n for n in module if isinstance(n, ast.ImportFrom) and n.module == "_fitq_aot")
     constants = [n for n in module if isinstance(n, ast.Assign)
                  and all(isinstance(t, ast.Name) and t.id.startswith(("FITQ_", "MUL1_")) for t in n.targets)]
     called = []
@@ -246,7 +247,7 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
         "os": types.SimpleNamespace(environ=StopAtNativeSetup()),
         "_pinned_sparkinfer": types.SimpleNamespace(),
     }
-    exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=[registry, *constants, node], type_ignores=[]), str(path), "exec"), namespace)
     export = namespace["export"]
     i = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1")
     wide = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1", True)
@@ -263,7 +264,7 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
 
     # Existing non-Ling A8 is still the FITQ WS packed-route path only;
     # retaining the default A16 must not newly require its A8 pin feature.
-    fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 6),
+    fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 1046), fitq_srow_bytes=2,
                 routing="packed", route_block=16, warp_specialized=True, codebook="fitq")
     with pytest.raises(BeforeNativeSetup):
         export(tmp_path, **fitq, activations="a8")

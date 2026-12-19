@@ -1,4 +1,4 @@
-//! Exhaustive 14-quant Cartesian matrices for Qwen4-35B-A3B MC EXL3 planning (#1002 dev tier).
+//! Exhaustive 9-quant Cartesian matrices for Qwen4-35B-A3B MC EXL3 planning (#1002 dev tier).
 //!
 //! Representative unique-codepath coverage stays in `mc_tests.rs` on the standard merge gate.
 //! Run these on demand when modifying Qwen4 MC storage/layout logic:
@@ -8,7 +8,6 @@ use super::mc_tests::{
     check_mc_layout_admits_exl3_owners, check_mc_native_mtp_compact,
     check_mc_plan_routes_experts, check_mc_routed_int8_prefill, check_mc_views_classified,
 };
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
 #[test]
@@ -57,12 +56,9 @@ fn mc_native_mtp_compact_all_quants_dev() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "dev-tier: exhaustive 3-width x 2-view Qwen4 FITQ wide-input matrix"]
+#[ignore = "dev-tier: exhaustive Qwen4 FITQ wide-input view matrix"]
 fn mc_fitq_wide_inputs_all_widths_and_views_dev() -> anyhow::Result<()> {
-    for (bits, tiers) in [(4, [4, 6]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
-        check_mc_fitq_wide_inputs(bits, tiers, &[CoreView::K8Compact, CoreView::K6Compact])?;
-    }
-    Ok(())
+    check_mc_fitq_wide_inputs(4, [4, 1046], &[CoreView::K8Compact, CoreView::K6Compact])
 }
 
 #[test]

@@ -4375,6 +4375,9 @@ def build_worklist(args, props):
                 props=props,
             )
             live_programs.append_live_programs(work, live_namespaces, live_ctx)
+    if getattr(args, "fitq_srow_bytes", None) is not None and "dense_trellis_k6" in manifest["families"]:
+        from export_b12x_dense_trellis_k6_aot import bind_fitq_srow
+        bind_fitq_srow(work, manifest["families"]["dense_trellis_k6"], args.fitq_srow_bytes)
     if not args.context_split_only and {"kimik3", "kimik31"} & set(geometries):
         # The whole candidate role is audited together (including K3/K3.1 and
         # shared split writers); keep existing objects/table indices unchanged.
@@ -4562,6 +4565,7 @@ def parse_args(argv=None):
                              "dense_trellis_k6 (native K6 core projections), "
                              "native_attention (block-128 FP8 projection stages), "
                              "ernie55f (target-only ERNIE 5.5 Flash programs)")
+    parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
@@ -4837,6 +4841,10 @@ def main() -> None:
                 stem, geometry, op=op, family=family, params=params,
                 allow_nondeterministic=allow_nondet,
             )
+            if (family == "dense_trellis_k6" and op.startswith("trellis_linear")
+                    and params.get("codebook", "").startswith("fitq_")
+                    and geometry.get("fitq_srow_bytes", 2) != params.get("fitq_srow_bytes", 2)):
+                raise ValueError(f"{stem}: compiled fitq_srow_bytes differs from the requested ABI")
             minimum_sms = max(minimum_sms, program_minimum_sms(stem, geometry))
             if abi is not None and program_abi != abi:
                 raise ValueError(f"{stem}: card plans disagree on their ABI")

@@ -186,9 +186,15 @@ fn tensor_slice_range(p: &V41Exl3Projection, suffix: &str,
         "suh" if down => contiguous(p.input_features * 2, range.start * 2, width * 2),
         // FITQ row scales follow the output axis, like svh: the gate/up
         // intermediate is partitioned, down's hidden is whole.
-        "svh" | "fitq_srow" if !down => contiguous(p.output_features * 2, range.start * 2, width * 2),
+        "fitq_srow" => {
+            let stride = p.codebook.row_scale_bytes(1);
+            ensure!(stride > 0, "FITQ scales require a FITQ projection");
+            let full = p.output_features * stride;
+            if down { contiguous(full, 0, full) } else { contiguous(full, range.start * stride, width * stride) }
+        }
+        "svh" if !down => contiguous(p.output_features * 2, range.start * 2, width * 2),
         "suh" => contiguous(p.input_features * 2, 0, p.input_features * 2),
-        "svh" | "fitq_srow" => contiguous(p.output_features * 2, 0, p.output_features * 2),
+        "svh" => contiguous(p.output_features * 2, 0, p.output_features * 2),
         marker if marker == p.codebook.marker() => contiguous(4, 0, 4),
         _ => anyhow::bail!("unsupported EXL3 tensor suffix {suffix}"),
     })
@@ -534,24 +540,26 @@ mod tests {
     /// columns, down's hidden row scale is whole on every rank.
     #[test]
     fn fitq_row_scales_slice_on_the_output_axis() -> Result<()> {
-        for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
+        use cuteafd_loader_io::Exl3Codebook;
+        for (kind, stride) in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down]
+            .into_iter().flat_map(|kind| [(kind, 2), (kind, 4)]) {
             let down = kind == V41Exl3ProjectionKind::Down;
             let (input, output) = if down { (2048, 4096) } else { (4096, 2048) };
             let projection = V41Exl3Projection { input_rotation: 128, name: "test".into(), kind,
-                codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq, bits: 4,
+                codebook: if stride == 4 { Exl3Codebook::FitqF32 } else { Exl3Codebook::Fitq }, bits: 4,
                 input_features: input, output_features: output };
             for world in [1, 2] {
                 for rank in 0..world {
                     let slice = tensor_slice(&projection, "fitq_srow", world, rank)?;
                     let width = 2048 / world;
-                    let expected = if down { (0, 4096 * 2) } else { (rank * width * 2, width * 2) };
-                    assert_eq!((slice.rows, slice.source_row_bytes), (1, output * 2));
+                    let expected = if down { (0, 4096 * stride) } else { (rank * width * stride, width * stride) };
+                    assert_eq!((slice.rows, slice.source_row_bytes), (1, output * stride));
                     assert_eq!((slice.column_start_bytes, slice.selected_row_bytes), expected);
-                    assert_eq!(slice, tensor_slice(&projection, "svh", world, rank)?);
+                    assert_eq!(slice.selected_row_bytes, tensor_slice(&projection, "svh", world, rank)?.selected_row_bytes / 2 * stride);
                 }
             }
             let pair = [tensor_slice(&projection, "fitq_srow", 2, 0)?, tensor_slice(&projection, "fitq_srow", 2, 1)?];
-            V41Exl3TensorSlice::validate_pair(pair, output * 2)?;
+            V41Exl3TensorSlice::validate_pair(pair, output * stride)?;
             assert!(tensor_slice(&projection, "fitq", 1, 0).is_ok());
         }
         Ok(())

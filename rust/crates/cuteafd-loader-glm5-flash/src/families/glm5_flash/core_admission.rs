@@ -128,6 +128,7 @@ impl CoreCharges {
         let mut a8_bytes = BTreeMap::new();
         let mut mul1_fused_head = false;
         for weight in bodies.iter().flatten().chain(head.iter()) {
+            cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
             let book = weight.codebook.native_name(weight.bits);
             let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
             let is_head = weight.stem == "lm_head";
@@ -162,7 +163,7 @@ impl CoreCharges {
             programs.extend(cuteafd_ffi::dense_trellis::validate_package_input_mix(manifest, weight.shape[1], weight.shape[0],
                 side, weight.width(), book, weight.rotation)?);
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
-            if fitq_prefill.dense() && !is_head && weight.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
+            if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, weight.shape[1], weight.shape[0],
                     side, weight.width(), book, weight.rotation, unit.max(decode_rows))?
                     .with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill program for {} \

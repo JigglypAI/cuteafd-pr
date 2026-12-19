@@ -12,8 +12,7 @@ experts:
 - MUL1-K4 and FITQp-K4 multi-core quants with four core views (`original`, `k8-compact`,
   `k6-compact`, `fp8-compact`). The FITQp experts prefill in INT8 by default.
 
-Other MC quants of the same layout (MCG, K2/K3, K2.5) need a `./wip.sh` build with their expert package; a
-release image refuses them and names the package.
+MCG K4 and MCG or MUL1 K2/K3 checkpoints need a `./wip.sh` build with the corresponding expert package.
 
 Every layout that fits in memory and has its programs in the image runs. Where a result is missing, the launch
 prints an `[UNQUALIFIED_WORK]` line that names it; [What has been measured](#what-has-been-measured) has the list.
@@ -181,9 +180,9 @@ Two multi-core quants of the BF16 original:
 `wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC` and `-FITQp-K4-MC`.
 Routed experts are uniform K4 EXL3 (MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
-`exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`, and `exl3-qwen4moe-k45` for MCG
+`exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k4q4k6-fitq`, and `exl3-qwen4moe-k45` for MCG
 (BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
-`EXL3_PREFILL=auto`, the default, selects). FITQ format 1.0 packages still load. Layouts: min = 1 RTX, max = 2 RTX
+`EXL3_PREFILL=auto`, the default, selects). The min and max layouts use 1 RTX and 2 RTX respectively
 with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 ([MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
@@ -213,9 +212,8 @@ verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
 without those exports refuses the view by name. fp8-compact runs on the RTX only (no
 Spark layout).
 
-**Spark experts (#614, priced in #691; FITQ SyAv K2/K3 in #726, the FITQ Q pairs in #830).** The MC quants also run their
-K4 and FITQ K2/K3 routed experts on GB10 Sparks beside the RTX coordinator, as GLM Flash MC
-does: the RTX keeps the core and attention (and any onboarded prefix), and the Spark
+**Spark experts (#614, priced in #691).** GB10 Sparks can run the K4 routed experts.
+The RTX coordinator keeps the core, attention and any onboarded prefix. The Spark
 workers read the same catalog and run the `exl3-qwen4moe` Spark package
 (BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
 with the #622 shared FC1 rotation and dynamic tile claims). Only the worlds that split the four H128
@@ -242,55 +240,11 @@ DFlash2 drafter has not been measured with EXL3 experts on Sparks. 1 RTX + 1 Spa
 standard-v2 generated-row fidelity (#691, measured on an MCG K4 quant). Multi-rank
 TP2/TP4 Spark layouts round each rank's partial reply to BF16 before coordinator
 reduction, so greedy outputs are not byte-exact with TP1 RTX-only, while
-generated-row fidelity passes within noise (#691). MCG/MUL1 K2 and FITQ t2p5 stay RTX-only:
-their packages have no Spark layouts yet (#630, #631), and the planner and WIP
-build scope refuse Spark ranks for them by name.
+generated-row fidelity passes within noise (#691).
 
-K2 and K3 quants (#619) of every codebook load too. Their target layers' routed experts are K2/K3
-(MCG, MUL1) or FITQ t2/t3 codes; the MTP layer's experts stay BF16 as above. The
-routed packages are `exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1` and
-`exl3-qwen4moe-k23-fitq` (one package for FITQ SyAv K2 and K3). FITQ SyAv decodes in
-the cooperative kernel and prefills on the warp-specialized kernel, with the
-same `m<capacity>-a8` siblings as FITQ K4, so `EXL3_PREFILL=auto` (default) runs
-routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
-(original, k8-compact, k6-compact) and RTX layouts are as above. FITQp K2/K3 quants run
-the `exl3-qwen4moe-k23q3-fitq` package described below.
-
-FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code. Its `.fitq` marker holds the code
-id 25 (10 x the rate; integer codes keep K) and its trellis tiles are 40 int16
-(80 bytes); the storage map names `fitq_t2p5` with `bits_per_weight` 2.5. Routed
-widths that include t2p5 resolve the decoder tiers [25, 3] (t2p5, then an
-empty or used t3 tier) and the package `exl3-qwen4moe-k2p53-fitq`; t2 beside
-t2p5, or SyAv beside t4/t6, is refused. The package runs the cooperative kernel
-only (no warp-specialized prefill and no A8 siblings), so routed prefill is A16
-and `EXL3_PREFILL=int8` is refused. Building it needs a SparkInfer pin that
-registers the t2p5 code; the packager refuses older pins. Layouts as above.
-
-FITQp (#796, #797) is the FITQ quantizer default at 2 and 3 bits: its routed experts store
-the Q3 codes `fitq_q3k2` / `fitq_q3k3` (repositories named `<Model>-FITQp-K<bits>-MC`),
-and the Q2 codes `fitq_q2k2` / `fitq_q2k3` are written only for experiments (the GPTQModel quantizer's
-`codes` argument); the one `fitq` codebook reads every code by its marker. A Q tile is
-16 x K int16, the t2 / t3 width, so the headers cannot tell a Q module from a SyAv one: the
-storage map names the code, the loader takes the module's width key from it (its `.fitq`
-marker value, 1000 + 10v + K: 1032 / 1033, 1022 / 1023), and a Q name on another width,
-codebook or outside the routed experts is refused. A Q code's step (`unit`) is data of the
-package, in `codes.json` at its root: `{"codes": [{"name", "code_id", "value", "K", "delta",
-"centre", "unit"}, ...]}`, one entry for each code of the K2/K3 pair, written by MCQ from the
-codebook that encoded the weights. The loader writes `fp32(unit) / 2` into the 16-byte header in
-front of each Q tier's row scales, where the kernels read it, and refuses a Q package whose file,
-entry or unit is missing or invalid (#802). K2 and K3 Q experts resolve the decoder
-tiers [1032, 1033] (package `exl3-qwen4moe-k23q3-fitq`) or [1022, 1023]
-(`exl3-qwen4moe-k23q2-fitq`); Q beside any other code, or Q2 beside Q3, is refused. Both
-packages run on the RTX coordinators (cooperative A16 for decode and prefill) and on 1, 2 or 4
-Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode and
-warp-specialized prefill above 128 rows. They have no row-addressed segments. The k23q3 package
-ships the INT8 prefill siblings for every RTX and Spark layout, so `EXL3_PREFILL=auto` (default)
-runs FITQp K2/K3 routed prefill above 128 rows on them, and `EXL3_PREFILL=exact` keeps A16
-([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8 against exact on
-the Q3 pair (#830, `k6-compact`, Standard-v2 generated rows, 2,752-row units): KL increase at most
-0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX + 1 Spark. Int8 on
+The following measurements compare INT8 and exact prefill on
 FITQp K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384 rows each for decode and prefill,
-2026-12-16):
+2026-12-16).
 
 | Layout | KL, decode / prefill | Top-1, decode / prefill | KL change against exact (upper 95%), decode / prefill |
 |---|---|---|---|
@@ -300,31 +254,25 @@ FITQp K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384 rows each for de
 The 2 RTX row compares with exact prefill on 1 RTX, the Spark row with exact prefill on 1 RTX + 1 Spark in the same
 step size. Both are within the 0.0025 limit for the change.
 
-The k23q2 package has no
-INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
-qualification). Both need a
-SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` holds the
-input signs alone (+-1): FITQ stores no input-channel scales, and the dense FITQ loader refuses any other value. MCQ
-writes the same signs for every routed expert of a layer, so A8 prefill's shared FC1 rotation always applies. The
-loader still places each expert's `suh` in its own row of the rotation tables, and shared-rotation A8 prefill refuses
-experts whose gate / up records differ at bind and names `EXL3_PREFILL=exact`.
-
 Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]
 tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/MUL1 K2.
 
-The K6 core of a FITQ package holds one of two 6-bit codes: `fitq_t6`, or `fitq_q4k6`, which the
-quantizer writes for new packages. Both have the same 96 x int16 tile, so the storage map names the
-code and the loader checks it against the `.fitq` marker (6 or 1046). Each code has its own dense
-programs (decode, A16 and INT8 prefill); `fitq_q4k6` needs a SparkInfer pin that registers
-`FITQ_Q4K6`. Its step is a kernel constant, not an entry of `codes.json`. A core that mixes the two
-codes, or an installed build without the programs of the stored one, is refused by name. Routed
-experts in `fitq_q4k6` are refused: no routed package decodes it yet.
+The FITQp K4 routed package uses the `fitq_t4` and `fitq_q4k6` marker pair (4 and 1046).
+The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
+The build selects FP16 or FP32 row scales from the checkpoint’s `.fitq_srow` metadata.
+Use separate WIP slots for checkpoints with different scale widths.
+
+Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,
+and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotation across the
+experts in a layer. Use `EXL3_PREFILL=exact` when gate and up projections require different
+rotations across experts.
 
 FITQ packages may rotate a matrix's input in blocks wider than 128 (#843). Such a package states
-`"fitq_format": 2`; a package without the key is format 1.0, rotates in 128 everywhere and loads as
-before. Any other value is refused. In format 2 every matrix states its own widths: `suh` is stored as
-`[K / R, R]`, `svh` as `[N / 128, 128]`, and the storage map repeats both as `rotation`. Qwen4 MoE runs
+`"fitq_format": 2` for FP16 row scales or `"fitq_format": 3` for FP32 row scales.
+Without that key, rotations use blocks of 128 and scales are FP16. In formats 2 and 3 each matrix
+states its own widths. The checkpoint stores
+`suh` as `[K / R, R]`, `svh` as `[N / 128, 128]`, and the storage map repeats both as `rotation`. Qwen4 MoE runs
 2048-wide inputs, the whole hidden state in one block, for `qkv`, `z`, `q`, `k`, `v`, `index_qk`, the
 shared and routed gate / up and the LM head. Their other inputs (`o_proj`, `out_proj`, `down_proj`) and
 all outputs rotate in 128. A width without an installed program is refused by name.
@@ -337,7 +285,7 @@ all outputs rotate in 128. A width without an installed program is refused by na
   `expert_reply_exl3_input_mix_h2048_r2048`, then runs the unchanged expert kernels. The expert packages
   are the same for both formats.
 - Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and `index_qk`;
-  the shared gate and up) rotate them once in the split decode chain, in either format, and in format 2 also
+  the shared gate and up) rotate them once in the split decode chain, in either format, and in formats 2 and 3 also
   in INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not
   share.
 - Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
@@ -347,15 +295,6 @@ all outputs rotate in 128. A width without an installed program is refused by na
 Nothing here has an option. Each launch logs one line, `Qwen4 trellis input rotations`, with the widths in
 use, the number of wide core matrices, the routed layers with a mix, whether the rotation is shared, and how
 many layers take their mix from the shared expert.
-
-`#630` verified SM121 bitwise kernels and packager exports for the K2/K3 packages,
-and `#726` wired `qwen4moe:exl3-k23-fitq` into the planner (`plan/experts.rs`),
-SM121 Spark slot census (`spark_slot_census.json`), and WIP build scope
-(`wip_aot_scopes.py`) on the same even worlds as FITQ t4/t6 (TP1, TP2, TP4; no
-compact storage).
-MCG/MUL1 K2 (`qwen4moe:exl3-k23`, `qwen4moe:exl3-k23-mul1`) and FITQ t2p5
-(`qwen4moe:exl3-k2p53-fitq`, #631) remain RTX-only and are refused on Spark ranks
-by name.
 
 ## Changelog
 

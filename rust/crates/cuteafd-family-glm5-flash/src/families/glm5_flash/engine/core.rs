@@ -77,7 +77,7 @@ impl<'a> Rank<'a> {
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
             // EXL3_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
-            if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
+            if engine.fitq_prefill.dense() && weights.codebook.is_fitq() {
                 p.program.bind_a8(engine.programs)
                     .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
@@ -1134,7 +1134,7 @@ mod tests {
         // Only EXL3_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
         // slot (index 1) alone charges their scratch.
         let new = source.split("fn new(engine: &GlmfEngine<'a>").nth(1).unwrap().split("fn slot(").next().unwrap();
-        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {"));
+        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook.is_fitq() {"));
         assert!(new.contains("program.a8_scratch_bytes().filter(|_| index == 1)"));
     }
 
@@ -1187,6 +1187,7 @@ mod tests {
     #[test]
     fn runtime_dense_core_selects_mul1_and_mcg_programs_by_weight_codebook() -> Result<()> {
         use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -1198,8 +1199,8 @@ mod tests {
         let (k, n, side, rows) = (128usize, 256usize, 1usize, 64usize);
         let mut entries = Vec::new();
         let mut policies = Vec::new();
-        for bits in [6usize, 8] {
-            for book in ["mcg", "mul1", Exl3Codebook::Fitq.native_name(bits)] {
+        for (bits, marker) in [(6usize, FITQ_Q4K6), (8, 8)] {
+            for book in ["mcg", "mul1", Exl3Codebook::Fitq.native_name(marker)] {
                 let shape = format!("glmf_test_k{bits}_{book}");
                 let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
                 policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
@@ -1252,7 +1253,7 @@ mod tests {
             })
         };
 
-        for bits in [6usize, 8] {
+        for (bits, marker) in [(6usize, FITQ_Q4K6), (8, 8)] {
             let mul1_w = make_weights(bits, Exl3Codebook::Mul1)?;
             let mcg_w = make_weights(bits, Exl3Codebook::Mcg)?;
             let mul1_key = key(&mul1_w);
@@ -1282,8 +1283,8 @@ mod tests {
             assert!(mcg_proj.core_into(1, input.buffer, &mul1_w, &scratch, accum.buffer, std::ptr::null_mut()).is_err());
 
             // FITQ weights select only their own width-bound program, and it refuses other codebooks.
-            let fitq_key = key(&CoreWeights { codebook: Exl3Codebook::Fitq, ..make_weights(bits, Exl3Codebook::Mcg)? });
-            assert_eq!(fitq_key.3, Exl3Codebook::Fitq.native_name(bits));
+            let fitq_key = key(&CoreWeights { bits: marker, ..make_weights(bits, Exl3Codebook::Fitq)? });
+            assert_eq!(fitq_key.3, Exl3Codebook::Fitq.native_name(marker));
             let fitq_proj = Projection::load_geometry_bits(&dual_programs,
                 fitq_key.0, fitq_key.1, fitq_key.2, fitq_key.4, fitq_key.3, rows, TrellisDType::Bf16)?;
             assert_eq!(fitq_proj.program.policy().codebook, fitq_key.3);
@@ -1598,7 +1599,7 @@ mod tests {
         };
 
         let make_weights = |side: TrellisSide, book: Exl3Codebook| -> Result<(CoreWeights<'_>, (u64, u64, u64))> {
-            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let tail = book.row_scale_bytes(n);
             let mut weights = CoreWeights {
                 rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
@@ -1985,7 +1986,7 @@ mod tests {
                 "glm5_flash", DecodeGraphBuckets::On, true, buckets128, || req_of(&tp2, 128), aligned128
             )?);
 
-            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let tail = book.row_scale_bytes(n);
             let mut weights = CoreWeights {
                 rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,

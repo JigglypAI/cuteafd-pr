@@ -423,7 +423,7 @@ impl OfficialV41Catalog {
     /// the int8 programs, and a worker whose package lacks them refuses the plan.
     pub fn worker_prefill_by_codebook(&self, request: crate::plan::fitq_prefill::Request)
         -> anyhow::Result<crate::plan::fitq_prefill::Policy> {
-        self.routed_prefill(request, self.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq))
+        self.routed_prefill(request, self.exl3().is_some_and(|exl3| exl3.codebook().is_fitq()))
     }
     pub fn tensors(&self) -> &[V41Tensor] {
         &self.tensors

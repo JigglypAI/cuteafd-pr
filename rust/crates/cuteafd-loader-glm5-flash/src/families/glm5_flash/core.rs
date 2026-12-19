@@ -108,7 +108,7 @@ impl CoreInventory {
     /// Whether a projection of this core is stored in FITQ, which is what int8 prefill runs on. The LM head never does.
     pub fn runs_fitq(&self) -> bool {
         self.projections.iter().any(|(stem, projection)| stem != "lm_head"
-            && projection.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+            && projection.codebook.is_fitq())
     }
 
     pub fn from_checkpoint(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<Self> {
@@ -1295,14 +1295,14 @@ mod tests {
         use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, Exl3Codebook, FITQ_Q4K6}};
         use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout};
 
-        for (key, code) in [(4usize, "fitq_t4"), (6, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+        for (key, code) in [(4usize, "fitq_t4"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
             let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = fitq_checkpoint(key);
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
             let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
             assert_eq!(fitq_core.projections.len(), mul1_core.projections.len());
-            assert!(fitq_core.projections.values().all(|p| p.codebook == Exl3Codebook::Fitq && p.bits == key
+            assert!(fitq_core.projections.values().all(|p| p.codebook.is_fitq() && p.bits == key
                 && p.codebook.native_name(p.bits) == code));
 
             // Each FITQ shard owns its tiles plus the F16 row scales of its outputs; MUL1 bytes do not move.
@@ -1351,7 +1351,7 @@ mod tests {
         // EXL3_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
         // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
         // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
-        for (key, code) in [(6usize, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+        for (key, code) in [(FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
             let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = fitq_checkpoint(key);
@@ -1403,16 +1403,16 @@ mod tests {
                 }
             }
         }
-        // The two 6-bit codes never share programs, and one core holds one of them.
+        // Refuse the retired t6 in the kernel manifest or the storage metadata.
         let (cfg, named) = fitq_checkpoint(FITQ_Q4K6);
         let core = CoreInventory::from_checkpoint(&cfg, &named)?;
         let t6_only = codebook_manifest(&cfg, &core, 6, &["fitq_t6"], None)?;
         assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 1, None, 4096, 1, 64, None, false, EXACT, &t6_only).is_err());
         let mut mixed = named;
         let stem = core.projections.keys().next().unwrap();
-        mixed.quantize_config.as_mut().unwrap()["tensor_storage"].as_object_mut().unwrap().remove(stem);
+        mixed.quantize_config.as_mut().unwrap()["tensor_storage"][stem]["codebook"] = "fitq_t6".into();
         let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &mixed).unwrap_err());
-        assert!(error.contains("the K6 core mixes trellis codes fitq_t6 and fitq_q4k6"), "{error}");
+        assert!(error.contains("fitq_t6"), "{error}");
         // A FITQ marker without its row scale, and a second marker, both fail closed.
         let (cfg, mut missing) = codebook_checkpoint(6, "fitq");
         missing.tensors.retain(|t| !t.meta.name.ends_with(".fitq_srow"));
@@ -1530,7 +1530,7 @@ mod tests {
         // FITQ K4/K6 TP1+TP2 routed package with capacity-dependent scratch so `2752` vs `4096` differs visibly.
         for tp in [1usize, 2] {
             for capacity in cuteafd_loader_placement::placement::inventory::exl3_capacities(4096) {
-                let dir = share.join(format!("exl3/exl3-glmf-k46-fitq/rtx-tp{tp}/m{capacity}"));
+                let dir = share.join(format!("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp{tp}/m{capacity}"));
                 std::fs::create_dir_all(&dir)?;
                 std::fs::write(dir.join("v41_exl3.json"), json!({
                     "codebook": "fitq", "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
@@ -1727,7 +1727,7 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let (manifest_path, draft) = write_fitq_package(root.path(), 8, None)?;
-        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k46-fitq");
+        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k4q4k6-fitq");
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         let base_layout = LayoutOptions {
@@ -2016,6 +2016,33 @@ mod tests {
             let error = format!("{:#}", CoreCharges::from_package(&cfg, &split, cfg.layers, 2, None, 4096, 1, 64, None, false,
                 EXACT, &wide_kit).unwrap_err());
             assert!(error.contains("would cut its 1024-wide rotation blocks"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "reads the published GLM-5.3 Flash FITQp K4 snapshot"]
+    fn published_fitqp_k4_keeps_its_native_core_and_expert_tiers() -> Result<()> {
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_SPLIT_TIERS, FITQ_Q4K6};
+        use crate::plan::testing::BudgetedPlanInput;
+        let root = std::path::PathBuf::from(std::env::var("HF_HOME")?)
+            .join("hub/models--wrldsuksgo2mars--GLM-5.3-Flash-FITQp-K4-MC/snapshots/a89b9716f433f7df715f2a107cea2e9901468307");
+        for (view, key) in [(CoreView::Original, None), (CoreView::K8Compact, Some(8)), (CoreView::K6Compact, Some(FITQ_Q4K6))] {
+            let selected = CheckpointView::select(&root, view)?;
+            let checkpoint = Checkpoint::open_view(&selected)?;
+            let cfg = GlmNextConfig::from_hf(&checkpoint.config)?;
+            let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+            assert_eq!(core.projections.is_empty(), key.is_none());
+            for p in core.projections.values() {
+                assert_eq!(Some(p.bits), key);
+                assert_eq!(p.codebook, Exl3Codebook::Fitq);
+            }
+            let input = BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+            let catalog = input.expert_catalog()?;
+            let manifest = catalog.exl3().expect("FITQ routed experts");
+            assert_eq!(manifest.decoder_tiers(), FITQ_SPLIT_TIERS);
+            assert_eq!(manifest.codebook(), Exl3Codebook::Fitq);
         }
         Ok(())
     }

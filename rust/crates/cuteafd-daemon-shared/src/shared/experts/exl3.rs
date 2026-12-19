@@ -86,7 +86,7 @@ pub fn read_export_manifest_bytes(
                     path.display()
                 );
             }
-            if required_codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq) {
+            if required_codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq) {
                 anyhow::bail!(
                     "EXL3 FITQ routed-expert programs are not exported at {} \
                      (export with --codebook fitq; refusing fallback to MCG or MUL1)",
@@ -717,7 +717,7 @@ impl<'a> Exl3Weights<'a> {
     /// from the resident tables (the device's committed load or push work is
     /// drained first). Precedes every graph capture: it runs at the first A8 bind.
     pub fn fitq_ws_a8_bound(&self, library: &NativeLibrary, hidden: usize, bits: &[usize]) -> Result<f64> {
-        ensure!(self.layout.codebook == cuteafd_loader_io::Exl3Codebook::Fitq && bits.len() == 2
+        ensure!(self.layout.codebook.is_fitq() && bits.len() == 2
             && self.layout.tiers == bits && self.layout.projection_counts.len() == 2,
             "FITQ WS A8 needs a two-tier FITQ residency");
         if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
@@ -730,13 +730,25 @@ impl<'a> Exl3Weights<'a> {
             Ok(host)
         };
         let halves = |bytes: &[u8]| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        let stride = self.layout.codebook.row_scale_bytes(1);
+        let magnitudes = |rows: &[u8]| -> Result<Vec<f32>> {
+            ensure!(rows.len() % stride == 0, "unaligned FITQ WS A8 FC2 scale table");
+            rows.chunks_exact(stride).map(|word| {
+                if stride == 4 {
+                    Ok(f32::from_le_bytes(word.try_into()?))
+                } else {
+                    use fitq_ws_a8::Scale;
+                    u16::from_le_bytes(word.try_into()?).magnitude().context("nonfinite FITQ WS A8 scale")
+                }
+            }).collect()
+        };
         let scales = |tier: usize| -> Result<_> {
             let name = format!("tier{tier}_w2_srow");
             let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
                 .context("FITQ WS A8 missing FC2 table")?;
             let raw = read(&name)?;
-            let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden)?;
-            Ok((halves(rows), factor))
+            let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden, stride)?;
+            Ok((magnitudes(rows)?, factor))
         };
         let [(srow0, factor0), (srow1, factor1)] = [scales(0)?, scales(1)?];
         let svh = halves(&read("down_svh")?);

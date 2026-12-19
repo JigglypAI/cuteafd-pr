@@ -202,6 +202,7 @@ pub fn compact_projections(
             view_varying: true,
         })
     })?;
+    let mut core_codebook = None;
     for name in expected.keys() {
         let stem = name.strip_suffix(".weight").unwrap_or(name);
         let projection = projections.get(stem).ok_or_else(|| {
@@ -211,10 +212,17 @@ pub fn compact_projections(
             )
         })?;
         ensure!(
-            projection.codebook == codebook,
+            projection.codebook.marker_book() == codebook.marker_book(),
             "{stem}: trellis core codebook {}, the checkpoint declares {}",
             projection.codebook.marker(),
             codebook.marker()
+        );
+        let expected_book = *core_codebook.get_or_insert(projection.codebook);
+        ensure!(
+            projection.codebook == expected_book,
+            "{stem}: trellis core mixes FITQ row-scale precision ({:?} vs {:?})",
+            projection.codebook,
+            expected_book
         );
     }
     Ok(projections)

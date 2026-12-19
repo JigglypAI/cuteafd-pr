@@ -632,10 +632,9 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
     let storage: serde_json::Map<String, Value> = projections
         .iter()
         .map(|(name, bits, k, n)| {
-            // FITQ t2p5 (#631, width key 25) declares 2.5 over its 40-int16 tile.
-            let bits_per_weight = if *bits == cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5 {
-                json!(cuteafd_loader_io::formats::exl3_storage::bits_per_weight(*bits))
-            } else if cuteafd_loader_io::formats::exl3_storage::fitq_q(*bits) { json!(bits % 10) } else { json!(bits) };
+            // Rates are independent of the marker and may be fractional.
+            let rate = cuteafd_loader_io::formats::exl3_storage::bits_per_weight(*bits);
+            let bits_per_weight = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
             let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
                 format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16,
                     cuteafd_loader_io::formats::exl3_storage::trellis_width(*bits)]},
@@ -1475,18 +1474,15 @@ pub fn write_mc_snapshot(dir: &Path, config: &Value, tensors: &[Tensor],
 pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>) {
-    write_mc_views(dir, config, tensors, target, mtp, &[], &[], None);
+    write_mc_views(dir, config, tensors, target, mtp, &[], &[]);
 }
 
 // The drafter experts in #718 change both their names and their packing across
 // views. They cannot be represented by the one-to-one dense-core conversion.
-/// `routed_q`: the FITQ Q width key (#796) the routed experts store, whose tiles the headers
-/// read as t2 / t3; their storage entries name it.
-#[allow(clippy::too_many_arguments)]
 pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>,
-    native_draft: &[Tensor], compact_draft: &[Tensor], routed_q: Option<usize>) {
+    native_draft: &[Tensor], compact_draft: &[Tensor]) {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
@@ -1553,14 +1549,13 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
         let weights: BTreeMap<_, _> = active().map(|(name, ..)| (name.clone(),
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
-        // The width key of each trellis: 16 x K, or FITQ t2p5's 40 (key 25, #631).
-        let key = |stem: &str, width: usize| if width == cuteafd_loader_io::formats::exl3_storage::trellis_width(cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5)
-            && codebook == "fitq" { cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5 }
-            else if let Some(q) = routed_q.filter(|&q| cuteafd_loader_io::formats::exl3_storage::trellis_width(q) == width
-                && cuteafd_loader_io::formats::exl3_contract::routed(stem)) { q }
-            else { width / 16 };
+        let key = |width: usize| match (codebook, width) {
+            ("fitq", 40) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5,
+            ("fitq", 96) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6,
+            _ => width / 16,
+        };
         let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
-            .map(|stem| (stem.to_owned(), key(stem, shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
+            .map(|stem| (stem.to_owned(), key(shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
         if let Some(source) = config.get("quantization_config").and_then(Value::as_object) {
@@ -1772,10 +1767,8 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let excerpt: Value = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"))
         .expect("qwen4_moe FP8 excerpt fixture");
     config["vision_config"] = excerpt["vision_config"].clone();
-    // FITQ t2p5 (width key 25, #631) declares its 2.5 bits per weight, a FITQ Q code (#796) its K.
-    let declared = if bits == cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5 {
-        json!(cuteafd_loader_io::formats::exl3_storage::bits_per_weight(bits))
-    } else if cuteafd_loader_io::formats::exl3_storage::fitq_q(bits) { json!(bits % 10) } else { json!(bits) };
+    let rate = cuteafd_loader_io::formats::exl3_storage::bits_per_weight(bits);
+    let declared = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
         "codebook": if codebook == "fitq-wide" { "fitq" } else { codebook }});
     if codebook == "fitq-wide" { declaration[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
@@ -1784,17 +1777,6 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     }
     config["quantization_config"] = declaration;
     config
-}
-
-/// A package's FITQ `codes.json` with these `(code id, unit)` entries.
-pub fn write_fitq_codes(dir: &Path, codes: &[(usize, f64)]) {
-    let rows = codes.iter().map(|&(id, unit)| {
-        let (v, k) = (id / 10 % 10, id % 10);
-        let delta = match (v, k) { (2, 3) => 6, (3, 3) => 8, _ => 0 };
-        json!({"name": format!("fitq_q{v}k{k}"), "code_id": id, "value": format!("q{v}"), "K": k, "delta": delta,
-            "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
-    }).collect::<Vec<_>>();
-    fs::write(dir.join(cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON), serde_json::to_vec(&json!({"codes": rows})).unwrap()).unwrap();
 }
 
 use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
@@ -2085,14 +2067,12 @@ pub fn write_mistral_large4_snapshot(dir: &Path, expert_layers: Option<&[usize]>
 /// The installed `exl3-qwen4moe-k<tiers>[-mul1|-fitq]` RTX package beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
 /// capacity, plus `m<capacity>-a8` prefill siblings above the decode capacities exactly for the
-/// FITQ tier sets whose packages the packager ships with A8 programs: split t4/t6 and SyAv t2/t3
-/// (#629). Any other FITQ tier set (t2p5, #631, cooperative A16 only) gets none, so the A16
-/// fallback is what a test of it exercises.
+/// FITQ t4/q4k6 package.
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_SPLIT_TIERS, FITQ_SYAV_TIERS};
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
     let package = book.package_name("qwen4moe", &bits);
-    let a8 = book == cuteafd_loader_io::Exl3Codebook::Fitq && (bits == FITQ_SPLIT_TIERS || bits == FITQ_SYAV_TIERS);
+    let a8 = book.is_fitq() && bits == FITQ_SPLIT_TIERS;
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {

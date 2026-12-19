@@ -468,7 +468,7 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
         (mcg_params, params) = (by_name[mcg["fused_program"]][2], by_name[name][2])
         assert params == dict(mcg_params, codebook="fitq_plain8")
         assert "fused_f32_program" not in policy
-    assert not [p for p in programs if p[1] == "trellis_linear_fused" and p[2]["codebook"] in ("fitq_t4", "fitq_t6")]
+    assert not [p for p in programs if p[1] == "trellis_linear_fused" and p[2]["codebook"] in ("fitq_t4", "fitq_q4k6")]
     assert all(p["native_program"].endswith("_k8") for p in policies if p.get("bits") == 8)
 
 
@@ -477,7 +477,7 @@ def _glmf_build(monkeypatch):
     return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk"))
 
 
-def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=False, wide=False):
+def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True, wide=False):
     caps = capability_stub(supports_dense_fitq=supported, supports_dense_fitq_q4k6=q4k6, supports_fused_fitq=fused,
                            supports_fitq_a8=a8, supports_wide_rotation=wide)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
@@ -516,7 +516,7 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     for policy in fitq:
         bits = policy.get("bits", 6)
         assert policy["shape"].startswith("glmf_")
-        assert policy["codebook"] == {6: "fitq_t6", 8: "fitq_plain8"}[bits]
+        assert policy["codebook"] == {6: "fitq_q4k6", 8: "fitq_plain8"}[bits]
         # No fused K8 (or live twin) program decodes FITQ.
         assert "fused_program" not in policy and "fused_f32_program" not in policy
         name = policy["native_program"]
@@ -535,10 +535,8 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
 
 
 @pytest.mark.parametrize("families", [("qwen4moe",), ("glmf",), ("glm", "glmf", "hy4", "qwen4moe")])
-def test_the_second_six_bit_fitq_code_adds_its_own_programs_beside_t6(monkeypatch, families):
-    """A pinned tree that decodes fitq_q4k6 adds one K6 row and program set per t6 one; every
-    other export, its parameters and the order stay as they were."""
-    before = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+def test_q4k6_is_the_only_six_bit_fitq_code(monkeypatch, families):
+    before = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=False)
     base_programs = [p[:3] for p in before["programs"](families=families, input_dtype="bf16")]
     base_policies = before["row_policies"](families)
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
@@ -546,13 +544,34 @@ def test_the_second_six_bit_fitq_code_adds_its_own_programs_beside_t6(monkeypatc
     policies = module["row_policies"](families)
     assert [p for p in programs if "fitq_q4k6" not in p[0]] == base_programs
     assert [p for p in policies if p["codebook"] != "fitq_q4k6"] == base_policies
-    renamed = lambda value: json.loads(json.dumps(value).replace("fitq_t6", "fitq_q4k6"))
-    t6 = [p for p in base_policies if p["codebook"] == "fitq_t6"]
-    assert t6 and [p for p in policies if p["codebook"] == "fitq_q4k6"] == renamed(t6)
-    assert [list(p) for p in programs if "fitq_q4k6" in p[0]] == renamed([p for p in base_programs if "fitq_t6" in p[0]])
+    assert any(p["codebook"] == "fitq_q4k6" for p in policies)
+    assert all(p["codebook"] != "fitq_t6" for p in policies)
     # Without the older FITQ cores the tree has no FITQ core at all.
     assert not [p for p in _fitq_exporter(monkeypatch, False, q4k6=True)["row_policies"](families)
                 if p["codebook"].startswith("fitq")]
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_fitq_srow_specializes_weight_readers_including_live_and_wide(monkeypatch, width):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+    families = ("glmf", "qwen4moe")
+    programs = module["programs"](families=families, input_dtype="bf16")
+    programs += module["glmf_fused_k8_live_programs"](families=families)
+    original = [("dense_trellis_k6", *item) for item in programs]
+    work, manifest = original.copy(), {}
+    module["bind_fitq_srow"](work, manifest, width)
+    assert manifest == {"fitq_srow_bytes": width}
+    specialized = set()
+    for old, new in zip(original, work, strict=True):
+        _, stem, op, params, compile_program = new
+        if "fitq_" not in stem or op.startswith("trellis_input"):
+            assert new == old
+            continue
+        assert params == {**old[3], "fitq_srow_bytes": width}
+        assert compile_program() == params
+        specialized.add((op, stem.endswith("_live")))
+    assert {("trellis_linear", False), ("trellis_linear_fused", True),
+            ("trellis_linear_fitq_h128_a8", False), ("trellis_linear_fitq_a8_prequant", False)} <= specialized
 
 
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
@@ -626,7 +645,7 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
                        and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
                        for p in policies if p not in base_policies)
         for geometry in QWEN4MOE_GEOMETRIES:
-            for bits, code in ((6, "fitq_t6"), (8, "fitq_plain8")):
+            for bits, code in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
                 rows = [p for p in policies if (p["input_features"], p["output_features"], p["sharded_side"]) == geometry
                         and p.get("bits", 6) == bits]
                 assert {p["codebook"] for p in rows} == {"mcg", "mul1", code}, (families, geometry, bits)
@@ -799,7 +818,7 @@ def test_shared_geometries_export_every_selected_familys_codebooks(monkeypatch, 
     rows = module["row_policies"](("hy4", "qwen4moe"))
     qkv = {p["codebook"] for p in rows if (p["input_features"], p["output_features"]) == (2048, 8192)
            and p.get("bits", 6) == 6}
-    assert qkv == ({"mul1", "mcg", "fitq_t6"} if fitq else {"mul1", "mcg"})
+    assert qkv == ({"mul1", "mcg", "fitq_q4k6"} if fitq else {"mul1", "mcg"})
 
 
 def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch):

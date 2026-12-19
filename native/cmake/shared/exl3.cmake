@@ -39,6 +39,9 @@ set(CUTEAFD_EXL3_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/package_e
 # EXL3 exports run on CPU with meta buffers and host-wide CPU worker admission
 # (python/tools/lib/_export_jobs.py), so families do not need GPU-arena chaining.
 set(CUTEAFD_EXL3_FAMILY_MANIFESTS)
+include("${CMAKE_CURRENT_LIST_DIR}/fitq_srow.cmake")
+set(fitq_registry "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_fitq_aot.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fitq_registry}")
 # Other expert geometries: CUTEAFD_EXPERT_FAMILIES entries FAMILY:exl3-kTIERS
 # (for example dsv4p:exl3-k23 for DeepSeek V4 Pro EXL3 K2) each build one
 # exl3-FAMILY-kTIERS package with the same layouts, sliced from the family's own
@@ -47,7 +50,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT entry MATCHES ":exl3-k")
     continue()
   endif()
-  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k([2-6][2-6]|2p53|23q[23])(-mul1|-fitq)?$")
+  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k([2-6][2-6]|2p53|q[0-9kpfq]+|4q[0-9kpfq]+|fq[0-9kpfq]+)(-mul1|-fitq)?$")
     message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k<tiers>[-mul1|-fitq], for example dsv4p:exl3-k23")
   endif()
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
@@ -61,24 +64,20 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "v41_dspark") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
   endif()
-  # MC-FITQ ships one t4/t6 package per geometry (GLM Flash, Qwen4 MoE), the Qwen4 MoE
-  # SyAv t2/t3 package (#619), its t2p5/t3 package (#631, tag 2p53 = tiers 25 and 3) and the
-  # Q pairs (#796, tags 23q3 = tiers 1032 1033 and 23q2 = 1022 1023), with no compact Spark
-  # storage. DeepSeek V4.1 Mia EXL3 also ships MUL1 half-rate K=2.5/K=3 as v41:exl3-k2p53-mul1
-  # (#887, cooperative A16 only, with cooperative compact companions on uneven Spark worlds).
   if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53"
-     AND NOT entry STREQUAL "qwen4moe:exl3-k2p53-fitq"
      AND NOT entry STREQUAL "v41:exl3-k2p53-mul1")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: the k2p53 tiers (25/3) ship as qwen4moe:exl3-k2p53-fitq or v41:exl3-k2p53-mul1 only")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: the k2p53 tiers (25/3) ship as v41:exl3-k2p53-mul1 only")
   endif()
-  if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^23q" AND NOT entry STREQUAL "qwen4moe:exl3-k${CUTEAFD_EXL3_FAMILY_TAG}-fitq")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: the FITQ Q tiers (k23q3, k23q2) ship as qwen4moe:exl3-k23q3-fitq or qwen4moe:exl3-k23q2-fitq only")
+  set(native_tiers)
+  if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^(q|4q|fq)")
+    if(NOT entry MATCHES "^(glmf|qwen4moe):.*-fitq$")
+      message(FATAL_ERROR "Native FITQ pairs require glmf or qwen4moe FITQ")
+    endif()
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_FAMILY_TAG}"
+      OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
   endif()
-  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
-     AND NOT entry STREQUAL "glmf:exl3-k46-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k46-fitq"
-     AND NOT entry STREQUAL "qwen4moe:exl3-k23-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k2p53-fitq"
-     AND NOT entry STREQUAL "qwen4moe:exl3-k23q3-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k23q2-fitq")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship glmf:exl3-k46-fitq, qwen4moe:exl3-k46-fitq, qwen4moe:exl3-k23-fitq, qwen4moe:exl3-k2p53-fitq, qwen4moe:exl3-k23q3-fitq or qwen4moe:exl3-k23q2-fitq only")
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT native_tiers)
+    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship native marker pairs only")
   endif()
   # DeepSeek V4.1 dSpark MTP drafter always runs on coordinator RTX (TP1 or TP2),
   # never on Sparks (#887). Validate syntax/codebook/tiers above before skipping.
@@ -92,12 +91,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     set(CUTEAFD_EXL3_STAMP_SUFFIX "_${CUTEAFD_EXL3_CODEBOOK}")
     set(CUTEAFD_EXL3_CODEBOOK_ARGS --codebook ${CUTEAFD_EXL3_CODEBOOK})
   endif()
-  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53")
-    # FITQ t2p5's width key is 25 (its code id), decoded beside t3 in that tier order.
+  if(native_tiers)
+    set(CUTEAFD_EXL3_FAMILY_TIERS ${native_tiers})
+  elseif(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53")
     set(CUTEAFD_EXL3_FAMILY_TIERS 25 3)
-  elseif(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^23q([23])$")
-    # The FITQ Q codes' width keys are their code ids 1000 + 10v + K, in K order.
-    set(CUTEAFD_EXL3_FAMILY_TIERS 10${CMAKE_MATCH_1}2 10${CMAKE_MATCH_1}3)
   else()
     string(REGEX REPLACE "([2-6])" "\\1;" CUTEAFD_EXL3_FAMILY_TIERS "${CUTEAFD_EXL3_FAMILY_TAG}")
     list(FILTER CUTEAFD_EXL3_FAMILY_TIERS EXCLUDE REGEX "^$")
@@ -220,10 +217,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|codebook=${CUTEAFD_EXL3_CODEBOOK}")
   endif()
-  # The Q3 pair ships INT8 prefill (#830); the Q2 pair's INT8 quality is unmeasured, so it stays A16.
-  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "23q3")
-    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
-    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|q-a8")
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND DEFINED CUTEAFD_FITQ_SROW_BYTES)
+    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|srow=${CUTEAFD_FITQ_SROW_BYTES}")
   endif()
   if(CUTEAFD_HY4F_LIVE_CORE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND entry STREQUAL "hy4f:exl3-k45-mul1")
     list(APPEND CUTEAFD_EXL3_PROFILE_ARGS --hy4f-live-core)
@@ -248,6 +244,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
       --runtime "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}"
     DEPENDS "${CUTEAFD_EXL3_TOOL}" "${CUTEAFD_EXL3_CONFIG_STAMP}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/spark-package-ranges.json"
+      "${fitq_registry}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/spark_packages.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_export_jobs.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"

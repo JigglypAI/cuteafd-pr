@@ -45,14 +45,8 @@ MOVED_PROBES = (
     "require_routed_fitq_ws_a8",
     "supports_routed_fitq_ws_a8_shared_rotation",
     "require_routed_fitq_ws_a8_shared_rotation",
-    "supports_routed_fitq_syav",
-    "require_routed_fitq_syav",
-    "supports_routed_fitq_syav_prefill",
-    "require_routed_fitq_syav_prefill",
     "supports_routed_fitq_segments",
     "require_routed_fitq_segments",
-    "supports_routed_fitq_t2p5",
-    "require_routed_fitq_t2p5",
     "supports_routed_fitq_q",
     "require_routed_fitq_q",
     "require_routed_fitq_q_a8",
@@ -102,15 +96,13 @@ def _make_verified_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     fitq_dir = spark / "b12x/gemm/trellis_linear"
     fitq_dir.mkdir(parents=True)
     (fitq_dir / "_fitq.py").write_text(
-        'FITQ_T2P5 = "fitq_t2p5"\n'
-        "def fitq_syav_windows_to_half2x4():\n    pass\n"
-        "def fitq_syav_windows_to_s8x4x2():\n    pass\n",
+        'FITQ_Q4K6 = "fitq_q4k6"\n',
         encoding="utf-8",
     )
     mixed_dir = spark / "b12x/moe/_shared/kernels/w4a16"
     mixed_dir.mkdir(parents=True)
     (spark / "b12x/moe/_shared/trellis_codebooks.py").write_text(
-        'MUL1 = "mul1"\nCODEBOOKS = ("mcg", "mul1", "fitq")\nFITQ_Q_WIDTHS = {1032: "fitq_q3k2"}\n',
+        'MUL1 = "mul1"\nCODEBOOKS = ("mcg", "mul1", "fitq")\nFITQ_Q_WIDTHS = {10325: "fitq_q3k2p5"}\n',
         encoding="utf-8",
     )
     (mixed_dir / "mixed_trellis.py").write_text(
@@ -118,17 +110,13 @@ def _make_verified_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         "def fitq_row_scale_table():\n    pass\n"
         "class FitqWsA8ScratchContract:\n    pass\n"
         "ws_shared_fc1_rotation: bool = False\n"
-        "fitq_ws_a8_fc2_split_rows: int = 0\n"
-        "class FitqMixedTrellisSM120SyAvWSA8Kernel:\n    pass\n",
+        "fitq_ws_a8_fc2_split_rows: int = 0\n",
         encoding="utf-8",
     )
-    (mixed_dir / "mixed_trellis_ws.py").write_text("def _ws_kloop_step_syav():\n    pass\n", encoding="utf-8")
     (mixed_dir / "fitq_ws_a8.py").write_text(
-        "def _ws_kloop_syav_a8():\n    pass\n\ndef fitq_ws_a8_code(code, bits):\n    return code\n",
+        "def fitq_ws_a8_fused_eligibility(*, native_pair=False):\n    pass\n",
         encoding="utf-8",
     )
-    (mixed_dir / "fitq_ws_a8_syav_sm120.py").write_text("fitq_q_to_s8x4x2()\n", encoding="utf-8")
-    (mixed_dir / "fitq_sm120_a8_coop.py").write_text("fitq_q_to_s8x4x2()\n", encoding="utf-8")
     cuteafd_dir = spark / "b12x/integration/cuteafd"
     cuteafd_dir.mkdir(parents=True)
     (cuteafd_dir / "trellis_linear.py").write_text(

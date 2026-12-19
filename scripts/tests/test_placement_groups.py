@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 JOBS = json.loads((ROOT / "scripts/build/placement-jobs.json").read_bytes())
 LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
 # Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
-# checked-in invocation inventory, including the three new Qwen K2/3 jobs.
+# checked-in invocation inventory.
 PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
 GROUPS = 35 + PACKAGES
 
@@ -56,7 +56,7 @@ def test_dense_union_and_package_owners():
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
     widened = {p["codebook"]: p for p in recipe["row_policies"] if p["shape"] == "glm_q_b_tp2"}
-    assert widened["fitq_t6"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_t6_a8"
+    assert widened["fitq_q4k6"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_q4k6_a8"
     assert widened["fitq_plain8"]["fused_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_fused"
     assert widened["fitq_plain8"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_a8"
     assert not dense.shared_codebooks([f for f in families if f != "qwen4moe"]).get(("glm_q_b_tp2", 8))
@@ -65,7 +65,7 @@ def test_dense_union_and_package_owners():
     assert {"mul1", "mcg", "fitq_t6"} <= nemo_shared
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
-    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k46-fitq", "k23-fitq", "k23q3-fitq")}
+    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq")}
     assert len(assigned) == 29 + len(packages)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"

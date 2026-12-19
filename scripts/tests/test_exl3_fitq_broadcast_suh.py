@@ -21,10 +21,10 @@ def package(monkeypatch):
     return module
 
 
-def test_broadcast_suh_option_ignores_the_tier_order(package):
+def test_broadcast_suh_option_requires_the_native_k4_pair(package):
     options = {"warp_specialized": True, "codebook": "fitq"}
-    for bits in ((4, 6), (6, 4)):
-        a8 = package.fitq_ws_a8_options("coordinator", options, geometry="glmf", width=2048, capacity=4096, bits=bits)
-        assert a8.get("broadcast_suh") is True and a8.get("ws_dynamic_tiles") is True, bits
-    for kw in (dict(capacity=256, bits=(4, 6)), dict(capacity=4096, bits=(2, 3))):
+    a8 = package.fitq_ws_a8_options("coordinator", options, geometry="glmf", width=2048, capacity=4096, bits=(4, 1046))
+    assert a8.get("broadcast_suh") is True and a8.get("ws_dynamic_tiles") is True
+    for kw in (dict(capacity=256, bits=(4, 1046)), dict(capacity=4096, bits=(10325, 10235)),
+               dict(capacity=4096, bits=(1046, 4))):
         assert "broadcast_suh" not in package.fitq_ws_a8_options("coordinator", options, geometry="glmf", width=2048, **kw)

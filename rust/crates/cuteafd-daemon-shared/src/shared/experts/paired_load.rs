@@ -33,7 +33,7 @@ impl Projection {
             ensure!(u32::from_le_bytes(marker) == *expected, "unsupported EXL3 codebook marker {name}");
         }
         read += catalog.read_projection_once(&self.name, destination)?;
-        check_read(self.codebook, &self.name, destination)?;
+        check_read(self.codebook.or_else(|| catalog.exl3().map(|c| c.codebook())), &self.name, destination)?;
         Ok(read)
     }
 
@@ -55,9 +55,10 @@ impl Projection {
 }
 
 /// What a paired read checks of a projection's source bytes, before either rank's upload: FITQ input signs are
-/// exactly +-1 (FITQ stores no input-channel scales), every sign record and FITQ row scale is finite F16.
+/// exactly +-1 (FITQ stores no input-channel scales), every sign record is finite F16, and FITQ row scales match
+/// the declared codebook precision (F16 or F32).
 fn check_read(codebook: Option<cuteafd_loader_io::Exl3Codebook>, name: &str, bytes: &[u8]) -> Result<()> {
-    if codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq) {
+    if codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq) {
         if let Some(stem) = name.strip_suffix(".suh") {
             cuteafd_loader_io::formats::dense_trellis::validate_fitq_input_signs(stem, bytes)?;
         }
@@ -65,8 +66,9 @@ fn check_read(codebook: Option<cuteafd_loader_io::Exl3Codebook>, name: &str, byt
     let finite = |values: &[u8]| values.chunks_exact(2).all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00);
     if [".suh", ".svh"].iter().any(|suffix| name.ends_with(suffix)) {
         ensure!(finite(bytes), "non-finite EXL3 rotation in {name}");
-    } else if name.ends_with(".fitq_srow") {
-        ensure!(finite(bytes), "non-finite EXL3 FITQ row scale in {name}");
+    } else if let Some(stem) = name.strip_suffix(".fitq_srow") {
+        let book = codebook.context("FITQ scale without a trellis catalog")?;
+        cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, bytes, book)?;
     }
     Ok(())
 }
@@ -215,10 +217,12 @@ mod tests {
     fn a_paired_fitq_read_refuses_input_scales_and_other_codebooks_keep_theirs() {
         let half = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         let suh = "model.layers.3.mlp.experts.7.up_proj.suh";
-        check_read(Some(Exl3Codebook::Fitq), suh, &half(&[0x3c00, 0xbc00, 0x3c00])).unwrap();
-        for bad in [0x4000u16, 0x3800, 0x0000] {
-            let error = check_read(Some(Exl3Codebook::Fitq), suh, &half(&[0x3c00, 0xbc00, bad])).unwrap_err().to_string();
-            assert!(error.contains("up_proj.suh[2]") && error.contains("not +-1"), "{error}");
+        for book in [Exl3Codebook::Fitq, Exl3Codebook::FitqF32] {
+            check_read(Some(book), suh, &half(&[0x3c00, 0xbc00, 0x3c00])).unwrap();
+            for bad in [0x4000u16, 0x3800, 0x0000] {
+                let error = check_read(Some(book), suh, &half(&[0x3c00, 0xbc00, bad])).unwrap_err().to_string();
+                assert!(error.contains("up_proj.suh[2]") && error.contains("not +-1"), "{error}");
+            }
         }
         // MCG / MUL1 and native projections store real input scales: finite is all they must be.
         for codebook in [Some(Exl3Codebook::Mcg), Some(Exl3Codebook::Mul1), None] {
@@ -229,6 +233,9 @@ mod tests {
         check_read(Some(Exl3Codebook::Fitq), "x.svh", &half(&[0x3c00, 0])).unwrap();
         check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x4000, 0x3800])).unwrap();
         assert!(check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x7e00])).is_err());
+        let f32s = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        check_read(Some(Exl3Codebook::FitqF32), "x.fitq_srow", &f32s(&[1.0, 0.25])).unwrap();
+        assert!(check_read(Some(Exl3Codebook::FitqF32), "x.fitq_srow", &f32s(&[1.0, 0.0])).is_err());
     }
 
     #[test]

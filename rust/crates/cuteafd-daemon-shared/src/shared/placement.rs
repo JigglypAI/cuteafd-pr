@@ -300,7 +300,7 @@ impl SparkAdmission {
     pub fn with_fitq_prefill(mut self, experts: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
         prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
         if experts.and_then(|catalog| catalog.exl3())
-            .is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq || prefill.routed()) {
+            .is_some_and(|exl3| exl3.codebook().is_fitq() || prefill.routed()) {
             self.selection = self.selection.with_fitq_prefill(prefill);
         }
         self

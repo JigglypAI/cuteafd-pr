@@ -24,7 +24,7 @@ pub struct CoreWeightLayout {
     pub rotation: usize,
 }
 impl CoreWeightLayout {
-    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`.
+    /// Program width key for the storage marker `bits`.
     pub fn width(&self) -> usize { core_width(self.bits) }
     pub fn from_shared(layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout) -> Self {
         Self { stem: layout.stem, side: layout.side, rank: layout.rank, ranks: layout.ranks,
@@ -79,7 +79,7 @@ impl CoreWeightLayout {
     /// The checkpoint members of this projection, by suffix.
     fn members(&self) -> Vec<&'static str> {
         let mut members = vec!["trellis", "suh", "svh", self.codebook.marker()];
-        if self.codebook == Exl3Codebook::Fitq { members.push("fitq_srow"); }
+        if self.codebook.is_fitq() { members.push("fitq_srow"); }
         members
     }
 
@@ -181,17 +181,18 @@ impl CoreWeightLayout {
             dense.operand(Operand { device: device.id, buffer: allocation.buffer, lands, bytes })?;
             Ok(allocation)
         };
-        if self.codebook == Exl3Codebook::Fitq {
+        if self.codebook.is_fitq() {
             // The FITQ row scales follow the tiles in the payload owner, in the shard's output order.
             let name = format!("{stem}.fitq_srow");
             let row_scale = crate::shared::checkpoint_read::read_tensor(checkpoint, &name)?;
-            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes, self.codebook)?;
             let signs = crate::shared::checkpoint_read::read_tensor(checkpoint, &format!("{stem}.suh"))?;
             cuteafd_loader_io::formats::dense_trellis::validate_fitq_input_signs(stem, &signs.bytes)?;
+            let stride = self.codebook.row_scale_bytes(1);
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in bands {
-                let rect = Rect::run(checkpoint, &name, span.start*2..span.end*2)?;
+                let rect = Rect::run(checkpoint, &name, span.start*stride..span.end*stride)?;
                 let size = rect.bytes();
                 lands.push((rect, bytes));
                 bytes += size;
@@ -280,7 +281,7 @@ pub struct CoreWeights<'a> {
     pub rotation:usize,
 }
 impl CoreWeights<'_> {
-    /// Bits per weight (3, 4, 5, 6 or 8) of the width key `bits`, as program policies state it.
+    /// Program width key for the storage marker `bits`, as program policies state it.
     pub fn width(&self) -> usize { core_width(self.bits) }
 }
 
@@ -1121,8 +1122,8 @@ mod upload_tests {
         fixture.immediate_copies(&library)?;
         let device = Device { library: &library,id:1 };
         // A FITQ payload plane also carries its 256 F16 row scales after the tiles.
-        for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (bits, Exl3Codebook::Fitq)]) {
-            let payload_bytes = 256*128*bits/8 + codebook.row_scale_bytes(256);
+        for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (if bits == 6 { 1046 } else { bits }, Exl3Codebook::Fitq)]) {
+            let payload_bytes = trellis_bytes(256, 128, bits) + codebook.row_scale_bytes(256);
             let layout = CoreWeightLayout { rotation: 128, stem: format!("model.k{bits}"), side: TrellisSide::Output,
                 rank:0,ranks:1,shape:[256,128],bytes:payload_bytes+2*(256+128),bits,codebook };
             let requests = layout.shared_layout().arena_tensors(&layout.stem)?;
@@ -1168,7 +1169,7 @@ mod upload_tests {
         let upload = |rotation, signs: &[u8]| {
             let payload_bytes = 256 * 128 * 6 / 8 + Exl3Codebook::Fitq.row_scale_bytes(128);
             CoreWeightLayout { rotation, stem: "model.gate".into(), side: TrellisSide::Output, rank: 0, ranks: 1, shape: [128, 256],
-                bytes: payload_bytes + 2 * (256 + 128), bits: 6, codebook: Exl3Codebook::Fitq }
+                bytes: payload_bytes + 2 * (256 + 128), bits: 1046, codebook: Exl3Codebook::Fitq }
                 .upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::Fitq, shard: NativeTrellisShard { shape: [128, 256],
                     side: TrellisSide::Output, payload: vec![0; payload_bytes], suh: signs.to_vec(), svh: 0x3c00u16.to_le_bytes().repeat(128) } })
         };
@@ -1182,12 +1183,11 @@ mod upload_tests {
         Ok(())
     }
 
-    /// FITQ core matrices through the recorded loader, from files (#843): format 2 stores a sign vector in rows of its
-    /// rotation width, format 1.0 flat. The same bytes land from both, for each code, whole and split over two RTX, by
-    /// mount and as pushed records, and equal the host loader's. A sign record of another shape is refused by name.
+    /// Compare recorded loads to the host loader, whole and split, by mount and as pushed records.
+    /// Stream codes require explicit rotations. Other codes also accept the same sign bytes flat.
     #[test]
     fn recorded_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6};
         use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, plan::{testing, Checkpoint}};
         use crate::shared::experts::rtx::dense::DenseLoad;
         use std::os::unix::fs::FileExt;
@@ -1199,7 +1199,8 @@ mod upload_tests {
         let matrices = [("a.qkv", 1024, 2048, CoreSplit::Output, 2048), ("a.o", 2048, 512, CoreSplit::Input, 128),
             ("a.q_b", 512, 1536, CoreSplit::Output, 512), ("a.gate", 256, 4096, CoreSplit::Output, 4096),
             ("lm_head", 1920, 2048, CoreSplit::Whole, 2048)];
-        for bits in [6, FITQ_Q4K6, 8] {
+        for bits in [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8] {
+            let stream = matches!(bits, FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5);
             let write = |shape: &dyn Fn(&str, &str, usize, usize) -> Vec<usize>| -> Result<(tempfile::TempDir, Checkpoint)> {
                 let dir = tempfile::tempdir()?;
                 let mut tensors = Vec::new();
@@ -1239,7 +1240,13 @@ mod upload_tests {
                     let side = if split == CoreSplit::Input && ranks == 2 { TrellisSide::Input } else { TrellisSide::Output };
                     let device = Device { library: &library, id: rank as i32 };
                     let mut landed = Vec::new();
-                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)] {
+                    if stream {
+                        let error = layout(stem, side, rank, ranks, 128)?
+                            .read(|name| crate::shared::checkpoint_read::read_tensor(&flat, name))
+                            .err().context("stream loaded without rotation widths")?;
+                        assert!(format!("{error:#}").contains("requires stated rotations"), "{error:#}");
+                    }
+                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)].into_iter().skip(usize::from(stream)) {
                         let label = format!("{stem} K{bits} rank {rank}/{ranks} rotation {rotation}");
                         let layout = layout(stem, side, rank, ranks, rotation)?;
                         let host = layout.read(|name| crate::shared::checkpoint_read::read_tensor(checkpoint, name))?.shard;
@@ -1265,7 +1272,7 @@ mod upload_tests {
                         }
                         landed.push(got);
                     }
-                    assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ");
+                    if !stream { assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ"); }
                 }
             }
             // Sign records whose shape is not the matrix's: refused by the matrix's name, whichever vector it is.

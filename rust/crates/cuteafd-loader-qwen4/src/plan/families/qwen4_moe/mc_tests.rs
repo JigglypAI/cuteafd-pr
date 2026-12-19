@@ -1,6 +1,5 @@
 //! MC EXL3 quants of Qwen4-35B-A3B over a synthetic checkpoint in the #607 contract: MCG,
-//! MUL1 and FITQ K4 experts (#610), MCG and MUL1 K2 and FITQ SyAv K2/K3 (#619)
-//! and K2.5 (t2p5, width key 25, #631), each with the MTP module's routed experts in
+//! MUL1 and FITQ K4 experts, MCG and MUL1 K2, each with the MTP routed experts in
 //! source BF16 fused stacks (no engine path: DFlash2 speculates). The loader, catalog,
 //! plan and the QwenMoe recipe's EXL3 routed owners at CORE_VIEW=original on 1 and 2 RTX,
 //! the K8/K6 compact trellis core views' header inventory and plan acceptance, and
@@ -22,10 +21,10 @@ pub(super) struct Quant {
     pub(super) package: &'static str,
 }
 
-pub(super) const QUANTS: [Quant; 14] = [
+pub(super) const QUANTS: [Quant; 9] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
-    Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
+    Quant { codebook: "fitq", bits: 4, tiers: [4, 1046], package: "qwen4moe:exl3-k4q4k6-fitq" },
     Quant { codebook: "mcg", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23" },
     Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
     // Uniform MCG/MUL1 K3 on the K2/K3 package's K3 tier (#796 C4), and uniform K5 on the K4/K5
@@ -34,36 +33,21 @@ pub(super) const QUANTS: [Quant; 14] = [
     Quant { codebook: "mul1", bits: 3, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
     Quant { codebook: "mcg", bits: 5, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 5, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
-    Quant { codebook: "fitq", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
-    Quant { codebook: "fitq", bits: 3, tiers: [2, 3], package: "qwen4moe:exl3-k23-fitq" },
-    Quant { codebook: "fitq", bits: FITQ_T2P5, tiers: [FITQ_T2P5, 3], package: "qwen4moe:exl3-k2p53-fitq" },
-    // FITQp (#796/#797): the Q3 codes at K2 / K3, named by their storage codes.
-    Quant { codebook: "fitq", bits: FITQ_Q3K2, tiers: FITQ_Q3_TIERS, package: "qwen4moe:exl3-k23q3-fitq" },
-    Quant { codebook: "fitq", bits: FITQ_Q3K3, tiers: FITQ_Q3_TIERS, package: "qwen4moe:exl3-k23q3-fitq" },
 ];
 
 /// Representative distinct code paths for the standard merge tier: covers all three codebooks
 /// (MCG, MUL1, FITQ), both K4/K5 and K2/K3 tier families, Spark-admitted vs `#630`-refused
-/// packages, FITQ A8-capable vs cooperative-A16-only (`t2p5`), and FITQ Q (`codes.json`) storage.
-/// Exhaustive all-14-quant Cartesian sweeps live in `mc_dev_tests.rs` (`--dev`).
-const STANDARD_QUANTS: [Quant; 5] = [
+/// packages, and FITQ A8-capable `t4/q4k6` storage.
+/// Exhaustive all-9-quant Cartesian sweeps live in `mc_dev_tests.rs` (`--dev`).
+const STANDARD_QUANTS: [Quant; 3] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
-    Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
-    Quant { codebook: "fitq", bits: FITQ_T2P5, tiers: [FITQ_T2P5, 3], package: "qwen4moe:exl3-k2p53-fitq" },
-    Quant { codebook: "fitq", bits: FITQ_Q3K2, tiers: FITQ_Q3_TIERS, package: "qwen4moe:exl3-k23q3-fitq" },
+    Quant { codebook: "fitq", bits: 4, tiers: [4, 1046], package: "qwen4moe:exl3-k4q4k6-fitq" },
 ];
 
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
-
-/// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5) and every FITQ one but t2p5.
 pub(super) fn spark_layouts(quant: &Quant) -> bool {
-    matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && quant.tiers[0] != FITQ_T2P5)
+    matches!(quant.bits, 4 | 5)
 }
-
-/// Whether a quant's RTX package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
-/// no A8 prefill.
-pub(super) fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || cuteafd_loader_io::formats::exl3_storage::fitq_q(quant.tiers[0]) }
 
 pub(super) fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -71,9 +55,9 @@ pub(super) fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir
     dir
 }
 
-/// The K4 quants' decoder tiers: FITQ t4/t6, MCG/MUL1 K4/K5.
+/// The K4 quants' decoder tiers: FITQ t4/q4k6, MCG/MUL1 K4/K5.
 fn k4_tiers(codebook: &str) -> [usize; 2] {
-    if codebook == "fitq" { [4, 6] } else { [4, 5] }
+    if codebook == "fitq" { [4, 1046] } else { [4, 5] }
 }
 
 #[test]
@@ -141,6 +125,7 @@ fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyho
 #[test]
 fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyhow::Result<()> {
     use crate::families::qwen4::core;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
     for (codebook, declared) in [("mcg", cuteafd_loader_io::Exl3Codebook::Mcg), ("mul1", cuteafd_loader_io::Exl3Codebook::Mul1),
         ("fitq", cuteafd_loader_io::Exl3Codebook::Fitq)] {
         let dir = snapshot(codebook, 4);
@@ -154,8 +139,9 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let mc = Qwen4MoeMc::from_checkpoint(&open()?)?;
             assert_eq!((mc.core_view, mc.codebook), (compact, declared));
             assert_eq!(mc.core.len(), 261, "{codebook} {compact}");
+            let key = |width| if declared.is_fitq() && width == 6 { FITQ_Q4K6 } else { width };
             for (stem, projection) in &mc.core {
-                assert_eq!((projection.bits, projection.codebook), (bits, declared), "{stem}");
+                assert_eq!((projection.bits, projection.codebook), (key(bits), declared), "{stem}");
                 assert_eq!(Some(projection.shape), core::compact_core_shape(&mc.geometry, stem), "{stem}");
                 assert_eq!(projection.split, cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole, "{stem}");
             }
@@ -178,6 +164,15 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let other = 14 - bits;
             broken.tensors[at].meta.shape[2] = 16 * other;
             broken.tensors[at].meta.byte_length = broken.tensors[at].meta.shape.iter().product::<usize>() as u64 * 2;
+            if declared.is_fitq() {
+                // A changed header first conflicts with its declared FITQ code.
+                let stem = trellis.strip_suffix(".trellis").unwrap();
+                let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
+                assert!(error.contains(stem) && error.contains("storage codebook") && error.contains("disagrees"), "{error}");
+                // Make the code agree with the changed header to isolate the view guard.
+                broken.quantize_config.as_mut().unwrap()["tensor_storage"][stem]["codebook"] =
+                    declared.native_name(key(other)).into();
+            }
             let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
             assert!(error.contains(&format!("requires K{bits}")), "{error}");
             // The core shares the codebook the checkpoint declares for its experts.
@@ -200,7 +195,7 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             // Review #2008: the plan census holds the view's width. The other compact width,
             // and a BF16 keep-list operand, are refused in this view.
             let mut other = operand.clone();
-            other.encoding = cuteafd_loader_placement::plan::format::Encoding::Exl3 { bits: 14 - bits };
+            other.encoding = cuteafd_loader_placement::plan::format::Encoding::Exl3 { bits: key(14 - bits) };
             let error = model.accepts(&role, "lm_head", &mut other).unwrap_err();
             assert!(error.contains(&format!("requires K{bits}")), "{error}");
             let mut native = operand.clone();
@@ -276,7 +271,6 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
             .map(|p| p.bits).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(widths("model.language_model.layers."), std::collections::BTreeSet::from([bits]));
         assert!(widths("mtp.").is_empty() && shape.draft_stages == 0, "{codebook} K{bits}");
-        // FITQ projections are the width's code (t2/t2p5/t3/t4, or the Q code the storage map names).
         if codebook == "fitq" {
             let code = cuteafd_loader_io::Exl3Codebook::Fitq.native_name(bits);
             assert!(exl3.projections.values().filter(|p| p.name.starts_with("model.")).all(|p|
@@ -287,71 +281,6 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
 }
 
 /// The routed packages the plan names, per stored expert width and codebook.
-/// #802: a Q package's units are data of the package. Each Q tier's row-scale tables open with a
-/// 16-byte header whose last word is `fp32(unit) / 2` from its `codes.json`, the rows follow it, and
-/// the empty tier of a uniform package keeps its header too. No file, no entry for a tier, or a bad
-/// entry refuses the checkpoint: there is no built-in unit.
-#[test]
-fn mc_fitq_q_units_come_from_the_packages_codes_json() -> anyhow::Result<()> {
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON;
-    let dir = snapshot("fitq", FITQ_Q3K2);
-    let read = || cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
-        &CheckpointView::select(dir.path(), CoreView::Original)?,
-        crate::FAMILIES,
-    );
-    let fingerprint = || CheckpointView::select(dir.path(), CoreView::Original).unwrap().fingerprint().to_owned();
-    let mut seen = std::collections::BTreeSet::new();
-    for (k2, k3) in [(0.1328258514404297, 0.11967027932405472), (0.1265008151531219, 0.11967027932405472), (0.3, 7.0)] {
-        testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, k2), (FITQ_Q3K3, k3)]);
-        assert!(seen.insert(fingerprint()), "codes.json is part of the view's identity");
-        let catalog = read()?;
-        let exl3 = catalog.exl3().expect("EXL3 routed catalog");
-        let plan = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 1, 0)?;
-        assert_eq!(plan.tiers, FITQ_Q3_TIERS);
-        assert_eq!(plan.projection_counts, [[256; 3], [0; 3]]);
-        for (tier, unit) in [(0, k2), (1, k3)] {
-            for (plane, rows) in [("w13", 512 * 512 * 2), ("w2", 256 * 2048 * 2)] {
-                let name = format!("tier{tier}_{plane}_srow");
-                let index = plan.buffers.iter().position(|b| b.name == name).unwrap();
-                let buffer = &plan.buffers[index];
-                assert_eq!(buffer.initial_words, [0, 0, 0, (unit as f32 * 0.5).to_bits() as i32], "{name}");
-                assert_eq!(buffer.bytes, 16 + if tier == 0 { rows } else { 16 }, "{name}");
-                // The rows tile the buffer after the header.
-                let mut spans = plan.loads.iter().flat_map(|load| load.destinations.iter()
-                    .filter(|d| d.0 == index).map(|d| (d.1, d.1 + load.bytes))).collect::<Vec<_>>();
-                spans.sort_unstable();
-                let end = spans.iter().fold(16, |cursor, &(start, end)| { assert_eq!(start, cursor, "{name}"); end });
-                assert_eq!(end, if tier == 0 { buffer.bytes } else { 16 }, "{name}");
-            }
-        }
-        assert_eq!(exl3.resident_arena_bytes(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 1, 0, false)?, plan.device_arena_layout()?.1 as u64);
-    }
-    let refused = || format!("{:#}", read().err().expect("a Q package without its units must be refused"));
-    testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, 0.25)]);
-    assert!(refused().contains("has no unit for fitq_q3k3"), "{}", refused());
-    testing::write_fitq_codes(dir.path(), &[(1022, 0.25), (1023, 0.25)]);
-    assert!(refused().contains("has no unit for fitq_q3k2"), "{}", refused());
-    testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, 0.0), (FITQ_Q3K3, 0.25)]);
-    assert!(refused().contains("no positive finite FP32 factor"), "{}", refused());
-    std::fs::remove_file(dir.path().join(FITQ_CODES_JSON))?;
-    assert!(refused().contains("units are data of the package") && refused().contains(FITQ_CODES_JSON), "{}", refused());
-    // SyAv packages need none, and their tables carry no header.
-    let syav = snapshot("fitq", 2);
-    assert!(!syav.path().join(FITQ_CODES_JSON).exists());
-    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
-        &CheckpointView::select(syav.path(), CoreView::Original)?,
-        crate::FAMILIES,
-    )?;
-    let plan = catalog.exl3().unwrap().residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 1, 0)?;
-    assert!(plan.buffers.iter().filter(|b| b.name.ends_with("_srow")).all(|b| b.initial_words.is_empty()));
-    // A stray codes.json there is not read and does not change the view's identity.
-    let identity = || CheckpointView::select(syav.path(), CoreView::Original).map(|view| (view.fingerprint().to_owned(), view.fitq_codes().is_some()));
-    let plain = identity()?;
-    std::fs::write(syav.path().join(FITQ_CODES_JSON), b"not json")?;
-    assert_eq!((identity()?, plain.1), (plain.clone(), false));
-    Ok(())
-}
-
 #[test]
 fn mc_package_follows_the_routed_width_family() {
     use cuteafd_loader_io::{Exl3Codebook::Fitq, Exl3Codebook::Mcg, Exl3Codebook::Mul1};
@@ -359,29 +288,11 @@ fn mc_package_follows_the_routed_width_family() {
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         // Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4).
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
-        (4, Fitq, Some("qwen4moe:exl3-k46-fitq")), (6, Fitq, Some("qwen4moe:exl3-k46-fitq")),
-        (2, Fitq, Some("qwen4moe:exl3-k23-fitq")), (3, Fitq, Some("qwen4moe:exl3-k23-fitq")),
-        (FITQ_T2P5, Fitq, None),
-        // No shipped package: FITQ K5/plain8 has no routed tier, and 2.5 is FITQ's alone.
+        (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (1046, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, Fitq, None),
+        (2, Fitq, None), (3, Fitq, None), (25, Fitq, None),
         (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
-        (FITQ_T2P5, Mcg, None), (FITQ_T2P5, Mul1, None)] {
-        assert_eq!(mc_package(bits, codebook, false, None).as_deref(), package, "K{bits} {codebook:?}");
-    }
-    // Beside t2p5 routed experts, t3 projections decode in the t2p5/t3 package (#631); the
-    // split and MCG/MUL1 packages do not move.
-    for (bits, codebook, package) in [(3, Fitq, Some("qwen4moe:exl3-k2p53-fitq")),
-        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")), (4, Fitq, Some("qwen4moe:exl3-k46-fitq")),
-        (2, Mcg, Some("qwen4moe:exl3-k23"))] {
-        assert_eq!(mc_package(bits, codebook, true, None).as_deref(), package, "K{bits} {codebook:?} beside t2p5");
-    }
-    // FITQ Q storage codes (#796) move K2/K3 FITQ projections onto their Q pair; t4/t6 and the
-    // MCG/MUL1 packages do not move, and t2p5 has no Q package.
-    for (q, tag) in [(3, "k23q3"), (2, "k23q2")] {
-        for (bits, codebook, package) in [(2, Fitq, Some(format!("qwen4moe:exl3-{tag}-fitq"))),
-            (3, Fitq, Some(format!("qwen4moe:exl3-{tag}-fitq"))), (4, Fitq, Some("qwen4moe:exl3-k46-fitq".into())),
-            (3, Mul1, Some("qwen4moe:exl3-k23-mul1".into())), (FITQ_T2P5, Fitq, None)] {
-            assert_eq!(mc_package(bits, codebook, false, Some(q)), package, "K{bits} {codebook:?} Q{q}");
-        }
+        (25, Mcg, None), (25, Mul1, None)] {
+        assert_eq!(mc_package(bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
     }
 }
 
@@ -392,8 +303,7 @@ pub(super) fn check_mc_plan_routes_experts(quant: &Quant) -> anyhow::Result<()> 
     assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
     let contract = report.experts.as_ref().expect("routed expert contract");
     assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-    // Spark ranks take the K4/K5 (k45, k46) and FITQ K2/K3 (SyAv or Q) packages' even worlds only
-    // (no compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631).
+    // Spark ranks take the even worlds only for K4/K5 and t4/q4k6.
     let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
     assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
     let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
@@ -481,7 +391,7 @@ pub(super) fn check_mc_layout_admits_exl3_owners(quant: &Quant) -> anyhow::Resul
     }
     // Asking for int8 is refused exactly where auto runs exact: no int8 programs in this package.
     let asked = input.plan(&options(1, &manifest, Request::Int8))?;
-    let a8 = codebook == "fitq" && !t2p5(quant);
+    let a8 = codebook == "fitq";
     assert_eq!(asked.native_serving_admitted, a8, "{codebook} K{bits}: {:?}", asked.hints);
     assert!(a8 || asked.hints.iter().any(|h| h.what.contains(": EXL3_PREFILL=int8 needs int8 prefill programs")),
         "{codebook} K{bits}: {:?}", asked.hints);
@@ -490,10 +400,9 @@ pub(super) fn check_mc_layout_admits_exl3_owners(quant: &Quant) -> anyhow::Resul
         .plan(&options(1, &manifest, Default::default()))?;
     assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
         "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-    // EXL3_PREFILL=auto sizes the FITQ A8 prefill exports; other codebooks, and the
-    // cooperative-only FITQ t2p5/t3 package (#631), stay exact.
+    // Auto sizes FITQ A8 prefill exports. Other codebooks stay exact.
     if workspace.len() == 2 {
-        assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
+        assert_eq!(workspace[0] != workspace[1], codebook == "fitq",
             "{codebook} K{bits}: {workspace:?}");
     }
     Ok(())
@@ -502,7 +411,7 @@ pub(super) fn check_mc_layout_admits_exl3_owners(quant: &Quant) -> anyhow::Resul
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
 /// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
-/// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
+/// sizes the FITQ A8 prefill exports (t4/q4k6); MCG and MUL1 price
 /// the A16 workspace whatever it says.
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
@@ -513,16 +422,8 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
 }
 
 #[test]
-fn mc_layout_admits_exl3_owners_on_one_and_two_rtx_fitq_syav() -> anyhow::Result<()> {
+fn mc_layout_admits_exl3_owners_on_one_and_two_rtx_fitq() -> anyhow::Result<()> {
     check_mc_layout_admits_exl3_owners(&STANDARD_QUANTS[2])
-}
-
-#[test]
-fn mc_layout_admits_exl3_owners_on_one_and_two_rtx_fitq_t2p5_and_q() -> anyhow::Result<()> {
-    for quant in &STANDARD_QUANTS[3..] {
-        check_mc_layout_admits_exl3_owners(quant)?;
-    }
-    Ok(())
 }
 
 pub(super) fn check_mc_compact_layout_for_quant(quant: &Quant) -> anyhow::Result<()> {
@@ -609,18 +510,15 @@ fn mc_compact_layouts_price_the_trellis_core_fitq() -> anyhow::Result<()> {
     check_mc_compact_layout_for_quant(&STANDARD_QUANTS[2])
 }
 
-/// The K6 view's core in the second 6-bit FITQ code: only its storage map names it. The experts' Q
-/// codes, the K8 core and the t6 core's bytes do not move; the core binds that code's programs
-/// alone, and a map that names it for part of the core is refused.
+/// K6 uses q4k6, and a stale t6 entry must fail closed.
 #[test]
 fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
     use crate::families::qwen4::core_admission::{CoreCharges, SplitCore};
     use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
     use cuteafd_loader_placement::plan::{checkpoint::mc::MC_MANIFEST, fitq_prefill::Policy};
     use sha2::{Digest, Sha256};
-    let dir = snapshot("fitq", FITQ_Q3K2);
+    let dir = snapshot("fitq", 4);
     let (path, manifest) = (dir.path().join("quantize_config.k6.json"), dir.path().join(MC_MANIFEST));
-    let t6_map = std::fs::read_to_string(&path)?;
     // Replaces the K6 view's storage map and reseals the view in the MC manifest.
     let store = |map: &str| -> anyhow::Result<()> {
         std::fs::write(&path, map)?;
@@ -637,15 +535,10 @@ fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
         Ok(std::fs::write(&manifest, document.to_string())?)
     };
     let open = |view| anyhow::Ok(Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&CheckpointView::select(dir.path(), view)?)?)?);
-    let t6 = open(CoreView::K6Compact)?;
-    assert!(t6.core.values().all(|p| p.codebook.native_name(p.bits) == "fitq_t6"));
-    store(&t6_map.replace("\"fitq_t6\"", "\"fitq_q4k6\""))?;
     let mc = open(CoreView::K6Compact)?;
     assert_eq!(mc.core.len(), 261);
     for (stem, projection) in &mc.core {
         assert_eq!((projection.bits, projection.width()), (FITQ_Q4K6, 6), "{stem}");
-        assert_eq!(projection.resident_bytes(1)?, t6.core[stem].resident_bytes(1)?, "{stem}");
-        assert_eq!(projection.residency(), t6.core[stem].residency(), "{stem}");
     }
     assert!(open(CoreView::K8Compact)?.core.values().all(|p| p.codebook.native_name(p.bits) == "fitq_plain8"));
     let report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K6Compact)?, crate::FAMILIES)?
@@ -653,18 +546,17 @@ fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
     assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
     let charge = |core, manifest: &serde_json::Value| CoreCharges::from_package(&mc.geometry, SplitCore::Trellis(core),
         &vec![0; 40], 1, 64, 2048, None, Policy::Exact, manifest);
-    let (own, other) = (testing::qwen4_moe_compact_programs(&mc.core), testing::qwen4_moe_compact_programs(&t6.core));
-    let (charges, t6_charges) = (charge(&mc.core, &own)?, charge(&t6.core, &other)?);
+    let own = testing::qwen4_moe_compact_programs(&mc.core);
+    let other = testing::qwen4_moe_compact_programs(&open(CoreView::K8Compact)?.core);
+    let charges = charge(&mc.core, &own)?;
     assert!(!charges.programs.is_empty() && charges.programs.iter().all(|name| name.contains("_fitq_q4k6_b6_")), "{:?}", charges.programs);
-    assert_eq!((&charges.ranks[0].projections, &charges.ranks[0].target_head),
-        (&t6_charges.ranks[0].projections, &t6_charges.ranks[0].target_head));
     assert!(format!("{:#}", charge(&mc.core, &other).unwrap_err()).contains("no installed dense trellis program (fitq_q4k6"));
     // One module left at t6.
     let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     document["tensor_storage"]["lm_head"]["codebook"] = "fitq_t6".into();
     store(&serde_json::to_string(&document)?)?;
     let error = format!("{:#}", open(CoreView::K6Compact).unwrap_err());
-    assert!(error.contains("the K6 core mixes trellis codes"), "{error}");
+    assert!(error.contains("fitq_t6"), "{error}");
     Ok(())
 }
 
@@ -696,9 +588,7 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spark placement by format: the K4 packages (#614), FITQ SyAv K2/K3 (#726) and the FITQ Q
-/// pairs (#830) take Spark ranks at 1, 2 or 4, while MCG/MUL1 K2 and FITQ t2p5 remain refused by name until their Spark
-/// layouts exist (#630, #631).
+/// K4 packages take 1, 2 or 4 Spark ranks. MCG/MUL1 K2 have no Spark layouts.
 #[test]
 fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> anyhow::Result<()> {
     for quant in &QUANTS {
@@ -733,8 +623,7 @@ pub(super) fn check_mc_routed_int8_prefill(quant: &Quant) -> anyhow::Result<()> 
     let package = manifest.parent().unwrap().join("exl3")
         .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
     let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
-    // The t2p5/t3 package (#631) is cooperative A16 only: installed without A8 siblings.
-    let a8 = codebook == "fitq" && !t2p5(quant);
+    let a8 = codebook == "fitq";
     for gpus in [1usize, 2] {
         let root = package.join(format!("rtx-tp{gpus}"));
         assert_eq!(package_ships_a8(&root)?, a8, "{codebook} K{bits} {gpus} RTX");
@@ -766,8 +655,7 @@ pub(super) fn check_mc_routed_int8_prefill(quant: &Quant) -> anyhow::Result<()> 
 }
 
 /// EXL3_PREFILL follows the installed package's A8 prefill programs, not a width list
-/// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
-/// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
+/// The FITQ package binds its A8 siblings when present. The same package without them
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
 #[test]
 fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()> {
@@ -775,7 +663,7 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
     use cuteafd_loader_placement::plan::fitq_prefill::Request;
     // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
-    // (t4/t6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
+    // (t4/q4k6): any other FITQ tier set installs A16 programs only (review #2396).
     let other = tempfile::tempdir()?;
     let (other_manifest, _) = build_union_program_kit(other.path(), false)?;
     testing::install_qwen4_moe_exl3_rtx_package(&other_manifest, "fitq", [2, 5]);
@@ -1035,52 +923,6 @@ fn installed_mc_snapshots_plan_fp8_compact() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Only target routed FITQ experts select the t2p5/t3 package (review #2590): a 40-int16 tile in
-/// the native MTP layer's experts (a draft stage the expert catalog leaves out of the decoder
-/// tiers) or on a non-FITQ (`.mul1`) module must never select the FITQ t2p5 package.
-#[test]
-fn mtp_experts_never_select_the_fitq_t2p5_package() {
-    use cuteafd_loader_io::formats::exl3_storage::trellis_width;
-    let header = |name: &str, dtype: &str, shape: Vec<usize>| cuteafd_loader_placement::plan::checkpoint::CheckpointTensor {
-        shard: "model.safetensors".into(),
-        meta: cuteafd_loader_io::catalog::SafetensorsTensorMetadata { name: name.into(),
-            dtype: cuteafd_core::DType::from_safetensors(dtype), shape,
-            byte_offset: 0, byte_length: 0 },
-    };
-    let checkpoint = |target: usize, mtp: usize, marker: &str| {
-        let mut tensors = vec![
-            header("model.language_model.layers.0.mlp.experts.0.down_proj.trellis", "I16", vec![128, 32, trellis_width(target)]),
-            header(&format!("model.language_model.layers.0.mlp.experts.0.down_proj.{marker}"), "I32", vec![]),
-            header("mtp.layers.0.mlp.experts.0.down_proj.trellis", "I16", vec![128, 32, trellis_width(mtp)]),
-            header(&format!("mtp.layers.0.mlp.experts.0.down_proj.{marker}"), "I32", vec![]),
-        ];
-        tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-        Checkpoint { view: None, snapshot: "/model".into(),
-            config: serde_json::Value::Null, quantize_config: None, weight_map: Default::default(),
-            tensors, missing_shards: Vec::new(), shard_bytes: 0 }
-    };
-    let mut draft = checkpoint(3, FITQ_T2P5, "fitq");
-    let mut target = checkpoint(FITQ_T2P5, 4, "fitq");
-    assert!(routed_fitq_t2p5(&target).is_err());
-    for code in ["fitq_t2p5", "fitq_q3k2p5"] {
-        let config = serde_json::json!({"tensor_storage": {
-            "model.language_model.layers.0.mlp.experts.0.down_proj": {"codebook": code},
-            "mtp.layers.0.mlp.experts.0.down_proj": {"codebook": code},
-        }});
-        draft.quantize_config = Some(config.clone());
-        target.quantize_config = Some(config);
-        if code == "fitq_t2p5" {
-            assert!(!routed_fitq_t2p5(&draft).unwrap());
-            assert!(routed_fitq_t2p5(&target).unwrap());
-        } else {
-            assert!(routed_fitq_t2p5(&draft).is_err());
-            assert!(routed_fitq_t2p5(&target).is_err());
-        }
-    }
-    assert!(!routed_fitq_t2p5(&checkpoint(3, 4, "fitq")).unwrap());
-    assert!(!routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4, "mul1")).unwrap());
-}
-
 fn drafter_snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     testing::write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), codebook, bits);
@@ -1325,12 +1167,7 @@ pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &
 /// kit without the wide programs is refused; and the same package in format 1.0 plans as before.
 #[test]
 fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
-    check_mc_fitq_wide_inputs(4, [4, 6], &[CoreView::K8Compact])
-}
-
-#[test]
-fn mc_fitq_wide_inputs_plan_q3_on_k6_compact() -> anyhow::Result<()> {
-    check_mc_fitq_wide_inputs(FITQ_Q3K2, FITQ_Q3_TIERS, &[CoreView::K6Compact])
+    check_mc_fitq_wide_inputs(4, [4, 1046], &[CoreView::K8Compact, CoreView::K6Compact])
 }
 
 /// Without an explicit manifest the packages come from the installed image, and so does the kit whose programs are
@@ -1348,7 +1185,7 @@ fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() ->
         for omitted in [None, Some(name.as_str())] {
             let kit = tempfile::tempdir()?;
             let (installed, _) = build_union_program_kit_without(kit.path(), false, None, omitted)?;
-            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 6]);
+            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 1046]);
             let asked = cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed));
             assert_eq!(asked.is_err(), wide && omitted.is_some(), "{codebook}: {asked:?}");
             // Only the RTX package is installed: the Spark layout is absent, never found.

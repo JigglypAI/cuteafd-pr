@@ -1,0 +1,8 @@
+# A native package defaults to FP32 when built independently. The WIP
+# planner supplies the stored width for both published and new checkpoints.
+if(NOT DEFINED CUTEAFD_FITQ_SROW_BYTES AND CUTEAFD_EXPERT_FAMILIES MATCHES ":exl3-k(q|4q|fq)[0-9kpfq]+-fitq($|;)")
+  set(CUTEAFD_FITQ_SROW_BYTES 4)
+endif()
+if(DEFINED CUTEAFD_FITQ_SROW_BYTES AND NOT CUTEAFD_FITQ_SROW_BYTES MATCHES "^[24]$")
+  message(FATAL_ERROR "CUTEAFD_FITQ_SROW_BYTES must be 2 or 4")
+endif()

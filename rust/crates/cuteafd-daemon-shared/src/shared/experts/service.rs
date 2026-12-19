@@ -1176,110 +1176,6 @@ mod tests {
         Ok(())
     }
 
-    /// FITQ Q packages on one Spark under the default int8 policy (#830): the worker's start-up check
-    /// accepts its package and sizes exactly the owners the plan reserves, because it runs the mode
-    /// the plan sealed. That holds for the standard package, and for one that also ships the int8
-    /// programs, whether the plan sees those (its own copy) or plans from the census.
-    #[test]
-    fn fitq_q_worker_sizes_the_owners_the_plan_sealed() -> Result<()> {
-        const CHILD: &str = "CUTEAFD_TEST_FITQ_Q_SPARK_START";
-        const CENSUS: &str = include_str!("../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json");
-        if std::env::var_os(CHILD).is_none() {
-            // The expert geometry is fixed per process; isolate it from parallel tests.
-            let output = std::process::Command::new(std::env::current_exe()?).args(["--exact",
-                "shared::experts::service::tests::fitq_q_worker_sizes_the_owners_the_plan_sealed",
-                "--nocapture"]).env(CHILD, "1").output()?;
-            let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            ensure!(output.status.success() && out.contains("1 passed"), "worker start child: {}\n{out}\n{err}", output.status);
-            return Ok(());
-        }
-        use cuteafd_loader::plan::testing;
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q3K3};
-        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::{Policy, Request}};
-        use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
-        use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
-        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
-        cuteafd_core::set_expert_geometry(geometry).map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
-        let census: Vec<serde_json::Value> = serde_json::from_str(CENSUS)?;
-        for (code, package) in [(FITQ_Q3K3, "exl3-qwen4moe-k23q3-fitq"), (FITQ_Q2K3, "exl3-qwen4moe-k23q2-fitq")] {
-            let root = tempfile::tempdir()?;
-            let snapshot = root.path().join("snapshot");
-            std::fs::create_dir(&snapshot)?;
-            testing::write_qwen4_moe_mc_snapshot(&snapshot, "fitq", code);
-            // The worker's image and the coordinator's: the coordinator's has no Spark package.
-            let (programs, coordinator) = (root.path().join("PROGRAMS.json"), root.path().join("coordinator/PROGRAMS.json"));
-            let row = census.iter().find(|row| row["package"] == format!("{package}/tp1-width512")).context("census row")?;
-            // The standard k23q3 package ships the int8 programs, k23q2 does not.
-            let ships = code == FITQ_Q3K3;
-            assert_eq!(row.get("a8_manifests").is_some(), ships, "{package}");
-            let install = |manifest: &serde_json::Value, suffix: &str| -> Result<()> {
-                let capacity = manifest["capacity"].as_u64().context("capacity")?;
-                let directory = root.path().join(format!("exl3/{package}/tp1-rank0/m{capacity}{suffix}"));
-                std::fs::create_dir_all(&directory)?;
-                let mut manifest = manifest.clone();
-                manifest["bits"] = serde_json::json!([code - 1, code]);
-                manifest["objects"] = serde_json::json!([]);
-                manifest["trellis_lut"]["sha256"] = "unread".into();
-                manifest["decode_capacity"] = (capacity <= 128).into();
-                Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
-            };
-            for manifest in row["manifests"].as_array().context("manifests")? { install(manifest, "")?; }
-            let catalog = cuteafd_loader::read_expert_catalog_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
-            for programs in [&programs, &coordinator] {
-                std::fs::create_dir_all(programs.parent().context("program directory")?)?;
-                testing::install_qwen4_moe_exl3_rtx_package(programs, "fitq", [code - 1, code]);
-            }
-            let planned = |programs: &std::path::Path, policy| -> Result<_> {
-                let rank = Exl3Experts::read(&catalog, Some(programs), 40, 1, 2752, policy)?
-                    .with_sparks(&catalog, Some(programs), 1, 2752, 3, 64, MountMode::DirectMount, policy)?
-                    .spark.context("priced Spark")?.ranks.remove(0);
-                Ok((rank.fitq_prefill, rank.workspace))
-            };
-            let backend = SparkBackend::for_catalog(&catalog)?;
-            let mut worker = config(1, 0);
-            worker.library = root.path().join("libcuteafd.so");
-            worker.snapshot = snapshot;
-            worker.capacity = 2752;
-            worker.selected_layers = Some((0..40).collect());
-            let admission = worker.model_admission.as_mut().context("admission")?;
-            admission.executions = admit_family("qwen4_moe", &backend.exports(), Some(64), 2752, 3)?;
-            for endpoint in &mut admission.endpoints {
-                (endpoint.capacity, endpoint.ingress) = (2752, cuteafd_core::SparkIngress::Bf16);
-            }
-            let mut check = |programs: &std::path::Path, policy, mode, device_bytes| -> Result<()> {
-                let (sealed, plan) = planned(programs, policy)?;
-                assert_eq!((sealed, plan.device_bytes, plan.pinned_bytes), (mode, device_bytes, 532_480), "{package}");
-                select_prefill(&mut worker, geometry, Some(sealed))?;
-                assert_eq!(backend::exl3_execution_workspace(&catalog, &worker, false)?, plan, "{package}");
-                Ok(())
-            };
-            // Device bytes as the live GB10 receipts of the #830 step 1 cards.
-            const A16: u64 = 224_254_704;
-            const A8: u64 = 79_758_816;
-            // A worker package without int8 programs: a Spark package beside the plan's PROGRAMS.json decides
-            // over the census row, and a plan that chose int8 from the row is refused, never run at A16.
-            for programs in [&programs, &coordinator] { check(programs, Request::Exact, Policy::Exact, A16)?; }
-            check(&programs, Request::Auto, Policy::Exact, A16)?;
-            if ships {
-                let error = format!("{:#}", check(&coordinator, Request::Auto, Policy::Int8, A8).unwrap_err());
-                assert!(error.contains("EXL3_PREFILL=exact"), "{error}");
-            } else {
-                check(&coordinator, Request::Auto, Policy::Exact, A16)?;
-            }
-            // The int8 programs: k23q3's own, and a private `--fitq-q-a8` package's for k23q2 (the Q
-            // programs' buffers are the plain pairs').
-            let a8 = if ships { row } else {
-                census.iter().find(|row| row["package"] == "exl3-qwen4moe-k23-fitq/tp1-width512").context("a8 row")?
-            };
-            for manifest in a8["a8_manifests"].as_array().context("a8_manifests")? { install(manifest, "-a8")?; }
-            let (mode, bytes) = if ships { (Policy::Int8, A8) } else { (Policy::Exact, A16) };
-            check(&coordinator, Request::Auto, mode, bytes)?;
-            check(&programs, Request::Auto, Policy::Int8, A8)?;
-            check(&programs, Request::Exact, Policy::Exact, A16)?;
-        }
-        Ok(())
-    }
-
     #[test]
     fn unqualified_transport_worlds_are_rejected_before_shard_selection() {
         for world in [0, cuteafd_core::MAX_SPARK_WORLD + 1] {
@@ -2296,7 +2192,7 @@ impl NativeExpertServiceConfig {
     /// seals one; any other checkpoint's only when it is int8 (`SparkAdmission::with_fitq_prefill`).
     pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
         -> Result<crate::shared::experts::exl3::execution::Exl3Exports> {
-        ensure!(self.fitq_prefill.is_some() || codebook != cuteafd_loader_io::Exl3Codebook::Fitq,
+        ensure!(self.fitq_prefill.is_some() || !codebook.is_fitq(),
             "the coordinator's Spark selection names no FITQ routed prefill");
         let policy = self.fitq_prefill.unwrap_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact);
         Ok(crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,

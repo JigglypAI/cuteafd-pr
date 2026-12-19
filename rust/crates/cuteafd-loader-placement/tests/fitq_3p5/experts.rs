@@ -154,7 +154,6 @@ fn projection(
             match code {
                 10325 => 40,
                 10235 => 56,
-                1033 => 48,
                 4 => 64,
                 _ => unreachable!(),
             }

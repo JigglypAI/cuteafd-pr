@@ -42,12 +42,12 @@ impl DenseTrellisCheckpoint<'_> {
         -> Result<NativeTrellisShard, DenseTrellisError> {
         use DenseTrellisError::{Extent, Geometry};
         let [n, k] = self.shape;
-        if !matches!(self.bits, 3 | 4 | 5 | 6 | 8) || !matches!(ranks, 1 | 2) || rank >= ranks
+        if !super::exl3_storage::dense_program_width(self.bits) || !matches!(ranks, 1 | 2) || rank >= ranks
             || n == 0 || k == 0 || n % 128 != 0 || k % 128 != 0 {
-            return Err(Geometry("K3/K4/K5/K6/K8, TP1/TP2 and nonempty H128-aligned dimensions required"));
+            return Err(Geometry("supported dense program, TP1/TP2 and nonempty H128-aligned dimensions required"));
         }
-        let bytes = n.checked_mul(k).and_then(|v| v.checked_mul(self.bits))
-            .map(|v| v / 8).ok_or(Geometry("payload size overflow"))?;
+        let bytes = (n / 16).checked_mul(k / 16).and_then(|v| v.checked_mul(super::exl3_storage::tile_bytes(self.bits)))
+            .ok_or(Geometry("payload size overflow"))?;
         let input_bytes = k.checked_mul(2).ok_or(Geometry("input vector size overflow"))?;
         let output_bytes = n.checked_mul(2).ok_or(Geometry("output vector size overflow"))?;
         if self.payload.len() != bytes { return Err(Extent("payload")); }
@@ -64,7 +64,7 @@ impl DenseTrellisCheckpoint<'_> {
             TrellisSide::Output => (rank * local_n / 16, 0),
             TrellisSide::Input => (0, rank * local_k / 16),
         };
-        let tile_bytes = 32 * self.bits;
+        let tile_bytes = super::exl3_storage::tile_bytes(self.bits);
         let mut payload = Vec::with_capacity(bytes / ranks);
         let mut append = |ki: usize, ni: usize| {
             let at = ((k0 + ki) * (n / 16) + n0 + ni) * tile_bytes;
@@ -98,7 +98,7 @@ impl DenseTrellisCheckpoint<'_> {
 
 /// Owned native bytes, read through the checkpoint's ordinary tensor reader.
 /// Codebook markers are validated on the host and never uploaded to the GPU.
-/// A FITQ shard's payload is its tiles followed by the shard's F16 row scales
+/// A FITQ shard's payload is its tiles followed by the shard's native row scales
 /// in output order (the FITQ native trellis programs read them from there).
 #[derive(Debug)]
 pub struct LoadedDenseTrellis {
@@ -128,21 +128,22 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
     let svh = load("svh")?;
     let checkpoint = DenseTrellisCheckpoint { shape: [module.output_features,module.input_features],
         bits: super::exl3_storage::core_width(module.bits), payload: &payload, suh: &suh, svh: &svh };
-    if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
-        ensure!(matches!(checkpoint.bits, 4 | 6 | 8),
-            "{stem}: dense FITQ supports K4/K6/K8 only (got K{})",
+    if module.codebook.is_fitq() {
+        ensure!(super::exl3_storage::fitq_dense_code(module.bits),
+            "{stem}: unsupported dense FITQ code K{}",
             super::exl3_storage::bits_tag(module.bits));
         validate_fitq_input_signs(stem, &suh)?;
     }
     let mut shard = checkpoint.native_shard(side,rank,ranks)?;
-    if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
+    if module.codebook.is_fitq() {
         let row_scale = load("fitq_srow")?;
-        ensure!(row_scale.len() == 2 * module.output_features,
+        let stride = module.codebook.row_scale_bytes(1);
+        ensure!(row_scale.len() == stride * module.output_features,
             "{stem}.fitq_srow: {} bytes for {} outputs", row_scale.len(), module.output_features);
-        validate_fitq_row_scale(stem, &row_scale)?;
+        validate_fitq_row_scale(stem, &row_scale, module.codebook)?;
         let local_n = shard.shape[0];
         let n0 = match side { TrellisSide::Output => rank * local_n, TrellisSide::Input => 0 };
-        shard.payload.extend_from_slice(&row_scale[2 * n0..2 * (n0 + local_n)]);
+        shard.payload.extend_from_slice(&row_scale[stride * n0..stride * (n0 + local_n)]);
     }
     Ok(LoadedDenseTrellis { codebook: module.codebook, shard })
 }
@@ -158,8 +159,18 @@ pub fn validate_fitq_input_signs(stem: &str, bytes: &[u8]) -> anyhow::Result<()>
     Ok(())
 }
 
-/// FITQ row scales are F16, finite and positive (MC-FITQ layout, section 2).
-pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8]) -> anyhow::Result<()> {
+/// Validate at the stored precision without converting the payload.
+pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8], book: super::exl3_storage::Exl3Codebook) -> anyhow::Result<()> {
+    anyhow::ensure!(book.is_fitq(), "{stem}: unexpected FITQ row scales");
+    if book == super::exl3_storage::Exl3Codebook::FitqF32 {
+        anyhow::ensure!(bytes.len() % 4 == 0, "{stem}.fitq_srow: invalid F32 byte extent");
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            let scale = f32::from_le_bytes(word.try_into()?);
+            anyhow::ensure!(scale.is_normal() && scale > 0.0,
+                "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not normal and positive");
+        }
+        return Ok(());
+    }
     anyhow::ensure!(bytes.len() % 2 == 0, "{stem}.fitq_srow: odd F16 byte extent");
     for (index, pair) in bytes.chunks_exact(2).enumerate() {
         let half = u16::from_le_bytes([pair[0], pair[1]]);
@@ -172,6 +183,18 @@ pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq_scales_follow_the_declared_precision_floor() {
+        use crate::formats::exl3_storage::Exl3Codebook::{Fitq, FitqF32};
+        let check = |x: f32| validate_fitq_row_scale("m", &x.to_le_bytes(), FitqF32);
+        for x in [0., -1., f32::from_bits(1), f32::NAN, f32::INFINITY] {
+            assert!(check(x).is_err());
+        }
+        check(f32::MIN_POSITIVE).unwrap();
+        check(f32::MAX).unwrap();
+        validate_fitq_row_scale("m", &1u16.to_le_bytes(), Fitq).unwrap();
+    }
 
     #[test]
     fn native_tile_addresses_match_both_abi_layouts_without_changing_bits() {
@@ -254,19 +277,20 @@ mod tests {
         use cuteafd_core::{DType, TensorInfo, TensorRole};
         use std::collections::BTreeMap;
         let (n, k) = (256usize, 256usize);
-        // `key` is the marker payload and width key; `bits` the tile's bits per weight.
-        for key in [4usize, 6, FITQ_Q4K6, 8] {
+        // The marker identifies the tiles. Program keys also retain fractional rates.
+        for key in [4usize, 10345, 1035, 10355, FITQ_Q4K6, 8] {
             let bits = core_width(key);
+            let words = super::super::exl3_storage::trellis_width(key);
             let module = Exl3Module { codebook: Exl3Codebook::Fitq, bits: key, input_features: k, output_features: n,
                 tensors: BTreeMap::from([
-                    ("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, n / 16, 16 * bits] }),
+                    ("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, n / 16, words] }),
                     ("suh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![k] }),
                     ("svh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
                     ("fitq_srow".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
                     ("fitq".into(), Exl3StoredTensor { dtype: DType::I32, shape: vec![] })]) };
             // Distinct finite positive F16 scales (0x3c00 = 1.0 upward), and distinct tile bytes.
             let scales = (0..n as u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect::<Vec<_>>();
-            let tiles = (0..n * k * bits / 8).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
+            let tiles = (0..n * k / 256 * 2 * words).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
             let read = |name: &str, marker: u32, scale: Option<(usize, u16)>| -> anyhow::Result<crate::LoadedTensor> {
                 let suffix = name.strip_prefix("fixture.").unwrap();
                 let meta = &module.tensors[suffix];
@@ -295,7 +319,7 @@ mod tests {
                         let loaded = load_native_shard("fixture", &module, side, rank, ranks,
                             |name| read(name, key as u32, None)).unwrap();
                         let [local_n, local_k] = loaded.shard.shape;
-                        let tile_bytes = local_n * local_k * bits / 8;
+                        let tile_bytes = local_n * local_k / 256 * 2 * words;
                         // The tiles are exactly the MCG/MUL1 shard order; the tail is this shard's outputs.
                         assert_eq!(loaded.shard.payload[..tile_bytes], plain.native_shard(side, rank, ranks).unwrap().payload);
                         let n0 = if side == TrellisSide::Output { rank * local_n } else { 0 };
@@ -313,7 +337,7 @@ mod tests {
             // A row scale whose bytes disagree with the module's outputs is an error, never a panic.
             let wide = Exl3Module { output_features: 2 * n, tensors: {
                 let mut tensors = module.tensors.clone();
-                tensors.insert("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, 2 * n / 16, 16 * bits] });
+                tensors.insert("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, 2 * n / 16, words] });
                 tensors.insert("svh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![2 * n] });
                 tensors
             }, ..module.clone() };

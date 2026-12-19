@@ -204,7 +204,17 @@ fn make_bf16_vector(len: usize, seed: u64, scale: f32) -> Vec<u16> {
         .collect()
 }
 
-fn make_payload_bytes(tile_bytes: usize, total_bytes: usize, seed: u64) -> Vec<u8> {
+fn fill_row_scales(tail: &mut [u8], outputs: usize) {
+    if tail.is_empty() { return; }
+    let (half, single) = (F16_HALF.to_le_bytes(), 0.5f32.to_le_bytes());
+    let scale = if tail.len() == outputs * 4 { &single[..] } else {
+        assert_eq!(tail.len(), outputs * 2);
+        &half[..]
+    };
+    for row in tail.chunks_exact_mut(scale.len()) { row.copy_from_slice(scale); }
+}
+
+fn make_payload_bytes(tile_bytes: usize, total_bytes: usize, outputs: usize, seed: u64) -> Vec<u8> {
     let mut rng = SplitMix64(seed);
     let mut bytes = vec![0u8; total_bytes];
     let mut i = 0;
@@ -214,14 +224,7 @@ fn make_payload_bytes(tile_bytes: usize, total_bytes: usize, seed: u64) -> Vec<u
         bytes[i..i + take].copy_from_slice(&word[..take]);
         i += take;
     }
-    // FITQ payload tails hold IEEE binary16 row scales; keep them finite non-zero.
-    let mut j = tile_bytes;
-    while j + 1 < total_bytes {
-        let scale = F16_HALF.to_le_bytes();
-        bytes[j] = scale[0];
-        bytes[j + 1] = scale[1];
-        j += 2;
-    }
+    fill_row_scales(&mut bytes[tile_bytes..], outputs);
     bytes
 }
 
@@ -232,12 +235,12 @@ fn make_repeating_half_k_payload(
     total_bytes: usize,
     seed: u64,
 ) -> Vec<u8> {
-    // Repeat one rich pseudo-random 16x16 tile (`16 * 16 * bits / 8` bytes) across every tile
+    // Repeat one rich pseudo-random 16x16 tile across every tile
     // so K-blocks [0..K/2) and [K/2..K) decode identically regardless of [k,n] vs [n,k] tile
     // packing, while preserving distinct non-zero weights across rows/columns inside each tile.
-    let tile_bytes = k * n * bits / 8;
-    let one_tile = 16 * 16 * bits / 8;
-    let tile_pattern = make_payload_bytes(one_tile, one_tile, seed);
+    let one_tile = tile_bytes(bits).unwrap();
+    let tile_bytes = (k / 16) * (n / 16) * one_tile;
+    let tile_pattern = make_payload_bytes(one_tile, one_tile, 16, seed);
     let mut bytes = vec![0u8; total_bytes];
     let mut off = 0;
     while off < tile_bytes {
@@ -245,13 +248,7 @@ fn make_repeating_half_k_payload(
         bytes[off..off + take].copy_from_slice(&tile_pattern[..take]);
         off += take;
     }
-    let mut j = tile_bytes;
-    while j + 1 < total_bytes {
-        let scale = F16_HALF.to_le_bytes();
-        bytes[j] = scale[0];
-        bytes[j + 1] = scale[1];
-        j += 2;
-    }
+    fill_row_scales(&mut bytes[tile_bytes..], n);
     bytes
 }
 
@@ -529,7 +526,7 @@ fn run_standalone_case(
 
     let ws = dispatch.workspace();
     let payload_total = dispatch.native.payload_bytes();
-    let tile_bytes = k * n * bits / 8;
+    let tile_bytes = (k / 16) * (n / 16) * tile_bytes(bits).context("standalone tile width")?;
 
     let input_dev = OwnedDevBuf::alloc(lib, max_rows * k * 2)?;
     let payload_dev = OwnedDevBuf::alloc(lib, payload_total)?;
@@ -554,7 +551,7 @@ fn run_standalone_case(
         .wrapping_add((n as u64).wrapping_mul(0x101))
         .wrapping_add((bits as u64) << 32)
         .wrapping_add(if policy.codebook == "mul1" { 7 } else { 3 });
-    let payload_host = make_payload_bytes(tile_bytes, payload_total, seed ^ 0xA5A5);
+    let payload_host = make_payload_bytes(tile_bytes, payload_total, n, seed ^ 0xA5A5);
     let suh_host = make_bf16_vector(k, seed ^ 0x1111, 1.0);
     let svh_host = make_bf16_vector(n, seed ^ 0x2222, 1.0);
     let x_all_host = make_bf16_vector(max_rows * k, seed ^ 0x3333, 0.5);
@@ -1078,7 +1075,7 @@ fn run_standalone_case(
         let rank1_bf16_dev = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
         let reduced_f32_dev = OwnedDevBuf::alloc(lib, max_rows * n * 4)?;
 
-        let payload_r1_host = make_payload_bytes(tile_bytes, payload_total, seed ^ 0xD0D0);
+        let payload_r1_host = make_payload_bytes(tile_bytes, payload_total, n, seed ^ 0xD0D0);
         let suh_r1_host = make_bf16_vector(k, seed ^ 0xE0E0, 1.0);
         lib.copy_h2d(payload_r1_dev.raw(), &payload_r1_host)?;
         lib.copy_h2d(suh_r1_dev.raw(), &u16_slice_as_bytes(&suh_r1_host))?;
@@ -1279,7 +1276,8 @@ fn run_grouped_case(
     );
 
     let ws = GroupedWorkspace::new(k, n, max_rows)?;
-    let payload_bytes = k * n * bits / 8;
+    let payload_bytes = grouped.payload_bytes;
+    let tiles = (k / 16) * (n / 16) * tile_bytes(bits).context("grouped tile width")?;
 
     let input_dev = OwnedDevBuf::alloc(lib, max_rows * k * 2)?;
     let rotated_dev = OwnedDevBuf::alloc(lib, ws.rotated)?;
@@ -1307,7 +1305,7 @@ fn run_grouped_case(
         let suh_buf = OwnedDevBuf::alloc(lib, k * 2)?;
         let svh_buf = OwnedDevBuf::alloc(lib, n * 2)?;
         let out_buf = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
-        let p_host = make_payload_bytes(payload_bytes, payload_bytes, seed ^ ((g as u64 + 1) * 0x1111));
+        let p_host = make_payload_bytes(tiles, payload_bytes, n, seed ^ ((g as u64 + 1) * 0x1111));
         let suh_host = make_bf16_vector(k, seed ^ ((g as u64 + 1) * 0x2222), 1.0);
         let svh_host = make_bf16_vector(n, seed ^ ((g as u64 + 1) * 0x3333), 1.0);
         lib.copy_h2d(p_buf.raw(), &p_host)?;

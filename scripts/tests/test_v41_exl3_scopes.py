@@ -192,7 +192,7 @@ def test_checked_in_release_matrix_derives_v41_exl3_and_glmf_fitqp(tmp_path):
     derived, _ = rel.derive(ROOT, matrix, scope='all', environ={})
     experts = set(filter(None, derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')))
     counts = set(filter(None, derived['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'].split(';')))
-    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1', 'glmf:exl3-k46-fitq'} <= experts
+    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1', 'glmf:exl3-k4q4k6-fitq'} <= experts
     assert {f'v41:exl3={w}' for w in range(2, 9)} <= counts
     assert {'glmf:fitq=2', 'glmf:fitq=4', 'glmf:fitq=8'} <= counts
     assert not any(item.startswith('v41_dspark') for item in counts)

@@ -1,5 +1,5 @@
 //! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691, #726, #830): an MC quant's
-//! K4 and FITQ K2/K3 (SyAv or Q) routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
+//! K4 routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX)
 //! executor on the coordinators' onboarded prefix and, with Spark ranks at an even world
 //! (1, 2 or 4; no compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
 //!
@@ -141,7 +141,7 @@ pub struct AdmittedSparkExl3 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: cuteafd_loader_io::Exl3Codebook,
-    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/t6 or t2/t3):
+    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/q4k6):
     /// with the codebook they name the exl3-qwen4moe package ([`Self::package`]).
     pub tiers: Vec<usize>,
     /// The routed prefill policy the coordinator experts run: the requested one when the
@@ -1109,14 +1109,15 @@ mod tests {
     /// priced at, beside that mode's workspace.
     #[test]
     fn admitted_spark_ranks_carry_the_prefill_they_were_priced_at() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
         use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
         let dir = tempfile::tempdir()?;
-        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 3);
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 4);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
             &CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
         let kit = tempfile::tempdir()?;
         let manifest = kit.path().join("PROGRAMS.json");
-        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [2, 3]);
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", FITQ_SPLIT_TIERS);
         let mut workspaces = Vec::new();
         for (request, policy) in [(Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
             let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, request)?

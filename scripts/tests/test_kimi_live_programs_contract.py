@@ -576,7 +576,7 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
     fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_PLANAR", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,
@@ -612,7 +612,7 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
     )
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
-        names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+        names={"ABI_VERSION", "CTAS_PER_SM", "_srow_geometry", "geometry"},
         extra_scope=fitq_scope,
     )
     fused_scope = _exec_ast_symbols(fused_k8_py, names={"FUSED_DECODE_MAX_ROWS"})
@@ -731,7 +731,7 @@ def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_
     fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_PLANAR", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,
@@ -769,7 +769,7 @@ def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_
     )
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
-        names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+        names={"ABI_VERSION", "CTAS_PER_SM", "_srow_geometry", "geometry"},
         extra_scope=fitq_scope,
     )
 

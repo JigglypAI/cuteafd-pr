@@ -206,6 +206,7 @@ impl CoreCharges {
         let mut a8 = BTreeMap::new();
         let mut mul1_fused_head = false;
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
+            cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
             let book = weight.codebook.native_name(weight.bits);
             let [n, k] = weight.shape;
             if is_head && weight.codebook == Exl3Codebook::Mul1 && weight.rotation == 128 {
@@ -233,7 +234,7 @@ impl CoreCharges {
             programs.extend(cuteafd_ffi::dense_trellis::validate_package_input_mix(manifest, k, n, 1, weight.width(), book,
                 weight.rotation)?);
             // FITQ A8 prefill: a separate bundle, never part of the exact chain (the head never runs A8).
-            if fitq_prefill.dense() && !is_head && weight.codebook == Exl3Codebook::Fitq {
+            if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, k, n, 1, weight.width(),
                     book, weight.rotation, body_rows)?.with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill \
                         program for {} ({book} K{k} N{n}); use placement inputs exported with the A8 ABI or set \

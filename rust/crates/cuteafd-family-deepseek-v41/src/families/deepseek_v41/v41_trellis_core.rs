@@ -210,7 +210,7 @@ pub fn grouped_wo_a_bytes(catalog: &OfficialV41Catalog, prefix: &str) -> Result<
 /// in O(1) without re-reading any shard headers from disk.
 fn module_checkpoint(catalog: &OfficialV41Catalog, layout: &CoreWeightLayout) -> Result<Checkpoint> {
     let mut suffixes = vec!["trellis", "suh", "svh", layout.codebook.marker()];
-    if layout.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
+    if layout.codebook.is_fitq() {
         suffixes.push("fitq_srow");
     }
     let mut weight_map = BTreeMap::new();

@@ -60,10 +60,10 @@ impl Request {
     pub fn routed_for(self, codebook: Option<cuteafd_loader_io::Exl3Codebook>, ships_a8: bool) -> anyhow::Result<Policy> {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
         // MCG has no int8 form, whatever a package claims.
-        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook, Fitq | Mul1));
+        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook.marker_book(), Fitq | Mul1));
         match self {
             Self::Exact => Ok(Policy::Exact),
-            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook)) => Ok(Policy::Int8),
+            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook.marker_book())) => Ok(Policy::Int8),
             Self::Auto => Ok(Policy::Exact),
             Self::Int8 if runs => Ok(Policy::Int8),
             Self::Int8 => Err(no_int8(&match codebook {
@@ -74,8 +74,8 @@ impl Request {
     }
     /// What Spark routed experts run for a specific EXL3 tier pair and activation (#31367):
     /// - `auto` selects Spark A16 (`Policy::Exact`) for general FITQ pairs including `2.5+3.5`
-    ///   and for ungated experts, while preserving eligible legacy FITQ Q `2`/`3`/`2+3`
-    ///   (plus legacy SyAv `2+3` and split `4+6`) A8 where the package ships A8.
+    ///   and for ungated experts, while preserving shipped A8 pairs (`fq2/fq3` and `t4/q4k6`)
+    ///   where the package ships A8.
     /// - `int8` refuses (`Err`) whenever Spark A8 is unsupported for the pair, activation,
     ///   codebook, or package.
     /// - `exact` is always A16 (`Policy::Exact`).
@@ -91,27 +91,28 @@ impl Request {
         if self == Self::Exact {
             return Ok(Policy::Exact);
         }
-        let fitq_a8_eligible = codebook != Some(Fitq) || fitq_supports_spark_a8(tiers);
+        let fitq_a8_eligible = !codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq)
+            || fitq_supports_spark_a8(tiers);
         let runs = ships_a8
             && is_gated
             && fitq_a8_eligible
-            && codebook.is_some_and(|c| matches!(c, Fitq | Mul1));
+            && codebook.is_some_and(|c| matches!(c.marker_book(), Fitq | Mul1));
         match self {
             Self::Exact => Ok(Policy::Exact),
-            Self::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c)) => {
+            Self::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c.marker_book())) => {
                 Ok(Policy::Int8)
             }
             Self::Auto => Ok(Policy::Exact),
             Self::Int8 if runs => Ok(Policy::Int8),
             Self::Int8 => {
-                let why = match codebook {
+                let why = match codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book) {
                     None => "this launch runs no EXL3 experts".into(),
                     Some(Fitq) if !is_gated => format!(
                         "ungated FITQ K{} Spark routed experts run A16 only (no Spark A8 kernel)",
                         tier_tag(tiers)
                     ),
                     Some(Fitq) if !fitq_a8_eligible => format!(
-                        "general FITQ K{} Spark routed experts run A16 only (Spark A8 is restricted to legacy Q 2/3/2+3, SyAv 2+3 and split 4+6)",
+                        "general FITQ K{} Spark routed experts run A16 only (Spark A8 is restricted to shipped fq2/fq3 and t4/q4k6 pairs)",
                         tier_tag(tiers)
                     ),
                     Some(c) if !is_gated => format!(
@@ -146,7 +147,7 @@ impl Request {
         match int8_codebook(family) {
             _ if self != Self::Int8 => Ok(()),
             None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-            Some(has) => self.routed_for(codebook, codebook == Some(has)).map(drop),
+            Some(has) => self.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
         }.map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
     }
 }
@@ -268,7 +269,7 @@ pub fn check_a8_form(manifest: &serde_json::Value) -> anyhow::Result<()> {
 /// is not refused.
 pub fn check_spark_replies(policy: Request, codebook: Option<cuteafd_loader_io::Exl3Codebook>, spark_layers: bool,
     prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
-    let fitq = codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq);
+    let fitq = codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq);
     anyhow::ensure!(!(fitq && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
         "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed prefill \
          ({KEY}={policy}) cannot produce: its Spark programs write token sums in the core and keep \
@@ -445,82 +446,79 @@ mod tests {
     }
 
     /// Locked contract (#31367): `auto` selects Spark A16 for general FITQ pairs including
-    /// `2.5+3.5` (and for ungated experts), preserves eligible legacy Q `2`/`3`/`2+3` A8
-    /// where supported, and rejects forced `EXL3_PREFILL=int8` wherever unsupported.
+    /// `2.5+3.5` (and for ungated experts), preserves shipped `fq2/fq3` and `t4/q4k6` A8
+    /// where supported (for both F16 and F32 row scales), and rejects forced `EXL3_PREFILL=int8`
+    /// wherever unsupported.
     #[test]
     fn spark_a16_auto_for_general_fitq_preserves_legacy_q_and_refuses_forced_a8() {
         use cuteafd_loader_io::formats::exl3_storage::{
-            FITQ_Q2K2, FITQ_Q2K3, FITQ_Q2K3P5, FITQ_Q3K2, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
-            FITQ_Q3K3, FITQ_Q3K4P5, FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_SPLIT_TIERS,
-            FITQ_SYAV_T2P5_TIERS, FITQ_SYAV_TIERS,
+            FITQ_FQ2, FITQ_FQ3, FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
+            FITQ_Q3K4P5, FITQ_SPLIT_TIERS,
         };
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
 
         // General / half-step FITQ pairs including 2.5+3.5: auto -> A16, forced int8 -> Err.
-        for tiers in [
-            &FITQ_Q3K2P5_Q2K3P5_TIERS[..],
-            &[FITQ_Q3K2P5][..],
-            &[FITQ_Q2K3P5][..],
-            &[FITQ_Q3K2P5, FITQ_Q3K3][..],
-            &[3, FITQ_Q2K3P5][..],
-            &[4, FITQ_Q3K4P5][..],
-            &FITQ_SYAV_T2P5_TIERS[..],
-        ] {
-            for is_gated in [true, false] {
-                for ships_a8 in [true, false] {
-                    assert_eq!(
-                        Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8).unwrap(),
-                        Policy::Exact,
-                        "auto must select Spark A16 for FITQ {tiers:?} gated={is_gated} ships_a8={ships_a8}"
-                    );
-                    assert_eq!(
-                        Request::Exact.routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8).unwrap(),
-                        Policy::Exact,
-                    );
-                    let err = Request::Int8
-                        .routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8)
-                        .unwrap_err()
-                        .to_string();
-                    assert!(
-                        err.contains("EXL3_PREFILL=int8") && err.contains("A16 only"),
-                        "forced int8 must be refused for FITQ {tiers:?} gated={is_gated}: {err}"
-                    );
+        for book in [Fitq, FitqF32] {
+            for tiers in [
+                &FITQ_Q3K2P5_Q2K3P5_TIERS[..],
+                &[FITQ_Q3K2P5][..],
+                &[FITQ_Q2K3P5][..],
+                &[FITQ_Q3K2P5, FITQ_FQ3][..],
+                &[FITQ_FQ3, FITQ_Q2K3P5][..],
+                &[4, FITQ_Q3K4P5][..],
+            ] {
+                for is_gated in [true, false] {
+                    for ships_a8 in [true, false] {
+                        assert_eq!(
+                            Request::Auto.routed_for_spark_tiers(Some(book), tiers, is_gated, ships_a8).unwrap(),
+                            Policy::Exact,
+                            "auto must select Spark A16 for {book:?} {tiers:?} gated={is_gated} ships_a8={ships_a8}"
+                        );
+                        assert_eq!(
+                            Request::Exact.routed_for_spark_tiers(Some(book), tiers, is_gated, ships_a8).unwrap(),
+                            Policy::Exact,
+                        );
+                        let err = Request::Int8
+                            .routed_for_spark_tiers(Some(book), tiers, is_gated, ships_a8)
+                            .unwrap_err()
+                            .to_string();
+                        assert!(
+                            err.contains("EXL3_PREFILL=int8") && err.contains("A16 only"),
+                            "forced int8 must be refused for {book:?} {tiers:?} gated={is_gated}: {err}"
+                        );
+                    }
                 }
             }
-        }
 
-        // Legacy Q3/Q2 2/3/2+3, SyAv 2+3, split 4+6: gated + ships_a8 preserves A8;
-        // ungated (NemoChonk) selects A16 under auto and refuses forced int8.
-        for tiers in [
-            &FITQ_Q3_TIERS[..],
-            &[FITQ_Q3K2][..],
-            &[FITQ_Q3K3][..],
-            &FITQ_Q2_TIERS[..],
-            &[FITQ_Q2K2][..],
-            &[FITQ_Q2K3][..],
-            &FITQ_SYAV_TIERS[..],
-            &FITQ_SPLIT_TIERS[..],
-        ] {
-            assert_eq!(
-                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, true, true).unwrap(),
-                Policy::Int8,
-                "legacy gated FITQ {tiers:?} preserves A8 when package ships A8"
-            );
-            assert_eq!(
-                Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, true, true).unwrap(),
-                Policy::Int8,
-            );
-            assert_eq!(
-                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, true, false).unwrap(),
-                Policy::Exact,
-            );
-            assert!(Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, true, false).is_err());
-            // Ungated (NemoChonk): auto -> A16, forced int8 -> Err even on legacy tiers.
-            assert_eq!(
-                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, false, true).unwrap(),
-                Policy::Exact,
-            );
-            assert!(Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, false, true).is_err());
+            // Shipped A8 pairs (fq2/fq3 and split t4/q4k6): gated + ships_a8 preserves A8;
+            // ungated (NemoChonk) selects A16 under auto and refuses forced int8.
+            for tiers in [
+                &FITQ_FQ_TIERS[..],
+                &[FITQ_FQ2][..],
+                &[FITQ_FQ3][..],
+                &FITQ_SPLIT_TIERS[..],
+            ] {
+                assert_eq!(
+                    Request::Auto.routed_for_spark_tiers(Some(book), tiers, true, true).unwrap(),
+                    Policy::Int8,
+                    "shipped gated {book:?} {tiers:?} preserves A8 when package ships A8"
+                );
+                assert_eq!(
+                    Request::Int8.routed_for_spark_tiers(Some(book), tiers, true, true).unwrap(),
+                    Policy::Int8,
+                );
+                assert_eq!(
+                    Request::Auto.routed_for_spark_tiers(Some(book), tiers, true, false).unwrap(),
+                    Policy::Exact,
+                );
+                assert!(Request::Int8.routed_for_spark_tiers(Some(book), tiers, true, false).is_err());
+                // Ungated (NemoChonk): auto -> A16, forced int8 -> Err even on shipped tiers.
+                assert_eq!(
+                    Request::Auto.routed_for_spark_tiers(Some(book), tiers, false, true).unwrap(),
+                    Policy::Exact,
+                );
+                assert!(Request::Int8.routed_for_spark_tiers(Some(book), tiers, false, true).is_err());
+            }
         }
 
         // Non-FITQ codebooks on ungated experts also select A16 / refuse forced int8.

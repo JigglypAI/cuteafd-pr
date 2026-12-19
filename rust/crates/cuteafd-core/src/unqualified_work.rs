@@ -115,13 +115,14 @@ impl MeasuredCells {
 }
 
 /// The name a measured row uses for a checkpoint, from its `quantization_config`: the method, or
-/// for EXL3 the routed experts' codebook and bits (`fitqp` is FITQ format 2). A missing method or
-/// bit count reads `unknown`, which no row names, so the cell warns.
+/// for EXL3 the routed experts' codebook and bits (`fitqp` is FITQ format 2, `fitqp3` is format 3).
+/// A missing method or bit count reads `unknown`, which no row names, so the cell warns.
 pub fn checkpoint_label(quant: &serde_json::Value) -> String {
     match quant["quant_method"].as_str() {
         Some("exl3") => {
             let codebook = match quant["codebook"].as_str().unwrap_or("mcg") {
                 "fitq" if quant["fitq_format"] == 2 => "fitqp",
+                "fitq" if quant["fitq_format"] == 3 => "fitqp3",
                 codebook => codebook,
             };
             // As a number: 4 and 4.0 both name k4.
@@ -276,6 +277,7 @@ mod tests {
             (json!({"quant_method": "exl3", "codebook": "mul1", "bits": 4.0}), "mul1-k4"),
             (json!({"quant_method": "exl3", "codebook": "fitq", "bits": 2.5}), "fitq-k2.5"),
             (json!({"quant_method": "exl3", "codebook": "fitq", "fitq_format": 2, "bits": 3}), "fitqp-k3"),
+            (json!({"quant_method": "exl3", "codebook": "fitq", "fitq_format": 3, "bits": 2.5}), "fitqp3-k2.5"),
             (json!({"quant_method": "exl3", "codebook": "mul1"}), "mul1-unknown"),
         ] {
             assert_eq!(checkpoint_label(&quant), label, "{quant}");

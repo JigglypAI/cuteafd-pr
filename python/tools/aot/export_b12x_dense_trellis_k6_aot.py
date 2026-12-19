@@ -450,11 +450,11 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 )
 
 
-# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 t6 and q4k6, K8 plain8),
+# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 q4k6, K8 plain8),
 # each exported once the pinned SparkInfer tree decodes it. K8 plain8 rows take the
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
-FITQ_DENSE_CODES = {6: ("fitq_t6", "fitq_q4k6"), 8: ("fitq_plain8",)}
+FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 
@@ -1004,6 +1004,22 @@ def fitq_a8_programs(shapes, shared, wides):
             result.append((policy["a8_program"], "trellis_linear_fitq_a8_prequant", params,
                            partial(compile_trellis_linear_a8_prequant_aot, **params)))
     return [*inputs.values(), *result]
+
+
+def bind_fitq_srow(work, family_manifest, width):
+    """Specialize all FITQ weight readers after live twins have been appended.
+
+    Input rotations and quantizers share the codebook but never read a weight
+    payload. Leave their program identities, and all non-FITQ identities, alone.
+    """
+    if type(width) is not int or width not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
+    for index, (family, stem, op, params, compile_program) in enumerate(work):
+        if (family == "dense_trellis_k6" and op.startswith("trellis_linear")
+                and params.get("codebook", "").startswith("fitq_")):
+            params = dict(params, fitq_srow_bytes=width)
+            work[index] = (family, stem, op, params, partial(compile_program, fitq_srow_bytes=width))
+            family_manifest["fitq_srow_bytes"] = width
 
 
 def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):

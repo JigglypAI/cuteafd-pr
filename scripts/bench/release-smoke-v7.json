@@ -47,7 +47,7 @@
       "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config"
     },
     {
-      "name": "qwen4-moe-k46-fitq-export-1rtx-1spark",
+      "name": "qwen4-moe-k4q4k6-fitq-export-1rtx-1spark",
       "family": "qwen4_moe",
       "config": "cuteafd.config",
       "set": {
@@ -58,7 +58,7 @@
       }
     },
     {
-      "name": "qwen4-moe-k46-fitq-export-2rtx",
+      "name": "qwen4-moe-k4q4k6-fitq-export-2rtx",
       "family": "qwen4_moe",
       "config": "cuteafd.config",
       "set": {
