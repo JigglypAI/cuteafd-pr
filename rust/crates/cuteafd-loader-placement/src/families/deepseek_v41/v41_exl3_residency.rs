@@ -1502,8 +1502,11 @@ pub(super) mod tests {
             assert_eq!(manifest.decoder_tiers(), &[4, 1046]);
             let mut mcg = fitq_fixture(tiers, hidden, intermediate, experts);
             mcg.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
-            for projection in mcg.projections.values_mut() { projection.codebook = cuteafd_loader_io::Exl3Codebook::Mcg; }
-            mcg.decoder_tiers = vec![4, 1046];
+            for projection in mcg.projections.values_mut() {
+                projection.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
+                projection.bits = cuteafd_loader_io::formats::exl3_storage::core_width(projection.bits);
+            }
+            mcg.decoder_tiers = vec![4, 6];
             for world in [1, 2] {
                 for rank in 0..world {
                     let layer = V41Exl3Layer::Backbone(0);
