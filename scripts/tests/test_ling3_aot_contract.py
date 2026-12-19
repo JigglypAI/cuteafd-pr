@@ -985,6 +985,11 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
     with pytest.raises(ValueError, match="kernels program API"):
         release.check_inventory(tmp_path, "coordinator", wanted)
     api.add("cuteafd_kernels_program_launch")
+    unstripped = symbols
+    symbols = set()
+    with pytest.raises(ValueError, match=r"libcuteafd_kernels\.so is stripped.*\.symtab"):
+        release.check_inventory(tmp_path, "coordinator", wanted)
+    symbols = unstripped
     symbols.remove(programs[0]["entry"])
     with pytest.raises(ValueError, match="installed Ling symbols"):
         release.check_inventory(tmp_path, "coordinator", wanted)

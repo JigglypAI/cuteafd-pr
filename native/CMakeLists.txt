@@ -672,6 +672,7 @@ if(CUTEAFD_BUILD_DSV4_PROGRAMS)
   )
   # Whole archive: the table in dsv4_programs.cc names every program symbol, while
   # the version script hides every AOT stub and exports only cuteafd_kernels_program_*.
+  # Preserve .symtab on install. release-scope.py checks the local Ling AOT symbols.
   target_link_libraries(cuteafd_kernels PRIVATE
     "-Wl,--whole-archive" "${CUTEAFD_DSV4_ARCHIVE}" "-Wl,--no-whole-archive"
     CUDA::cudart CUDA::cuda_driver "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}")

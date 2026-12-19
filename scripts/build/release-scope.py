@@ -565,7 +565,9 @@ def ling_kernel_symbols(root):
     library = root / 'lib/libcuteafd_kernels.so'
     expected = {f'cuteafd_kernels_program_{op}' for op in ('count', 'info', 'load', 'launch')}
     require(library_symbols(library) == expected, 'wrong installed kernels program API')
-    return library_symbols(library, dynamic=False)
+    symbols = library_symbols(library, dynamic=False)
+    require(symbols, f'{library} is stripped; release-scope needs the local symbol table (.symtab)')
+    return symbols
 
 
 def check_ling_coordinator(manifest, symbols, *, dual=False):
