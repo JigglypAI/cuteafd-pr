@@ -181,3 +181,28 @@ def test_nemochonk_wave_pair_requires_logits_and_frontier_receipts(tmp_path, mon
     (tmp_path / 'one/r1/p_mtp_logits.bin').touch()
     result, = golden.compare_pairs(state, [('one', 'three')], 1)
     assert 'mismatched NemoChonk logits dumps' in result['error']
+
+
+def test_nemochonk_rejects_missing_rows_and_wrong_first_row(tmp_path):
+    import hashlib
+    golden = _load_script('golden-run', REPO / 'scripts/bench/golden-run.py')
+    entry = dict(id='p', max_new_tokens=2, greedy_tokens=[0, 1], gen_logits_file='p_gen_logits.bin',
+                 mtp_draft_ids=[1], mtp_logits_file='p_mtp_logits.bin')
+    gen = tmp_path / entry['gen_logits_file']
+    draft = tmp_path / entry['mtp_logits_file']
+    # Only exercise rejection here. No invented reference logits.
+    gen.touch()
+    draft.touch()
+    row = b'damaged!'
+    digest = hashlib.sha256(row).hexdigest()
+    for invalid in (b'', row, row * 3):
+        gen.write_bytes(invalid)
+        with pytest.raises(ValueError, match=r'gen_logits.*expected FP32 shape'):
+            golden.check_nemochonk_rows(tmp_path, entry, 1, 2, digest)
+    gen.write_bytes(row * 2)
+    with pytest.raises(ValueError, match='first row differs'):
+        golden.check_nemochonk_rows(tmp_path, entry, 1, 2, hashlib.sha256(b'').hexdigest())
+    with pytest.raises(ValueError, match=r'mtp_logits.*expected FP32 shape'):
+        golden.check_nemochonk_rows(tmp_path, entry, 1, 2, digest)
+    with pytest.raises(ValueError, match='invalid NemoChonk row summary'):
+        golden.check_nemochonk_rows(tmp_path, dict(entry, greedy_tokens=[0]), 1, 2, digest)

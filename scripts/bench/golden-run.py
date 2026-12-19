@@ -1887,7 +1887,34 @@ def bin_token_args(a_path, b_path, vocab):
     return ['--tokens', str(tokens), '--offset', str(positions[0] - 1)]
 
 
-def check_nemochonk_frontiers(directory, files):
+def check_nemochonk_rows(directory, entry, depth, vocab, prefill_digest):
+    """Equal dumps can both be empty or lose the same whole rows."""
+    if type(vocab) is not int or vocab <= 0:
+        raise ValueError('invalid NemoChonk vocabulary size')
+    prompt = entry['id']
+    row_bytes = 4 * vocab
+    for kind, rows, tokens in (('gen', entry['max_new_tokens'], entry['greedy_tokens']),
+                               ('mtp', depth, entry['mtp_draft_ids'])):
+        if kind == 'mtp' and not depth:
+            if tokens or entry['mtp_logits_file'] is not None:
+                raise ValueError(f'{prompt}: unexpected MTP summary at depth zero')
+            continue
+        name = f'{prompt}_{kind}_logits.bin'
+        if (type(rows) is not int or rows <= 0 or not isinstance(tokens, list) or len(tokens) != rows
+                or any(type(t) is not int or not 0 <= t < vocab for t in tokens)
+                or entry[f'{kind}_logits_file'] != name):
+            raise ValueError(f'{name}: invalid NemoChonk row summary')
+        dump = directory / name
+        if dump.stat().st_size != rows * row_bytes:
+            raise ValueError(f'{name}: expected FP32 shape ({rows}, {vocab})')
+        if kind == 'gen':
+            # run_prompts records the last prefill logits as generation row zero.
+            with dump.open('rb') as f:
+                if hashlib.sha256(f.read(row_bytes)).hexdigest() != prefill_digest:
+                    raise ValueError(f'{name}: first row differs from prefill_logits')
+
+
+def check_nemochonk_frontiers(directory, files, vocab):
     """Bind every prefill receipt to the prompt dumps written by run_prompts."""
     receipts = logits_digest_files(directory)
     generated = {Path(f.removesuffix('_gen_logits.bin')) for f in files if f.endswith('_gen_logits.bin')}
@@ -1903,7 +1930,7 @@ def check_nemochonk_frontiers(directory, files):
             raise ValueError(f'{name}: empty or invalid NemoChonk prefill frontier receipt')
         summary = json.loads(path.with_name('summary.json').read_text())
         prompts, ranks, depth = summary['prompts'], summary['ranks'], summary['mtp_depth']
-        if ranks not in (1, 2) or not isinstance(depth, int) or depth < 0:
+        if type(ranks) is not int or ranks not in (1, 2) or type(depth) is not int or depth < 0:
             raise ValueError(f'{name}: invalid rank count or MTP depth')
         if len(prompts) != len(receipt) or {p['id'] for p in prompts} != receipt.keys():
             raise ValueError(f'{name}: NemoChonk prefill frontier prompts differ from summary')
@@ -1933,6 +1960,7 @@ def check_nemochonk_frontiers(directory, files):
                 digest = state.get(field)
                 if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
                     raise ValueError(f'{key}: missing or invalid {field} digest')
+            check_nemochonk_rows(path.parent, entry, depth, vocab, state['prefill_logits'])
     if generated != covered:
         raise ValueError('NemoChonk prefill frontier prompts differ from logits dumps')
 
@@ -1956,8 +1984,8 @@ def compare_pairs(state, pairs, repeats):
                                         error='missing or mismatched NemoChonk logits dumps'))
                     continue
                 try:
-                    check_nemochonk_frontiers(da, left)
-                    check_nemochonk_frontiers(db, right)
+                    check_nemochonk_frontiers(da, left, state.get('vocab'))
+                    check_nemochonk_frontiers(db, right, state.get('vocab'))
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     results.append(dict(a=a, b=b, repeat=repeat, file='logits-sha256.json',
                                         error=str(error)))
