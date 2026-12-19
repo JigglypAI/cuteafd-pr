@@ -2135,10 +2135,9 @@ def build(args: argparse.Namespace) -> None:
         unique = {}
         keys = []
         for item in pending:
-            options = item[5]
             if srow is not None:
-                options['fitq_srow_bytes'] = srow
-            key = (*item[:5], json.dumps(options, sort_keys=True))
+                item = (*item[:5], {**item[5], 'fitq_srow_bytes': srow}, *item[6:])
+            key = (*item[:5], json.dumps(item[5], sort_keys=True))
             keys.append(key)
             unique.setdefault(key, item)
         # Stable width/options cache identity, independent of the first world

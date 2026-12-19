@@ -2168,6 +2168,26 @@ class PackageProfileTests(unittest.TestCase):
             with self.subTest(bits=bits), self.assertRaises(ValueError):
                 package.check_codebook("qwen4moe", "fitq", list(bits), "coordinator")
 
+    def test_fitq_row_scale_width_does_not_mutate_schedule_options(self):
+        policy = package.fitq_ws_a8_options
+        recipes = []
+
+        def capture(*args, **kwargs):
+            options = policy(*args, **kwargs)
+            recipes.append(options)
+            return options
+
+        with patch.object(package, 'fitq_ws_a8_options', side_effect=capture):
+            for width in (2, 4):
+                with tempfile.TemporaryDirectory() as root:
+                    _, _, calls, _ = self.build_fixture(
+                        Path(root), 'coordinator', (4, 1046), geometry='qwen4moe',
+                        capacities=(16, 256), codebook='fitq', fitq_srow_bytes=width)
+                    self.assertTrue(any(call.kwargs.get('activations') == 'a8' for call in calls))
+                    self.assertTrue(all(call.kwargs['fitq_srow_bytes'] == width for call in calls))
+        self.assertTrue(recipes)
+        self.assertFalse(any('fitq_srow_bytes' in recipe for recipe in recipes))
+
     def test_fitq_row_scale_abi_matches_all_package_variants(self):
         for role in ('coordinator', 'spark'):
             for bits in package.FITQ_NATIVE_TAGS:
