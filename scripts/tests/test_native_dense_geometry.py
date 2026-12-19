@@ -11,7 +11,7 @@ FORK = FORK_B12X / "integration/cuteafd"
 def _fitq_bits():
     path = FORK_B12X / "gemm/trellis_linear/_fitq.py"
     tree = ast.parse(path.read_text())
-    selected = {"FITQ_T4", "FITQ_T6", "FITQ_Q4K6", "FITQ_PLAIN8", "FITQ_PLANAR", "FITQ_BITS"}
+    selected = {"FITQ_T4", "FITQ_Q4K6", "FITQ_PLAIN8", "FITQ_PLANAR", "FITQ_BITS"}
     assigns = [node for node in tree.body if isinstance(node, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id in selected for t in node.targets)]
     namespace = {}

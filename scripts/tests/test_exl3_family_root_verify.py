@@ -583,8 +583,8 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
     caps.require_routed_fitq_q_a8(registered, "fixture")
 
 
-def test_the_second_six_bit_core_code_needs_its_own_probe(tmp_path, monkeypatch):
-    """A tree with the older FITQ cores does not decode fitq_q4k6: only the registered name does."""
+def test_q4k6_needs_its_own_registered_name(tmp_path, monkeypatch):
+    """T4 support alone does not imply Q4K6 support."""
     import sys
 
     monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
@@ -594,8 +594,8 @@ def test_the_second_six_bit_core_code_needs_its_own_probe(tmp_path, monkeypatch)
 
     fitq = tmp_path / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
     fitq.parent.mkdir(parents=True)
-    for text, expected in (('FITQ_T6 = "fitq_t6"\n', False), ('# FITQ_Q4K6 = "fitq_q4k6"\n', False),
-                           ('FITQ_T6 = "fitq_t6"\nFITQ_Q4K6 = "fitq_q4k6"\n', True)):
+    for text, expected in (('FITQ_T4 = "fitq_t4"\n', False), ('# FITQ_Q4K6 = "fitq_q4k6"\n', False),
+                           ('FITQ_T4 = "fitq_t4"\nFITQ_Q4K6 = "fitq_q4k6"\n', True)):
         fitq.write_text(text, encoding="utf-8")
         assert caps.supports_dense_fitq(tmp_path) and caps.supports_dense_fitq_q4k6(tmp_path) == expected, text
     assert not caps.supports_dense_fitq_q4k6(tmp_path / "missing")
