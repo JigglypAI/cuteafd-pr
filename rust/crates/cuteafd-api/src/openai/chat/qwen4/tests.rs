@@ -519,21 +519,27 @@ mod router {
             .filter(|data| *data != "[DONE]").map(|data| serde_json::from_str(data).unwrap()).collect()
     }
 
-    /// A call lost before any argument byte is streamed (an unreadable name)
-    /// comes back as content in both response modes.
+    /// Unreadable calls and quoted JSON examples stay content in both response modes.
     #[tokio::test]
-    async fn unreadable_calls_come_back_as_content_in_both_response_modes() {
+    async fn only_real_calls_become_tools_in_both_response_modes() {
         let tools = json!([{"type": "function", "function": {"name": "search", "parameters": {"type": "object",
             "properties": {"query": {"type": "string"}}}}}]);
         let parsed = "<tool_call>\n<function=search>\n<parameter=query>\ncats\n</parameter>\n</function>\n</tool_call>";
-        for (text, content, calls, finish) in [
-            ("Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(),
+        let quoted = json!({"example":parsed}).to_string();
+        let object = json!({"type":"json_object"});
+        let schema = json!({"type":"json_schema","json_schema":{"name":"example","schema":{"type":"object"}}});
+        for (format, text, content, calls, finish) in [
+            (Value::Null, "Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(),
                 "Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(), 0, "stop"),
-            (format!("Plan.\n{parsed}"), "Plan.".to_owned(), 1, "tool_calls"),
+            (Value::Null, format!("Plan.\n{parsed}"), "Plan.".to_owned(), 1, "tool_calls"),
+            (object.clone(), quoted.clone(), quoted.clone(), 0, "stop"),
+            (schema, quoted.clone(), quoted, 0, "stop"),
+            (object, parsed.to_owned(), String::new(), 1, "tool_calls"),
         ] {
             for streaming in [false, true] {
-                let body = json!({"model": MODEL, "stream": streaming, "enable_thinking": false, "tools": tools,
-                    "messages": [{"role": "user", "content": "Search for cats."}]});
+                let mut body = json!({"model": MODEL, "stream": streaming, "enable_thinking": false, "tools": tools,
+                    "messages": [{"role": "user", "content": "Search for cats and return JSON."}]});
+                if !format.is_null() { body["response_format"] = format.clone(); }
                 let (status, bytes) = serve(body, &text).await;
                 assert_eq!(status, StatusCode::OK);
                 let (reply, names, reason) = if streaming {

@@ -10,6 +10,7 @@ pub mod muse;
 pub mod mistral;
 pub mod minimax;
 pub mod inkling2;
+pub(crate) mod json_answer;
 pub mod lfm3;
 pub mod ling3;
 pub mod qwen4;

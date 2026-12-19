@@ -319,6 +319,7 @@ use prefill_timing::{ChatReceipt, Receipt};
 mod constraints;
 mod tools;
 pub mod chat;
+use chat::json_answer::JsonAnswer;
 use chat::{deepseek, ergo, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, ling3, muse, mistral, minimax, qwen4, qwen4_moe, step5};
 pub use constraints::NativeConstraint;
 mod images;
@@ -815,17 +816,17 @@ impl Templated {
 
 /// The family's generated-text parser in front of the OpenAI chunk generator.
 enum OutputProcessor {
-    Ernie55Flash(glm5::GlmStreamProcessor<ChatGenerator, ernie55_flash::ErnieOutputParser>),
-    Ergo(glm5::GlmStreamProcessor<ChatGenerator, ergo::ErgoOutputParser>),
+    Ernie55Flash(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<ernie55_flash::ErnieOutputParser>>),
+    Ergo(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<ergo::ErgoOutputParser>>),
     Inkling(glm5::GlmStreamProcessor<ChatGenerator, inkling2::InklingOutputParser>),
     Hy4Flash(glm5::GlmStreamProcessor<ChatGenerator, hy4_flash::Hy4OutputParser>),
-    Deepseek(glm5::GlmStreamProcessor<ChatGenerator, deepseek::parser::DeepseekOutputParser>),
+    Deepseek(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<deepseek::parser::DeepseekOutputParser>>),
     Glm(glm5::GlmStreamProcessor<ChatGenerator>),
-    Qwen(glm5::GlmStreamProcessor<ChatGenerator, qwen4::QwenOutputParser>),
-    Lfm3(glm5::GlmStreamProcessor<ChatGenerator, lfm3::Lfm3OutputParser>),
+    Qwen(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<qwen4::QwenOutputParser>>),
+    Lfm3(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<lfm3::Lfm3OutputParser>>),
     Qwen4Moe(glm5::GlmStreamProcessor<ChatGenerator, qwen4_moe::output::OutputParser>),
     Kimi(glm5::GlmStreamProcessor<ChatGenerator, kimi::KimiOutputParser>),
-    Step5(glm5::GlmStreamProcessor<ChatGenerator, step5::Step5OutputParser>),
+    Step5(glm5::GlmStreamProcessor<ChatGenerator, JsonAnswer<step5::Step5OutputParser>>),
     Muse(glm5::GlmStreamProcessor<ChatGenerator, muse::MuseOutputParser>),
     Mistral(glm5::GlmStreamProcessor<ChatGenerator, mistral::MistralOutputParser>),
     MiniMax(glm5::GlmStreamProcessor<ChatGenerator, minimax::MiniMaxOutputParser>),
@@ -1310,6 +1311,8 @@ fn build_shielded(
                 tools: offered.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone(),
             }, stream_args);
+            let parser = JsonAnswer::new(parser, response_validator.is_some(),
+                thinking.enabled.then_some(ergo::THINK_CLOSE), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
@@ -1320,6 +1323,8 @@ fn build_shielded(
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: stop_sequences.clone() }, stream_args).map_err(Rejection::bad)?;
+            let parser = JsonAnswer::new(parser, response_validator.is_some(),
+                thinking.enabled.then_some(ernie55_flash::THINK_END), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
@@ -1421,6 +1426,8 @@ fn build_shielded(
             let parser = step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+            let parser = JsonAnswer::new(parser, response_validator.is_some(),
+                Some(qwen4::parser::THINK_CLOSE), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
@@ -1505,6 +1512,8 @@ fn build_shielded(
             let parser = qwen4::QwenOutputParser::with_stream_args(qwen4::QwenParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+            let parser = JsonAnswer::new(parser, response_validator.is_some(),
+                thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
@@ -1522,12 +1531,19 @@ fn build_shielded(
             let parser = lfm3::Lfm3OutputParser::with_stream_args(lfm3::Lfm3ParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+            let parser = JsonAnswer::new(parser, response_validator.is_some(),
+                thinking.enabled.then_some(lfm3::parser::THINK_CLOSE), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Lfm3(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         None => {
+            let json_answer = response_validator.is_some() && !converted.parsing_options.tool_call_initial_stage;
+            let parser = deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args);
+            let parser = JsonAnswer::new(parser, json_answer,
+                converted.conversation.thinking_mode.then_some(deepseek_recipe::stream::state_machine::REASONING_END_LABEL),
+                &stop_sequences);
             if expanded_media_probe {
                 // Supplied native ids already contain image rows; do not render another prompt.
-                (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args))))
+                (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)))
             } else {
             if !v41_isolated {
                 shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
@@ -1558,7 +1574,7 @@ fn build_shielded(
                 rendered
             };
             (rendered.prompt, rendered.image_sources,
-                OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args))))
+                OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)))
             }
         }
     };

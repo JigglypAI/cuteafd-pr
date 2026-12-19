@@ -1,0 +1,129 @@
+//! For these text dialects the constrained answer is either one JSON value
+//! or a sequence of native tool calls starting with '<'. After reasoning,
+//! hand the first unquoted '<' and everything after it to the native parser.
+//! This also preserves turn markers after a complete answer.
+use deepseek_recipe::stream::OutputChunk;
+
+use super::glm5::{GlmStop, TextParser};
+use super::stream_args::held_prefix;
+
+enum Phase {
+    Native,
+    Reasoning(&'static str),
+    Choose,
+    Json,
+}
+
+pub(crate) struct JsonAnswer<P> {
+    native: P,
+    phase: Phase,
+    quoted: bool,
+    escaped: bool,
+    pending: String,
+    stops: Vec<String>,
+    stop: Option<GlmStop>,
+}
+
+impl<P: TextParser> JsonAnswer<P> {
+    pub(crate) fn new(native: P, enabled: bool, close: Option<&'static str>, stops: &[String]) -> Self {
+        let phase = if enabled { close.map_or(Phase::Choose, Phase::Reasoning) } else { Phase::Native };
+        Self { native, phase, quoted: false, escaped: false, pending: String::new(), stop: None,
+            stops: if enabled { stops.iter().filter(|s| !s.is_empty()).cloned().collect() } else { Vec::new() } }
+    }
+
+    // Only client stops remain active inside the JSON branch. Keep partial
+    // matches between chunks, including a prefix overlapping a later match.
+    fn json(&mut self, finish: bool, out: &mut Vec<OutputChunk>) {
+        let candidate = self.stops.iter().filter_map(|stop| {
+            let at = self.pending.find(stop);
+            let held = if at.is_none() && !finish { held_prefix(&self.pending, stop) } else { 0 };
+            if at.is_none() && held == 0 { return None; }
+            Some((at.unwrap_or(self.pending.len() - held), stop, at.is_some()))
+        }).min_by_key(|(at, stop, _)| (*at, std::cmp::Reverse(stop.len())));
+        let end = candidate.map_or(self.pending.len(), |(at, _, _)| at);
+        for (at, byte) in self.pending.bytes().take(end).enumerate() {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                b'<' if !self.quoted => {
+                    if at > 0 { out.push(OutputChunk::Raw { content: self.pending[..at].to_owned() }); }
+                    self.phase = Phase::Native;
+                    out.extend(self.native.push(&self.pending[at..]));
+                    self.pending.clear();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some((_, stop, true)) = candidate {
+            self.stop = Some(GlmStop::Sequence(stop.clone()));
+        }
+        if end > 0 {
+            out.push(OutputChunk::Raw { content: self.pending.drain(..end).collect() });
+        }
+        if self.stop.is_some() { self.pending.clear(); }
+    }
+
+    fn flush(&mut self, length: bool) -> Vec<OutputChunk> {
+        let mut out = Vec::new();
+        if matches!(self.phase, Phase::Json) { self.json(true, &mut out); }
+        if !matches!(self.phase, Phase::Json) {
+            if !self.pending.is_empty() {
+                out.extend(self.native.push(&self.pending));
+                self.pending.clear();
+            }
+            out.extend(if length { self.native.finish_length() } else { self.native.finish() });
+        }
+        out
+    }
+}
+
+impl<P: TextParser> TextParser for JsonAnswer<P> {
+    fn push(&mut self, text: &str) -> Vec<OutputChunk> {
+        if matches!(self.phase, Phase::Native) { return self.native.push(text); }
+        if self.stop().is_some() { return Vec::new(); }
+        self.pending.push_str(text);
+        let mut out = Vec::new();
+        if let Phase::Reasoning(close) = self.phase {
+            let Some(at) = self.pending.find(close) else {
+                let emit = self.pending.len() - held_prefix(&self.pending, close);
+                if emit > 0 {
+                    out.extend(self.native.push(&self.pending[..emit]));
+                    self.pending.drain(..emit);
+                }
+                return out;
+            };
+            let end = at + close.len();
+            out.extend(self.native.push(&self.pending[..end]));
+            self.pending.drain(..end);
+            if self.stop().is_some() { return out; }
+            self.phase = Phase::Choose;
+        }
+        if matches!(self.phase, Phase::Choose) {
+            // Preserve the dialect's handling of whitespace before real calls
+            // and its precedence rules for overlapping call and stop markers.
+            // Earlier chunks in this phase contained only whitespace.
+            let start = self.pending.len().saturating_sub(text.len());
+            let Some(first) = self.pending[start..].trim_start().as_bytes().first() else { return out; };
+            if *first == b'<' {
+                self.phase = Phase::Native;
+                out.extend(self.native.push(&self.pending));
+                self.pending.clear();
+                return out;
+            }
+            self.phase = Phase::Json;
+        }
+        self.json(false, &mut out);
+        out
+    }
+
+    fn finish(&mut self) -> Vec<OutputChunk> { self.flush(false) }
+    fn finish_length(&mut self) -> Vec<OutputChunk> { self.flush(true) }
+    fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref().or_else(|| self.native.stop()) }
+    fn tool_calls(&self) -> usize { self.native.tool_calls() }
+    fn error(&self) -> Option<String> { self.native.error() }
+}
+
+#[cfg(test)]
+mod tests;
