@@ -24,18 +24,23 @@ fn backing(allocations: &[AllocationRecord], view: CuteafdDeviceBuffer) -> Optio
     }))
 }
 
-pub(super) fn exl3_views(executions: &[super::backend::Execution<'_, '_>],
+pub(super) fn device_views(executions: &[super::backend::Execution<'_, '_>],
     owners: &cuteafd_core::SparkExecutions) -> Option<Vec<serde_json::Value>> {
     let mut allocations = None;
     let mut records = Vec::new();
     for (extent, execution) in owners.owners().zip(executions) {
-        let super::backend::Execution::Exl3(worker) = execution else { continue };
+        use super::backend::Execution;
+        let (backend, buffers) = match execution {
+            Execution::Exl3(worker) => ("exl3", worker.census_views()),
+            Execution::Fp8(groups) => ("fp8", groups.census_views()),
+            _ => continue,
+        };
         let live = allocations.get_or_insert_with(memory_ledger::allocations);
-        let views: Vec<_> = worker.census_views().into_iter().map(|(name, view)| serde_json::json!({
+        let views: Vec<_> = buffers.into_iter().map(|(name, view)| serde_json::json!({
             "name": name, "bytes": view.bytes, "backing": backing(live, view),
         })).collect();
         records.push(serde_json::json!({
-            "execution": format!("{:?}", extent.owner), "capacity": extent.capacity,
+            "backend": backend, "execution": format!("{:?}", extent.owner), "capacity": extent.capacity,
             "compiled_capacity": extent.compiled, "views": views,
         }));
     }

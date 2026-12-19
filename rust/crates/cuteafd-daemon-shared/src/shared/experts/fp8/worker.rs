@@ -269,6 +269,24 @@ impl<'a> Fp8Worker<'a> {
         })
     }
 
+    /// Retained device views only. The wave input can be a tail of the
+    /// hidden allocation, and sibling packages can reference the same scratch.
+    pub(in crate::shared::experts) fn census_views(&self) -> Vec<(&'static str, CuteafdDeviceBuffer)> {
+        let mut views = vec![
+            ("input.hidden", self.inputs[0].buffer),
+            ("input.route_ids", self.inputs[1].buffer),
+            ("input.route_weights", self.inputs[2].buffer),
+            ("output", self.output.buffer),
+            ("workspace.native_scratch", self.experts.scratch.buffer),
+        ];
+        if let Some(waves) = &self.waves {
+            views.push(("wave.hidden", waves.plane()));
+            views.extend(["wave.input_addresses", "wave.route_ids", "wave.route_weights", "wave.output_addresses"]
+                .into_iter().zip(waves.device_tables()));
+        }
+        views
+    }
+
     pub fn installed_grouping(&self, loaded: cuteafd_transport::worker_selection::WorkerSelection,
         rank: usize) -> Result<cuteafd_transport::worker_selection::InstalledExpertGrouping> {
         self.experts.installed_grouping(loaded, rank, self.capacity)
@@ -757,6 +775,19 @@ mod tests {
         let scratch = Rc::new(DeviceAllocation::new(&library, weights.owner_scratch_bytes(extent)?, crate::shared::memory::TEST)?);
         let mut worker = Fp8Worker::with_extent(&library, weights, 4096, Some(scratch), segmented.then_some(extent))?;
         if segmented { worker.prepare_waves(extent)?; }
+        let views = worker.census_views().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(views.len(), if segmented { 10 } else { 5 });
+        assert_eq!(views["workspace.native_scratch"].ptr, worker.experts.scratch.buffer.ptr);
+        let retained: usize = views.iter().filter(|(name, _)| **name != "wave.hidden")
+            .map(|(_, view)| view.bytes).sum();
+        // The segmented launch can require more scratch than the ordinary slot.
+        assert_eq!(retained, worker.experts.owner_scratch_bytes(extent)?
+            + Fp8Worker::io_bytes(worker.experts.module.info(), bf16_sibling, 4096)?
+            + Fp8Worker::segment_io_bytes(&worker.experts.module, extent, bf16_sibling)?);
+        if segmented {
+            let offset = if bf16_sibling { 4096 * geometry.hidden as usize * 2 } else { 0 };
+            assert_eq!(views["wave.hidden"].ptr, views["input.hidden"].ptr.cast::<u8>().wrapping_add(offset).cast());
+        }
         worker.defer(3, if segmented { 769 } else { 4096 }, cuteafd_core::ExecutionOwner::Prefill)?;
         let mut exchange = HostExpertExchange::new(4096)?;
         let rows = if segmented { 769u32 } else { 2u32 };

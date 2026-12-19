@@ -420,6 +420,13 @@ impl Drop for Fp8Groups<'_> {
     }
 }
 impl<'a> Fp8Groups<'a> {
+    /// Every package retains its own I/O, even when another group is selected.
+    pub(super) fn census_views(&self) -> Vec<(String, CuteafdDeviceBuffer)> {
+        self.workers.iter().enumerate().flat_map(|(group, worker)| {
+            worker.census_views().into_iter().map(move |(name, view)| (format!("group.{group}.{name}"), view))
+        }).collect()
+    }
+
     fn bind_layer(&mut self, index: usize) -> Result<()> {
         let &(group, layer) = self.bindings.get(index).context("requested expert layer is not resident")?;
         self.workers[group].bind_layer(layer)?;
