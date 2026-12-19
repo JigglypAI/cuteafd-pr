@@ -799,15 +799,16 @@ impl<'a> Admission<'a> {
     }
 
     pub fn allocate_io(&mut self, device: Device<'a>, rank: usize, lane: usize) -> Result<TokenIo<'a>> {
-        let layout = self.check_io(rank, lane, device.id)?;
+        let (layout, group) = self.check_io(rank, lane, device.id)?;
         let weights = self.global_owners[rank].upgrade().context("Kimi IO requires live admitted global weights")?;
         let stream = self.lane_readers[lane][rank].upgrade().context("Kimi IO requires a live admitted lane stream")?;
+        let _owner = cuteafd_ffi::memory_ledger::owner(&group);
         let io = layout.allocate(device, stream, weights)?;
         self.io_allocated[lane][rank] = true;
         Ok(io)
     }
 
-    fn check_io(&self, rank: usize, lane: usize, device: i32) -> Result<&IoLayout> {
+    fn check_io(&self, rank: usize, lane: usize, device: i32) -> Result<(&IoLayout, String)> {
         ensure!(rank < self.devices.len() && device == self.devices[rank] && lane < self.lanes as usize,
             "Kimi IO allocation differs from admitted rank/device/lane");
         ensure!(!self.io_allocated[lane][rank], "Kimi token IO already allocated");
@@ -817,7 +818,7 @@ impl<'a> Admission<'a> {
         ensure!(charges.len() == 1 && charges[0].category == demand.category
             && charges[0].basis == Basis::Exact && charges[0].bytes == demand.bytes,
             "Kimi token IO allocation differs from accepted native charge");
-        Ok(layout)
+        Ok((layout, demand.group))
     }
 
     pub fn global_layout(&self, rank: usize) -> Result<&GlobalLayout> {
@@ -837,7 +838,8 @@ impl<'a> Admission<'a> {
     }
 
     pub fn allocate_lane(&mut self, device: Device<'a>, rank: usize, lane: usize) -> Result<Lane<'a>> {
-        let layout = self.check_lane(rank, lane, device.id)?;
+        let (layout, group) = self.check_lane(rank, lane, device.id)?;
+        let _owner = cuteafd_ffi::memory_ledger::owner(&group);
         let allocated = layout.allocate(device)?;
         self.lane_readers[lane][rank] = Rc::downgrade(&allocated.stream);
         self.lane_allocated[lane][rank] = true;
@@ -846,7 +848,8 @@ impl<'a> Admission<'a> {
 
     pub fn allocate_lane_on(&mut self, device: Device<'a>, rank: usize, lane: usize,
         stream: Rc<Stream<'a>>) -> Result<Lane<'a>> {
-        let layout = self.check_lane(rank, lane, device.id)?;
+        let (layout, group) = self.check_lane(rank, lane, device.id)?;
+        let _owner = cuteafd_ffi::memory_ledger::owner(&group);
         let allocated = layout.allocate_on(device, stream)?;
         self.lane_readers[lane][rank] = Rc::downgrade(&allocated.stream);
         self.lane_allocated[lane][rank] = true;
@@ -901,7 +904,7 @@ impl<'a> Admission<'a> {
         Ok(())
     }
 
-    fn check_lane(&self, rank: usize, lane: usize, device: i32) -> Result<&LaneLayout> {
+    fn check_lane(&self, rank: usize, lane: usize, device: i32) -> Result<(&LaneLayout, String)> {
         ensure!(rank < self.devices.len() && device == self.devices[rank] && lane < self.lanes as usize,
             "Kimi lane allocation differs from admitted rank/device/index");
         ensure!(!self.lane_allocated[lane][rank], "Kimi admitted lane already allocated");
@@ -911,7 +914,7 @@ impl<'a> Admission<'a> {
         ensure!(charges.len() == 1 && charges[0].category == demand.category
             && charges[0].basis == Basis::Exact && charges[0].bytes == demand.bytes,
             "Kimi lane allocation differs from accepted operand charge");
-        Ok(layout)
+        Ok((layout, demand.group))
     }
 }
 
@@ -3398,11 +3401,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn lane_ledger_matches_admission_on_the_physical_device_until_release() -> Result<()> {
+        use cuteafd_ffi::{memory_ledger, native_library_lifetime_fixture::Fixture};
+        use crate::shared::memory_report::reconcile::ledger_owner_rows;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let cfg = cfg();
+        let mut input = inputs(&cfg);
+        input.devices = [1, 0];
+        let mut admitted = admit(input)?;
+        let device = Device { library: &library, id: 1 };
+        let first = admitted.allocate_lane(device, 0, 0)?;
+        let second = admitted.allocate_lane_on(device, 0, 1, Rc::new(Stream::new(device)?))?;
+        let owner_bytes = |lane: usize| -> Result<Option<u64>> {
+            let demand = admitted.lane_layouts[lane][0].demand(0, lane)?;
+            let rows = ledger_owner_rows(&memory_ledger::allocations(), device.id);
+            Ok(rows.iter().find(|row| row["owner"] == demand.group).and_then(|row| row["bytes"].as_u64()))
+        };
+        let bytes = |lane: usize| admitted.lane_layouts[lane][0].demand(0, lane).unwrap().bytes;
+        assert_eq!(owner_bytes(0)?, Some(bytes(0)));
+        assert_eq!(owner_bytes(1)?, Some(bytes(1)));
+        drop(first);
+        assert_eq!(owner_bytes(0)?, None);
+        assert_eq!(owner_bytes(1)?, Some(bytes(1)));
+        drop(second);
+        assert_eq!(owner_bytes(1)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn lane_allocations_require_immutable_accepted_rank_extents() -> Result<()> {
         let cfg = cfg();
         let mut admitted = admit(inputs(&cfg))?;
         let expected = admitted.lane_layouts[0][0].bytes()?;
-        assert_eq!(admitted.check_lane(0, 0, 0)?.bytes()?, expected);
+        assert_eq!(admitted.check_lane(0, 0, 0)?.0.bytes()?, expected);
         for (rank, lane, device) in [(2, 0, 0), (0, 2, 0), (0, 0, 1), (1, 0, -1)] {
             assert!(admitted.check_lane(rank, lane, device).is_err());
         }

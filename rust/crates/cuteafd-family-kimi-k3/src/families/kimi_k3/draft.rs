@@ -419,6 +419,9 @@ impl<'a> NativeDraft<'a> {
                     rows, cuteafd_ffi::dense_trellis::TrellisDType::F32)
             })?;
             let scratch = {
+                // The inner projection scope is shared with target lanes. Keep the
+                // drafter's admission group visible at Ready and first request.
+                let _owner = cuteafd_ffi::memory_ledger::owner("Kimi K6 draft head scratch");
                 let _scope = cuteafd_ffi::memory_ledger::scope("drafter/kimi K6 head scratch");
                 crate::shared::dense_trellis::ProjectionLayout::new(&projection.program, rows)?
                     .allocate(execution_device, Tag::drafter_workspace("kimi/draft-head-projection"))?
@@ -427,6 +430,7 @@ impl<'a> NativeDraft<'a> {
         } else if let Some(weight) = &target[head].fp8_head {
             ensure!(weight.layout.shape == [cfg.vocab, cfg.hidden], "Kimi draft FP8 head geometry differs");
             let projection = execution_device.run(|| crate::shared::target_head::BlockFp8Head::load(self.programs, weight.layout.shape))?;
+            let _owner = cuteafd_ffi::memory_ledger::owner("Kimi FP8 draft head scratch");
             let scratch = Allocation::new(execution_device, projection.scratch_bytes()?, Tag::drafter_workspace("kimi/draft-head-fp8"))?;
             self.fp8_head = Some((projection, scratch));
         } else {
