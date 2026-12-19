@@ -988,10 +988,10 @@ fn run_resume_check(
         }
 
         // 4) 1-token-at-a-time decode continuation comparison: A (straight) vs B (restored).
-        let mut max_abs_diff = 0.0f32;
+        let mut max_abs_diff = 0.0f64;
         let mut bitwise_eq = 0usize;
         let mut top1_eq = 0usize;
-        let mut first_diff_step: Option<(usize, f32)> = None;
+        let mut first_diff_step: Option<(usize, f64)> = None;
         for step in 0..resume_rows {
             let tok = tokens[at + step];
             let verify = if dfly2 && step == 1 {
@@ -1074,7 +1074,6 @@ fn run_resume_check(
             "hy4f-golden --resume-at {at} (host={use_host}, mark_promotions={}): state_bytes_diff=0/{total_bytes} cont_rows={resume_rows} max_abs_diff={max_abs_diff:.6e} bitwise_equal={bitwise_eq}/{resume_rows} top1={top1_eq}/{resume_rows} first_diff={first_diff_step:?}",
             st.mark_promotions
         );
-        exact_rows(at, bitwise_eq, resume_rows)?;
         cache.release(&family, &p_a.units)?;
         cache.release(&family, &p_b.units)?;
         let idle = cache.stats();
@@ -1082,6 +1081,7 @@ fn run_resume_check(
             idle.pages - idle.pages_free == idle.pages_retained,
             "hy4f-golden --resume-at {at}: idle page leak ({idle:?})"
         );
+        exact_rows(at, bitwise_eq, resume_rows)?;
     }
     if dfly2 && graph_parity {
         for rows in [1, 4] {

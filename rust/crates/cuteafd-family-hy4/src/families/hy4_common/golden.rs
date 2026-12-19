@@ -16,13 +16,13 @@ pub(crate) fn check_target_logits(logits: &[f32], rows: usize, vocab: usize) -> 
 
 /// Count FP32 bit differences independently of the numerical diagnostic.
 /// In particular +0 and -0 have zero absolute error but different bits.
-pub(crate) fn target_diff(a: &[f32], b: &[f32]) -> Result<(usize, f32)> {
+pub(crate) fn target_diff(a: &[f32], b: &[f32]) -> Result<(usize, f64)> {
     ensure!(!a.is_empty() && a.len() == b.len(), "Hy4 target lengths {} vs {}", a.len(), b.len());
     let mut mismatches = 0;
-    let mut max_abs = 0.0f32;
+    let mut max_abs = 0.0f64;
     for (&x, &y) in a.iter().zip(b) {
         mismatches += usize::from(x.to_bits() != y.to_bits());
-        max_abs = max_abs.max((x - y).abs());
+        max_abs = max_abs.max((f64::from(x) - f64::from(y)).abs());
     }
     Ok((mismatches, max_abs))
 }
@@ -382,6 +382,7 @@ mod tests {
         let (mismatches, error) = target_diff(&row, &[1.0, -0.0]).unwrap();
         assert_eq!((mismatches, error), (1, 0.0));
         assert!(target_diff(&row, &row[..1]).is_err());
+        assert_eq!(target_diff(&[f32::MAX], &[f32::MIN]).unwrap(), (1, 2.0 * f64::from(f32::MAX)));
         for prefix in [2047, 2048, 2049] {
             assert!(exact_rows(prefix, usize::from(mismatches == 0), 1).is_err());
             assert!(exact_rows(prefix, 0, 0).is_err());
