@@ -964,7 +964,7 @@ def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path)
 
 
 def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, monkeypatch):
-    """Routed .fitq markers select exl3-glmf-k46-fitq on both scopes; mixed or non-Flash FITQ fails closed."""
+    """Routed .fitq markers select exl3-glmf-k4q4k6-fitq on both scopes; mixed or non-Flash FITQ fails closed."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))
@@ -982,7 +982,7 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
     flash = scopes('glm5_flash', 'test/GLM-5.3-Flash-FITQ', fitq)
     for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
         families = set(flash[key].split(';'))
-        assert 'glmf:exl3-k46-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
+        assert 'glmf:exl3-k4q4k6-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
     with pytest.raises(ValueError, match='GLM 5.3 Flash and Qwen4 MoE only'):
         scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
     with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
@@ -1028,7 +1028,7 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
     """Qwen4 MoE MC quants (#610, #614, #726) scope their exl3-qwen4moe package on the coordinator
     and, with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact
-    storage) for K4 (MCG/MUL1/FITQ) and FITQ SyAv K2/K3 (#726). MCG/MUL1 K2 stay RTX-only until
+    storage) for K4 (MCG/MUL1/FITQ). MCG/MUL1 K2 stay RTX-only until
     they have Spark layouts (#630)."""
     import json
     import pytest
@@ -1049,7 +1049,7 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
                 f'model.language_model.layers.1.mlp.experts.{expert}.down_proj': {'codebook': code}
                 for expert, code in enumerate(codes)} | {
                 'mtp.layers.0.mlp.experts.0.down_proj': {'codebook': 'fitq_t4'},
-                'model.language_model.layers.1.self_attn.q_proj': {'codebook': 'fitq_t6'}}}))
+                'model.language_model.layers.1.self_attn.q_proj': {'codebook': 'fitq_q4k6'}}}))
         markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
             {'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers}}))
@@ -1059,9 +1059,7 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     for codebook, bits, package in (
         ('mcg', 4, 'qwen4moe:exl3-k45'),
         ('mul1', 4, 'qwen4moe:exl3-k45-mul1'),
-        ('fitq', 4, 'qwen4moe:exl3-k46-fitq'),
-        ('fitq', 2, 'qwen4moe:exl3-k23-fitq'),
-        ('fitq', 3, 'qwen4moe:exl3-k23-fitq'),
+        ('fitq', 4, 'qwen4moe:exl3-k4q4k6-fitq'),
     ):
         local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
@@ -1086,28 +1084,13 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         assert scopes(codebook, 0, 3)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         with pytest.raises(ValueError, match='no Spark layout yet'):
             scopes(codebook, 2, 3)
-    # FITQ Q storage codes (#796) select their Q pair at K2 and K3; SyAv codes keep k23-fitq.
-    for bits, codes, package in ((2, ('fitq_q3k2',), 'qwen4moe:exl3-k23q3-fitq'),
-                                 (3, ('fitq_q3k3', 'fitq_q3k2'), 'qwen4moe:exl3-k23q3-fitq'),
-                                 (3, ('fitq_q2k3',), 'qwen4moe:exl3-k23q2-fitq'),
-                                 (3, ('fitq_t3', 'fitq_t2'), 'qwen4moe:exl3-k23-fitq')):
-        local = scopes('fitq', 0, bits, codes)
-        assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package, codes
-        for count in (1, 2, 4):
-            spark = scopes('fitq', count, bits, codes)
-            assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package, codes
-            assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={count}'
-        with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
-            scopes('fitq', 3, bits, codes)
-    # A Q code beside the other Q pair, a SyAv code or an unknown Q name is no package (#802 review #2990).
-    for codes in (('fitq_q3k3', 'fitq_q2k3'), ('fitq_q3k2', 'fitq_t2'), ('fitq_q3k3', 'fitq_q4k3'), ('fitq_q3k4',)):
-        with pytest.raises(ValueError, match='must all store one FITQ Q pair'):
-            scopes('fitq', 0, 3, codes)
-    # Width 2 or 3 alone does not name the code: without the storage map the scope is refused, not read as SyAv.
+    for bits, codes in ((2, ("fitq_q3k2",)), (3, ("fitq_q3k3",)), (3, ("fitq_t3", "fitq_t2"))):
+        with pytest.raises(ValueError, match="supported FITQ 2.0 expert pair"):
+            scopes("fitq", 0, bits, codes)
     for bits in (2, 3):
-        with pytest.raises(ValueError, match='quantize_config.json is missing'):
+        with pytest.raises(ValueError, match='supported FITQ 2.0 expert pair'):
             scopes('fitq', 0, bits, storage=False)
-    assert scopes('fitq', 0, 4, storage=False)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
+    assert scopes('fitq', 0, 4, storage=False)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k4q4k6-fitq'
 
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):
@@ -1129,7 +1112,7 @@ def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_pat
         return values
 
     for config, markers, package in (
-            ('qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config', ('trellis', 'fitq', 'fitq_srow'), 'k46-fitq'),
+            ('qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config', ('trellis', 'fitq', 'fitq_srow'), 'k4q4k6-fitq'),
             ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', ('trellis', 'mul1'), 'k45-mul1')):
         values = load_cfg_index_only(config, markers)
         release = values['MODEL_ID']

@@ -235,7 +235,7 @@ def test_fitq_trellis_cores_get_live_twins_unless_a_fused_k8_program_decodes_the
         monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
         work = [("dense_trellis_k6", *item) for item in trellis.programs(families=("glmf",), input_dtype="bf16")]
         fitq = [entry for entry in work if entry[2] == "trellis_linear" and entry[3]["codebook"].startswith("fitq")]
-        assert {entry[3]["codebook"] for entry in fitq} == {"fitq_t6", "fitq_q4k6", "fitq_plain8"}
+        assert {entry[3]["codebook"] for entry in fitq} == {"fitq_q4k6", "fitq_plain8"}
         fused_stems = {suffix for _, suffix, op, *_ in work if op == "trellis_linear_fused"}
         names = {s for _, s, *_ in shared.live_twins(work, lambda entry: True)}
         for _, suffix, _, params, _ in fitq:

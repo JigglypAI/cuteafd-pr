@@ -137,17 +137,16 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                      f'(no PerExpertGU) in its {manifest["role"]} form: {directory}')
             elif fitq_cooperative_only('fitq', meta['bits'], manifest['role']) and (
                     meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'):
-                raise ValueError(f'EXL3 FITQ t2p5 and coordinator Q exact exports are cooperative A16 only: {directory}')
+                raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
             if q and meta['capacity'] > 128:
                 layout = directory.rsplit('/', 1)[0]
                 identity = tuple(meta[k] for k in ('bits', 'intermediate', 'experts', 'top_k', 'output_dtype'))
                 q_twins.setdefault((layout, meta['capacity']), {})[meta.get('activations', 'a16')] = identity
-            if (fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])) and (
+            if q and (
                     meta.get('input_format', 'bf16') != 'bf16'):
-                raise ValueError(f'EXL3 FITQ t2p5 and Q exports read BF16 input only: {directory}')
-            if meta.get('row_addresses') and (fitq_syav('fitq', meta['bits'])
-                                              or fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])):
-                raise ValueError(f'EXL3 FITQ SyAv, t2p5 and Q exports have no row-addressed segment form: {directory}')
+                raise ValueError(f'EXL3 FITQ Q exports read BF16 input only: {directory}')
+            if meta.get("row_addresses") and q:
+                raise ValueError(f'EXL3 FITQ Q exports have no row-addressed segment form: {directory}')
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -555,24 +554,12 @@ GEOMETRIES = {
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo', 'v41', 'v41_dspark'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
-# MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash and Qwen4 MoE
+# MC-FITQ routed experts (K4 t4 / K6 q4k6 tiers): the GLM 5.3 Flash and Qwen4 MoE
 # coordinator and Spark layouts. The kernels run over resident per-expert BF16-input
 # weights, so FITQ has no compact or wire-input export: Spark packages carry the worlds
 # that split the intermediate into whole H128 blocks evenly. Their merged-wave programs
 # (#659) read BF16 rows the worker decodes from each member's FP8 K32 wire rows.
 FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
-FITQ_BITS = [4, 6]
-# MC-FITQ SyAv routed experts (K2 t2 / K3 t3 tiers, #619): Qwen4 MoE only. They take the
-# FITQ t4/t6 recipe: cooperative decode, warp-specialized prefill and its FITQ WS A8
-# siblings (#629).
-FITQ_SYAV_GEOMETRIES = frozenset({'qwen4moe'})
-FITQ_SYAV_BITS = [2, 3]
-# MC-FITQ t2p5 routed experts (#631): width key 25 (FITQ's code id, 10 x 2.5 bits per
-# weight; 40-int16 tiles) beside t3, in that tier order. Qwen4 MoE only, on the cooperative
-# kernel alone: no warp-specialized prefill and no FITQ WS A8 siblings (routed prefill runs
-# A16, so EXL3_PREFILL=int8 is refused).
-FITQ_T2P5 = 25
-FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -593,8 +580,8 @@ def fitq_q(codebook: str, bits) -> bool:
 
 
 def fitq_cooperative_only(codebook: str, bits, role: str) -> bool:
-    """Whether a package holds cooperative A16 exports only: t2p5, and the Q pairs on the coordinator."""
-    return fitq_t2p5(codebook, bits) or (fitq_q(codebook, bits) and role == 'coordinator')
+    """Whether a package holds cooperative A16 exports only: the Q pairs on the coordinator."""
+    return fitq_q(codebook, bits) and role == "coordinator"
 
 
 def mul1_k2p5(codebook: str, bits) -> bool:
@@ -608,19 +595,9 @@ def cooperative_only_export(codebook: str, bits, role: str, *, width: int, capac
         compact or width not in MUL1_K2P5_WS_WIDTHS or capacity < MUL1_K2P5_WS_MIN_ROWS))
 
 
-def fitq_syav(codebook: str, bits) -> bool:
-    """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
-    return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
-
-
 # The shipping Spark prefill unit (8K at fixed depth 3): a FITQ merged-wave program
 # takes this capacity's tile and route block, which its members' singletons run.
 FITQ_SEGMENT_UNIT_ROWS = 2752
-
-
-def fitq_t2p5(codebook: str, bits) -> bool:
-    """Whether a package decodes FITQ's t2p5/t3 tiers (cooperative A16 exports only)."""
-    return codebook == 'fitq' and list(bits) == FITQ_SYAV_T2P5_BITS
 
 
 def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = None) -> None:
@@ -634,14 +611,11 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if bits is not None and MUL1_K2P5 in bits and codebook != 'fitq':
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
-    syav = geometry in FITQ_SYAV_GEOMETRIES and bits is not None and (
-        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS or tuple(bits) in FITQ_Q_BITS)
     native = bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
-                               or (bits is not None and sorted(bits) != FITQ_BITS and not syav and not native)
+                               or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
-        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 '
-                         'and native FITQ pairs, plus Qwen4 MoE SyAv K2/K3, t2p5/K3 (bits 25 3) and legacy Q pairs')
+        raise ValueError("EXL3 FITQ routed experts ship GLM Flash and Qwen4 MoE native marker pairs only")
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -687,25 +661,14 @@ def route_block(geometry: str, capacity: int, role: str) -> int:
     return 8
 
 
-def fitq_t2p5_route_block(geometry: str, capacity: int, role: str) -> int:
-    """Cooperative packed-route M block of a FITQ t2p5/t3 export (#631). Not measured for
-    t2p5 yet: it reuses the k23 cooperative SyAv measurements (SM120 Qwen4 MoE coordinator,
-    #619: 8-row blocks win at m256, K2 239 vs 301 us; 64-row blocks from m1024 up, m1024 K2
-    449 vs 647 us, m4096 K2 1409 vs 2967 us). Decode capacities keep 8 rows."""
-    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
-    if str(capacity) not in override and geometry == 'qwen4moe' and role == 'coordinator' and capacity >= 1024:
-        return 64
-    return route_block(geometry, capacity, role)
-
-
 def cooperative_route_block(geometry: str, capacity: int, role: str) -> int:
-    """Cooperative packed-route M block of cooperative-only exports (FITQ t2p5/coordinator Q,
+    """Cooperative packed-route M block of cooperative-only exports (FITQ coordinator Q,
     MUL1 K=2.5). Decode capacities (<=128) and small prefill (256) keep 8 rows; large V4.1
     prefill (>=1024) amortizes trellis tile decoding with 64-row blocks on both RTX and Sparks."""
     override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
-    if str(capacity) not in override and geometry == 'v41' and capacity >= 1024:
+    if str(capacity) not in override and (geometry == "v41" or (geometry == "qwen4moe" and role == "coordinator")) and capacity >= 1024:
         return 64
-    return fitq_t2p5_route_block(geometry, capacity, role)
+    return route_block(geometry, capacity, role)
 
 
 def token_major_rotation(geometry: str, capacity: int, role: str) -> bool:
@@ -1238,8 +1201,7 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     FITQ warp-specialized prefill capacities of every coordinator and Spark
     layout (#587): decode capacities stay A16 exact, and the routed int8 path
     runs only when EXL3_PREFILL selects these siblings. Additive; the A16
-    export of the same capacity is unchanged. FITQ SyAv t2/t3 packages (#629) and
-    the Spark Q packages (#830) take them like t4/t6.
+    export of the same capacity is unchanged.
     """
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
@@ -1299,7 +1261,7 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
     """
     a8 = {**options, 'activations': 'a8'}
     if (role == 'coordinator' and (geometry, width) in FITQ_WS_A8_RTX_BROADCAST
-            and tuple(sorted(bits)) in ((4, 6), FITQ_K4_PAIR) and capacity >= 1024):
+            and tuple(bits) == FITQ_K4_PAIR and capacity >= 1024):
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
@@ -1396,10 +1358,7 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     """Package directory for one tier family and codebook; mirrors the daemon's resolver."""
     if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
-    # FITQ t2p5's width key 25 renders as 2p5 (exl3-qwen4moe-k2p53-fitq) and the Q pairs as 23q3 / 23q2
-    # (exl3-qwen4moe-k23q3-fitq), as in Rust.
-    q_tags = {(1032, 1033): '23q3', (1022, 1023): '23q2', **FITQ_NATIVE_TAGS}
-    tag = q_tags.get(tuple(bits)) or ''.join('2p5' if bit == FITQ_T2P5 else str(bit) for bit in bits)
+    tag = FITQ_NATIVE_TAGS.get(tuple(bits)) or ''.join('2p5' if bit == MUL1_K2P5 else str(bit) for bit in bits)
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
     return f'exl3-{geometry}-k{tag}{suffix}'
 
@@ -1945,11 +1904,11 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
     route block (the m2752 export) with dynamic tile claims, which the pinned
     compiler forces for row-address FITQ: adjacent claims keep an expert's
     weights in L2 across both members. Its `a8` twin is
-    `fitq_segment_a8_options`. FITQ SyAv (t2/t3) and t2p5 tiers have no
+    `fitq_segment_a8_options`. FITQ Q tiers have no
     row-addressed (merged-wave) kernel form.
     """
     if (compact
-            or (bits is not None and (fitq_syav('fitq', bits) or fitq_t2p5('fitq', bits) or fitq_q('fitq', bits)))
+            or (bits is not None and fitq_q('fitq', bits))
             or not _sparkinfer_capabilities_module().supports_routed_fitq_segments()):
         return None
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True, row_addresses=True,
@@ -2045,22 +2004,7 @@ def build(args: argparse.Namespace) -> None:
     if codebook == 'fitq':
         caps = _sparkinfer_capabilities_module()
         caps.require_routed_fitq()
-    if fitq_syav(codebook, args.bits):
-        caps = _sparkinfer_capabilities_module()
-        caps.require_routed_fitq_syav()
-        # The SyAv WS A16 and WS A8 kernels serve only the capacities that export warp-specialized
-        # (prefill) variants; a decode-only build runs the cooperative kernel alone (review #2396).
-        if any(warp_specialized(geometry, args.role, width, capacity)
-               for _, width, *_ in profiles for capacity in capacities):
-            caps.require_routed_fitq_syav_prefill()
-    t2p5 = fitq_t2p5(codebook, args.bits)
-    if t2p5:
-        caps = _sparkinfer_capabilities_module()
-        caps.require_routed_fitq_syav()
-        caps.require_routed_fitq_t2p5()
     q = fitq_q(codebook, args.bits)
-    # Shipping the siblings enables them under the default int8 policy. The build passes the
-    # option for the Q3 pair (exl3.cmake); the Q2 pair stays exact until its INT8 quality is measured.
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
@@ -2106,13 +2050,13 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                # FITQ t2p5, coordinator exact Q pairs, and MUL1 K=2.5 outside its warp-specialized cells.
+                # FITQ coordinator exact Q pairs, and MUL1 K=2.5 outside its warp-specialized cells.
                 cooperative_only = cooperative_only_export(codebook, args.bits, args.role, width=width,
                                                            capacity=capacity, compact=compact)
                 block = (cooperative_route_block(geometry, capacity, args.role) if cooperative_only
                          else route_block(geometry, capacity, args.role))
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
-                # t2p5 and coordinator Q run the cooperative kernel only (#631, #796).
+                # coordinator Q run the cooperative kernel only (#631, #796).
                 ws = compact_ws or (not compact and len(args.bits) == 2 and not cooperative_only
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
@@ -2354,7 +2298,7 @@ def main() -> None:
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--fitq-srow-bytes', type=int, choices=(2, 4))
     create.add_argument('--fitq-q-a8', action='store_true',
-                        help='include the INT8 prefill siblings of a FITQ Q pair (the k23q3 build passes it)')
+                        help='include the INT8 prefill siblings of a FITQ Q pair')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

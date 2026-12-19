@@ -647,9 +647,8 @@ def fitq_native_scope(values, env):
     """Read the MC writer's per-tensor storage map, including the scale ABI of the core."""
     snapshot = checkpoint_snapshot(values, default_model='')
     path = snapshot / 'quantize_config.json' if snapshot is not None else None
-    if path is None or not path.is_file():
-        return None
-    storage = json.loads(path.read_text()).get('tensor_storage') or {}
+    metadata = json.loads(path.read_text()) if path is not None and path.is_file() else {}
+    storage = metadata.get('tensor_storage') or {}
     codes, dtypes = set(), set()
     for name, entry in storage.items():
         if not isinstance(entry, dict) or name.startswith(('mtp.', 'model.mtp.')):
@@ -659,8 +658,9 @@ def fitq_native_scope(values, env):
         for tensor, record in (entry.get('stored_tensors') or {}).items():
             if tensor.endswith('.fitq_srow'):
                 dtypes.add(record.get('torch_dtype'))
+    # Index-only published K4 configs predate typed scale metadata.
     if not dtypes:
-        return None
+        dtypes.add('float16')
     if len(dtypes) != 1 or not dtypes <= {'float16', 'float32'}:
         raise ValueError(f'unsupported or mixed FITQ row-scale dtypes in {path}')
     width = '4' if 'float32' in dtypes else '2'
@@ -677,41 +677,16 @@ def fitq_native_scope(values, env):
     for pair, tag in registry.FITQ_NATIVE_TAGS.items():
         if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
             return f':exl3-k{tag}-fitq'
-    return None
-
-
-def qwen4_moe_fitq_q(values):
-    """The FITQ Q value function (3 or 2) a Qwen4 MoE MC checkpoint's routed experts store, from the
-    storage codes in its quantize_config.json (FITQp writes fitq_q3k2 / fitq_q3k3 at K2 / K3, the
-    Q2 codebook fitq_q2k2 / fitq_q2k3), or None (SyAv codes). The width alone cannot tell Q from SyAv,
-    so a local snapshot must hold its storage map."""
-    snapshot = checkpoint_snapshot(values, default_model='')
-    path = snapshot / 'quantize_config.json' if snapshot is not None else None
-    if path is None or not path.is_file():
-        raise ValueError(f'cannot tell the FITQ K2/K3 code of {snapshot or "the checkpoint"}: '
-                         "quantize_config.json is missing; download the checkpoint's metadata")
-    storage = json.loads(path.read_text()).get('tensor_storage') or {}
-    codes = {entry.get('codebook') for name, entry in storage.items()
-             if '.mlp.experts.' in name and not name.startswith('mtp.') and isinstance(entry, dict)}
-    if not any(isinstance(code, str) and code.startswith('fitq_q') for code in codes):
-        return None
-    for value in (3, 2):
-        if codes <= {f'fitq_q{value}k2', f'fitq_q{value}k3'}:
-            return value
-    raise ValueError('Qwen4 MoE MC routed experts must all store one FITQ Q pair (fitq_q3k2 / fitq_q3k3 or '
-                     f'fitq_q2k2 / fitq_q2k3), not {sorted(map(str, codes))}')
+    raise ValueError(f'Expected a supported FITQ 2.0 expert pair in {path}, got {codes}')
 
 
 def qwen4_moe_exl3_package(values, suffix):
-    """The exl3-qwen4moe package of a Qwen4 MoE MC checkpoint: K4 on the two-tier K4/K5
-    MCG or MUL1 package or FITQ t4/t6 (#610); K2 or K3 MCG or MUL1 on the K2/K3 package, FITQ
-    SyAv K2 or K3 on the t2/t3 one (#619), and the FITQ Q codes on their Q pair (#796:
-    k23q3 for FITQp, k23q2 for the Q2 codebook)."""
+    """Select the conventional two-tier package when no native pair was recorded."""
     bits = qwen4_moe_exl3_bits(values)
     if bits == 4:
-        return 'qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
-    if suffix == '-fitq' and (value := qwen4_moe_fitq_q(values)) is not None:
-        return f'qwen4moe:exl3-k23q{value}-fitq'
+        return 'qwen4moe:exl3-k4q4k6-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
+    if suffix == "-fitq":
+        raise ValueError("Expected a supported FITQ 2.0 expert pair")
     return 'qwen4moe:exl3-k23' + suffix
 
 
@@ -943,8 +918,8 @@ def family_scopes(cards, config_reader):
             # routed W8A8 programs) and Spark (widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
             # expert packages. MC EXL3 quants (#610, #614, #726) add their routed
-            # exl3-qwen4moe package: K4 (MCG/MUL1 K4/K5 or FITQ t4/t6) and FITQ
-            # K2/K3 (SyAv t2/t3 or a Q pair, #830) run on the coordinator and, at an even
+            # exl3-qwen4moe package. K4 MCG/MUL1 and native FITQ pairs
+            # run on the coordinator and, at an even
             # Spark world (1, 2 or 4: no compact storage), on the Spark workers. MCG/MUL1 K2
             # stay on the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
@@ -957,8 +932,7 @@ def family_scopes(cards, config_reader):
                 scopes.add(package)
                 if count:
                     if not native and package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
-                                       'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq',
-                                       'qwen4moe:exl3-k23q3-fitq', 'qwen4moe:exl3-k23q2-fitq'):
+                                                     "qwen4moe:exl3-k4q4k6-fitq"):
                         raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
@@ -1009,7 +983,7 @@ def family_scopes(cards, config_reader):
                 if fmt == 'exl3':
                     suffix = exl3_codebook_suffix(family, values)
                     native = fitq_native_scope(values, env) if suffix == '-fitq' else None
-                    tiers = ':exl3-k46' if suffix == '-fitq' else ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
+                    tiers = ':exl3-k4q4k6' if suffix == '-fitq' else ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
                     scopes.add(tag + (native or tiers + suffix))
                 if fam == 'mimo_v2':
                     # MiMo places its audio tower unless the card turns audio off.

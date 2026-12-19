@@ -403,11 +403,11 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 )
 
 
-# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 t6 and q4k6, K8 plain8),
+# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 q4k6, K8 plain8),
 # each exported once the pinned SparkInfer tree decodes it. K8 plain8 rows take the
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
-FITQ_DENSE_CODES = {6: ("fitq_t6", "fitq_q4k6"), 8: ("fitq_plain8",)}
+FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 

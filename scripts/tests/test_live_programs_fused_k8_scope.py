@@ -83,7 +83,7 @@ def _load_sparkinfer_trellis_validators(monkeypatch):
 
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
-        names={"ABI_VERSION", "CTAS_PER_SM", "geometry", "_wide_rotation", "fused_geometry"},
+        names={"ABI_VERSION", "CTAS_PER_SM", "_srow_geometry", "geometry", "_wide_rotation", "fused_geometry"},
         extra_scope=fitq_scope,
     )
     return trellis_scope["geometry"], trellis_scope["fused_geometry"]
@@ -205,7 +205,7 @@ def _validate_trellis_entry(op: str, params: dict, geometry_fn, fused_geometry_f
             output_dtype=params["output_dtype"],
         )
         assert params.get("bits") == 8, f"{label}: fused trellis must be K8, got {params}"
-        assert params.get("codebook") not in ("fitq_t4", "fitq_t6"), f"{label}: illegal FITQ fused codebook {params}"
+        assert params.get("codebook") not in ("fitq_t4", "fitq_q4k6"), f"{label}: illegal FITQ fused codebook {params}"
     elif op == "trellis_linear":
         geometry_fn(
             params["input_features"],
@@ -254,15 +254,15 @@ def _full_live_context(live_programs, dense_families):
     )
 
 
-def test_pinned_sparkinfer_fused_geometry_rejects_fitq_t6(monkeypatch):
-    """Sanity check: real SparkInfer ``fused_geometry`` rejects ``bits=8, codebook='fitq_t6'``."""
+def test_pinned_sparkinfer_fused_geometry_rejects_fitq_q4k6(monkeypatch):
+    """Sanity check: real SparkInfer ``fused_geometry`` rejects ``bits=8, codebook='fitq_q4k6'``."""
     _geometry, fused_geometry = _load_sparkinfer_trellis_validators(monkeypatch)
     with pytest.raises(ValueError, match="fused trellis decode requires K8, mcg/mul1/fitq_plain8, and sharded_side 1/2"):
         fused_geometry(
             4096,
             12288,
             bits=8,
-            codebook="fitq_t6",
+            codebook="fitq_q4k6",
             sharded_side=1,
             max_rows=129,
             input_dtype="bf16",

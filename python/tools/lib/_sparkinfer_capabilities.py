@@ -8,6 +8,7 @@ probe does not invalidate invocation-level export caches for unrelated exporters
 
 from __future__ import annotations
 
+import ast
 from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
@@ -169,46 +170,6 @@ def require_routed_fitq_ws_a8_shared_rotation(source: Path | None = None, revisi
         )
 
 
-def supports_routed_fitq_syav(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree decodes FITQ SyAv t2/t3 routed-expert tiles
-    (#619)."""
-    resolved = _default_source(source)
-    fitq = resolved / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
-    return fitq.is_file() and "def fitq_syav_windows_to_half2x4(" in fitq.read_text(encoding="utf-8")
-
-
-def supports_routed_fitq_syav_prefill(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree also runs FITQ SyAv t2/t3 routed prefill on both
-    the warp-specialized A16 kernel and the fused FITQ WS A8 kernel (#629): the SyAv INT8
-    fragment decode, the WS A16 SyAv K step, the fused WS A8 SyAv K loop, and the fused WS A8
-    schedule itself (`supports_routed_fitq_ws_a8`). A tree missing any of them would build a
-    K2/K3 package without its A8 siblings, so the packager refuses it instead."""
-    resolved = _default_source(source)
-    kernels = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
-    markers = (
-        (resolved / "b12x" / "gemm" / "trellis_linear" / "_fitq.py", "def fitq_syav_windows_to_s8x4x2("),
-        (kernels / "mixed_trellis_ws.py", "def _ws_kloop_step_syav("),
-        (kernels / "fitq_ws_a8.py", "def _ws_kloop_syav_a8("),
-    )
-    return supports_routed_fitq_ws_a8(resolved) and all(
-        path.is_file() and marker in path.read_text(encoding="utf-8") for path, marker in markers)
-
-
-def require_routed_fitq_syav_prefill(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_syav_prefill(source):
-        raise ValueError(
-            "EXL3 routed-expert FITQ SyAv (t2/t3) warp-specialized and A8 prefill requires a newer "
-            f"SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
-def require_routed_fitq_syav(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_syav(source):
-        raise ValueError(
-            f"EXL3 routed-expert FITQ SyAv (t2/t3) requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
 def supports_routed_fitq_segments(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree compiles row-address (merged-wave) FITQ WS
     programs: A16 and the fused A8 in every FC1 rotation mode (#657 winner, #659)."""
@@ -224,26 +185,8 @@ def require_routed_fitq_segments(source: Path | None = None, revision: str | Non
         )
 
 
-def supports_routed_fitq_t2p5(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree registers the FITQ t2p5 code (#631: width key 25,
-    40-int16 SyAv tiles) for the cooperative routed-expert kernel."""
-    resolved = _default_source(source)
-    fitq = resolved / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
-    return fitq.is_file() and any(line.strip() == 'FITQ_T2P5 = "fitq_t2p5"'
-                                  for line in fitq.read_text(encoding="utf-8").splitlines())
-
-
-def require_routed_fitq_t2p5(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_t2p5(source):
-        raise ValueError(
-            "EXL3 routed-expert FITQ t2p5 (2.5 bpw SyAv, tiers 25/3) requires a newer SparkInfer pin "
-            f"(current revision {_default_revision(revision)} has no FITQ_T2P5 code)"
-        )
-
-
 def supports_routed_fitq_q(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree decodes the FITQ Q codes (q2k2 / q2k3 / q3k2 / q3k3, width keys
-    1000 + 10v + K) on the cooperative mixed Trellis kernel."""
+    """True when SparkInfer registers routed FITQ Q codes."""
     resolved = _default_source(source)
     codebooks = resolved / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
     return codebooks.is_file() and any(line.startswith("FITQ_Q_WIDTHS = ")
@@ -253,33 +196,31 @@ def supports_routed_fitq_q(source: Path | None = None) -> bool:
 def require_routed_fitq_q(source: Path | None = None, revision: str | None = None) -> None:
     if not supports_routed_fitq_q(source):
         raise ValueError(
-            "EXL3 routed-expert FITQ Q codes (tiers 1032/1033 or 1022/1023) require a newer SparkInfer pin "
+            "EXL3 routed-expert FITQ Q codes require a newer SparkInfer pin "
             f"(current revision {_default_revision(revision)} has no FITQ_Q_WIDTHS)"
         )
 
 
 def require_routed_fitq_q_a8(source: Path | None = None, revision: str | None = None) -> None:
-    """A cooperative Q decoder and an unrelated SyAv A8 kernel do not imply Q A8 support."""
+    """Both platforms require native-pair support in the general WS A8 kernel."""
     resolved = _default_source(source)
-    kernels = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
-    markers = (
-        (kernels / "mixed_trellis.py", "FitqMixedTrellisSM120SyAvWSA8Kernel"),
-        (kernels / "fitq_ws_a8_syav_sm120.py", "fitq_q_to_s8x4x2("),
-        (kernels / "fitq_sm120_a8_coop.py", "fitq_q_to_s8x4x2("),
-    )
     if not (supports_routed_fitq_q(resolved) and supports_routed_fitq_ws_a8(resolved)
-            and all(path.is_file() and marker in path.read_text(encoding="utf-8") for path, marker in markers)):
+            and supports_routed_fitq_q_spark_a8(resolved)):
         raise ValueError(
             f"FITQ Q WS A8 requires a SparkInfer pin with SM120 Q kernels (current revision {_default_revision(revision)})"
         )
 
 
 def supports_routed_fitq_q_spark_a8(source: Path | None = None) -> bool:
-    """True when the general FITQ WS A8 kernel, the one the Spark exports use (SM121, one shared INT8 input
-    row), picks each tier's decode by its code (#830). Before it, Q tiers had INT8 prefill on SM120 only."""
+    """Check the native pair selector without importing CUDA dependencies."""
     resolved = _default_source(source)
     kernel = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "fitq_ws_a8.py"
-    return kernel.is_file() and "\ndef fitq_ws_a8_code(" in kernel.read_text(encoding="utf-8")
+    if not kernel.is_file():
+        return False
+    for node in ast.parse(kernel.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "fitq_ws_a8_fused_eligibility":
+            return any(arg.arg == "native_pair" for arg in (*node.args.args, *node.args.kwonlyargs))
+    return False
 
 
 def require_routed_fitq_q_spark_a8(source: Path | None = None, revision: str | None = None) -> None:

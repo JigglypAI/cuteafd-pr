@@ -346,24 +346,24 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness(architecture))
-                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq'])
+                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k4q4k6-fitq'])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 rules = (build / 'build.ninja').read_text()
                 command = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
                 self.assertIn('--geometry glmf', command)
-                self.assertIn('--bits 4 6 --codebook fitq', command)
+                self.assertIn('--bits 4 1046 --codebook fitq', command)
                 self.assertIn('--require-layout ' + ','.join(layouts), command)
                 self.assertNotIn('--compact-companions', command)
-                self.assertIn('exl3-glmf-k46-fitq/manifest.json', rules)
-                stamp = (build / 'exl3_glmf_k46_fitq_config.stamp').read_text()
-                self.assertTrue(stamp.endswith('|codebook=fitq\n'))
+                self.assertIn('exl3-glmf-k4q4k6-fitq/manifest.json', rules)
+                stamp = (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text()
+                self.assertTrue(stamp.endswith('|codebook=fitq|srow=4\n'))
         # Explicit Spark counts: even worlds build exactly those layouts; an uneven world fails.
         for counts, layouts in (('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)]),
                                 ('glmf=2;glmf=8', [f'tp{world}-rank{rank}' for world in (2, 8) for rank in range(world)])):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness('121'))
-                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq',
+                result = self.cmake(root, build, ['-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k4q4k6-fitq',
                                                   f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('--require-layout ' + ','.join(layouts), (build / 'build.ninja').read_text())
@@ -371,14 +371,14 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 (Path(temporary) / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(Path(temporary), Path(temporary) / 'build', [
-                    '-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k46-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
+                    '-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k4q4k6-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertNotEqual(result.returncode, 0, counts)
                 self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
     def test_fitq_counts_leave_the_other_packages_of_a_release_alone(self):
         # A release names every world of a family. Its compact-storage packages take them all, and
         # its FITQ package only its own entries.
-        families = 'glmf:exl3-k34;glmf:exl3-k46-fitq'
+        families = 'glmf:exl3-k34;glmf:exl3-k4q4k6-fitq'
         shared = 'glmf=3;glmf=6;glmf:exl3=2;glmf:exl3=7;qwen4moe:fitq=1'
 
         def commands(families, counts):
@@ -406,14 +406,10 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
 
     def test_qwen4moe_coordinator_configures_mcg_mul1_and_fitq_packages(self):
         # Qwen4-35B-A3B MC (1 RTX whole layer, 2 RTX TP2): four H128 blocks split evenly.
-        # K4 (#610), K2/K3 (#619: MCG/MUL1 K2, FITQ SyAv t2/t3) and FITQ t2p5/t3 (#631: tag
-        # 2p53, width keys 25 and 3 in that order) packages.
-        entries = {'qwen4moe:exl3-k45': ('4 5', ''), 'qwen4moe:exl3-k45-mul1': ('4 5', '-mul1'),
-                   'qwen4moe:exl3-k46-fitq': ('4 6', '-fitq'), 'qwen4moe:exl3-k23': ('2 3', ''),
-                   'qwen4moe:exl3-k23-mul1': ('2 3', '-mul1'), 'qwen4moe:exl3-k23-fitq': ('2 3', '-fitq'),
-                   'qwen4moe:exl3-k2p53-fitq': ('25 3', '-fitq'),
-                   # #796: the FITQ Q pairs, width keys 1000 + 10v + K in K order.
-                   'qwen4moe:exl3-k23q3-fitq': ('1032 1033', '-fitq'), 'qwen4moe:exl3-k23q2-fitq': ('1022 1023', '-fitq')}
+        entries = {"qwen4moe:exl3-k45": ("4 5", ""), "qwen4moe:exl3-k45-mul1": ("4 5", "-mul1"),
+                   "qwen4moe:exl3-k23": ("2 3", ""), "qwen4moe:exl3-k23-mul1": ("2 3", "-mul1")}
+        entries.update({f"qwen4moe:exl3-k{tag}-fitq": (" ".join(map(str, bits)), "-fitq")
+                        for bits, tag in package.FITQ_NATIVE_TAGS.items()})
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
@@ -429,28 +425,19 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn(f'--bits {bits}', command)
                 self.assertIn('--require-layout rtx-tp1,rtx-tp2', command)
                 self.assertEqual('--codebook' in command, bool(suffix))
-                # Only the Q3 pair ships the Q codes' INT8 prefill (#830).
-                self.assertEqual('--fitq-q-a8' in command, tag == '23q3', entry)
+                self.assertNotIn("--fitq-q-a8", command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
         for invalid in ('qwen4moe:exl3-k45-fitq', 'qwen4moe:exl3-k34-fitq', 'glmf:exl3-k23-fitq'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
                 self.assertIn('FITQ routed experts ship', ' '.join(result.stderr.split()))
-        # The 2p53 tag is the FITQ t2p5/t3 or V4.1 MUL1 K=2.5/3 package's alone; other spellings are rejected.
         for invalid in ('qwen4moe:exl3-k2p53', 'qwen4moe:exl3-k2p53-mul1', 'glmf:exl3-k2p53-fitq',
                         'v41_dspark:exl3-k2p53-mul1'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
-                self.assertIn('ship as qwen4moe:exl3-k2p53-fitq or v41:exl3-k2p53-mul1 only',
-                              ' '.join(result.stderr.split()))
-        # The 23q tags are the FITQ Q packages' alone.
-        for invalid in ('qwen4moe:exl3-k23q3', 'qwen4moe:exl3-k23q2-mul1', 'glmf:exl3-k23q3-fitq'):
-            with self.subTest(invalid=invalid):
-                result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
-                self.assertNotEqual(result.returncode, 0, invalid)
-                self.assertIn('ship as qwen4moe:exl3-k23q3-fitq or qwen4moe:exl3-k23q2-fitq only',
+                self.assertIn('ship as v41:exl3-k2p53-mul1 only',
                               ' '.join(result.stderr.split()))
         for invalid in ('qwen4moe:exl3-k32p5-fitq', 'qwen4moe:exl3-k25-fitq', 'qwen4moe:exl3-k2.53-fitq',
                         'qwen4moe:exl3-k23q4-fitq', 'qwen4moe:exl3-k32q3-fitq'):

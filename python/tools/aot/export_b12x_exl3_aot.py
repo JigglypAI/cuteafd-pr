@@ -21,10 +21,6 @@ import re
 import _pinned_sparkinfer
 from _fitq_aot import FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow
 
-# FITQ t2p5 (#631): width key 25 (its code id, 10 x 2.5 bits per weight), decoded beside t3
-# in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
-FITQ_T2P5 = 25
-FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
 # in the tier order [25, 3]: the cooperative A16 kernel, and over ordinary weights the warp-specialized prefill
 # kernel in A16 and A8 (#898). No wire or row-address form.
@@ -536,19 +532,12 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if (warp_specialized and (capacity <= 128 or compact_weights)) or row_addresses or wire_input:
             raise ValueError("MUL1 K=2.5 routed experts have no wire-input or row-address form, and warp-specialized "
                              "prefill above 128 rows over ordinary weights only")
-    # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
-    # tiers (#619), or the SyAv t2p5 (width key 25) and t3 tiers in that order (#631),
-    # whose per-output fitq_srow tables bind to the tiers' global-scale slots, over
-    # resident per-expert weights (no compact, wire-input or row-address form). SyAv
-    # warp-specialized and A8 prefill need #629; t2p5 runs the cooperative kernel only.
-    t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
     fitq_q = codebook == "fitq" and tuple(bits) in FITQ_Q_BITS
     fitq_k4 = codebook == "fitq" and tuple(bits) == FITQ_K4_PAIR
     if codebook == "fitq":
         caps.require_routed_fitq()
-        if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q and not fitq_k4) or compact_weights or wire_input:
-            raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or registered Q "
-                             "tiers over resident BF16-input weights (no compact or wire-input form)")
+        if not (fitq_q or fitq_k4) or compact_weights or wire_input:
+            raise ValueError("FITQ routed experts require native marker pairs over resident BF16-input weights")
         if fitq_q:
             caps.require_routed_fitq_q()
             if row_addresses:
@@ -566,18 +555,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                 if (capacity <= 128 or output_dtype != "fp32" or route_block != 64
                         or activation != "silu" or swiglu_limit is not None):
                     raise ValueError("FITQ Q WS A8 requires FP32 SiLU coordinator prefill with route block 64")
-        if sorted(bits) == [2, 3]:
-            if row_addresses:
-                raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")
-            caps.require_routed_fitq_syav()
-            if warp_specialized:
-                caps.require_routed_fitq_syav_prefill()
-        if t2p5:
-            caps.require_routed_fitq_syav()
-            caps.require_routed_fitq_t2p5()
-            if warp_specialized or activations != "a16" or row_addresses:
-                raise ValueError("FITQ t2p5 routed experts export the cooperative A16 kernel only "
-                                 "(no warp-specialized, A8 or row-address form)")
         # Merged waves (#659): the worker decodes each member's FP8 K32 rows to BF16
         # with its singleton decoder, so the row-address program reads BF16 rows.
         if row_addresses:
@@ -591,7 +568,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                          'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q or fitq_k4 or mul1_k2p5)
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (fitq_q or fitq_k4 or mul1_k2p5)
                                                          and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
@@ -765,7 +742,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("FITQ compiler did not bind the requested fitq_srow_bytes")
     if fitq_k4 and getattr(launch, "tier_keys", None) != FITQ_K4_PAIR:
         raise ValueError("FITQ compiler did not bind the t4/q4k6 tiers")
-    if fitq_q and (activations == "a8" or fitq_srow_bytes is not None):
+    if fitq_q:
         expected = tuple(FITQ_Q_CODES[key] for key in bits)
         if getattr(launch, "fitq_q_codes", None) != expected:
             raise ValueError(f"FITQ Q compiler did not bind {expected}")
@@ -777,7 +754,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output
     # only when arrive-finalize is active (af_workspace_words > 0), where the
     # pinned top-k sum program is an empty host stub. When large M runs wide512
-    # FC2 instead (SyAv K2/K3, af_workspace_words == 0), the separate top-k sum
+    # FC2 instead (af_workspace_words == 0), the separate top-k sum
     # kernel finalizes the output while the core keeps its ABI tail pointers unused.
     fused_sum = (
         bool(getattr(launch, "fitq_ws_a16_fused_out", False))
