@@ -1380,45 +1380,35 @@ pub fn map_vision_peers_to_spark_ranks(
     Ok(ranks)
 }
 
-/// Exact per-rank Spark I/O ring bytes for V4.1 (`decode_lanes` decode links at
-/// `decode_rows.min(prefill_rows)` + 1 prefill link at `prefill_rows`), shared between offline
-/// `cuteafd plan` and daemon startup admission.
-pub fn v41_spark_io_bytes(
-    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-    prefill_rows: u32,
-    decode_lanes: u8,
-    decode_rows: u32,
-    rings: cuteafd_core::SparkRings,
-) -> anyhow::Result<u64> {
-    use anyhow::Context;
-    let geometry = catalog.routed_experts().geometry()?;
-    let ingress = if catalog.nvfp4().is_some() {
-        cuteafd_core::SparkIngress::Bf16
-    } else {
-        cuteafd_core::SparkIngress::Fp8K32
-    };
-    let decode_link = cuteafd_core::SparkEndpoint {
-        ring_depth: None,
-        capacity: decode_rows.min(prefill_rows),
-        ingress,
-        partial_reply_bytes: None,
-    };
-    let prefill_link = cuteafd_core::SparkEndpoint {
-        ring_depth: None,
-        capacity: prefill_rows,
-        ingress,
-        partial_reply_bytes: None,
-    };
-    let decode_bytes = decode_link
-        .ring_bytes(geometry, rings)
-        .context("V4.1 Spark decode endpoint ring bytes")? as u64;
-    let prefill_bytes = prefill_link
-        .ring_bytes(geometry, rings)
-        .context("V4.1 Spark prefill endpoint ring bytes")? as u64;
-    decode_bytes
-        .checked_mul(u64::from(decode_lanes))
-        .and_then(|n| n.checked_add(prefill_bytes))
-        .context("V4.1 Spark I/O ring bytes overflow")
+/// The admitted ingress and decode links used by the host, Spark worker and RemoteArena.
+#[derive(Clone, Copy, Debug)]
+pub struct V41SparkLinks {
+    /// Tower or RemoteArena-only peers have no routed expert endpoints.
+    pub active: bool,
+    pub decode_lanes: u8,
+    pub decode_rows: u32,
+    pub bf16: bool,
+}
+
+impl V41SparkLinks {
+    pub fn endpoints(self, prefill_rows: u32) -> Vec<cuteafd_core::SparkEndpoint> {
+        use cuteafd_core::{SparkEndpoint, SparkIngress};
+        let prefill = SparkEndpoint { ring_depth: None, capacity: prefill_rows, partial_reply_bytes: None,
+            ingress: if self.bf16 { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 } };
+        let mut links = vec![SparkEndpoint { capacity: self.decode_rows.min(prefill_rows), ..prefill };
+            usize::from(self.decode_lanes)];
+        links.push(prefill);
+        links
+    }
+
+    pub fn ring_bytes(self, prefill_rows: u32, rings: cuteafd_core::SparkRings) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        self.endpoints(prefill_rows).into_iter().try_fold(0u64, |total, link| {
+            let bytes = link.ring_bytes(cuteafd_core::ExpertGeometry::DEEPSEEK_V41, rings)
+                .context("V4.1 Spark endpoint ring bytes")?;
+            total.checked_add(bytes as u64).context("V4.1 Spark I/O ring bytes overflow")
+        })
+    }
 }
 
 /// Computes per-rank leftover Spark RAM available for RemoteArena admission
@@ -1546,35 +1536,9 @@ impl HostFacts {
             .admit_tables(table_bytes))
     }
 
-    pub fn prepare(config: &serde_json::Value, headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
-        prefill: PrefillShape, decode_lanes: u8, gpus: usize, sparks: usize, context: u64, concurrency: u64,
-        draft: bool, prefix: Option<u64>, prefix_enabled: bool, chunk: u64,
-        host: (u64, u64), preload_cap: u64, preload_budget: Option<u64>) -> anyhow::Result<Self> {
-        Self::prepare_with_engram_placement(
-            config,
-            headers,
-            prefill,
-            decode_lanes,
-            gpus,
-            sparks,
-            context,
-            concurrency,
-            draft,
-            prefix,
-            prefix_enabled,
-            chunk,
-            host,
-            preload_cap,
-            preload_budget,
-            cuteafd_core::remote_arena::EngramPlacementMode::Auto,
-            false,
-            None,
-            None,
-        )
-    }
-
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_with_engram_placement(config: &serde_json::Value, headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+    fn prepare_with_engram_placement(config: &serde_json::Value, headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
         prefill: PrefillShape, decode_lanes: u8, gpus: usize, sparks: usize, context: u64, concurrency: u64,
         draft: bool, prefix: Option<u64>, prefix_enabled: bool, chunk: u64,
         host: (u64, u64), preload_cap: u64, preload_budget: Option<u64>,
@@ -1586,7 +1550,7 @@ impl HostFacts {
             config,
             headers,
             prefill,
-            decode_lanes,
+            V41SparkLinks { active: true, decode_lanes, decode_rows: cuteafd_core::V41_VERIFY_ROWS as u32, bf16: false },
             gpus,
             cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
             sparks,
@@ -1683,6 +1647,7 @@ impl HostFacts {
 
     #[allow(clippy::too_many_arguments)]
     fn finalize(
+        links: V41SparkLinks,
         shape: cuteafd_loader_placement::EngramStagingShape,
         row_bytes: usize,
         mapped: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
@@ -1707,6 +1672,7 @@ impl HostFacts {
             host_cache_decision.resolved == ResolvedHostCachePlacement::Spark;
         let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
         let (mut owners, estimates) = build_v41_non_prefix_host_owners(
+            links,
             &shape,
             row_bytes,
             &mapped,
@@ -1761,7 +1727,7 @@ impl HostFacts {
         config: &serde_json::Value,
         headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
         prefill: PrefillShape,
-        decode_lanes: u8,
+        links: V41SparkLinks,
         gpus: usize,
         sparks: usize,
         context: u64,
@@ -1781,10 +1747,11 @@ impl HostFacts {
             HostCachePlacementMode, ResolvedEngramPlacement, ResolvedHostCachePlacement,
         };
         let (shape, row_bytes, mapped, resolved_prefix_bytes, vocab) = Self::prepare_inputs(
-            config, headers, prefill, decode_lanes, gpus, context, concurrency, draft, prefix,
+            config, headers, prefill, links.decode_lanes, gpus, context, concurrency, draft, prefix,
             prefix_enabled, chunk, host, preload_cap, preload_budget,
         )?;
         let (owners, estimates) = build_v41_non_prefix_host_owners(
+            links,
             &shape, row_bytes, &mapped, false, prefill, sparks, vocab,
         )?;
         let host_budget = compute_v41_host_budget_fit(
@@ -1799,6 +1766,7 @@ impl HostFacts {
             };
         let prefix_bytes = if include_local_prefix { resolved_prefix_bytes } else { 0 };
         Self::finalize(
+            links,
             shape, row_bytes, mapped, prefill, sparks, vocab, chunk, host, extra_host_bytes,
             resolved_prefix_bytes, prefix_bytes, HostCachePlacementMode::Local,
             HostCachePlacementDecision {
@@ -1838,7 +1806,7 @@ impl HostFacts {
         config: &serde_json::Value,
         headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
         prefill: PrefillShape,
-        decode_lanes: u8,
+        links: V41SparkLinks,
         gpus: usize,
         min_rtx_bytes: u64,
         sparks: usize,
@@ -1862,7 +1830,7 @@ impl HostFacts {
             config,
             headers,
             prefill,
-            decode_lanes,
+            links,
             gpus,
             min_rtx_bytes,
             sparks,
@@ -1898,7 +1866,7 @@ impl HostFacts {
         config: &serde_json::Value,
         headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
         prefill: PrefillShape,
-        decode_lanes: u8,
+        links: V41SparkLinks,
         gpus: usize,
         min_rtx_bytes: u64,
         sparks: usize,
@@ -1946,7 +1914,7 @@ impl HostFacts {
             config,
             headers,
             prefill,
-            decode_lanes,
+            links.decode_lanes,
             gpus,
             context,
             concurrency,
@@ -2078,6 +2046,7 @@ impl HostFacts {
                         engram_only_decision.resolved == ResolvedEngramPlacement::Spark;
                     let (non_prefix_owners, non_prefix_estimates) =
                         build_v41_non_prefix_host_owners(
+                            links,
                             &shape,
                             row_bytes,
                             &mapped,
@@ -2267,6 +2236,7 @@ impl HostFacts {
             mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
         }
         Self::finalize(
+            links,
             shape,
             row_bytes,
             mapped,
@@ -2324,6 +2294,7 @@ fn compute_v41_host_budget_fit(
 /// `HOST_CACHE_PLACEMENT=auto` host-RAM fit evaluation and the emitted `HostFacts` ledger share
 /// identical byte accounting.
 fn build_v41_non_prefix_host_owners(
+    links: V41SparkLinks,
     shape: &cuteafd_loader_placement::EngramStagingShape,
     row_bytes: usize,
     mapped: &cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
@@ -2416,25 +2387,14 @@ fn build_v41_non_prefix_host_owners(
         });
     };
     let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
-    if sparks > 0 {
-        let rings = cuteafd_core::SparkRings {
-            max_frame_bytes: 64 << 20,
-            depth: 8,
-            slot_bytes: 8 << 20,
-            alignment: 4096,
-        };
-        let mut ring_bytes = 0;
-        for capacity in [prefill.rows.min(256), prefill.rows.min(256), prefill.rows] {
-            let endpoint = cuteafd_core::SparkEndpoint {
-                ring_depth: None,
-                capacity: capacity as u32,
-                ingress: cuteafd_core::SparkIngress::Fp8K32,
-                partial_reply_bytes: None,
-            };
-            ring_bytes += endpoint
-                .ring_bytes(geometry, rings)
-                .context("host transport overflow")? as u64
-                * sparks as u64;
+    if sparks > 0 && links.active {
+        let rings = cuteafd_loader_placement::serving_capacity::configured_spark_rings()?;
+        let mut ring_bytes = 0u64;
+        for endpoint in links.endpoints(u32::try_from(prefill.rows)?) {
+            let per_rank = endpoint.ring_bytes(geometry, rings).context("host transport overflow")? as u64;
+            ring_bytes = per_rank.checked_mul(sparks as u64)
+                .and_then(|bytes| ring_bytes.checked_add(bytes))
+                .context("host transport overflow")?;
         }
         add("transport/rdma-rings", ring_bytes, true, Category::Transport);
         let request = geometry
@@ -3886,6 +3846,7 @@ mod runtime_base_tests {
 
 #[cfg(test)]
 mod measured_adoption_tests {
+    const SINGLE_DECODE: V41SparkLinks = V41SparkLinks { active: true, decode_lanes: 1, decode_rows: 64, bf16: false };
     use super::*;
     use cuteafd_loader_placement::{placement::planner::DriverPageTable, placement::planner::DriverPageTableModel, placement::planner::PhaseOrder};
 
@@ -4752,7 +4713,7 @@ mod measured_adoption_tests {
                     &config,
                     &header_refs,
                     prefill,
-                    1,
+                    SINGLE_DECODE,
                     1,
                     cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
                     4,
@@ -4807,7 +4768,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
             4,
@@ -4848,7 +4809,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
             4,
@@ -4881,7 +4842,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
             4,
@@ -4916,7 +4877,7 @@ mod measured_adoption_tests {
                 &config,
                 &header_refs,
                 prefill,
-                1,
+                SINGLE_DECODE,
                 1,
                 cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
                 0,
@@ -5364,7 +5325,7 @@ mod measured_adoption_tests {
         // 1. Explicit ENGRAM_PLACEMENT=spark with any nonzero MAPPED_SCALE_PRELOAD_GIB refuses with typed error.
         for cap in [1u64, 6u64 << 30, 189u64 << 30] {
             let err = HostFacts::prepare_with_spark_plan(
-                &config, &non_strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+                &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
                 256 << 20, host_512g, cap, None, HostCachePlacementMode::Auto,
                 EngramPlacementMode::Spark, false, Some(&leftovers), Some(&commit), None,
             )
@@ -5378,14 +5339,14 @@ mod measured_adoption_tests {
 
         // 2. Local non-strided checkpoint honors scale-only (6 GiB) and full-table (200 GiB) preload.
         let local_scales = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert!(local_scales.mapped.preloaded_bytes > 0);
         assert!(!local_scales.mapped.tables_preloaded());
         let local_full = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -5393,14 +5354,14 @@ mod measured_adoption_tests {
 
         // 3. Local strided checkpoint (#16840 contract): scale-only cap stays 0; >= 189 GiB preloads full tables.
         let strided_scales = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert_eq!(strided_scales.mapped.preloaded_bytes, 0);
         assert!(!strided_scales.mapped.tables_preloaded());
         let strided_full = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -5410,7 +5371,7 @@ mod measured_adoption_tests {
         // 4. ENGRAM_PLACEMENT=auto selecting Spark offload (when tables are un-preloaded) logs suppression
         //    to preloaded_bytes = 0 instead of refusing, while full-table preload stays Local.
         let auto_spark = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -5423,7 +5384,7 @@ mod measured_adoption_tests {
         );
 
         let auto_preloaded = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -5669,7 +5630,7 @@ mod measured_adoption_tests {
                     cfg,
                     hdrs,
                     prefill,
-                    1,
+                    SINGLE_DECODE,
                     gpus,
                     min_rtx_bytes,
                     sparks,
@@ -5923,13 +5884,21 @@ mod measured_adoption_tests {
         .total_bytes();
         let spacious_6_leftovers = [70u64 << 30; 6];
 
+        let links = V41SparkLinks { decode_lanes: 2, ..SINGLE_DECODE };
+        let per_rank = links.ring_bytes(prefill.rows as u32, cuteafd_loader_placement::serving_capacity::configured_spark_rings()?)?;
+        let check_rings = |facts: &HostFacts| {
+            let bytes = facts.owners.iter().filter(|o| o.group == "transport/rdma-rings")
+                .map(|o| o.bytes).collect::<Vec<_>>();
+            assert_eq!(bytes, [6 * per_rank]);
+        };
+
         // 1. Coordinator host budget fits -> stays Local, zero Spark KV deduction, preflight NOT called.
         let preflight_calls = AtomicUsize::new(0);
-        let local_fit = HostFacts::prepare_with_spark_plan_and_preflight(
+        let prepare = |links| HostFacts::prepare_with_spark_plan_and_preflight(
             &config,
             &header_refs,
             prefill,
-            2,
+            links,
             2,
             pro_bytes,
             6,
@@ -5953,9 +5922,20 @@ mod measured_adoption_tests {
                 preflight_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
-        )?;
+        );
+        let idle = prepare(V41SparkLinks { active: false, ..links })?;
+        // Fully onboard experts leave Remote Engram's landing MRs in place.
+        // The spot-check buffer is released before the per-lane scratch is registered.
+        assert!(idle.spark_engram_active);
+        for group in [cuteafd_core::remote_arena::OWNER_V41_ENGRAM_ROW_CACHE,
+            cuteafd_core::remote_arena::OWNER_V41_ENGRAM_UNCACHED_SCRATCH] {
+            assert!(idle.owners.iter().any(|o| o.group == group && o.location == Location::PINNED && o.bytes > 0));
+        }
+        assert!(idle.owners.iter().all(|o| !matches!(o.group.as_str(), "transport/rdma-rings" | "transport/egress" | "spark-intake")));
+        let local_fit = prepare(links)?;
         assert_eq!(preflight_calls.load(Ordering::Relaxed), 0, "local fit must skip Spark KV preflight");
         assert_eq!(local_fit.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+        check_rings(&local_fit);
         assert!(!local_fit.spark_host_cache_active);
         assert!(local_fit.prefix_bytes > 0);
         assert!(local_fit.host_cache_unqualified_warning.is_none());
@@ -5985,7 +5965,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            2,
+            links,
             2,
             pro_bytes,
             6,
@@ -6026,7 +6006,7 @@ mod measured_adoption_tests {
                 &config,
                 &header_refs,
                 prefill,
-                2,
+                links,
                 2,
                 pro_bytes,
                 6,
@@ -6068,7 +6048,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             pro_bytes,
             4,
@@ -6103,7 +6083,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            2,
+            links,
             2,
             pro_bytes,
             6,
@@ -6148,7 +6128,7 @@ mod measured_adoption_tests {
                     &config,
                     &header_refs,
                     prefill,
-                    2,
+                    links,
                     2,
                     6,
                     1_048_576,
@@ -6163,12 +6143,13 @@ mod measured_adoption_tests {
                     0,
                     HostCachePlacementMode::Auto,
                 )?;
+                check_rings(&_probe);
                 assert_eq!(_probe.prefix_bytes, 0, "overflow probe must omit local prefix");
                 HostFacts::prepare_with_spark_plan_and_preflight(
                     &config,
                     &header_refs,
                     prefill,
-                    2,
+                    links,
                     2,
                     pro_bytes,
                     6,
@@ -6244,6 +6225,7 @@ mod measured_adoption_tests {
         assert_eq!(promoted.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
         assert!(promoted.spark_host_cache_active);
         assert_eq!(promoted.prefix_bytes, 0, "auto -> Spark must not double-charge coordinator host RAM");
+        check_rings(&promoted);
         assert!(promoted.owners.iter().all(|o| o.group != "host prefix cache"));
         assert_eq!(promoted.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         let plan = promoted.spark_remote_arena_plan.as_ref().unwrap();
@@ -6300,7 +6282,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             pro_bytes,
             4,
@@ -6336,7 +6318,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             pro_bytes,
             4,
@@ -6385,7 +6367,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            1,
+            SINGLE_DECODE,
             1,
             pro_bytes,
             4,
@@ -6421,7 +6403,7 @@ mod measured_adoption_tests {
             &config,
             &header_refs,
             prefill,
-            2,
+            links,
             2,
             pro_bytes,
             6,

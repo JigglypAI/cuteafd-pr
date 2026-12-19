@@ -192,11 +192,20 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     pool.validate_explicit()?;
     let context = shape.context_tokens;
+    let onboard = if spark_ranks == 0 { Onboard::Layers(40) }
+        else { options.resolve_onboard(40).unwrap_or(Onboard::Auto) };
+    let active = !matches!(onboard, Onboard::Layers(40));
     let mut working = SparkWorkingSet { rtx_layers: Vec::new(),
-        spark_layers: if spark_ranks > 0 { (0..40).collect() } else { Vec::new() },
+        spark_layers: if active { (0..40).collect() } else { Vec::new() },
         spark_ranks, prefill_lanes: slots as u64 };
+    let links = admission::V41SparkLinks { active, decode_lanes: lanes, decode_rows: options.decode_rows, bf16: catalog.nvfp4().is_some() };
+    let endpoints = match links.endpoints(u32::try_from(rows)?).as_slice() {
+        [d, p] => SparkLinks::Split([*d, *p]),
+        [d, e, p] => SparkLinks::DualDecode([*d, *e, *p]),
+        _ => anyhow::bail!("invalid V4.1 decode lane count {lanes}"),
+    };
     let mut sparks = spark_devices(report, model, input, options, SPARK, &working,
-        cuteafd_loader_plan::plan::layout::v41_spark_endpoints(options.decode_lanes), &mut waste, &mut notes);
+        endpoints, &mut waste, &mut notes);
     // Ready-resident owners and the two typed per-GPU reserves. The pool bytes
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
@@ -223,8 +232,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
     }
-    let onboard = if spark_ranks == 0 { Onboard::Layers(40) }
-        else { options.resolve_onboard(40).unwrap_or(Onboard::Auto) };
     let onboard_minimum = usize::from(ranks == 2 && !matches!(onboard, Onboard::Layers(0)));
     // Encoders are enumerated against the pre-solve hardware; the shared solve
     // keeps the first candidate whose whole placement fits every phase.
@@ -388,7 +395,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         &checkpoint.config,
         &header_refs,
         prefill_shape,
-        lanes,
+        links,
         ranks,
         spark_ranks,
         context,
@@ -422,19 +429,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         let spark_io_bytes = if spark_layers.is_empty() {
             0
         } else {
-            let rings = cuteafd_core::SparkRings {
-                max_frame_bytes: 64 << 20,
-                depth: 8,
-                slot_bytes: 8 << 20,
-                alignment: 4096,
-            };
-            admission::v41_spark_io_bytes(
-                catalog,
-                u32::try_from(rows)?,
-                lanes,
-                options.decode_rows,
-                rings,
-            )?
+            let rings = cuteafd_loader_placement::serving_capacity::configured_spark_rings()?;
+            links.ring_bytes(u32::try_from(rows)?, rings)?
         };
         let mut spark_vision_per_rank = vec![0u64; spark_ranks];
         let vision_spark_ranks = encoder.spark_ranks();
@@ -464,12 +460,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         media_cache_bytes
     };
     let final_extra_host_bytes = base_extra_host_bytes.saturating_add(active_media_cache_bytes);
-    let prepare_final_host = |leftovers: &[u64]| -> Result<admission::HostFacts> {
+    let prepare_final_host = |leftovers: &[u64], onboard_layers: usize| -> Result<admission::HostFacts> {
         admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &checkpoint.config,
             &header_refs,
             prefill_shape,
-            lanes,
+            admission::V41SparkLinks { active: onboard_layers < 40, ..links },
             ranks,
             min_rtx_bytes,
             spark_ranks,
@@ -494,13 +490,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     };
     let mut solved_onboard = probe_admitted.placement.onboard_layers;
     let mut spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-    let mut host_facts = prepare_final_host(&spark_leftovers)?;
+    let mut host_facts = prepare_final_host(&spark_leftovers, solved_onboard)?;
     let admitted = if spark_ranks > 0 {
         let mut refined = solve_v41(&host_facts, vec![encoder.clone()])?;
         if refined.placement.onboard_layers != solved_onboard {
             solved_onboard = refined.placement.onboard_layers;
             spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-            host_facts = prepare_final_host(&spark_leftovers)?;
+            host_facts = prepare_final_host(&spark_leftovers, solved_onboard)?;
             refined = solve_v41(&host_facts, vec![encoder.clone()])?;
             ensure!(
                 refined.placement.onboard_layers == solved_onboard,
@@ -591,7 +587,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     update_sparks(catalog, &working, &mut sparks)?;
     charge_spark_devices(report, model, input, options, SPARK, &working,
-        cuteafd_loader_plan::plan::layout::v41_spark_endpoints(options.decode_lanes), &mut sparks, &mut notes,
+        endpoints, &mut sparks, &mut notes,
         |d| format!("Spark rank {} I/O admission", d.index));
     for spark in &mut sparks {
         for item in &mut spark.items {

@@ -6,9 +6,15 @@ use cuteafd_loader_deepseek::placement::families;
 
 fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
-    use cuteafd_core::{SparkEndpoint, SparkIngress};
+    spark_model_for_links(catalog, capacity, waves, families::deepseek_v41::admission::V41SparkLinks {
+        active: true, decode_lanes: lanes, decode_rows: decode, bf16 }, world)
+}
+
+fn spark_model_for_links(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8,
+    links: families::deepseek_v41::admission::V41SparkLinks, world: usize)
+    -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    let (lanes, decode) = (links.decode_lanes, links.decode_rows);
     use cuteafd_loader_plan::{plan::spark_executions::admit_family_lanes, plan::spark_executions::SparkBackend};
-    let ingress = if bf16 { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
     // The shared ladder: the unit's covering export, `waves` units buffered,
     // one decode execution per resolved lane at `decode` rows.
     let executions = admit_family_lanes("deepseek_v41", &SparkBackend::for_catalog(catalog)?.exports_for_world(world, catalog.nvfp4().is_some(), decode)?,
@@ -16,11 +22,13 @@ fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity:
         u64::from(capacity), u64::from(waves), lanes)?;
     // Each decode lane's link at the decode width and the one prefill link at
     // the unit (its `waves` units are the prefill owner's buffered units).
-    let decode_link = SparkEndpoint { ring_depth: None, capacity: decode.min(capacity), ingress, partial_reply_bytes: None };
-    let mut endpoints = vec![decode_link; usize::from(lanes)];
-    endpoints.push(SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None });
-    let model = cuteafd_transport::worker_selection::ModelAdmission::new(endpoints,
-        crate::shared::placement::spark_rings(64 << 20)?, executions)?;
+    let rings = if links.active { crate::shared::placement::spark_rings(64 << 20)? }
+        else { cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS };
+    // Host and offline admission use the same page size. Refuse transport drift
+    // rather than registering spans with a different stride from the plan.
+    ensure!(rings.alignment == cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS.alignment,
+        "V4.1 Spark ring alignment differs from the planner");
+    let model = cuteafd_transport::worker_selection::ModelAdmission::new(links.endpoints(capacity), rings, executions)?;
     model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
     Ok(model)
 }
@@ -82,12 +90,96 @@ pub fn spark_admission(view: &cuteafd_loader_placement::plan::checkpoint::Checkp
     let working = SparkWorkingSet { spark_layers: (local_layers..geometry.layers as usize).collect(),
         rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
-        spark_model(catalog, capacity, u8::try_from(slots)?, lanes, decode_rows, catalog.nvfp4().is_some(), ranks)?, None)
+        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, families::deepseek_v41::admission::V41SparkLinks {
+            active: !working.spark_layers.is_empty(), decode_lanes: lanes, decode_rows, bf16: catalog.nvfp4().is_some() }, ranks)?, None)
 }
 
 #[cfg(test)]
 mod spark_tests {
     use super::*;
+
+    #[test]
+    fn rings_match_registered_spans_on_selected_expert_ranks() -> Result<()> {
+        use families::deepseek_v41::admission::V41SparkLinks;
+        let root = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+            root.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+        let setting = |name, fallback| std::env::var(name).ok()
+            .filter(|s| !s.trim().is_empty()).map_or(fallback, |s| s.parse::<usize>().unwrap());
+        let depth = setting("CUTEAFD_VERBS_HOST_RING_DEPTH", 8);
+        let slot = setting("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", 8 << 20);
+        let stride = |n: usize| n.max(slot).min(64 << 20).next_multiple_of(4096);
+        for (live, decode) in [(256, 64), (2752, 64), (2752, 128), (4096, 65)] {
+            for lanes in [1, 2] {
+                for bf16 in [false, true] {
+                    let links = V41SparkLinks { active: true, decode_rows: decode, decode_lanes: lanes, bf16 };
+                    let model = spark_model(&catalog, live, 2, lanes, decode, bf16, 4)?;
+                    // Independent wire census: one row descriptor, six routes, aligned hidden
+                    // payload and an indexed BF16 rank reply. Each direction owns a ring.
+                    let span = |rows: usize| -> Result<usize> {
+                        let request = (96 + rows * (40 + 6 * 12)).next_multiple_of(16)
+                            + rows * if bf16 { 10240 } else { 5120 + 160 };
+                        let reply = 96 + rows * (4 + 10240);
+                        let bytes = cuteafd_transport::verbs_host_persistent_ring_bytes(
+                            64 << 20, request, reply, slot, 4096, depth)?;
+                        assert_eq!(bytes, (stride(request) + stride(reply)) * depth);
+                        Ok(bytes)
+                    };
+                    let bytes = (span(decode as usize)? * usize::from(lanes) + span(live as usize)?) as u64;
+                    assert_eq!(model.ring_bytes(geometry)? as u64, bytes);
+                    if (live, lanes, bf16, depth, slot) == (2752, 1, false, 8, 8 << 20) {
+                        // Flash 1214 and EXL3 minimum cards each opened one decode and
+                        // one prefill link per rank, despite buffering three prefill units.
+                        let (world, host) = if decode == 128 { (3, 1_435_435_008) } else { (2, 956_956_672) };
+                        let historical = spark_model(&catalog, live, 3, lanes, decode, bf16, world)?;
+                        assert_eq!(historical.ring_bytes(geometry)? * world, host);
+                    }
+                    assert_eq!(links.ring_bytes(live, model.rings)?, bytes);
+                    for (world, layers) in [(4, vec![39]), (4, vec![]), (0, vec![])] {
+                        let working = SparkWorkingSet { spark_layers: layers, spark_ranks: world,
+                            rtx_layers: vec![], prefill_lanes: 2 };
+                        for rank in 0..=world {
+                            let io = working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)?;
+                            assert_eq!(io.mapped_rings, if rank < world && !working.spark_layers.is_empty() { bytes } else { 0 });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_rings_only_reject_active_experts() -> Result<()> {
+        // Isolate the process-wide overrides from other admissions in this test binary.
+        const CHILD: &str = "CUTEAFD_V41_INVALID_RINGS_CHILD";
+        let Ok(invalid) = std::env::var(CHILD) else {
+            for (name, value) in [("CUTEAFD_VERBS_HOST_RING_DEPTH", "9"), ("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", "0")] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .arg("spark_tests::invalid_rings_only_reject_active_experts")
+                    .env_remove("CUTEAFD_VERBS_HOST_RING_DEPTH")
+                    .env_remove("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES")
+                    .env(CHILD, name).env(name, value).output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                ensure!(output.status.success() && stdout.contains("1 passed"),
+                    "{name} refusal failed: {stdout} {}", String::from_utf8_lossy(&output.stderr));
+            }
+            return Ok(());
+        };
+        let root = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+            root.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let links = families::deepseek_v41::admission::V41SparkLinks {
+            active: false, decode_lanes: 1, decode_rows: 64, bf16: false };
+        let idle = spark_model_for_links(&catalog, 256, 2, links, 4)?;
+        assert_eq!(idle.rings, cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS);
+        let err = spark_model(&catalog, 256, 2, 1, 64, false, 4).unwrap_err();
+        assert!(format!("{err:#}").contains(&invalid));
+        Ok(())
+    }
 
     #[test]
     fn planner_and_serve_admit_identical_spark_owners() -> Result<()> {
@@ -1236,7 +1328,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         admission::v41_expert_usage_host_bytes(&config, ranks, expert_usage)?,
     );
     let min_rtx_bytes = totals.iter().copied().min().unwrap_or(0);
-    let prepare_host = |leftovers: &[u64],
+    let prepare_host = |onboard_layers: usize, leftovers: &[u64],
                         mode: cuteafd_core::remote_arena::EngramPlacementMode,
                         commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
                         unavailable_reason: Option<&str>,
@@ -1246,7 +1338,8 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             &config,
             &headers,
             prefill,
-            args.resolved_decode_lanes(),
+            admission::V41SparkLinks { active: onboard_layers < total_routed_layers, decode_lanes: args.resolved_decode_lanes(),
+                decode_rows: args.resolved_decode_rows(), bf16: catalog.nvfp4().is_some() },
             ranks,
             min_rtx_bytes,
             args.peers.len(),
@@ -1409,7 +1502,8 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 &config,
                 &headers,
                 prefill,
-                args.resolved_decode_lanes(),
+                admission::V41SparkLinks { active: true, decode_lanes: args.resolved_decode_lanes(),
+                    decode_rows: args.resolved_decode_rows(), bf16: catalog.nvfp4().is_some() },
                 ranks,
                 args.peers.len(),
                 context,
@@ -1432,7 +1526,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             let probe_admitted = solve_for(&probe_host, probe_dmabuf_pad)?;
             let mut solved_onboard = probe_admitted.placement.onboard_layers;
             let mut refined_leftovers = compute_spark_leftovers(solved_onboard)?;
-            let mut refined_host = prepare_host(
+            let mut refined_host = prepare_host(solved_onboard,
                 &refined_leftovers,
                 engram_placement,
                 spark_engram_commit,
@@ -1448,7 +1542,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             if refined_admitted.placement.onboard_layers != solved_onboard {
                 solved_onboard = refined_admitted.placement.onboard_layers;
                 refined_leftovers = compute_spark_leftovers(solved_onboard)?;
-                refined_host = prepare_host(
+                refined_host = prepare_host(solved_onboard,
                     &refined_leftovers,
                     engram_placement,
                     spark_engram_commit,
@@ -1479,7 +1573,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 Onboard::Auto => minimum,
             };
             let leftovers = compute_spark_leftovers(initial_onboard)?;
-            let host = prepare_host(
+            let host = prepare_host(initial_onboard,
                 &leftovers,
                 engram_placement,
                 spark_engram_commit,
@@ -3911,6 +4005,20 @@ mod admission_tests {
                 .host_ledger
                 .as_ref()
                 .expect("V4.1 PlanReport must populate host_ledger");
+            let model = spark_model(&catalog, prefill_rows, prefill_waves, decode_lanes,
+                decode_rows, catalog.nvfp4().is_some(), daemon.spark_leftover_bytes.len()).unwrap();
+            let ring = model.ring_bytes(cuteafd_core::ExpertGeometry::DEEPSEEK_V41).unwrap() as u64;
+            let spark_devices = plan_report.memory_layout.as_ref().unwrap().devices.iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark);
+            let mut active = 0;
+            for device in spark_devices {
+                let rings = device.items.iter().filter(|i| i.group == "rdma rings").map(|i| i.bytes).collect::<Vec<_>>();
+                assert_eq!(rings, [ring], "{label}: rank {}", device.index);
+                active += 1;
+            }
+            assert_eq!(active, daemon.spark_leftover_bytes.len());
+            assert_eq!(plan_host.items.iter().filter(|i| i.group == "transport/rdma-rings")
+                .map(|i| i.bytes).collect::<Vec<_>>(), [ring * active as u64], "{label}");
             assert_eq!(
                 plan_host.host_budget_bytes, daemon.host_ledger.host_budget_bytes,
                 "{label}: host_budget_bytes mismatch"
@@ -4017,19 +4125,9 @@ mod admission_tests {
         let vision_bytes = families::deepseek_v41::admission::v41_spark_vision_bytes_from_headers(
             headers.iter().copied(),
         )?;
-        let rings = cuteafd_core::SparkRings {
-            max_frame_bytes: 64 << 20,
-            depth: 8,
-            slot_bytes: 8 << 20,
-            alignment: 4096,
-        };
-        let io_bytes = families::deepseek_v41::admission::v41_spark_io_bytes(
-            &catalog,
-            prefill_rows,
-            decode_lanes,
-            decode_rows,
-            rings,
-        )?;
+        let rings = crate::shared::placement::spark_rings(64 << 20)?;
+        let io_bytes = families::deepseek_v41::admission::V41SparkLinks {
+            active: true, decode_lanes, decode_rows, bf16: catalog.nvfp4().is_some() }.ring_bytes(prefill_rows, rings)?;
         let all_layers: Vec<usize> = (0..40).collect();
         let dummy_cap = 200u64 << 30;
         let dummy_left = families::deepseek_v41::admission::v41_spark_leftover_bytes(
@@ -5997,7 +6095,24 @@ mod admission_tests {
         )?;
 
         assert_eq!(plan_report.onboard_layers, Some(daemon.placement.onboard_layers));
-        assert!(daemon.placement.onboard_layers > 0);
+        assert!((1..40).contains(&daemon.placement.onboard_layers));
+        // Count actual FP8 request/reply spans, independently of V41SparkLinks
+        // and the planner's DualDecode arm. Both prefill waves share one link.
+        let rings = crate::shared::placement::spark_rings(64 << 20)?;
+        let span = |rows: usize| {
+            let request = (96 + rows * (40 + 6 * 12)).next_multiple_of(16) + rows * (5120 + 160);
+            let reply = 96 + rows * (4 + 10240);
+            cuteafd_transport::verbs_host_persistent_ring_bytes(
+                64 << 20, request, reply, rings.slot_bytes, 4096, rings.depth)
+        };
+        let expected = (2 * span(decode_rows as usize)? + span(prefill_rows as usize)?) as u64;
+        let workers = plan_report.memory_layout.as_ref().unwrap().devices.iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
+            .flat_map(|d| d.items.iter().filter(|i| i.group == "rdma rings").map(|i| i.bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(workers, [expected; 6]);
+        assert_eq!(daemon.host_ledger.items.iter().filter(|i| i.group == "transport/rdma-rings")
+            .map(|i| i.bytes).collect::<Vec<_>>(), [6 * expected]);
         assert_eq!(
             plan_report.spark_leftover_bytes.as_deref(),
             Some(daemon.spark_leftover_bytes.as_slice()),

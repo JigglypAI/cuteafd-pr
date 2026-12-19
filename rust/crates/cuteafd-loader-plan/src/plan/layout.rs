@@ -1362,6 +1362,7 @@ pub fn spark_geometry(model: &dyn super::FamilyModel) -> Option<cuteafd_core::Ex
 pub enum SparkLinks {
     Uniform(usize),
     Split([cuteafd_core::SparkEndpoint; 2]),
+    DualDecode([cuteafd_core::SparkEndpoint; 3]),
 }
 
 impl From<usize> for SparkLinks {
@@ -1428,15 +1429,15 @@ pub fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::FamilyMo
                 notes.push(format!("{} native resident admission: {error:#}", what(device)));
             }
         }
+        let charge_split = |device: &mut DeviceLayout, links: &[cuteafd_core::SparkEndpoint]| -> anyhow::Result<()> {
+            let geometry = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
+            charge_spark_links(device, working, geometry, links[links.len() - 1].capacity, links,
+                configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
+            Ok(())
+        };
         let io = match endpoints.into() {
-            SparkLinks::Split(links) => {
-                (|| -> anyhow::Result<()> {
-                    let geometry = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
-                    charge_spark_links(device, working, geometry, links[1].capacity, &links,
-                        configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
-                    Ok(())
-                })()
-            }
+            SparkLinks::Split(links) => charge_split(device, &links),
+            SparkLinks::DualDecode(links) => charge_split(device, &links),
             SparkLinks::Uniform(_) if report.family.as_deref() == Some("qwen4") => {
                 (|| -> anyhow::Result<()> {
                     use anyhow::Context as _;
