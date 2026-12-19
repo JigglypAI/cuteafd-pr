@@ -649,11 +649,7 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits)
-                        || (p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
-                            && p.codebook == cuteafd_loader_io::Exl3Codebook::Mul1)
-                        || (p.codebook.is_fitq()
-                            && cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(p.bits)),
+                    p.codebook.supports_routed_code(p.bits),
                     "unsupported EXL3 projection tier"
                 );
                 row.push(p);
@@ -775,7 +771,7 @@ impl V41Exl3Manifest {
         // FITQ binds each tier's native row scales where MCG/MUL1 bind unit
         // scales: FC1 (gate plane, then up) at `slot * width`, FC2 at `slot * hidden`.
         // A Q code tier's tables start with a 16-byte header holding its `fp32(unit) / 2`
-        // (fixed by marker or from codes.json). The rows follow the header.
+        // fixed by the marker. The rows follow the header.
         let fitq = self.codebook.is_fitq();
         let stride = self.codebook.row_scale_bytes(1);
         let srow_buffers = if fitq {
@@ -1430,6 +1426,16 @@ pub(super) mod tests {
         for projection in manifest.projections.values_mut() { projection.codebook = cuteafd_loader_io::Exl3Codebook::Fitq; }
         manifest.decoder_tiers = crate::families::deepseek_v41::v41_exl3::decoder_family(&manifest.projections).unwrap();
         manifest
+    }
+
+    #[test]
+    fn fitq_residency_rejects_plain_integer_tiers() {
+        for bits in [2, 3, 5, 6] {
+            let mut manifest = fitq_fixture(&[4], 4096, 2048, 8);
+            for p in manifest.projections.values_mut() { p.bits = bits; }
+            let error = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap_err();
+            assert!(error.to_string().contains("unsupported EXL3 projection tier"), "{error}");
+        }
     }
 
     #[test]

@@ -86,6 +86,11 @@ impl Exl3Codebook {
     }
     pub fn is_fitq(self) -> bool { matches!(self, Self::Fitq | Self::FitqF32) }
 
+    pub fn supports_routed_code(self, bits: usize) -> bool {
+        if self.is_fitq() { return fitq_routed_code(bits); }
+        (2..=6).contains(&bits) || (self == Self::Mul1 && bits == EXL3_K2P5)
+    }
+
     /// For comparisons with marker-only declarations. Never erase the width at dispatch.
     pub fn marker_book(self) -> Self { if self.is_fitq() { Self::Fitq } else { self } }
 
@@ -271,7 +276,7 @@ pub fn bits_per_weight(bits: usize) -> f64 {
     trellis_width(bits) as f64 / 16.0
 }
 
-/// A width key as a package and label tag: `2p5` for half-rate K=2.5, `q3k2` for a FITQ Q code,
+/// A width key as a package and label tag: `2p5` for half-rate K=2.5, `fq2` for FITQ marker 2020,
 /// `q4k6` for the second 6-bit code, the integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
     if FITQ_STREAMS.contains(&bits) { Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into() }
@@ -296,11 +301,10 @@ pub fn tier_tag(tiers: &[usize]) -> String {
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
 pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv"];
 
-/// Pass a classified routed codebook through unless it is FITQ: only GLM 5.3
-/// Flash has FITQ routed-expert programs (the `exl3-glmf-k4q4k6-fitq` package).
+/// Reject FITQ in families without an explicit FITQ routed-expert path.
 pub fn refuse_routed_fitq(family: &str, codebook: Option<Exl3Codebook>) -> anyhow::Result<Option<Exl3Codebook>> {
     anyhow::ensure!(!codebook.is_some_and(Exl3Codebook::is_fitq),
-        "unsupported {family} routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)");
+        "unsupported {family} routed EXL3 FITQ codebook");
     Ok(codebook)
 }
 
@@ -943,10 +947,8 @@ pub fn adopt_declared_codes(derived: &mut Exl3StorageMap, metadata: &Value) -> a
     let Some(storage) = metadata.get("tensor_storage").and_then(Value::as_object) else { return Ok(()) };
     for (name, module) in derived.iter_mut() {
         let declared = storage.get(name).and_then(|entry| entry.get("codebook"));
-        if module.codebook.is_fitq() && declared.is_some() {
+        if declared.is_some() {
             check_entry_code(module, declared).map_err(|reason| anyhow::anyhow!("{name}: {reason}"))?;
-        } else if declared.and_then(Value::as_str).and_then(fitq_declared_key).is_some() {
-            anyhow::bail!("{name}: FITQ storage code on a {} module", module.codebook.marker());
         }
     }
     Ok(())
@@ -1211,6 +1213,20 @@ mod tests {
         entry["codebook"] = serde_json::json!("mcg");
         assert!(parse_storage_map("q", &serde_json::json!({"m.up_proj": entry})).unwrap_err().to_string()
             .contains("only FITQ entries name a code"));
+    }
+
+    #[test]
+    fn fitq_storage_codes_require_a_fitq_marker() {
+        for marker in ["mcg", "mul1"] {
+            let mut headers = projection("p", 256, 512, 4, &[]);
+            headers[3].name = format!("p.{marker}");
+            let mut modules = derive_storage_map(&headers).unwrap();
+            for code in ["fitq_t4", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_t6", "fitq_fq2"] {
+                let metadata = serde_json::json!({"tensor_storage":{"p":{"codebook":code}}});
+                let error = adopt_declared_codes(&mut modules, &metadata).unwrap_err().to_string();
+                assert!(error.contains("only FITQ entries name a code"), "{error}");
+            }
+        }
     }
 
     /// One MC-FITQ projection: the EXL3 members, a `.fitq` marker and `fitq_srow`.

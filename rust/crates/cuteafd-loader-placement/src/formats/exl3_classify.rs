@@ -203,7 +203,7 @@ mod tests {
         assert!(refuse_routed_fitq("Test", Some(Exl3Codebook::Fitq))
             .unwrap_err()
             .to_string()
-            .contains("Test routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)"));
+            .contains("unsupported Test routed EXL3 FITQ codebook"));
         assert_eq!(
             refuse_routed_fitq("Test", Some(Exl3Codebook::Mul1)).unwrap(),
             Some(Exl3Codebook::Mul1)

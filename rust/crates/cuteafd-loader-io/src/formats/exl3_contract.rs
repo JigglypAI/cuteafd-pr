@@ -93,9 +93,17 @@ pub fn check_routed_header_widths(
 fn check_header_widths_with_role(
     quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize, routed_only: bool,
 ) -> Result<()> {
+    use super::exl3_storage::{declares_bits, FITQ_Q3K4P5, FITQ_Q3K5P5};
     for key in ["core_bits", "head_bits", "mtp_bits", "drafter_bits"] {
         let Some(value) = quant.get(key) else { continue };
-        let width = bits(key, value, if key == "head_bits" { 16 } else { 8 })?;
+        // Preserve fractional dense FITQ rates. Normalize integral declarations
+        // (e.g. 6.0) before comparing them with the stored code.
+        let width = if quant["codebook"] == "fitq"
+            && [FITQ_Q3K4P5, FITQ_Q3K5P5].into_iter().any(|code| declares_bits(value, code)) {
+            value.clone()
+        } else {
+            Value::from(bits(key, value, if key == "head_bits" { 16 } else { 8 })?)
+        };
         if routed_only {
             continue;
         }
@@ -115,7 +123,7 @@ fn check_header_widths_with_role(
         ensure!(modules.peek().is_some() || key == "head_bits" && width == 16,
             "EXL3 {key}={width} but the headers carry no matching EXL3 modules");
         for (name, module) in modules {
-            ensure!(super::exl3_storage::declares_bits(&Value::from(width), module.bits),
+            ensure!(declares_bits(&width, module.bits),
                 "EXL3 {key}={width} disagrees with the headers at {name} (K{})", super::exl3_storage::bits_tag(module.bits));
         }
     }
@@ -509,6 +517,26 @@ mod tests {
         }
         let error = check_header_widths(&quant(8.into()), &core(FITQ_Q4K6), 1).unwrap_err().to_string();
         assert!(error.contains("core_bits=8") && error.contains("(Kq4k6)"), "{error}");
+    }
+
+    #[test]
+    fn fitq_half_steps_apply_to_each_dense_role_only() {
+        use super::super::exl3_storage::{Exl3Codebook, Exl3Module, FITQ_Q3K4P5, FITQ_Q3K5P5};
+        for (key, name) in [("core_bits", "model.layers.0.self_attn.q_proj"), ("head_bits", "lm_head"),
+                            ("mtp_bits", "mtp.eh_proj"), ("drafter_bits", "model.mtp.layers.0.eh_proj")] {
+            for (rate, bits, wrong) in [(4.5, FITQ_Q3K4P5, 5.5), (5.5, FITQ_Q3K5P5, 4.5)] {
+                let modules = Exl3StorageMap::from([(name.to_owned(), Exl3Module {
+                    codebook: Exl3Codebook::FitqF32, bits, input_features: 128, output_features: 128,
+                    tensors: Default::default() })]);
+                let quant = |book: &str, width: f64| serde_json::json!({"codebook": book, (key): width});
+                check_header_widths(&quant("fitq", rate), &modules, 1).unwrap();
+                check_routed_header_widths(&quant("fitq", rate), &modules, 1).unwrap();
+                assert!(check_header_widths(&quant("fitq", wrong), &modules, 1).is_err());
+                for bad in [quant("fitq", 3.5), quant("fitq", 4.25), quant("mcg", rate), quant("mul1", rate)] {
+                    assert!(check_routed_header_widths(&bad, &modules, 1).is_err(), "{bad}");
+                }
+            }
+        }
     }
 
     #[test]

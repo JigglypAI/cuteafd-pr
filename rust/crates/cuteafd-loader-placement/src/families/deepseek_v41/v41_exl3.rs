@@ -828,11 +828,7 @@ fn build_deepseek_v4_manifest(
                         module.codebook.marker()
                     );
                     ensure!(
-                        (2..=6).contains(&module.bits)
-                            || (module.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
-                                && module.codebook == cuteafd_loader_io::Exl3Codebook::Mul1)
-                            || (module.codebook.is_fitq()
-                                && cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(module.bits)),
+                        module.codebook.supports_routed_code(module.bits),
                         "projection {name} has unsupported K{}",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(module.bits)
                     );
