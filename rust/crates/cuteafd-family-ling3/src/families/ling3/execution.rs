@@ -63,6 +63,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
+use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState, GraphGeometry,
         LiveDecodeRequirements},
@@ -352,19 +353,6 @@ pub struct LingExecution<'a> {
 fn ffn_route(cfg: &Ling3Config, experts: &RoutedExperts<'_>, layer: usize) -> Ffn {
     if layer < cfg.first_dense { Ffn::Dense }
     else if experts.onboarded(layer) { Ffn::Local } else { Ffn::Spark }
-}
-
-impl VerifyMode {
-    /// Scoring never participates in a serving cycle, even if its exact
-    /// shape already has a prewarmed decode or verify executable.
-    pub(super) fn graph_cycle(self, attached: bool) -> Option<Cycle> {
-        if !attached { return None; }
-        match self {
-            Self::Score => None,
-            Self::Decode => Some(Cycle::Decode),
-            Self::Verify => Some(Cycle::Verify),
-        }
-    }
 }
 
 /// Short contexts first. A step can pack one row per decode slot or a
@@ -835,7 +823,7 @@ pub(super) fn prefill_norm_rows(unit_rows: usize, rows: &std::ops::Range<usize>,
     Ok((!nextn).then_some((rows.start, rows.len())))
 }
 
-impl<'a> Execution<'a> for LingExecution<'a> {
+impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
     type Ticket = Ticket;
 
     fn library(&self) -> &'a NativeLibrary { self.core.library }
@@ -844,13 +832,6 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(self.terminal == Terminal::Live, "Ling engine retired");
         if let Some(peer) = &self.core.peer { peer.require_live()?; }
         if self.experts.spark.is_some() { crate::shared::spark_waves::healthy()?; }
-        Ok(())
-    }
-
-    fn poll_idle(&mut self) -> Result<()> {
-        // No next begin_persistent while parked. Leave any unfinished events pending.
-        ensure!(!self.graph_active, "Ling scheduler idle inside a graph cycle");
-        if let Some(graphs) = &mut self.graphs { graphs.poll()?; }
         Ok(())
     }
 
@@ -876,19 +857,6 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
     fn coverage(&self) -> Option<Rc<LaunchCoverage>> { self.graphs.as_ref().map(JoinedGraphs::coverage) }
     fn replayed(&self) -> u64 { self.graphs.as_ref().map_or(0, JoinedGraphs::replayed) }
-
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
-        let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;
-        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= capacity,
-            "Ling unit of {} rows exceeds its {capacity}-row workspace", tokens.len());
-        let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
-        let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
-        self.unit_rows[unit.slot] = Some(UnitRows { rows: tokens.len(), pages: tables.width });
-        let scope = self.unit_scope(unit)?;
-        self.core.upload(scope, &tables)?;
-        self.core.embed(scope, tokens)?;
-        self.hook(scope, 0, plan::Phase::Entry, &mut None)
-    }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         let scope = self.unit_scope(unit)?;
@@ -954,43 +922,6 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
-    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
-        let decode_rows = self.core.resolved.decode_rows;
-        ensure!(step.capacity == decode_rows && step.rows <= step.capacity, "Ling verify capacity differs from DECODE_ROWS");
-        ensure!(!self.graph_active, "Ling verify before the previous step completed");
-        let speculative = step.mode == VerifyMode::Verify;
-        ensure!(!speculative || self.core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
-        let rows: Vec<(usize, usize, &[u32], usize)> = sequences.iter()
-            .map(|(p, tokens)| (p.slot, p.len, p.pages.as_slice(), tokens.len())).collect();
-        let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
-        let tables = Tables::decode(&rows, pool, self.core.resolved.context.div_ceil(PAGE))?;
-        ensure!(tables.rows() == step.rows, "Ling verify rows differ from the step");
-        let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
-        let cycle = step.mode.graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
-        let graphs = self.graphs.as_ref().filter(|_| cycle.is_some());
-        let bucketed = graphs.is_some_and(JoinedGraphs::live);
-        let launch = graphs.map_or(step.rows, |graphs| graphs.bucket_rows(step.rows));
-        let tables = if bucketed { tables.padded(launch)? } else { tables };
-        let scope = Scope { unit: None, lane: self.unit_rows.len(), rows: launch, live: step.rows, sequences: sequences.len(),
-            batch: tables.batch(),
-            width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
-        self.core.upload(scope, &tables)?;
-        self.core.embed(scope, &tokens)?;
-        if let Some(cycle) = cycle {
-            // SAFETY: the lane streams and banks are live and this execution's alone.
-            unsafe { self.graphs.as_mut().context("Ling graph owner absent")?.begin(cycle)?; }
-            self.graph_active = true;
-        }
-        let result = self.step(scope).map(|()| self.core.logits(step.rows));
-        if result.is_err() && self.graph_active {
-            // Terminal: `shutdown` releases wait words, then drains.
-            if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
-            self.graph_active = false;
-        }
-        self.verified = (speculative && result.is_ok()).then_some(step.rows);
-        result
-    }
-
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let rows = self.verified.take().context("Ling accept without a speculative verify")?;
         let tables = commit_tables(kept, rows)?;
@@ -1043,13 +974,6 @@ impl<'a> Execution<'a> for LingExecution<'a> {
 
     fn drafter(&self) -> usize { if self.mtp.is_some() { self.core.resolved.mtp } else { 0 } }
 
-    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
-        let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;
-        let graphs = self.graphs.as_ref().filter(|_| self.graph_active);
-        let target = target(&self.core, graphs)?;
-        self.core.ranks[0].stream.device.run(|| mtp.update(&target, source, catchups))
-    }
-
     fn mtp_draft(&mut self, proposals: &[Propose], select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
         -> Result<Vec<Vec<u32>>> {
         ensure!(!self.graph_active && self.verified.is_none(), "Ling NextN draft inside an open step");
@@ -1078,6 +1002,72 @@ impl<'a> Execution<'a> for LingExecution<'a> {
             Some(mtp) => mtp.pages.discard(slot),
             None => Ok(()),
         }
+    }
+}
+
+impl<'a> Execution<'a> for LingExecution<'a> {
+    fn poll_idle(&mut self) -> Result<()> {
+        // No next begin_persistent while parked. Leave any unfinished events pending.
+        ensure!(!self.graph_active, "Ling scheduler idle inside a graph cycle");
+        if let Some(graphs) = &mut self.graphs { graphs.poll()?; }
+        Ok(())
+    }
+
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+        let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;
+        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= capacity,
+            "Ling unit of {} rows exceeds its {capacity}-row workspace", tokens.len());
+        let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
+        let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
+        self.unit_rows[unit.slot] = Some(UnitRows { rows: tokens.len(), pages: tables.width });
+        let scope = self.unit_scope(unit)?;
+        self.core.upload(scope, &tables)?;
+        self.core.embed(scope, tokens)?;
+        self.hook(scope, 0, plan::Phase::Entry, &mut None)
+    }
+
+    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+        let decode_rows = self.core.resolved.decode_rows;
+        ensure!(step.capacity == decode_rows && step.rows <= step.capacity, "Ling verify capacity differs from DECODE_ROWS");
+        ensure!(!self.graph_active, "Ling verify before the previous step completed");
+        let speculative = step.mode == VerifyMode::Verify;
+        ensure!(!speculative || self.core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
+        let rows: Vec<(usize, usize, &[u32], usize)> = sequences.iter()
+            .map(|(p, tokens)| (p.slot, p.len, p.pages.as_slice(), tokens.len())).collect();
+        let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
+        let tables = Tables::decode(&rows, pool, self.core.resolved.context.div_ceil(PAGE))?;
+        ensure!(tables.rows() == step.rows, "Ling verify rows differ from the step");
+        let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
+        let cycle = step.mode.graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
+        let graphs = self.graphs.as_ref().filter(|_| cycle.is_some());
+        let bucketed = graphs.is_some_and(JoinedGraphs::live);
+        let launch = graphs.map_or(step.rows, |graphs| graphs.bucket_rows(step.rows));
+        let tables = if bucketed { tables.padded(launch)? } else { tables };
+        let scope = Scope { unit: None, lane: self.unit_rows.len(), rows: launch, live: step.rows, sequences: sequences.len(),
+            batch: tables.batch(),
+            width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
+        self.core.upload(scope, &tables)?;
+        self.core.embed(scope, &tokens)?;
+        if let Some(cycle) = cycle {
+            // SAFETY: the lane streams and banks are live and this execution's alone.
+            unsafe { self.graphs.as_mut().context("Ling graph owner absent")?.begin(cycle)?; }
+            self.graph_active = true;
+        }
+        let result = self.step(scope).map(|()| self.core.logits(step.rows));
+        if result.is_err() && self.graph_active {
+            // Terminal: `shutdown` releases wait words, then drains.
+            if let Some(graphs) = &mut self.graphs { graphs.abandon(); }
+            self.graph_active = false;
+        }
+        self.verified = (speculative && result.is_ok()).then_some(step.rows);
+        result
+    }
+
+    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+        let mtp = self.mtp.as_ref().context("Ling has no admitted drafter")?;
+        let graphs = self.graphs.as_ref().filter(|_| self.graph_active);
+        let target = target(&self.core, graphs)?;
+        self.core.ranks[0].stream.device.run(|| mtp.update(&target, source, catchups))
     }
 }
 

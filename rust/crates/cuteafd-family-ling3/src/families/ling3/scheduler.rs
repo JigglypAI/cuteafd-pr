@@ -7,9 +7,9 @@
 //!
 //! Decode programs run at the resolved `DECODE_ROWS` capacity whatever the live
 //! row count ([`Step::capacity`]), so a speculative verify is bitwise the
-//! decode it replaces. Verify writes KDA replay records; [`Execution::accept`]
+//! decode it replaces. Verify writes KDA replay records; [`NextnExecution::accept`]
 //! commits each sequence's kept rows into its recurrent state and conv tails,
-//! and [`Execution::cancel`] drops a request's unaccepted replay.
+//! and [`NextnExecution::cancel`] drops a request's unaccepted replay.
 //!
 //! The native NextN drafter (L10a, [`super::mtp`]) is the one admitted drafter:
 //! [`LingDraft`] holds each request's anchor; every target row it commits (prefill,
@@ -18,9 +18,12 @@
 //! prefill requires an executor with per-segment MLA tables and KDA state.
 //! The native executor admits one sequence per unit and stays on its exact path.
 pub use super::prefix::Placement;
+#[cfg(test)]
+use crate::shared::decode_graph::census::LaunchCoverage;
+#[cfg(test)]
+use std::ops::Range;
 use super::{mtp::{Catchup, MtpPages, Propose, Source}, options::Resolved, prefix::LingPrefix, state::{KdaBank, MlaBank}};
 use crate::shared::{
-    decode_graph::census::LaunchCoverage,
     prefill_packing::{self, Limits, MemberOutcome, TableBudget},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
@@ -36,68 +39,21 @@ use cuteafd_engine::{
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
-use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::Mutex};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::Mutex};
 
 const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 /// Prefix-cache message boundaries: the Ling chat template opens every turn with `<role>`.
 const MESSAGE_STARTS: [&str; 1] = ["<role>"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VerifyMode {
-    Decode,
-    Verify,
-    /// Teacher-forced scoring: eager, never a serving graph.
-    Score,
-}
-
-impl VerifyMode {
-    pub fn source_kind(self) -> cuteafd_transport::ExpertV2SourceKind {
-        use cuteafd_transport::ExpertV2SourceKind::*;
-        // Scored decode steps are decode waves (#838).
-        match self { Self::Decode | Self::Score => Decode, Self::Verify => MtpVerify }
-    }
-}
-
-/// One decode/verify step as the execution receives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Step {
-    pub mode: VerifyMode,
-    /// Live rows over every sequence.
-    pub rows: usize,
-    /// Program capacity: the resolved `DECODE_ROWS`, never `rows`.
-    pub capacity: usize,
-}
-
-/// One verified sequence's KDA verify-by-replay commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Kept {
-    pub slot: usize,
-    /// The sequence's first row in the verify step.
-    pub first_row: usize,
-    /// Rows verified for it.
-    pub rows: usize,
-    /// Input rows to commit (`None`: discard the replay).
-    pub kept: Option<usize>,
-}
+pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
+use crate::shared::speculation::nextn::Execution as NextnExecution;
 
 /// The native executor. Each hook enqueues real work on the rank owners and
 /// returns without a host wait inside a prefill unit; `verify` joins the ranks
 /// before returning a selectable head; `complete` is the shared cache's
 /// observation boundary.
-pub trait Execution<'a> {
-    type Ticket;
-    fn library(&self) -> &'a NativeLibrary;
-    fn require_live(&self) -> Result<()>;
+pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn poll_idle(&mut self) -> Result<()> { Ok(()) }
-    fn shutdown(&mut self) -> Result<()>;
-    fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()>;
-    /// `Local` for dense and RTX-onboarded routed layers, `Spark` for Spark-hosted ones.
-    fn route(&self, layer: usize) -> FfnRoute;
-    fn verify_bucket_rows(&self, rows: usize) -> usize;
-    fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
-    fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
-    /// Graph sections replayed from an earlier capture so far.
-    fn replayed(&self) -> u64 { 0 }
     /// Embed `tokens` (the unit's rows) at positions from `p.len + unit.rows.start`.
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
     /// Number of full-context MLA table rows admitted per unit for unrestricted
@@ -106,33 +62,10 @@ pub trait Execution<'a> {
     fn begin_packed(&mut self, _: &Unit, _: &super::execution::Tables, _: &[u32]) -> Result<()> {
         bail!("Ling execution does not support segmented prefill")
     }
-    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
-    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()>;
-    fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket>;
-    fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()>;
-    fn end_unit(&mut self, unit: &Unit) -> Result<()>;
-    /// Final norm and LM head of `rows` (unit-local, at most `DECODE_ROWS`).
-    fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
-    fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits>;
-    /// Commit (or discard) each sequence's replay of the last speculative verify.
-    fn accept(&mut self, kept: &[Kept]) -> Result<()>;
-    /// Drop `p`'s unaccepted replay before its storage is released.
-    fn cancel(&mut self, p: &Placement) -> Result<()>;
-    fn complete(&mut self) -> Result<()>;
-    /// Native NextN drafts per round; 0 without a drafter.
-    fn drafter(&self) -> usize { 0 }
     /// The canonical NextN catch-up of committed target rows whose final-normed hidden rows
     /// are in `source` (the prefill capture, or the last verify's rows).
     fn mtp_update(&mut self, _: Source, _: &[Catchup]) -> Result<()> { bail!("Ling has no admitted drafter") }
-    /// Every proposal's chain, step by step across sequences; `select` turns one step's logits
-    /// (a row per live chain, with its draw position) into tokens. Leaves no draft row behind.
-    fn mtp_draft(&mut self, _: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
-        -> Result<Vec<Vec<u32>>> {
-        bail!("Ling has no admitted drafter")
-    }
-    /// Drop `slot`'s NextN cache before its storage is released.
-    fn mtp_discard(&mut self, _: usize) -> Result<()> { Ok(()) }
 }
 
 /// A request's NextN state: the anchor, the token the next chain starts from (the
@@ -727,24 +660,16 @@ mod tests {
         DeviceLogits { ptr: std::ptr::null(), rows, vocab: 8, stride: 8, stream: std::ptr::null_mut(), greedy: None }
     }
 
-    impl<'a> Execution<'a> for Recorder<'a> {
+    impl<'a> NextnExecution<'a, Placement> for Recorder<'a> {
         type Ticket = (usize, usize);
         fn library(&self) -> &'a NativeLibrary { self.library }
         fn require_live(&self) -> Result<()> { Ok(()) }
-        fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
         fn shutdown(&mut self) -> Result<()> { Ok(()) }
         fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> { Ok(()) }
         fn route(&self, layer: usize) -> FfnRoute { if layer < self.dense { FfnRoute::Local } else { FfnRoute::Spark } }
         fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
         fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
         fn coverage(&self) -> Option<Rc<LaunchCoverage>> { None }
-        fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
-            self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
-            if unit.index == 0 { self.prefill_plane.clear(); }
-            self.prefill_plane.resize(self.prefill_plane.len().max(unit.rows.end), None);
-            for row in unit.rows.clone() { self.prefill_plane[row] = Some((p.slot, p.len + row)); }
-            Ok(())
-        }
         fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
             self.calls.push(Call::Attention(layer, unit.index));
             Ok(())
@@ -774,11 +699,6 @@ mod tests {
             self.calls.push(Call::Commit(unit.index));
             Ok(())
         }
-        fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
-            self.calls.push(Call::Verify(step, sequences.iter().map(|(p, t)| (p.slot, p.len, t.len())).collect()));
-            self.verify_plane = sequences.iter().flat_map(|(p, t)| (0..t.len()).map(|j| (p.slot, p.len + j))).collect();
-            Ok(logits(step.rows))
-        }
         fn accept(&mut self, kept: &[Kept]) -> Result<()> {
             self.calls.push(Call::Accept(kept.to_vec()));
             Ok(())
@@ -792,6 +712,36 @@ mod tests {
             Ok(())
         }
         fn drafter(&self) -> usize { if self.mtp.is_some() { super::super::mtp::DRAFTS } else { 0 } }
+        fn mtp_draft(&mut self, proposals: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
+            -> Result<Vec<Vec<u32>>> {
+            self.calls.push(Call::MtpDraft(proposals.to_vec()));
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            proposals.iter().map(|p| if p.depth == 0 { Ok(vec![]) }
+                else { model.draft(pages, p.slot, p.frontier, p.anchor, p.depth) }).collect()
+        }
+        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
+                self.calls.push(Call::MtpDiscard(slot));
+                pages.discard(slot)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<'a> Execution<'a> for Recorder<'a> {
+        fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
+        fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+            self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
+            if unit.index == 0 { self.prefill_plane.clear(); }
+            self.prefill_plane.resize(self.prefill_plane.len().max(unit.rows.end), None);
+            for row in unit.rows.clone() { self.prefill_plane[row] = Some((p.slot, p.len + row)); }
+            Ok(())
+        }
+        fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+            self.calls.push(Call::Verify(step, sequences.iter().map(|(p, t)| (p.slot, p.len, t.len())).collect()));
+            self.verify_plane = sequences.iter().flat_map(|(p, t)| (0..t.len()).map(|j| (p.slot, p.len + j))).collect();
+            Ok(logits(step.rows))
+        }
         fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
             self.calls.push(Call::MtpUpdate(source, catchups.to_vec()));
             let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
@@ -812,20 +762,6 @@ mod tests {
                     };
                     model.update_from(pages, c.slot, c.start + offset, &c.tokens[offset..end], hidden)?;
                 }
-            }
-            Ok(())
-        }
-        fn mtp_draft(&mut self, proposals: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
-            -> Result<Vec<Vec<u32>>> {
-            self.calls.push(Call::MtpDraft(proposals.to_vec()));
-            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
-            proposals.iter().map(|p| if p.depth == 0 { Ok(vec![]) }
-                else { model.draft(pages, p.slot, p.frontier, p.anchor, p.depth) }).collect()
-        }
-        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
-            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
-                self.calls.push(Call::MtpDiscard(slot));
-                pages.discard(slot)?;
             }
             Ok(())
         }

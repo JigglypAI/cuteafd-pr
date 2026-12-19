@@ -28,6 +28,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
+use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
     memory::{
@@ -393,19 +394,6 @@ pub struct NemoChonkExecution<'a> {
     verified: Option<usize>,
     graph_active: bool,
     terminal: Terminal,
-}
-
-impl VerifyMode {
-    fn graph_cycle(self, attached: bool) -> Option<Cycle> {
-        if !attached {
-            return None;
-        }
-        match self {
-            Self::Score => None,
-            Self::Decode => Some(Cycle::Decode),
-            Self::Verify => Some(Cycle::Verify),
-        }
-    }
 }
 
 /// Startup page-table strides warmed for DSA & MTP (`[64, 128]` -> `1..=8,192` tokens on full
@@ -2454,7 +2442,7 @@ fn drain_then_check_spark(
     Ok(())
 }
 
-impl<'a> Execution<'a> for NemoChonkExecution<'a> {
+impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
     type Ticket = Ticket;
 
     fn library(&self) -> &'a NativeLibrary {
@@ -2509,92 +2497,6 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 
     fn replayed(&self) -> u64 {
         self.graphs.as_ref().map_or(0, JoinedGraphs::replayed)
-    }
-
-    fn exact_row_graphs(&self) -> bool {
-        self.graphs.as_ref().is_some_and(JoinedGraphs::attached)
-    }
-
-    fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
-        let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
-        let specs: Vec<(&[u32], usize)> = placements
-            .iter()
-            .map(|(p, end)| (p.pages.as_slice(), *end))
-            .collect();
-        let (table, offsets) = encode_packed_page_tables(&specs, capacity_entries)?;
-        let bytes = le_bytes(&table, i32::to_le_bytes);
-        let lib = self.library;
-        for rank in &self.ranks {
-            let stream = rank.stream.raw;
-            rank.stream.device.run(|| {
-                // SAFETY: `device.run` selects `rank`; `decode_ws.page_table` was reserved on `rank.stream` and `bytes` fits within capacity.
-                unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) }
-            })?;
-        }
-        Ok(offsets)
-    }
-
-    fn begin_prefill_unit(
-        &mut self,
-        unit: &Unit,
-        p: &Placement,
-        tokens: &[u32],
-        media: &MediaChunk,
-    ) -> Result<()> {
-        ensure!(
-            unit.slot < self.ranks[0].units.len(),
-            "NemoChonk unit slot {} outside admitted waves",
-            unit.slot
-        );
-        let rows = tokens.len();
-        ensure!(rows == unit.rows.len(), "NemoChonk unit token count mismatch");
-        let start = p.len + unit.rows.start;
-        let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
-        self.upload_tables(false, unit.slot, &tables)?;
-        self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
-        self.unit_state[unit.slot] = Some(UnitState {
-            rows,
-            pages: tables.table_width,
-            segments: Vec::new(),
-        });
-        Ok(())
-    }
-
-    fn begin_packed_unit(
-        &mut self,
-        unit: &Unit,
-        segments: &[PackedSegmentRef<'_>],
-        tokens: &[u32],
-    ) -> Result<()> {
-        ensure!(
-            unit.slot < self.ranks[0].units.len(),
-            "NemoChonk unit slot {} outside admitted waves",
-            unit.slot
-        );
-        let rows = tokens.len();
-        ensure!(rows == unit.rows.len(), "NemoChonk packed unit token count mismatch");
-        let tables = Tables::prefill_packed(segments)?;
-        ensure!(tables.rows() == rows, "NemoChonk packed unit row count mismatch");
-        let mut layouts = Vec::with_capacity(segments.len());
-        let mut cursor = 0usize;
-        for seg in segments {
-            let end = seg.start + seg.rows;
-            layouts.push(UnitSegmentLayout {
-                first: cursor,
-                rows: seg.rows,
-                page_table_offset: seg.page_table_offset,
-                table_width: end.div_ceil(PAGE),
-            });
-            cursor += seg.rows;
-        }
-        self.upload_tables(false, unit.slot, &tables)?;
-        self.embed_wide(false, unit.slot, unit.slot, tokens, &MediaChunk::default())?;
-        self.unit_state[unit.slot] = Some(UnitState {
-            rows,
-            pages: 0,
-            segments: layouts,
-        });
-        Ok(())
     }
 
     fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
@@ -2768,99 +2670,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.head_in_slot(unit.slot, unit_rows, rows)
     }
 
-    fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
-        self.head_in_slot(unit.slot, unit.rows.len(), rows)
-    }
-
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
         if let Some(slot) = self.unit_state.get_mut(unit.slot) {
             *slot = None;
         }
         Ok(())
-    }
-
-    fn verify(
-        &mut self,
-        sequences: &[(&mut Placement, &[u32])],
-        step: Step,
-        media: &MediaChunk,
-    ) -> Result<DeviceLogits> {
-        ensure!(
-            self.verified.is_none(),
-            "NemoChonk speculative verify started before previous verify accepted"
-        );
-        ensure!(
-            !self.graph_active,
-            "NemoChonk decode/verify started before previous graph cycle completed"
-        );
-        ensure!(
-            step.rows > 0
-                && step.rows <= self.resolved.decode_rows
-                && step.capacity == self.resolved.decode_rows,
-            "NemoChonk decode/verify step {step:?} exceeds DECODE_ROWS {}",
-            self.resolved.decode_rows
-        );
-        let speculative = step.mode == VerifyMode::Verify;
-        let seq_args: Vec<(usize, usize, &[u32], usize)> = sequences
-            .iter()
-            .map(|(p, toks)| (p.slot, p.len, p.pages.as_slice(), toks.len()))
-            .collect();
-        let tables = Tables::decode(
-            &seq_args,
-            self.ranks[0].dsa.layout().pages(),
-            self.resolved.context.div_ceil(PAGE),
-        )?;
-        ensure!(tables.rows() == step.rows, "NemoChonk verify row count mismatch");
-        let tokens: Vec<u32> = sequences
-            .iter()
-            .flat_map(|(_, toks)| toks.iter().copied())
-            .collect();
-        let lane = self.decode_lane();
-        self.upload_tables(true, 0, &tables)?;
-        self.embed_wide(true, 0, lane, &tokens, media)?;
-
-        let cycle = step
-            .mode
-            .graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
-        if let Some(cycle) = cycle {
-            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
-            unsafe {
-                self.graphs
-                    .as_mut()
-                    .context("NemoChonk graph owner absent")?
-                    .begin(cycle)?;
-            }
-            self.graph_active = true;
-        }
-
-        let expert_kind = if speculative {
-            ExpertV2SourceKind::MtpVerify
-        } else {
-            ExpertV2SourceKind::Decode
-        };
-        let result =
-            self.execute_decode_plan(step.rows, tables.table_width, speculative, expert_kind);
-        if result.is_err() && self.graph_active {
-            if let Some(graphs) = &mut self.graphs {
-                graphs.abandon();
-            }
-            self.graph_active = false;
-        }
-        result?;
-
-        let head = self.head_rank();
-        let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
-        if speculative {
-            self.verified = Some(step.rows);
-        }
-        Ok(DeviceLogits {
-            ptr: out_logits.ptr,
-            rows: step.rows,
-            vocab: self.cfg.vocab_size,
-            stride: self.cfg.vocab_size,
-            stream: self.ranks[head].stream.raw,
-            greedy: None,
-        })
     }
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
@@ -2971,6 +2785,240 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         }
     }
 
+    fn mtp_draft(
+        &mut self,
+        proposals: &[Propose],
+        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
+    ) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            !self.graph_active && self.verified.is_none(),
+            "NemoChonk MTP draft inside an open step"
+        );
+        ensure!(self.mtp.is_some(), "NemoChonk mtp_draft without mounted drafter");
+        if self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
+            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
+            unsafe {
+                self.graphs
+                    .as_mut()
+                    .context("NemoChonk graph owner absent")?
+                    .begin(Cycle::Decode)?;
+            }
+            self.graph_active = true;
+        }
+        let head = self.head_rank();
+        let decode_lane = self.decode_lane();
+        let drafted = build_target(
+            &self.cfg,
+            self.library,
+            &self.ranks,
+            self.peer.as_ref(),
+            decode_lane,
+            self.logits.buffer,
+            self.graphs.as_ref().filter(|_| self.graph_active),
+        )
+        .and_then(|target| {
+            let mtp = self.mtp.as_ref().expect("checked mtp");
+            let experts = &mut self.experts;
+            self.ranks[head]
+                .stream
+                .device
+                .run(|| mtp.draft(&target, experts, proposals, select))
+        });
+        match drafted {
+            Ok(drafts) => self.complete().map(|()| drafts),
+            Err(error) => {
+                if let Some(graphs) = &mut self.graphs {
+                    graphs.abandon();
+                }
+                self.graph_active = false;
+                Err(error)
+            }
+        }
+    }
+
+    fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+        if let Some(mtp) = &self.mtp {
+            mtp.pages.discard(slot)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Execution<'a> for NemoChonkExecution<'a> {
+    fn exact_row_graphs(&self) -> bool {
+        self.graphs.as_ref().is_some_and(JoinedGraphs::attached)
+    }
+
+    fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
+        let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
+        let specs: Vec<(&[u32], usize)> = placements
+            .iter()
+            .map(|(p, end)| (p.pages.as_slice(), *end))
+            .collect();
+        let (table, offsets) = encode_packed_page_tables(&specs, capacity_entries)?;
+        let bytes = le_bytes(&table, i32::to_le_bytes);
+        let lib = self.library;
+        for rank in &self.ranks {
+            let stream = rank.stream.raw;
+            rank.stream.device.run(|| {
+                // SAFETY: `device.run` selects `rank`; `decode_ws.page_table` was reserved on `rank.stream` and `bytes` fits within capacity.
+                unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) }
+            })?;
+        }
+        Ok(offsets)
+    }
+
+    fn begin_prefill_unit(
+        &mut self,
+        unit: &Unit,
+        p: &Placement,
+        tokens: &[u32],
+        media: &MediaChunk,
+    ) -> Result<()> {
+        ensure!(
+            unit.slot < self.ranks[0].units.len(),
+            "NemoChonk unit slot {} outside admitted waves",
+            unit.slot
+        );
+        let rows = tokens.len();
+        ensure!(rows == unit.rows.len(), "NemoChonk unit token count mismatch");
+        let start = p.len + unit.rows.start;
+        let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
+        self.upload_tables(false, unit.slot, &tables)?;
+        self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
+        self.unit_state[unit.slot] = Some(UnitState {
+            rows,
+            pages: tables.table_width,
+            segments: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn begin_packed_unit(
+        &mut self,
+        unit: &Unit,
+        segments: &[PackedSegmentRef<'_>],
+        tokens: &[u32],
+    ) -> Result<()> {
+        ensure!(
+            unit.slot < self.ranks[0].units.len(),
+            "NemoChonk unit slot {} outside admitted waves",
+            unit.slot
+        );
+        let rows = tokens.len();
+        ensure!(rows == unit.rows.len(), "NemoChonk packed unit token count mismatch");
+        let tables = Tables::prefill_packed(segments)?;
+        ensure!(tables.rows() == rows, "NemoChonk packed unit row count mismatch");
+        let mut layouts = Vec::with_capacity(segments.len());
+        let mut cursor = 0usize;
+        for seg in segments {
+            let end = seg.start + seg.rows;
+            layouts.push(UnitSegmentLayout {
+                first: cursor,
+                rows: seg.rows,
+                page_table_offset: seg.page_table_offset,
+                table_width: end.div_ceil(PAGE),
+            });
+            cursor += seg.rows;
+        }
+        self.upload_tables(false, unit.slot, &tables)?;
+        self.embed_wide(false, unit.slot, unit.slot, tokens, &MediaChunk::default())?;
+        self.unit_state[unit.slot] = Some(UnitState {
+            rows,
+            pages: 0,
+            segments: layouts,
+        });
+        Ok(())
+    }
+
+    fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+        self.head_in_slot(unit.slot, unit.rows.len(), rows)
+    }
+
+    fn verify(
+        &mut self,
+        sequences: &[(&mut Placement, &[u32])],
+        step: Step,
+        media: &MediaChunk,
+    ) -> Result<DeviceLogits> {
+        ensure!(
+            self.verified.is_none(),
+            "NemoChonk speculative verify started before previous verify accepted"
+        );
+        ensure!(
+            !self.graph_active,
+            "NemoChonk decode/verify started before previous graph cycle completed"
+        );
+        ensure!(
+            step.rows > 0
+                && step.rows <= self.resolved.decode_rows
+                && step.capacity == self.resolved.decode_rows,
+            "NemoChonk decode/verify step {step:?} exceeds DECODE_ROWS {}",
+            self.resolved.decode_rows
+        );
+        let speculative = step.mode == VerifyMode::Verify;
+        let seq_args: Vec<(usize, usize, &[u32], usize)> = sequences
+            .iter()
+            .map(|(p, toks)| (p.slot, p.len, p.pages.as_slice(), toks.len()))
+            .collect();
+        let tables = Tables::decode(
+            &seq_args,
+            self.ranks[0].dsa.layout().pages(),
+            self.resolved.context.div_ceil(PAGE),
+        )?;
+        ensure!(tables.rows() == step.rows, "NemoChonk verify row count mismatch");
+        let tokens: Vec<u32> = sequences
+            .iter()
+            .flat_map(|(_, toks)| toks.iter().copied())
+            .collect();
+        let lane = self.decode_lane();
+        self.upload_tables(true, 0, &tables)?;
+        self.embed_wide(true, 0, lane, &tokens, media)?;
+
+        let cycle = step
+            .mode
+            .graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
+        if let Some(cycle) = cycle {
+            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
+            unsafe {
+                self.graphs
+                    .as_mut()
+                    .context("NemoChonk graph owner absent")?
+                    .begin(cycle)?;
+            }
+            self.graph_active = true;
+        }
+
+        let expert_kind = if speculative {
+            ExpertV2SourceKind::MtpVerify
+        } else {
+            ExpertV2SourceKind::Decode
+        };
+        let result =
+            self.execute_decode_plan(step.rows, tables.table_width, speculative, expert_kind);
+        if result.is_err() && self.graph_active {
+            if let Some(graphs) = &mut self.graphs {
+                graphs.abandon();
+            }
+            self.graph_active = false;
+        }
+        result?;
+
+        let head = self.head_rank();
+        let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
+        if speculative {
+            self.verified = Some(step.rows);
+        }
+        Ok(DeviceLogits {
+            ptr: out_logits.ptr,
+            rows: step.rows,
+            vocab: self.cfg.vocab_size,
+            stride: self.cfg.vocab_size,
+            stream: self.ranks[head].stream.raw,
+            greedy: None,
+        })
+    }
+
     fn mtp_update(
         &mut self,
         source: Source,
@@ -3035,64 +3083,6 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 Err(error)
             }
         }
-    }
-
-    fn mtp_draft(
-        &mut self,
-        proposals: &[Propose],
-        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
-    ) -> Result<Vec<Vec<u32>>> {
-        ensure!(
-            !self.graph_active && self.verified.is_none(),
-            "NemoChonk MTP draft inside an open step"
-        );
-        ensure!(self.mtp.is_some(), "NemoChonk mtp_draft without mounted drafter");
-        if self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
-            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
-            unsafe {
-                self.graphs
-                    .as_mut()
-                    .context("NemoChonk graph owner absent")?
-                    .begin(Cycle::Decode)?;
-            }
-            self.graph_active = true;
-        }
-        let head = self.head_rank();
-        let decode_lane = self.decode_lane();
-        let drafted = build_target(
-            &self.cfg,
-            self.library,
-            &self.ranks,
-            self.peer.as_ref(),
-            decode_lane,
-            self.logits.buffer,
-            self.graphs.as_ref().filter(|_| self.graph_active),
-        )
-        .and_then(|target| {
-            let mtp = self.mtp.as_ref().expect("checked mtp");
-            let experts = &mut self.experts;
-            self.ranks[head]
-                .stream
-                .device
-                .run(|| mtp.draft(&target, experts, proposals, select))
-        });
-        match drafted {
-            Ok(drafts) => self.complete().map(|()| drafts),
-            Err(error) => {
-                if let Some(graphs) = &mut self.graphs {
-                    graphs.abandon();
-                }
-                self.graph_active = false;
-                Err(error)
-            }
-        }
-    }
-
-    fn mtp_discard(&mut self, slot: usize) -> Result<()> {
-        if let Some(mtp) = &self.mtp {
-            mtp.pages.discard(slot)?;
-        }
-        Ok(())
     }
 }
 

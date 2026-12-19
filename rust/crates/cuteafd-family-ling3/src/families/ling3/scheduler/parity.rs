@@ -152,7 +152,7 @@ fn logits(rows: usize) -> DeviceLogits {
     DeviceLogits { ptr: std::ptr::null(), rows, vocab: 8, stride: 8, stream: std::ptr::null_mut(), greedy: None }
 }
 
-impl<'a> Execution<'a> for HostLing<'a> {
+impl<'a> NextnExecution<'a, Placement> for HostLing<'a> {
     type Ticket = ();
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn require_live(&self) -> Result<()> { Ok(()) }
@@ -162,19 +162,6 @@ impl<'a> Execution<'a> for HostLing<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
     fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
     fn coverage(&self) -> Option<Rc<LaunchCoverage>> { None }
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
-        let tables = Tables::build(&[(p.slot, p.len + unit.rows.start, &p.pages, tokens.len())])?;
-        let x = self.run(&tables, tokens, false);
-        self.capture.resize(self.capture.len().max(unit.rows.end), 0);
-        self.capture[unit.rows.clone()].copy_from_slice(&x);
-        self.units[unit.slot] = x;
-        Ok(())
-    }
-    fn packed_members(&self) -> usize { SLOTS }
-    fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
-        self.units[unit.slot] = self.run(tables, tokens, false);
-        Ok(())
-    }
     fn attention(&mut self, _: usize, _: &Unit) -> Result<()> { Ok(()) }
     fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> { Ok(()) }
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> { Ok(()) }
@@ -185,16 +172,6 @@ impl<'a> Execution<'a> for HostLing<'a> {
         Ok(logits(rows.len()))
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> { Ok(()) }
-    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
-        let rows: Vec<_> = sequences.iter().map(|(p, t)| (p.slot, p.len, p.pages.as_slice(), t.len())).collect();
-        let mut tables = Tables::decode(&rows, PAGES, SHAPE.context.div_ceil(64))?;
-        if self.graphs { tables = tables.padded(graphs::bucket_rows(step.rows, &live_rows::ladder(step.capacity)))?; }
-        let tokens: Vec<u32> = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect();
-        let speculative = step.mode == VerifyMode::Verify;
-        self.x = self.run(&tables, &tokens, speculative);
-        self.verified = speculative.then_some(step.rows);
-        Ok(logits(step.rows))
-    }
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let rows = self.verified.take().context("accept without a speculative verify")?;
         let tables = execution::commit_tables(kept, rows)?;
@@ -212,24 +189,6 @@ impl<'a> Execution<'a> for HostLing<'a> {
     fn cancel(&mut self, _: &Placement) -> Result<()> { self.verified = None; Ok(()) }
     fn complete(&mut self) -> Result<()> { Ok(()) }
     fn drafter(&self) -> usize { if self.drafter.is_some() { mtp::DRAFTS } else { 0 } }
-    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
-        let cache = self.drafter.as_ref().context("drafter")?;
-        let plane = match source { Source::Prefill => &self.capture, Source::Verify => &self.x };
-        mtp::catch_up(cache, catchups, SHAPE.decode_rows, &mut |rows, inputs, pending| {
-            let (records, sidecars) = &mut *cache.order().0.borrow_mut();
-            for ((row, _), input) in rows.iter().zip(inputs) {
-                let hidden = match *input {
-                    Input::Sidecar(page) => sidecars[&page],
-                    Input::Source(n) => plane[n],
-                    Input::Feedback(_) => unreachable!(),
-                };
-                records.insert(row.destination, Drafted { hidden, token: row.token, position: row.position,
-                    canonical: true });
-            }
-            for &(page, row) in pending { sidecars.insert(page, plane[row]); }
-            Ok(())
-        })
-    }
     fn mtp_draft(&mut self, proposals: &[Propose], _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>)
         -> Result<Vec<Vec<u32>>> {
         let cache = self.drafter.as_ref().context("drafter")?;
@@ -265,6 +224,50 @@ impl<'a> Execution<'a> for HostLing<'a> {
     }
     fn mtp_discard(&mut self, slot: usize) -> Result<()> {
         self.drafter.as_ref().map_or(Ok(()), |cache| cache.discard(slot))
+    }
+}
+
+impl<'a> Execution<'a> for HostLing<'a> {
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+        let tables = Tables::build(&[(p.slot, p.len + unit.rows.start, &p.pages, tokens.len())])?;
+        let x = self.run(&tables, tokens, false);
+        self.capture.resize(self.capture.len().max(unit.rows.end), 0);
+        self.capture[unit.rows.clone()].copy_from_slice(&x);
+        self.units[unit.slot] = x;
+        Ok(())
+    }
+    fn packed_members(&self) -> usize { SLOTS }
+    fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        self.units[unit.slot] = self.run(tables, tokens, false);
+        Ok(())
+    }
+    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+        let rows: Vec<_> = sequences.iter().map(|(p, t)| (p.slot, p.len, p.pages.as_slice(), t.len())).collect();
+        let mut tables = Tables::decode(&rows, PAGES, SHAPE.context.div_ceil(64))?;
+        if self.graphs { tables = tables.padded(graphs::bucket_rows(step.rows, &live_rows::ladder(step.capacity)))?; }
+        let tokens: Vec<u32> = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+        let speculative = step.mode == VerifyMode::Verify;
+        self.x = self.run(&tables, &tokens, speculative);
+        self.verified = speculative.then_some(step.rows);
+        Ok(logits(step.rows))
+    }
+    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+        let cache = self.drafter.as_ref().context("drafter")?;
+        let plane = match source { Source::Prefill => &self.capture, Source::Verify => &self.x };
+        mtp::catch_up(cache, catchups, SHAPE.decode_rows, &mut |rows, inputs, pending| {
+            let (records, sidecars) = &mut *cache.order().0.borrow_mut();
+            for ((row, _), input) in rows.iter().zip(inputs) {
+                let hidden = match *input {
+                    Input::Sidecar(page) => sidecars[&page],
+                    Input::Source(n) => plane[n],
+                    Input::Feedback(_) => unreachable!(),
+                };
+                records.insert(row.destination, Drafted { hidden, token: row.token, position: row.position,
+                    canonical: true });
+            }
+            for &(page, row) in pending { sidecars.insert(page, plane[row]); }
+            Ok(())
+        })
     }
 }
 

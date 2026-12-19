@@ -1,6 +1,8 @@
 //! NemoChonk adapter over the shared request scheduler (`shared::qwen::scheduler::schedule`)
 //! and shared prefill pipeline (`shared::prefill_pipeline::run_prefill_units`).
 pub use super::prefix::Placement;
+#[cfg(test)]
+use crate::shared::decode_graph::census::LaunchCoverage;
 use super::{
     mtp::{Catchup, MtpPages, Propose, Source},
     options::Resolved,
@@ -8,7 +10,6 @@ use super::{
     state::{DsaBank, GdpBank},
 };
 use crate::shared::{
-    decode_graph::census::LaunchCoverage,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode, TableBudget},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
@@ -35,27 +36,8 @@ const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 /// Prefix-cache message boundary for Mistral Tekken v15 chat templates.
 const MESSAGE_STARTS: [&str; 1] = ["[INST]"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VerifyMode {
-    Decode,
-    Verify,
-    Score,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Step {
-    pub mode: VerifyMode,
-    pub rows: usize,
-    pub capacity: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Kept {
-    pub slot: usize,
-    pub first_row: usize,
-    pub rows: usize,
-    pub kept: Option<usize>,
-}
+pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
+use crate::shared::speculation::nextn::Execution as NextnExecution;
 
 /// One sequence segment inside a packed prefill unit, referencing its page table slice
 /// staged in `decode_ws.plane("page_table")` before `run_prefill_units`.
@@ -68,20 +50,8 @@ pub struct PackedSegmentRef<'p> {
     pub page_table_offset: usize,
 }
 
-pub trait Execution<'a> {
-    type Ticket;
-    fn library(&self) -> &'a NativeLibrary;
-    fn require_live(&self) -> Result<()>;
-    fn shutdown(&mut self) -> Result<()>;
-    fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()>;
-    fn route(&self, block_idx: usize) -> FfnRoute;
-    fn verify_bucket_rows(&self, rows: usize) -> usize;
-    fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
-    fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
+pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>>;
-    fn replayed(&self) -> u64 {
-        0
-    }
     fn exact_row_graphs(&self) -> bool {
         false
     }
@@ -98,41 +68,18 @@ pub trait Execution<'a> {
         segments: &[PackedSegmentRef<'_>],
         tokens: &[u32],
     ) -> Result<()>;
-    fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
-    fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
-    fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Self::Ticket>;
-    fn land_experts(&mut self, block_idx: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()>;
-    fn end_unit(&mut self, unit: &Unit) -> Result<()>;
-    fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
     fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
-    fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
     fn verify(
         &mut self,
         sequences: &[(&mut Placement, &[u32])],
         step: Step,
         media: &MediaChunk,
     ) -> Result<DeviceLogits>;
-    fn accept(&mut self, kept: &[Kept]) -> Result<()>;
-    fn cancel(&mut self, p: &Placement) -> Result<()>;
-    fn complete(&mut self) -> Result<()>;
-    fn drafter(&self) -> usize {
-        0
-    }
     fn mtp_update(&mut self, _: Source, _: &[Catchup], _: &[Option<RequestMedia>]) -> Result<()> {
         bail!("NemoChonk has no admitted MTP drafter")
     }
     fn mtp_draft_device(&mut self, _: &[Propose]) -> Result<Vec<Vec<u32>>> {
         bail!("NemoChonk has no admitted MTP drafter")
-    }
-    fn mtp_draft(
-        &mut self,
-        _: &[Propose],
-        _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
-    ) -> Result<Vec<Vec<u32>>> {
-        bail!("NemoChonk has no admitted MTP drafter")
-    }
-    fn mtp_discard(&mut self, _: usize) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -1517,7 +1464,7 @@ mod tests {
         }
     }
 
-    impl<'a> Execution<'a> for Recorder<'a> {
+    impl<'a> NextnExecution<'a, Placement> for Recorder<'a> {
         type Ticket = (usize, usize);
         fn library(&self) -> &'a NativeLibrary {
             self.library
@@ -1547,6 +1494,94 @@ mod tests {
         fn coverage(&self) -> Option<Rc<LaunchCoverage>> {
             None
         }
+        fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
+            if self.fail_on_attention == Some((block_idx, unit.index)) {
+                bail!("injected attention error at block {block_idx} unit {}", unit.index);
+            }
+            self.calls.push(Call::Attention(block_idx, unit.index));
+            Ok(())
+        }
+        fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::Local(block_idx, unit.index));
+            Ok(())
+        }
+        fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<(usize, usize)> {
+            let _ = unit.reply_origins()?;
+            self.calls.push(Call::Send(block_idx, unit.index));
+            Ok((block_idx, unit.index))
+        }
+        fn land_experts(
+            &mut self,
+            block_idx: usize,
+            unit: &Unit,
+            ticket: (usize, usize),
+        ) -> Result<()> {
+            ensure!(ticket == (block_idx, unit.index), "ticket mismatch");
+            self.calls.push(Call::Land(block_idx, unit.index));
+            Ok(())
+        }
+        fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::End(unit.index));
+            let base = unit.slot * self.unit_rows;
+            if self.capture.len() < base + self.unit_rows {
+                self.capture.resize(base + self.unit_rows, None);
+            }
+            for (j, &item) in self.unit_x[unit.slot].iter().enumerate() {
+                self.capture[base + j] = Some(item);
+            }
+            Ok(())
+        }
+        fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+            self.calls.push(Call::Head(unit.index, rows.clone()));
+            Ok(dummy_logits(rows.len()))
+        }
+        fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::Commit(unit.index));
+            Ok(())
+        }
+        fn accept(&mut self, _: &[Kept]) -> Result<()> {
+            Ok(())
+        }
+        fn cancel(&mut self, _: &Placement) -> Result<()> {
+            Ok(())
+        }
+        fn complete(&mut self) -> Result<()> {
+            self.calls.push(Call::Complete);
+            Ok(())
+        }
+        fn drafter(&self) -> usize {
+            if self.mtp.is_some() {
+                super::super::mtp::DRAFTS
+            } else {
+                0
+            }
+        }
+        fn mtp_draft(
+            &mut self,
+            proposals: &[Propose],
+            _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
+        ) -> Result<Vec<Vec<u32>>> {
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            proposals
+                .iter()
+                .map(|p| {
+                    if p.depth == 0 {
+                        Ok(vec![])
+                    } else {
+                        model.draft(pages, p.slot, p.frontier, p.anchor, p.depth)
+                    }
+                })
+                .collect()
+        }
+        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
+                pages.discard(slot)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<'a> Execution<'a> for Recorder<'a> {
         fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
             self.calls.push(Call::PrepareTables(
                 placements.iter().map(|(p, end)| (p.slot, *end)).collect(),
@@ -1606,47 +1641,6 @@ mod tests {
             self.unit_x[unit.slot] = rows;
             Ok(())
         }
-        fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
-            if self.fail_on_attention == Some((block_idx, unit.index)) {
-                bail!("injected attention error at block {block_idx} unit {}", unit.index);
-            }
-            self.calls.push(Call::Attention(block_idx, unit.index));
-            Ok(())
-        }
-        fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
-            self.calls.push(Call::Local(block_idx, unit.index));
-            Ok(())
-        }
-        fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<(usize, usize)> {
-            let _ = unit.reply_origins()?;
-            self.calls.push(Call::Send(block_idx, unit.index));
-            Ok((block_idx, unit.index))
-        }
-        fn land_experts(
-            &mut self,
-            block_idx: usize,
-            unit: &Unit,
-            ticket: (usize, usize),
-        ) -> Result<()> {
-            ensure!(ticket == (block_idx, unit.index), "ticket mismatch");
-            self.calls.push(Call::Land(block_idx, unit.index));
-            Ok(())
-        }
-        fn end_unit(&mut self, unit: &Unit) -> Result<()> {
-            self.calls.push(Call::End(unit.index));
-            let base = unit.slot * self.unit_rows;
-            if self.capture.len() < base + self.unit_rows {
-                self.capture.resize(base + self.unit_rows, None);
-            }
-            for (j, &item) in self.unit_x[unit.slot].iter().enumerate() {
-                self.capture[base + j] = Some(item);
-            }
-            Ok(())
-        }
-        fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
-            self.calls.push(Call::Head(unit.index, rows.clone()));
-            Ok(dummy_logits(rows.len()))
-        }
         fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
             self.calls.push(Call::HeadRetained(unit.index, rows.clone()));
             ensure!(
@@ -1655,10 +1649,6 @@ mod tests {
             );
             Ok(dummy_logits(rows.len()))
         }
-        fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
-            self.calls.push(Call::Commit(unit.index));
-            Ok(())
-        }
         fn verify(
             &mut self,
             _: &[(&mut Placement, &[u32])],
@@ -1666,23 +1656,6 @@ mod tests {
             _: &MediaChunk,
         ) -> Result<DeviceLogits> {
             Ok(dummy_logits(step.rows))
-        }
-        fn accept(&mut self, _: &[Kept]) -> Result<()> {
-            Ok(())
-        }
-        fn cancel(&mut self, _: &Placement) -> Result<()> {
-            Ok(())
-        }
-        fn complete(&mut self) -> Result<()> {
-            self.calls.push(Call::Complete);
-            Ok(())
-        }
-        fn drafter(&self) -> usize {
-            if self.mtp.is_some() {
-                super::super::mtp::DRAFTS
-            } else {
-                0
-            }
         }
         fn mtp_update(
             &mut self,
@@ -1727,29 +1700,6 @@ mod tests {
                         hidden,
                     )?;
                 }
-            }
-            Ok(())
-        }
-        fn mtp_draft(
-            &mut self,
-            proposals: &[Propose],
-            _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
-        ) -> Result<Vec<Vec<u32>>> {
-            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
-            proposals
-                .iter()
-                .map(|p| {
-                    if p.depth == 0 {
-                        Ok(vec![])
-                    } else {
-                        model.draft(pages, p.slot, p.frontier, p.anchor, p.depth)
-                    }
-                })
-                .collect()
-        }
-        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
-            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
-                pages.discard(slot)?;
             }
             Ok(())
         }

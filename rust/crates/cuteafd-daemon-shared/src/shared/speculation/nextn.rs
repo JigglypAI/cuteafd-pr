@@ -24,6 +24,8 @@ use cuteafd_engine::prefix::{DraftBinding, DraftPageAttachment, DraftPagePool, D
 use cuteafd_engine::reserve::DraftDemand;
 
 pub mod driver;
+mod execution;
+pub use execution::{Execution, Kept, Step, VerifyMode};
 
 /// Where one row's hidden input comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
