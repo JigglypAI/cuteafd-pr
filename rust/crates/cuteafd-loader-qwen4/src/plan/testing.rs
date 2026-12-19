@@ -126,6 +126,35 @@ pub fn write_qwen4_moe_fixture(
 
 
 
+// Both the local inventory and the shared MC view writer determine the cached
+// headers. In particular, FITQ storage changes can leave codebook and bits intact.
+fn qwen4_moe_mc_template(dir: &Path, key: &str, build: impl FnOnce(&Path)) {
+    const SOURCE: &str = concat!(
+        include_str!("testing.rs"),
+        include_str!("../../../cuteafd-loader-placement/src/plan/testing.rs"),
+        include_str!("../../../cuteafd-loader-io/src/formats/exl3_storage.rs"),
+        include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+        include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"),
+    );
+    snapshot_with_source(dir, key, SOURCE.as_bytes(), build);
+}
+
+#[test]
+fn qwen4_moe_mc_template_skips_legacy_headers_and_reuses_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "qwen4-moe-mc-fitq-cache-test";
+    cuteafd_loader_placement::plan::testing::header_templates::snapshot(dir.path(), key, |root| {
+        fs::write(root.join("marker"), "legacy").unwrap();
+    });
+    qwen4_moe_mc_template(dir.path(), key, |root| {
+        fs::write(root.join("marker"), "current").unwrap();
+    });
+    assert_eq!(fs::read(dir.path().join("marker")).unwrap(), b"current");
+    fs::remove_file(dir.path().join("marker")).unwrap();
+    qwen4_moe_mc_template(dir.path(), key, |_| panic!("matching builder rebuilt headers"));
+    assert_eq!(fs::read(dir.path().join("marker")).unwrap(), b"current");
+}
+
 /// A complete synthetic MC checkpoint of Qwen4-35B-A3B in the #607 contract (section 5):
 /// every tensor of the official publication at its exact header, with the target layers'
 /// routed experts as per-expert uniform K`bits` EXL3 in `codebook`, the MTP module in source
@@ -134,7 +163,7 @@ pub fn write_qwen4_moe_fixture(
 /// table as 128 unscaled E4M3 shards plus one BF16 scale, and three core views (BF16
 /// original, K6/K8 trellis over the keep-list). Headers only: payloads are sparse holes.
 pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usize) {
-    cuteafd_loader_placement::plan::testing::header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v2"), |dir| {
+    qwen4_moe_mc_template(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-v2"), |dir| {
         write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, None)
     });
 }
@@ -143,7 +172,7 @@ pub fn write_qwen4_moe_mc_snapshot(dir: &Path, codebook: &'static str, bits: usi
 /// MCQ #718: retain the two BF16 stacks in original and index one packed
 /// expert shard from both compact views at the target package's routed width.
 pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static str, bits: usize) {
-    cuteafd_loader_placement::plan::testing::header_templates::snapshot(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v2"), |dir| {
+    qwen4_moe_mc_template(dir, &format!("qwen4-moe-mc-{codebook}-k{bits}-drafter-v2"), |dir| {
         write_qwen4_moe_mc_snapshot_uncached(dir, codebook, bits, Some(bits))
     });
 }
