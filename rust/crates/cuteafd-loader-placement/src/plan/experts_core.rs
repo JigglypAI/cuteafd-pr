@@ -6,6 +6,45 @@
 //! Admission compares descriptor ABI and native-unit width classes, retaining
 //! real native-role geometry restrictions and deprecated NVFP4 coverage.
 
+use cuteafd_loader_io::formats::exl3_storage::{exl3_module, tier_tag, FITQ_SPLIT_TIERS};
+
+/// Resolve one backbone package before the family is queried about individual
+/// operands. Native MTP and dense/core projections cannot select this package.
+pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint, layers: usize)
+    -> anyhow::Result<Option<[usize; 2]>> {
+    use cuteafd_loader_io::formats::exl3_contract::{mtp, routed};
+    let target = |name: &str| routed(name) && !mtp(name, layers);
+    if !checkpoint.tensors.iter().any(|t| t.meta.name.ends_with(".fitq") && target(&t.meta.name)) {
+        return Ok(None);
+    }
+    // The authoritative index may cover more shards than this role opened.
+    // Never guess a pair from only the hosted layers of a partial checkpoint.
+    let indexed = checkpoint.weight_map.keys().filter(|name| name.ends_with(".fitq") && target(name)).count();
+    let mut projections = 0;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut book = None;
+    // Headers are sorted by name. Keep only one projection's companions live.
+    fn stem(t: &super::checkpoint::CheckpointTensor) -> &str { super::format::split_stem(&t.meta.name).0 }
+    for group in checkpoint.tensors.chunk_by(|a, b| stem(a) == stem(b)) {
+        let stem = stem(&group[0]);
+        if !target(stem) { continue; }
+        let suffixes = group.iter().map(|t| super::format::split_stem(&t.meta.name).1).collect::<Vec<_>>();
+        let module = exl3_module(stem, &suffixes, |suffix|
+            suffixes.iter().position(|&member| member == suffix).map(|i| &group[i].meta))?;
+        anyhow::ensure!(module.codebook.is_fitq() && *book.get_or_insert(module.codebook) == module.codebook,
+            "{stem}: mixed FITQ codebooks or row-scale dtypes in backbone routed experts");
+        keys.insert(module.bits);
+        projections += 1;
+    }
+    anyhow::ensure!(projections == indexed, "incomplete FITQ routed headers: {projections} of {indexed} projections");
+    book.map(|book| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(&keys, book)).transpose()
+}
+
+pub fn fitq_package(family: &str, pair: [usize; 2], bits: usize) -> Option<String> {
+    (pair.contains(&bits) && cuteafd_ffi::FITQ_ROUTED_PAIRS.contains(&pair))
+        .then(|| format!("{family}:exl3-k{}-fitq", tier_tag(&pair)))
+}
+
 /// Spark worlds the expert transport runs.
 pub const TRANSPORT_WORLDS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -125,6 +164,8 @@ pub enum SparkRecipeRefusal {
     Placement(cuteafd_core::tp_units::UnitMapError),
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; FITQ routed experts have no compact form, so use a Spark count that divides the H128 units evenly")]
     UnevenFitq { package: String, world: usize },
+    #[error("{package} TP{world} has no measured Spark FITQ buffer census")]
+    MissingFitqCensus { package: String, world: usize },
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
     UnevenWorld { package: String, world: usize },
     #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 EXL3 experts have no Spark layouts yet (#630). Use RTX coordinators (--spark-ranks 0). K4 packages run on 1, 2 or 4 Sparks.")]
@@ -365,8 +406,17 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let nemochonk = matches!(family, "nemochonk_nano" | "nemochonk_flash");
-    let fitq = (format == "exl3-k4q4k6-fitq" && matches!(family, "glmf" | "qwen4moe"))
-        || (nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq"));
+    let fitq = matches!(family, "glmf" | "qwen4moe") && format.ends_with("-fitq");
+    if fitq {
+        let pair = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter()
+            .find(|pair| format == format!("exl3-k{}-fitq", tier_tag(*pair)))
+            .ok_or_else(|| SparkRecipeRefusal::UnknownPackage(key.into()))?;
+        // Geometry coverage alone cannot price a different pair's Spark buffers.
+        if *pair != FITQ_SPLIT_TIERS {
+            return Err(SparkRecipeRefusal::MissingFitqCensus { package: key.into(), world });
+        }
+    }
+    let fitq = fitq || (nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887), and NemoChonk MUL1 K2.5+K3.
     let half_rate = matches!(family, "v41" | "nemochonk_nano" | "nemochonk_flash") && format == "exl3-k2p53-mul1";

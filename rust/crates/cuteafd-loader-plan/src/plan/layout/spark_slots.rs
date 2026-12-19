@@ -223,6 +223,13 @@ pub fn catalog_owner_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalo
         cuteafd_loader_placement::plan::fitq_prefill::Request::default(), None).map(|(bytes, _)| bytes)
 }
 
+// A family-wide calibration cannot attest another FITQ tier pair. Resolve
+// those owners through the package recipe and exact manifests or census.
+fn needs_fitq_package(catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> bool {
+    catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq()
+        && exl3.decoder_tiers() != cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS)
+}
+
 /// Shared catalog-owner dispatch with the launch's `EXL3_PREFILL` request and optional
 /// `PROGRAMS.json` manifest path. The package decides what runs
 /// ([`cuteafd_loader_placement::plan::fitq_prefill::Request::routed_for`]).
@@ -245,7 +252,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     }
     let geometry = catalog.routed_experts().geometry()?;
     let rows = exl3_census();
-    if calibrated_exl3_prefill(family).is_some()
+    if !needs_fitq_package(catalog) && calibrated_exl3_prefill(family).is_some()
         && !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3"
             && row["width"].is_number() && row.get("world").is_none()) {
         let segment_width = working.selected_ranks().contains(&rank)
@@ -1034,7 +1041,7 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
             (Some((geometry, formats)), SparkBackend::Fp8) => fp8_owner_bytes(&family, *geometry, formats, extent),
             (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
-            _ if sized_from_package(&family, backend) =>
+            _ if sized_from_package(&family, backend) || needs_fitq_package(catalog) =>
                 catalog_owner_bytes_with(catalog, &family, working, rank, extent,
                     prefill, manifest).map(|(bytes, _)| bytes),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes_for(&family, geometry, extent, segment_width, fitq),

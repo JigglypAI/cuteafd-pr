@@ -292,7 +292,7 @@ fn mc_package_follows_the_routed_width_family() {
         (2, Fitq, None), (3, Fitq, None), (25, Fitq, None),
         (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
         (25, Mcg, None), (25, Mul1, None)] {
-        assert_eq!(mc_package(bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
+        assert_eq!(mc_package(Some([4, 1046]), bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
     }
 }
 
@@ -635,6 +635,20 @@ pub(super) fn check_mc_routed_int8_prefill(quant: &Quant) -> anyhow::Result<()> 
     }
     if !a8 {
         return Ok(());
+    }
+    // Every retained capacity must agree with the checkpoint, even if
+    // the directory name and all other A16/A8 manifests are correct.
+    let path = package.join("rtx-tp1/m2048-a8/v41_exl3.json");
+    let original: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for (field, wrong, reason) in [
+        ("bits", serde_json::json!([1046, 4]), "FITQ decoder tiers"),
+        ("fitq_srow_bytes", serde_json::json!(4), "differs from checkpoint"),
+    ] {
+        let mut bad = original.clone();
+        bad[field] = wrong;
+        std::fs::write(&path, serde_json::to_vec(&bad)?)?;
+        let error = read(1, Request::Int8).unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
     }
     // Drop the A8 siblings: the package now ships A16 programs only and auto resolves exact; int8 is refused.
     for gpus in [1usize, 2] {

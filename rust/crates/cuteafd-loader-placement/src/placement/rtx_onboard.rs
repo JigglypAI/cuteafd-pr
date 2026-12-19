@@ -263,6 +263,10 @@ pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std
             && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
         ensure!(!geometry.exl3_bf16_input() || value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16")),
             "{}/m{capacity} must take BF16 token rows", root.display());
+        if exl3.codebook().is_fitq() {
+            ensure!(value["bits"] == serde_json::json!(exl3.decoder_tiers()),
+                "{}/m{capacity} FITQ decoder tiers differ from {:?}", root.display(), exl3.decoder_tiers());
+        }
         if ernie {
             ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))
                 && value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16"))

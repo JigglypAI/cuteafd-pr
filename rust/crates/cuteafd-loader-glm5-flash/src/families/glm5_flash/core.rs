@@ -1533,7 +1533,7 @@ mod tests {
                 let dir = share.join(format!("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp{tp}/m{capacity}"));
                 std::fs::create_dir_all(&dir)?;
                 std::fs::write(dir.join("v41_exl3.json"), json!({
-                    "codebook": "fitq", "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
+                    "codebook": "fitq", "bits": [4, 1046], "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
                     "capacity": capacity, "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
                     "buffers": {
                         "scratch": {"bytes": capacity * 64, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},

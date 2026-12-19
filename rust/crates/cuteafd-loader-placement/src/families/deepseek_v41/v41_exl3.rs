@@ -341,22 +341,35 @@ impl V41Exl3Manifest {
     }
 }
 
+/// Decode the union of routed projection keys, never their numeric sort order.
+/// Uniform checkpoints retain the two established empty-tier conventions. A
+/// single half-step code cannot identify its neighbour without an explicit ABI.
+pub(crate) fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
+    let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().copied().filter(|pair| {
+        keys.iter().all(|key| pair.contains(key))
+            && (keys.len() == 2 || (keys.len() == 1 && matches!(*pair, FITQ_FQ_TIERS | FITQ_SPLIT_TIERS)))
+    });
+    let pair = candidates.next().with_context(|| format!(
+        "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"))?;
+    ensure!(candidates.next().is_none(), "ambiguous FITQ routed marker set {keys:?}");
+    ensure!(book == cuteafd_loader_io::Exl3Codebook::FitqF32 || matches!(pair, FITQ_SPLIT_TIERS | FITQ_FQ_TIERS),
+        "FITQ 2.0 decoder pair {pair:?} requires FP32 row scales");
+    Ok(pair)
+}
+
 pub fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
     use cuteafd_loader_io::formats::exl3_storage::{
-        bits_tag, tier_tag, Exl3Codebook, EXL3_K2P5, FITQ_FQ_TIERS, FITQ_SPLIT_TIERS, MUL1_K2P5_TIERS,
+        bits_tag, Exl3Codebook, EXL3_K2P5, MUL1_K2P5_TIERS,
     };
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
     if fitq_projections(projections) {
-        ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
-        if bits.iter().all(|b| FITQ_FQ_TIERS.contains(b)) {
-            return Ok(FITQ_FQ_TIERS.to_vec());
-        }
-        let widths = format!("K{{{}}}", bits.iter().map(|&b| tier_tag(&[b])).collect::<Vec<_>>().join(", "));
-        ensure!(bits.iter().all(|b| FITQ_SPLIT_TIERS.contains(b)),
-            "unsupported: EXL3 FITQ routed experts at {widths}");
-        return Ok(FITQ_SPLIT_TIERS.to_vec());
+        let book = projections.values().next().context("missing FITQ projections")?.codebook;
+        ensure!(projections.values().all(|p| p.codebook == book),
+            "mixed FITQ codebooks or row-scale dtypes in one decoder package");
+        return Ok(fitq_decoder_pair(&bits, book)?.to_vec());
     }
     // ExLlamaV3 half-rate MUL1 K=2.5 (width key 25, 40 int16/tile) decodes in the
     // ordered [25, 3] (k2p53-mul1) package, either uniform K=2.5 (leaving K=3 empty;
@@ -406,7 +419,7 @@ fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
 /// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
 /// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
 /// uniform K3 on k23 and a uniform K5 on k45. FITQ can use an explicitly
-/// exported pair, otherwise only fq2/fq3 or t4/q4k6 is inferred. MUL1 K=2.5 always uses [25, 3].
+/// exported pair, otherwise the marker union selects its pair. MUL1 K=2.5 always uses [25, 3].
 pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
@@ -419,11 +432,13 @@ pub fn decoder_family_preferring(
         // must match the exported ABI in the declared order, even for an empty tier.
         if preferred.iter().any(|&key| key > 8) {
             ensure!(preferred.len() % 2 == 0, "incomplete FITQ decoder pair");
-            return preferred.chunks_exact(2).find(|pair| {
-                cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|native| native.as_slice() == *pair)
-                    && projections.values().all(|p| pair.contains(&p.bits))
-            }).map(<[usize]>::to_vec)
-                .with_context(|| format!("no exported FITQ pair in {preferred:?} covers the routed experts"));
+            let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().filter(|pair|
+                preferred.chunks_exact(2).any(|choice| choice == pair.as_slice())
+                    && projections.values().all(|p| pair.contains(&p.bits)));
+            let selected = candidates.next()
+                .with_context(|| format!("no exported FITQ pair in {preferred:?} covers the routed experts"))?;
+            ensure!(candidates.next().is_none(), "ambiguous FITQ decoder pairs in {preferred:?}");
+            return Ok(selected.to_vec());
         }
         return decoder_family(projections);
     }
@@ -618,12 +633,13 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let nemochonk = family == Some("nemochonk");
     let deepseek_v41 = family == Some("deepseek_v41")
         || config.get("model_type").and_then(Value::as_str) == Some("deepseek_v41");
-    // Qwen4 MoE selects its package from the target alone. Native MTP may
+    // Qwen4 MoE and GLM Flash FITQ select packages from the target alone. Native MTP may
     // use that package only if it already covers every stored draft width.
     // DeepSeek-V4.1 decouples backbone decoder tiers from draft (dSpark) tiers
     // so multi-tier backbones (e.g. [25, 3]) and distinct draft tiers (e.g. [3, 4])
     // each select their own 2-tier package family.
-    let scope = if config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe") {
+    let scope = if config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe")
+        || (family == Some("glm5_flash") && compact["codebook"] == "fitq") {
         TierScope::Backbone
     } else if deepseek_v41 {
         TierScope::BackboneAndDraft

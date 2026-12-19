@@ -3037,6 +3037,75 @@ fn glm5_flash_mixed_exl3_tiers_share_one_package() {
     assert_eq!(report.expert_storage, Some(Exl3StorageSource::Headers));
 }
 
+/// Exercise both family descriptors against the exporter's actual ordered
+/// tags. The second tier appears only in a later layer's down projection.
+#[test]
+fn fitq_checkpoint_pair_follows_all_backbone_projections() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::experts_core::{spark_recipe, SparkRecipeRefusal};
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
+    let output = std::process::Command::new("python3")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/lib"))
+        .args(["-B", "-c", "import json, _fitq_aot as t; print(json.dumps(list(t.FITQ_NATIVE_TAGS.items())))"])
+        .output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let exports: Vec<([usize; 2], String)> = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(exports.iter().map(|(pair, _)| *pair).collect::<Vec<_>>(), cuteafd_ffi::FITQ_ROUTED_PAIRS);
+    for (pair, tag) in exports {
+        assert_eq!(layout::spark_slots::exl3_tiers_have_segments(&pair), pair == FITQ_SPLIT_TIERS);
+        for (family, name, mut config, hidden, intermediate, worlds) in [
+            (&cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH as &dyn Family,
+                "glmf", glm5_flash_config(3), 4096, 2048, &[1, 2, 4, 8][..]),
+            (&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE,
+                "qwen4moe", qwen4_moe_mc_config("fitq", pair[0]), 2048, 512, &[1, 2, 4][..]),
+        ] {
+            config["quantization_config"] = qwen4_moe_mc_config("fitq", pair[0])["quantization_config"].clone();
+            config["quantization_config"]["fitq_format"] = json!(3);
+            let mut tensors = Vec::new();
+            for (layer, proj, n, k, key) in [
+                (1, "up_proj", intermediate, hidden, pair[0]),
+                (2, "gate_proj", intermediate, hidden, pair[0]),
+                (2, "down_proj", hidden, intermediate, pair[1]),
+            ] {
+                let stem = format!("model.language_model.layers.{layer}.mlp.experts.0.{proj}");
+                tensors.extend(exl3_codebook(&stem, n, k, key, "fitq"));
+            }
+            for (name, dtype, shape) in &mut tensors {
+                if name.ends_with(".fitq_srow") { *dtype = "F32"; }
+                if name.ends_with(".suh") || name.ends_with(".svh") { *shape = vec![shape[0] / 128, 128]; }
+            }
+            // Neither the dense core nor a draft projection selects the target decoder.
+            tensors.extend(exl3_codebook("model.language_model.layers.1.self_attn.o_proj", hidden, hidden, 8, "fitq"));
+            tensors.extend(exl3_codebook("mtp.layers.0.mlp.experts.0.up_proj", intermediate, hidden, 4, "fitq"));
+            let dir = snapshot(config, &tensors);
+            let mut checkpoint = Checkpoint::open(dir.path())?;
+            let model = family.open(&checkpoint)?;
+            let package = format!("{name}:exl3-k{tag}-fitq");
+            for (stem, members) in format::group_by_stem(&checkpoint.tensors) {
+                if !stem.starts_with("model.") || !stem.contains(".mlp.experts.") { continue; }
+                let role = family.classify(model.spec(), &members["trellis"].meta.name).unwrap();
+                let mut operand = format::detect(&members)?;
+                model.accepts(&role, &stem, &mut operand).map_err(anyhow::Error::msg)?;
+                let contract = model.experts(&operand).unwrap();
+                assert_eq!(contract.package, package);
+                if pair != FITQ_SPLIT_TIERS { assert!(contract.spark_worlds.is_empty()); }
+            }
+            // A header subset that lost the sole second-tier projection
+            // cannot select the uniform package of its remaining markers.
+            checkpoint.tensors.retain(|t| !t.meta.name.contains(".down_proj."));
+            let error = cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(
+                &checkpoint, model.spec().layers.len()).unwrap_err();
+            assert!(error.to_string().contains("incomplete FITQ routed headers"), "{error}");
+            if pair != FITQ_SPLIT_TIERS {
+                for &world in worlds {
+                    assert!(matches!(spark_recipe(&package, intermediate, world),
+                        Err(SparkRecipeRefusal::MissingFitqCensus { .. })));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The MC-FITQ form of `tensors`' routed EXL3 experts: `.mcg` becomes `.fitq`
 /// and each projection gains `fitq_srow` F16 `[N]` beside its `svh`.
 fn fitq_routed(tensors: &[Tensor]) -> Vec<Tensor> {

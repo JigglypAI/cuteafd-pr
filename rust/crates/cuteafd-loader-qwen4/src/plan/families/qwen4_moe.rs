@@ -1,7 +1,7 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ K4 experts, MCG or MUL1 K2, on the shared
+//! quant (MCG, MUL1 or FITQ routed experts on the shared
 //! EXL3 executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619, #631), or the
 //! original BF16 keep-list converted to block FP8 at load (fp8-compact, #613). Placement
 //! is the shared `QwenMoe` recipe. A layout without a hardware result serves and warns (`measured`).
@@ -136,11 +136,13 @@ impl Family for Qwen4Moe {
                 "hyper-connections {} (low rank {}), indexer budget {}; routed experts {}",
                 cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
                     Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
-                    Publication::Exl3 => "MC EXL3 K2/K3/K4 (exl3-qwen4moe packages, BF16 token rows)".into(),
+                    Publication::Exl3 => "MC EXL3 K2/K3/K4/K5 or FITQ (exl3-qwen4moe packages, BF16 token rows)".into(),
                 }
             )],
         };
-        Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view() }))
+        let fitq_pair = cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint, cfg.layers)
+            .map_err(ConfigError::from_anyhow)?;
+        Ok(Box::new(Model { cfg, spec, publication, codebook, fitq_pair, core_view: checkpoint.core_view() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -158,7 +160,7 @@ impl Family for Qwen4Moe {
                 "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 or \
                     MC EXL3 storage".to_string(),
                 format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; MC quants \
-                    run per-expert EXL3 K4 (MCG, MUL1 or FITQ), or K2 (MCG or MUL1) on the \
+                    run per-expert EXL3 MCG, MUL1 or FITQ on the \
                     exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (
@@ -203,7 +205,7 @@ impl Family for Qwen4Moe {
             };
             match config["quantization_config"]["quant_method"].as_str() {
                 // The decoder tiers follow the target layers' stored widths: k23 (K2 or K3) or k45 (K4 or
-                // K5) for MCG/MUL1, t4/q4k6 for FITQ. The first
+                // K5) for MCG/MUL1, the ordered marker pair for FITQ. The first
                 // preferred pair that covers the stored bits wins: a uniform K3 lands on k23's K3 tier (its
                 // own family would be [3, 4], which no package ships) and a uniform K5 on k45's K5 tier.
                 Some("exl3") => cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3_catalog_or_read(snapshot, shape, &[2, 3, 4, 5], checkpoint),
@@ -215,6 +217,7 @@ impl Family for Qwen4Moe {
 }
 
 struct Model {
+    fitq_pair: Option<[usize; 2]>,
     cfg: Qwen4Config,
     spec: ModelSpec,
     publication: Publication,
@@ -342,7 +345,7 @@ impl FamilyModel for Model {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     // The MTP layer's experts run whole on RTX rank 0 from the target's package (#615).
-                    Publication::Exl3 => mc_routed(operand, "MC native MTP experts"),
+                    Publication::Exl3 => mc_routed(self.fitq_pair, operand, "MC native MTP experts"),
                 }
             }
             Component::Vision => {
@@ -358,7 +361,7 @@ impl FamilyModel for Model {
                 match self.publication {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
-                    Publication::Exl3 => mc_routed(operand, "MC routed experts"),
+                    Publication::Exl3 => mc_routed(self.fitq_pair, operand, "MC routed experts"),
                 }
             }
             // Compact core views (k8-compact, k6-compact): every keep-list projection is one whole
@@ -423,9 +426,9 @@ impl FamilyModel for Model {
             return None;
         }
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
-            let package = mc_package(bits, codebook)?;
+            let package = mc_package(self.fitq_pair, bits, codebook)?;
             return Some(ExpertContract {
-                // Spark ranks require an even H128 split of the K4 package.
+                // Spark ranks require an even H128 split of a measured package.
                 spark_worlds: cuteafd_loader_placement::plan::experts_core::spark_worlds(&package, self.cfg.moe_intermediate),
                 package,
                 block: 128,
@@ -447,18 +450,20 @@ impl FamilyModel for Model {
 /// An MC EXL3 routed operand (target or MTP layer) at a width some qwen4moe package decodes
 /// ([`mc_package`]); whether the target's package decodes the MTP layer's width is checked
 /// where the package is known (`moe_plan::Exl3Experts::with_mtp`).
-fn mc_routed(operand: &QuantOperand, what: &str) -> Result<(), String> {
-    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook).is_some()),
+fn mc_routed(fitq_pair: Option<[usize; 2]>, operand: &QuantOperand, what: &str) -> Result<(), String> {
+    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(fitq_pair, bits, codebook).is_some()),
         || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2/K3 MCG or MUL1 \
-         (qwen4moe:exl3-k23[-mul1]) or FITQ t4/q4k6 (qwen4moe:exl3-k4q4k6-fitq), found {}", describe(operand)))
+         (qwen4moe:exl3-k23[-mul1]) or the target FITQ decoder pair {fitq_pair:?}, found {}", describe(operand)))
 }
 
-fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {
-    let tiers = match (bits, codebook.is_fitq()) {
-        (4 | 5, false) => "k45",
-        (2 | 3, false) => "k23",
-        (4 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6, true) => "k4q4k6",
+fn mc_package(fitq_pair: Option<[usize; 2]>, bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {
+    if codebook.is_fitq() {
+        return cuteafd_loader_placement::plan::experts_core::fitq_package("qwen4moe", fitq_pair?, bits);
+    }
+    let tiers = match bits {
+        4 | 5 => "k45",
+        2 | 3 => "k23",
         _ => return None,
     };
     Some(format!("qwen4moe:exl3-{tiers}{}", codebook.package_suffix()))

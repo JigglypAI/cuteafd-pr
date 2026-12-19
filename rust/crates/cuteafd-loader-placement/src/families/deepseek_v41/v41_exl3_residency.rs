@@ -1499,6 +1499,9 @@ pub(super) mod tests {
                 for p in manifest.projections.values_mut() { p.codebook = FitqF32; }
                 assert_eq!(decoder_family_preferring(&manifest.projections, pair)?, *pair);
                 assert!(decoder_family_preferring(&manifest.projections, &[pair[1], pair[0]]).is_err());
+                if occupied == pair {
+                    assert_eq!(decoder_family_preferring(&manifest.projections, &[3, 4])?, *pair);
+                }
                 if *pair == [2020, 2030] {
                     assert_eq!(decoder_family_preferring(&manifest.projections, &[])?, *pair);
                     assert_eq!(cuteafd_loader_io::formats::exl3_storage::tier_tag(pair), "fq2fq3");
@@ -1511,6 +1514,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn fitq_inference_rejects_ambiguous_and_unexported_marker_sets() {
+        use crate::families::deepseek_v41::v41_exl3::decoder_family;
+        for keys in [&[10325][..], &[10235], &[10345], &[1035], &[2030, 1046], &[2020, 2030, 4]] {
+            let mut manifest = fixture_geometry(keys, 4096, 2048, 8);
+            for p in manifest.projections.values_mut() { p.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32; }
+            assert!(decoder_family(&manifest.projections).is_err(), "{keys:?}");
+            if keys == [10325] {
+                use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
+                assert!(decoder_family_preferring(&manifest.projections, &[2020, 10325, 10325, 2030]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn fitq_q_tiers_place_their_native_factor_before_the_row_table() -> Result<()> {
         let tiers = [10325, 10235];
         let mut manifest = fixture_geometry(&tiers, 4096, 2048, 8);
@@ -1520,7 +1537,8 @@ pub(super) mod tests {
             for projection in manifest.projections.values_mut() { projection.codebook = codebook; }
             manifest.decoder_tiers = decoder_family_preferring(&manifest.projections, &tiers)?;
             assert_eq!(manifest.decoder_tiers(), tiers);
-            for bad in [&[][..], &[10235, 10325], &[10325], &[10325, 4], &[25, 3]] {
+            assert_eq!(decoder_family_preferring(&manifest.projections, &[]).is_ok(), codebook.row_scale_bytes(1) == 4);
+            for bad in [&[10235, 10325][..], &[10325], &[10325, 4], &[25, 3]] {
                 assert!(decoder_family_preferring(&manifest.projections, bad).is_err());
             }
             let plan = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0)?;
