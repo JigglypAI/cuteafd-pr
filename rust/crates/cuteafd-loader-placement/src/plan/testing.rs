@@ -1474,18 +1474,15 @@ pub fn write_mc_snapshot(dir: &Path, config: &Value, tensors: &[Tensor],
 pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>) {
-    write_mc_views(dir, config, tensors, target, mtp, &[], &[], None);
+    write_mc_views(dir, config, tensors, target, mtp, &[], &[]);
 }
 
 // The drafter experts in #718 change both their names and their packing across
 // views. They cannot be represented by the one-to-one dense-core conversion.
-/// `routed_q`: the FITQ Q width key (#796) the routed experts store, whose tiles the headers
-/// read as t2 / t3; their storage entries name it.
-#[allow(clippy::too_many_arguments)]
 pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>,
-    native_draft: &[Tensor], compact_draft: &[Tensor], routed_q: Option<usize>) {
+    native_draft: &[Tensor], compact_draft: &[Tensor]) {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
@@ -1552,16 +1549,13 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
         let weights: BTreeMap<_, _> = active().map(|(name, ..)| (name.clone(),
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
-        let key = |stem: &str, width: usize| if width == 40 && codebook == "fitq" {
-                cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5
-            } else if width == 96 && codebook == "fitq" {
-                cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6
-            }
-            else if let Some(q) = routed_q.filter(|&q| cuteafd_loader_io::formats::exl3_storage::trellis_width(q) == width
-                && cuteafd_loader_io::formats::exl3_contract::routed(stem)) { q }
-            else { width / 16 };
+        let key = |width: usize| match (codebook, width) {
+            ("fitq", 40) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5,
+            ("fitq", 96) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6,
+            _ => width / 16,
+        };
         let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
-            .map(|stem| (stem.to_owned(), key(stem, shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
+            .map(|stem| (stem.to_owned(), key(shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
         if let Some(source) = config.get("quantization_config").and_then(Value::as_object) {

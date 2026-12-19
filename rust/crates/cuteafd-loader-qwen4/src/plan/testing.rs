@@ -258,8 +258,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft,
-        None);
+    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST);

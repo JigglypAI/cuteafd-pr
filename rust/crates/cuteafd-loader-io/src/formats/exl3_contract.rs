@@ -72,7 +72,7 @@ fn routed_bits(key: &str, value: &Value, book: Option<&str>) -> Result<usize> {
             return Ok(id);
         }
     }
-    if matches!(book, Some("fitq" | "mul1")) && declares_bits(value, EXL3_K2P5) {
+    if book == Some("mul1") && declares_bits(value, EXL3_K2P5) {
         return Ok(EXL3_K2P5);
     }
     bits(key, value, 8)
@@ -284,7 +284,6 @@ fn check_gptqmodel_manifest_with_role(
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
         ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v))
-            || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5)
             || super::exl3_storage::FITQ_STREAMS.into_iter().any(|id| super::exl3_storage::declares_bits(&manifest["bits"], id)),
             "EXL3 FITQ base bits must be 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5 or 6 (routed FITQ), not {}", manifest["bits"]);
     } else if manifest["codebook"] == "mul1" {
@@ -542,7 +541,7 @@ mod tests {
         use crate::formats::exl3_storage::{bits_per_weight, EXL3_K2P5, FITQ_STREAMS, FITQ_Q3K2P5, FITQ_Q4K6};
         let fitq = |bits| Exl3Module { codebook: Exl3Codebook::Fitq, bits,
             input_features: 128, output_features: 128, tensors: BTreeMap::new() };
-        for routed in [4, FITQ_Q3K2P5, FITQ_Q4K6].into_iter().chain(FITQ_STREAMS) {
+        for routed in [4, FITQ_Q4K6].into_iter().chain(FITQ_STREAMS) {
             let rate = bits_per_weight(routed);
             let declared = if rate.fract() == 0.0 { serde_json::json!(rate as usize) } else { serde_json::json!(rate) };
             let storage = BTreeMap::from([

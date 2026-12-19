@@ -167,9 +167,9 @@ pub const FITQ_Q2K3P5: usize = 10235;
 pub const FITQ_Q3K4P5: usize = 10345;
 pub const FITQ_Q3K5: usize = 1035;
 pub const FITQ_Q3K5P5: usize = 10355;
-/// Format-2 stream codes whose tile sizes differ from MUL1 K2.5.
-pub(super) const FITQ_STREAMS: [usize; 4] =
-    [FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
+/// Format-2 stream codes always carry explicit rotations.
+pub(super) const FITQ_STREAMS: [usize; 5] =
+    [FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
 /// The 96-int16 tile code uses a constant unit in the kernel.
 pub const FITQ_Q4K6: usize = 1046;
 /// Width keys distinct from a numeric bpw or shared across codebooks.
@@ -263,7 +263,7 @@ pub fn bits_per_weight(bits: usize) -> f64 {
 /// A width key as a package and label tag: `2p5` for half-rate K=2.5, `q3k2` for a FITQ Q code,
 /// `q4k6` for the second 6-bit code, the integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
-    if FITQ_STREAMS.contains(&bits) || bits == FITQ_Q3K2P5 { Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into() }
+    if FITQ_STREAMS.contains(&bits) { Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into() }
     else if bits == EXL3_K2P5 { "2p5".into() }
     else if fitq_shares_width(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
     else { bits.to_string() }
@@ -272,7 +272,7 @@ pub fn bits_tag(bits: usize) -> String {
 /// Whether a JSON `bits_per_weight` (or base `bits`) declares the width key `bits`: the
 /// numeric rate, independent of the code id.
 pub fn declares_bits(value: &Value, bits: usize) -> bool {
-    if FITQ_STREAMS.contains(&bits) || matches!(bits, EXL3_K2P5 | FITQ_Q3K2P5) { value.as_f64() == Some(bits_per_weight(bits)) }
+    if FITQ_STREAMS.contains(&bits) || bits == EXL3_K2P5 { value.as_f64() == Some(bits_per_weight(bits)) }
     else if fitq_shares_width(bits) { value.as_u64() == Some((bits % 10) as u64) }
     else { value.as_u64() == Some(bits as u64) }
 }
@@ -471,8 +471,6 @@ pub fn exl3_module<'a>(
     let stream = FITQ_STREAMS.into_iter().find(|&key| fitq && trellis_width(key) == *packed);
     let bits = if half_rate_codebook && *packed == trellis_width(EXL3_K2P5) {
         EXL3_K2P5
-    } else if fitq && *packed == trellis_width(FITQ_Q3K2P5) {
-        FITQ_Q3K2P5
     } else if fitq && *packed == trellis_width(FITQ_Q4K6) {
         FITQ_Q4K6
     } else if let Some(key) = stream {
@@ -492,7 +490,7 @@ pub fn exl3_module<'a>(
         return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{label} (expected {expected})",
             trellis.byte_length)));
     }
-    if fitq && stream.is_none() && !matches!(bits, FITQ_Q3K2P5 | 4 | FITQ_Q4K6 | 8) {
+    if fitq && stream.is_none() && !matches!(bits, 4 | FITQ_Q4K6 | 8) {
         return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (unsupported FITQ rate)")));
     }
     // Keep routed-only codes out of the dense core loader.
@@ -880,9 +878,6 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
 /// FITQ storage entries must name the code selected by the headers.
 fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
     let code = module.codebook.native_name(module.bits);
-    if declared.and_then(Value::as_str) == Some("fitq_q3k2p5") && !module.states_rotation() {
-        return Err("fitq_q3k2p5 requires explicit FITQ format 2 rotations".into());
-    }
     match (module.codebook.marker_book(), declared) {
         (Exl3Codebook::Fitq, Some(value)) if value.as_str() == Some(code) => Ok(()),
         (Exl3Codebook::Fitq, Some(value)) => Err(format!("storage codebook {value} disagrees with the K{} FITQ headers ({code})", bits_tag(module.bits))),
