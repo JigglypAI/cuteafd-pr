@@ -100,6 +100,7 @@ pub struct CountersSnapshot {
     pub eager_hard_stop: u64,
     pub eager_sealed: u64,
     pub eager_preference: u64,
+    pub eager_unmeasured_cycle: u64,
     pub eager_other: u64,
 }
 
@@ -127,6 +128,7 @@ impl CountersSnapshot {
             out.eager_hard_stop = out.eager_hard_stop.saturating_add(c.eager_hard_stop);
             out.eager_sealed = out.eager_sealed.saturating_add(c.eager_sealed);
             out.eager_preference = out.eager_preference.saturating_add(c.eager_preference);
+            out.eager_unmeasured_cycle = out.eager_unmeasured_cycle.saturating_add(c.eager_unmeasured_cycle);
             out.eager_other = out.eager_other.saturating_add(c.eager_other);
         }
         out
@@ -154,6 +156,7 @@ impl CountersSnapshot {
             eager_hard_stop: self.eager_hard_stop.saturating_sub(before.eager_hard_stop),
             eager_sealed: self.eager_sealed.saturating_sub(before.eager_sealed),
             eager_preference: self.eager_preference.saturating_sub(before.eager_preference),
+            eager_unmeasured_cycle: self.eager_unmeasured_cycle.saturating_sub(before.eager_unmeasured_cycle),
             eager_other: self.eager_other.saturating_sub(before.eager_other),
         }
     }
@@ -273,14 +276,16 @@ impl CompletedCycleObservation {
                 && self.counters_delta.eager_vampire == 0
                 && self.counters_delta.eager_sealed == 0
                 && self.counters_delta.eager_preference == 0
+                && self.counters_delta.eager_unmeasured_cycle == 0
                 && self.counters_delta.eager_other == 0,
-            "{phase}: eager fallback occurred during census step (eager_runs={}, floor_skips={}, hard_stop={}, projected_hard_stop={}, soft_room={}, vampire={}, other={})",
+            "{phase}: eager fallback occurred during census step (eager_runs={}, floor_skips={}, hard_stop={}, projected_hard_stop={}, soft_room={}, vampire={}, unmeasured_cycle={}, other={})",
             self.counters_delta.eager_runs,
             self.counters_delta.physical_floor_skips,
             self.counters_delta.eager_hard_stop,
             self.counters_delta.eager_projected_hard_stop,
             self.counters_delta.eager_soft_room,
             self.counters_delta.eager_vampire,
+            self.counters_delta.eager_unmeasured_cycle,
             self.counters_delta.eager_other,
         );
         ensure!(
@@ -997,6 +1002,16 @@ mod tests {
         let mut eager = clean.clone();
         eager.counters_delta.eager_runs = 1;
         assert!(eager.validate_census_step(41, 0, false).is_err());
+
+        let mut blocked = clean.clone();
+        let before = CountersSnapshot { eager_unmeasured_cycle: 2, ..Default::default() };
+        let cycles = HashMap::from([
+            (Cycle::Decode, Counters { captures: 41, eager_unmeasured_cycle: 2, ..Default::default() }),
+            (Cycle::Verify, Counters { eager_unmeasured_cycle: 1, ..Default::default() }),
+        ]);
+        blocked.counters_delta = CountersSnapshot::from_cycles(&cycles).delta_since(&before);
+        let error = blocked.validate_census_step(41, 0, false).unwrap_err();
+        assert!(error.to_string().contains("unmeasured_cycle=1"));
 
         let mut donor = clean.clone();
         donor.counters_delta.donor_rekeys = 1;

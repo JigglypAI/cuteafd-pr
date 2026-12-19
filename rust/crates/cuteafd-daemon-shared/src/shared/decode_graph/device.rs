@@ -176,6 +176,9 @@ pub struct Counters {
     pub eager_hard_stop: u64,
     pub eager_sealed: u64,
     pub eager_preference: u64,
+    /// An otherwise eligible miss could not join a prior cycle's unmeasured capture batch.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub eager_unmeasured_cycle: u64,
     pub eager_other: u64,
 }
 
@@ -2977,10 +2980,11 @@ impl DeviceCache {
         let sealed = site.spans_devices && cross_device_capture_sealed();
         // A physical sample covers the entire outstanding capture batch. Do
         // not mix a newer capture cycle into that batch before its proof.
-        let allowed = site.preference != Preference::Eager && estimate > 0 && !sealed
-            && (!self.event_completion || !self.unmeasured || self.capture_frontier == self.lanes[lane].index);
+        let eligible = site.preference != Preference::Eager && estimate > 0 && !sealed && !vampire;
+        let blocked_by_cycle = eligible && self.event_completion && self.unmeasured
+            && self.capture_frontier != self.lanes[lane].index;
         let mut projected_hard_stop = false;
-        if allowed && !vampire {
+        if eligible && !blocked_by_cycle {
             // No CUDA query or ticket for a planned physical-headroom miss.
             if !self.physical_room(estimate, headroom) {
                 let counters = self.site_counters(site.name, site.cycle, identity.bank);
@@ -3098,22 +3102,19 @@ impl DeviceCache {
             stats.misses += 1;
             stats.ghost_hits += u64::from(ghost.is_some());
         }
-        let counters = self.counters.entry(site.cycle).or_default();
-        counters.eager_runs += 1;
-        if sealed { counters.eager_sealed += 1; }
-        else if site.preference == Preference::Eager { counters.eager_preference += 1; }
-        else if vampire { counters.eager_vampire += 1; }
-        else if projected_hard_stop { counters.eager_projected_hard_stop += 1; }
-        else if self.soft.measured_bytes.is_some() { counters.eager_soft_room += 1; }
-        else { counters.eager_other += 1; }
-        let counters = self.update_sites.entry(site.name).or_default().entry(site.cycle).or_default();
-        counters.eager_runs += 1;
-        if sealed { counters.eager_sealed += 1; }
-        else if site.preference == Preference::Eager { counters.eager_preference += 1; }
-        else if vampire { counters.eager_vampire += 1; }
-        else if projected_hard_stop { counters.eager_projected_hard_stop += 1; }
-        else if self.soft.measured_bytes.is_some() { counters.eager_soft_room += 1; }
-        else { counters.eager_other += 1; }
+        for counters in [
+            self.counters.entry(site.cycle).or_default(),
+            self.update_sites.entry(site.name).or_default().entry(site.cycle).or_default(),
+        ] {
+            counters.eager_runs += 1;
+            if sealed { counters.eager_sealed += 1; }
+            else if site.preference == Preference::Eager { counters.eager_preference += 1; }
+            else if vampire { counters.eager_vampire += 1; }
+            else if blocked_by_cycle { counters.eager_unmeasured_cycle += 1; }
+            else if projected_hard_stop { counters.eager_projected_hard_stop += 1; }
+            else if self.soft.measured_bytes.is_some() { counters.eager_soft_room += 1; }
+            else { counters.eager_other += 1; }
+        }
         Miss::Eager
     }
 
@@ -3929,6 +3930,34 @@ mod tests {
         cache.clocks[0].completed.store(cache.lanes[0].index, Ordering::Release);
         cache.refresh_cycles();
         assert!(cache.persistent_victim_ready(donor));
+    }
+
+    #[test]
+    fn only_eligible_cross_cycle_misses_count_as_unmeasured_cycle_refusals() {
+        for measured in [None, Some(100)] {
+            let mut cache = test_cache(-767, 1000);
+            cache.event_completion = true;
+            cache.soft.measured_bytes = measured;
+            let adaptive = site(Preference::Adaptive);
+            cache.begin_lane(0);
+            for n in [1, 2] {
+                assert!(matches!(cache.miss(key(n), adaptive, None, false), Miss::Capture(_)));
+            }
+            cache.complete_lane(0);
+            cache.begin_lane(0);
+            assert!(matches!(cache.miss(key(3), adaptive, None, false), Miss::Eager));
+            assert!(matches!(cache.miss(key(4), site(Preference::Eager), None, false), Miss::Eager));
+            assert_eq!(cache.pending_bytes, 20);
+            cache.measured_capture(20);
+            assert!(matches!(cache.miss(key(3), adaptive, None, false), Miss::Capture(_)));
+            let snapshot = cache.snapshot();
+            for counts in [&snapshot.cycles[&Cycle::Decode], &snapshot.update_sites["test"][&Cycle::Decode]] {
+                assert_eq!(counts.eager_runs, 2);
+                assert_eq!(counts.eager_unmeasured_cycle, 1);
+                assert_eq!(counts.eager_preference, 1);
+                assert_eq!((counts.eager_other, counts.eager_soft_room), (0, 0));
+            }
+        }
     }
 
     #[test]
