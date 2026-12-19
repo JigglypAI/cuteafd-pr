@@ -65,14 +65,22 @@ fn native_catalog_group(tensors: &cuteafd_loader_placement::formats::fp8_experts
     let geom = shape.geometry()?;
     let view = tensors.for_layer_metadata(layer)?;
     let format = view.format();
-    let package_family = geom
-        .spark_package_family(format == ExpertFormat::Mxfp4)
-        .ok_or_else(|| anyhow::anyhow!("unsupported {family} Spark expert geometry {geom:?}"))?;
+    let (package_family, package_geom) = match geom.spark_package_family(format == ExpertFormat::Mxfp4)
+    {
+        Some(resolved) => (resolved, geom),
+        None => cuteafd_core::ExpertGeometry::by_package_family(family)
+            .and_then(|canonical| {
+                canonical
+                    .spark_package_family(format == ExpertFormat::Mxfp4)
+                    .map(|resolved| (resolved, canonical))
+            })
+            .ok_or_else(|| anyhow::anyhow!("unsupported {family} Spark expert geometry {geom:?}"))?,
+    };
     let format_name = match format {
         ExpertFormat::Nvfp4 => "nvfp4",
         ExpertFormat::Bf16 => "bf16",
         ExpertFormat::Mxfp8 => "mxfp8",
-        ExpertFormat::Mxfp4 => geom.mxfp4_spark_package().recipe_format(),
+        ExpertFormat::Mxfp4 => package_geom.mxfp4_spark_package().recipe_format(),
         ExpertFormat::Fp8Block128 => "fp8",
     };
     let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(&format!("{package_family}:{format_name}"),
