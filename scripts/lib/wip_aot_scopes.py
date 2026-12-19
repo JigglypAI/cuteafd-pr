@@ -643,6 +643,43 @@ def qwen4_moe_exl3_bits(values):
     return bits
 
 
+def fitq_native_scope(values, env):
+    """Read the MC writer's per-tensor storage map, including the scale ABI of the core."""
+    snapshot = checkpoint_snapshot(values, default_model='')
+    path = snapshot / 'quantize_config.json' if snapshot is not None else None
+    if path is None or not path.is_file():
+        return None
+    storage = json.loads(path.read_text()).get('tensor_storage') or {}
+    codes, dtypes = set(), set()
+    for name, entry in storage.items():
+        if not isinstance(entry, dict) or name.startswith(('mtp.', 'model.mtp.')):
+            continue
+        if '.mlp.experts.' in name:
+            codes.add(entry.get('codebook'))
+        for tensor, record in (entry.get('stored_tensors') or {}).items():
+            if tensor.endswith('.fitq_srow'):
+                dtypes.add(record.get('torch_dtype'))
+    if not dtypes:
+        return None
+    if len(dtypes) != 1 or not dtypes <= {'float16', 'float32'}:
+        raise ValueError(f'unsupported or mixed FITQ row-scale dtypes in {path}')
+    width = '4' if 'float32' in dtypes else '2'
+    if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', width) != width:
+        raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
+    if not codes:
+        return None
+    # Use the same ordered marker pairs as CMake and the offline package validator.
+    spec = importlib.util.spec_from_file_location('wip_fitq_aot', _SPARK_PACKAGES_PATH.with_name('_fitq_aot.py'))
+    registry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(registry)
+    if codes <= {'fitq_t4', 'fitq_q4k6'}:
+        return f':exl3-k{registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR]}-fitq'
+    for pair, tag in registry.FITQ_NATIVE_TAGS.items():
+        if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
+            return f':exl3-k{tag}-fitq'
+    return None
+
+
 def qwen4_moe_fitq_q(values):
     """The FITQ Q value function (3 or 2) a Qwen4 MoE MC checkpoint's routed experts store, from the
     storage codes in its quantize_config.json (FITQp writes fitq_q3k2 / fitq_q3k3 at K2 / K3, the
@@ -915,10 +952,11 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             if expert_format(family, values) == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
-                package = qwen4_moe_exl3_package(values, suffix)
+                native = fitq_native_scope(values, env) if suffix == '-fitq' else None
+                package = 'qwen4moe' + native if native else qwen4_moe_exl3_package(values, suffix)
                 scopes.add(package)
                 if count:
-                    if package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
+                    if not native and package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
                                        'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq',
                                        'qwen4moe:exl3-k23q3-fitq', 'qwen4moe:exl3-k23q2-fitq'):
                         raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
@@ -970,9 +1008,9 @@ def family_scopes(cards, config_reader):
                     scopes.add('glmfdense:nvfp4')
                 if fmt == 'exl3':
                     suffix = exl3_codebook_suffix(family, values)
-                    # GLM Flash FITQ experts ship one t4/t6 package (exl3-glmf-k46-fitq).
+                    native = fitq_native_scope(values, env) if suffix == '-fitq' else None
                     tiers = ':exl3-k46' if suffix == '-fitq' else ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
-                    scopes.add(tag + tiers + suffix)
+                    scopes.add(tag + (native or tiers + suffix))
                 if fam == 'mimo_v2':
                     # MiMo places its audio tower unless the card turns audio off.
                     if values.get('AUDIO', 'auto') != 'off':

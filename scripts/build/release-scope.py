@@ -183,6 +183,7 @@ def derive(repo, matrix, scope='all', environ=None):
     entries = entries_for(repo, matrix, scope)
     result = {PREFIX + key + '_AOT': 'OFF' for key in SWITCHES}
     result.update({PREFIX + key: '' for key in LISTS})
+    result[PREFIX + 'FITQ_SROW_BYTES'] = ''
     for entry in entries:
         _, _, scopes = entry_scopes(repo, entry, environ)
         for key, value in scopes.items():
@@ -190,6 +191,11 @@ def derive(repo, matrix, scope='all', environ=None):
             if suffix == 'COORDINATOR_EXPERT_FAMILIES':
                 suffix = 'EXPERT_FAMILIES'
             target = PREFIX + suffix
+            if suffix == 'FITQ_SROW_BYTES':
+                require(value in ('2', '4') and result[target] in ('', value),
+                        'one release image needs a single FITQ row-scale width')
+                result[target] = value
+                continue
             if suffix in WIP_ONLY:
                 continue
             if suffix.endswith('_AOT') and value == 'ON':
@@ -211,7 +217,11 @@ def derive(repo, matrix, scope='all', environ=None):
         if key not in environ:
             continue
         value = environ[key]
-        if scope == 'explicit':
+        if key == PREFIX + 'FITQ_SROW_BYTES':
+            require(value in ('', '2', '4') and (not value or result[key] in ('', value)),
+                    'FITQ row-scale width contradicts the release checkpoint')
+            result[key] = result[key] or value
+        elif scope == 'explicit':
             result[key] = value
         elif key.endswith('_AOT'):
             if value not in ('ON', 'OFF'):
@@ -359,6 +369,8 @@ def requirements(repo, matrix, scope):
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
                             exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
                             context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+        if 'CUTEAFD_WIP_FITQ_SROW_BYTES' in scopes:
+            entry_record['fitq_srow_bytes'] = int(scopes['CUTEAFD_WIP_FITQ_SROW_BYTES'])
         if family == 'ling3':
             entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
@@ -598,6 +610,10 @@ def check_inventory(root, role, wanted, symbols=None):
                 check_package(root, package, layouts, role, verified)
             if role == 'coordinator' and entry['programs']:
                 manifest = read_json(share / 'PROGRAMS.json')
+                if 'fitq_srow_bytes' in entry:
+                    dense = manifest.get('families', {}).get('dense_trellis_k6', {})
+                    require(dense.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
+                            'PROGRAMS.json FITQ row-scale width mismatch')
                 programs = manifest.get('programs', [])
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
@@ -678,7 +694,12 @@ def check_inventory(root, role, wanted, symbols=None):
                     layouts = entry['spark_layouts'][item] if role == 'expert' else ['rtx-tp1']
                     if role == 'coordinator' and entry['dual']:
                         layouts.extend(['rtx-tp2-rank0', 'rtx-tp2-rank1'] if family == 'qwen4' else ['rtx-tp2'])
-                    check_package(root, f'exl3/exl3-{family}-{kind[5:]}', layouts, role, verified)
+                    package = f'exl3/exl3-{family}-{kind[5:]}'
+                    check_package(root, package, layouts, role, verified)
+                    if kind.endswith('-fitq') and 'fitq_srow_bytes' in entry:
+                        metadata = read_json(root / 'lib' / package / 'manifest.json')
+                        require(metadata.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
+                                f'{package}: FITQ row-scale width mismatch')
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item == 'step5:bf16':
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind == 'fp8' else '-' + kind
                     if item == 'step5:nvfp4':
@@ -745,7 +766,7 @@ def revision_requirements(repo, revision):
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        LING_EXPORTER, QWEN4_MOE_KIT, 'third_party/sparkinfer.lock.json'], text=True).splitlines()
+        LING_EXPORTER, QWEN4_MOE_KIT, 'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
                                        *policy['shared_inputs'], *family_inputs])

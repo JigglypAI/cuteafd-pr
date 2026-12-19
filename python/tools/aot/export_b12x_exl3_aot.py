@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
-from _fitq_aot import FITQ_Q_BITS, FITQ_Q_CODES, validate_srow
+from _fitq_aot import FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow
 
 # FITQ t2p5 (#631): width key 25 (its code id, 10 x 2.5 bits per weight), decoded beside t3
 # in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
@@ -543,9 +543,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # warp-specialized and A8 prefill need #629; t2p5 runs the cooperative kernel only.
     t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
     fitq_q = codebook == "fitq" and tuple(bits) in FITQ_Q_BITS
+    fitq_k4 = codebook == "fitq" and tuple(bits) == FITQ_K4_PAIR
     if codebook == "fitq":
         caps.require_routed_fitq()
-        if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q) or compact_weights or wire_input:
+        if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q and not fitq_k4) or compact_weights or wire_input:
             raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or registered Q "
                              "tiers over resident BF16-input weights (no compact or wire-input form)")
         if fitq_q:
@@ -590,7 +591,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                          'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q or mul1_k2p5)
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q or fitq_k4 or mul1_k2p5)
                                                          and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
@@ -762,7 +763,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         )
     if codebook == "fitq" and getattr(launch, "fitq_srow_bytes", 2) != (fitq_srow_bytes or 2):
         raise ValueError("FITQ compiler did not bind the requested fitq_srow_bytes")
-    if fitq_q and (activations == "a8" or fitq_srow_bytes == 4):
+    if fitq_k4 and getattr(launch, "tier_keys", None) != FITQ_K4_PAIR:
+        raise ValueError("FITQ compiler did not bind the t4/q4k6 tiers")
+    if fitq_q and (activations == "a8" or fitq_srow_bytes is not None):
         expected = tuple(FITQ_Q_CODES[key] for key in bits)
         if getattr(launch, "fitq_q_codes", None) != expected:
             raise ValueError(f"FITQ Q compiler did not bind {expected}")

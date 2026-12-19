@@ -93,7 +93,10 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 name = package.package_name('glmf', [10325, 10235], 'fitq')
                 self.assertIn(name + '/manifest.json', rules)
                 self.assertIn('|srow=4', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
-                self.assertNotEqual(self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=2']).returncode, 0)
+                fp16 = self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=2'])
+                self.assertEqual(fp16.returncode, 0, fp16.stderr)
+                self.assertIn('|srow=2', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
+                self.assertNotEqual(self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=3']).returncode, 0)
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):

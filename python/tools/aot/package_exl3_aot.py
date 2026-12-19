@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import tempfile
 
-from _fitq_aot import FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow
+from _fitq_aot import FITQ_K4_PAIR, FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow
 
 
 def digest(path: Path) -> str:
@@ -1299,7 +1299,7 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
     """
     a8 = {**options, 'activations': 'a8'}
     if (role == 'coordinator' and (geometry, width) in FITQ_WS_A8_RTX_BROADCAST
-            and tuple(sorted(bits)) == (4, 6) and capacity >= 1024):
+            and tuple(sorted(bits)) in ((4, 6), FITQ_K4_PAIR) and capacity >= 1024):
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)

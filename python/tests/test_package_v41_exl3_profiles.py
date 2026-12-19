@@ -2257,7 +2257,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_fitq_row_scale_abi_matches_all_package_variants(self):
         for role in ('coordinator', 'spark'):
-            for bits in ((10325, 10235), (4, 6), (2, 3), (1032, 1033)):
+            for bits in ((10325, 10235), (4, 1046), (4, 6), (2, 3), (1032, 1033)):
                 with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
                     out, manifest, calls, _ = self.build_fixture(
                         Path(root), role, bits, geometry='qwen4moe', capacities=(16, 256), codebook='fitq',
@@ -2271,11 +2271,13 @@ class PackageProfileTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
                         package.verify(out)
 
-    def test_native_pair_requires_fp32_and_preserves_marker_order(self):
+    def test_native_pair_requires_explicit_scale_width_and_preserves_marker_order(self):
         for bits in ((10325, 10235), (10235, 4), (10235, 10345), (4, 10345), (4, 1035), (10345, 1035)):
             self.assertTrue(package.fitq_q('fitq', bits))
             self.assertFalse(package.fitq_q('fitq', bits[::-1]))
-            for width in (None, 2, 4.0):
+            for width in (2, 4):
+                package.validate_srow('fitq', bits, width)
+            for width in (None, 1, 4.0):
                 with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
                     package.validate_srow('fitq', bits, width)
         with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
