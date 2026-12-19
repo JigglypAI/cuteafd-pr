@@ -1315,9 +1315,9 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         assert fp8_items64[f"n{n}_k{k}_m128"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
         assert fp8_items64[f"n{n}_k{k}_m4096"] == ("attention_projection", {"max_rows": 4096})
     assert {
-        "trellis_nemochonk_flash_lm_head_fitq_t6",
+        "trellis_nemochonk_flash_lm_head_fitq_q4k6",
         "trellis_nemochonk_flash_lm_head_fitq_plain8_k8",
-        "trellis_nemochonk_nano_lm_head_fitq_t6",
+        "trellis_nemochonk_nano_lm_head_fitq_q4k6",
         "trellis_input_k5632_r512_bf16",
         "trellis_input_k3072_r1024_bf16",
     } <= dense_suffixes

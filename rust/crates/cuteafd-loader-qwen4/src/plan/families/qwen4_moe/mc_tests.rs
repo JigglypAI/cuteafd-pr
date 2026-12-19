@@ -1063,15 +1063,8 @@ fn mc_native_mtp_compact_mul1_k2() -> anyhow::Result<()> {
 }
 
 #[test]
-fn mc_native_mtp_compact_fitq_syav_and_t2p5() -> anyhow::Result<()> {
-    check_mc_native_mtp_compact(&STANDARD_QUANTS[2], &[CoreView::K8Compact])?;
-    check_mc_native_mtp_compact(&STANDARD_QUANTS[3], &[CoreView::K6Compact])?;
-    Ok(())
-}
-
-#[test]
-fn mc_native_mtp_compact_fitq_q3() -> anyhow::Result<()> {
-    check_mc_native_mtp_compact(&STANDARD_QUANTS[4], &[CoreView::K8Compact])
+fn mc_native_mtp_compact_fitq() -> anyhow::Result<()> {
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[2], &[CoreView::K6Compact, CoreView::K8Compact])
 }
 
 #[test]

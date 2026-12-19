@@ -258,27 +258,37 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 1 << 30)?; }
-    for book in [Exl3Codebook::Mcg, Exl3Codebook::Fitq] {
+    for book in [Exl3Codebook::Mcg, Exl3Codebook::Fitq, Exl3Codebook::FitqF32] {
+        let bits = if book.is_fitq() { cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 } else { 6 };
         let root = tempfile::tempdir_in(fixture.directory())?;
         let stem = "lm_head";
         let mut tensors = vec![t(format!("{stem}.trellis"), "I16", &[16, 16, 96]),
             t(format!("{stem}.suh"), "F16", &[256]), t(format!("{stem}.svh"), "F16", &[256]),
             t(format!("{stem}.{}", book.marker()), "I32", &[])];
-        if book == Exl3Codebook::Fitq { tensors.push(t(format!("{stem}.fitq_srow"), "F16", &[256])); }
+        if book.is_fitq() {
+            let dtype = if book == Exl3Codebook::FitqF32 { "F32" } else { "F16" };
+            tensors.push(t(format!("{stem}.fitq_srow"), dtype, &[256]));
+        }
         write_snapshot(root.path(), &serde_json::json!({}), &tensors, None);
         let checkpoint = Checkpoint::open(root.path())?;
         for tensor in &checkpoint.tensors {
-            let bytes = if tensor.meta.name.ends_with(book.marker()) { book.marker_value(6).to_le_bytes().to_vec() }
-                // Distinct finite positive F16 row scales (0x3c00 is 1.0).
-                else if tensor.meta.name.ends_with(".fitq_srow") { (0..256u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect() }
+            let bytes = if tensor.meta.name.ends_with(book.marker()) { book.marker_value(bits).to_le_bytes().to_vec() }
+                // Distinct finite positive row scales (F16 0x3c00 = 1.0, F32 1.0 + i/256).
+                else if tensor.meta.name.ends_with(".fitq_srow") {
+                    if book == Exl3Codebook::FitqF32 {
+                        (0..256u32).flat_map(|i| (1.0f32 + i as f32 / 256.0).to_le_bytes()).collect()
+                    } else {
+                        (0..256u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect()
+                    }
+                }
                 // FITQ input signs are +-1 (FITQ stores no input-channel scales).
-                else if book == Exl3Codebook::Fitq && tensor.meta.name.ends_with(".suh") {
+                else if book.is_fitq() && tensor.meta.name.ends_with(".suh") {
                     (0..256u16).flat_map(|i| if i % 3 == 0 { 0xbc00u16 } else { 0x3c00 }.to_le_bytes()).collect() }
                 else { (0..tensor.meta.byte_length).map(|i| (i as u8).wrapping_mul(29) ^ tensor.meta.name.len() as u8).collect() };
             std::fs::File::options().write(true).open(root.path().join(&tensor.shard))?
                 .write_all_at(&bytes, tensor.meta.byte_offset)?;
         }
-        let projection = CoreProjection { rotation: 128, stem: stem.into(), bits: 6, codebook: book, shape: [256, 256],
+        let projection = CoreProjection { rotation: 128, stem: stem.into(), bits, codebook: book, shape: [256, 256],
             stored_outputs: 256, split: CoreSplit::Output, source_bytes: 0 };
         let stream = std::ptr::null_mut();
         let loader = GlmfLoader { arenas: Default::default(), library: &library, checkpoint: &checkpoint, stream, packed_head: false,
@@ -306,7 +316,7 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
             }
             let records = load.sink.as_ref().context("K6 push sink")?.take_all();
             // suh and svh per rank, plus a FITQ shard's row scales landing after its tiles.
-            assert_eq!(records.operands.len(), ranks * if book == Exl3Codebook::Fitq { 3 } else { 2 });
+            assert_eq!(records.operands.len(), ranks * if book.is_fitq() { 3 } else { 2 });
             assert!(!records.steps.is_empty());
             assert!(records.steps.iter().all(|s| s.bytes() <= STEP_BYTES
                 && s.jobs.iter().all(|j| matches!(j, Job::TrellisTiles { .. }))));

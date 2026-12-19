@@ -62,7 +62,7 @@ def test_dense_union_and_package_owners():
     assert not dense.shared_codebooks([f for f in families if f != "qwen4moe"]).get(("glm_q_b_tp2", 8))
     # NemoChonk widens shared hy4f_* geometries (e.g. 3072x4096) with MCG + FITQ codebooks.
     nemo_shared = {p["codebook"] for p in recipe["row_policies"] if p["shape"] == "hy4f_gate_dsa_tp2" and p.get("bits", 6) == 6}
-    assert {"mul1", "mcg", "fitq_t6"} <= nemo_shared
+    assert {"mul1", "mcg", "fitq_q4k6"} <= nemo_shared
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq")}
