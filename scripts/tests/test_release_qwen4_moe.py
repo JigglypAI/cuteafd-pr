@@ -111,7 +111,7 @@ def test_release_scope_adds_only_the_fitq_packages(release, grown):
     }
     assert len(wanted) == 4
     package = "qwen4moe:exl3-k4q4k6-fitq"
-    spark, dual = (wanted[f"qwen4-moe-k46-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
+    spark, dual = (wanted[f"qwen4-moe-k4q4k6-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
     assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
     assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
     assert wanted["glmf-fitq-k4-export-min"]["spark_layouts"] == {"glmf:exl3-k4q4k6-fitq": ["tp2-rank0", "tp2-rank1"]}
@@ -150,7 +150,7 @@ def test_release_scope_adds_only_ergo_for_its_four_cards(release, grown):
 def test_publication_requirements_derive_the_kit_contract_from_the_revision(release):
     head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     wanted = {entry["name"]: entry for entry in release.revision_requirements(ROOT, head)}
-    assert wanted["qwen4-moe-k46-fitq-export-2rtx"]["qwen4_moe_kit"] == \
+    assert wanted["qwen4-moe-k4q4k6-fitq-export-2rtx"]["qwen4_moe_kit"] == \
         release.scopes_module(ROOT).qwen4_moe_kit_contract()
 
 
