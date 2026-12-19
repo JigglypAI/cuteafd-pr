@@ -195,6 +195,17 @@ fn hy4_json_answer_preserves_literal_xml_and_client_stops() {
         parameters: json!({"type":"object","properties":{}}),
     };
     let call = "<tool_calls:opensource><tool_call:opensource>read_file</tool_call:opensource></tool_calls:opensource>";
+    let mut real = Hy4OutputParser::new(Hy4ParserOptions {
+        thinking: true, tools: Some(vec![tool.clone()]), ..Default::default()
+    }).with_json_answer(true);
+    let mut chunks = Vec::new();
+    for ch in format!("Plan{}{call}", super::THINK_CLOSE).chars() {
+        chunks.extend(real.push(&ch.to_string()));
+    }
+    chunks.extend(real.finish());
+    assert_eq!(real.tool_calls(), 1);
+    assert!(chunks.iter().any(|chunk| matches!(chunk, OutputChunk::ToolCall { tool_name, arguments }
+        if tool_name == "read_file" && arguments == "{}")));
     // json_schema also permits non-object roots. Split on every character
     // boundary, including inside the escaped quote and the explicit stop.
     for value in [json!({"a":super::TOOL_CALLS_OPEN}), json!([call, super::THINK_OPEN]),

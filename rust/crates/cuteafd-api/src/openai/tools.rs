@@ -1212,7 +1212,8 @@ mod tests {
         assert_eq!(named["format"]["type"], "sequence");
         assert_eq!(
             named["format"]["elements"][0],
-            json!({"type":"any_text","excludes":["</think:opensource>"]})
+            json!({"type":"any_text","excludes":["</think:opensource>", "<｜hy_end:opensource｜>",
+                "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_response:opensource>", "</tool_response:opensource>"]})
         );
         assert_eq!(
             named["format"]["elements"][1],

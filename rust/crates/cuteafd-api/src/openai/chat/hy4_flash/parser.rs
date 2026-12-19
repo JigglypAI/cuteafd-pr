@@ -89,6 +89,10 @@ impl Hy4OutputParser {
         }
     }
 
+    pub(crate) fn reasoning_excludes() -> Vec<&'static str> {
+        std::iter::once(THINK_CLOSE).chain(STOP_MARKERS).collect()
+    }
+
     pub(crate) fn with_json_answer(mut self, enabled: bool) -> Self {
         self.json_answer = enabled;
         self

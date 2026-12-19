@@ -58,6 +58,7 @@ async fn native_fragmented_json_history() -> Result<()> {
     };
     // SAFETY: the CPU library outlives the matchers and compilers below.
     let library = unsafe { NativeLibrary::load(path)? };
+    let mut snapshots_tested = 0;
     let traces: Vec<Value> = serde_json::from_str(include_str!(
         "../../../../cuteafd-api/src/openai/chat/glm5/fixtures/glm53_template_goldens.json"
     ))?;
@@ -212,6 +213,34 @@ async fn native_fragmented_json_history() -> Result<()> {
                 }
                 let mut state =
                     compiler.matcher(req.constraint.as_ref().context("missing grammar")?)?;
+                if turn == 0 && !stream {
+                    match family {
+                        Family::Hy4 => {
+                            for marker in [hy4_flash::TOOL_RESPONSE_OPEN, hy4_flash::HY_END] {
+                                super::reasoning::check_marker(&state, &tokenizer, marker, false)?;
+                            }
+                        }
+                        Family::Glm | Family::Ling => {
+                            let ling = matches!(family, Family::Ling);
+                            let role = if ling { "</role>" } else { "<|user|>" };
+                            super::reasoning::check_marker(&state, &tokenizer, role, false)?;
+                            super::reasoning::check_marker(
+                                &state,
+                                &tokenizer,
+                                "</tool_call>",
+                                true,
+                            )?;
+                            // GLM can discuss an opener in reasoning. Ling can start
+                            // a real call here, but cannot continue with arbitrary prose.
+                            super::reasoning::check_marker(
+                                &state,
+                                &tokenizer,
+                                "<tool_call>.",
+                                !ling,
+                            )?;
+                        }
+                    }
+                }
                 let reason = history[2]["reasoning_content"].as_str().unwrap();
                 // Ling permits an implicit transition to a call from reasoning.
                 // The two JSON turns still require the canonical close.
@@ -303,6 +332,11 @@ async fn native_fragmented_json_history() -> Result<()> {
                 );
             }
         }
+        snapshots_tested += 1;
     }
+    ensure!(
+        snapshots_tested > 0,
+        "no supported tokenizer snapshots under {home:?}"
+    );
     Ok(())
 }

@@ -208,19 +208,31 @@ impl GlmOutputParser {
         }
     }
 
-    fn markers(&self) -> Vec<(&str, Marker)> {
+    fn protocol_markers(ling_roles: bool, tools_enabled: bool, reasoning: bool) -> Vec<(&'static str, Marker)> {
         let mut markers = vec![(THINK_OPEN, Marker::ThinkOpen), (THINK_CLOSE, Marker::ThinkClose)];
-        let stops: &[&str] = if self.ling_roles {
+        let stops: &[&str] = if ling_roles {
             &["<|endoftext|>", "<|role_end|>", "<|startoftext|>", "<role>", "</role>",
                 "<tool_response>", "</tool_response>"]
         } else { &STOP_MARKERS };
         markers.extend(stops.iter().map(|marker| (*marker, Marker::Stop)));
-        if self.tools_enabled() {
-            if self.mode == Mode::Content || self.ling_roles { markers.push((TOOL_CALL, Marker::Call)); }
+        if tools_enabled {
+            if !reasoning || ling_roles { markers.push((TOOL_CALL, Marker::Call)); }
         } else {
             markers.push((TOOL_CALL, Marker::Stop));
             markers.push((TOOL_CALL_END, Marker::Stop));
         }
+        markers
+    }
+
+    /// Every protocol marker that ends reasoning must be excluded from
+    /// free text. A repeated opening tag leaves the parser in reasoning.
+    pub(crate) fn reasoning_excludes(ling_roles: bool, tools_enabled: bool) -> Vec<&'static str> {
+        Self::protocol_markers(ling_roles, tools_enabled, true).into_iter()
+            .filter_map(|(text, kind)| (kind != Marker::ThinkOpen).then_some(text)).collect()
+    }
+
+    fn markers(&self) -> Vec<(&str, Marker)> {
+        let mut markers: Vec<(&str, Marker)> = Self::protocol_markers(self.ling_roles, self.tools_enabled(), self.mode == Mode::Reasoning);
         if self.mode == Mode::Content {
             markers.extend(self.options.stop_sequences.iter().map(|s| (s.as_str(), Marker::Sequence)));
         }
@@ -246,7 +258,7 @@ impl GlmOutputParser {
         let text: String = self.pending.drain(..index).collect();
         self.emit_text(text, out);
         if self.mode == Mode::Content && kind != Marker::Sequence
-            && matches!(self.json_answer, Some(JsonString::Quoted))
+            && matches!(self.json_answer, Some(JsonString::Quoted | JsonString::Escape))
         {
             // A decoded XML spelling inside a JSON string is data. Keep
             // client stops active, even if one overlaps the opening '<'.
@@ -259,7 +271,7 @@ impl GlmOutputParser {
             }
             debug_assert!(marker.starts_with('<'));
             self.pending.drain(..1);
-            self.emit_content("<", out);
+            self.emit_text("<".into(), out);
             return true;
         }
         self.pending.drain(..length);

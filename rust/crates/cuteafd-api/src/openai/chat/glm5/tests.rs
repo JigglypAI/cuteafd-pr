@@ -838,6 +838,23 @@ fn an_unreadable_argument_returns_its_whole_call_as_content() {
 }
 
 #[test]
+fn json_mode_still_routes_real_calls_after_reasoning() {
+    for ling in [false, true] {
+        let mut parser = GlmOutputParser::new(options(true, Some(tools()))).with_json_answer(true);
+        if ling { parser = parser.with_ling_roles(); }
+        let close = if ling { "" } else { "</think>" };
+        let mut chunks = Vec::new();
+        for ch in format!("Plan{close}<tool_call>lookup<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call>").chars() {
+            chunks.extend(parser.push(&ch.to_string()));
+        }
+        chunks.extend(parser.finish());
+        let projection = project(&chunks, parser.stop().cloned());
+        assert_eq!(projection.reasoning, "Plan");
+        assert_eq!(projection.calls, [("lookup".into(), json!({"city":"Oslo"}))]);
+    }
+}
+
+#[test]
 fn glm_json_markers_remain_literal_across_every_split() {
     for (ling, role) in [(false, "<|user|>"), (true, "<|role_end|>")] {
         check_json_markers(ling, role);
@@ -845,7 +862,7 @@ fn glm_json_markers_remain_literal_across_every_split() {
 }
 
 fn check_json_markers(ling: bool, role: &str) {
-    let answer = json!({"history": TYPED_CALLS, "turn": role, "example": GLMRT_CALLS}).to_string();
+    let answer = json!({"a": "x\\", "b": "<tool_call>", "history": TYPED_CALLS, "turn": role, "example": GLMRT_CALLS}).to_string();
     let wire = format!("{answer}{role}ignored");
     for stop in [None, Some("<tool_call>"), Some("<tool_call>lookup")] {
         let mut opts = options(false, Some(tools()));
@@ -1038,7 +1055,9 @@ mod router {
                 let grammar: Value = serde_json::from_str(&job.constraint.as_ref().unwrap().0).unwrap();
                 let format = &grammar["format"];
                 assert_eq!((format["type"].as_str(), format["elements"][1]["token"].as_u64()), (Some("sequence"), Some(154_842)));
-                assert_eq!(format["elements"][0], json!({"type":"any_text","excludes":["</think>"]}));
+                assert_eq!(format["elements"][0], json!({"type":"any_text","excludes":[
+                    "</think>", "<|endoftext|>", "<eop>", "<|system|>", "<|user|>", "<|assistant|>",
+                    "<|observation|>", "<tool_response>", "</tool_response>"]}));
                 let calls = &format["elements"][2];
                 assert_eq!((calls["type"].as_str(), calls["at_least_one"].as_bool(), calls["stop_after_first"].as_bool()),
                     (Some("tags_with_separator"), Some(true), Some(true)));

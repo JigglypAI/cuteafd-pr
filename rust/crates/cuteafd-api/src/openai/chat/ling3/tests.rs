@@ -143,14 +143,21 @@ fn structured_and_assisted_calls_cannot_bypass_reasoning_boundary() {
     assert!(built.prompt.contains("You must call at least one provided function."));
     assert!(!built.stop_token_ids.contains(&156896));
     let grammar: Value = serde_json::from_str(&built.constraint.unwrap().0).unwrap();
-    assert_eq!(grammar["format"]["elements"][0]["excludes"], json!(["</think>","<tool_call>"]));
+    assert_eq!(grammar["format"]["elements"][0]["excludes"], json!([
+        "</think>", "<|endoftext|>", "<|role_end|>", "<|startoftext|>", "<role>", "</role>",
+        "<tool_response>", "</tool_response>", "<tool_call>"]));
     assert_eq!(grammar["format"]["elements"][1]["type"], "or");
     assert!(grammar.to_string().contains("glm_xml"));
     let mut disabled = body.clone();
     disabled["tool_choice"] = json!("none");
+    disabled["messages"][0]["content"] = json!("Reply in JSON.");
+    disabled["response_format"] = json!({"type":"json_object"});
     let built = build(&profile, Default::default(), &Default::default(), disabled).unwrap();
     assert!(!built.prompt.contains("<tools>"));
     assert!(built.stop_token_ids.contains(&156896));
+    let grammar: Value = serde_json::from_str(&built.constraint.unwrap().0).unwrap();
+    let excludes = grammar["format"]["elements"][0]["excludes"].as_array().unwrap();
+    assert!(excludes.contains(&json!("<tool_call>")) && excludes.contains(&json!("</tool_call>")));
 }
 
 #[test]

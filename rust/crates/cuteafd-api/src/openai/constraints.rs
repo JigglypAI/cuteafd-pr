@@ -1,3 +1,4 @@
+use super::chat::{glm5::GlmOutputParser, hy4_flash};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -10,6 +11,8 @@ pub struct NativeConstraint(pub String);
 pub(super) enum ReasoningClose {
     Text(u32, &'static str),
     Token(u32),
+    Glm(u32, bool),
+    Hy4(u32),
 }
 
 /// Compose the answer format, tool calls and optional reasoning prefix.
@@ -49,6 +52,10 @@ pub(super) fn response_constraint(format: Option<Value>, tools: Option<&super::t
         // Only the canonical token may cross into the constrained answer.
         let (token, reasoning) = match close {
             ReasoningClose::Text(id, text) => (id, json!({"type":"any_text", "excludes":[text]})),
+            ReasoningClose::Glm(id, declared) => (id, json!({"type":"any_text",
+                "excludes":GlmOutputParser::reasoning_excludes(false, declared)})),
+            ReasoningClose::Hy4(id) => (id, json!({"type":"any_text",
+                "excludes":hy4_flash::Hy4OutputParser::reasoning_excludes()})),
             ReasoningClose::Token(id) => (id, json!({"type":"any_tokens", "exclude_tokens":[id]})),
         };
         json!({"type":"sequence", "elements":[reasoning, {"type":"token", "token":token}, content]})
@@ -71,7 +78,7 @@ pub(super) fn ling_response_constraint(format: Option<Value>, thinking: bool,
         None => close,
     };
     let format = json!({"type":"sequence","elements":[
-        {"type":"any_text","excludes":[super::chat::glm5::parser::THINK_CLOSE,super::chat::glm5::parser::TOOL_CALL]},continuation]});
+        {"type":"any_text","excludes":GlmOutputParser::reasoning_excludes(true, tools.is_some())},continuation]});
     Ok(Some(NativeConstraint(serde_json::to_string(&json!({"type":"structural_tag","format":format}))?)))
 }
 

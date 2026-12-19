@@ -119,15 +119,15 @@ impl ModelEncoding {
         }
     }
 
-    fn reasoning_close(&self) -> Option<constraints::ReasoningClose> {
-        use constraints::ReasoningClose::{Text, Token};
+    fn reasoning_close(&self, tools_declared: bool) -> Option<constraints::ReasoningClose> {
+        use constraints::ReasoningClose::{Text, Token, Glm, Hy4};
         Some(match self {
             Self::DeepseekV4 | Self::DeepseekV41 => Text(DEEPSEEK_THINK_CLOSE_TOKEN_ID, "</think>"),
-            Self::Glm(encoding) => Text(encoding.tokens().think_close, glm5::parser::THINK_CLOSE),
+            Self::Glm(encoding) => Glm(encoding.tokens().think_close, tools_declared),
             Self::Qwen(encoding) => Text(encoding.tokens().think_close, qwen4::parser::THINK_CLOSE),
             Self::Lfm3(encoding) => Text(encoding.tokens().think_close, lfm3::parser::THINK_CLOSE),
             Self::Step5(encoding) => Text(encoding.tokens().think_close, qwen4::parser::THINK_CLOSE),
-            Self::Hy4Flash(encoding) => Text(encoding.tokens().think_close, hy4_flash::THINK_CLOSE),
+            Self::Hy4Flash(encoding) => Hy4(encoding.tokens().think_close),
             Self::Ernie55Flash(encoding) => Text(encoding.think_close_token_id(), ernie55_flash::THINK_END),
             Self::Ergo(encoding) => Text(encoding.tokens().think_close, ergo::THINK_CLOSE),
             Self::Qwen4Moe(_) => Token(qwen4_moe::output::THINK_CLOSE),
@@ -1231,7 +1231,8 @@ fn build_shielded(
             converted.conversation.tool_choice, selection.required, parallel,
             assistance || response_format.as_ref().is_some_and(|v| v["type"] != "text"), syntax).map_err(Rejection::bad)?
     };
-    let constraint = match (&profile.encoding, profile.encoding.reasoning_close()) {
+    let tools_declared = !converted.conversation.tools.is_empty();
+    let constraint = match (&profile.encoding, profile.encoding.reasoning_close(tools_declared)) {
         (ModelEncoding::Inkling(_), _) => constraints::inkling_response_constraint(response_format.clone(), tool_constraints.as_ref()),
         (ModelEncoding::Ling3(encoding), _) => constraints::ling_response_constraint(response_format.clone(),
             converted.conversation.thinking_mode, tool_constraints.as_ref(),
@@ -1249,7 +1250,6 @@ fn build_shielded(
             tool_constraints.as_ref()),
     }.map_err(Rejection::bad)?;
     let streaming = converted.stream;
-    let tools_declared = !converted.conversation.tools.is_empty();
     let tools_offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
     let stop_token_ids = profile.stop_token_ids(if matches!(profile.encoding, ModelEncoding::Ling3(_)) {
         tools_offered

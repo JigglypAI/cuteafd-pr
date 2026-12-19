@@ -3,9 +3,40 @@
 use super::*;
 use anyhow::Context;
 use axum::{body::Body, http::Request};
-use cuteafd_api::openai::{self, ModelEncoding as Encoding, ModelProfile, NativeLimits, chat::*};
-use serde_json::{Value, json};
+use cuteafd_api::openai::{self, chat::*, ModelEncoding as Encoding, ModelProfile, NativeLimits};
+use serde_json::{json, Value};
 use tower::ServiceExt;
+
+/// Check the mask and the matcher separately, with no control token in the spelling.
+pub(super) fn check_marker(
+    state: &State<'_>,
+    tokenizer: &cuteafd_loader_io::LoadedTokenizer,
+    marker: &str,
+    allowed: bool,
+) -> Result<()> {
+    let mut ids = Vec::new();
+    for c in marker.chars() {
+        ids.extend(tokenizer.encode_ids(&c.to_string())?);
+    }
+    assert_eq!(tokenizer.decode_ids(&ids, false)?.text, marker);
+    let mut branch = state.matcher.fork()?;
+    let mut bits = state.mask.clone();
+    for id in ids {
+        let permitted =
+            !branch.fill_bitmask(&mut bits)? || bits[id as usize / 32] & (1 << (id % 32)) != 0;
+        assert_eq!(
+            branch.accept_token(id)?,
+            permitted,
+            "mask and matcher disagree for {marker}"
+        );
+        if !permitted {
+            ensure!(!allowed, "refused literal {marker}");
+            return Ok(());
+        }
+    }
+    ensure!(allowed, "accepted marker {marker} as prose");
+    Ok(())
+}
 
 #[tokio::test]
 async fn native_reasoning_close_matches_parser() -> Result<()> {
@@ -17,6 +48,7 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
     };
     // SAFETY: the native DSO outlives the local grammar compilers and matchers.
     let library = unsafe { NativeLibrary::load(path)? };
+    let mut snapshots_tested = 0;
     for (name, revision) in [
         (
             "deepseek-ai--DeepSeek-V4-Flash-0731",
@@ -137,9 +169,50 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
         let job = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
             .await?
             .context("no request")?;
-        task.abort();
+        // Bypass the mask deliberately to verify why a spelled close is
+        // forbidden for text parsers. Only the MoE parser consumes token IDs.
+        if id_parser {
+            task.abort();
+        } else {
+            job.events.send(Ok(openai::InferenceChunk::Ready {
+                system_fingerprint: None,
+                prompt_usage: openai::PromptUsage {
+                    prompt_tokens: tokenizer
+                        .encode_prompt(&job.prompt, &job.literal_spans)?
+                        .len(),
+                    prompt_cache_hit_tokens: 0,
+                },
+            }))?;
+            for id in tokenizer
+                .encode_ids("Plan")?
+                .iter()
+                .chain(&spelled)
+                .chain(&tokenizer.encode_ids("4")?)
+            {
+                job.events.send(Ok(openai::InferenceChunk::Text {
+                    content: tokenizer.decode_ids(&[*id], false)?.text,
+                    content_tokens: 1,
+                }))?;
+            }
+            job.events.send(Ok(openai::InferenceChunk::Finish {
+                finish_reason: openai::InferenceFinishReason::Stop,
+            }))?;
+            let response = task.await??;
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+            let message = &serde_json::from_slice::<Value>(&bytes)?["choices"][0]["message"];
+            assert_eq!(message["reasoning_content"], "Plan", "{name}: {message}");
+            assert_eq!(message["content"], "4", "{name}: {message}");
+        }
         let spec = job.constraint.context("missing grammar")?;
         let mut state = compiler.matcher(&spec)?;
+        if matches!(
+            name,
+            "zai-org--GLM-5.3-Flash" | "inclusionAI--Ling-3.2-flash"
+        ) {
+            for stop in ["<tool_call>", "</tool_call>", "<tool_response>"] {
+                check_marker(&state, &tokenizer, stop, false)?;
+            }
+        }
         let last = spelled.pop().unwrap();
         for id in spelled {
             state.accept(id)?;
@@ -166,6 +239,11 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
             "close verified {name} token={} id_parser={id_parser}",
             ids[0]
         );
+        snapshots_tested += 1;
     }
+    ensure!(
+        snapshots_tested > 0,
+        "no supported tokenizer snapshots under {home:?}"
+    );
     Ok(())
 }
