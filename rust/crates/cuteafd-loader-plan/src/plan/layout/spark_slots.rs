@@ -346,7 +346,7 @@ fn select_recorded_exl3_manifests(
     } else {
         rows.iter().filter(matches_shape).collect()
     };
-    let row = if matching.len() > 1 {
+    let row = if matching.len() > 1 || (keyed_by_codebook && codebook.is_some_and(|cb| cb.is_fitq())) {
         let t = tiers.with_context(|| format!(
             "EXL3 owner census for {family} {} width{width} compact={compact} requires explicit tiers",
             codebook.map_or("default", cuteafd_loader_io::Exl3Codebook::marker)

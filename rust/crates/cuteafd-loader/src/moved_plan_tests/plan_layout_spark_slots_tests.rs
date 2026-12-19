@@ -1045,6 +1045,14 @@ mod tests {
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
             }
         }
+        // Row scales live in weights. The same recorded scratch serves both formats.
+        for world in [1, 2, 4] {
+            for (extent, policy) in [(decode, Request::Exact), (prefill, Request::Auto), (prefill, Request::Exact)] {
+                let price = |cb| recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 512 / world as u32,
+                    world, false, Some(cb), Some(&[4, 1046]), policy, extent);
+                assert_eq!(price(Exl3Codebook::Fitq)?, price(Exl3Codebook::FitqF32)?);
+            }
+        }
         // Missing or retired FITQ tiers and MCG/MUL1 K2/K3 all fail closed.
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
             Some(Exl3Codebook::Fitq), None, Request::Auto, prefill).is_err());
