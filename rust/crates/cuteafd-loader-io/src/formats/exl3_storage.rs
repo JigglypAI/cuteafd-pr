@@ -2,7 +2,7 @@
 //!
 //! exllamav3 stores a quantized linear `M` (`K` inputs, `N` outputs) as
 //! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ q3k2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
-//! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ format 2 stores them as
+//! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ formats 2 and 3 store them as
 //! `[K/R, R]` and `[N/R, R]`, `R` the width of the Hadamard blocks of that side, and its storage
 //! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]), and a
 //! codebook marker whose presence selects the codebook: `M.mcg` (MCG; exllamav3
@@ -71,6 +71,8 @@ impl Exl3Codebook {
     /// code follows from the marker. No export carries the bare FITQ name.
     pub fn native_name(self, bits: usize) -> &'static str {
         match (self.marker_book(), bits) {
+            (Self::Fitq, FITQ_FQ2) => "fitq_fq2",
+            (Self::Fitq, FITQ_FQ3) => "fitq_fq3",
             (Self::Fitq, FITQ_Q3K2P5) => "fitq_q3k2p5",
             (Self::Fitq, FITQ_Q2K3P5) => "fitq_q2k3p5",
             (Self::Fitq, FITQ_Q3K4P5) => "fitq_q3k4p5",
@@ -161,24 +163,29 @@ pub const EXL3_K2P5: usize = 25;
 /// The routed-expert decoder tiers of an ExLlamaV3 half-rate MUL1 K=2.5 checkpoint
 /// (`exl3-<family>-k2p53-mul1`): K=2.5 (key 25) then K=3, ordered by effective rate.
 pub const MUL1_K2P5_TIERS: [usize; 2] = [EXL3_K2P5, 3];
+pub const FITQ_FQ2: usize = 2020;
+pub const FITQ_FQ3: usize = 2030;
+pub const FITQ_FQ_TIERS: [usize; 2] = [FITQ_FQ2, FITQ_FQ3];
 pub const FITQ_Q3K2P5: usize = 10325;
 /// Split 3.5-bit tiles have a fixed unit. No codes.json entry.
 pub const FITQ_Q2K3P5: usize = 10235;
 pub const FITQ_Q3K4P5: usize = 10345;
 pub const FITQ_Q3K5: usize = 1035;
 pub const FITQ_Q3K5P5: usize = 10355;
-/// Format-2 stream codes always carry explicit rotations.
-pub(super) const FITQ_STREAMS: [usize; 5] =
-    [FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
+/// FITQ stream codes always carry explicit rotations.
+pub(super) const FITQ_STREAMS: [usize; 7] =
+    [FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
 /// The 96-int16 tile code uses a constant unit in the kernel.
 pub const FITQ_Q4K6: usize = 1046;
 /// Width keys distinct from a numeric bpw or shared across codebooks.
 pub const fn fitq_shares_width(bits: usize) -> bool {
-    matches!(bits, FITQ_Q4K6 | FITQ_Q3K2P5)
+    matches!(bits, FITQ_FQ2 | FITQ_FQ3 | FITQ_Q4K6 | FITQ_Q3K2P5)
 }
 
 pub fn fitq_declared_key(code: &str) -> Option<usize> {
     match code {
+        "fitq_fq2" => Some(FITQ_FQ2),
+        "fitq_fq3" => Some(FITQ_FQ3),
         "fitq_q4k6" => Some(FITQ_Q4K6),
         "fitq_q3k2p5" => Some(FITQ_Q3K2P5),
         _ => None,
@@ -198,6 +205,8 @@ pub const fn fitq_routed_code(bits: usize) -> bool {
 /// Unit words are the encoder's StreamCode values in exl3_lib/fitq.py.
 pub const fn fitq_fixed_factor(bits: usize) -> Option<u32> {
     let unit = match bits {
+        FITQ_FQ2 => 0x3e00_4030,
+        FITQ_FQ3 => 0x3e18_a01c,
         FITQ_Q3K2P5 => 0x3e05_617a,
         FITQ_Q2K3P5 => 0x3e14_f4b8,
         FITQ_Q3K4P5 => 0x3dfc_e181,
@@ -216,6 +225,8 @@ pub const fn fitq_srow_header_bytes(bits: usize) -> usize {
 /// dimension, 16 times the effective bits per weight).
 pub const fn trellis_width(bits: usize) -> usize {
     match bits {
+        FITQ_FQ2 => 32,
+        FITQ_FQ3 => 48,
         EXL3_K2P5 | FITQ_Q3K2P5 => 40,
         FITQ_Q2K3P5 => 56,
         FITQ_Q3K4P5 => 72,
@@ -241,7 +252,7 @@ pub const fn core_width(bits: usize) -> usize {
     match bits {
         FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 => bits,
         FITQ_Q4K6 => 6,
-        EXL3_K2P5 | FITQ_Q3K2P5 | FITQ_Q2K3P5 => 0,
+        EXL3_K2P5 | FITQ_FQ2 | FITQ_FQ3 | FITQ_Q3K2P5 | FITQ_Q2K3P5 => 0,
         _ => bits,
     }
 }
@@ -340,20 +351,26 @@ pub const MAX_ROTATION: usize = 4096;
 
 /// The quantization metadata's FITQ format key. Absent: format 1.0.
 pub const FITQ_FORMAT_KEY: &str = "fitq_format";
-/// The format whose matrices state their rotation widths.
+/// Explicit rotations with F16 scales (2) or F32 scales (3).
 pub const FITQ_FORMAT_ROTATION: u64 = 2;
+pub const FITQ_FORMAT_F32: u64 = 3;
+
+pub fn stated_fitq_format(value: &Value) -> bool {
+    matches!(value.as_u64(), Some(FITQ_FORMAT_ROTATION | FITQ_FORMAT_F32))
+}
 
 /// Checks every FITQ module of `modules` against the format its package declares in `metadata`.
-/// Format 1.0 (no [`FITQ_FORMAT_KEY`]) stores flat signs and rotates in 128 everywhere; format 2 states
+/// Format 1.0 (no [`FITQ_FORMAT_KEY`]) stores flat signs and rotates in 128 everywhere; formats 2 and 3 state
 /// the widths of every matrix in the sign shapes, which the storage records repeat
 /// (`check_entry_rotation`). A package that mixes both, or names another format, is refused.
 pub fn check_fitq_format<'a>(metadata: &Value, modules: impl IntoIterator<Item = (&'a String, &'a Exl3Module)>)
     -> Result<(), String> {
+    let f32_rows = metadata[FITQ_FORMAT_KEY] == FITQ_FORMAT_F32;
     let stated = match metadata.get(FITQ_FORMAT_KEY) {
         None => false,
-        Some(value) if value.as_u64() == Some(FITQ_FORMAT_ROTATION) => true,
+        Some(value) if stated_fitq_format(value) => true,
         Some(value) => return Err(format!("{FITQ_FORMAT_KEY} {value} is not a format this build reads \
-            (absent: 1.0; {FITQ_FORMAT_ROTATION}: stated rotations)")),
+            (absent: 1.0; 2: F16 rows, 3: F32 rows with stated rotations)")),
     };
     let mut book = None;
     for (name, module) in modules.into_iter().filter(|(_, module)| module.codebook.is_fitq()) {
@@ -362,10 +379,14 @@ pub fn check_fitq_format<'a>(metadata: &Value, modules: impl IntoIterator<Item =
         }
         if module.states_rotation() != stated {
             return Err(if stated {
-                format!("{name}: flat FITQ signs in a {FITQ_FORMAT_KEY} {FITQ_FORMAT_ROTATION} package; no width is implied")
+                format!("{name}: flat FITQ signs in a stated-rotation package; no width is implied")
             } else {
                 format!("{name}: FITQ signs state a rotation, but the package declares no {FITQ_FORMAT_KEY}")
             });
+        }
+        if (module.codebook == Exl3Codebook::FitqF32) != f32_rows {
+            let expected = if f32_rows { "F32" } else { "F16" };
+            return Err(format!("{name}: {FITQ_FORMAT_KEY} requires {expected} fitq_srow"));
         }
     }
     Ok(())
@@ -384,12 +405,12 @@ fn stated_rotation(shape: &[usize], features: usize) -> Result<usize, String> {
 }
 
 impl Exl3Module {
-    /// Whether both sign records state a rotation width by their shape (FITQ format 2).
+    /// Whether both sign records state a rotation width by their shape (FITQ formats 2 and 3).
     fn states_rotation(&self) -> bool {
         ["suh", "svh"].iter().all(|suffix| self.tensors.get(*suffix).is_some_and(|t| t.shape.len() == 2))
     }
 
-    /// The Hadamard block widths `[input, output]` this matrix rotates in: FITQ format 2's sign
+    /// The Hadamard block widths `[input, output]` this matrix rotates in: FITQ formats 2 and 3 use sign
     /// records state them (`exl3_module` checked the shapes), the other layouts imply 128.
     pub fn rotation(&self) -> [usize; 2] {
         ["suh", "svh"].map(|suffix| match self.tensors.get(suffix).map(|t| t.shape.as_slice()) {
@@ -559,7 +580,7 @@ pub fn exl3_module<'a>(
             malformed(extra, format!("unexpected member .{extra} beside an EXL3 trellis"))
         });
     }
-    // Both sign records are flat (format 1.0) or both state their width (format 2): a mix would read as flat
+    // Both sign records are flat (format 1.0) or both state their width (format 2 or 3): a mix would read as flat
     // in one check and as wide in the other.
     if tensors["suh"].shape.len() != tensors["svh"].shape.len() {
         return Err(malformed("svh", format!("FITQ signs of shape {:?} beside suh {:?} (both flat, or both stating a rotation)",
@@ -1024,7 +1045,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
             "codebook" => matches!(value.as_str(), Some("mcg" | "mul1" | "fitq")),
-            FITQ_FORMAT_KEY => value.as_u64() == Some(FITQ_FORMAT_ROTATION) && object.get("codebook").is_some_and(|book| book == "fitq"),
+            FITQ_FORMAT_KEY => stated_fitq_format(value) && object.get("codebook").is_some_and(|book| book == "fitq"),
             // Whether the quantizer folded output scales into svh; the
             // kernels apply svh per channel either way.
             "out_scales" => matches!(value.as_str(), Some("auto" | "never")),
@@ -1044,7 +1065,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
                 "codebook" => "this build runs the MCG, MUL1 or FITQ codebook",
                 "tensor_storage" => "an inline storage map belongs in quantize_config.json",
                 "original_quantization_config" => "original_quantization_config must be an object",
-                FITQ_FORMAT_KEY => "this build reads format 2 of codebook fitq (absent: 1.0)",
+                FITQ_FORMAT_KEY => "this build reads format 2 or 3 of codebook fitq (absent: 1.0)",
                 _ => "unsupported EXL3 storage contract",
             };
             return Err(config(key, value, reason));
@@ -1218,7 +1239,14 @@ mod tests {
         assert!(book.check_aot_manifest(&legacy).is_err());
         assert!(Exl3Codebook::Fitq.check_aot_manifest(&native).is_err());
         let second = derive_storage_map(&fitq_projection("core.v_proj", 256, 512, 4)).unwrap();
-        assert!(check_fitq_format(&legacy, modules.iter().chain(&second)).unwrap_err().contains("mixed FITQ"));
+        assert!(check_fitq_format(&legacy, second.iter().chain(&modules)).unwrap_err().contains("mixed FITQ"));
+        assert!(check_fitq_format(&legacy, &modules).is_err());
+        for h in headers.iter_mut().filter(|h| h.name.ends_with(".suh") || h.name.ends_with(".svh")) {
+            h.shape = vec![h.shape[0] / 128, 128];
+        }
+        let stated = derive_storage_map(&headers).unwrap();
+        check_fitq_format(&serde_json::json!({"fitq_format":3}), &stated).unwrap();
+        assert!(check_fitq_format(&serde_json::json!({"fitq_format":2}), &stated).is_err());
     }
 
     #[test]
@@ -1263,7 +1291,7 @@ mod tests {
                 let error = derive_storage_map(&fitq_projection(stem, 256, 512, bits)).unwrap_err();
                 let Exl3StorageError::Unsupported { tensor, .. } = &error else { panic!("{error}") };
                 assert_eq!(tensor, &format!("{stem}.fitq"), "{error}");
-                assert!(error.to_string().contains(&format!("K{bits} (unsupported FITQ rate)")), "{error}");
+                assert!(error.to_string().contains(&format!("Kfq{bits} outside routed experts")), "{error}");
             }
         }
         let mut wrong_scale = fitq_projection("p", 256, 512, 6);
@@ -1366,7 +1394,7 @@ mod tests {
     }
 
     /// Sign shapes, storage records and the declared format must agree: format 1.0 (no key) is flat and
-    /// rotates in 128, format 2 states both widths in the shapes and the records, and nothing in between loads.
+    /// rotates in 128, formats 2 and 3 state both widths in the shapes and the records, and nothing in between loads.
     #[test]
     fn fitq_rotation_widths_come_from_the_declared_format_shapes_and_records() {
         let stem = "model.layers.0.self_attn.q_a_proj";
@@ -1408,7 +1436,8 @@ mod tests {
             ("one flat side", load(&[2, 2048], &[256], None, two()), "both flat, or both stating a rotation"),
             ("a flat output in format 1.0", load(&[2, 2048], &[256], None, None), "both flat, or both stating a rotation"),
             ("a flat input in format 1.0", load(&[4096], &[2, 128], None, None), "both flat, or both stating a rotation"),
-            ("another format", load(&[4096], &[256], None, Some(serde_json::json!(3))), "is not a format this build reads"),
+            ("another format", load(&[4096], &[256], None, Some(serde_json::json!(4))), "is not a format this build reads"),
+            ("F16 in format 3", load(&[2, 2048], &[2, 128], record(2048, 128), Some(serde_json::json!(3))), "requires F32"),
             ("a wide output", load(&[2, 2048], &[1, 256], record(2048, 256), two()), "output rotation of 256"),
             ("no power of two", load(&[4, 1024 + 512], &[2, 128], None, two()), "FITQ signs of shape"),
             ("a width below 128", load(&[64, 64], &[2, 128], record(64, 128), two()), "FITQ signs of shape"),
@@ -1418,20 +1447,21 @@ mod tests {
         }
     }
 
-    /// A checkpoint without a storage map declares its format in `config.json` alone: only format 2, and only
+    /// A checkpoint without a storage map declares its format in `config.json` alone: only formats 2 and 3, and only
     /// beside the FITQ codebook.
     #[test]
-    fn a_config_alone_declares_fitq_format_2_beside_codebook_fitq_only() {
+    fn a_config_alone_declares_fitq_formats_beside_codebook_fitq_only() {
         let check = |codebook: Option<&str>, format: Value| {
             let mut config = serde_json::json!({"quant_method": "exl3", "bits": 4, FITQ_FORMAT_KEY: format});
             if let Some(codebook) = codebook { config["codebook"] = codebook.into(); }
             check_quantization_config(&config)
         };
         check(Some("fitq"), serde_json::json!(2)).unwrap();
-        for (codebook, format) in [(Some("fitq"), serde_json::json!(1)), (Some("fitq"), serde_json::json!(3)), (Some("fitq"), serde_json::json!("2")),
+        check(Some("fitq"), serde_json::json!(3)).unwrap();
+        for (codebook, format) in [(Some("fitq"), serde_json::json!(1)), (Some("fitq"), serde_json::json!(4)), (Some("fitq"), serde_json::json!("2")),
             (Some("mcg"), serde_json::json!(2)), (Some("mul1"), serde_json::json!(2)), (None, serde_json::json!(2))] {
             let error = check(codebook, format.clone()).expect_err(&format!("{codebook:?} {format}")).to_string();
-            assert!(error.contains(FITQ_FORMAT_KEY) && error.contains("format 2 of codebook fitq"), "{error}");
+            assert!(error.contains(FITQ_FORMAT_KEY) && error.contains("format 2 or 3 of codebook fitq"), "{error}");
         }
     }
 

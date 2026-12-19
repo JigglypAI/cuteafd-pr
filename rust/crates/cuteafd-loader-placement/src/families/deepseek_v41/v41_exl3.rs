@@ -333,11 +333,14 @@ pub fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
     use cuteafd_loader_io::formats::exl3_storage::{
-        bits_tag, tier_tag, Exl3Codebook, EXL3_K2P5, FITQ_SPLIT_TIERS, MUL1_K2P5_TIERS,
+        bits_tag, tier_tag, Exl3Codebook, EXL3_K2P5, FITQ_FQ_TIERS, FITQ_SPLIT_TIERS, MUL1_K2P5_TIERS,
     };
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
     if fitq_projections(projections) {
         ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
+        if bits.iter().all(|b| FITQ_FQ_TIERS.contains(b)) {
+            return Ok(FITQ_FQ_TIERS.to_vec());
+        }
         let widths = format!("K{{{}}}", bits.iter().map(|&b| tier_tag(&[b])).collect::<Vec<_>>().join(", "));
         ensure!(bits.iter().all(|b| FITQ_SPLIT_TIERS.contains(b)),
             "unsupported: EXL3 FITQ routed experts at {widths}");
@@ -391,7 +394,7 @@ fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
 /// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
 /// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
 /// uniform K3 on k23 and a uniform K5 on k45. FITQ can use an explicitly
-/// exported pair, otherwise only t4/q4k6 is inferred. MUL1 K=2.5 always uses [25, 3].
+/// exported pair, otherwise only fq2/fq3 or t4/q4k6 is inferred. MUL1 K=2.5 always uses [25, 3].
 pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],

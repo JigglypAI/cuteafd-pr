@@ -1442,6 +1442,10 @@ pub(super) mod tests {
                 for p in manifest.projections.values_mut() { p.codebook = FitqF32; }
                 assert_eq!(decoder_family_preferring(&manifest.projections, pair)?, *pair);
                 assert!(decoder_family_preferring(&manifest.projections, &[pair[1], pair[0]]).is_err());
+                if *pair == [2020, 2030] {
+                    assert_eq!(decoder_family_preferring(&manifest.projections, &[])?, *pair);
+                    assert_eq!(cuteafd_loader_io::formats::exl3_storage::tier_tag(pair), "fq2fq3");
+                }
                 manifest.projections.values_mut().next().unwrap().codebook = Fitq;
                 assert!(decoder_family_preferring(&manifest.projections, pair).is_err());
             }

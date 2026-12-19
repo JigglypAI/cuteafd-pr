@@ -6,7 +6,7 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
+use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
     FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -140,7 +140,7 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
     // carries fp32(unit)/2 for the canonical marker.
     if fitq_srow_header_bytes(bits) != 0 {
         let centre2 = match bits {
-            FITQ_Q3K2P5 => 45, FITQ_Q2K3P5 => 42, FITQ_Q3K4P5 => 57, FITQ_Q3K5 => 229,
+            FITQ_FQ2 | FITQ_Q3K2P5 => 45, FITQ_FQ3 => 38, FITQ_Q2K3P5 => 42, FITQ_Q3K4P5 => 57, FITQ_Q3K5 => 229,
             _ => bail!("unknown FITQ Q code {bits}"),
         };
         let Some(half) = factor.filter(|v| v.is_finite() && *v > 0.0) else {
@@ -355,7 +355,7 @@ mod tests {
     fn q_code_bounds_use_the_canonical_unit_and_exclude_padding() -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
-        for (bits, centres) in [([FITQ_Q3K2P5, FITQ_Q2K3P5], [45., 42.]), ([FITQ_Q3K4P5, FITQ_Q3K5], [57., 229.])] {
+        for (bits, centres) in [([FITQ_FQ2, FITQ_FQ3], [45., 38.]), ([FITQ_Q3K2P5, FITQ_Q2K3P5], [45., 42.]), ([FITQ_Q3K4P5, FITQ_Q3K5], [57., 229.])] {
             check_tiers(&bits)?;
             for (tier, key) in bits.into_iter().enumerate() {
                 let factor = f32::from_bits(fitq_fixed_factor(key).unwrap());

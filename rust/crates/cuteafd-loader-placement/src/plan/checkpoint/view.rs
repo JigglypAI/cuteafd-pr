@@ -118,6 +118,13 @@ fn read_selected_config(
     }
     let config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    if let Some(text) = config.pointer("/text_config/quantization_config") {
+        let top = &config["quantization_config"];
+        if top["codebook"] == "fitq" || text["codebook"] == "fitq" {
+            ensure!(top["codebook"] == text["codebook"] && top.get("fitq_format") == text.get("fitq_format"),
+                "{config_name}: nested and top-level FITQ codebook or fitq_format disagree");
+        }
+    }
     if variant.is_none() && mode == CoreView::Fp8Compact {
         if super::header_policy::is_nemochonk_config(&config) {
             ensure!(

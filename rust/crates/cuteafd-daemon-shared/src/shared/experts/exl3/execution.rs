@@ -2861,7 +2861,7 @@ mod tests {
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         let mut host = [0u8; 48];
         let buffer = CuteafdDeviceBuffer { ptr: host.as_mut_ptr().cast(), bytes: 48, ..Default::default() };
-        for (bits, offset) in [(10325, 16), (10235, 16), (10345, 16), (1035, 16), (4, 0), (1046, 0)] {
+        for (bits, offset) in [(2020, 16), (2030, 16), (10325, 16), (10235, 16), (10345, 16), (1035, 16), (4, 0), (1046, 0)] {
             let rows = fitq_row_scale_rows(bits, buffer).unwrap();
             assert_eq!((rows.ptr as usize - buffer.ptr as usize, rows.bytes), (offset, 48 - offset), "{bits}");
         }
@@ -3645,7 +3645,7 @@ mod tests {
             let error = check(tiers).unwrap_err();
             assert!(error.contains("FITQ WS A8 export decodes tiers"), "{error}");
         }
-        for tiers in [[10325, 10235], [10345, 1035]] {
+        for tiers in [[2020, 2030], [10325, 10235], [10345, 1035]] {
             let mut q = manifest(&tiers);
             q["compute"] = serde_json::json!([12, 0]);
             q["warp_specialized"] = true.into();

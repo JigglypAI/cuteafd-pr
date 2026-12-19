@@ -154,8 +154,8 @@ pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8], book: super::exl3_stora
         anyhow::ensure!(bytes.len() % 4 == 0, "{stem}.fitq_srow: invalid F32 byte extent");
         for (index, word) in bytes.chunks_exact(4).enumerate() {
             let scale = f32::from_le_bytes(word.try_into()?);
-            anyhow::ensure!(scale.is_finite() && scale > 0.0,
-                "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not finite and positive");
+            anyhow::ensure!(scale.is_normal() && scale > 0.0,
+                "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not normal and positive");
         }
         return Ok(());
     }
@@ -171,6 +171,18 @@ pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8], book: super::exl3_stora
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq_scales_follow_the_declared_precision_floor() {
+        use crate::formats::exl3_storage::Exl3Codebook::{Fitq, FitqF32};
+        let check = |x: f32| validate_fitq_row_scale("m", &x.to_le_bytes(), FitqF32);
+        for x in [0., -1., f32::from_bits(1), f32::NAN, f32::INFINITY] {
+            assert!(check(x).is_err());
+        }
+        check(f32::MIN_POSITIVE).unwrap();
+        check(f32::MAX).unwrap();
+        validate_fitq_row_scale("m", &1u16.to_le_bytes(), Fitq).unwrap();
+    }
 
     #[test]
     fn native_tile_addresses_match_both_abi_layouts_without_changing_bits() {

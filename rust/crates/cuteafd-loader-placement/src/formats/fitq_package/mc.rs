@@ -8,7 +8,7 @@ use cuteafd_loader_io::{
     formats::exl3_storage::{
         adopt_declared_codes, check_quantization_config, derive_storage_map,
         fitq_package::check_payloads, parse_storage_metadata,
-        Exl3StorageMap, FITQ_FORMAT_ROTATION,
+        Exl3StorageMap, stated_fitq_format,
     },
     read_safetensors_metadata, SafetensorsTensorMetadata,
 };
@@ -46,8 +46,8 @@ pub fn visit_view(
     let compact = &config["quantization_config"];
     check_quantization_config(compact)?;
     ensure!(
-        compact["codebook"] == "fitq" && compact["fitq_format"] == FITQ_FORMAT_ROTATION,
-        "expected FITQ format 2"
+        compact["codebook"] == "fitq" && stated_fitq_format(&compact["fitq_format"]),
+        "expected FITQ format 2 or 3"
     );
     let weights = selected.weight_map().context("missing index")?;
     let headers = selected_headers(root, weights)?;

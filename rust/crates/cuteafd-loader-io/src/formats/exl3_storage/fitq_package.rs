@@ -20,7 +20,7 @@ pub fn identify_2p5(marker: Option<u32>, code: Option<&str>) -> Result<usize> {
     Ok(FITQ_Q3K2P5)
 }
 
-/// Cross-check the routed subset of a format-2 tensor_storage map against the
+/// Cross-check the routed subset of a format-2 or format-3 tensor_storage map against the
 /// same subset of safetensors headers. The result retains the actual code ids.
 pub fn checked_map(
     headers: &[SafetensorsTensorMetadata],
@@ -28,8 +28,8 @@ pub fn checked_map(
 ) -> Result<Exl3StorageMap> {
     use crate::formats::exl3_contract::routed;
     ensure!(
-        metadata["codebook"] == "fitq" && metadata[FITQ_FORMAT_KEY] == FITQ_FORMAT_ROTATION,
-        "expected a FITQ format 2 package"
+        metadata["codebook"] == "fitq" && stated_fitq_format(&metadata[FITQ_FORMAT_KEY]),
+        "expected a FITQ format 2 or 3 package"
     );
     let mut names = BTreeSet::new();
     for header in headers {
