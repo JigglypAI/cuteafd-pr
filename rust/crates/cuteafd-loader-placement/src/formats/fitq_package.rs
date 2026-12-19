@@ -350,7 +350,7 @@ mod tests {
                 map["tensor_storage"][&name] = entry;
             }
             let plan = plan_headers(&members, &map, 1)?;
-            require_no_dispatch(&members, &map)?;
+            if keys != [4, FITQ_Q4K6] { require_no_dispatch(&members, &map)?; }
             Ok::<_, anyhow::Error>(plan)
         };
         let q3_half = pair(&[FITQ_Q2K3P5, 10325])?;
@@ -382,14 +382,14 @@ mod tests {
     }
 
     #[test]
-    fn reject_swapped_2_and_3p5_bit_markers() -> Result<()> {
+    fn reject_swapped_2p5_and_3p5_bit_markers() -> Result<()> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
         let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
         let metadata: Value =
             serde_json::from_slice(&fs::read(root.join("quantize_config.json"))?)?;
         let mut modules = checked_map(&headers, &metadata)?;
         let marker = headers.iter().find(|h| h.name.ends_with(".fitq")).unwrap();
-        for (code, wrong) in [(FITQ_Q2K3P5, 2), (2, FITQ_Q2K3P5)] {
+        for (code, wrong) in [(FITQ_Q2K3P5, 10325), (10325, FITQ_Q2K3P5)] {
             let module = modules.values_mut().next().unwrap();
             module.bits = code;
             module.tensors.get_mut("trellis").unwrap().shape[2] = trellis_width(code);

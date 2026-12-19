@@ -691,7 +691,7 @@ fn fp4(members: &BTreeMap<String, &CheckpointTensor>, weight: &cuteafd_loader_io
 
 /// An EXL3 projection: `trellis` I16 `[K/16, N/16, 16 * bits]`, `suh` F16
 /// `[K]`, `svh` F16 `[N]` and one `mcg`/`mul1`/`fitq` I32 `[]` or `[1]` marker
-/// (a `fitq` module also stores `fitq_srow` F16 `[N]`).
+/// (a `fitq` module also stores `fitq_srow` F16 or F32 `[N]`).
 /// The marker remains in companions so routed contracts can require MCG.
 /// 3INST and packed `su`/`sv` stay unsupported, named by tensor.
 fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOperand, Malformed> {

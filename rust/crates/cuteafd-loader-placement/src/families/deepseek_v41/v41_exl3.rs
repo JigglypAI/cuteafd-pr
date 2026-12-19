@@ -1935,7 +1935,7 @@ mod tests {
         // 2. MCG with K2.5 fails closed (naming the offending tensor); MUL1 mixing K2.5 with K2 or K4 fails closed.
         let mcg_k2p5 = BTreeMap::from([proj("layers.0.ffn.experts.0.w1", Exl3Codebook::Mcg, EXL3_K2P5)]);
         let err = decoder_family(&mcg_k2p5).unwrap_err().to_string();
-        assert!(err.contains("layers.0.ffn.experts.0.w1") && err.contains("MUL1 or FITQ"), "{err}");
+        assert!(err.contains("layers.0.ffn.experts.0.w1") && err.contains("requires MUL1"), "{err}");
         for bad_other in [2usize, 4] {
             let mixed_bad = BTreeMap::from([
                 proj("layers.0.ffn.experts.0.w1", Exl3Codebook::Mul1, EXL3_K2P5),

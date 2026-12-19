@@ -566,7 +566,7 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
     use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
-    // (t4/q4k6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
+    // (t4/q4k6): any other FITQ tier set installs A16 programs only (review #2396).
     let other = tempfile::tempdir()?;
     let (other_manifest, _) = build_union_program_kit(other.path(), false)?;
     testing::install_qwen4_moe_exl3_rtx_package(&other_manifest, "fitq", [2, 5]);
