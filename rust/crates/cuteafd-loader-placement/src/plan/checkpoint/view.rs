@@ -547,6 +547,22 @@ mod tests {
     }
 
     #[test]
+    fn fitq_top_and_nested_format_must_agree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = crate::plan::testing::kimi_k3_config();
+        let q = serde_json::json!({"quant_method":"exl3", "bits":4, "codebook":"fitq", "fitq_format":3});
+        cfg["quantization_config"] = q.clone();
+        cfg["text_config"]["quantization_config"] = q;
+        for fmt in [3, 2] {
+            cfg["text_config"]["quantization_config"]["fitq_format"] = fmt.into();
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg)?)?;
+            let selected = read_selected_config(dir.path(), CoreView::Original);
+            assert_eq!(selected.is_ok(), fmt == 3);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn select_rejects_conflicting_mc_and_native_exlr8_v4() -> Result<()> {
         use crate::plan::{
             exlr8::v4,

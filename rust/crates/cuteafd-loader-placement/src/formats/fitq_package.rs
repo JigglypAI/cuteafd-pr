@@ -382,14 +382,14 @@ mod tests {
     }
 
     #[test]
-    fn reject_swapped_2p5_and_3p5_bit_markers() -> Result<()> {
+    fn reject_swapped_or_retired_fitq_markers() -> Result<()> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
         let headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
         let metadata: Value =
             serde_json::from_slice(&fs::read(root.join("quantize_config.json"))?)?;
         let mut modules = checked_map(&headers, &metadata)?;
         let marker = headers.iter().find(|h| h.name.ends_with(".fitq")).unwrap();
-        for (code, wrong) in [(FITQ_Q2K3P5, 10325), (10325, FITQ_Q2K3P5)] {
+        for (code, wrong) in [(FITQ_Q2K3P5, 10325), (10325, FITQ_Q2K3P5), (2020, 1032), (2030, 1033), (2020, 2), (2030, 3)] {
             let module = modules.values_mut().next().unwrap();
             module.bits = code;
             module.tensors.get_mut("trellis").unwrap().shape[2] = trellis_width(code);
@@ -405,6 +405,49 @@ mod tests {
                     .contains(&format!("marker {wrong} disagrees")),
                 "{err}"
             );
+        }
+        Ok(())
+    }
+
+    /// Sweep only metadata on the recorded H128 projection. Payload fidelity is
+    /// checked separately against encoder output.
+    #[test]
+    fn fitq_format3_streams_charge_native_tiles_and_f32_rows() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{derive_storage_map, fitq_fixed_factor, parse_storage_metadata};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fitq_3p5/goldens");
+        let config = root.join("quantize_config.json");
+        let stem = "model.language_model.layers.0.mlp.experts.0.up_proj";
+        for (rate, key, code, words, half) in [(2, 2020, "fitq_fq2", 32, 0x3d80_4030),
+                                               (3, 2030, "fitq_fq3", 48, 0x3d98_a01c)] {
+            let mut headers = cuteafd_loader_io::read_safetensors_metadata(&root.join("up.safetensors"))?;
+            let mut metadata: Value = serde_json::from_slice(&fs::read(&config)?)?;
+            metadata["bits"] = json!(rate);
+            metadata["fitq_format"] = json!(3);
+            let entry = &mut metadata["tensor_storage"][stem];
+            entry["bits_per_weight"] = json!(rate);
+            entry["codebook"] = json!(code);
+            for h in &mut headers {
+                let t = &mut entry["stored_tensors"][&h.name];
+                if h.name.ends_with(".trellis") {
+                    h.shape[2] = words;
+                    h.byte_length = (2 * h.shape.iter().product::<usize>()) as u64;
+                    t["shape"] = json!(h.shape);
+                } else if h.name.ends_with(".fitq_srow") {
+                    h.dtype = DType::F32;
+                    h.byte_length = 4 * h.shape[0] as u64;
+                    t["torch_dtype"] = json!("float32");
+                }
+            }
+            let derived = derive_storage_map(&headers)?;
+            parse_storage_metadata(&config, &serde_json::to_vec(&metadata)?, Some(&derived))?;
+            let plan = plan_headers(&headers, &metadata, 1)?;
+            let layer = &plan["model.language_model.layers.0.mlp"];
+            assert_eq!(layer.codes, [key]);
+            assert_eq!(layer.row_scales, 128 * 4);
+            assert_eq!(layer.stored_bytes, 128 * 128 * rate / 8 + 2 * 256 + 128 * 4 + 4);
+            assert_eq!(fitq_fixed_factor(key), Some(half));
+            metadata["fitq_format"] = json!(2);
+            assert!(plan_headers(&headers, &metadata, 1).is_err());
         }
         Ok(())
     }
