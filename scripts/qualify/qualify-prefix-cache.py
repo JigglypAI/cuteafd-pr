@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prefix cache qualification over the OpenAI-compatible API (MiMo V2, GLM 5.3 Flash, GLM 5.3, Qwen 3.8, DeepSeek V4).
+"""Prefix cache qualification over the OpenAI-compatible API (MiMo V2, GLM 5.3 Flash, GLM 5.3, Qwen 3.8, DeepSeek V4, NemoChonk).
 
   reference  Run the conversation set on a cache-off server (PREFIX_CACHE_ENTRIES=0) and save
              every greedy reply.
@@ -155,7 +155,13 @@ def conversation(args, index: int, send=stream) -> list[dict]:
 def compare(reference: list[list[dict]], observed: list[list[dict]]) -> tuple[list[str], list[str]]:
     """(problems, informational differences from the cache-off reference)."""
     problems, notes = [], []
+    if not reference or len(reference) != len(observed):
+        problems.append("missing or mismatched reference and observed conversations")
     for c, (ref, got) in enumerate(zip(reference, observed)):
+        if not ref or len(ref) != len(got):
+            problems.append(f"conversation {c}: missing or mismatched turns")
+        if not got or "repeat" not in got[0]:
+            problems.append(f"conversation {c}: missing repeated prompt")
         for r, g in zip(ref, got):
             where = f"conversation {c} turn {g['turn']}"
             for key in ("reasoning", "content"):
@@ -167,7 +173,8 @@ def compare(reference: list[list[dict]], observed: list[list[dict]]) -> tuple[li
                     if g["repeat"][key] != g[key]:
                         problems.append(f"{where}: the repeated prompt's {key} differs from its first reply")
                 usage = g["repeat"]["usage"] or {}
-                if usage.get("prompt_cache_hit_tokens") != usage.get("prompt_tokens"):
+                tokens = (g["usage"] or {}).get("prompt_tokens")
+                if not tokens or usage.get("prompt_tokens") != tokens or usage.get("prompt_cache_hit_tokens") != tokens:
                     problems.append(f"{where}: the repeated prompt hit {usage.get('prompt_cache_hit_tokens')} of "
                                     f"{usage.get('prompt_tokens')} tokens")
     for c, got in enumerate(observed):
@@ -188,8 +195,8 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
     rng = random.Random(args.seed)
     plan = []
     for i in range(args.torture_requests):
-        c = rng.randrange(len(TOPICS))
-        turns = rng.randrange(1, args.turns + 1)
+        c = rng.randrange(len(reference) if reference else len(TOPICS))
+        turns = rng.randrange(1, min(args.turns, len(TURNS)) + 1)
         mode = rng.choices(["complete", "cancel-prefill", "cancel-decode", "probe"], weights=[3, 3, 3, 2])[0]
         plan.append(dict(conversation=c, turns=turns, mode=mode, delay=rng.uniform(args.cancel_min_s, args.cancel_max_s),
                          index=i))
@@ -201,7 +208,7 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
                 item = next(cursor, None)
             if item is None:
                 return
-            system = system_prompt(TOPICS[item["conversation"]], args.doc_chars)
+            system = system_prompt(TOPICS[item["conversation"] % len(TOPICS)], args.doc_chars)
             if item["mode"] == "cancel-prefill":
                 # A cold prompt: its prefill spans many chunks, so the hang-up lands inside it.
                 system = f"request {item['index']}\n{system}"
@@ -239,6 +246,8 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
              for r in results if r.get("exact") is False]
     problems = [f"request {r['index']} ({r['mode']}): {r['error']}" for r in results
                 if "error" in r and not r["mode"].startswith("cancel")]
+    if len(results) != args.torture_requests:
+        problems.append(f"completed {len(results)} of {args.torture_requests} pressure requests")
     if idle:
         if idle.get("pages", 0) - idle.get("pages_free", 0) != idle.get("pages_retained"):
             problems.append(f"idle pages leaked: {idle}")
@@ -287,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         problems, notes = compare(reference, report["conversations"])
         report["problems"] += problems
         report["notes"] += notes
-    if args.mode in ("check", "torture"):
+    if args.mode in ("check", "torture") and not report["problems"]:
         report["torture"] = torture(args, reference)
         report["problems"] += report["torture"]["problems"]
         report["notes"] += report["torture"]["notes"]

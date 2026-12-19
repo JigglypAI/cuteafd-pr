@@ -72,6 +72,22 @@ def test_repeat_without_a_full_hit_is_a_failure():
     assert any("below the previous prompt" in p for p in problems)
 
 
+def test_missing_prefix_evidence_fails():
+    q = load()
+    a = args(q)
+    reference = [q.conversation(a, 0, send=FakeServer(cache=False))]
+    observed = [q.conversation(a, 0, send=FakeServer())]
+    assert q.compare([], observed)[0]
+    assert q.compare(reference, [observed[0][:1]])[0]
+    observed[0][0]["repeat"]["usage"] = {}
+    assert q.compare(reference, observed)[0]
+    del observed[0][0]["repeat"]
+    assert q.compare(reference, observed)[0]
+    report = q.torture(a, reference, send=FakeServer(), get_stats=lambda base: {})
+    assert len(report["results"]) == a.torture_requests
+    assert "/v1/stats has no prefix_cache section" in report["problems"]
+
+
 def test_torture_checks_probes_and_idle_accounting():
     q = load()
     a = args(q)
