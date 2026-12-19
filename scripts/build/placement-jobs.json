@@ -17,6 +17,8 @@
     "--p3c-k3-kv",
     "--dense-trellis-families",
     "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,v41,qwen4moe",
+    "--fitq-srow-bytes",
+    "2",
     "--exlr8-family",
     "glm,glmf",
     "--exlr8-role",
@@ -112,19 +114,21 @@
    ]
   ],
   [
-   "exl3/exl3-glmf-k46-fitq",
+   "exl3/exl3-glmf-k4q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "glmf",
     "--bits",
-    "4,6",
+    "4,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
     "coordinator",
     "--codebook",
-    "fitq"
+    "fitq",
+    "--fitq-srow-bytes",
+    "2"
    ]
   ],
   [
@@ -328,39 +332,6 @@
    ]
   ],
   [
-   "exl3/exl3-qwen4moe-k23-fitq",
-   "package_exl3_aot.py",
-   [
-    "--geometry",
-    "qwen4moe",
-    "--bits",
-    "2,3",
-    "--capacities",
-    "1,16,80,128,256,1024,2048,2752,4096",
-    "--role",
-    "coordinator",
-    "--codebook",
-    "fitq"
-   ]
-  ],
-  [
-   "exl3/exl3-qwen4moe-k23q3-fitq",
-   "package_exl3_aot.py",
-   [
-    "--geometry",
-    "qwen4moe",
-    "--bits",
-    "1032,1033",
-    "--capacities",
-    "1,16,80,128,256,1024,2048,2752,4096",
-    "--role",
-    "coordinator",
-    "--codebook",
-    "fitq",
-    "--fitq-q-a8"
-   ]
-  ],
-  [
    "exl3/exl3-qwen4moe-k45-mul1",
    "package_exl3_aot.py",
    [
@@ -377,19 +348,21 @@
    ]
   ],
   [
-   "exl3/exl3-qwen4moe-k46-fitq",
+   "exl3/exl3-qwen4moe-k4q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "qwen4moe",
     "--bits",
-    "4,6",
+    "4,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
     "coordinator",
     "--codebook",
-    "fitq"
+    "fitq",
+    "--fitq-srow-bytes",
+    "2"
    ]
   ],
   [

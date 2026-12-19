@@ -2563,6 +2563,7 @@ def _shipped_exl3(monkeypatch, package, extra, output):
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            fitq_srow_bytes=int(value("--fitq-srow-bytes")) if "--fitq-srow-bytes" in extra else None,
             output=output / "package", build_dir=output / "build"))
     return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
             for _, _, _, width, experts, rows, topk, dtype, options in shipped]
@@ -2578,7 +2579,7 @@ def _placement_extra(job):
     return extra
 
 
-@pytest.mark.parametrize("pair", ["k23-fitq", "k23q3-fitq", "k46-fitq"])
+@pytest.mark.parametrize("pair", ["k4q4k6-fitq"])
 def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, pair):
     # The placement worker compiles what package_exl3_aot.py ships, each variant once and at its own
     # target: 9 A16 capacities and the INT8 prefill siblings above 128 rows, on 1 and 2 RTX (#830, #875).
@@ -2598,27 +2599,35 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
 
 
 @pytest.mark.parametrize("q_a8", [False, True])
-@pytest.mark.parametrize("bits", ["1022,1023", "1032,1033"])
-def test_spark_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8):
+@pytest.mark.parametrize("bits", ["10325,10235", "10235,10345"])
+@pytest.mark.parametrize("role, arch, count", [("spark", (12, 1), (27, 42)), ("coordinator", (12, 0), (18, 28))])
+def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8, role, arch, count):
     extra = ["--geometry", "qwen4moe", "--bits", bits, "--capacities", "1,16,80,128,256,1024,2048,2752,4096",
-             "--role", "spark", "--codebook", "fitq", "--source-package-layouts",
+             "--role", role, "--codebook", "fitq", "--fitq-srow-bytes", "4", "--source-package-layouts",
              *(["--fitq-q-a8"] if q_a8 else [])]
     package = _fitq_package()
-    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
+    # Compare scheduling independently of the selected pin. The capability tests
+    # exercise the native pair selector itself.
+    from unittest.mock import Mock
+    probes = Mock(return_value=True)
+    monkeypatch.setattr(package._sparkinfer_capabilities_module(), "supports_routed_fitq_q_spark_a8",
+                        probes)
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
-    assert len({target for target, _ in recorded}) == len(recorded) == len(shipped) == (42 if q_a8 else 27)
+    assert probes.call_count == int(q_a8)
+    assert len({target for target, _ in recorded}) == len(recorded) == len(shipped) == count[q_a8]
     assert any(target.endswith("-a8") for target, _ in recorded) == q_a8
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 
 def test_fitq_q_a8_needs_a_q_pair(monkeypatch, tmp_path):
-    extra = [*_placement_extra("exl3/exl3-qwen4moe-k46-fitq"), "--fitq-q-a8"]
+    extra = [*_placement_extra("exl3/exl3-qwen4moe-k4q4k6-fitq"), "--fitq-q-a8"]
     with pytest.raises(ValueError, match="requires a FITQ Q pair"):
         _recorded_exl3(monkeypatch, _fitq_package(), extra, tmp_path, (12, 0))
 
 
 def test_baseline_without_the_q_selectors_keeps_its_fitq_exports(monkeypatch, tmp_path):
-    extra, package = _placement_extra("exl3/exl3-qwen4moe-k46-fitq"), _fitq_package()
+    extra, package = _placement_extra("exl3/exl3-qwen4moe-k4q4k6-fitq"), _fitq_package()
     current = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
     for name in ("fitq_cooperative_only", "fitq_q"):
         monkeypatch.delattr(package, name)
@@ -2642,7 +2651,7 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
     extra = [
         "--geometry", "glmf",
-        "--bits", "4,6",
+        "--bits", "4,1046", "--fitq-srow-bytes", "2",
         "--capacities", "1,16,256,1024",
         "--role", "coordinator",
         "--codebook", "fitq",
