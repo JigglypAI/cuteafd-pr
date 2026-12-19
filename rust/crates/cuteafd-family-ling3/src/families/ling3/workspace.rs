@@ -57,10 +57,7 @@ impl<'a> Workspace<'a> {
         -> Result<Self> {
         let owner = owner(rank, name);
         let (carved, bytes) = carve(step, phase, rows)?;
-        let charged = match phase {
-            Phase::Decode => step.decode_bytes(rows as u64)?,
-            Phase::Prefill => step.unit_bytes(rows as u64)?,
-        };
+        let charged = step.total(phase, rows as u64)?;
         anyhow::ensure!(bytes as u64 == charged, "Ling {owner} carves {bytes} B of a {charged} B charge");
         let allocation = Allocation::new(device, bytes, Tag::workspace(owner))?;
         let planes = carved.into_iter().map(|(plane, offset, bytes)|
@@ -208,7 +205,7 @@ mod tests {
                     assert!(planes.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 && w[1].1 % 256 == 0));
                 }
                 for rows in [1024usize, 2752, 4096] {
-                    assert_eq!(carve(&s, Phase::Prefill, rows)?.1 as u64, s.unit_bytes(rows as u64)?);
+                    assert_eq!(carve(&s, Phase::NATIVE_PREFILL, rows)?.1 as u64, s.unit_bytes(rows as u64)?);
                 }
             }
         }
@@ -242,7 +239,7 @@ mod tests {
         let cfg = cfg();
         let s = step(&cfg, 1, true);
         let stream = 1usize as *mut std::ffi::c_void;
-        for (name, phase) in [("decode", Phase::Decode), ("unit.0", Phase::Prefill)] {
+        for (name, phase) in [("decode", Phase::Decode), ("unit.0", Phase::NATIVE_PREFILL)] {
             let ws = Workspace::allocate(device, 0, name, &s, phase, 64)?;
             // SAFETY: CPU fixture with a synthetic stream; every copy completes at once.
             let put = |plane, data: &[u8]| unsafe { ws.upload(&library, plane, data, stream) };

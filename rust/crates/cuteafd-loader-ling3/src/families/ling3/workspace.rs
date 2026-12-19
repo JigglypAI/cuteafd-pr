@@ -39,7 +39,12 @@ const LATENT: u64 = 576;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Decode,
-    Prefill,
+    Prefill { members: u64 },
+}
+
+impl Phase {
+    /// Native execution admits only singleton units until segmented attention is qualified.
+    pub const NATIVE_PREFILL: Self = Self::Prefill { members: 1 };
 }
 
 /// One named plane of a step workspace (each 256-byte aligned when carved).
@@ -77,7 +82,7 @@ impl RankStep<'_> {
 
     /// The phase's program capacity at `rows` live rows.
     pub fn capacity(phase: Phase, rows: u64) -> u64 {
-        match phase { Phase::Decode => rows, Phase::Prefill => PREFILL_CAPACITY }
+        match phase { Phase::Decode => rows, Phase::Prefill { .. } => PREFILL_CAPACITY }
     }
 
     /// Native FP8 projection scratch at `capacity`: the prefill stage quantizes its BF16 input
@@ -93,7 +98,7 @@ impl RankStep<'_> {
     /// Dense MLA scratch: decode split-K partial outputs and LSEs; extend runs one split.
     pub fn attention_scratch(&self, phase: Phase, rows: u64) -> u64 {
         let heads = self.mla_heads();
-        if phase == Phase::Prefill || heads == 0 { return 0; }
+        if phase != Phase::Decode || heads == 0 { return 0; }
         let a = |n: u64| n.div_ceil(1024) * 1024;
         a(rows * heads * MLA_DECODE_SPLITS * 512 * 2) + a(rows * heads * MLA_DECODE_SPLITS * 4)
     }
@@ -112,8 +117,20 @@ impl RankStep<'_> {
         ensure!(rows > 0 && rows <= PREFILL_CAPACITY, "Ling step of {rows} rows");
         let h = self.cfg.hidden as u64;
         let capacity = Self::capacity(phase, rows);
-        let batch = if phase == Phase::Decode { rows } else { 1 };
-        let pages = self.context.div_ceil(PAGE_ROWS);
+        // Decode has one entry per query row. Prefill pads each member's
+        // page row to the widest context, including shared prefix pages.
+        let batch = match phase {
+            Phase::Decode => rows,
+            Phase::Prefill { members } => {
+                ensure!((1..=rows.min(KDA_CHUNK_ROWS)).contains(&members),
+                    "Ling prefill cannot fit {members} members into {rows} rows");
+                members
+            }
+        };
+        ensure!(self.context > 0 && self.context <= i32::MAX as u64,
+            "Ling context {} does not fit MLA sequence lengths", self.context);
+        let table_bytes = self.context.div_ceil(PAGE_ROWS).checked_mul(batch)
+            .and_then(|entries| entries.checked_mul(4)).context("Ling MLA page table size overflow")?;
         let plane = |name, bytes| Plane { name, bytes };
         let mut planes = vec![
             plane("hidden", rows * h * 2), plane("x", rows * h * 2), plane("delta", rows * h * 2),
@@ -121,7 +138,7 @@ impl RankStep<'_> {
             plane("stage", self.stage_bytes(rows)?),
             plane("tokens", rows * 4), plane("kda.slots", rows * 4), plane("kda.first", rows * 4),
             plane("mla.slots", rows * 8), plane("positions", rows * 3 * 8), plane("inv_freq", 32 * 4),
-            plane("page_table", batch * pages * 4), plane("seqlens", batch * 4), plane("cu_seqlens", (batch + 1) * 4),
+            plane("page_table", table_bytes), plane("seqlens", batch * 4), plane("cu_seqlens", (batch + 1) * 4),
         ];
         if phase == Phase::Decode {
             planes.push(plane("kda.tables", 3 * rows * 4));
@@ -133,12 +150,12 @@ impl RankStep<'_> {
             planes.push(plane("partial", rows * h * 4));
             planes.push(plane("sum", rows * h * 4));
         }
-        if phase == Phase::Prefill || !self.drafter {
+        if phase != Phase::Decode || !self.drafter {
             // The core's replay operand: `max(capacity, 64)` rows at decode, one 64-row chunk in prefill.
-            let replay_rows = if phase == Phase::Prefill { KDA_CHUNK_ROWS } else { capacity.max(KDA_CHUNK_ROWS) };
+            let replay_rows = if phase != Phase::Decode { KDA_CHUNK_ROWS } else { capacity.max(KDA_CHUNK_ROWS) };
             planes.push(plane("kda.replay", self.kda.replay_bytes(replay_rows)? / self.kda.layers));
         }
-        let kda_core = if phase == Phase::Prefill { self.kda_prefill_scratch()? } else { 0 };
+        let kda_core = if phase != Phase::Decode { self.kda_prefill_scratch()? } else { 0 };
         let scratch = [self.projection_scratch(phase), self.attention_scratch(phase, capacity), kda_core]
             .into_iter().max().unwrap_or(0);
         planes.push(plane("scratch", scratch));
@@ -164,7 +181,7 @@ impl RankStep<'_> {
         Ok(kda.max(mla).max(ffn))
     }
 
-    fn total(&self, phase: Phase, rows: u64) -> Result<u64> {
+    pub fn total(&self, phase: Phase, rows: u64) -> Result<u64> {
         self.planes(phase, rows)?.iter().try_fold(0u64, |sum, plane| sum.checked_add(align(plane.bytes)))
             .context("Ling step workspace overflows")
     }
@@ -173,7 +190,7 @@ impl RankStep<'_> {
     pub fn decode_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::Decode, rows) }
 
     /// One prefill unit's workspace at `rows`, a `.unit.{w}` owner.
-    pub fn unit_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::Prefill, rows) }
+    pub fn unit_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::NATIVE_PREFILL, rows) }
 }
 
 /// The FP8 class package's decode workspace at its 64-row brick for `width` (TP1 1280 or TP2 640):
@@ -330,6 +347,22 @@ mod tests {
     }
 
     #[test]
+    fn prefill_members_charge_only_the_aligned_table_growth() -> Result<()> {
+        let cfg = cfg();
+        let s = step(&cfg, 1, true, false);
+        let single = s.unit_bytes(4096)?;
+        // 64 full page rows. Only the 65th cumulative offset crosses an alignment boundary.
+        assert_eq!(s.total(Phase::Prefill { members: 64 }, 4096)?, single + 63 * 4096 * 4 + 256);
+        for (members, rows) in [(0, 64), (2, 1), (65, 4096), (u64::MAX, 4096)] {
+            assert!(s.total(Phase::Prefill { members }, rows).is_err());
+        }
+        for context in [0, i32::MAX as u64 + 1, u64::MAX] {
+            assert!(RankStep { context, ..s }.unit_bytes(64).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn spark_workspace_matches_the_m80_bank_census() -> Result<()> {
         use crate::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole};
         use crate::plan::experts::ling::{ling_bank_recipe, LingHome};
@@ -439,19 +472,19 @@ mod tests {
         assert_eq!(get("step_header"), 16);
         assert!(planes.iter().all(|p| p.name != "partial" && p.name != "sum"));
         let half = step(&cfg, 2, true, false);
-        for (phase, rows) in [(Phase::Decode, 128u64), (Phase::Prefill, 2752)] {
+        for (phase, rows) in [(Phase::Decode, 128u64), (Phase::NATIVE_PREFILL, 2752)] {
             let pair = half.planes(phase, rows).unwrap();
             for name in ["partial", "sum"] {
                 assert_eq!(pair.iter().find(|p| p.name == name).unwrap().bytes, rows * 4096 * 4, "{name}");
             }
         }
-        assert!(one.planes(Phase::Prefill, 2752).unwrap().iter().all(|p| p.name != "step_header"));
+        assert!(one.planes(Phase::NATIVE_PREFILL, 2752).unwrap().iter().all(|p| p.name != "step_header"));
         // Prefill: the chunked KDA core is the widest program scratch; the FP8 quantizer
         // reads the dense FFN's K of 10240.
-        let unit = one.planes(Phase::Prefill, 2752).unwrap();
+        let unit = one.planes(Phase::NATIVE_PREFILL, 2752).unwrap();
         let scratch = unit.iter().find(|p| p.name == "scratch").unwrap().bytes;
-        assert_eq!(one.projection_scratch(Phase::Prefill), 4096 * 10240 + 4096 * 80 * 4);
-        assert_eq!(scratch, one.kda_prefill_scratch().unwrap().max(one.projection_scratch(Phase::Prefill)));
+        assert_eq!(one.projection_scratch(Phase::NATIVE_PREFILL), 4096 * 10240 + 4096 * 80 * 4);
+        assert_eq!(scratch, one.kda_prefill_scratch().unwrap().max(one.projection_scratch(Phase::NATIVE_PREFILL)));
         assert_eq!(one.kda_prefill_scratch().unwrap() - one.kda.decode_scratch_bytes(4096).unwrap(),
             64 * 64 * 128 * 128 * 4);
         // Totals are the planes, each 256-aligned.

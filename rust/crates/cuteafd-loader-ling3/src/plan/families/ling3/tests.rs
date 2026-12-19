@@ -907,7 +907,7 @@ fn step_workspace_budgets_the_widest_shared_or_dense_ffn() {
             assert_eq!(step.ffn_width(), width / ranks, "shared {shared} dense {dense} first_dense {first_dense}");
             // The prefill quantizer reads the widest K, the FFN's when it is wider than hidden and KDA.
             let k = [256, kda.channels(), width / ranks].into_iter().max().unwrap();
-            assert_eq!(step.projection_scratch(Phase::Prefill), 4096 * k + 4096 * (k / 128) * 4);
+            assert_eq!(step.projection_scratch(Phase::NATIVE_PREFILL), 4096 * k + 4096 * (k / 128) * 4);
         }
     }
 }

@@ -242,6 +242,16 @@ impl Tables {
         })
     }
 
+    /// Check the unaligned plane extents before any rank queues a write.
+    fn check_uploads(encoded: &[(&'static str, Vec<u8>)],
+        mut capacity: impl FnMut(&'static str) -> Result<usize>) -> Result<()> {
+        for &(name, ref bytes) in encoded {
+            let available = capacity(name)?;
+            ensure!(bytes.len() <= available, "Ling prefill {name} needs {} B, admitted {available} B", bytes.len());
+        }
+        Ok(())
+    }
+
     /// Each table's workspace plane and its little-endian bytes.
     fn encoded(&self) -> [(&'static str, Vec<u8>); 7] {
         let i32s = |v: &[i32]| le_bytes(v, i32::to_le_bytes);
@@ -442,7 +452,7 @@ impl<'a> LingExecution<'a> {
                 mla: owns_mla, context: resolved.context as u64, drafter };
             let decode_ws = Workspace::allocate(device, rank, "decode", &step, Phase::Decode, decode_rows)?;
             let units = (0..waves).map(|wave|
-                Workspace::allocate(device, rank, &format!("unit.{wave}"), &step, Phase::Prefill, unit_rows))
+                Workspace::allocate(device, rank, &format!("unit.{wave}"), &step, Phase::NATIVE_PREFILL, unit_rows))
                 .collect::<Result<Vec<_>>>()?;
             for kernels in std::iter::once(&decode).chain(&live) {
                 for (name, needed) in kernels.scratch_needs(cfg)? { decode_ws.require_scratch(&name, needed)?; }
@@ -685,6 +695,12 @@ impl<'a> Core<'a> {
         let lib = self.library;
         // Encoded once and shared by every rank's upload.
         let encoded = tables.encoded();
+        if scope.unit.is_some() {
+            for index in 0..self.ranks.len() {
+                let ws = self.workspace(index, scope)?;
+                Tables::check_uploads(&encoded, |name| Ok(ws.plane(name)?.bytes))?;
+            }
+        }
         let header = scope.bucketed.then(|| DecodeStepHeader::new(scope.live, scope.rows, scope.speculative)).transpose()?;
         for (index, rank) in self.ranks.iter().enumerate() {
             let ws = self.workspace(index, scope)?;
@@ -1130,6 +1146,34 @@ mod tests {
         for nextn in [false, true] {
             assert!(prefill_norm_rows(13, &(3..3), nextn).is_err());
             assert!(prefill_norm_rows(13, &(12..14), nextn).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tables_fit_only_the_admitted_member_and_page_extents() -> Result<()> {
+        let cfg = super::super::options::tests::config();
+        let encoded = Tables::build(&[(2, 126, &[7, 9, 11], 3), (5, 0, &[3], 1)])?.encoded();
+        for ranks in [1, 2] {
+            let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, ranks,
+                cuteafd_loader_ling3::families::ling3::cache::KdaState::F32)?, ranks: ranks as u64,
+                mla: true, context: 129, drafter: false };
+            let check = |phase, context, short: &str| -> Result<()> {
+                let layout = RankStep { context, ..step };
+                let (planes, bytes) = workspace::carve(&layout, phase, 4)?;
+                assert_eq!(bytes as u64, layout.total(phase, 4)?);
+                Tables::check_uploads(&encoded, |name| {
+                    let plane = planes.iter().find(|p| p.0 == name).context("missing upload")?;
+                    Ok(plane.2 - usize::from(name == short))
+                })
+            };
+            let packed = Phase::Prefill { members: 2 };
+            check(packed, 129, "")?;
+            assert!(check(Phase::NATIVE_PREFILL, 129, "").is_err());
+            assert!(check(packed, 128, "").is_err());
+            for name in ["page_table", "seqlens", "cu_seqlens"] {
+                assert!(check(packed, 129, name).unwrap_err().to_string().contains(name));
+            }
         }
         Ok(())
     }
