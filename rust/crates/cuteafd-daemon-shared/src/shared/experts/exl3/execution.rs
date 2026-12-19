@@ -619,7 +619,7 @@ impl Manifest {
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
-                    && (!self.row_addresses || self.bits.iter().all(|bits| matches!(bits, 4 | 6 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)))
+                    && (!self.row_addresses || self.bits.iter().all(|&bits| matches!(bits, 4 | 6 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)))
                     && !self.wire_input()?
                     && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
                     "FITQ WS A8 export must be a packed-route BF16-input FITQ program with FP32 or BF16 sums");
