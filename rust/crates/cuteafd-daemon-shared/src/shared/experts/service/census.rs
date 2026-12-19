@@ -1,8 +1,46 @@
 //! Independent same-process maps and system headroom; neither alone is CUDA attribution.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::{spark_census_deltas, CensusDeviceKind, CensusDeviceWitness, SparkAllocationTerm, SparkProcessSample, SparkRuntimeDetail};
-use cuteafd_ffi::{memory_ledger::{Snapshot, Space}, NativeLibrary};
+use cuteafd_ffi::{memory_ledger::{self, AllocationRecord, Snapshot, Space}, CuteafdDeviceBuffer, NativeLibrary};
 use std::time::Instant;
+
+// One live ledger snapshot for all lanes. Never log addresses or infer identity
+// from matching tags or sizes. A null backing leaves that view unqualified.
+fn backing(allocations: &[AllocationRecord], view: CuteafdDeviceBuffer) -> Option<serde_json::Value> {
+    if view.ptr.is_null() || view.bytes == 0 { return None; }
+    let start = view.ptr as usize;
+    let end = start.checked_add(view.bytes)?;
+    let mut matches = allocations.iter().enumerate().filter(|(_, a)| {
+        matches!(a.key.space, Space::Device | Space::Carveout | Space::Managed)
+            && a.key.device == view.device_id && a.address <= start
+            && a.address.checked_add(a.bytes).is_some_and(|limit| end <= limit)
+    });
+    let (id, a) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    Some(serde_json::json!({
+        "allocation_id": id, "offset": start - a.address, "backing_bytes": a.bytes,
+        "space": a.key.space.label(), "component": a.key.tag.owner,
+        "owner": a.key.owner, "scope": a.key.scope,
+    }))
+}
+
+pub(super) fn exl3_views(executions: &[super::backend::Execution<'_, '_>],
+    owners: &cuteafd_core::SparkExecutions) -> Option<Vec<serde_json::Value>> {
+    let mut allocations = None;
+    let mut records = Vec::new();
+    for (extent, execution) in owners.owners().zip(executions) {
+        let super::backend::Execution::Exl3(worker) = execution else { continue };
+        let live = allocations.get_or_insert_with(memory_ledger::allocations);
+        let views: Vec<_> = worker.census_views().into_iter().map(|(name, view)| serde_json::json!({
+            "name": name, "bytes": view.bytes, "backing": backing(live, view),
+        })).collect();
+        records.push(serde_json::json!({
+            "execution": format!("{:?}", extent.owner), "capacity": extent.capacity,
+            "compiled_capacity": extent.compiled, "views": views,
+        }));
+    }
+    (!records.is_empty()).then_some(records)
+}
 
 pub(super) struct Census {
     start: Instant,
@@ -160,6 +198,28 @@ fn witness_verdict(samples: &[SparkProcessSample]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn census_distinguishes_equal_allocations_and_resolves_subviews() -> Result<()> {
+        use crate::shared::memory::{tag, DeviceAllocation, MemoryKind};
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let allocate = || DeviceAllocation::new(&library, 4096, tag(MemoryKind::Workspace, "test/exl3-census"));
+        let first = allocate()?;
+        let second = allocate()?;
+        let live = memory_ledger::allocations();
+        let a = backing(&live, first.buffer).unwrap();
+        let b = backing(&live, second.buffer).unwrap();
+        assert_ne!(a["allocation_id"], b["allocation_id"]);
+        let tail = CuteafdDeviceBuffer { ptr: first.buffer.ptr.cast::<u8>().wrapping_add(16).cast(),
+            bytes: first.buffer.bytes - 16, ..first.buffer };
+        let alias = backing(&live, tail).unwrap();
+        assert_eq!(alias["allocation_id"], a["allocation_id"]);
+        assert_eq!(alias["offset"], 16);
+        assert!(backing(&live, CuteafdDeviceBuffer { bytes: tail.bytes + 1, ..tail }).is_none());
+        assert!(backing(&live, CuteafdDeviceBuffer { device_id: -1, ..tail }).is_none());
+        Ok(())
+    }
+
     #[test]
     fn lifetime_peak_rss_is_optional_but_malformed_samples_fail() {
         assert_eq!(optional_kib_field("Name: worker\nVmHWM: 123 kB\n", "VmHWM:").unwrap(), Some(123 * 1024));

@@ -1811,6 +1811,13 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             let detail = census.detail(&baseline, &retained, library.cuda_get_device()?)?;
                             tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::to_string(&detail)?,
                                 "Spark steady runtime census");
+                            if let Some(views) = super::census::exl3_views(&executions, &owners) {
+                                tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::json!({
+                                    "phase": "steady_after_first_expert_request",
+                                    "worker_session_id": worker_session_id, "rank": config.rank,
+                                    "device": worker_device_id, "owners": views,
+                                }), "Spark EXL3 device views (allocation IDs local to this record)");
+                            }
                         }
                         log_spark_memory_if_enabled(
                             &library,

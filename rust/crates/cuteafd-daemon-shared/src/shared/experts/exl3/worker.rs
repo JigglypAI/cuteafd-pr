@@ -408,6 +408,28 @@ fn mapped_reply_fits(dtype: ExpertV2Dtype, device_response: bool, capacity: Opti
 }
 
 impl<'a> Exl3Worker<'a> {
+    /// Retained device views, including aliases. Their lengths are not additive.
+    pub(in crate::shared::experts) fn census_views(&self) -> Vec<(String, CuteafdDeviceBuffer)> {
+        let mut views = vec![
+            ("input.hidden".into(), self.inputs[0].buffer),
+            ("input.route_ids".into(), self.inputs[1].buffer),
+            ("input.route_weights".into(), self.inputs[2].buffer),
+        ];
+        views.extend(self.arena.views().map(|(name, view)| (format!("workspace.{name}"), view)));
+        for (index, execution) in self.executions.iter().enumerate() {
+            if let Some(output) = execution.output_view() {
+                views.push((format!("program.{index}.output"), output));
+            }
+        }
+        if let Some(waves) = &self.waves {
+            views.push(("wave.hidden".into(), waves.plane()));
+            let names = ["input_addresses", "route_ids", "route_weights", "output_addresses"];
+            views.extend(names.into_iter().zip(waves.device_tables())
+                .map(|(name, view)| (format!("wave.{name}"), view)));
+        }
+        views
+    }
+
     /// Serve flagged partial-reply requests with `epilogue` (resolved at startup).
     pub fn install_partial_epilogue(&mut self, epilogue: super::partial::PartialEpilogue<'a>) -> Result<()> {
         ensure!(

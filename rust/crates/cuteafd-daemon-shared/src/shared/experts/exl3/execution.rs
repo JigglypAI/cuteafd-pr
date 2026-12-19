@@ -912,6 +912,10 @@ impl<'a> Exl3Workspace<'a> {
         }
     }
 
+    pub(super) fn views(&self) -> impl Iterator<Item = (&str, CuteafdDeviceBuffer)> + '_ {
+        self.dtypes.keys().filter_map(|name| self.buffer(name).map(|view| (name.as_str(), view)))
+    }
+
     pub fn buffer(&self, name: &str) -> Option<CuteafdDeviceBuffer> {
         match &self.backing {
             WorkspaceBacking::Separate(allocations) => allocations.get(name).map(|allocation| allocation.buffer),
@@ -2284,6 +2288,10 @@ impl<'a> Exl3Execution<'a> {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+    pub(super) fn output_view(&self) -> Option<CuteafdDeviceBuffer> {
+        self.output
+    }
+
     pub fn output_element_bytes(&self) -> usize {
         self.output_element_bytes
     }

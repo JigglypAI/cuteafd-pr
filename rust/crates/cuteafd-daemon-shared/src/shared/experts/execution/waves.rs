@@ -355,7 +355,6 @@ impl<'a> WaveStaging<'a> {
         self.descriptors.iter().map(|allocation| allocation.buffer.bytes).sum()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn device_tables(&self) -> [CuteafdDeviceBuffer; 4] {
         [
             self.device[0].buffer,
