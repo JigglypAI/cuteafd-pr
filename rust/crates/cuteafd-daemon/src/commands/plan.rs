@@ -1406,6 +1406,14 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
+    if family == "nemochonk"
+        && !args.explicit_settings.contains("host_cache_bytes")
+        && get("HOST_CACHE_BYTES").is_none()
+    {
+        // Matches run-family.sh's NemoChonk default until #990 enables host prefix cache;
+        // explicit --host-cache-bytes=auto or HOST_CACHE_BYTES=auto still fails closed.
+        args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
+    }
     if family == "inkling2" {
         anyhow::ensure!(!args.draft_fp8.unwrap_or(false)
             && matches!(get("SPECULATOR_FP8").map(String::as_str), None | Some("auto" | "off")),
