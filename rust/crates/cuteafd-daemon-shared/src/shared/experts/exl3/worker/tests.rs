@@ -265,15 +265,12 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
     Ok(())
 }
 
-/// A qwen4moe k23 (FITQ SyAv t2/t3, #629) package runs its `m<capacity>-a8` siblings under
-/// `EXL3_PREFILL=int8` exactly like a k46 one (#680); a k23 package without them is refused
-/// by name, with the tiers it does ship and the A16 opt-out, before any weight read.
 #[test]
-fn fitq_prefill_binds_packaged_k23_a8_siblings_and_names_absent_ones() -> Result<()> {
+fn fitq_prefill_binds_packaged_k4_a8_siblings_and_names_absent_ones() -> Result<()> {
     use super::super::execution::{Exl3Exports, Exl3Prefill};
     let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
     let exact = Exl3Exports::from(Exl3Schedule::Default);
-    for (tiers, with_a8) in [([2, 3], true), ([4, 6], true), ([2, 3], false)] {
+    for (tiers, with_a8) in [([4, 1046], true), ([4, 1046], false)] {
         let package = tempfile::tempdir()?;
         let root = package.path().join("rtx-tp1");
         let mut variants = Vec::new();
@@ -299,7 +296,7 @@ fn fitq_prefill_binds_packaged_k23_a8_siblings_and_names_absent_ones() -> Result
             } else {
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(error.contains(&format!("m{capacity}-a8")) && error.contains("does not ship it")
-                    && error.contains("decodes tiers [2,3]") && error.contains("EXL3_PREFILL=exact"), "{error}");
+                    && error.contains("decodes tiers [4,1046]") && error.contains("EXL3_PREFILL=exact"), "{error}");
             }
         }
     }
@@ -1705,7 +1702,7 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
             "hidden": geometry.hidden, "intermediate": seg_width, "experts": geometry.experts,
             "capacity": seg_spec.maximum, "top_k": geometry.topk,
-            "bits": if fitq_a8.is_some() { serde_json::json!([4, 6]) } else { serde_json::json!([3, 4]) },
+            "bits": if fitq_a8.is_some() { serde_json::json!([4, 1046]) } else { serde_json::json!([3, 4]) },
             "swiglu_limit": null, "direct": false, "sms": 48, "blocks_per_sm": 1,
             "buffers": {
                 "workspace": {"bytes": ws_max_bytes, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}

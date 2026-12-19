@@ -619,7 +619,7 @@ impl Manifest {
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
-                    && (!self.row_addresses || self.bits.iter().all(|&bits| matches!(bits, 4 | 6 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)))
+                    && (!self.row_addresses || self.bits.iter().all(|&bits| matches!(bits, 4 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)))
                     && !self.wire_input()?
                     && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
                     "FITQ WS A8 export must be a packed-route BF16-input FITQ program with FP32 or BF16 sums");
@@ -677,10 +677,6 @@ impl Manifest {
     /// What a layer binding of this export launches for `epilogue`, and where the token
     /// output goes: the separate weighted sum (its `output_ptr` rebound per call), the A8
     /// direct-reduce (core and sum both write the output), or a fused-sum core alone.
-    /// SM121 FITQ SyAv K2/K3 WS A16 large-M exports (wide512 FC2, separate top-k sum)
-    /// retain unused `down_svh_ptr` and `output_ptr` ABI tail slots on the core, which
-    /// bind to the layer's `down_svh` and execution `output` workspace without making the
-    /// core a token-sum writer.
     fn dispatch(&self, epilogue: Exl3Epilogue) -> Result<Dispatch> {
         ensure!(self.objects.first().is_some_and(|object| object.label == "v41_exl3_core"),
             "EXL3 object ordering mismatch");
@@ -699,35 +695,15 @@ impl Manifest {
             ensure!(core_has_svh && self.objects[0].scalar_slots.iter().any(|name| name == "accum_shift"),
                 "FITQ Q WS A8 core lacks its down_svh_ptr or certified accum_shift");
         }
-        let syav_ws_a16_tail = !fused && !a8 && (core_has_svh || core_has_out);
-        if syav_ws_a16_tail {
-            let mut bits = self.bits.clone();
-            bits.sort_unstable();
-            ensure!(
-                core_has_svh
-                    && core_has_out
-                    && self.codebook()?.is_fitq()
-                    && bits == [2, 3]
-                    && self.warp_specialized
-                    && !self.direct
-                    && !self.row_addresses
-                    && !self.wire_input()?
-                    && self.fc2_dtype()? == PartialFc2Dtype::Fp16
-                    && self.is_gated(),
-                "unexpected down_svh_ptr/output_ptr on a non-fused EXL3 core"
-            );
-            ensure!(
-                epilogue == Exl3Epilogue::Sum,
-                "FITQ SyAv WS A16 cores with unused ABI output slots serve the weighted-sum epilogue only"
-            );
-        }
+        ensure!(fused || a8 || !(core_has_svh || core_has_out),
+            "unexpected down_svh_ptr/output_ptr on a non-fused EXL3 core");
         let output = |object: &Object, what: &str| object.pointer_slots.iter().position(|name| name == "output_ptr")
             .with_context(|| format!("EXL3 {what} lacks its output pointer slot"));
         Ok(Dispatch {
             sum,
             core_output_slot: if a8 || fused { Some(output(&self.objects[0], "token-sum core")?) } else { None },
             output_slot: if sum { Some(output(&self.objects[1], "weighted sum")?) } else { None },
-            down_svh: a8 || fused || syav_ws_a16_tail,
+            down_svh: a8 || fused,
         })
     }
     /// SparkInfer's warp-specialized kernel decodes MUL1 K2.5 for prefill over ordinary weights and BF16 rows only
@@ -757,6 +733,10 @@ impl Manifest {
             ensure!(self.is_gated() && !self.codebook()?.is_fitq(),
                 "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
+        }
+        if self.codebook()?.is_fitq() {
+            ensure!(cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|pair| self.bits.as_slice() == pair),
+                "unsupported FITQ decoder tiers {:?}", self.bits);
         }
         ensure!(legacy || compact, "EXL3 descriptor/version mismatch");
         Ok(())
@@ -1172,24 +1152,17 @@ fn tier_weight_sources(codebook: cuteafd_loader_io::Exl3Codebook, tier: usize) -
     ]
 }
 
-/// A FITQ Q tier's row-scale table must open with its 16-byte unit header, whose last word is the
-/// code's `fp32(unit) / 2` from its marker or codes.json (positive and finite); other codes carry none.
-/// The residency holds the only copy of that word, so its value is proven where the loader writes it
-/// (`fitq_q_tiers_take_the_unit_of_their_own_code`).
+/// The last word of the 16-byte header must match this code's canonical half-unit.
 pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader_placement::V41Exl3ResidentBuffer) -> Result<()> {
     let header = cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(bits);
     if header == 0 {
         ensure!(table.initial_words.is_empty(), "FITQ row-scale table {} carries initial words", table.name);
         return Ok(());
     }
-    let factor = (table.initial_words.len() == header / 4 && table.bytes > header)
-        .then(|| f32::from_bits(table.initial_words[header / 4 - 1] as u32));
-    if let Some(expected) = cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor(bits) {
-        ensure!(factor.map(f32::to_bits) == Some(expected), "FITQ tier {bits} has a noncanonical unit header");
-    }
-    ensure!(factor.is_some_and(|factor| factor.is_finite() && factor > 0.0)
-            && table.initial_words[..header / 4 - 1].iter().all(|&word| word == 0),
-        "FITQ Q row-scale table {} lacks its unit header (fp32(unit) / 2 from its marker or codes.json)", table.name);
+    let expected = cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor(bits)
+        .context("missing FITQ unit factor")?;
+    ensure!(table.bytes > header && table.initial_words == [0, 0, 0, expected as i32],
+        "FITQ Q row-scale table {} lacks its canonical unit header for tier {bits}", table.name);
     Ok(())
 }
 
@@ -2777,7 +2750,7 @@ mod tests {
             serde_json::json!({"name": name, "offset": offset, "bytes": bytes})).collect();
         let mut manifest = serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [4, 6],
+            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [4, 1046],
             "codebook": "fitq", "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
             "blocks_per_sm": 1, "objects": [], "row_addresses": true, "input_format": "bf16",
             "buffers": {"workspace": {"bytes": layout[11].2, "dtype": "torch.int32", "allocation": "workspace",
@@ -2888,20 +2861,20 @@ mod tests {
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         let mut host = [0u8; 48];
         let buffer = CuteafdDeviceBuffer { ptr: host.as_mut_ptr().cast(), bytes: 48, ..Default::default() };
-        for (bits, offset) in [(1022, 16), (1023, 16), (1032, 16), (1033, 16), (2, 0), (3, 0), (4, 0), (6, 0), (25, 0)] {
+        for (bits, offset) in [(10325, 16), (10235, 16), (10345, 16), (1035, 16), (4, 0), (1046, 0)] {
             let rows = fitq_row_scale_rows(bits, buffer).unwrap();
             assert_eq!((rows.ptr as usize - buffer.ptr as usize, rows.bytes), (offset, 48 - offset), "{bits}");
         }
-        assert!(fitq_row_scale_rows(1032, CuteafdDeviceBuffer { bytes: 12, ..buffer }).is_err());
+        assert!(fitq_row_scale_rows(10325, CuteafdDeviceBuffer { bytes: 12, ..buffer }).is_err());
         let table = |bytes, initial_words: &[i32]| V41Exl3ResidentBuffer {
             name: "tier0_w2_srow".into(), bytes, initial_words: initial_words.to_vec() };
-        let half = 0x3D88_0380;
-        fitq_q_unit_header(1032, &table(32, &[0, 0, 0, half])).unwrap();
-        fitq_q_unit_header(2, &table(32, &[])).unwrap();
-        for (bits, bad) in [(1032, table(32, &[])), (1032, table(16, &[0, 0, 0, half])), (1032, table(32, &[0, 0, half])),
-            (1032, table(32, &[half, 0, 0, half])), (1032, table(32, &[0; 4])),
-            (1032, table(32, &[0, 0, 0, f32::NAN.to_bits() as i32])), (1032, table(32, &[0, 0, 0, (-1f32).to_bits() as i32])),
-            (2, table(32, &[0, 0, 0, half]))] {
+        let half = (f32::from_bits(0x3e05_617a) * 0.5).to_bits() as i32;
+        fitq_q_unit_header(10325, &table(32, &[0, 0, 0, half])).unwrap();
+        fitq_q_unit_header(4, &table(32, &[])).unwrap();
+        for (bits, bad) in [(10325, table(32, &[])), (10325, table(16, &[0, 0, 0, half])), (10325, table(32, &[0, 0, half])),
+            (10325, table(32, &[half, 0, 0, half])), (10325, table(32, &[0; 4])),
+            (10325, table(32, &[0, 0, 0, f32::NAN.to_bits() as i32])), (10325, table(32, &[0, 0, 0, (-1f32).to_bits() as i32])),
+            (4, table(32, &[0, 0, 0, half]))] {
             assert!(fitq_q_unit_header(bits, &bad).unwrap_err().to_string().contains("tier0_w2_srow"));
         }
     }
@@ -3054,6 +3027,8 @@ mod tests {
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
             // A FITQ export binds only a FITQ residency that carries every tier's row scales.
             let mut fitq_meta = metadata.clone();
+            fitq_meta["bits"] = serde_json::json!([4, 1046]);
+            layout.tiers = vec![4, 1046];
             fitq_meta["codebook"] = serde_json::json!("fitq");
             std::fs::write(&path, serde_json::to_vec(&fitq_meta)?)?;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
@@ -3065,6 +3040,7 @@ mod tests {
                 }
             }
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
+            layout.tiers = vec![4, 5];
             layout.buffers.truncate(1);
             layout.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
@@ -3647,83 +3623,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires offline Q2/Q3 SM120 exports and rejected shared-FC1 controls"]
-    fn installed_fitq_q_exl3_exports() -> Result<()> {
-        use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
-        let exports = PathBuf::from(std::env::var("FITQ_Q_EXPORTS")?);
-        let controls = PathBuf::from(std::env::var("FITQ_Q_REJECTED")?);
-        for (q, key, codes) in [
-            (2, 1022, include_bytes!("../../../../tests/fixtures/fitq_q2_codes.json").as_slice()),
-            (3, 1032, include_bytes!("../../../../tests/fixtures/fitq_q3_codes.json").as_slice()),
-        ] {
-            let snap = tempfile::tempdir()?;
-            cuteafd_loader::plan::testing::write_qwen4_moe_mc_snapshot(snap.path(), "fitq", key);
-            let table = snap.path().join("codes.json");
-            if table.exists() { std::fs::remove_file(&table)?; }
-            std::fs::write(table, codes)?;
-            let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-            let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-            for world in [1, 2] {
-                let path = format!("exl3-qwen4moe-k23q{q}-fitq/rtx-tp{world}");
-                use cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill;
-                use cuteafd_loader_placement::plan::fitq_prefill::Request;
-                // First stage only the standard package's exact programs. Then
-                // add the private siblings and exercise both arms on that image.
-                let image = tempfile::tempdir()?;
-                let programs = image.path().join("PROGRAMS.json");
-                let rank_root = image.path().join("exl3").join(&path);
-                let resolve = |request| -> Result<Exl3Prefill> {
-                    Ok(exl3_routed_prefill(&catalog, Some(&programs), world, request)?.into())
-                };
-                for dir in ["m16", "m256", "m1024", "m256-a8", "m1024-a8"] {
-                    if dir == "m256-a8" {
-                        assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A16);
-                        assert!(resolve(Request::Int8).is_err());
-                    }
-                    let staged = rank_root.join(dir);
-                    std::fs::create_dir_all(&staged)?;
-                    std::fs::copy(exports.join(&path).join(dir).join("v41_exl3.json"), staged.join("v41_exl3.json"))?;
-                }
-                assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A8);
-                for (request, expected) in [(Request::Exact, Exl3Prefill::A16), (Request::Int8, Exl3Prefill::A8)] {
-                    let mode = resolve(request)?;
-                    assert_eq!(mode, expected);
-                    assert!(!mode.a8(128));
-                    assert_eq!(mode.a8(256), request == Request::Int8);
-                    let mut bank = Vec::new();
-                    for capacity in [16, 256, 1024] {
-                        let read = |root: &Path| -> Result<serde_json::Value> {
-                            let file = mode.directory(&root.join(&path), capacity).join("v41_exl3.json");
-                            Ok(serde_json::from_slice(&std::fs::read(&file).with_context(|| file.display().to_string())?)?)
-                        };
-                        let value = read(&image.path().join("exl3"))?;
-                        mode.check_export(capacity, &value)?;
-                        let meta: Manifest = serde_json::from_value(value.clone())?;
-                        assert_eq!(meta.capacity, capacity as usize);
-                        if mode.a8(capacity) {
-                            let rejected: Manifest = serde_json::from_value(read(&controls)?)?;
-                            let error = rejected.validate_native_contract().unwrap_err();
-                            assert!(error.to_string().contains("shared FC1 row"), "{error}");
-                        }
-                        for rank in 0..world {
-                            let layout = catalog.exl3().unwrap().residency(V41Exl3Layer::Backbone(0), world, rank)?;
-                            meta.validate_residency(&layout, cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
-                        }
-                        meta.dispatch(Exl3Epilogue::Sum)?;
-                        bank.push(value);
-                    }
-                    let bytes = Exl3Workspace::plan_manifests(&bank, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
-                    assert!(bytes > 0);
-                    eprintln!("{path} {mode:?} workspace={bytes}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// FITQ WS A8 exports carry their own decoder tiers (#680): a qwen4moe k23 (SyAv t2/t3,
-    /// #629) `a8` export validates like a k46 one; tiers the kernel cannot certify do not.
-    #[test]
     fn fitq_ws_a8_exports_take_their_packaged_tiers() {
         let manifest = |bits: &[usize]| serde_json::json!({
             "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
@@ -3739,16 +3638,14 @@ mod tests {
         });
         let check = |bits: &[usize]| serde_json::from_value::<Manifest>(manifest(bits)).unwrap()
             .validate_native_contract().map_err(|error| format!("{error:#}"));
-        for tiers in [[2, 3], [4, 6]] {
-            check(&tiers).unwrap();
-            let parsed = serde_json::from_value::<Manifest>(manifest(&tiers)).unwrap();
-            assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words, 4096);
-        }
-        for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
+        check(&[4, 1046]).unwrap();
+        let parsed = serde_json::from_value::<Manifest>(manifest(&[4, 1046])).unwrap();
+        assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words, 4096);
+        for tiers in [&[2, 3][..], &[4, 6], &[2, 4], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
             let error = check(tiers).unwrap_err();
-            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("EXL3_PREFILL=exact"), "{error}");
+            assert!(error.contains("FITQ WS A8 export decodes tiers"), "{error}");
         }
-        for tiers in [[1022, 1023], [1032, 1033]] {
+        for tiers in [[10325, 10235], [10345, 1035]] {
             let mut q = manifest(&tiers);
             q["compute"] = serde_json::json!([12, 0]);
             q["warp_specialized"] = true.into();
@@ -3853,14 +3750,14 @@ mod tests {
             }
         }
         // Only a MUL1 int8 program names a form.
-        for (codebook, tiers) in [(Some("mul1"), [25, 3]), (Some("fitq"), [4, 6]), (None, [3, 4])] {
+        for (codebook, tiers) in [(Some("mul1"), [25, 3]), (Some("fitq"), [4, 1046]), (None, [3, 4])] {
             let error = check(codebook, &tiers, &[("a8_form", "fc2_rows".into())]).unwrap_err();
             assert!(error.contains("only a MUL1 int8 prefill export names a form"), "{error}");
         }
         // MCG has no int8 program at all.
         assert!(check(None, &[3, 4], &[("activations", "a8".into())]).is_err());
         // Warp-specialized A16 stays what it was for every other tier and codebook.
-        for (codebook, tiers) in [(Some("mul1"), &[3, 4][..]), (None, &[3, 4]), (Some("fitq"), &[4, 6])] {
+        for (codebook, tiers) in [(Some("mul1"), &[3, 4][..]), (None, &[3, 4]), (Some("fitq"), &[4, 1046])] {
             check(codebook, tiers, std::slice::from_ref(&ws)).unwrap();
         }
     }
@@ -4198,7 +4095,7 @@ mod tests {
         }
         let mut manifest = serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 256, "top_k": 8, "bits": [4, 6],
+            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 256, "top_k": 8, "bits": [4, 1046],
             "codebook": "fitq", "swiglu_limit": 10.0, "direct": false, "route_block": 64, "sms": 48,
             "blocks_per_sm": 1, "warp_specialized": true,
             "buffers": {"workspace": {"bytes": 16648, "dtype": "torch.int32", "allocation": "workspace",
@@ -4251,31 +4148,14 @@ mod tests {
             let manifest = parse(manifest)?;
             assert!(manifest.validate_native_contract().is_err() && manifest.dispatch(Exl3Epilogue::Sum).is_err(), "{what}");
         }
-        // SM121 FITQ SyAv K2/K3 WS A16 large-M exports (wide512 FC2, af_workspace_words == 0)
-        // ship core + separate sum while retaining unused down_svh_ptr and output_ptr ABI slots
-        // on the core: down_svh binds, core_output_slot stays None, and v41_exl3_sum writes output.
-        let mut syav_wide = glmf_fitq_manifest(false);
-        syav_wide["hidden"] = 2048.into();
-        syav_wide["intermediate"] = 512.into();
-        syav_wide["experts"] = 256.into();
-        syav_wide["capacity"] = 2048.into();
-        syav_wide["bits"] = serde_json::json!([2, 3]);
-        syav_wide["objects"][0]["pointer_slots"] = serde_json::json!(
-            FUSED_CORE_SLOTS.iter().copied().chain(std::iter::once("output_ptr")).collect::<Vec<_>>()
-        );
-        let syav = parse(syav_wide.clone())?;
-        syav.validate_native_contract()?;
-        assert!(!syav.fused_sum()?);
-        assert_eq!(syav.dispatch(Exl3Epilogue::Sum)?,
-            Dispatch { sum: true, core_output_slot: None, output_slot: Some(1), down_svh: true });
-        assert!(syav.dispatch(Exl3Epilogue::PartialReplies).is_err());
-        // Fail closed if only one ABI tail slot appears or on non-SyAv tiers (e.g. K4/K6).
-        let mut half_tail = syav_wide.clone();
-        half_tail["objects"][0]["pointer_slots"].as_array_mut().unwrap().pop();
-        assert!(parse(half_tail)?.dispatch(Exl3Epilogue::Sum).is_err());
-        let mut k46_tail = syav_wide;
-        k46_tail["bits"] = serde_json::json!([4, 6]);
-        assert!(parse(k46_tail)?.dispatch(Exl3Epilogue::Sum).is_err());
+        for tiers in [[2, 3], [25, 3], [4, 6], [1022, 1023], [1032, 1033], [1046, 4]] {
+            let mut retired = glmf_fitq_manifest(false);
+            retired["bits"] = serde_json::json!(tiers);
+            assert!(parse(retired)?.validate_native_contract().is_err());
+        }
+        let mut tail = glmf_fitq_manifest(false);
+        tail["objects"][0]["pointer_slots"] = serde_json::json!(["down_svh_ptr", "output_ptr"]);
+        assert!(parse(tail)?.dispatch(Exl3Epilogue::Sum).is_err());
         Ok(())
     }
 }

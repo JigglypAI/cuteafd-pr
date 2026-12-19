@@ -26,13 +26,15 @@ pub struct V41Exl3Info {
     pub sum_scalars: usize,
 }
 
-/// Tier pairs whose widths include non-integer code keys, in the exporter's tier order:
-/// half-rate K=2.5/K=3 (`[25, 3]`, shared by FITQ `t2p5/t3` and ExLlamaV3 MUL1 `K=2.5/K=3`),
-/// and FITQ Q3/Q2 codes at K2/K3 (`FITQ_Q_BITS` in `export_b12x_exl3_aot.py`).
-const CODE_KEY_TIERS: [[u32; 2]; 10] = [
-    [25, 3], [1032, 1033], [1022, 1023],
+/// Ordered FITQ 2.0 decoder pairs recorded by the native exporter.
+pub const FITQ_ROUTED_PAIRS: &[[usize; 2]] = &[
     [10325, 10235], [10235, 4], [10235, 10345], [4, 10345], [4, 1035], [10345, 1035], [4, 1046],
 ];
+
+/// MUL1 K2.5/K3 and FITQ are the only pairs with keys outside K2..K6.
+fn code_key_tiers() -> impl Iterator<Item = [u32; 2]> {
+    std::iter::once([25, 3]).chain(FITQ_ROUTED_PAIRS.iter().map(|pair| pair.map(|key| key as u32)))
+}
 
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128
 /// rotation blocks of the intermediate split over the published rank counts,
@@ -77,7 +79,7 @@ impl V41Exl3Info {
         let tier_count = words[6] as usize;
         let bits: [u32; 4] = words[11..15].try_into().unwrap();
         ensure!(
-            (bits[..tier_count].iter().all(|bit| (2..=6).contains(bit)) || CODE_KEY_TIERS.contains(&[bits[0], bits[1]]))
+            (bits[..tier_count].iter().all(|bit| (2..=6).contains(bit)) || code_key_tiers().any(|pair| bits[..tier_count] == pair))
                 && bits[tier_count..].iter().all(|bit| *bit == 0)
                 && bits[..tier_count]
                     .iter()
@@ -550,29 +552,29 @@ mod info_tests {
         }
     }
 
-    /// FITQ t2p5 and Q packages name their tiers by code key (#796): exactly the exporter's ordered pairs
+    /// MUL1 K2.5 and FITQ packages name their tiers by code key (#796): exactly the exporter's ordered pairs
     /// load, and a key in any other pair or order is refused.
     #[test]
     fn native_info_accepts_exactly_the_fitq_code_key_tiers() {
         let read = |pair: [u32; 2]| V41Exl3Info::from_words_for_geometry(
             [2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, pair[0], pair[1], 0, 0, 2], cuteafd_core::ExpertGeometry::QWEN4_MOE);
-        for pair in CODE_KEY_TIERS.into_iter().chain([[2, 3], [4, 6]]) {
+        for pair in code_key_tiers().chain([[2, 3], [4, 6]]) {
             assert_eq!(read(pair).unwrap().bits, [pair[0], pair[1], 0, 0]);
         }
-        for pair in [[10235, 10325], [1046, 4], [3, 25], [25, 2], [25, 25], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
+        for pair in [[10235, 10325], [1046, 4], [3, 25], [25, 2], [25, 25], [1032, 1033], [1022, 1023], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
             [1012, 1013], [1034, 1035], [1, 2], [6, 7], [0, 0]] {
             assert!(read(pair).unwrap_err().to_string().contains("tier bits"), "{pair:?}");
         }
     }
 
     /// Every tier pair outside K2..K6 that the exporter or the packager names (`*_BITS`) is one this loader
-    /// takes, and the reverse: a new pair there fails here until `CODE_KEY_TIERS` has it (#802). The
-    /// exporter exempts only the t2p5, Q, and mul1_k2p5 pairs from its own K2..K6 rule; another exemption fails too.
+    /// takes, and the reverse: a new pair there fails here until `code_key_tiers()` has it (#802). The
+    /// exporter exempts only the FITQ and mul1_k2p5 pairs from its own K2..K6 rule; another exemption fails too.
     #[test]
     fn code_key_tiers_are_the_exporters() {
         let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
-        let expected: std::collections::BTreeSet<_> = CODE_KEY_TIERS.into_iter().collect();
-        assert_eq!(expected.len(), CODE_KEY_TIERS.len());
+        let expected: std::collections::BTreeSet<_> = code_key_tiers().collect();
+        assert_eq!(expected.len(), FITQ_ROUTED_PAIRS.len() + 1);
         let tiers = std::process::Command::new("python3")
             .current_dir(aot.join("../lib"))
             .args(["-B", "-c", "import json, _fitq_aot as t; print(json.dumps(list(t.FITQ_NATIVE_TAGS) + list(t.FITQ_Q_BITS)))"])
@@ -597,19 +599,19 @@ mod info_tests {
                     if !pair.iter().all(|bits| (2..=6).contains(bits)) { keyed.insert(pair); }
                 }
             }
-            assert_eq!(keyed, expected, "{file}: code-key tiers differ from this loader's CODE_KEY_TIERS");
+            assert_eq!(keyed, expected, "{file}: code-key tiers differ from this loader's code_key_tiers()");
         }
         let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
         let compact: String = exporter.split_whitespace().collect();
-        assert_eq!(compact.matches("(not(t2p5orfitq_qorfitq_k4ormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
-            "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
+        assert_eq!(compact.matches("(not(fitq_qorfitq_k4ormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
+            "the exporter's exemptions from K2..K6 changed: check code_key_tiers(), then update this test");
     }
 
     /// Loads real coordinator exports, not written-out words (#802: every Q package was refused here, and no
     /// test opened one). `CUTEAFD_TEST_EXL3_EXPORTS` lists export directories (`v41_exl3.json` beside
-    /// `libcuteafd_exl3.so`), separated by `:`, which must cover the Q3 (K2/K3) and the t2p5/t3 package.
+    /// `libcuteafd_exl3.so`), separated by `:`, which must cover the K4 package.
     #[test]
-    #[ignore = "requires CUTEAFD_TEST_EXL3_EXPORTS with real Qwen4 MoE FITQ Q3 and t2p5 exports, and CUDA"]
+    #[ignore = "requires CUTEAFD_TEST_EXL3_EXPORTS with real Qwen4 MoE FITQ K4 exports, and CUDA"]
     fn real_fitq_code_key_exports_load() -> Result<()> {
         let list = std::env::var("CUTEAFD_TEST_EXL3_EXPORTS")?;
         let mut loaded = std::collections::BTreeSet::new();
@@ -625,7 +627,7 @@ mod info_tests {
             println!("loaded {bits:?} m{} width {} from {}", info.capacity, info.intermediate, directory.display());
             loaded.insert(bits.to_vec());
         }
-        ensure!(loaded.contains(&vec![1032, 1033]) && loaded.contains(&vec![25, 3]), "only {loaded:?} loaded");
+        ensure!(loaded.contains(&vec![4, 1046]), "only {loaded:?} loaded");
         Ok(())
     }
 

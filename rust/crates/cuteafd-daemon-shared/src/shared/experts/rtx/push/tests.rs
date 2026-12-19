@@ -1024,14 +1024,14 @@ fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()>
             config["text_config"][key] = serde_json::json!(value);
         }
         config["quantization_config"]["codebook"] = serde_json::json!("fitq");
-        config["quantization_config"]["bits"] = serde_json::json!(2);
+        config["quantization_config"]["bits"] = serde_json::json!(4);
         if format2 { config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION); }
         let mut tensors = Vec::new();
         for prefix in ["model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"] {
             tensors.push(t(format!("{prefix}.mlp.gate.weight"), "BF16", &[experts, hidden]));
             for expert in 0..experts { for (stem, n, k, rotation) in [("gate_proj", inner, hidden, wide_input),
                 ("up_proj", inner, hidden, wide_input), ("down_proj", hidden, inner, 128)] {
-                for mut tensor in exl3_codebook(&format!("{prefix}.mlp.experts.{expert}.{stem}"), n, k, 2, "fitq") {
+                for mut tensor in exl3_codebook(&format!("{prefix}.mlp.experts.{expert}.{stem}"), n, k, 4, "fitq") {
                     if format2 {
                         if tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
                         if tensor.0.ends_with(".svh") { tensor.2 = vec![n / 128, 128]; }
@@ -1050,7 +1050,7 @@ fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()>
             // gate and up of one layer share their input signs, as a wide layer requires.
             let seed = tensor.name.replace("up_proj.suh", "gate_proj.suh").bytes().map(u64::from).sum::<u64>();
             let halves = |value: &dyn Fn(u64) -> u16| (0..tensor.byte_length / 2).flat_map(|i| value(i + seed).to_le_bytes()).collect::<Vec<_>>();
-            let bytes = if tensor.name.ends_with(".fitq") { Exl3Codebook::Fitq.marker_value(2).to_le_bytes().to_vec() }
+            let bytes = if tensor.name.ends_with(".fitq") { Exl3Codebook::Fitq.marker_value(4).to_le_bytes().to_vec() }
                 else if tensor.name.ends_with(".fitq_srow") { halves(&|i| 0x3c00 + (i % 911) as u16) }
                 else if tensor.name.ends_with("uh") || tensor.name.ends_with("vh") { halves(&|i| 0x3c00 | (u16::from(i * i % 8191 % 3 == 0) << 15)) }
                 else {

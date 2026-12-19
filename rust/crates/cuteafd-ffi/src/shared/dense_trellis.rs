@@ -37,7 +37,7 @@ const A8_SPLIT_K_MAX_TILES: usize = 160;
 
 /// FITQ A8 prefill scratch at a compiled row capacity
 /// (`b12x.gemm.trellis_linear._fitq_a8.fitq_a8_scratch_bytes`): INT8 activations, per
-/// (row, K128) F32 scales, the F32 t6 row bias and the split-K partial tiles, each region
+/// (row, K128) F32 scales, the F32 row bias and the split-K partial tiles, each region
 /// rounded to 256 bytes. Region offsets follow the compiled capacity, never the live rows,
 /// so a launch at any row count needs the whole capacity extent.
 pub fn fitq_a8_scratch_bytes(max_rows: usize, input: usize) -> Result<usize> {
@@ -125,10 +125,11 @@ pub struct DenseTrellisWorkspace {
 impl DenseTrellisGeometry {
     pub fn workspace(self) -> Result<DenseTrellisWorkspace> {
         let Self { input: k, output: n, bits, side, rows, .. } = self;
-        if !matches!(bits, 3 | 4 | 5 | 6 | 8) || !matches!(side, 1 | 2) || k == 0 || n == 0
+        let tile = tile_bytes(bits).ok_or(DenseTrellisError::Invalid("trellis width"))?;
+        if !matches!(side, 1 | 2) || k == 0 || n == 0
             || k % 128 != 0 || n % 128 != 0 || rows == 0
             || [k, n, rows].iter().any(|&v| v > i32::MAX as usize) {
-            return Err(DenseTrellisError::Invalid("K3/K4/K5/K6/K8/H128/side/row geometry"));
+            return Err(DenseTrellisError::Invalid("H128/side/row geometry"));
         }
         let product = |values: &[usize]| values.iter().try_fold(1usize, |a, &b| a.checked_mul(b))
             .ok_or(DenseTrellisError::Invalid("workspace size overflow"));
@@ -139,7 +140,7 @@ impl DenseTrellisGeometry {
             return Err(DenseTrellisError::Invalid("native int32 task/tile indexing"));
         }
         // Also prove all external input/output and payload byte extents fit.
-        product(&[k, n, bits])?;
+        product(&[k / 16, n / 16, tile])?;
         product(&[rows, k, self.input_dtype.bytes()])?;
         product(&[rows, n, self.output_dtype.bytes()])?;
         let partial_rows = rows.min(TRELLIS_PARTIAL_ROWS);
@@ -414,7 +415,7 @@ impl<'a> DenseTrellis<'a> {
     /// The payload operand's extent: the native tiles, then a FITQ program's native row scales.
     pub fn payload_bytes(&self) -> usize {
         let g = self.geometry;
-        g.input * g.output * g.bits / 8 + self.payload_tail
+        (g.input / 16) * (g.output / 16) * tile_bytes(g.bits).unwrap() + self.payload_tail
     }
     /// The split-K partial extent the exact core writes at `rows` live rows.
     pub fn partial_bytes(&self, rows: usize) -> usize {
@@ -1070,10 +1071,20 @@ fn thresholds_from_specs(
     Ok(edges)
 }
 
-/// FITQ codes are width-bound: t4 at K4, t6 and q4k6 at K6, plain8 at K8. Their
-/// payload operand is the native tiles followed by the native row scales.
+/// Physical bytes in a 16x16 tile. Fractional FITQ widths retain their marker key.
+fn tile_bytes(bits: usize) -> Option<usize> {
+    match bits {
+        3 | 4 | 5 | 6 | 8 => Some(32 * bits),
+        10345 => Some(144),
+        1035 => Some(160),
+        10355 => Some(176),
+        _ => None,
+    }
+}
+
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
-    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6" | "fitq_q4k6", 6) | ("fitq_plain8", 8))
+    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_q3k4p5", 10345) | ("fitq_q3k5", 1035)
+        | ("fitq_q3k5p5", 10355) | ("fitq_q4k6", 6) | ("fitq_plain8", 8))
 }
 
 /// Absent on the original FP16 programs. Reject explicit malformed values.
@@ -1110,7 +1121,8 @@ fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry, stride: usize) 
 
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
     w: DenseTrellisWorkspace) -> Result<()> {
-    if !(matches!(codebook, "mcg" | "mul1" | "e4m3" | "f16") || fitq_codebook(codebook, g.bits)) {
+    if !(fitq_codebook(codebook, g.bits) || (matches!(codebook, "mcg" | "mul1" | "e4m3" | "f16")
+        && matches!(g.bits, 3 | 4 | 5 | 6 | 8))) {
         return Err(DenseTrellisError::Invalid("codebook"));
     }
     let compiled_rows = specs[1].capacity_rows as usize;
@@ -1797,12 +1809,12 @@ mod tests {
             spec.scratch.insert("scratch".into(), fused_scratch_bytes(cap, 4096, 512).unwrap() as u64);
             spec.geometry["output_dtype"] = json!("f16");
             assert!(validate_fused_manifest(&spec, g, "mul1").is_err());
-            // FITQ plain8 has the same fused ABI (its row scales trail the payload); t4/t6 have none.
+            // FITQ plain8 has the same fused ABI (its row scales trail the payload); t4/q4k6 have none.
             spec.geometry["output_dtype"] = json!(expected_odt);
             spec.geometry["codebook"] = json!("fitq_plain8");
             assert_eq!(validate_fused_manifest(&spec, g, "fitq_plain8").unwrap(), cap);
             assert!(validate_fused_manifest(&spec, g, "mul1").is_err());
-            for code in ["fitq_t4", "fitq_t6"] {
+            for code in ["fitq_t4", "fitq_q4k6"] {
                 spec.geometry["codebook"] = json!(code);
                 assert!(validate_fused_manifest(&spec, g, code).is_err(), "{code}");
             }
@@ -1818,10 +1830,10 @@ mod tests {
         let p = DenseTrellisPolicy::from_geometry_metadata(&json!({"abi_version": 1, "row_policies": [fitq.clone()]}),
             4096, 4096, 1, 8, "fitq_plain8").unwrap();
         assert_eq!(p.fused_program_for(TrellisDType::Bf16), Some("dense_trellis_k6_trellis_glmf_kda_o_fitq_plain8_k8_fused"));
-        let mut t6 = fitq.clone();
-        t6["bits"] = json!(6);
-        t6["codebook"] = json!("fitq_t6");
-        assert!(DenseTrellisPolicy::parse(&t6).is_err());
+        let mut q4k6 = fitq.clone();
+        q4k6["bits"] = json!(6);
+        q4k6["codebook"] = json!("fitq_q4k6");
+        assert!(DenseTrellisPolicy::parse(&q4k6).is_err());
         // Policy selects fused_f32_program for F32 on side=1 and fused_program for BF16 or side=2.
         let entry = json!({
             "shape": "inkling_rel", "input_features": 4608, "output_features": 768,
@@ -2339,7 +2351,8 @@ mod tests {
     }
     #[test]
     fn fitq_programs_require_their_row_scales_after_the_tiles() {
-        for (codebook, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
+        for (codebook, bits) in [("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
+            ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
             assert_eq!(fitq_row_scale_bytes(codebook, g, 2), 2 * g.output);
             assert_eq!(fitq_row_scale_bytes(codebook, g, 4), 4 * g.output);
@@ -2349,6 +2362,10 @@ mod tests {
             let mut s = specs(g);
             s[1].geometry["codebook"] = json!(codebook);
             validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
+            if bits > 8 {
+                s[1].geometry["codebook"] = json!("mcg");
+                assert!(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", g.workspace().unwrap()).is_err());
+            }
             // A FITQ code at another width is no codebook at all.
             let other = DenseTrellisGeometry { bits: if bits == 6 { 8 } else { 6 }, ..g };
             assert_eq!(fitq_row_scale_bytes(codebook, other, 2), 0);
@@ -2508,8 +2525,8 @@ impl DenseTrellisPolicy {
     }
     fn validate(&self) -> Result<()> {
         if self.input==0 || self.input%128!=0 || self.output==0 || self.output%128!=0 || !matches!(self.side,1|2)
-            || !matches!(self.bits, 3 | 4 | 5 | 6 | 8)
-            || !(matches!(self.codebook.as_str(),"mcg"|"mul1") || fitq_codebook(&self.codebook,self.bits))
+            || !(fitq_codebook(&self.codebook, self.bits) || (matches!(self.codebook.as_str(), "mcg" | "mul1")
+                && matches!(self.bits, 3 | 4 | 5 | 6 | 8)))
             || [&self.shape,&self.native,&self.native_input,&self.output_program].iter().any(|name|name.is_empty())
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
             || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1)
@@ -3778,6 +3795,7 @@ pub struct GroupedTrellis<'a> {
 impl<'a> GroupedTrellis<'a> {
     /// Resolved before capture beside the member's standalone dispatch.
     pub fn load(programs: &'a Programs<'a>, base: &DenseTrellisPolicy, grouped: &GroupedPolicy) -> Result<Self> {
+        base.validate()?;
         let (k, n) = (base.input, base.output);
         let [input, core, output] = [&grouped.native_input, &grouped.native, &grouped.output_program]
             .map(|name| programs.spec(name));
@@ -3834,7 +3852,7 @@ impl<'a> GroupedTrellis<'a> {
             output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?,
             live, policy: grouped.clone(), k, n, bits: base.bits, ctas,
             // A FITQ member's payload is its tiles followed by its native row scales.
-            payload_bytes: k*n*base.bits/8 + tail })
+            payload_bytes: (k / 16) * (n / 16) * tile_bytes(base.bits).ok_or(DenseTrellisError::Invalid("grouped tile width"))? + tail })
     }
 
     pub fn bits(&self) -> usize { self.bits }
@@ -4910,8 +4928,8 @@ mod two_stripe_tests {
         for (codebook, bits, side) in [
             ("mcg", 6usize, 1usize),
             ("mul1", 6, 2),
-            ("fitq_t6", 6, 1),
-            ("fitq_t6", 6, 2),
+            ("fitq_q4k6", 6, 1),
+            ("fitq_q4k6", 6, 2),
             ("fitq_plain8", 8, 1),
         ] {
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
@@ -5073,9 +5091,15 @@ mod bits_tests {
             assert!(DenseTrellisGeometry { bits, ..k4_geometry }.workspace().is_err(), "workspace K{bits}");
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err(), "policy K{bits}");
         }
-        // FITQ dense stays strictly on K4/K6/K8 and fused_program stays K8-only.
+        // Each stream has its own marker and exact physical width.
+        for (book, bits, bytes) in [("fitq_q3k4p5", 10345, 144), ("fitq_q3k5", 1035, 160), ("fitq_q3k5p5", 10355, 176)] {
+            assert_eq!(tile_bytes(bits), Some(bytes));
+            assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), book, "p")).is_ok());
+            assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err());
+        }
+        assert!(DenseTrellisPolicy::parse(&entry(Some(6), "fitq_t6", "p")).is_err());
         assert!(DenseTrellisPolicy::parse(&entry(Some(3), "fitq_t4", "p")).is_err());
-        assert!(DenseTrellisPolicy::parse(&entry(Some(5), "fitq_t6", "p")).is_err());
+        assert!(DenseTrellisPolicy::parse(&entry(Some(5), "fitq_q4k6", "p")).is_err());
         let mut fused_k5 = entry(Some(5), "mul1", "p");
         fused_k5["fused_program"] = serde_json::json!("fused");
         assert!(DenseTrellisPolicy::parse(&fused_k5).is_err());
@@ -5123,7 +5147,7 @@ mod a8_tests {
 
     #[test]
     fn policy_names_a8_only_for_fitq_codebooks_and_prefixes_it() {
-        for (book, bits) in [("fitq_t6", 6), ("fitq_plain8", 8)] {
+        for (book, bits) in [("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             for side in [1, 2] {
                 let family = json!({"abi_version": 1, "row_policies": [row(book, bits, side, true)]});
                 let p = DenseTrellisPolicy::from_geometry_metadata(&family, 4096, 1024, side, bits, book).unwrap();
@@ -5135,14 +5159,14 @@ mod a8_tests {
             assert!(DenseTrellisPolicy::parse(&row(book, 8, 1, true)).is_err(), "{book} with A8");
             assert!(DenseTrellisPolicy::parse(&row(book, 8, 1, false)).is_ok());
         }
-        let mut empty = row("fitq_t6", 6, 1, false);
+        let mut empty = row("fitq_q4k6", 6, 1, false);
         empty["a8_program"] = json!("");
         assert!(DenseTrellisPolicy::parse(&empty).is_err());
     }
 
     #[test]
     fn package_a8_bundle_is_separate_typed_and_fails_closed() {
-        for (book, bits, side) in [("fitq_t6", 6, 1), ("fitq_plain8", 8, 2)] {
+        for (book, bits, side) in [("fitq_q4k6", 6, 1), ("fitq_plain8", 8, 2)] {
             let policy = row(book, bits, side, true);
             let ok = manifest(policy.clone(), vec![a8_entry(&policy, 4096)]);
             let bundle = validate_package_a8(&ok, 4096, 1024, side, bits, book, 4096).unwrap().unwrap();
@@ -5178,7 +5202,7 @@ mod a8_tests {
     /// matrix reads the scratch, and the exact chain's input has a twin that also stores the routed experts' mix.
     #[test]
     fn wide_groups_name_one_a8_input_and_one_mixing_input() {
-        let mut policy = row("fitq_t6", 6, 1, true);
+        let mut policy = row("fitq_q4k6", 6, 1, true);
         for (key, value) in [("rotation", json!(4096)), ("a8_input_program", json!("input_a8")),
             ("input_mix_program", json!("input_mix"))] { policy[key] = value; }
         let names = |pointers: &[&str]| pointers.iter().map(|n| json!({"name": n})).collect::<Vec<_>>();
@@ -5188,7 +5212,7 @@ mod a8_tests {
         core["geometry"]["prequant_input"] = json!(true);
         let a8_input = json!({"name": "dense_trellis_k6_input_a8", "capacity_rows": 4096, "pointers": names(A8_INPUT),
             "scalars": core["scalars"], "scratch_bytes_at_capacity": core["scratch_bytes_at_capacity"],
-            "geometry": {"input_features": 4096, "codebook": "fitq_t6", "max_rows": 4096, "exact_row_cap": 4096,
+            "geometry": {"input_features": 4096, "codebook": "fitq_q4k6", "max_rows": 4096, "exact_row_cap": 4096,
                 "activation_precision": "int8_k128", "rotation": 4096}});
         let exact = json!({"name": "dense_trellis_k6_input", "capacity_rows": 4096, "pointers": names(INPUT),
             "scalars": core["scalars"], "scratch_bytes_at_capacity": {},
@@ -5199,13 +5223,13 @@ mod a8_tests {
         mix["pointers"] = json!(names(INPUT_MIX));
         mix["geometry"]["mix"] = json!(true);
         let programs = vec![a8_input, core, exact, mix];
-        let a8 = |m: &serde_json::Value| validate_package_a8_rotated(m, 4096, 1024, 1, 6, "fitq_t6", 4096, 4096);
-        let mixing = |m: &serde_json::Value| validate_package_input_mix(m, 4096, 1024, 1, 6, "fitq_t6", 4096);
+        let a8 = |m: &serde_json::Value| validate_package_a8_rotated(m, 4096, 1024, 1, 6, "fitq_q4k6", 4096, 4096);
+        let mixing = |m: &serde_json::Value| validate_package_input_mix(m, 4096, 1024, 1, 6, "fitq_q4k6", 4096);
         let ok = manifest(policy.clone(), programs.clone());
         assert_eq!(a8(&ok).unwrap().unwrap(), A8Bundle { capacity_rows: 4096, scratch: 27803648,
             programs: vec!["dense_trellis_k6_input_a8".into(), "dense_trellis_k6_core_a8".into()] });
         assert_eq!(mixing(&ok).unwrap().as_deref(), Some("dense_trellis_k6_input_mix"));
-        for (index, path, value) in [(0, "/geometry/rotation", json!(512)), (0, "/geometry/codebook", json!("fitq_q4k6")),
+        for (index, path, value) in [(0, "/geometry/rotation", json!(512)), (0, "/geometry/codebook", json!("fitq_t4")),
             (0, "/geometry/input_features", json!(2048)), (0, "/capacity_rows", json!(2048)),
             (0, "/scratch_bytes_at_capacity/scratch", json!(256)), (0, "/pointers/2/name", json!("output")),
             (1, "/geometry/prequant_input", json!(false)), (1, "/pointers/0/name", json!("x")),
@@ -5252,14 +5276,14 @@ mod partial_rows_tests {
             for (book, bits) in [("mcg", 6), ("mul1", 8), ("e4m3", 4)] {
                 assert_eq!(trellis_partial_rows(book, bits, 8192, rows), rows.min(129), "{book}");
             }
-            for (book, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_plain8", 8)] {
+            for (book, bits) in [("fitq_t4", 4), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
                 assert_eq!(trellis_partial_rows(book, bits, 8192, rows), rows, "{book}");
                 assert_eq!(trellis_partial_rows(book, bits, 1536, rows), rows, "{book} two splits");
                 // One split: the wide prefill never takes a split-K route.
                 assert_eq!(trellis_partial_rows(book, bits, 1024, rows), rows.min(129), "{book} one split");
             }
             // A codebook name only counts at its own width.
-            assert_eq!(trellis_partial_rows("fitq_t6", 8, 8192, rows), rows.min(129));
+            assert_eq!(trellis_partial_rows("fitq_q4k6", 8, 8192, rows), rows.min(129));
         }
     }
 }
