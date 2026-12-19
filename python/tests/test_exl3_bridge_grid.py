@@ -40,8 +40,9 @@ class FitqQExportTests(unittest.TestCase):
                 _projection_mixed_tile_config=lambda *a, **kw: None),
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, modules), patch.dict(os.environ):
-            for bits in ((1022, 1023), (1032, 1033)):
-                args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8',
+            for bits in ((1022, 1023), (1032, 1033), (10325, 10235)):
+                srow = 4 if bits == (10325, 10235) else 2
+                args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8', fitq_srow_bytes=srow,
                             intermediate=512, experts=256, hidden=2048, topk=8, output_dtype='fp32',
                             capacity=256, route_block=64, routing='packed', swiglu_limit=None,
                             warp_specialized=True, broadcast_suh=True)
@@ -58,17 +59,23 @@ class FitqQExportTests(unittest.TestCase):
                 with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'requires SM120'):
                     tool.export(**args)
                 compile_core.assert_not_called()
-                codes = ('fitq_q2k2', 'fitq_q2k3') if bits[0] == 1022 else ('fitq_q3k2', 'fitq_q3k3')
+                codes = {1022: ('fitq_q2k2', 'fitq_q2k3'), 1032: ('fitq_q3k2', 'fitq_q3k3'),
+                         10325: ('fitq_q3k2p5', 'fitq_q2k3p5')}[bits[0]]
+                compile_core.return_value = SimpleNamespace(fitq_q_codes=codes, fitq_srow_bytes=6 - srow)
+                with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                    tool.export(**{**args, 'activations': 'a16', 'broadcast_suh': False, 'warp_specialized': False})
+                self.assertEqual(compile_core.call_args.kwargs['fitq_srow_bytes'], srow)
+                compile_core.reset_mock()
                 for compiled, broadcast, shared in [(codes[::-1], True, False), (codes, False, False),
                                                      (codes, True, True)]:
-                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=broadcast,
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, fitq_srow_bytes=srow, broadcast_suh=broadcast,
                                                                 fitq_ws_a8_shared_rotation=shared)
                     with self.assertRaisesRegex(ValueError, 'compiler did not bind'):
                         tool.export(**{**args, 'intermediate': 128})
                 # The Spark form: one shared row, BF16 sums.
                 spark = {**args, 'shared_fc1_rotation': True, 'output_dtype': 'bf16', 'broadcast_suh': False}
                 for compiled, shared in [(codes[::-1], True), (codes, False)]:
-                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=True,
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, fitq_srow_bytes=srow, broadcast_suh=True,
                                                                 fitq_ws_a8_shared_rotation=shared)
                     with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'compiler did not bind'):
                         tool.export(**spark)

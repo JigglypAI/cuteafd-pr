@@ -937,6 +937,22 @@ def fitq_a8_programs(shapes, shared, wides):
     return [*inputs.values(), *result]
 
 
+def bind_fitq_srow(work, family_manifest, width):
+    """Specialize all FITQ weight readers after live twins have been appended.
+
+    Input rotations and quantizers share the codebook but never read a weight
+    payload. Leave their program identities, and all non-FITQ identities, alone.
+    """
+    if type(width) is not int or width not in (2, 4):
+        raise ValueError("fitq_srow_bytes must be 2 or 4")
+    for index, (family, stem, op, params, compile_program) in enumerate(work):
+        if (family == "dense_trellis_k6" and op.startswith("trellis_linear")
+                and params.get("codebook", "").startswith("fitq_")):
+            params = dict(params, fitq_srow_bytes=width)
+            work[index] = (family, stem, op, params, partial(compile_program, fitq_srow_bytes=width))
+            family_manifest["fitq_srow_bytes"] = width
+
+
 def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):
     """Zero-waste ``*_live`` fused K8 decode programs for GLM 5.3 Flash bucketed graphs (#299).
 

@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
+from _fitq_aot import FITQ_Q_BITS, FITQ_Q_CODES, validate_srow
 
 # FITQ t2p5 (#631): width key 25 (its code id, 10 x 2.5 bits per weight), decoded beside t3
 # in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
@@ -29,9 +30,6 @@ FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 # kernel in A16 and A8 (#898). No wire or row-address form.
 MUL1_K2P5 = 25
 MUL1_K2P5_BITS = [MUL1_K2P5, 3]
-# FITQ Q codes (#796): width keys 1000 + 10v + K (their .fitq marker), the Q3 pair (FITQp at K2 / K3)
-# or the Q2 pair, in K order; their tiles are 16 x K int16 (the t2 / t3 widths).
-FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
 
 
 def mul1_a8_form(launch, buffers, layouts: dict, objects: list[dict]) -> str:
@@ -472,9 +470,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
-           ling_identity=None, fc2_dtype: str = "fp16",
+           fitq_srow_bytes: int | None = None, ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False) -> dict:
+    validate_srow(codebook, bits, fitq_srow_bytes)
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -543,12 +542,12 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # resident per-expert weights (no compact, wire-input or row-address form). SyAv
     # warp-specialized and A8 prefill need #629; t2p5 runs the cooperative kernel only.
     t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
-    fitq_q = codebook == "fitq" and list(bits) in FITQ_Q_BITS
+    fitq_q = codebook == "fitq" and tuple(bits) in FITQ_Q_BITS
     if codebook == "fitq":
         caps.require_routed_fitq()
         if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q) or compact_weights or wire_input:
-            raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or Q (bits 1032 1033, "
-                             "1022 1023) tiers over resident BF16-input weights (no compact or wire-input form)")
+            raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or registered Q "
+                             "tiers over resident BF16-input weights (no compact or wire-input form)")
         if fitq_q:
             caps.require_routed_fitq_q()
             if row_addresses:
@@ -720,6 +719,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook=codebook, swiglu_limit=swiglu_limit,
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype=output_dtype,
         route_ids_dtype=torch.int32)
+    if fitq_srow_bytes is not None:
+        options["fitq_srow_bytes"] = fitq_srow_bytes
     if activation != "silu":
         options["activation"] = activation
     if ling_identity is not None and not ling_identity.prefill:
@@ -759,10 +760,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError(
             "SM120 persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1SM120Decode"
         )
-    if fitq_q and activations == "a8":
-        expected = tuple(f"fitq_q{(key - 1000) // 10}k{key % 10}" for key in bits)
-        if (getattr(launch, "fitq_q_codes", None) != expected or not launch.broadcast_suh
-                or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
+    if codebook == "fitq" and getattr(launch, "fitq_srow_bytes", 2) != (fitq_srow_bytes or 2):
+        raise ValueError("FITQ compiler did not bind the requested fitq_srow_bytes")
+    if fitq_q and (activations == "a8" or fitq_srow_bytes == 4):
+        expected = tuple(FITQ_Q_CODES[key] for key in bits)
+        if getattr(launch, "fitq_q_codes", None) != expected:
+            raise ValueError(f"FITQ Q compiler did not bind {expected}")
+        if activations == "a8" and (not launch.broadcast_suh
+                                    or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
             raise ValueError(f"FITQ Q WS A8 compiler did not bind {expected} with broadcast SUH")
     output.mkdir(parents=True, exist_ok=True)
     objects = []
@@ -876,6 +881,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest.update(descriptor_rows=7, native_info_version=3)
     if codebook != "mcg":
         manifest["codebook"] = codebook
+    if fitq_srow_bytes is not None:
+        manifest["fitq_srow_bytes"] = fitq_srow_bytes
     if activations == "a8":
         manifest["activations"] = "a8"
         if codebook == "mul1":
@@ -977,6 +984,7 @@ def main() -> None:
     parser.add_argument("--tile", help="Offline disjoint-layout tile override fc1_k,fc1_n,fc2_k,fc2_n "
                                        "(for example 64,256,64,256 or 128,128,128,128); default is the "
                                        "B12x per-capacity policy")
+    parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--codebook", choices=("mcg", "mul1", "fitq"), default="mcg",
                         help="EXL3 routed-expert codebook (default: mcg)")
     parser.add_argument("--activations", choices=("a16", "a8"), default="a16",
@@ -1002,7 +1010,7 @@ def main() -> None:
            swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
            activation=args.activation,
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
-           row_addresses=args.row_addresses, codebook=args.codebook,
+           row_addresses=args.row_addresses, codebook=args.codebook, fitq_srow_bytes=args.fitq_srow_bytes,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
            shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
            mul1_routed_decode=args.mul1_routed_decode)

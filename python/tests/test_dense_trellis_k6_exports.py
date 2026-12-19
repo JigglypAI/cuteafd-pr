@@ -555,6 +555,29 @@ def test_the_second_six_bit_fitq_code_adds_its_own_programs_beside_t6(monkeypatc
                 if p["codebook"].startswith("fitq")]
 
 
+@pytest.mark.parametrize("width", [2, 4])
+def test_fitq_srow_specializes_weight_readers_including_live_and_wide(monkeypatch, width):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+    families = ("glmf", "qwen4moe")
+    programs = module["programs"](families=families, input_dtype="bf16")
+    programs += module["glmf_fused_k8_live_programs"](families=families)
+    original = [("dense_trellis_k6", *item) for item in programs]
+    work, manifest = original.copy(), {}
+    module["bind_fitq_srow"](work, manifest, width)
+    assert manifest == {"fitq_srow_bytes": width}
+    specialized = set()
+    for old, new in zip(original, work, strict=True):
+        _, stem, op, params, compile_program = new
+        if "fitq_" not in stem or op.startswith("trellis_input"):
+            assert new == old
+            continue
+        assert params == {**old[3], "fitq_srow_bytes": width}
+        assert compile_program() == params
+        specialized.add((op, stem.endswith("_live")))
+    assert {("trellis_linear", False), ("trellis_linear_fused", True),
+            ("trellis_linear_fitq_h128_a8", False), ("trellis_linear_fitq_a8_prequant", False)} <= specialized
+
+
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     families = _glmf_build(monkeypatch)
     exact = _fitq_exporter(monkeypatch, True, fused=True)

@@ -147,10 +147,10 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
+                      codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False, fitq_srow_bytes=None,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False):
         args = argparse.Namespace(
-            hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
+            fitq_srow_bytes=fitq_srow_bytes, hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
@@ -220,7 +220,7 @@ class PackageProfileTests(unittest.TestCase):
                     (raw / f'{label}.o').write_bytes(image)
             meta['objects'] = [dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')]
             # Preserve the policy's options in the fake export record.
-            allowed = {'tile', 'blocks_per_sm', 'route_block',
+            allowed = {'fitq_srow_bytes', 'tile', 'blocks_per_sm', 'route_block',
                        'hidden', 'swiglu_limit', 'decode_schedule',
                        'compact_weights', 'token_major_rotation', 'warp_specialized',
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
@@ -232,6 +232,8 @@ class PackageProfileTests(unittest.TestCase):
                 allowed.add('live_core')
             self.assertLessEqual(set(options), allowed,
                                  'unexpected option consumed by the fake export')
+            if 'fitq_srow_bytes' in options:
+                meta['fitq_srow_bytes'] = options['fitq_srow_bytes']
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'fc2_dtype' in options:
@@ -2252,6 +2254,32 @@ class PackageProfileTests(unittest.TestCase):
                         package.verify(out)
         # The k23 SyAv package keeps its WS prefill and A8 siblings beside it.
         self.assertTrue(package.warp_specialized('qwen4moe', 'coordinator', 512, 1024))
+
+    def test_fitq_row_scale_abi_matches_all_package_variants(self):
+        for role in ('coordinator', 'spark'):
+            for bits in ((10325, 10235), (4, 6), (2, 3), (1032, 1033)):
+                with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
+                    out, manifest, calls, _ = self.build_fixture(
+                        Path(root), role, bits, geometry='qwen4moe', capacities=(16, 256), codebook='fitq',
+                        fitq_srow_bytes=4, fitq_q_a8=package.fitq_q('fitq', bits))
+                    self.assertTrue(calls)
+                    self.assertTrue(all(call.kwargs['fitq_srow_bytes'] == 4 for call in calls))
+                    self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+                    self.assertTrue(all(v['fitq_srow_bytes'] == 4 for v in manifest['variants']))
+                    manifest['variants'][0]['fitq_srow_bytes'] = 2
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                        package.verify(out)
+
+    def test_native_pair_requires_fp32_and_preserves_marker_order(self):
+        for bits in ((10325, 10235), (10235, 4), (10235, 10345), (4, 10345), (4, 1035), (10345, 1035)):
+            self.assertTrue(package.fitq_q('fitq', bits))
+            self.assertFalse(package.fitq_q('fitq', bits[::-1]))
+            for width in (None, 2, 4.0):
+                with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                    package.validate_srow('fitq', bits, width)
+        with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+            package.validate_srow('mul1', (4, 5), 4)
 
     def test_fitq_q_default_is_exact_even_with_an_a8_capable_pin(self):
         for bits in ((1032, 1033), (1022, 1023)):

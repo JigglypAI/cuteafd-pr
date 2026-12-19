@@ -77,6 +77,24 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             rules = root / 'build/build.ninja'
             return result, rules.read_text() if rules.exists() else ''
 
+    def test_native_fitq_tiers_select_fp32_in_build_and_stamp(self):
+        for architecture in ('120', '121'):
+            with self.subTest(arch=architecture), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / 'CMakeLists.txt').write_text(harness(architecture))
+                build = root / 'build'
+                families = ['glmf:exl3-kq3k2p5q2k3p5-fitq', 'glmf:exl3-k34']
+                config = ['-DCUTEAFD_EXPERT_FAMILIES=' + ';'.join(families)]
+                result = self.cmake(root, build, config)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                self.assertIn('--bits 10325 10235 --codebook fitq --fitq-srow-bytes 4', rules)
+                self.assertEqual(rules.count('--fitq-srow-bytes'), 1)
+                name = package.package_name('glmf', [10325, 10235], 'fitq')
+                self.assertIn(name + '/manifest.json', rules)
+                self.assertIn('|srow=4', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
+                self.assertNotEqual(self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=2']).returncode, 0)
+
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
             with self.subTest(architecture=architecture):

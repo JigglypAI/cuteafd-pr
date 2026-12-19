@@ -39,6 +39,9 @@ set(CUTEAFD_EXL3_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/package_e
 # EXL3 exports run on CPU with meta buffers and host-wide CPU worker admission
 # (python/tools/lib/_export_jobs.py), so families do not need GPU-arena chaining.
 set(CUTEAFD_EXL3_FAMILY_MANIFESTS)
+include("${CMAKE_CURRENT_LIST_DIR}/fitq_srow.cmake")
+set(fitq_registry "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_fitq_aot.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fitq_registry}")
 # Other expert geometries: CUTEAFD_EXPERT_FAMILIES entries FAMILY:exl3-kTIERS
 # (for example dsv4p:exl3-k23 for DeepSeek V4 Pro EXL3 K2) each build one
 # exl3-FAMILY-kTIERS package with the same layouts, sliced from the family's own
@@ -47,7 +50,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT entry MATCHES ":exl3-k")
     continue()
   endif()
-  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k([2-6][2-6]|2p53|23q[23])(-mul1|-fitq)?$")
+  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k([2-6][2-6]|2p53|23q[23]|q[0-9kpq]+|4q[0-9kpq]+)(-mul1|-fitq)?$")
     message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo):exl3-k<tiers>[-mul1|-fitq], for example dsv4p:exl3-k23")
   endif()
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
@@ -74,7 +77,15 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^23q" AND NOT entry STREQUAL "qwen4moe:exl3-k${CUTEAFD_EXL3_FAMILY_TAG}-fitq")
     message(FATAL_ERROR "EXL3 expert family ${entry}: the FITQ Q tiers (k23q3, k23q2) ship as qwen4moe:exl3-k23q3-fitq or qwen4moe:exl3-k23q2-fitq only")
   endif()
-  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
+  set(native_tiers)
+  if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^(q|4q)")
+    if(NOT entry MATCHES "^(glmf|qwen4moe):.*-fitq$")
+      message(FATAL_ERROR "Native FITQ pairs require glmf or qwen4moe FITQ")
+    endif()
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_FAMILY_TAG}"
+      OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  endif()
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT native_tiers
      AND NOT entry STREQUAL "glmf:exl3-k46-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k46-fitq"
      AND NOT entry STREQUAL "qwen4moe:exl3-k23-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k2p53-fitq"
      AND NOT entry STREQUAL "qwen4moe:exl3-k23q3-fitq" AND NOT entry STREQUAL "qwen4moe:exl3-k23q2-fitq")
@@ -92,7 +103,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     set(CUTEAFD_EXL3_STAMP_SUFFIX "_${CUTEAFD_EXL3_CODEBOOK}")
     set(CUTEAFD_EXL3_CODEBOOK_ARGS --codebook ${CUTEAFD_EXL3_CODEBOOK})
   endif()
-  if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53")
+  if(native_tiers)
+    set(CUTEAFD_EXL3_FAMILY_TIERS ${native_tiers})
+  elseif(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "2p53")
     # FITQ t2p5's width key is 25 (its code id), decoded beside t3 in that tier order.
     set(CUTEAFD_EXL3_FAMILY_TIERS 25 3)
   elseif(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^23q([23])$")
@@ -220,6 +233,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|codebook=${CUTEAFD_EXL3_CODEBOOK}")
   endif()
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND DEFINED CUTEAFD_FITQ_SROW_BYTES)
+    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|srow=${CUTEAFD_FITQ_SROW_BYTES}")
+  endif()
   # The Q3 pair ships INT8 prefill (#830); the Q2 pair's INT8 quality is unmeasured, so it stays A16.
   if(CUTEAFD_EXL3_FAMILY_TAG STREQUAL "23q3")
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
@@ -248,6 +265,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
       --runtime "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}"
     DEPENDS "${CUTEAFD_EXL3_TOOL}" "${CUTEAFD_EXL3_CONFIG_STAMP}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/spark-package-ranges.json"
+      "${fitq_registry}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/spark_packages.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_export_jobs.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"

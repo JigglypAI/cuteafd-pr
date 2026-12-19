@@ -20,6 +20,8 @@ import shutil
 import subprocess
 import tempfile
 
+from _fitq_aot import FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow
+
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -52,6 +54,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     package_codebook = manifest.get('codebook', 'mcg')
     if package_codebook not in CODEBOOKS or manifest.get('codebook') == 'mcg':
         raise ValueError('unsupported EXL3 package codebook')
+    srow = manifest.get('fitq_srow_bytes')
+    validate_srow(package_codebook, (), srow)
     if revision is not None and manifest['sparkinfer_revision'] != revision:
         raise ValueError('EXL3 package/source revision mismatch')
     if role is not None and manifest['role'] != ('spark' if role == 'expert' else role):
@@ -183,6 +187,10 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or variant.get('codebook') == 'mcg'
                 or meta.get('codebook') == 'mcg'):
             raise ValueError(f'EXL3 variant codebook mismatch: {directory}')
+        for record in (variant, meta):
+            validate_srow(package_codebook, record['bits'], record.get('fitq_srow_bytes'))
+            if record.get('fitq_srow_bytes') != srow:
+                raise ValueError(f'EXL3 variant fitq_srow_bytes mismatch: {directory}')
         segments = meta.get('row_addresses', False)
         compact = '-compact-' in directory.split('/')[0]
         contract = (7, 3) if compact else (3, 2)
@@ -579,15 +587,9 @@ MUL1_K2P5_WS_WIDTHS = (384, 768, 1152, 2304)
 MUL1_K2P5_WS_MIN_ROWS = 1024
 
 
-# FITQ Q codes (#796): the Q3 pair (FITQp at K2 / K3) or the Q2 pair, keyed by their marker 1000 + 10v + K
-# (16 x K int16 tiles). Qwen4 MoE only. Exact exports run the cooperative A16 kernel on the coordinator, like
-# t2p5, and the SyAv K2/K3 recipe on Sparks: warp-specialized A16 prefill (#830).
-FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
-
-
 def fitq_q(codebook: str, bits) -> bool:
     """Whether a package decodes a FITQ Q pair."""
-    return codebook == 'fitq' and list(bits) in FITQ_Q_BITS
+    return codebook == 'fitq' and tuple(bits) in FITQ_Q_BITS
 
 
 def fitq_cooperative_only(codebook: str, bits, role: str) -> bool:
@@ -633,13 +635,13 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
     syav = geometry in FITQ_SYAV_GEOMETRIES and bits is not None and (
-        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS or list(bits) in FITQ_Q_BITS)
+        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS or tuple(bits) in FITQ_Q_BITS)
+    native = bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
-                               or (bits is not None and sorted(bits) != FITQ_BITS and not syav)
+                               or (bits is not None and sorted(bits) != FITQ_BITS and not syav and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 '
-                         'packages and Qwen4 MoE SyAv K2/K3, t2p5/K3 (bits 25 3) and Q (bits 1032 1033, '
-                         '1022 1023) packages only')
+                         'and native FITQ pairs, plus Qwen4 MoE SyAv K2/K3, t2p5/K3 (bits 25 3) and legacy Q pairs')
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -1396,7 +1398,7 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     # FITQ t2p5's width key 25 renders as 2p5 (exl3-qwen4moe-k2p53-fitq) and the Q pairs as 23q3 / 23q2
     # (exl3-qwen4moe-k23q3-fitq), as in Rust.
-    q_tags = {(1032, 1033): '23q3', (1022, 1023): '23q2'}
+    q_tags = {(1032, 1033): '23q3', (1022, 1023): '23q2', **FITQ_NATIVE_TAGS}
     tag = q_tags.get(tuple(bits)) or ''.join('2p5' if bit == FITQ_T2P5 else str(bit) for bit in bits)
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
     return f'exl3-{geometry}-k{tag}{suffix}'
@@ -1991,6 +1993,8 @@ def build(args: argparse.Namespace) -> None:
     if len(args.bits) != 2:
         raise ValueError('EXL3 packages require two decoder tiers')
     codebook = getattr(args, 'codebook', 'mcg')
+    srow = getattr(args, 'fitq_srow_bytes', None)
+    validate_srow(codebook, args.bits, srow)
     validate_destination(args.output)
     geometry = getattr(args, 'geometry', 'dsv4p')
     check_codebook(geometry, codebook, args.bits, args.role)
@@ -2187,7 +2191,10 @@ def build(args: argparse.Namespace) -> None:
         unique = {}
         keys = []
         for item in pending:
-            key = (*item[:5], json.dumps(item[5], sort_keys=True))
+            options = item[5]
+            if srow is not None:
+                options['fitq_srow_bytes'] = srow
+            key = (*item[:5], json.dumps(options, sort_keys=True))
             keys.append(key)
             unique.setdefault(key, item)
         # Stable width/options cache identity, independent of the first world
@@ -2249,7 +2256,7 @@ def build(args: argparse.Namespace) -> None:
                     shutil.copy2(source / name, target)
                 variant = {'directory': directory, **{key: meta[key] for key in
                     ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits', 'blocks_per_sm')}}
-                for key in ('descriptor_rows', 'native_info_version', 'codebook', 'fc2_dtype'):
+                for key in ('descriptor_rows', 'native_info_version', 'codebook', 'fc2_dtype', 'fitq_srow_bytes'):
                     if key in meta:
                         variant[key] = meta[key]
                 if 'tile' in meta:
@@ -2299,6 +2306,8 @@ def build(args: argparse.Namespace) -> None:
         manifest['geometry'] = geometry
         if codebook != 'mcg':
             manifest['codebook'] = codebook
+        if srow is not None:
+            manifest['fitq_srow_bytes'] = srow
         if requested_layouts:
             present = {v['directory'].split('/')[0] for v in variants}
             missing = sorted(set(requested_layouts) - present)
@@ -2343,6 +2352,7 @@ def main() -> None:
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
+    create.add_argument('--fitq-srow-bytes', type=int, choices=(2, 4))
     create.add_argument('--fitq-q-a8', action='store_true',
                         help='include the INT8 prefill siblings of a FITQ Q pair (the k23q3 build passes it)')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
