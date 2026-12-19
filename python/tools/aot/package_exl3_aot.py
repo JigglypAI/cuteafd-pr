@@ -1336,17 +1336,27 @@ SPARK_DECODE_CELLS = {
 
 
 def spark_decode_cell(geometry: str, role: str, profile: str, capacity: int,
-                      bits: list[int]) -> dict | None:
-    """Measured default decode recipe of a Spark TP6 cell; None keeps the control."""
+                      bits: list[int], *, codebook: str = 'mcg', compute: tuple[int, int] = (12, 1)) -> dict | None:
+    """Return the static Spark recipe. None retains the control."""
     valid_capacities = (1, 16, 80, 128) if geometry == 'ergo' else (1, 80, 128)
     if role != 'spark' or capacity not in valid_capacities:
         return None
+    # ML4 TP5 compact qualification uses the TP6 decode schedule only
+    # at the K4 singleton and packed capacities. Keep m128 cooperative.
+    if (geometry, profile, tuple(bits)) == ('ml4', 'tp5-compact-width1280', (4, 5)):
+        if capacity not in (1, 80) or codebook != 'mcg' or compute != (12, 1):
+            return None
+        # Earlier pins silently accept two blocks on the cooperative kernel.
+        if not _sparkinfer_capabilities_module().supports_ml4_compact_sm121():
+            return None
+        profile = 'tp6-width1024'
     return SPARK_DECODE_CELLS.get((geometry, profile, tuple(bits)))
 
 
 def default_decode_schedule(geometry: str, role: str, profile: str,
-                            capacity: int, bits: list[int]) -> str | None:
-    """Only measured cooperative profiles use the pure streaming hint.
+                            capacity: int, bits: list[int], *, codebook: str = 'mcg',
+                            compute: tuple[int, int] = (12, 1)) -> str | None:
+    """Select the pure streaming hint by static package profile.
 
     GB10, default/control/hint, three alternating rounds, rows 1..80: GLM
     compact TP6 1.054..1.123x (control .997..1.002); Flash TP4 1.027..1.082x
@@ -1374,7 +1384,7 @@ def default_decode_schedule(geometry: str, role: str, profile: str,
     measured_rtx = {('glm', 'rtx-tp2', (4, 5)), ('glmf', 'rtx-tp2', (3, 4))}
     if role == 'coordinator' and capacity in (1, 80) and identity in measured_rtx:
         return PURE_EVICT_FIRST
-    if (cell := spark_decode_cell(geometry, role, profile, capacity, bits)) is not None:
+    if (cell := spark_decode_cell(geometry, role, profile, capacity, bits, codebook=codebook, compute=compute)) is not None:
         return cell['decode_schedule']
     return None
 
@@ -2137,13 +2147,13 @@ def build(args: argparse.Namespace) -> None:
                     options['mul1_routed_decode'] = True
                 default_options = options
                 if (cell := spark_decode_cell(geometry, args.role, profile, capacity,
-                                              args.bits)) is not None:
+                                              args.bits, codebook=codebook, compute=expected_compute)) is not None:
                     # An operator's --tile override of this capacity still wins.
                     default_options = {**options, **{
                         key: value for key, value in cell.items()
                         if key != 'decode_schedule' and not (key == 'tile' and requested is not None)}}
                 if (schedule_hint := default_decode_schedule(
-                        geometry, args.role, profile, capacity, args.bits)) is not None:
+                        geometry, args.role, profile, capacity, args.bits, codebook=codebook, compute=expected_compute)) is not None:
                     default_options = {**default_options, 'decode_schedule': schedule_hint}
                 if live_hy4 and capacity == 80:
                     # Keep the default tile, reduction and exact programs. The additional
