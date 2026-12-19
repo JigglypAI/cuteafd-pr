@@ -173,6 +173,11 @@ def test_nemochonk_wave_pair_requires_logits_and_frontier_receipts(tmp_path, mon
         (tmp_path / arm / 'r1/p_gen_logits.bin').touch()
     result, = golden.compare_pairs(state, [('one', 'three')], 1)
     assert 'missing NemoChonk prefill frontier receipt' in result['error']
+    # Two identical but empty receipts cannot certify the prefill state.
+    for arm in ('one', 'three'):
+        (tmp_path / arm / 'r1/logits-sha256.json').write_text('{}')
+    result, = golden.compare_pairs(state, [('one', 'three')], 1)
+    assert 'empty or invalid NemoChonk prefill frontier receipt' in result['error']
     (tmp_path / 'one/r1/p_mtp_logits.bin').touch()
     result, = golden.compare_pairs(state, [('one', 'three')], 1)
     assert 'mismatched NemoChonk logits dumps' in result['error']

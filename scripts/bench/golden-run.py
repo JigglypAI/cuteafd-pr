@@ -1887,6 +1887,56 @@ def bin_token_args(a_path, b_path, vocab):
     return ['--tokens', str(tokens), '--offset', str(positions[0] - 1)]
 
 
+def check_nemochonk_frontiers(directory, files):
+    """Bind every prefill receipt to the prompt dumps written by run_prompts."""
+    receipts = logits_digest_files(directory)
+    generated = {Path(f.removesuffix('_gen_logits.bin')) for f in files if f.endswith('_gen_logits.bin')}
+    draft = {Path(f.removesuffix('_mtp_logits.bin')) for f in files if f.endswith('_mtp_logits.bin')}
+    if not receipts:
+        raise ValueError('missing NemoChonk prefill frontier receipt')
+    if draft and draft != generated:
+        raise ValueError('incomplete NemoChonk MTP logits dumps')
+    covered = set()
+    for name, path in receipts.items():
+        receipt = json.loads(path.read_text())
+        if not isinstance(receipt, dict) or not receipt:
+            raise ValueError(f'{name}: empty or invalid NemoChonk prefill frontier receipt')
+        summary = json.loads(path.with_name('summary.json').read_text())
+        prompts, ranks, depth = summary['prompts'], summary['ranks'], summary['mtp_depth']
+        if ranks not in (1, 2) or not isinstance(depth, int) or depth < 0:
+            raise ValueError(f'{name}: invalid rank count or MTP depth')
+        if len(prompts) != len(receipt) or {p['id'] for p in prompts} != receipt.keys():
+            raise ValueError(f'{name}: NemoChonk prefill frontier prompts differ from summary')
+        # The GDP layer layout is shared by all prompts and ranks.
+        blocks = {match[1] for state in receipt.values() if isinstance(state, dict)
+                  for key in state if (match := re.fullmatch(r'r[0-9]+_(gdp_b[0-9]+)_(state|conv)', key))}
+        if not blocks:
+            raise ValueError(f'{name}: missing GDP frontier')
+        for entry in prompts:
+            prompt = entry['id']
+            state = receipt[prompt]
+            if not prompt or Path(prompt).name != prompt or not isinstance(state, dict):
+                raise ValueError(f'{name}: invalid NemoChonk prompt entry')
+            key = Path(name).parent / prompt
+            covered.add(key)
+            required = {'prefill_logits'}
+            for rank in range(ranks):
+                required.add(f'r{rank}_dsa_kv_and_indexer')
+                required.update(f'r{rank}_{block}_{part}' for block in blocks for part in ('state', 'conv'))
+            if depth:
+                if key not in draft or state.get('mtp_draft_frontier') != str(entry['prompt_len']):
+                    raise ValueError(f'{key}: missing or incorrect MTP frontier or logits dump')
+                required.update(('mtp_draft_kv', 'mtp_draft_indexer', 'mtp_draft_pending_sidecar'))
+            elif key in draft or any(k.startswith('mtp_draft_') for k in state):
+                raise ValueError(f'{key}: unexpected MTP output at depth zero')
+            for field in sorted(required):
+                digest = state.get(field)
+                if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                    raise ValueError(f'{key}: missing or invalid {field} digest')
+    if generated != covered:
+        raise ValueError('NemoChonk prefill frontier prompts differ from logits dumps')
+
+
 def compare_pairs(state, pairs, repeats):
     """Compare saved logits of arm pairs, per repeat, file by file."""
     results = []
@@ -1905,9 +1955,12 @@ def compare_pairs(state, pairs, repeats):
                     results.append(dict(a=a, b=b, repeat=repeat, file=None,
                                         error='missing or mismatched NemoChonk logits dumps'))
                     continue
-                if not logits_digest_files(da) or not logits_digest_files(db):
+                try:
+                    check_nemochonk_frontiers(da, left)
+                    check_nemochonk_frontiers(db, right)
+                except (OSError, ValueError, TypeError, KeyError) as error:
                     results.append(dict(a=a, b=b, repeat=repeat, file='logits-sha256.json',
-                                        error='missing NemoChonk prefill frontier receipt'))
+                                        error=str(error)))
                     continue
             if state.get('expected_kv_records') is not None:
                 receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'

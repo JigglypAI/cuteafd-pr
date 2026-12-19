@@ -47,7 +47,7 @@ python3 scripts/bench/golden-run.py --task nano-waves --family nemochonk \
   --rdma --gpus 1 --arm "one=$SLOT" --arm "three=$SLOT" \
   --arm-arg one:--prefill-waves=1 --arm-arg three:--prefill-waves=3 \
   --compare-logits one:three --require-identical -- \
-  --snapshot '{snapshot}' --prompts-json "$PROMPTS" --prefill-rows 1024 --dump-dir '{out}/dump'
+  --host-cache-bytes 0 --snapshot '{snapshot}' --prompts-json "$PROMPTS" --max-new-tokens 8 --prefill-rows 1024 --dump-dir '{out}/dump'
 ```
 
 Require matching generated and draft logits plus the `logits-sha256.json`
