@@ -68,8 +68,6 @@ ERROR_CSV = "per-module-errors.csv"
 MANIFEST = package.mc_manifest.MANIFEST
 PLAIN_INDEX, PLAIN_CONFIG, PLAIN_QUANTIZE = "model.safetensors.index.json", "config.json", "quantize_config.json"
 PLAIN_STORAGE = f"{PLAIN_QUANTIZE}:tensor_storage"
-# The units of a package's FITQ Q codes, which the engine reads from the package (#802).
-FITQ_CODES = "codes.json"
 # The plan entry kind of a drafter's packed routed experts: every view but ``original`` indexes them.
 COMPACT = "compact"
 
@@ -95,7 +93,7 @@ def packed_specs(codebook, module, bits, rotation=rotating.NARROW):
     inputs, outputs = module.in_features, module.stored_out_features
     if not codebook.supports(bits) or inputs <= 0 or inputs % 128 or module.out_features <= 0:
         raise ValueError(f"codebook {codebook.name} cannot store {module.name} at K{bits}")
-    # int16 per tile: 16 * bits, which a codebook with a non-integer width (FITQ t2p5: 40) states itself.
+    # int16 per tile: 16 * bits, which a codebook with a non-integer width (FITQ fq2p5: 40) states itself.
     width = codebook.tile_width(bits) if hasattr(codebook, "tile_width") else bits * 16
     if type(width) is not int or width != 16 * bits:
         raise ValueError(f"codebook {codebook.name} K{bits} tiles are not {16 * bits} int16 wide")
@@ -393,29 +391,6 @@ def required_features(codebook):
     return ["exl3-codebook-fitq" if codebook.marker_suffix == "fitq" else f"exl3-codebook-{codebook.name}"]
 
 
-def fitq_codes(codebook, modules):
-    """``{"codes.json": bytes}`` for a package that stores a FITQ Q code, else ``{}``. The marker names a Q code but
-    not its step: ``unit`` is the encoding codebook's own value, which the loader writes in front of the routed row
-    scales and refuses to guess (#802). Lists every Q code of the codebook's table, and refuses a table without both
-    widths of a stored value function: the K2 and K3 decoder tiers load as a pair even when one stores nothing."""
-    table = getattr(codebook, "codes", None)
-    if codebook.marker_suffix != "fitq" or not isinstance(table, dict):
-        return {}
-    q_codes = {bits: code for bits, code in table.items() if getattr(code, "value", None) in ("q2", "q3")}
-    used = {q_codes[bits].value for module in modules for bits in module.bits if bits in q_codes}
-    if not used:
-        return {}
-    for value in sorted(used):
-        widths = {code.bits for code in q_codes.values() if code.value == value}
-        if not {2, 3} <= widths:
-            raise ValueError(f"the codebook has fitq_{value} codes only at K{sorted(widths)}: the decoder loads the "
-                             "K2 and K3 tiers as a pair, so codes.json needs both units")
-    rows = [dict(name=code.name, code_id=code.code_id, value=code.value, K=code.bits, delta=code.delta,
-                 centre=code.centre, unit=code.unit)
-            for code in sorted(q_codes.values(), key=lambda code: code.code_id)]
-    return {FITQ_CODES: (json.dumps(dict(codes=rows), indent=1) + "\n").encode()}
-
-
 def view_widths(plan, view, bits):
     """``{name: (module, width)}`` of one MC view's ``tensor_storage``: the decoder's routed experts at their own width
     in every view; in a compact view (``bits``) also the core at the view's width and a drafter's modules at their own,
@@ -514,7 +489,7 @@ class Writer:
         if plan.mix is not None:               # a resumed run: the widths of the units it has sealed
             decide_stored(plan, self.metrics_dir, journal.sealed)
         # Built now, from the plan alone: an unsupported codebook or feature stops before layer 0.
-        self._metadata = {**self._build_metadata(), **fitq_codes(codebook, plan.modules.values())}
+        self._metadata = self._build_metadata()
 
     def _file(self, filename):
         """The journal's name of one of this package's files."""
@@ -730,7 +705,7 @@ class Writer:
             raise ValueError("committed file lengths differ from the plan")
         if plan.mix is not None:
             self.fill_headers()
-            self._metadata = {**self._build_metadata(), **fitq_codes(self.codebook, plan.modules.values())}
+            self._metadata = self._build_metadata()
         documents = dict(self._metadata)
         last = PLAIN_CONFIG if plan.plain else MANIFEST
         discovery = documents.pop(last)

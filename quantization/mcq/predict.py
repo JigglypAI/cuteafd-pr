@@ -44,7 +44,7 @@ def predict(codec, weight, raw, bits, device, *, name=None):
     reference = output_energy(weight, raw)
     if fitq:
         f = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
-        state = f._fitq_prepare(working, owned, args, f.code_for_width(bits, f.FITQP_CODES), defer_factor=True)
+        state = f._fitq_prepare(working, owned, args, f.code_for_width(bits), defer_factor=True)
         encoded, fallback = state["weight"], owned["q_fallback"]
         noise = encoded.square().mean(dim=0, dtype=torch.float64)                  # one scale per output row
     else:

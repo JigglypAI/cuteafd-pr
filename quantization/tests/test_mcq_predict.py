@@ -28,7 +28,7 @@ def noise_error(codec, weight, raw, size, draws=24):
         fitq_keep=None, rotation=codec.widths("experts.0.up_proj", weight))
     if codec.codebook.marker_suffix == "fitq":
         f = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
-        state = f._fitq_prepare(working, owned, args, f.code_for_width(4, f.FITQP_CODES), defer_factor=True)
+        state = f._fitq_prepare(working, owned, args, f.code_for_width(4), defer_factor=True)
         encoded = state["weight"]
         variance = encoded.square().mean(dim=0, keepdim=True).expand_as(encoded)
     else:

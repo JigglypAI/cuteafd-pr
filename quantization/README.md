@@ -51,7 +51,10 @@ Every FITQ package MCQ writes is format 3: `"fitq_format": 3` in each quantizati
 (FITQ 2.0; format 2 is the same with F16 row scales, which `mcq verify` refuses), the widths of every matrix in its
 storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its sign records, also at `"128"`.
 `mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 3 only. It
-does not read FITQ 1.0 packages. At 6 bits the codebook writes `fitq_q4k6` (marker 1046); `fitq_t6` was the code of 1.0.
+does not read FITQ 1.0 packages. Every FITQp width is the FITQ 2.0 code of that width (its marker fixes 2.0's unit and
+centre): `fitq_fq2` (2020) at 2 bits, `fitq_q3k2p5` = fq2p5 at 2.5, `fitq_fq3` (2030) at 3, `fitq_q2k3p5` = fq3p5 at 3.5,
+`fitq_t4` = fq4 at 4, `fitq_q3k4p5`, `fitq_q3k5`, `fitq_q3k5p5` = fq4p5, fq5, fq5p5, `fitq_q4k6` = fq6 at 6 and
+`fitq_plain8` at 8.
 
 `expert_widths = [3, 4]` (optional; one codebook, no `refit_scales`) writes one package whose routed experts take two
 widths of the codebook. In every decoder layer, the matrices with the larger predicted error take the upper one; gate

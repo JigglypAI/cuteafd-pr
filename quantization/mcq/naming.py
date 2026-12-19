@@ -33,7 +33,7 @@ def model_name(source_repo):
 
 def is_width(bits):
     """A routed-expert width: a positive integer, or a non-integer rate whose 16x16 tile is a whole number of int16
-    (16 * bits), such as FITQ t2p5's 2.5. Whether a codebook encodes it is the codebook's call."""
+    (16 * bits), such as FITQp's 2.5. Whether a codebook encodes it is the codebook's call."""
     if type(bits) is int:
         return bits > 0
     return type(bits) is float and bits > 0 and not bits.is_integer() and (16 * bits).is_integer()
