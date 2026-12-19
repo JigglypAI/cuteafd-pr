@@ -21,6 +21,7 @@
     },
     {
       "name": "nemochonk-nano-mxfp4-max",
+      "require_c64": {"decode_rows": 128},
       "profile": "panels:baseline,spec_lossless_set,concurrency,structured,tool_eval",
       "family": "nemochonk",
       "config": "examples/configs/nemochonk-nano-mxfp4-max.config",

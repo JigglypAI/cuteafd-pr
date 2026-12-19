@@ -1600,6 +1600,23 @@ def served_speculator(settings):
     return 'off'
 
 
+def attest_c64(panel, settings, decode_rows):
+    """Check the resolved capacity and the measured C64 point of each pass."""
+    for key, expected in [('max-sequences', 64), ('decode-rows', decode_rows)]:
+        values = {str(s.get('value')) for s in settings if s.get('name') == key and s.get('source') == 'resolved'}
+        if values != {str(expected)}:
+            raise ValueError(f'C64 requires resolved {key}={expected}, found {sorted(values)}')
+    if panel.get('status') != 'done' or not panel.get('passes'):
+        raise ValueError('incomplete C64 concurrency panel')
+    for record in panel['passes']:
+        points = [p for p in record.get('points', []) if p.get('c') == 64]
+        if len(points) != 1:
+            raise ValueError('expected one C64 point per concurrency pass')
+        point = points[0]
+        if point.get('errors') != 0 or point.get('prompts') != 'distinct-v2' or not point.get('tokens'):
+            raise ValueError('expected successful distinct-v2 C64 requests')
+
+
 def attest_served_speculator(job, settings):
     selected = job.get('planned_speculator')
     if selected is None:
@@ -3410,8 +3427,13 @@ def summarize_job(job, exit_code):
         server = report.get('server', {})
         row['drafter'] = server.get('drafter')
         settings = server.get('configuration', {}).get('settings', [])
+        requested = requested_panels(job['entry'].get('profile', 'smoke'), binary=job.get('binary'))
         try:
             row['served_speculator'] = attest_served_speculator(job, settings)
+            requirement = job['entry'].get('require_c64')
+            if requirement and 'concurrency' in requested:
+                panel = next((p for p in report.get('panels', []) if p.get('id') == 'concurrency'), {})
+                attest_c64(panel, settings, requirement['decode_rows'])
         except ValueError as error:
             fail(row, str(error), 'measurement')
         for setting in settings:
@@ -3421,7 +3443,7 @@ def summarize_job(job, exit_code):
         if not row['fabric']:
             row['fabric'].extend(report.get('fabric') or [])
         present = {p['id'] for p in report.get('panels', [])} | ({'baseline'} if report.get('baseline') else set())
-        missing = set(requested_panels(job['entry'].get('profile', 'smoke'), binary=job.get('binary'))) - present
+        missing = set(requested) - present
         if missing:
             fail(row, 'requested panels absent from report: ' + ', '.join(sorted(missing)))
         baseline = report.get('baseline') or {}

@@ -14,7 +14,7 @@ A coordinator build must include the Nano SM120 programs and the
 `fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
 
 The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
-cache and eager decode. Auto speculation selects three MTP steps when the
+cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
 frontiers. See [launch options](../options.md#nemochonk-nano).
 
@@ -23,18 +23,20 @@ frontiers. See [launch options](../options.md#nemochonk-nano).
 Run [the gate recipes](../../scripts/bench/kits/gate/matrix-nemochonk.json)
 through [wip-cards](../wip-cards.md) with matched prompts on the same GPU.
 Inspect baseline `cache_exact` and `spec_lossless`, all ten
-`spec_lossless_set` cases, `structured` and `tool_eval`. Exercise C64 with
-`cuteafd bench --panels concurrency` on the max server and check the C64
-point for request errors. The `context_load` prewarm ends in an assistant
+`spec_lossless_set` cases, `structured` and `tool_eval`. The max recipe runs
+the concurrency ladder. Each pass must include a successful C64
+`distinct-v2` batch with 64 resolved sequences and 128 decode rows. The `context_load` prewarm ends in an assistant
 message, which Tekken v15 rejects. Check Responses and Messages separately
 on the gateway. Request adaptive thinking on Messages because this model
 always reasons.
 
 Run [qualify-prefix-cache.py](../../scripts/qualify/qualify-prefix-cache.py)
 in `reference` mode with `PREFIX_CACHE_ENTRIES=0`, then `check` with the same
-model, prompts and generation settings on a fresh cache-enabled server.
-Check whole-prompt hits, repeated replies, turn reuse and idle page and mark
-counts after cancellation.
+model, prompts and generation settings on a fresh server with
+`PREFIX_CACHE_ENTRIES=20`. Set `HOST_CACHE_BYTES=0` in both runs to isolate
+device restores. Check whole-prompt hits, repeated replies, turn reuse and
+idle page and mark counts after cancellation. Differences from cache-off
+replies are informational.
 
 For prefill invariance, use the same sealed coordinator slot in both arms.
 Set `SLOT` to `INSTANCE:SLOT` and `PROMPTS` to the absolute path of the

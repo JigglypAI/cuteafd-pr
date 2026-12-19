@@ -2652,3 +2652,19 @@ def test_nemochonk_qualification_cards():
     for key, default, alternative in [('GQA_KV_CACHE', 'fp8', 'bf16'), ('DRAFT_KV_CACHE', 'bf16', 'fp8')]:
         assert not cards.opt_in_kv_format('nemochonk', key, default, 'mtp')
         assert cards.opt_in_kv_format('nemochonk', key, alternative, 'mtp')
+
+
+def test_nemochonk_max_requires_measured_c64_and_resolved_128_rows():
+    entry, = cards.load_cards(ROOT / 'scripts/bench/kits/gate', ['nemochonk-nano-mxfp4-max'])
+    rows = entry['require_c64']['decode_rows']
+    assert rows == 128
+    settings = [dict(name='max-sequences', value='64', source='resolved'),
+                dict(name='decode-rows', value='128', source='resolved')]
+    point = dict(c=64, tokens=12288, errors=0, prompts='distinct-v2')
+    panel = dict(status='done', passes=[dict(points=[point])])
+    cards.attest_c64(panel, settings, rows)
+    with pytest.raises(ValueError, match='decode-rows'):
+        cards.attest_c64(panel, settings[:1], rows)
+    for change in [dict(c=32), dict(errors=1), dict(tokens=0), dict(prompts='distinct-v1')]:
+        with pytest.raises(ValueError, match='C64'):
+            cards.attest_c64(dict(panel, passes=[dict(points=[dict(point, **change)])]), settings, rows)
