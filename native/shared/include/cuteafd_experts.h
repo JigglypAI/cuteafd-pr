@@ -97,13 +97,17 @@ typedef struct cuteafd_expert_info_t {
 } cuteafd_expert_info_t;
 
 /* Additive numerical attestation; the existing 64-byte expert info ABI is unchanged.
- * Fold: 1 ascending FP32 slice planes, 2 atomic tokens, 3 live-row hybrid.
- * Implementation: 1 slices,
- * 2 hybrid. Generated from the same recipe as the compiled AOT variant. */
+ * Fold: 1 ascending FP32 slice planes, 2 atomic tokens, 3 live-row hybrid,
+ * 4 STREAM original routes, 5 ascending BF16 route updates.
+ * Implementation: 1 slices, 2 hybrid, 3 STREAM, 4 dynamic NVFP4.
+ * Generated from the same recipe as the compiled AOT variant. */
 typedef struct cuteafd_expert_reduction_t {
   uint32_t version, slice_width, fc2_k_steps, plane_count, plane_fold;
   uint32_t implementation, mma_k, block_threads, fc1_k_stage;
 } cuteafd_expert_reduction_t;
+int32_t cuteafd_v41_nvfp4_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);
+int32_t cuteafd_v41_nvfp4_spark_tp3_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);
+int32_t cuteafd_v41_nvfp4_spark_tp6_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);
 int32_t cuteafd_v41_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);
 int32_t cuteafd_v41_local_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);
 int32_t cuteafd_v41_tp2_expert_info_reduction(int32_t capacity, cuteafd_expert_reduction_t* out);

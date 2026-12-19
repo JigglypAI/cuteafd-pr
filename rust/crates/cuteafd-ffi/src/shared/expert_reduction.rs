@@ -60,18 +60,28 @@ impl ExpertReductionPlan {
         library: &crate::NativeLibrary,
         infos: impl IntoIterator<Item = crate::V41ExpertInfo>,
     ) -> anyhow::Result<Self> {
+        Self::native_for_format(library, infos, false)
+    }
+
+    pub fn native_for_format(
+        library: &crate::NativeLibrary,
+        infos: impl IntoIterator<Item = crate::V41ExpertInfo>,
+        nvfp4: bool,
+    ) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         let infos = infos.into_iter().collect::<Vec<_>>();
         let role = infos.first().context("empty native expert package")?.role;
-        let exports = library.native_expert_exports(role)?;
+        let format = if nvfp4 { "NVFP4" } else { "MXFP4" };
+        let exports = if nvfp4 { library.nvfp4_expert_exports(role)? }
+            else { library.native_expert_exports(role)? };
         ensure!(infos.iter().all(|info| info.role == role && exports.capacities.contains(&info.capacity_rows)),
             "loaded native expert roles/capacities differ from the installed package contract");
         let decode_rows = *exports.decode.last().context("empty native decode capacities")? as usize;
         let variants = infos.into_iter().map(|info| {
-            let recipe = library.native_expert_reduction(&info).with_context(|| {
-                format!("native MXFP4 role {} m{} reduction export", info.role, info.capacity_rows)
+            let recipe = library.native_expert_reduction(&info, nvfp4).with_context(|| {
+                format!("native {format} role {} m{} reduction export", info.role, info.capacity_rows)
             })?;
-            if info.capacity_rows as usize <= decode_rows {
+            if !nvfp4 && info.capacity_rows as usize <= decode_rows {
                 ensure!(recipe.plane_fold == 1 && recipe.implementation == 1,
                     "native MXFP4 role {} m{} decode requires ordered FP32 slice planes, got {recipe:?}",
                     info.role, info.capacity_rows);
@@ -79,7 +89,7 @@ impl ExpertReductionPlan {
             Ok((info.capacity_rows as usize, recipe))
         }).collect::<anyhow::Result<Vec<_>>>()?;
         Self::native_recipes(&variants, decode_rows)
-            .context("native MXFP4 decode differs from canonical m1 slice/fold recipe")
+            .with_context(|| format!("native {format} decode differs from canonical m1 slice/fold recipe"))
     }
 
     pub fn native_recipes(variants: &[(usize, crate::V41ExpertReduction)], decode_rows: usize) -> anyhow::Result<Self> {

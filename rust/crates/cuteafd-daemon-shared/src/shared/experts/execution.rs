@@ -54,17 +54,17 @@ pub(super) fn grouped_decode_rows(layer: ExpertLayer, library: &NativeLibrary, c
 }
 
 /// Admit the exact states owned by this wave before allocating their scratch.
-/// NVFP4 and draft roles retain their separate dispatch contracts.
+/// Draft roles retain their separate dispatch contracts.
 fn native_reduction_plan(layer: ExpertLayer, library: &NativeLibrary, capacity: u32,
     nvfp4: bool) -> Result<Option<super::ExpertReductionPlan>> {
-    if nvfp4 || !compact_output_role(layer.role()) { return Ok(None); }
+    if !compact_output_role(layer.role()) { return Ok(None); }
     let grouped = grouped_decode_rows(layer, library, capacity, nvfp4)?;
     let mut capacities = vec![capacity]; // execution_state index 0: main
     if capacity > 1 { capacities.push(1); } // index 1: serial
     if capacity > grouped { capacities.push(grouped); } // index 2: grouped decode
-    let infos = capacities.into_iter().map(|rows| layer.select_info(library, rows, false))
+    let infos = capacities.into_iter().map(|rows| layer.select_info(library, rows, nvfp4))
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(super::ExpertReductionPlan::native(library, infos)?))
+    Ok(Some(super::ExpertReductionPlan::native_for_format(library, infos, nvfp4)?))
 }
 
 #[derive(Debug, Clone, Copy)]

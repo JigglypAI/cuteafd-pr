@@ -36,6 +36,7 @@ from pathlib import Path
 import _pinned_sparkinfer
 from expert_grouping import native_group_macros
 from mxfp4_layouts import native_export_capacities
+from v41_capacities import TARGET_CAPACITIES
 
 # role -> (experts, intermediate, topk, capability)
 ROLES = {
@@ -46,7 +47,7 @@ ROLES = {
     "rtx_tp2": (384, 1152, 6, (12, 0)),
     "dspark_tp2": (128, 1152, 3, (12, 0)),
 }
-DEFAULT_ROWS = (1, 16, 80, 256, 1024, 4096)
+RTX_DEFAULT_ROWS = (1, 16, 80, 256, 1024, 4096)
 TILE_M_CHOICES = (16, 32, 64, 128)
 
 
@@ -107,6 +108,20 @@ SCALAR_BASE = 44
 STREAM_SLOT = SCALAR_BASE + SCALAR_SLOT_COUNT
 STATUS_SLOT = STREAM_SLOT + 1
 LAUNCH_ARGUMENT_COUNT = len(BRIDGE_SLOTS) + SCALAR_SLOT_COUNT + 2
+
+
+def numerical_recipe(intermediate: int, tile_m: int, tile_n: int) -> dict:
+    # Pinned dynamic.py assigns all intermediate slices to one deterministic
+    # task. Routing and output shards partition rows and columns, never K.
+    # Each N128 slice does two K64 MMAs, then rounds the weighted sum to
+    # BF16 in the original route slot. One DMA warp joins the MMA warps.
+    if tile_n != 128 or tile_m not in TILE_M_CHOICES:
+        raise ValueError("unsupported NVFP4 reduction tile")
+    mma_warps = {16: 2, 32: 4, 64: 8, 128: 4}[tile_m]
+    return dict(version=3, slice_width=tile_n, fc2_k_steps=2,
+                plane_count=math.ceil(intermediate / tile_n),
+                plane_fold="ascending_bf16_routes", implementation="dynamic_nvfp4",
+                mma_k=64, block_threads=(mma_warps + 1) * 32, fc1_k_stage=128)
 
 
 def export(
@@ -202,6 +217,7 @@ def export(
         manifest["spark_tp_degree"] = {"spark": 4, "spark_tp3": 3, "spark_tp6": 6}[role]
     includes: list[str] = []
     entries: list[str] = []
+    reductions: list[str] = []
     for requested_rows in rows:
         route_mode = "direct" if requested_rows <= DIRECT_ROUTE_MAX_ROWS else "grouped"
         config = MoeDecodeConfig(
@@ -390,6 +406,16 @@ def export(
                 "scratch_pointer_offsets": offsets,
             }
         )
+        if role.startswith("spark"):
+            recipe = numerical_recipe(intermediate, plan.execution.tile_m, moe._dynamic_tile_n())
+            manifest["variants"][-1]["numerical_recipe"] = recipe
+            reductions.append(
+                f"case {capacity}: *out = {{{recipe['version']},{recipe['slice_width']},"
+                f"{recipe['fc2_k_steps']},{recipe['plane_count']},5,4,{recipe['mma_k']},"
+                f"{recipe['block_threads']},{recipe['fc1_k_stage']}}}; return 0;"
+            )
+    if reductions:
+        includes.append("#define CUTEAFD_EXPERT_REDUCTION_CASES " + " ".join(reductions))
     (output / "v41_expert_variants.h").write_text(
         "\n".join(
             [
@@ -422,7 +448,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--role", choices=tuple(ROLES), required=True)
-    parser.add_argument("--rows", default=",".join(str(row) for row in DEFAULT_ROWS))
+    parser.add_argument("--rows")
     parser.add_argument(
         "--tile-m",
         type=parse_tile_m,
@@ -442,7 +468,8 @@ def main() -> None:
                         help="zero-pad intermediate to 128 to avoid transposed FC1")
 
     args = parser.parse_args()
-    rows = [int(value) for value in args.rows.split(",") if value]
+    defaults = TARGET_CAPACITIES if args.role.startswith("spark") else RTX_DEFAULT_ROWS
+    rows = list(defaults) if args.rows is None else [int(value) for value in args.rows.split(",") if value]
     export(args.output_dir, args.role, rows, args.tile_m, args.max_active_clusters,
            args.output_shards, args.pad_intermediate)
 

@@ -69,10 +69,24 @@ def test_export_rejects_invalid_shards_before_gpu_import(exporter, monkeypatch, 
         exporter.export(tmp_path / "output", "rtx_tp2", [1], 16, output_shards=value)
 
 
+@pytest.mark.parametrize("role", ["spark", "spark_tp3", "spark_tp6"])
+def test_spark_cli_uses_cmake_target_capacities(exporter, monkeypatch, tmp_path, role):
+    monkeypatch.setattr(sys, "argv", [str(EXPORTER), "--output-dir", str(tmp_path), "--role", role])
+    exporter.export = Mock()
+    exporter.main()
+    assert exporter.export.call_args.args[2] == list(exporter.TARGET_CAPACITIES)
+
+
+def test_nvfp4_reduction_rejects_unknown_tile_geometry(exporter):
+    for tile in [(16, 64), (8, 128)]:
+        with pytest.raises(ValueError, match="reduction tile"):
+            exporter.numerical_recipe(576, *tile)
+
+
 @pytest.mark.parametrize("requested", [None, 16, 32, 64, 128])
 @pytest.mark.parametrize("shards", [0, 1, 5])
 @pytest.mark.parametrize("role,role_id", [("rtx_tp2", 3),
-                                        ("spark_tp3", 6), ("spark_tp6", 7)])
+                                        ("spark", 1), ("spark_tp3", 6), ("spark_tp6", 7)])
 @pytest.mark.parametrize("physical_sms", [188, 170])
 def test_export_uses_resolved_scratch_tile(exporter, monkeypatch, tmp_path, requested, shards, role, role_id, physical_sms):
     dtype = NS(itemsize=2)
@@ -111,7 +125,7 @@ def test_export_uses_resolved_scratch_tile(exporter, monkeypatch, tmp_path, requ
                 f"void *args[{exporter.LAUNCH_ARGUMENT_COUNT}] = {{}};\n")
         return NS(export_to_c=export_to_c), 10
 
-    moe = NS(plan_b12x_fp4_moe_weights=lambda **kwargs: object(),
+    moe = NS(_dynamic_tile_n=lambda: 128, plan_b12x_fp4_moe_weights=lambda **kwargs: object(),
              TPMoEScratchCaps=lambda **kwargs: NS(**kwargs),
              plan_tp_moe_scratch=plan_scratch, _get_dynamic_kernel=get_kernel,
              _core_workspace_nbytes=lambda core: sum(
@@ -131,6 +145,17 @@ def test_export_uses_resolved_scratch_tile(exporter, monkeypatch, tmp_path, requ
     header = (tmp_path / "v41_expert_variants.h").read_text()
     assert f"{{2,{role_id},384,5120," in header
     assert f"#define CUTEAFD_V41_SMS {48 if role.startswith('spark') else 188}" in header
+    if role.startswith("spark"):
+        planes = {"spark": 5, "spark_tp3": 6, "spark_tp6": 3}[role]
+        for variant, threads in zip(manifest["variants"], [96, 160, 288, 160], strict=True):
+            assert variant["numerical_recipe"] == dict(
+                version=3, slice_width=128, fc2_k_steps=2, plane_count=planes,
+                plane_fold="ascending_bf16_routes", implementation="dynamic_nvfp4",
+                mma_k=64, block_threads=threads, fc1_k_stage=128)
+            assert (f"case {variant['capacity_rows']}: *out = "
+                    f"{{3,128,2,{planes},5,4,64,{threads},128}}; return 0;") in header
+    else:
+        assert "CUTEAFD_EXPERT_REDUCTION_CASES" not in header
     assert all(config.nvfp4_share_input is False for config in configs)
     assert [config.dynamic_tile_m for config in configs] == [requested] * 4
     assert compiled_tiles == resolved == [16, 32, 64, 128]

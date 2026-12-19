@@ -138,6 +138,19 @@ impl V41ExpertReduction {
         self.version == 2 && self.implementation == 3 && self.plane_fold == 4
     }
 
+    fn validate_nvfp4(&self, info: &V41ExpertInfo) -> Result<()> {
+        ensure!(self.version == 3 && self.implementation == 4 && self.plane_fold == 5
+            && self.slice_width == 128 && self.fc2_k_steps == 2 && self.mma_k == 64
+            && self.fc1_k_stage == 128 && matches!(self.block_threads, 96 | 160 | 288)
+            && matches!(info.role, 1 | 6 | 7) && info.abi_version == 2 && info.input_dtype == 1
+            && info.logical_intermediate > 0
+            && self.plane_count == info.logical_intermediate.div_ceil(128)
+            && (info.kernel_intermediate == info.logical_intermediate
+                || self.plane_count.checked_mul(128) == Some(info.kernel_intermediate)),
+            "unsupported Spark NVFP4 ordered BF16 route reduction {self:?}");
+        Ok(())
+    }
+
     pub fn validate(&self, info: &V41ExpertInfo) -> Result<()> {
         if self.version == 2 {
             ensure!(self.slice_width == 128 && self.mma_k == 32 && self.block_threads == 256
@@ -827,12 +840,16 @@ impl NativeLibrary {
             .map_err(anyhow::Error::msg).with_context(|| format!("native expert package {key} in {}", path.display()))
     }
 
-    /// Query immutable native MXFP4 numerical metadata before allocation/readiness.
-    pub fn native_expert_reduction(&self, info: &V41ExpertInfo) -> Result<V41ExpertReduction> {
+    /// Query immutable native numerical metadata before allocation/readiness.
+    pub fn native_expert_reduction(&self, info: &V41ExpertInfo, nvfp4: bool) -> Result<V41ExpertReduction> {
         type Query = unsafe extern "C" fn(i32, *mut V41ExpertReduction) -> i32;
         let width_name = cuteafd_core::tp_units::native_role_width(info.role)
             .map(|width| format!("cuteafd_v41_spark_w{width}_expert_info_reduction"));
         let name: &[u8] = match info.role {
+            1 if nvfp4 => b"cuteafd_v41_nvfp4_expert_info_reduction",
+            6 if nvfp4 => b"cuteafd_v41_nvfp4_spark_tp3_expert_info_reduction",
+            7 if nvfp4 => b"cuteafd_v41_nvfp4_spark_tp6_expert_info_reduction",
+            _ if nvfp4 => anyhow::bail!("NVFP4 reduction metadata requires a Spark role"),
             _ if width_name.is_some() => width_name.as_ref().unwrap().as_bytes(),
             1 => b"cuteafd_v41_expert_info_reduction",
             2 => b"cuteafd_v41_local_expert_info_reduction",
@@ -851,7 +868,7 @@ impl NativeLibrary {
         // SAFETY: output is writable and capacity conversion is checked.
         let status = unsafe { function(i32::try_from(info.capacity_rows)?, &mut result) };
         ensure!(status == 0, "native expert reduction query failed with CUDA status {status}");
-        result.validate(info)?;
+        if nvfp4 { result.validate_nvfp4(info)?; } else { result.validate(info)?; }
         Ok(result)
     }
 
@@ -1656,6 +1673,54 @@ mod tests {
         }
         assert!(recipe.validate(&V41ExpertInfo { capacity_rows: 80, ..info }).is_err());
         assert!(recipe.validate(&V41ExpertInfo { abi_version: 3, ..info }).is_err());
+    }
+
+    #[test]
+    fn spark_nvfp4_rejects_libraries_without_compiled_recipes() -> Result<()> {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for role in [1, 6, 7] {
+            let info = V41ExpertInfo { role, capacity_rows: 1, ..Default::default() };
+            let err = library.native_expert_reduction(&info, true).unwrap_err();
+            assert!(err.to_string().contains("lack compiled reduction attestation"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_nvfp4_requires_uniform_ordered_bf16_route_updates() {
+        for (role, logical, stored) in [(1, 576, 576), (1, 576, 640), (6, 768, 768), (7, 384, 384)] {
+            let info = V41ExpertInfo { role, logical_intermediate: logical, kernel_intermediate: stored,
+                abi_version: 2, input_dtype: 1, capacity_rows: 1, ..Default::default() };
+            let recipe = V41ExpertReduction { version: 3, slice_width: 128, fc2_k_steps: 2,
+                plane_count: stored.div_ceil(128), plane_fold: 5, implementation: 4,
+                mma_k: 64, block_threads: 96, fc1_k_stage: 128 };
+            recipe.validate_nvfp4(&info).unwrap();
+            assert!(recipe.validate(&info).is_err());
+            for bad in [V41ExpertReduction { version: 1, ..recipe },
+                V41ExpertReduction { plane_count: recipe.plane_count + 1, ..recipe },
+                V41ExpertReduction { fc2_k_steps: 4, ..recipe },
+                V41ExpertReduction { plane_fold: 1, ..recipe },
+                V41ExpertReduction { implementation: 3, ..recipe },
+                V41ExpertReduction { block_threads: 128, ..recipe },
+                V41ExpertReduction { mma_k: 32, ..recipe }] {
+                assert!(bad.validate_nvfp4(&info).is_err());
+            }
+            for bad in [V41ExpertInfo { role: 2, ..info }, V41ExpertInfo { abi_version: 3, ..info },
+                V41ExpertInfo { input_dtype: 7, ..info }, V41ExpertInfo { kernel_intermediate: 0, ..info }] {
+                assert!(recipe.validate_nvfp4(&bad).is_err());
+            }
+            let other = V41ExpertReduction { block_threads: 160, ..recipe };
+            other.validate_nvfp4(&info).unwrap();
+            let grouped = if role == 6 { cuteafd_core::V41_VERIFY_ROWS } else { cuteafd_core::V41_SPARK_MAX_DECODE_ROWS };
+            let plan = |variants: &[_]| crate::ExpertReductionPlan::native_recipes(variants, grouped);
+            assert!(plan(&[(grouped, recipe)]).is_err());
+            assert!(plan(&[(grouped, other), (1, recipe)]).is_err());
+            let admitted = plan(&[(4096, other), (1, recipe), (grouped, recipe)]).unwrap();
+            for (rows, index) in [(1, 1), (2, 2), (grouped, 2), (grouped + 1, 0)] {
+                assert_eq!(admitted.execution_index(rows, rows, [4096, 1, 80].into_iter()).unwrap(), index);
+            }
+        }
     }
 
     #[test]
