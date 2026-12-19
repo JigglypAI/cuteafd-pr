@@ -118,13 +118,6 @@ pub struct Mount<'a> {
     pub graph_reserve: graph_reserve::Resolved,
 }
 
-/// One prefill unit's rows, as `begin_prefill_unit` placed them.
-#[derive(Debug, Clone, Copy)]
-struct UnitRows {
-    rows: usize,
-    pages: usize,
-}
-
 /// One Spark wave in flight, sent for one unit slot.
 pub struct Ticket {
     slot: usize,
@@ -163,6 +156,27 @@ impl Tables {
         }
         for pages in tables { t.page_row(pages)?; }
         Ok(t)
+    }
+
+    /// The head uses unit-local segment offsets, while MLA consumes cumulative
+    /// query offsets and absolute cache lengths. They must describe the same rows.
+    pub(super) fn check_unit(&self, unit: &Unit) -> Result<()> {
+        ensure!(self.rows() == unit.rows.len() && self.rows() > 0
+            && self.batch() == unit.segments.len().max(1)
+            && self.cu_seqlens.len() == self.batch() + 1
+            && self.cu_seqlens.first() == Some(&0)
+            && self.cu_seqlens.last() == Some(&i32::try_from(self.rows())?)
+            && self.seqlens.iter().all(|&len| len > 0 && (len as usize).div_ceil(PAGE) <= self.width)
+            && self.width.checked_mul(self.batch()) == Some(self.page_table.len()),
+            "Ling prefill unit differs from its MLA tables");
+        for (i, segment) in unit.segments.iter().enumerate() {
+            ensure!(!segment.rows.is_empty() && segment.rows.len() == segment.tokens.len()
+                && self.cu_seqlens[i] == i32::try_from(segment.rows.start)?
+                && self.cu_seqlens[i + 1] == i32::try_from(segment.rows.end)?
+                && self.seqlens[i] == i32::try_from(segment.tokens.end)?,
+                "Ling prefill segment {i} differs from its MLA tables");
+        }
+        Ok(())
     }
 
     /// A decode/verify step's tables: every row is its own MLA batch entry (its sequence's
@@ -321,6 +335,16 @@ struct Scope {
     kind: ExpertV2SourceKind,
 }
 
+impl Scope {
+    fn prefill(unit: &Unit, tables: &Tables) -> Result<Self> {
+        tables.check_unit(unit)?;
+        let rows = tables.rows();
+        Ok(Self { unit: Some(unit.slot), lane: unit.slot, rows, live: rows,
+            sequences: tables.batch(), batch: tables.batch(), width: tables.width,
+            speculative: false, bucketed: false, kind: ExpertV2SourceKind::Prefill })
+    }
+}
+
 struct Core<'a> {
     cfg: Ling3Config,
     resolved: Resolved,
@@ -342,7 +366,7 @@ pub struct LingExecution<'a> {
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
-    unit_rows: Vec<Option<UnitRows>>,
+    unit_scopes: Vec<Option<Scope>>,
     /// Rows of the last speculative verify awaiting `accept`.
     verified: Option<usize>,
     /// A decode/verify graph cycle is open until `complete`.
@@ -469,7 +493,7 @@ impl<'a> LingExecution<'a> {
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
-        Ok(Self { graphs, core, selector_owners, experts, mtp: None, unit_rows: vec![None; waves], verified: None, graph_active: false,
+        Ok(Self { graphs, core, selector_owners, experts, mtp: None, unit_scopes: vec![None; waves], verified: None, graph_active: false,
             terminal: Terminal::Live })
     }
 
@@ -495,19 +519,12 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
-    fn unit(&self, unit: &Unit) -> Result<UnitRows> {
-        let rows = self.unit_rows.get(unit.slot).copied().flatten()
-            .with_context(|| format!("Ling unit {} slot {} was not begun", unit.index, unit.slot))?;
-        ensure!(rows.rows == unit.rows.len(), "Ling unit {} rows differ from its beginning", unit.index);
-        Ok(rows)
-    }
-
     fn unit_scope(&self, unit: &Unit) -> Result<Scope> {
-        let rows = self.unit(unit)?;
-        ensure!(unit.slot < self.unit_rows.len(), "Ling unit slot outside the admitted waves");
-        Ok(Scope { unit: Some(unit.slot), lane: unit.slot, rows: rows.rows, live: rows.rows, sequences: 1,
-            batch: 1,
-            width: rows.pages, speculative: false, bucketed: false, kind: ExpertV2SourceKind::Prefill })
+        let scope = self.unit_scopes.get(unit.slot).copied().flatten()
+            .with_context(|| format!("Ling unit {} slot {} was not begun", unit.index, unit.slot))?;
+        ensure!(scope.rows == unit.rows.len() && scope.batch == unit.segments.len().max(1),
+            "Ling unit {} shape differs from its beginning", unit.index);
+        Ok(scope)
     }
 
     /// Run one prefill hook's entries eagerly, in the plan's host order.
@@ -544,7 +561,7 @@ impl<'a> LingExecution<'a> {
             // SAFETY: same permanent lanes as serving, before scheduler startup.
             unsafe { graphs.begin_warm(cycle)?; }
             self.graph_active = true;
-            let scope = Scope { unit: None, lane: self.unit_rows.len(), rows, live, sequences: live.min(slots),
+            let scope = Scope { unit: None, lane: self.unit_scopes.len(), rows, live, sequences: live.min(slots),
                 batch: rows, width, speculative, bucketed, kind: mode.source_kind() };
             self.step(scope)?;
             if let Some(mtp) = &self.mtp {
@@ -917,8 +934,8 @@ impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
     }
 
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.unit(unit)?;
-        self.unit_rows[unit.slot] = None;
+        self.unit_scope(unit)?;
+        self.unit_scopes[unit.slot] = None;
         Ok(())
     }
 
@@ -954,7 +971,7 @@ impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
     }
 
     fn complete(&mut self) -> Result<()> {
-        ensure!(self.unit_rows.iter().all(Option::is_none), "Ling step completes with a unit still open");
+        ensure!(self.unit_scopes.iter().all(Option::is_none), "Ling step completes with a unit still open");
         if !self.graph_active { return Ok(()); }
         let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
         let warming = graphs.warming();
@@ -1019,8 +1036,8 @@ impl<'a> Execution<'a> for LingExecution<'a> {
             "Ling unit of {} rows exceeds its {capacity}-row workspace", tokens.len());
         let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
         let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
-        self.unit_rows[unit.slot] = Some(UnitRows { rows: tokens.len(), pages: tables.width });
-        let scope = self.unit_scope(unit)?;
+        let scope = Scope::prefill(unit, &tables)?;
+        self.unit_scopes[unit.slot] = Some(scope);
         self.core.upload(scope, &tables)?;
         self.core.embed(scope, tokens)?;
         self.hook(scope, 0, plan::Phase::Entry, &mut None)
@@ -1043,7 +1060,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         let bucketed = graphs.is_some_and(JoinedGraphs::live);
         let launch = graphs.map_or(step.rows, |graphs| graphs.bucket_rows(step.rows));
         let tables = if bucketed { tables.padded(launch)? } else { tables };
-        let scope = Scope { unit: None, lane: self.unit_rows.len(), rows: launch, live: step.rows, sequences: sequences.len(),
+        let scope = Scope { unit: None, lane: self.unit_scopes.len(), rows: launch, live: step.rows, sequences: sequences.len(),
             batch: tables.batch(),
             width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
         self.core.upload(scope, &tables)?;
@@ -1133,6 +1150,39 @@ mod tests {
         assert_eq!(t.fresh, [5]);
         assert!(Tables::build(&[(0, 120, &a[..1], 10)]).is_err(), "rows past the admitted pages");
         assert!(Tables::build(&[(0, 0, &a, 0)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_scope_binds_mla_entries_to_member_rows_and_frontiers() -> Result<()> {
+        use crate::shared::prefill_pipeline::UnitSegment;
+        let mut unit = Unit::single(0..4, 1);
+        unit.slot = 2;
+        let segment = |sequence, rows, tokens| UnitSegment { sequence, rows, tokens,
+            head: true, snapshot: false, prompt_end: true };
+        unit.segments = vec![segment(0, 0..3, 126..129), segment(1, 3..4, 0..1)];
+        let tables = Tables::build(&[(2, 126, &[7, 9, 11], 3), (5, 0, &[3], 1)])?;
+        let scope = Scope::prefill(&unit, &tables)?;
+        assert_eq!((scope.unit, scope.lane, scope.rows, scope.live), (Some(2), 2, 4, 4));
+        assert_eq!((scope.batch, scope.sequences, scope.width), (2, 2, 3));
+
+        let mut stale = tables.clone();
+        stale.cu_seqlens[1] = 2;
+        assert!(Scope::prefill(&unit, &stale).is_err());
+        let mut short = tables.clone();
+        short.page_table.pop();
+        assert!(Scope::prefill(&unit, &short).is_err());
+        short.width = 2;
+        short.page_table.truncate(4);
+        assert!(Scope::prefill(&unit, &short).is_err(), "member zero needs a third page");
+        unit.segments[0].tokens = 125..128;
+        assert!(Scope::prefill(&unit, &tables).is_err());
+        unit.segments.clear();
+        assert!(Scope::prefill(&unit, &tables).is_err());
+        unit.rows = 64..68;
+        let single = Tables::build(&[(2, 126, &[7, 9, 11], 4)])?;
+        let scope = Scope::prefill(&unit, &single)?;
+        assert_eq!((scope.batch, scope.sequences, scope.width), (1, 1, 3));
         Ok(())
     }
 

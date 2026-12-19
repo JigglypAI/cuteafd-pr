@@ -491,6 +491,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         }
         ensure!(reads.is_disjoint(&writes), "Ling packed MLA writes alias another prefix");
         let tables = super::execution::Tables::build(&rows)?;
+        tables.check_unit(&unit)?;
         let outcomes = self.submit(|execution| {
             let mut outcomes = Vec::new();
             let mut hooks = Hooks { execution, input: Input::Packed(&tables), tokens: &tokens, logit_rows: 0,
