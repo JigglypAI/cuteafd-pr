@@ -115,6 +115,7 @@ fn mc_original_view_inventory_accepts_the_contract_and_refuses_breaks() -> anyho
 #[test]
 fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyhow::Result<()> {
     use crate::families::qwen4::core;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
     for (codebook, declared) in [("mcg", cuteafd_loader_io::Exl3Codebook::Mcg), ("mul1", cuteafd_loader_io::Exl3Codebook::Mul1),
         ("fitq", cuteafd_loader_io::Exl3Codebook::Fitq)] {
         let dir = snapshot(codebook, 4);
@@ -128,8 +129,9 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let mc = Qwen4MoeMc::from_checkpoint(&open()?)?;
             assert_eq!((mc.core_view, mc.codebook), (compact, declared));
             assert_eq!(mc.core.len(), 261, "{codebook} {compact}");
+            let key = |width| if declared.is_fitq() && width == 6 { FITQ_Q4K6 } else { width };
             for (stem, projection) in &mc.core {
-                assert_eq!((projection.bits, projection.codebook), (bits, declared), "{stem}");
+                assert_eq!((projection.bits, projection.codebook), (key(bits), declared), "{stem}");
                 assert_eq!(Some(projection.shape), core::compact_core_shape(&mc.geometry, stem), "{stem}");
                 assert_eq!(projection.split, cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole, "{stem}");
             }
@@ -152,6 +154,15 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             let other = 14 - bits;
             broken.tensors[at].meta.shape[2] = 16 * other;
             broken.tensors[at].meta.byte_length = broken.tensors[at].meta.shape.iter().product::<usize>() as u64 * 2;
+            if declared.is_fitq() {
+                // A changed header first conflicts with its declared FITQ code.
+                let stem = trellis.strip_suffix(".trellis").unwrap();
+                let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
+                assert!(error.contains(stem) && error.contains("storage codebook") && error.contains("disagrees"), "{error}");
+                // Make the code agree with the changed header to isolate the view guard.
+                broken.quantize_config.as_mut().unwrap()["tensor_storage"][stem]["codebook"] =
+                    declared.native_name(key(other)).into();
+            }
             let error = Qwen4MoeMc::from_checkpoint(&broken).unwrap_err().to_string();
             assert!(error.contains(&format!("requires K{bits}")), "{error}");
             // The core shares the codebook the checkpoint declares for its experts.
@@ -174,7 +185,7 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
             // Review #2008: the plan census holds the view's width. The other compact width,
             // and a BF16 keep-list operand, are refused in this view.
             let mut other = operand.clone();
-            other.encoding = cuteafd_loader_placement::plan::format::Encoding::Exl3 { bits: 14 - bits };
+            other.encoding = cuteafd_loader_placement::plan::format::Encoding::Exl3 { bits: key(14 - bits) };
             let error = model.accepts(&role, "lm_head", &mut other).unwrap_err();
             assert!(error.contains(&format!("requires K{bits}")), "{error}");
             let mut native = operand.clone();
