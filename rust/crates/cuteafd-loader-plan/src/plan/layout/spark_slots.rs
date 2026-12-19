@@ -604,7 +604,10 @@ pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     let (manifests, fitq_prefill) = select_recorded_exl3_manifests(
         rows, family, geometry, width, compact, codebook, tiers, &capacities, requested,
     )?;
-    validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
+    // Static rows describe scratch shared by both scale widths. Installed packages
+    // still require the exact checkpoint codebook and scale width.
+    validate_exl3_owner_manifests(&manifests, geometry, width, compact,
+        codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book), tiers, &capacities, fitq_prefill)?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
 }
 
@@ -758,11 +761,19 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-/// Whether a package of these decoder tiers ships a merged-wave program where its layout allows one. No kernel
-/// decodes the half-rate tier through row addresses, in any codebook (`segment_export_options` of
-/// package_exl3_aot.py).
+/// Mirror segment_export_options in package_exl3_aot.py. Half-rate EXL3 and
+/// FITQ tiers with row headers have no row-addressed kernel.
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
-    !tiers.contains(&cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
+    use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, fitq_srow_header_bytes};
+    tiers.iter().all(|&b| b != EXL3_K2P5 && fitq_srow_header_bytes(b) == 0)
+}
+
+#[test]
+fn segment_eligibility_matches_fitq_exporter() {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_SPLIT_TIERS, FITQ_Q3K2P5, FITQ_Q2K3P5};
+    assert!(exl3_tiers_have_segments(&FITQ_SPLIT_TIERS));
+    assert!(!exl3_tiers_have_segments(&[FITQ_FQ2, FITQ_FQ3]));
+    assert!(!exl3_tiers_have_segments(&[FITQ_Q3K2P5, FITQ_Q2K3P5]));
 }
 
 /// [`exl3_segment_width`] of the package `catalog` runs.
