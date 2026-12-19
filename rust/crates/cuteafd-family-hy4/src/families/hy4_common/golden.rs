@@ -5,6 +5,34 @@ pub use crate::shared::golden_scores::{
     build_probe_row, digest_f32, load_published_reference, read_u32_bin, score_window_direct_tail,
 };
 
+/// Check the full target output before discarding rejected speculative rows.
+/// Otherwise truncation and a later zip can hide missing or extra logits.
+pub(crate) fn check_target_logits(logits: &[f32], rows: usize, vocab: usize) -> Result<()> {
+    ensure!(rows > 0 && vocab > 0 && rows.checked_mul(vocab) == Some(logits.len()),
+        "Hy4 golden expected {rows} x {vocab} target logits, got {}", logits.len());
+    ensure!(logits.iter().all(|x| x.is_finite()), "nonfinite Hy4 golden target logits");
+    Ok(())
+}
+
+/// Count FP32 bit differences independently of the numerical diagnostic.
+/// In particular +0 and -0 have zero absolute error but different bits.
+pub(crate) fn target_diff(a: &[f32], b: &[f32]) -> Result<(usize, f32)> {
+    ensure!(!a.is_empty() && a.len() == b.len(), "Hy4 target lengths {} vs {}", a.len(), b.len());
+    let mut mismatches = 0;
+    let mut max_abs = 0.0f32;
+    for (&x, &y) in a.iter().zip(b) {
+        mismatches += usize::from(x.to_bits() != y.to_bits());
+        max_abs = max_abs.max((x - y).abs());
+    }
+    Ok((mismatches, max_abs))
+}
+
+/// Dense and indexed DSA both require the same FP32 bits, including signed zero.
+pub(crate) fn exact_rows(prefix: usize, matching: usize, expected: usize) -> Result<()> {
+    ensure!(expected > 0 && matching == expected,
+        "Hy4 golden prefix={prefix}: bit-exact target rows {matching}/{expected}");
+    Ok(())
+}
 
 /// Admit and bootstrap real Spark workers for a Hy4-family golden. The
 /// caller owns the link and drains it as part of engine termination.
@@ -333,4 +361,31 @@ pub fn verify_concurrent_two_seq_waves<E: TwoSeqWaveEngine>(
         tail_b: tail_b_solo,
         buffer_summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_rows_must_be_complete_and_finite_before_tail_rejection() {
+        let row = [1.0, -0.0];
+        check_target_logits(&row, 1, 2).unwrap();
+        assert!(check_target_logits(&row, 2, 2).is_err());
+        assert!(check_target_logits(&row, 1, 1).is_err());
+        assert!(check_target_logits(&[1.0, f32::NAN], 1, 2).is_err());
+    }
+
+    #[test]
+    fn indexed_dsa_has_the_same_exactness_gate_as_dense() {
+        let row = [1.0, 0.0];
+        let (mismatches, error) = target_diff(&row, &[1.0, -0.0]).unwrap();
+        assert_eq!((mismatches, error), (1, 0.0));
+        assert!(target_diff(&row, &row[..1]).is_err());
+        for prefix in [2047, 2048, 2049] {
+            assert!(exact_rows(prefix, usize::from(mismatches == 0), 1).is_err());
+            assert!(exact_rows(prefix, 0, 0).is_err());
+            exact_rows(prefix, 2, 2).unwrap();
+        }
+    }
 }

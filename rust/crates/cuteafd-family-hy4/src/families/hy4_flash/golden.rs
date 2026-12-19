@@ -5,7 +5,7 @@
 //! `python/reference/families/hy4_flash`, reading FP8 Engram shards only and
 //! verifying unit `N=1` vs chunked byte-exactness and exact prefix restore.
 use crate::families::hy4_common::golden::{
-    digest_f32, load_published_reference, read_u32_bin, score_window_direct_tail,
+    check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
 };
 use super::execution::Hy4Engine;
 use crate::shared::golden_scores::{scored_nll, ReferenceRows};
@@ -775,7 +775,6 @@ fn run_resume_check(
         ensure!((2..=engine.decode_rows).contains(&resume_rows), "forced verify needs 2..={} rows", engine.decode_rows);
     }
     let dump_root = forced_verify.then(|| engine.dump_dir.take()).flatten();
-    let mut verify_exact = true;
     let mut parity_logits = Vec::new();
     let library = engine.library();
     let family = engine.prefix()?;
@@ -886,6 +885,7 @@ fn run_resume_check(
             next.engram_tail = cuteafd_loader_hy4::families::hy4_flash::advance_tail(placement.engram_tail, input, keep);
         }
         *placement = next;
+        check_target_logits(&logits, rows, vocab)?;
         logits.truncate(keep * vocab);
         Ok(logits)
     };
@@ -898,7 +898,7 @@ fn run_resume_check(
             .admit_cold(&family, at, cap, |units| Hy4Placement::new(units, 0, pad_id))?
             .placement;
         let logits_p = run_prefill(engine, &mut p_a, &tokens[..at])?;
-        ensure!(logits_p.len() == vocab, "last-row logits len mismatch");
+        check_target_logits(&logits_p, 1, vocab)?;
         let state_a = engine.dump_state(&p_a)?;
         ensure!(
             cache.capture(&family, SnapshotKind::Prompt, &tokens[..at], &p_a, After::from_logits(&logits_p, true))?,
@@ -922,6 +922,7 @@ fn run_resume_check(
 
         // 3) Byte-exact state comparison across all ranks (DSA KV, DSA index, pending keys/counts, SWA-512 ring, Engram tail).
         let state_b = engine.dump_state(&p_b)?;
+        ensure!(!state_a.is_empty() && state_a.len() == state_b.len(), "incomplete Hy4 Flash rank snapshot");
         let mut total_bytes = 0usize;
         for (rank_idx, (sa, sb)) in state_a.iter().zip(&state_b).enumerate() {
             total_bytes += sa.total_bytes();
@@ -956,8 +957,7 @@ fn run_resume_check(
             let mut exact = 0;
             let mut matching_ids = 0;
             for (j, (a, b)) in serial.iter().zip(batched.chunks_exact(vocab)).enumerate() {
-                let mismatches = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                let max_abs = a.iter().zip(b).map(|(x, y)| (x-y).abs()).fold(0.0f32, f32::max);
+                let (mismatches, max_abs) = target_diff(a, b)?;
                 let ids_equal = greedy(a)? == greedy(b)?;
                 exact += usize::from(mismatches == 0);
                 matching_ids += usize::from(ids_equal);
@@ -965,11 +965,12 @@ fn run_resume_check(
             }
             let left = engine.dump_state(&p_a)?;
             let right = engine.dump_state(&p_b)?;
-            let state_exact = left.iter().zip(&right).all(|(a, b)| a.diff(b).is_empty());
+            let state_exact = !left.is_empty() && left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| a.diff(b).is_empty());
             println!("hy4f-golden forced verify prefix={at} exact={exact}/{resume_rows} argmax={matching_ids}/{resume_rows} state_exact={state_exact}");
-            verify_exact &= exact == resume_rows && state_exact;
             cache.release(&family, &p_a.units)?;
             cache.release(&family, &p_b.units)?;
+            exact_rows(at, exact, resume_rows)?;
+            ensure!(state_exact, "Hy4 Flash forced verify state differed at prefix={at}");
             continue;
         }
 
@@ -1044,37 +1045,20 @@ fn run_resume_check(
             if step == 0 || (dfly2 && step <= 2) {
                 let after_a = engine.dump_state(&p_a)?;
                 let after_b = engine.dump_state(&p_b)?;
+                ensure!(after_a.len() == state_a.len() && after_b.len() == state_a.len(),
+                    "incomplete Hy4 Flash rank snapshot after step {}", step + 1);
                 for (rank_idx, (sa, sb)) in after_a.iter().zip(&after_b).enumerate() {
                     let diffs = sa.diff(sb);
-                    if at + 1 <= 2048 {
-                        ensure!(
-                            diffs.is_empty(),
-                            "hy4f-golden --resume-at {at} rank {rank_idx} POST-STEP-1 STATE MISMATCH: {}",
-                            diffs.join("; ")
-                        );
-                    } else if !diffs.is_empty() {
-                        println!(
-                            "hy4f-golden --resume-at {at} (host={use_host}) rank {rank_idx} post-step-1 state diffs (>2048 DSA): {}",
-                            diffs.join("; ")
-                        );
-                    }
+                    ensure!(diffs.is_empty(),
+                        "hy4f-golden --resume-at {at} rank {rank_idx} post-step-{} state mismatch: {}",
+                        step + 1, diffs.join("; "));
                 }
             }
-            let mut step_max = 0.0f32;
-            let mut step_bits = true;
-            for (&a, &b) in la.iter().zip(&lb) {
-                if a.to_bits() != b.to_bits() {
-                    step_bits = false;
-                }
-                let d = (a - b).abs();
-                if d > step_max {
-                    step_max = d;
-                }
-            }
+            let (mismatches, step_max) = target_diff(&la, &lb)?;
             if step_max > max_abs_diff {
                 max_abs_diff = step_max;
             }
-            if step_bits {
+            if mismatches == 0 {
                 bitwise_eq += 1;
             } else if first_diff_step.is_none() {
                 first_diff_step = Some((step, step_max));
@@ -1090,12 +1074,7 @@ fn run_resume_check(
             "hy4f-golden --resume-at {at} (host={use_host}, mark_promotions={}): state_bytes_diff=0/{total_bytes} cont_rows={resume_rows} max_abs_diff={max_abs_diff:.6e} bitwise_equal={bitwise_eq}/{resume_rows} top1={top1_eq}/{resume_rows} first_diff={first_diff_step:?}",
             st.mark_promotions
         );
-        if at + resume_rows <= 2048 {
-            ensure!(
-                max_abs_diff == 0.0,
-                "hy4f-golden --resume-at {at} (<2048 dense DSA): continuation not bit-exact (max_abs_diff={max_abs_diff:.6e}, first_diff={first_diff_step:?})"
-            );
-        }
+        exact_rows(at, bitwise_eq, resume_rows)?;
         cache.release(&family, &p_a.units)?;
         cache.release(&family, &p_b.units)?;
         let idle = cache.stats();
@@ -1115,7 +1094,6 @@ fn run_resume_check(
         std::fs::create_dir_all(output)?;
         std::fs::write(output.join("logits.bin"), parity_logits)?;
     }
-    ensure!(verify_exact, "Hy4 forced target verify differs from serial greedy decode");
     println!("hy4f-golden --resume-at: PASS");
     Ok(())
 }

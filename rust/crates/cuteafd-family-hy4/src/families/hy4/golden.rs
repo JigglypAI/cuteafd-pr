@@ -6,7 +6,7 @@
 use super::cache::Hy4Placement;
 use super::execution::Hy4Engine;
 use crate::families::hy4_common::golden::{
-    digest_f32, load_published_reference, read_u32_bin, score_window_direct_tail,
+    check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
 };
 use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
@@ -559,6 +559,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 tokens.extend_from_slice(&base);
             }
         }
+        ensure!(args.resume_rows > 0, "--resume-rows must be positive");
         for &point in &args.resume_at {
             ensure!(
                 point > 0 && point + args.resume_rows <= tokens.len(),
@@ -629,6 +630,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 },
             )?;
             p0 = p0_arr.into_iter().next().unwrap();
+            check_target_logits(&logits_p, 1, vocab)?;
             let snap_before = engine.dump_state(&p0)?;
             ensure!(
                 cache.capture(
@@ -652,6 +654,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             ensure!(restored.resume == point, "restored prefix_len {} != {point}", restored.resume);
             let mut p1 = restored.placement;
             let snap_after = engine.dump_state(&p1)?;
+            ensure!(snap_before.len() == engine.gpus() && snap_after.len() == engine.gpus(), "incomplete Hy4 rank snapshot");
             for (r, (a, b)) in snap_before.iter().zip(&snap_after).enumerate() {
                 let diffs = a.diff(b);
                 ensure!(diffs.is_empty(), "Hy4 prefix restore state diff on rank {r} at P={point}: {diffs:?}");
@@ -702,6 +705,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                     next.len = pos + keep;
                 }
                 *placement = next;
+                check_target_logits(&out, rows, vocab)?;
                 out.truncate(keep * vocab);
                 Ok(out)
             };
@@ -737,16 +741,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 let mut exact = 0usize;
                 let mut argmax_eq = 0usize;
                 for (j, (a, b)) in serial.iter().zip(batched.chunks_exact(vocab)).enumerate() {
-                    let mismatches = a
-                        .iter()
-                        .zip(b)
-                        .filter(|(x, y)| x.to_bits() != y.to_bits())
-                        .count();
-                    let max_abs = a
-                        .iter()
-                        .zip(b)
-                        .map(|(x, y)| (x - y).abs())
-                        .fold(0.0f32, f32::max);
+                    let (mismatches, max_abs) = target_diff(a, b)?;
                     let ids_eq = greedy(a)? == greedy(b)?;
                     exact += usize::from(mismatches == 0);
                     argmax_eq += usize::from(ids_eq);
@@ -757,13 +752,14 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 }
                 let left = engine.dump_state(&p0)?;
                 let right = engine.dump_state(&p1)?;
-                let state_exact = left.iter().zip(&right).all(|(a, b)| a.diff(b).is_empty());
+                let state_exact = !left.is_empty() && left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| a.diff(b).is_empty());
                 println!(
                     "hy4-golden forced verify prefix={point}: exact={exact}/{} argmax={argmax_eq}/{} state_exact={state_exact}",
                     args.resume_rows, args.resume_rows
                 );
                 cache.release(&family, &p0.units)?;
                 cache.release(&family, &p1.units)?;
+                exact_rows(point, exact, args.resume_rows)?;
                 ensure!(
                     argmax_eq == args.resume_rows && state_exact,
                     "Hy4 forced verify mismatch at P={point}: argmax={argmax_eq}/{}, state_exact={state_exact}",
@@ -868,26 +864,15 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             }
             cache.release(&family, &p0.units)?;
             cache.release(&family, &p1.units)?;
-            let mut max_diff = 0f32;
-            let mut byte_diffs = 0usize;
-            for (&a, &b) in logits_fresh.iter().zip(&logits_restored) {
-                if a.to_bits() != b.to_bits() {
-                    byte_diffs += 1;
-                }
-                max_diff = max_diff.max((a - b).abs());
-            }
+            let (byte_diffs, max_diff) = target_diff(&logits_fresh, &logits_restored)?;
+            ensure!(byte_diffs == 0,
+                "Hy4 restored target differs at P={point}: {byte_diffs} mismatched logits, max_abs_diff={max_diff:.6e}");
             println!(
                 "hy4-golden --resume-at {point} PASS: state_bytes={} state_diffs=0 resume_rows={} logit_byte_diffs={byte_diffs} max_abs_diff={max_diff:.6e} digest={}",
                 snap_before.iter().map(|s| s.total_bytes()).sum::<usize>(),
                 args.resume_rows,
                 digest_f32(&logits_restored),
             );
-            if point + args.resume_rows <= 2048 {
-                ensure!(
-                    byte_diffs == 0,
-                    "Hy4 restored decode logits differed from fresh at P={point}"
-                );
-            }
         }
         return Ok(());
     }
