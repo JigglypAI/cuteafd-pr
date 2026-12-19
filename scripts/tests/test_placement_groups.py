@@ -66,8 +66,9 @@ def test_dense_union_and_package_owners():
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq")}
-    assert len(assigned) == 29 + len(packages)
+    assert len(assigned) == 30 + len(packages)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
+    assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
     assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
 

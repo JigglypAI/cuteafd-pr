@@ -1297,11 +1297,11 @@ fn installed_checkpoint_family(snapshot: &std::path::Path) -> &'static str {
 }
 
 fn installed_checkpoint_detect(snapshot: &std::path::Path) -> &'static dyn cuteafd_loader_plan::plan::family::Family {
-    use cuteafd_loader_placement::plan::Checkpoint;
+    use cuteafd_loader_placement::plan::{checkpoint, Checkpoint};
 
     // Family detection is configuration-only; never read model payloads here.
     let checkpoint = Checkpoint { view: None, config: serde_json::from_slice(
-        &std::fs::read(snapshot.join("config.json")).unwrap()).unwrap(), snapshot: snapshot.to_owned(),
+        &std::fs::read(snapshot.join(checkpoint::plain_config_name(snapshot))).unwrap()).unwrap(), snapshot: snapshot.to_owned(),
         quantize_config: None, weight_map: Default::default(), tensors: Vec::new(),
         missing_shards: Vec::new(), shard_bytes: 0 };
     cuteafd_loader::plan::family_registry::detect(&checkpoint).expect("installed checkpoint family")

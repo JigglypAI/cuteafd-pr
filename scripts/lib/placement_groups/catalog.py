@@ -21,6 +21,7 @@ FAMILIES = {
     "inkling2": ("inkling2", "inkling2_mini", "inkling_draft"),
     "ernie55f": ("ernie55", "ernie55f"),
     "lfm3": ("lfm3",),
+    "nemochonk": ("nemochonk", "nemochonk_nano"),
 }
 OWNERS = {family: owner for owner, families in FAMILIES.items() for family in families}
 V41 = {"v41-fp8": "V41_FP8_AOT.json", "v41-experts": "V41_EXPERT_AOT.json",
