@@ -25,7 +25,7 @@ struct Quant {
 const QUANTS: [Quant; 14] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
-    Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
+    Quant { codebook: "fitq", bits: 4, tiers: [4, 1046], package: "qwen4moe:exl3-k4q4k6-fitq" },
     Quant { codebook: "mcg", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23" },
     Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
     // Uniform MCG/MUL1 K3 on the K2/K3 package's K3 tier (#796 C4), and uniform K5 on the K4/K5
@@ -59,9 +59,9 @@ fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
     dir
 }
 
-/// The K4 quants' decoder tiers: FITQ t4/t6, MCG/MUL1 K4/K5.
+/// The K4 quants' decoder tiers: FITQ t4/q4k6, MCG/MUL1 K4/K5.
 fn k4_tiers(codebook: &str) -> [usize; 2] {
-    if codebook == "fitq" { [4, 6] } else { [4, 5] }
+    if codebook == "fitq" { [4, 1046] } else { [4, 5] }
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn mc_package_follows_the_routed_width_family() {
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         // Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4).
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
-        (4, Fitq, Some("qwen4moe:exl3-k46-fitq")), (6, Fitq, Some("qwen4moe:exl3-k46-fitq")),
+        (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")),
         (2, Fitq, Some("qwen4moe:exl3-k23-fitq")), (3, Fitq, Some("qwen4moe:exl3-k23-fitq")),
         (FITQ_T2P5, Fitq, None),
         // No shipped package: FITQ K5/plain8 has no routed tier, and 2.5 is FITQ's alone.
@@ -353,15 +353,15 @@ fn mc_package_follows_the_routed_width_family() {
     // Beside t2p5 routed experts, t3 projections decode in the t2p5/t3 package (#631); the
     // split and MCG/MUL1 packages do not move.
     for (bits, codebook, package) in [(3, Fitq, Some("qwen4moe:exl3-k2p53-fitq")),
-        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")), (4, Fitq, Some("qwen4moe:exl3-k46-fitq")),
+        (FITQ_T2P5, Fitq, Some("qwen4moe:exl3-k2p53-fitq")), (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")),
         (2, Mcg, Some("qwen4moe:exl3-k23"))] {
         assert_eq!(mc_package(bits, codebook, true, None).as_deref(), package, "K{bits} {codebook:?} beside t2p5");
     }
-    // FITQ Q storage codes (#796) move K2/K3 FITQ projections onto their Q pair; t4/t6 and the
+    // FITQ Q storage codes (#796) move K2/K3 FITQ projections onto their Q pair; t4/q4k6 and the
     // MCG/MUL1 packages do not move, and t2p5 has no Q package.
     for (q, tag) in [(3, "k23q3"), (2, "k23q2")] {
         for (bits, codebook, package) in [(2, Fitq, Some(format!("qwen4moe:exl3-{tag}-fitq"))),
-            (3, Fitq, Some(format!("qwen4moe:exl3-{tag}-fitq"))), (4, Fitq, Some("qwen4moe:exl3-k46-fitq".into())),
+            (3, Fitq, Some(format!("qwen4moe:exl3-{tag}-fitq"))), (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq".into())),
             (3, Mul1, Some("qwen4moe:exl3-k23-mul1".into())), (FITQ_T2P5, Fitq, None)] {
             assert_eq!(mc_package(bits, codebook, false, Some(q)), package, "K{bits} {codebook:?} Q{q}");
         }
@@ -405,7 +405,7 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
 /// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
-/// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
+/// sizes the FITQ A8 prefill exports (t4/q4k6, and SyAv t2/t3 since #629); MCG and MUL1 price
 /// the A16 workspace whatever it says.
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
@@ -669,7 +669,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
 }
 
 /// EXL3_PREFILL follows the installed package's A8 prefill programs, not a width list
-/// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
+/// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/q4k6 and SyAv t2/t3)
 /// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
 #[test]
@@ -678,7 +678,7 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
     use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
-    // (t4/t6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
+    // (t4/q4k6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
     let other = tempfile::tempdir()?;
     let (other_manifest, _) = build_union_program_kit(other.path(), false)?;
     testing::install_qwen4_moe_exl3_rtx_package(&other_manifest, "fitq", [2, 5]);
@@ -1173,7 +1173,7 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
 fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::{tests::{build_union_program_kit_with, build_union_program_kit_without}, Model};
     use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
-    for (bits, tiers) in [(4, [4, 6]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
+    for (bits, tiers) in [(4, [4, 1046]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
         let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
         for view in [CoreView::K8Compact, CoreView::K6Compact] {
             let mut programs = Vec::new();
@@ -1261,7 +1261,7 @@ fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() ->
         for omitted in [None, Some(name.as_str())] {
             let kit = tempfile::tempdir()?;
             let (installed, _) = build_union_program_kit_without(kit.path(), false, None, omitted)?;
-            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 6]);
+            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 1046]);
             let asked = cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed));
             assert_eq!(asked.is_err(), wide && omitted.is_some(), "{codebook}: {asked:?}");
             // Only the RTX package is installed: the Spark layout is absent, never found.

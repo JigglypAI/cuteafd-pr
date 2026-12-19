@@ -656,7 +656,8 @@ impl V41Exl3Manifest {
                                 cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
                                     | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                             ))
-                        || (cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits)
+                        || ((cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits)
+                            || p.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)
                             && p.codebook.is_fitq()),
                     "EXL3 projection tier outside K2..K6, MUL1 K2.5, FITQ t2p5 and the FITQ Q codes"
                 );
@@ -1491,18 +1492,18 @@ pub(super) mod tests {
     #[test]
     fn fitq_residency_places_row_scales_beside_each_tier_slot() -> Result<()> {
         let (hidden, intermediate, experts) = (4096, 2048, 8);
-        // [4, 6] puts one expert's gate, up and down in different tiers; [4] is uniform K4 with an empty t6.
-        for (tiers, bytes) in [&[4, 6][..], &[4], &[6]].into_iter().flat_map(|t| [(t, 2), (t, 4)]) {
+        // [4, 1046] puts one expert's gate, up and down in different tiers; [4] is uniform K4 with an empty q4k6.
+        for (tiers, bytes) in [&[4, 1046][..], &[4], &[1046]].into_iter().flat_map(|t| [(t, 2), (t, 4)]) {
             let mut manifest = fitq_fixture(tiers, hidden, intermediate, experts);
             if bytes == 4 {
                 manifest.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
                 for p in manifest.projections.values_mut() { p.codebook = manifest.codebook; }
             }
-            assert_eq!(manifest.decoder_tiers(), &[4, 6]);
+            assert_eq!(manifest.decoder_tiers(), &[4, 1046]);
             let mut mcg = fitq_fixture(tiers, hidden, intermediate, experts);
             mcg.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             for projection in mcg.projections.values_mut() { projection.codebook = cuteafd_loader_io::Exl3Codebook::Mcg; }
-            mcg.decoder_tiers = vec![4, 6];
+            mcg.decoder_tiers = vec![4, 1046];
             for world in [1, 2] {
                 for rank in 0..world {
                     let layer = V41Exl3Layer::Backbone(0);

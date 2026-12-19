@@ -476,7 +476,7 @@ mod tests {
             ("glmf:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("glmf:nvfp4", 2048, &[2, 3, 4, 5, 6]),
             ("glmf:exl3-k34", 2048, &[2, 3, 4, 5, 6, 7, 8]),
-            ("glmf:exl3-k46-fitq", 2048, &[2, 4, 8]),
+            ("glmf:exl3-k4q4k6-fitq", 2048, &[2, 4, 8]),
             ("mimo:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("mimof:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8]),
             ("mimop:fp8", 2048, &[2, 6, 7, 8]),
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn glm_flash_fitq_spark_recipe_takes_even_worlds_only() {
         use cuteafd_loader_placement::formats::fp8_experts::Slicing;
-        let package = "glmf:exl3-k46-fitq";
+        let package = "glmf:exl3-k4q4k6-fitq";
         assert_eq!(spark_worlds(package, 2048), vec![2, 4, 8]);
         for world in [2, 4, 8] {
             let fitq = spark_recipe(package, 2048, world).unwrap();
@@ -539,7 +539,7 @@ mod tests {
             assert!(matches!(spark_recipe(package, 2048, world), Err(SparkRecipeRefusal::UnevenFitq { .. })), "TP{world}");
         }
         // FITQ packages exist for GLM Flash K4/K6 only.
-        for wrong in ["glm:exl3-k46-fitq", "glmf:exl3-k34-fitq", "glmf:exl3-k4-fitq", "dsv4p:exl3-k46-fitq"] {
+        for wrong in ["glm:exl3-k4q4k6-fitq", "glmf:exl3-k34-fitq", "glmf:exl3-k4-fitq", "dsv4p:exl3-k4q4k6-fitq"] {
             assert!(matches!(spark_recipe(wrong, 2048, 4), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
     }
@@ -553,7 +553,7 @@ mod tests {
         for package in [
             "qwen4moe:exl3-k45",
             "qwen4moe:exl3-k45-mul1",
-            "qwen4moe:exl3-k46-fitq",
+            "qwen4moe:exl3-k4q4k6-fitq",
             "qwen4moe:exl3-k23-fitq",
             "qwen4moe:exl3-k23q3-fitq",
             "qwen4moe:exl3-k23q2-fitq",

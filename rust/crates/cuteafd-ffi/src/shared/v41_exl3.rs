@@ -29,7 +29,10 @@ pub struct V41Exl3Info {
 /// Tier pairs whose widths include non-integer code keys, in the exporter's tier order:
 /// half-rate K=2.5/K=3 (`[25, 3]`, shared by FITQ `t2p5/t3` and ExLlamaV3 MUL1 `K=2.5/K=3`),
 /// and FITQ Q3/Q2 codes at K2/K3 (`FITQ_Q_BITS` in `export_b12x_exl3_aot.py`).
-const CODE_KEY_TIERS: [[u32; 2]; 3] = [[25, 3], [1032, 1033], [1022, 1023]];
+const CODE_KEY_TIERS: [[u32; 2]; 10] = [
+    [25, 3], [1032, 1033], [1022, 1023],
+    [10325, 10235], [10235, 4], [10235, 10345], [4, 10345], [4, 1035], [10345, 1035], [4, 1046],
+];
 
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128
 /// rotation blocks of the intermediate split over the published rank counts,
@@ -553,10 +556,10 @@ mod info_tests {
     fn native_info_accepts_exactly_the_fitq_code_key_tiers() {
         let read = |pair: [u32; 2]| V41Exl3Info::from_words_for_geometry(
             [2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, pair[0], pair[1], 0, 0, 2], cuteafd_core::ExpertGeometry::QWEN4_MOE);
-        for pair in [[25, 3], [1032, 1033], [1022, 1023], [2, 3], [4, 6]] {
+        for pair in CODE_KEY_TIERS.into_iter().chain([[2, 3], [4, 6]]) {
             assert_eq!(read(pair).unwrap().bits, [pair[0], pair[1], 0, 0]);
         }
-        for pair in [[3, 25], [25, 2], [25, 25], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
+        for pair in [[10235, 10325], [1046, 4], [3, 25], [25, 2], [25, 25], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
             [1012, 1013], [1034, 1035], [1, 2], [6, 7], [0, 0]] {
             assert!(read(pair).unwrap_err().to_string().contains("tier bits"), "{pair:?}");
         }
@@ -570,6 +573,12 @@ mod info_tests {
         let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
         let expected: std::collections::BTreeSet<_> = CODE_KEY_TIERS.into_iter().collect();
         assert_eq!(expected.len(), CODE_KEY_TIERS.len());
+        let tiers = std::process::Command::new("python3")
+            .current_dir(aot.join("../lib"))
+            .args(["-B", "-c", "import json, _fitq_aot as t; print(json.dumps(list(t.FITQ_NATIVE_TAGS) + list(t.FITQ_Q_BITS)))"])
+            .output().unwrap();
+        assert!(tiers.status.success(), "{}", String::from_utf8_lossy(&tiers.stderr));
+        let common: Vec<[u32; 2]> = serde_json::from_slice(&tiers.stdout).unwrap();
         for file in ["export_b12x_exl3_aot.py", "package_exl3_aot.py"] {
             let source = std::fs::read_to_string(aot.join(file)).unwrap();
             let constants: Vec<(&str, &str)> = source.lines().filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
@@ -577,7 +586,8 @@ mod info_tests {
             let number = |text: &str| text.parse::<u32>().ok().or_else(|| constants.iter()
                 .find(|(name, _)| *name == text).and_then(|(_, value)| value.parse().ok()))
                 .unwrap_or_else(|| panic!("{file}: cannot read the tier {text:?}"));
-            let mut keyed = std::collections::BTreeSet::new();
+            assert!(source.contains("from _fitq_aot import"));
+            let mut keyed = common.iter().copied().collect::<std::collections::BTreeSet<_>>();
             for (name, value) in constants.iter().filter(|(name, _)| name.ends_with("_BITS")) {
                 let pairs: Vec<Vec<u32>> = value.split('[').skip(1)
                     .map(|rest| rest.split(']').next().unwrap().split(',').map(|text| number(text.trim())).collect()).collect();
@@ -591,7 +601,7 @@ mod info_tests {
         }
         let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
         let compact: String = exporter.split_whitespace().collect();
-        assert_eq!(compact.matches("(not(t2p5orfitq_qormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
+        assert_eq!(compact.matches("(not(t2p5orfitq_qorfitq_k4ormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
             "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
     }
 

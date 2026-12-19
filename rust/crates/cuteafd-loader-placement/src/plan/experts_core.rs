@@ -330,10 +330,10 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
-    // MC-FITQ routed experts ship t4/t6 per geometry (exl3-glmf-k46-fitq, exl3-qwen4moe-k46-fitq)
+    // MC-FITQ routed experts ship t4/t6 per geometry (exl3-glmf-k4q4k6-fitq, exl3-qwen4moe-k4q4k6-fitq)
     // and, on Qwen4 MoE, SyAv t2/t3 (exl3-qwen4moe-k23-fitq, #726) and the Q pairs (-k23q3-fitq,
     // -k23q2-fitq, #830).
-    let fitq = (format == "exl3-k46-fitq" && matches!(family, "glmf" | "qwen4moe"))
+    let fitq = (format == "exl3-k4q4k6-fitq" && matches!(family, "glmf" | "qwen4moe"))
         || (family == "qwen4moe" && matches!(format, "exl3-k23-fitq" | "exl3-k23q3-fitq" | "exl3-k23q2-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887).

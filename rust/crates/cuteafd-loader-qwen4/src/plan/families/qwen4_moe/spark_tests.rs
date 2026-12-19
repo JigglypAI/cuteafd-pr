@@ -15,9 +15,9 @@ use cuteafd_core::memory_layout::{
 
 const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
 
-/// The K4 quants' decoder tiers: FITQ t4/t6, MCG/MUL1 K4/K5.
+/// The K4 quants' decoder tiers: FITQ t4/q4k6, MCG/MUL1 K4/K5.
 fn k4_tiers(codebook: &str) -> [usize; 2] {
-    if codebook == "fitq" { [4, 6] } else { [4, 5] }
+    if codebook == "fitq" { [4, 1046] } else { [4, 5] }
 }
 
 fn options(rtx: usize, sparks: usize, onboard: Option<usize>, manifest: &std::path::Path) -> PlanOptions {
@@ -455,7 +455,7 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
     for (codebook, bits, tiers, package) in [
         ("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
         ("mul1", 4, [4, 5], "qwen4moe:exl3-k45-mul1"),
-        ("fitq", 4, [4, 6], "qwen4moe:exl3-k46-fitq"),
+        ("fitq", 4, [4, 1046], "qwen4moe:exl3-k4q4k6-fitq"),
         ("mcg", 2, [2, 3], "qwen4moe:exl3-k23"),
         ("mul1", 2, [2, 3], "qwen4moe:exl3-k23-mul1"),
         ("fitq", 2, [2, 3], "qwen4moe:exl3-k23-fitq"),

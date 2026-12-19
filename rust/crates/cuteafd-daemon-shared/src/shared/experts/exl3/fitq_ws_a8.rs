@@ -6,7 +6,7 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
+use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
     FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -163,6 +163,7 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
         2 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3C99_E99B)),
         3 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3CAB_35F1)),
         4 => 57.0 * f64::from(f32::from_bits(0x3D76_2ACF)),
+        FITQ_Q4K6 => 120.0 * f64::from(f32::from_bits(0x3d11_6618)),
         6 => 225.0 * f64::from(f32::from_bits(0x3C96_A4F8)),
         _ => bail!("FITQ WS A8 has no certified code bound for tier bits {bits}"),
     })
@@ -174,7 +175,7 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
 /// checkpoint still ships its family's pair (the other tier empty), so a duplicate or
 /// single tier is a malformed export.
 pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
-    if matches!(bits, [FITQ_Q3K2P5, FITQ_Q2K3P5] | [FITQ_Q2K3P5, 4 | FITQ_Q3K4P5]
+    if matches!(bits, [4, FITQ_Q4K6] | [FITQ_Q3K2P5, FITQ_Q2K3P5] | [FITQ_Q2K3P5, 4 | FITQ_Q3K4P5]
         | [4, FITQ_Q3K4P5 | FITQ_Q3K5] | [FITQ_Q3K4P5, FITQ_Q3K5]) {
         return Ok(());
     }

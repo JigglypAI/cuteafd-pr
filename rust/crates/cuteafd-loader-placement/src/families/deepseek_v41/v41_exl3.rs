@@ -347,7 +347,7 @@ pub fn decoder_family(
     if fitq_projections(projections) {
         ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
         let widths = format!("K{{{}}}", bits.iter().map(|&b| tier_tag(&[b])).collect::<Vec<_>>().join(", "));
-        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SPLIT_TIERS, FITQ_Q3_TIERS, FITQ_Q2_TIERS]
+        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SPLIT_TIERS, [4, 6], FITQ_Q3_TIERS, FITQ_Q2_TIERS]
             .into_iter().find(|tiers| bits.iter().all(|b| tiers.contains(b))) {
             return Ok(tiers.to_vec());
         }
@@ -842,7 +842,8 @@ fn build_deepseek_v4_manifest(
                                     cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
                                         | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                                 ))
-                            || (cuteafd_loader_io::formats::exl3_storage::fitq_q(module.bits)
+                            || ((cuteafd_loader_io::formats::exl3_storage::fitq_q(module.bits)
+                                || module.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)
                                 && module.codebook.is_fitq()),
                         "projection {name} is K{}; the expert kernels run K2..K6 (and MUL1 K2.5, FITQ t2p5 and Q codes)",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(module.bits)
@@ -1439,12 +1440,12 @@ mod tests {
     fn fitq_routed_experts_resolve_k46_and_validate_row_scales() {
         let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
             "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
-        for (bits, preferred) in [(4, &[3, 4][..]), (6, &[3, 4]), (4, &[4, 5]), (6, &[5, 6]), (4, &[])] {
+        for (bits, preferred) in [(4, &[3, 4][..]), (4, &[4, 5]), (4, &[])] {
             let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
             let parsed = read_publication(&config, &[], shape, &fitq_headers(&mcg), preferred).unwrap();
             assert_eq!(parsed.codebook(), cuteafd_loader_io::Exl3Codebook::Fitq);
-            assert_eq!(parsed.decoder_tiers(), &[4, 6], "K{bits} preferring {preferred:?}");
-            assert_eq!(parsed.package_name("glmf"), "exl3-glmf-k46-fitq");
+            assert_eq!(parsed.decoder_tiers(), &[4, 1046], "K{bits} preferring {preferred:?}");
+            assert_eq!(parsed.package_name("glmf"), "exl3-glmf-k4q4k6-fitq");
         }
         let (_, _, shape, mcg) = deepseek_v4_publication_with(|name| if name.contains("down") { 6 } else { 4 }, &[]);
         let headers = fitq_headers(&mcg);

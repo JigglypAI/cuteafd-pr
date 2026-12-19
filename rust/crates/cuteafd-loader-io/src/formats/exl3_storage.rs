@@ -161,9 +161,9 @@ impl Exl3Codebook {
     }
 }
 
-/// The routed-expert decoder tiers of FITQ's split trellis family (t4, t6): one package
+/// The routed-expert decoder tiers of FITQ's K4 package (t4, q4k6): one package
 /// decodes both widths.
-pub const FITQ_SPLIT_TIERS: [usize; 2] = [4, 6];
+pub const FITQ_SPLIT_TIERS: [usize; 2] = [4, FITQ_Q4K6];
 /// The routed-expert decoder tiers of FITQ's monolithic SyAv family (t2, t3; #619): one
 /// package decodes both widths. A checkpoint's routed widths all fall in one family.
 pub const FITQ_SYAV_TIERS: [usize; 2] = [2, 3];
@@ -373,7 +373,7 @@ pub fn tier_tag(tiers: &[usize]) -> String {
 pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "fitq", "fitq_srow", "su", "sv"];
 
 /// Pass a classified routed codebook through unless it is FITQ: only GLM 5.3
-/// Flash has FITQ routed-expert programs (the `exl3-glmf-k46-fitq` package).
+/// Flash has FITQ routed-expert programs (the `exl3-glmf-k4q4k6-fitq` package).
 pub fn refuse_routed_fitq(family: &str, codebook: Option<Exl3Codebook>) -> anyhow::Result<Option<Exl3Codebook>> {
     anyhow::ensure!(!codebook.is_some_and(Exl3Codebook::is_fitq),
         "unsupported {family} routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)");
@@ -1409,8 +1409,8 @@ mod tests {
         }
         assert_eq!(Exl3Codebook::Fitq.native_name(5), "fitq");
         assert_eq!(Exl3Codebook::Fitq.package_name("glm", &[3, 4]), "exl3-glm-k34-fitq");
-        let detail = Exl3Codebook::Fitq.missing_package_detail("glmf", &[4, 6], "rtx-tp2", &[]);
-        assert!(detail.ends_with("export and install exl3-glmf-k46-fitq with --codebook fitq)"), "{detail}");
+        let detail = Exl3Codebook::Fitq.missing_package_detail("glmf", &FITQ_SPLIT_TIERS, "rtx-tp2", &[]);
+        assert!(detail.ends_with("export and install exl3-glmf-k4q4k6-fitq with --codebook fitq)"), "{detail}");
         assert!(!detail.contains("decode"), "{detail}");
         assert!(Exl3Codebook::Fitq.check_aot_manifest(&serde_json::json!({"codebook": "mul1"})).is_err());
         assert!(Exl3Codebook::Mul1.check_aot_manifest(&serde_json::json!({"codebook": "fitq"})).is_err());

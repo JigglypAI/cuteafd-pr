@@ -624,7 +624,7 @@ impl FamilyModel for GlmFlashModel {
             });
         }
         if let Some((_, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
-            let package = "glmf:exl3-k46-fitq".to_string();
+            let package = "glmf:exl3-k4q4k6-fitq".to_string();
             return Some(ExpertContract {
                 spark_worlds: spark_worlds(&package, moe.intermediate),
                 package,

@@ -494,14 +494,14 @@ fn mc_routed(operand: &QuantOperand, fitq_t2p5: bool, fitq_q: Option<usize>, wha
     require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook, fitq_t2p5, fitq_q).is_some()),
         || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2/K3 MCG or MUL1 \
-         (qwen4moe:exl3-k23[-mul1]), FITQ t4/t6 (qwen4moe:exl3-k46-fitq), FITQ SyAv t2/t3 \
+         (qwen4moe:exl3-k23[-mul1]), FITQ t4/q4k6 (qwen4moe:exl3-k4q4k6-fitq), FITQ SyAv t2/t3 \
          (qwen4moe:exl3-k23-fitq), FITQ SyAv t2p5/t3 (qwen4moe:exl3-k2p53-fitq) or FITQ Q3 / Q2 \
          (qwen4moe:exl3-k23q3-fitq, qwen4moe:exl3-k23q2-fitq); found {}", describe(operand)))
 }
 
 /// The `qwen4moe` routed package decoding an MC expert projection of `bits` in `codebook`,
 /// at the decoder tiers the expert catalog resolves from the target layers: K4/K5 MCG or
-/// MUL1 (k45), K2/K3 MCG or MUL1 (k23), FITQ t4/t6 (k46), FITQ SyAv t2/t3 (k23, #619),
+/// MUL1 (k45), K2/K3 MCG or MUL1 (k23), FITQ t4/q4k6 (k46), FITQ SyAv t2/t3 (k23, #619),
 /// FITQ SyAv t2p5/t3 (k2p53, #631; t3 joins it when the checkpoint's routed experts include
 /// t2p5, `fitq_t2p5`) and the FITQ Q pairs (k23q3 / k23q2, #796: the operand's K2 / K3 width
 /// with the Q value function its storage codes name, `fitq_q`). Other widths have no package.
@@ -511,7 +511,7 @@ fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook, fitq_t2p5:
     let tiers = match (bits, codebook, fitq_q) {
         (4 | 5, codebook, _) if codebook != Fitq => "k45",
         (2 | 3, codebook, _) if codebook != Fitq => "k23",
-        (4 | 6, Fitq, _) => "k46",
+        (4 | 6, Fitq, _) => "k4q4k6",
         (2 | 3, Fitq, Some(3)) => "k23q3",
         (2 | 3, Fitq, Some(2)) => "k23q2",
         (FITQ_T2P5, Fitq, None) if fitq_t2p5 => "k2p53",

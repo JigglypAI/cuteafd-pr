@@ -1530,7 +1530,7 @@ mod tests {
         // FITQ K4/K6 TP1+TP2 routed package with capacity-dependent scratch so `2752` vs `4096` differs visibly.
         for tp in [1usize, 2] {
             for capacity in cuteafd_loader_placement::placement::inventory::exl3_capacities(4096) {
-                let dir = share.join(format!("exl3/exl3-glmf-k46-fitq/rtx-tp{tp}/m{capacity}"));
+                let dir = share.join(format!("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp{tp}/m{capacity}"));
                 std::fs::create_dir_all(&dir)?;
                 std::fs::write(dir.join("v41_exl3.json"), json!({
                     "codebook": "fitq", "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
@@ -1727,7 +1727,7 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let (manifest_path, draft) = write_fitq_package(root.path(), 8, None)?;
-        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k46-fitq");
+        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k4q4k6-fitq");
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         let base_layout = LayoutOptions {

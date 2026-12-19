@@ -3189,7 +3189,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     assert!(missing_msg.contains("refusing fallback to MCG"), "{missing_msg}");
     assert!(missing_msg.contains("--codebook mul1"), "{missing_msg}");
 
-    // FITQ routed experts run on their own K4/K6 package (exl3-glmf-k46-fitq): a uniform
+    // FITQ routed experts run on their own K4/K6 package (exl3-glmf-k4q4k6-fitq): a uniform
     // K4 checkpoint resolves the (4,6) decoder tiers, never MCG/MUL1's K3/K4 programs.
     // Sparks host them at the even worlds (no compact FITQ storage), as the card layouts do.
     let mut fitq = config.clone();
@@ -3198,7 +3198,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     let fitq_report = plan(fitq_dir.path(), &quant_options(4)).unwrap();
     assert_eq!(component(&fitq_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&fitq_report));
     let contract = fitq_report.experts.as_ref().unwrap();
-    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k46-fitq", &[2, 4, 8][..]));
+    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k4q4k6-fitq", &[2, 4, 8][..]));
     assert!(fitq_report.executable(), "{}", render(&fitq_report));
     for sparks in [2, 4] {
         let report = plan(fitq_dir.path(), &quant_options(sparks)).unwrap();
@@ -3206,10 +3206,10 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     }
     let fitq_catalog = crate::read_expert_catalog(fitq_dir.path()).unwrap();
     let fitq_manifest = fitq_catalog.exl3().unwrap();
-    assert_eq!((fitq_manifest.codebook(), fitq_manifest.decoder_tiers()), (cuteafd_loader_io::Exl3Codebook::Fitq, &[4, 6][..]));
+    assert_eq!((fitq_manifest.codebook(), fitq_manifest.decoder_tiers()), (cuteafd_loader_io::Exl3Codebook::Fitq, &[4, 1046][..]));
     let detail = format!("{:#}", cuteafd_loader_glm5_flash::placement::families::glm5_flash::expert_workspace(
         &fitq_catalog, Some(&share.join("PROGRAMS.json")), 1, 1).unwrap_err());
-    assert!(detail.contains("export and install exl3-glmf-k46-fitq with --codebook fitq"), "{detail}");
+    assert!(detail.contains("export and install exl3-glmf-k4q4k6-fitq with --codebook fitq"), "{detail}");
     // K6 tiers are admitted too; widths without a FITQ expert tier are not.
     let k6: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
         Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 96]),
@@ -3217,7 +3217,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     }).collect();
     let k6_report = plan(snapshot(fitq.clone(), &fitq_routed(&k6)).path(), &quant_options(4)).unwrap();
     assert_eq!(component(&k6_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&k6_report));
-    assert_eq!(k6_report.experts.as_ref().unwrap().package, "glmf:exl3-k46-fitq");
+    assert_eq!(k6_report.experts.as_ref().unwrap().package, "glmf:exl3-k4q4k6-fitq");
     let k8: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
         Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 128]),
         _ => (name.clone(), *dtype, shape.clone()),
