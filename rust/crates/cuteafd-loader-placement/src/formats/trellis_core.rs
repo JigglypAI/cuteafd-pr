@@ -1,5 +1,5 @@
 //! Header-native dense trellis inventory and exact TP payload/vector layouts.
-use cuteafd_loader_io::formats::exl3_storage::{adopt_declared_codes, bits_tag, core_width, exl3_module, trellis_bytes, Exl3StorageMap};
+use cuteafd_loader_io::formats::exl3_storage::{adopt_declared_codes, bits_tag, core_width, dense_program_width, exl3_module, fitq_dense_code, tile_bytes, trellis_bytes, Exl3StorageMap};
 use crate::plan::{checkpoint::Checkpoint, format};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ pub enum CoreSplit { Output, Input, Whole }
 pub struct CoreProjection {
     pub stem: String,
     /// The trellis width key: K, or a code's id where two codes share K (FITQ q4k6: 1046).
-    /// Sizes and program lookups take [`Self::width`].
+    /// Program lookups use [`Self::width`], sizes use the tile extent.
     pub bits: usize,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
     /// Logical checkpoint shape [N,K], before any explicit output padding.
@@ -26,7 +26,7 @@ pub struct CoreProjection {
 }
 
 impl CoreProjection {
-    /// Bits per weight (3, 4, 5, 6 or 8), as the views and program manifests state it.
+    /// Dense selector as stated by the native program manifest.
     pub fn width(&self) -> usize { core_width(self.bits) }
 
     /// Payload and vectors only; the four-byte codebook marker stays on host.
@@ -76,14 +76,14 @@ pub struct CoreWeightLayout {
     pub rotation: usize,
 }
 impl CoreWeightLayout {
-    /// Bits per weight (3, 4, 5, 6 or 8): [`CoreProjection::width`].
+    /// Dense program selector: [`CoreProjection::width`].
     pub fn width(&self) -> usize { core_width(self.bits) }
 
     /// Bytes of the `trellis` owner: the native tiles, then a FITQ shard's
     /// native row scales for its outputs.
     pub fn payload_bytes(&self) -> Result<usize> {
         let [n, k] = self.shape;
-        n.checked_mul(k).and_then(|v| v.checked_mul(self.width())).map(|v| v / 8)
+        (n / 16).checked_mul(k / 16).and_then(|v| v.checked_mul(tile_bytes(self.bits)))
             .and_then(|tiles| tiles.checked_add(self.codebook.row_scale_bytes(n)))
             .context("dense trellis payload extent overflow")
     }
@@ -131,14 +131,13 @@ impl CoreWeightLayout {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>(n,k/ranks),
         };
         ensure!(
-            matches!(projection.width(), 3 | 4 | 5 | 6 | 8)
-                && cuteafd_loader_io::formats::exl3_storage::trellis_width(projection.bits) % 16 == 0
+            (if projection.codebook.is_fitq() { fitq_dense_code(projection.bits) } else { matches!(projection.bits, 3 | 4 | 5 | 6 | 8) })
                 && n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0,
-            "dense trellis K3/K4/K5/K6/K8 local H128 geometry"
+            "supported dense trellis with local H128 geometry"
         );
         ensure!(projection.rotation == 128 || k == projection.shape[1],
             "{}: an input split would cut its {}-wide rotation blocks", projection.stem, projection.rotation);
-        let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.width())).map(|v|v/8)
+        let payload=(n / 16).checked_mul(k / 16).and_then(|v| v.checked_mul(tile_bytes(projection.bits)))
             .and_then(|tiles|tiles.checked_add(projection.codebook.row_scale_bytes(n)))
             .context("dense trellis payload extent overflow")?;
         let vectors=n.checked_add(k).and_then(|v|v.checked_mul(2))
@@ -409,8 +408,8 @@ impl CoreContract {
 
 /// Dense core rates are independent of the routed-expert kernel inventory.
 pub fn validate_core_width(stem: &str, bits: usize) -> Result<()> {
-    ensure!(matches!(bits, 3 | 4 | 5 | 6 | 8),
-        "{stem}: unsupported dense core width K{bits}; add dense_trellis_k6 trellis_linear K{bits} program in python/tools/aot/export_b12x_dense_trellis_k6_aot.py (supported: K3/K4/K5/K6/K8)");
+    ensure!(dense_program_width(bits),
+        "{stem}: unsupported dense core width K{bits}; add dense_trellis_k6 trellis_linear K{bits} program in python/tools/aot/export_b12x_dense_trellis_k6_aot.py");
     Ok(())
 }
 
@@ -468,8 +467,8 @@ pub fn read_projections(
         if let Some(metadata) = &checkpoint.quantize_config { adopt_declared_codes(&mut module, metadata)?; }
         let module = module.remove(&stem).expect("the one module");
         ensure!(
-            cuteafd_loader_io::formats::exl3_storage::trellis_width(module.bits) % 16 == 0,
-            "{stem}: unsupported fractional dense core width K{}",
+            !module.codebook.is_fitq() || fitq_dense_code(module.bits),
+            "{stem}: unsupported dense core width K{}",
             bits_tag(module.bits)
         );
         if module.codebook.is_fitq() {
@@ -629,6 +628,29 @@ mod tests {
         assert_eq!(layout.shape, [640, 6144]);
         assert_eq!(layout.bytes as u64, p.resident_bytes(1)?);
         assert_eq!(layout.bytes, 640 * 6144 * 6 / 8 + (640 + 6144) * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq_dense_layout_charges_the_exact_tile_and_native_row_extent() -> Result<()> {
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
+        for (bits, words, selector) in [(4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
+                                        (10355, 88, 10355), (1046, 96, 6), (8, 128, 8)] {
+            for (codebook, row_bytes) in [(Fitq, 2), (FitqF32, 4)] {
+                let mut p = projection(256, 256, CoreSplit::Whole);
+                p.bits = bits;
+                p.codebook = codebook;
+                for side in [TrellisSide::Output, TrellisSide::Input] {
+                    let layout = CoreWeightLayout::new(&p, side, 1, 2)?;
+                    let n = layout.shape[0];
+                    let payload = 128 * 256 / 256 * 2 * words + n * row_bytes;
+                    assert_eq!(layout.width(), selector);
+                    assert_eq!(layout.payload_bytes()?, payload);
+                    assert_eq!(layout.bytes, payload + 2 * (128 + 256));
+                    layout.arena_tensors("fitq")?;
+                }
+            }
+        }
         Ok(())
     }
 

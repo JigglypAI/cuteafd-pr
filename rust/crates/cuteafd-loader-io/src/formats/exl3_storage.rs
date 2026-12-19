@@ -234,12 +234,24 @@ pub const fn trellis_bytes(k: usize, n: usize, bits: usize) -> usize {
     (k / 16) * (n / 16) * tile_bytes(bits)
 }
 
-/// The integer bits per weight of a dense core's width key (3, 4, 5, 6 or 8): what `core_bits`,
-/// the core views and the dense program manifests state, beside the code's name. Returns 0 for
-/// fractional widths (`EXL3_K2P5`) so callers never silently truncate 2.5 to 2.
+/// Dense AOT program selector. Fractional Q3 streams (including q3k5)
+/// use their marker id. K4, q4k6, plain8 and integer EXL3 use their rate.
+/// Compute storage from tile_bytes, never from this selector.
 pub const fn core_width(bits: usize) -> usize {
-    let width = trellis_width(bits);
-    if width % 16 == 0 { width / 16 } else { 0 }
+    match bits {
+        FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 => bits,
+        FITQ_Q4K6 => 6,
+        EXL3_K2P5 | FITQ_Q3K2P5 | FITQ_Q2K3P5 => 0,
+        _ => bits,
+    }
+}
+
+pub const fn fitq_dense_code(bits: usize) -> bool {
+    matches!(bits, 4 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 | FITQ_Q4K6 | 8)
+}
+
+pub const fn dense_program_width(bits: usize) -> bool {
+    matches!(bits, 3 | 4 | 5 | 6 | 8 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
 }
 
 /// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):
@@ -484,7 +496,7 @@ pub fn exl3_module<'a>(
         return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (unsupported FITQ rate)")));
     }
     // Keep routed-only codes out of the dense core loader.
-    if fitq && (bits == FITQ_Q3K2P5 || stream.is_some_and(|k| k == FITQ_Q2K3P5)) && !super::exl3_contract::routed(stem) {
+    if fitq && !fitq_dense_code(bits) && !super::exl3_contract::routed(stem) {
         return Err(unsupported("fitq", &format!(
             "EXL3 FITQ codebook at K{label} outside routed experts (unsupported dense FITQ code)")));
     }
