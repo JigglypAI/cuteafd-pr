@@ -622,13 +622,16 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
         .or_else(|| config.get("n_layers").and_then(Value::as_u64))
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
-    let source = check_storage_maps_view(view, &config, &mut derived, target_layers, &headers, routed_only)?;
-    let compact = &config["quantization_config"];
+    let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
+    let family = crate::plan::checkpoint::header_policy::detect_family_id(&config);
+    let glm_flash = family == Some("glm5_flash") || config["model_type"] == "glm5_next";
+    let glm_fitq = glm_flash && (compact["codebook"] == "fitq"
+        || derived.iter().any(|(name, m)| is_routed_module(name) && m.codebook.is_fitq()));
+    let source = check_storage_maps_view(view, compact, &mut derived, target_layers, &headers, routed_only, glm_fitq)?;
     cuteafd_loader_io::formats::exl3_contract::check_native_quantization_config(compact)?;
     if let Some(checker) = native_header_checker {
         checker(snapshot, &config, &derived, &headers)?;
     }
-    let family = crate::plan::checkpoint::header_policy::detect_family_id(&config);
     let ernie = family == Some("ernie55_flash");
     let nemochonk = family == Some("nemochonk");
     let deepseek_v41 = family == Some("deepseek_v41")
@@ -638,8 +641,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     // DeepSeek-V4.1 decouples backbone decoder tiers from draft (dSpark) tiers
     // so multi-tier backbones (e.g. [25, 3]) and distinct draft tiers (e.g. [3, 4])
     // each select their own 2-tier package family.
-    let scope = if config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe")
-        || (family == Some("glm5_flash") && compact["codebook"] == "fitq") {
+    let scope = if config["model_type"] == "qwen4_moe" || glm_fitq {
         TierScope::Backbone
     } else if deepseek_v41 {
         TierScope::BackboneAndDraft
@@ -672,10 +674,9 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
 /// GPTQModel `quantize_config.json` (and its `quantization_config.json`
 /// copy), an exllamav3 `quantization_config.json`, or none (the compact
 /// `config.json` block alone).
-fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, config: &Value,
-    derived: &mut Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool)
-    -> Result<Exl3StorageSource> {
-    let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
+fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, compact: &Value,
+    derived: &mut Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool,
+    glm_fitq: bool) -> Result<Exl3StorageSource> {
     use sha2::{Digest, Sha256};
     let mut source = None;
     let paths = view.quant_names().iter().filter(|name| name.as_str() != "hf_quant_config.json")
@@ -722,6 +723,15 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
         };
         source.get_or_insert(flavor);
     }
+    // Header-only GLM Flash packages can omit the codebook. Supply the
+    // observed marker to the compact-config validator, never overriding an
+    // explicit declaration or relaxing the rotation and scale checks.
+    let mut inferred;
+    let compact = if source.is_none() && glm_fitq && compact.is_object() && compact.get("codebook").is_none() {
+        inferred = compact.clone();
+        inferred["codebook"] = "fitq".into();
+        &inferred
+    } else { compact };
     if routed_only {
         cuteafd_loader_io::formats::exl3_contract::check_routed_header_widths(compact, derived, backbone_layers)?;
     } else {

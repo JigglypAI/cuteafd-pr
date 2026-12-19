@@ -641,7 +641,7 @@ pub(super) fn check_mc_routed_int8_prefill(quant: &Quant) -> anyhow::Result<()> 
     let path = package.join("rtx-tp1/m2048-a8/v41_exl3.json");
     let original: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     for (field, wrong, reason) in [
-        ("bits", serde_json::json!([1046, 4]), "FITQ decoder tiers"),
+        ("bits", serde_json::json!([1046, 4]), "m2048-a8 FITQ decoder tiers"),
         ("fitq_srow_bytes", serde_json::json!(4), "differs from checkpoint"),
     ] {
         let mut bad = original.clone();

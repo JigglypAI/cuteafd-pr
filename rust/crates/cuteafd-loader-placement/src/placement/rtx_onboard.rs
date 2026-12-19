@@ -265,7 +265,8 @@ pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std
             "{}/m{capacity} must take BF16 token rows", root.display());
         if exl3.codebook().is_fitq() {
             ensure!(value["bits"] == serde_json::json!(exl3.decoder_tiers()),
-                "{}/m{capacity} FITQ decoder tiers differ from {:?}", root.display(), exl3.decoder_tiers());
+                "{}/{} FITQ decoder tiers differ from {:?}", root.display(),
+                fitq_prefill.routed_export(capacity), exl3.decoder_tiers());
         }
         if ernie {
             ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))

@@ -36,6 +36,7 @@ pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint, layers: 
         keys.insert(module.bits);
         projections += 1;
     }
+    anyhow::ensure!(projections <= indexed, "unexpected FITQ routed headers: {projections} projections, {indexed} indexed");
     anyhow::ensure!(projections == indexed, "incomplete FITQ routed headers: {projections} of {indexed} projections");
     book.map(|book| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(&keys, book)).transpose()
 }

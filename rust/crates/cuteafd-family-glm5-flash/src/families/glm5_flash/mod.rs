@@ -1837,7 +1837,7 @@ mod prefill_plan_tests {
                         let export = package.join(format!("m{capacity}{}", if int8 { "-a8" } else { "" }));
                         std::fs::create_dir_all(&export)?;
                         let mut value = json!({"hidden": 4096, "intermediate": 2048 / tp, "experts": 288, "capacity": capacity,
-                            "decode_capacity": capacity <= 128, "tile": [64, 128, 64, 128], "input_format": "e4m3_k32",
+                            "bits": exl3.decoder_tiers(), "decode_capacity": capacity <= 128, "tile": [64, 128, 64, 128], "input_format": "e4m3_k32",
                             "trellis_lut": {"bytes": 32}, "buffers": {
                                 "scratch": {"bytes": capacity * if int8 { 4096 } else { 16384 }, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
                                 "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}}});
@@ -1971,7 +1971,7 @@ mod prefill_plan_tests {
                     let export = package.join(format!("m{capacity}{}", if int8 { "-a8" } else { "" }));
                     std::fs::create_dir_all(&export)?;
                     let mut value = json!({"codebook": "fitq", "hidden": 4096, "intermediate": 1024, "experts": 288,
-                        "capacity": capacity, "decode_capacity": capacity <= 128, "input_format": "e4m3_k32",
+                        "bits": exl3.decoder_tiers(), "capacity": capacity, "decode_capacity": capacity <= 128, "input_format": "e4m3_k32",
                         "tile": [64, 128, 64, 128], "trellis_lut": {"bytes": 32}, "buffers": {
                             "scratch": {"bytes": capacity * if int8 { 4096 } else { 16384 }, "allocation": "scratch",
                                 "dtype": "f32", "zero_on_create": false},

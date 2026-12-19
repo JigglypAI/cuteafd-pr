@@ -532,7 +532,7 @@ impl GlmFlashModel {
         let shape = routed_shape(stem, self.spec.hidden, moe.intermediate)
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
-        if let Some((bits, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+        if let Some((bits, _)) = operand.exl3_codebook().filter(|(_, codebook)| codebook.is_fitq()) {
             let pair = self.fitq_pair.as_ref().map_err(|e| format!("{stem}: K{bits}: {e}"))?;
             return require(pair.is_some_and(|pair| pair.contains(&bits)), || format!(
                 "{stem}: EXL3 FITQ routed experts require the target decoder pair {pair:?}, found marker {bits}"));
@@ -628,7 +628,7 @@ impl FamilyModel for GlmFlashModel {
                 local,
             });
         }
-        if let Some((bits, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+        if let Some((bits, _)) = operand.exl3_codebook().filter(|(_, codebook)| codebook.is_fitq()) {
             let pair = self.fitq_pair.as_ref().ok().copied().flatten()?;
             let package = cuteafd_loader_placement::plan::experts_core::fitq_package("glmf", pair, bits)?;
             return Some(ExpertContract {
