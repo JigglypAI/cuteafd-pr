@@ -56,17 +56,6 @@ pub fn program_set_with_formats(
     set
 }
 
-fn kv_layout_label(layout: cuteafd_core::GqaRowServingLayout) -> Option<&'static str> {
-    match layout {
-        cuteafd_core::GqaRowServingLayout::Bf16 => Some("bf16"),
-        cuteafd_core::GqaRowServingLayout::Fp8 => Some("fp8"),
-        cuteafd_core::GqaRowServingLayout::I8 => Some("i8"),
-        cuteafd_core::GqaRowServingLayout::I4 | cuteafd_core::GqaRowServingLayout::I8I4
-        | cuteafd_core::GqaRowServingLayout::I8I4m | cuteafd_core::GqaRowServingLayout::I4m
-        | cuteafd_core::GqaRowServingLayout::I8I4mr | cuteafd_core::GqaRowServingLayout::I4mr => None,
-    }
-}
-
 fn ergo_program_matches(
     name: &str,
     gpus: usize,
@@ -80,10 +69,11 @@ fn ergo_program_matches(
     if matches!(rest, "norm_pre" | "norm_post" | "residual_gate") {
         return true;
     }
-    let Some(kv_full) = kv_layout_label(full) else {
+    use cuteafd_loader_placement::family_options::ErgoKvFormats;
+    let Some(kv_full) = ErgoKvFormats::native_label(full) else {
         return false;
     };
-    let Some(kv_swa) = kv_layout_label(sliding) else {
+    let Some(kv_swa) = ErgoKvFormats::native_label(sliding) else {
         return false;
     };
     if let Some(tail) = rest

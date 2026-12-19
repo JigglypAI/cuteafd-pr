@@ -142,10 +142,7 @@ impl LanePlanes {
         format: cuteafd_core::GqaRowServingLayout,
     ) -> Result<Self> {
         ensure!(
-            !matches!(
-                format,
-                cuteafd_core::GqaRowServingLayout::I4 | cuteafd_core::GqaRowServingLayout::I8I4
-            ),
+            super::cache::ErgoKvFormats::native_label(format).is_some(),
             "Ergo sliding record may not contain i4"
         );
         ensure!(

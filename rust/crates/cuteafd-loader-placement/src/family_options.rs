@@ -834,6 +834,16 @@ impl ErgoKvFormats {
         sliding: ERGO_DEFAULT_KV,
     };
 
+    /// Native Ergo post and attention programs operate on these row records only.
+    /// A BMS page also needs headers and open-page storage, even when its K1
+    /// token record has the same width as an unsealed row.
+    pub const fn native_label(layout: GqaRowServingLayout) -> Option<&'static str> {
+        match layout {
+            GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8 => Some(layout.label()),
+            _ => None,
+        }
+    }
+
     pub fn resolve(
         defaults: Self,
         full: Option<GqaKvFormat>,
@@ -847,14 +857,14 @@ impl ErgoKvFormats {
             .map(|p| GqaRowServingLayout::resolve(GqaKvFormat::uniform(p)))
             .transpose()?
             .unwrap_or(defaults.sliding);
-        if matches!(full, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+        if Self::native_label(full).is_none() {
             return Err(KvFormatError::Unsupported {
                 cache: "Ergo full GQA",
                 choice: full.label().into(),
                 supported: "bf16, fp8, i8",
             });
         }
-        if matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+        if Self::native_label(sliding).is_none() {
             return Err(KvFormatError::Unsupported {
                 cache: "Ergo SWA (windowed)",
                 choice: sliding.label().into(),

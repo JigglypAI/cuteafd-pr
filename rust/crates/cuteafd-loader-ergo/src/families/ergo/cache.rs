@@ -56,10 +56,10 @@ impl ErgoCacheLayout {
         full_format: GqaRowServingLayout,
         sliding_format: GqaRowServingLayout,
     ) -> Result<Self, CacheGeometryError> {
-        if matches!(full_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+        if ErgoKvFormats::native_label(full_format).is_none() {
             return Err(invalid("full-attention records may not contain i4"));
         }
-        if matches!(sliding_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+        if ErgoKvFormats::native_label(sliding_format).is_none() {
             return Err(invalid("sliding-window records may not contain i4"));
         }
         if ![1, 2].contains(&ranks) || cfg.kv_heads % ranks != 0 {
@@ -342,10 +342,6 @@ mod tests {
             Err(CacheGeometryError::Overflow(_))
         ));
         assert!(good.capture(0, 64, boundary_slot - 1).is_ok());
-        for bad in [GqaRowServingLayout::I4, GqaRowServingLayout::I8I4] {
-            assert!(ErgoCacheLayout::with_formats(&cfg, 1, bad, GqaRowServingLayout::Fp8).is_err());
-            assert!(ErgoCacheLayout::with_formats(&cfg, 2, GqaRowServingLayout::Fp8, bad).is_err());
-        }
         assert_eq!(DEFAULT_KV, GqaRowServingLayout::I8);
         assert_eq!(
             ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, None).unwrap(),
@@ -384,6 +380,24 @@ mod tests {
             ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, Some(cuteafd_core::KvPrecision::I4))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn four_bit_records_cannot_bypass_native_admission_through_typed_layouts() {
+        use GqaRowServingLayout::{I4, I4m, I4mr, I8I4, I8I4m, I8I4mr};
+        use super::super::lane::LanePlanes;
+
+        let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
+        for bad in [I4, I8I4, I4m, I8I4m, I4mr, I8I4mr] {
+            for (full, sliding) in [(bad, DEFAULT_KV), (DEFAULT_KV, bad)] {
+                let formats = ErgoKvFormats { full, sliding };
+                assert!(ErgoKvFormats::resolve(formats, None, None).is_err(), "{formats:?}");
+                for ranks in [1, 2] {
+                    assert!(ErgoCacheLayout::with_formats(&cfg, ranks, full, sliding).is_err(), "{formats:?}");
+                }
+            }
+            assert!(LanePlanes::with_sliding_format(&cfg, 1, 4096, 3, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
