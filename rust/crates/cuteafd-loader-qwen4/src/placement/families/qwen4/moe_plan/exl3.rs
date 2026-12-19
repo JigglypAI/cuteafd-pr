@@ -141,7 +141,7 @@ pub struct AdmittedSparkExl3 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: cuteafd_loader_io::Exl3Codebook,
-    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/t6 or t2/t3):
+    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/q4k6):
     /// with the codebook they name the exl3-qwen4moe package ([`Self::package`]).
     pub tiers: Vec<usize>,
     /// The routed prefill policy the coordinator experts run: the requested one when the

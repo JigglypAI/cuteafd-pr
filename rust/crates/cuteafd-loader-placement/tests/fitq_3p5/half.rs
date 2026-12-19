@@ -3,11 +3,10 @@
 use super::{K0, K1};
 
 pub(super) const Q3: i32 = 10325;
-pub(super) const SYAV: i32 = 25;
 
 pub(super) fn codes(marker: i32, tile: &[u8]) -> [u8; 256] {
     let (step, window, bytes) = match marker {
-        Q3 | SYAV => (10, 32, 80),
+        Q3 => (10, 32, 80),
         10345 => (10, 32, 144),
         1035 => (8, 32, 160),
         10355 => (6, 24, 176),
@@ -25,19 +24,9 @@ pub(super) fn codes(marker: i32, tile: &[u8]) -> [u8; 256] {
             x = (x << 1) | u32::from((byte >> (7 - pos % 8)) & 1);
         }
         let phase = t % 4;
-        let word = match marker {
-            Q3 | 10345 | 1035 | 10355 => {
-                let a = x.wrapping_mul(K0[phase]);
-                let b = x.wrapping_mul(K1[phase]);
-                (a & 0x0f0f0f0f) + ((a >> 4) & 0x0f0f0f0f) + (b & 0x0f0f0f0f)
-            }
-            SYAV => {
-                let k = [0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded];
-                let r = x.wrapping_mul(k[phase]);
-                (r & 0x87878787).wrapping_mul(0x11).wrapping_add(r)
-            }
-            _ => panic!("undefined 2.5-bit marker {marker}"),
-        };
+        let a = x.wrapping_mul(K0[phase]);
+        let b = x.wrapping_mul(K1[phase]);
+        let word = (a & 0x0f0f0f0f) + ((a >> 4) & 0x0f0f0f0f) + (b & 0x0f0f0f0f);
         for (v, c) in word.to_le_bytes().into_iter().enumerate() {
             let lane = |i: usize| fine[4 * i + v];
             result[4 * t + v] = match marker {
@@ -62,18 +51,12 @@ pub(super) fn codes(marker: i32, tile: &[u8]) -> [u8; 256] {
 }
 
 #[test]
-fn distinguish_half_width_codes() {
+fn q3_k2p5_matches_the_encoder() {
     use super::{decode, exact, halves, samples};
     let payload = samples("q325.trellis");
-    let legacy = samples("t25.trellis");
     assert_eq!(payload.len(), 16 * 80);
-    assert_eq!(legacy, payload[..80]);
-    let legacy_codes = samples("t25.q");
-    assert_eq!(codes(SYAV, &legacy).as_slice(), legacy_codes);
     let expected = samples("q325.q");
     assert_eq!(expected.len(), 4096);
-    // Only the first tile has both goldens. All-zero tiles decode identically.
-    assert_ne!(legacy_codes, &expected[..256]);
     for (tile, q) in payload.chunks_exact(80).zip(expected.chunks_exact(256)) {
         assert_eq!(codes(Q3, tile), q);
     }

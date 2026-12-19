@@ -1413,7 +1413,7 @@ mod tests {
         assert!(down.validate_tensor(&short).is_err());
         let mcg_down = V41Exl3Projection { codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ..down.clone() };
         assert!(mcg_down.validate_tensor(srow).is_err());
-        // FITQ widths outside t2/t3 and t4/t6 never form a routed decoder family.
+        // FITQ widths outside the installed t4/q4k6 pair never form a routed decoder family.
         let mut k5 = parsed.projections.clone();
         k5.values_mut().next().unwrap().bits = 5;
         assert!(decoder_family(&k5).unwrap_err().to_string().contains("FITQ"));

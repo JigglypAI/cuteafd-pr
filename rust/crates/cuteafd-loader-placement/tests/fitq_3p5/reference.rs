@@ -39,17 +39,10 @@ fn codes(tile: &[u8; TILE_BYTES]) -> [u8; 256] {
     q
 }
 
-// Published Qwen4 K3 and K4 controls, sections 3.5 and 3.2. Both
-// use Q3's 32-bit window, with different coarse and fine word order.
-fn q3_codes(marker: i32, tile: &[u8]) -> [u8; 256] {
+// Published Qwen4 K4 control.
+fn t4_codes(tile: &[u8]) -> [u8; 256] {
     let word = |i: usize| u32::from_le_bytes(tile[4 * i..4 * i + 4].try_into().unwrap());
-    let coarse = |j: usize| {
-        word(match marker {
-            1033 => 3 * (j / 2) + 2 * (j % 2),
-            4 => 2 * j,
-            _ => unreachable!(),
-        })
-    };
+    let coarse = |j: usize| word(2 * j);
     let mut q = [0; 256];
     for t in 0..64 {
         let (j, i) = (t / 4, t % 4);
@@ -57,14 +50,10 @@ fn q3_codes(marker: i32, tile: &[u8]) -> [u8; 256] {
         let state = (pair >> (8 * (3 - i))) as u32;
         let a = state.wrapping_mul(K0[i]);
         let b = state.wrapping_mul(K1[i]);
-        let (fine, mask, delta) = match marker {
-            1033 => (word(3 * (t / 8) + 1) >> (t % 8), 1, 8),
-            4 => (word(2 * j + 1) >> (2 * i), 3, 4),
-            _ => unreachable!(),
-        };
+        let fine = word(2 * j + 1) >> (2 * i);
         for v in 0..4 {
             let nibble = |value: u32| ((value >> (8 * v)) & 15) as u8;
-            q[4 * t + v] = nibble(a) + nibble(a >> 4) + nibble(b) + delta * (nibble(fine) & mask);
+            q[4 * t + v] = nibble(a) + nibble(a >> 4) + nibble(b) + 4 * (nibble(fine) & 3);
         }
     }
     q
@@ -82,9 +71,7 @@ pub(crate) fn decode(marker: i32, tiles: &[u8], inputs: usize, scales: &[f32]) -
         10345 => (144, 28.5, 0x3dfce181),
         1035 => (160, 114.5, 0x3d073d59),
         10355 => (176, 97.5, 0x3d1ddc2b),
-        half::SYAV => (80, 32347.0 / 256.0, 0x3ca84241),
         MARKER => (TILE_BYTES, 21.0, 0x3e14f4b8),
-        1033 => (96, 26.5, 0x3df515b1),
         4 => (128, 28.5, 0x3df62acf),
         _ => panic!("unsupported reference marker {marker}"),
     };
@@ -98,10 +85,10 @@ pub(crate) fn decode(marker: i32, tiles: &[u8], inputs: usize, scales: &[f32]) -
         let tj = tile_idx % (outputs / 16);
         let values = if marker == MARKER {
             codes(tile.try_into().unwrap())
-        } else if matches!(marker, half::Q3 | half::SYAV | 10345 | 1035 | 10355) {
+        } else if matches!(marker, half::Q3 | 10345 | 1035 | 10355) {
             half::codes(marker, tile)
         } else {
-            q3_codes(marker, tile)
+            t4_codes(tile)
         };
         for (p, q) in values.into_iter().enumerate() {
             let (r, c) = coordinates(p);

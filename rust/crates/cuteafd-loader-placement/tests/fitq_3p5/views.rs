@@ -141,11 +141,8 @@ fn check_views(root: &Path, code: usize) -> Result<()> {
             for layer in planned.values() {
                 assert_eq!(layer.codes, [10325]);
                 assert_eq!(layer.stored_bytes, 96 * (64 * 80 + 128 * 6 + 4));
-                assert_eq!(layer.occupied_tiers([10325, 1033])?, [true, false]);
-                assert_eq!(layer.occupied_tiers([1032, 10325])?, [false, true]);
+                assert_eq!(layer.occupied_tiers([10325, 10235])?, [true, false]);
                 for pair in [
-                    [25, 1033],
-                    [1032, 25],
                     [25, 10325],
                     [10325, 25],
                     [10325, 10325],
@@ -191,100 +188,6 @@ fn check_views(root: &Path, code: usize) -> Result<()> {
             "{view} fields={} bytes={bytes} backbone={backbone} draft={draft} full_matrices={decoded} max_abs={worst:e}",
             fields.len()
         );
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires the encoder's three mixed MC packages"]
-fn mixed_views() -> Result<()> {
-    let samples = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap());
-    for (package, high, high_rate) in [
-        ("pkg-mix-3-4", 4, 4.0),
-        ("pkg-mix-3-3p5-at-3p125", 10235, 3.5),
-        ("pkg-mix-3-3p5-at-3p25", 10235, 3.5),
-    ] {
-        let root = samples.join(package);
-        let widths: Value = serde_json::from_slice(&fs::read(root.join("WIDTHS.json"))?)?;
-        for view in ["original", "k6-compact", "k8-compact"] {
-            let mut counts = [0usize; 2];
-            let mut expected = 0;
-            let mut by_layer = BTreeMap::<String, BTreeMap<usize, u64>>::new();
-            let mut fields = BTreeMap::new();
-            let mut matrices = Vec::new();
-            let layers = visit_view(&root, view, |shard, h, id| {
-                fields.insert(h.name.clone(), h.clone());
-                let Some(stem) = h.name.strip_suffix(".trellis") else {
-                    return Ok(());
-                };
-                let rate = if stem.starts_with("mtp.") {
-                    high_rate
-                } else {
-                    widths[stem].as_f64().context("missing encoder width")?
-                };
-                assert!(rate == 3.0 || rate == high_rate);
-                let tier = usize::from(rate == high_rate);
-                assert_eq!(id, [1033, high][tier]);
-                counts[tier] += 1;
-                // Tiny mixed experts are 256 × 128, transposed for down.
-                let outputs = if stem.ends_with(".down_proj") {
-                    256
-                } else {
-                    128
-                };
-                let bytes = 128 * (rate * 32.) as u64 + 2 * (256 + 128 + outputs) + 4;
-                expected += bytes;
-                let layer = stem.split_once(".experts.").unwrap().0.to_owned();
-                let totals = by_layer.entry(layer).or_default();
-                *totals.entry([1033, high][tier]).or_default() += bytes;
-                if view == "k6-compact" {
-                    matrices.push((shard.to_owned(), stem.to_owned(), id));
-                }
-                Ok(())
-            })?;
-            assert_eq!(
-                counts.iter().sum::<usize>(),
-                if view == "original" { 480 } else { 576 }
-            );
-            assert_eq!(by_layer.len(), layers.len());
-            for (name, layer) in &layers {
-                assert_eq!(layer.bytes_by_code, by_layer[name]);
-                assert_eq!(
-                    layer.occupied_tiers([1033, high])?,
-                    [!name.starts_with("mtp."), true]
-                );
-            }
-            assert_eq!(
-                layers.values().map(|l| l.stored_bytes).sum::<u64>(),
-                expected
-            );
-            let refs = fields.iter().map(|(k, h)| (k.as_str(), h)).collect();
-            let mut files = BTreeMap::new();
-            let mut worst = 0.0_f64;
-            for (shard, stem, id) in matrices {
-                if !files.contains_key(&shard) {
-                    files.insert(shard.clone(), File::open(root.join(&shard))?);
-                }
-                let geometry = if stem.ends_with(".down_proj") {
-                    (128, 256, 128)
-                } else {
-                    (256, 128, 256)
-                };
-                worst = worst.max(projection(
-                    files.get_mut(&shard).unwrap(),
-                    &refs,
-                    &stem,
-                    id as i32,
-                    geometry,
-                )?);
-            }
-            let rotation = if view == "k6-compact" {
-                format!("{worst:e}")
-            } else {
-                "shared".to_owned()
-            };
-            println!("{package} {view} counts={counts:?} bytes={expected} max_abs={rotation}");
-        }
     }
     Ok(())
 }

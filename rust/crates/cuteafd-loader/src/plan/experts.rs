@@ -569,7 +569,7 @@ mod tests {
                     "{package} TP{world}");
             }
         }
-        // The K4 experts ship on the two-tier K4/K5 package (MCG or MUL1) or the FITQ t4/t6 one.
+        // The K4 experts ship on the two-tier K4/K5 package (MCG or MUL1) or the FITQ t4/q4k6 one.
         for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq"] {
             assert!(matches!(spark_recipe(wrong, 512, 2), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }

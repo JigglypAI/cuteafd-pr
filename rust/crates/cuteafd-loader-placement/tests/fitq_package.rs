@@ -1,8 +1,8 @@
 //! Run with cargo test -p cuteafd-loader-placement --test fitq_package -- --include-ignored.
 //! HF_HOME contains the pinned Qwen4 snapshots. FITQ_3P5_SAMPLES contains the
 //! encoder's matrix and pkg-* samples. The default tile tests use raw decode
-//! fields from GPTQModel 01bd662a2 (Q3 streams), 81a86d202 (Q2 3.5) and
-//! the matching first SyAv tile. The 2.5-bit projection is extracted byte
+//! fields from GPTQModel 01bd662a2 (Q3 streams) and 81a86d202 (Q2 3.5).
+//! The 2.5-bit projection is extracted byte
 //! for byte from pkg-flat-2p5 with only the shard offsets rebased.
 #[path = "fitq_3p5/experts.rs"]
 mod experts;
