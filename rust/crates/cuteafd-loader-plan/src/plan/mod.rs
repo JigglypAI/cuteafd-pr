@@ -1672,11 +1672,19 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             .filter(|shard| !needed.contains(*shard)).cloned().collect();
         report.missing_shards.retain(|shard| needed.contains(shard));
     }
-    let cache_options = cuteafd_loader_placement::serving_capacity::CacheOptions {
+    let mut cache_options = cuteafd_loader_placement::serving_capacity::CacheOptions {
         lfm3_kv: options.lfm3_kv,
         nemochonk_kv: options.layout.as_ref().map_or_default(|layout| layout.nemochonk_kv),
         ..Default::default()
     };
+    if family.id() == "ling3" {
+        // Match placement's MLA pages, KDA state slots and verify replay width.
+        cache_options.decode_rows = u64::from(report.decode_rows);
+        if let Some(layout) = &options.layout {
+            cache_options.mla_kv = layout.mla_kv;
+            cache_options.kda_state_bytes = layout.glmf_kda_state.bytes();
+        }
+    }
     match crate::serving_capacity::cache_requirements_with(model, &checkpoint.config, cache_options) {
         Ok(requirements) => report.cache_requirements = requirements,
         Err(error) => report.hints.push(Hint {

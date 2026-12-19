@@ -170,6 +170,7 @@ pub fn check_record(record: MlaKvLayout, decode_rows: u64) -> Result<()> {
 /// The plan's cache geometry for one coordinator rank (`cuteafd plan` cache requirements).
 pub fn rank_geometry(cfg: &Ling3Config, rank: usize, ranks: usize, record: MlaKvLayout, state: KdaState,
     decode_rows: u64) -> Result<cuteafd_loader_placement::serving_capacity::RankCacheGeometry> {
+    check_record(record, decode_rows)?;
     let kda = KdaLayout::new(cfg, ranks, state)?;
     let mla = MlaPages::new(cfg, rank, ranks, record);
     let slot = kda.slot_bytes()?;

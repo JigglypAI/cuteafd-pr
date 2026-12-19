@@ -1347,3 +1347,44 @@ fn tp2_stream_slabs_charge_peer_abort_stream_on_both_coordinator_gpus() {
         assert_eq!(allowance.bytes, expected_mib << 20, "gpu {gpu}");
     }
 }
+
+#[test]
+fn cache_geometry_matches_record_and_replay_admission() {
+    use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
+    use cuteafd_loader_placement::family_options::GlmfKdaState;
+    let dir = tiny_snapshot(true);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    for ranks in [1, 2] {
+        for (record, rows, supported) in [
+            (I4m, 64, true), (I4mRopeI8, 64, true), (Fp8, 128, true), (Fp8, 32, true),
+            (I4m, 128, false), (I4mRopeI8, 128, false), (Fp8, 96, false),
+        ] {
+            let mut options = cluster(ranks, 0);
+            options.decode_rows = Some(rows);
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 1;
+            layout.concurrency = 32;
+            layout.mla_kv = record;
+            layout.glmf_kda_state = GlmfKdaState::Bf16;
+            let report = input.plan(&options).unwrap();
+            let cache = report.cache_requirements.unwrap();
+            assert_eq!(report.sizing_admitted, supported, "{record} {rows}: {:?}", report.hints);
+            if !supported {
+                assert!(cache.target_only_layouts.is_empty());
+                assert_eq!(cache.unavailable_layouts.len(), 2);
+                continue;
+            }
+            assert!(cache.unavailable_layouts.is_empty());
+            let geometry = cache.target_only_layouts.iter().find(|g| g.ranks.len() == ranks).unwrap();
+            let memory = report.memory_layout.unwrap();
+            for (rank, cost) in geometry.ranks.iter().enumerate() {
+                let bytes = |group| memory.devices[rank].items.iter().find(|i| i.group == group).unwrap().bytes;
+                let state = bytes("KDA recurrent state (CONCURRENCY slots)") + bytes("KDA short-conv state (CONCURRENCY slots)");
+                assert_eq!(cost.active_state_per_sequence_bytes * u64::from(cache.state_slots), state);
+                assert_eq!(cost.speculative_replay_bytes, bytes("KDA verify replay records (DECODE_ROWS)"));
+                let mla = MlaPages::new(&cfg(), rank, ranks, record);
+                assert_eq!(cost.persistent_unit_bytes, mla.page_bytes());
+            }
+        }
+    }
+}
