@@ -940,7 +940,7 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
         assert entry["ling_spark_contract"] == release.ling_spark_contract(ROOT)
 
 
-def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
+def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, monkeypatch):
     release, matrix = ling_release
     exporter, _, _ = ling3_env
     work_tp1 = exporter.programs(tp=1)
@@ -965,25 +965,43 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path):
     spark = _script("scripts/build/package-ling3-spark.py", "_ling_rtx_release")
     rtx = spark.rtx_banks()
     ling.publish_kit("rtx", sealed_banks(manifest.parent, rtx), rtx)
+    kernels = str(tmp_path / "lib/libcuteafd_kernels.so")
+    api = {f"cuteafd_kernels_program_{op}" for op in ("count", "info", "load", "launch")}
+
+    def nm(command, **kwargs):
+        if command == ["nm", "-D", "--defined-only", str(tmp_path / "lib/libcuteafd_native.so")]:
+            return SimpleNamespace(stdout="")
+        if command == ["nm", "-D", "--defined-only", kernels]:
+            return SimpleNamespace(stdout="".join(f"0 T {name}\n" for name in api))
+        assert command == ["nm", "--defined-only", kernels]
+        return SimpleNamespace(stdout="".join(f"0 t {name}\n" for name in symbols))
+
+    monkeypatch.setattr(release, "subprocess", SimpleNamespace(run=nm))
     wanted = release.requirements(ROOT, matrix, "ling3")
-    release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+    release.check_inventory(tmp_path, "coordinator", wanted)
     wanted_2x = release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
-    release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)
+    release.check_inventory(tmp_path, "coordinator", wanted_2x)
+    api.remove("cuteafd_kernels_program_launch")
+    with pytest.raises(ValueError, match="kernels program API"):
+        release.check_inventory(tmp_path, "coordinator", wanted)
+    api.add("cuteafd_kernels_program_launch")
+    symbols.remove(programs[0]["entry"])
     with pytest.raises(ValueError, match="installed Ling symbols"):
-        release.check_inventory(tmp_path, "coordinator", wanted, symbols - {programs[0]["entry"]})
+        release.check_inventory(tmp_path, "coordinator", wanted)
+    symbols.add(programs[0]["entry"])
     tp1_names = release.ling_coordinator_names()
     tp1 = [program for program in programs if program["name"] in tp1_names]
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=tp1)))
-    release.check_inventory(tmp_path, "coordinator", release.requirements(ROOT, matrix, "ling3-export"), symbols)
+    release.check_inventory(tmp_path, "coordinator", release.requirements(ROOT, matrix, "ling3-export"))
     with pytest.raises(ValueError, match="missing program families .*ling32"):
-        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+        release.check_inventory(tmp_path, "coordinator", wanted)
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
     with pytest.raises(ValueError, match="missing Ling programs"):
-        release.check_inventory(tmp_path, "coordinator", wanted_2x, symbols)
+        release.check_inventory(tmp_path, "coordinator", wanted_2x)
     manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
     (manifest.parent / "ling3/rtx/kit.json").write_text("{}")
     with pytest.raises(ValueError, match="RTX kit"):
-        release.check_inventory(tmp_path, "coordinator", wanted, symbols)
+        release.check_inventory(tmp_path, "coordinator", wanted)
 
 
 def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):

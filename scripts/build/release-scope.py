@@ -432,8 +432,9 @@ def native_symbols(root):
     return library_symbols(root / 'lib/libcuteafd_native.so')
 
 
-def library_symbols(library):
-    output = subprocess.run(['nm', '-D', '--defined-only', str(library)], check=True,
+def library_symbols(library, *, dynamic=True):
+    flags = ['-D'] if dynamic else []
+    output = subprocess.run(['nm', *flags, '--defined-only', str(library)], check=True,
                             capture_output=True, text=True).stdout
     return {line.split()[-1] for line in output.splitlines() if line.split()}
 
@@ -558,6 +559,15 @@ def ling_coordinator_names(*, dual=False):
     return result
 
 
+def ling_kernel_symbols(root):
+    # The kernels version script hides AOT stubs behind the program API.
+    # Inspect the shipped definitions without loading CUDA on the check host.
+    library = root / 'lib/libcuteafd_kernels.so'
+    expected = {f'cuteafd_kernels_program_{op}' for op in ('count', 'info', 'load', 'launch')}
+    require(library_symbols(library) == expected, 'wrong installed kernels program API')
+    return library_symbols(library, dynamic=False)
+
+
 def check_ling_coordinator(manifest, symbols, *, dual=False):
     require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 0],
             'expected SM120 Ling coordinator')
@@ -626,6 +636,7 @@ def check_inventory(root, role, wanted, symbols=None):
     symbols = native_symbols(root) if symbols is None else symbols
     share = root / 'share'
     verified = set()
+    ling_symbols = None
     for entry in wanted:
         if role == 'expert' and not entry['spark_count']:
             continue
@@ -653,7 +664,9 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
                 if entry['family'] == 'ling3':
-                    check_ling_coordinator(manifest, symbols, dual=entry['dual'])
+                    if ling_symbols is None:
+                        ling_symbols = ling_kernel_symbols(root)
+                    check_ling_coordinator(manifest, ling_symbols, dual=entry['dual'])
                     runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))['verify_rtx'](
                         share / 'PROGRAMS.json')
                 if entry['family'] == 'lfm3':
