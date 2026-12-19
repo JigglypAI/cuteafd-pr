@@ -346,6 +346,21 @@ struct Scope {
 }
 
 impl Scope {
+    /// The scheduler has already checked page ownership. Enforce the executor's
+    /// separate member limit before uploading any table or clearing fresh KDA slots.
+    fn packed(unit: &Unit, tables: &Tables, members: usize) -> Result<Self> {
+        ensure!((2..=members).contains(&unit.segments.len()),
+            "Ling packed prefill exceeds the executor's {members}-member limit");
+        ensure!(unit.rows.len() <= cuteafd_loader_ling3::families::ling3::workspace::KDA_CHUNK_ROWS as usize,
+            "Ling segmented KDA requires a single chunk");
+        let scope = Self::prefill(unit, tables)?;
+        for (i, segment) in unit.segments.iter().enumerate() {
+            ensure!(segment.sequence == i && segment.head == segment.prompt_end && !segment.snapshot,
+                "Ling packed segment {i} has inconsistent output ownership");
+        }
+        Ok(scope)
+    }
+
     fn prefill(unit: &Unit, tables: &Tables) -> Result<Self> {
         tables.check_unit(unit)?;
         let rows = tables.rows();
@@ -529,6 +544,22 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
+    fn check_unit_slot(&self, unit: &Unit, tokens: &[u32]) -> Result<()> {
+        let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;
+        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= capacity,
+            "Ling unit of {} tokens differs from {} rows or exceeds its {capacity}-row workspace", tokens.len(), unit.rows.len());
+        ensure!(self.unit_scopes[unit.slot].is_none(), "Ling prefill slot {} is still in use", unit.slot);
+        Ok(())
+    }
+
+    fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        // Mark the slot busy before the first rank can enqueue a write.
+        self.unit_scopes[unit.slot] = Some(scope);
+        self.core.upload(scope, tables)?;
+        self.core.embed(scope, tokens)?;
+        self.hook(unit, 0, plan::Phase::Entry, &mut None)
+    }
+
     fn unit_scope(&self, unit: &Unit) -> Result<Scope> {
         let scope = self.unit_scopes.get(unit.slot).copied().flatten()
             .with_context(|| format!("Ling unit {} slot {} was not begun", unit.index, unit.slot))?;
@@ -538,14 +569,15 @@ impl<'a> LingExecution<'a> {
     }
 
     /// Run one prefill hook's entries eagerly, in the plan's host order.
-    fn hook(&mut self, scope: Scope, layer: usize, phase: plan::Phase, wave: &mut Option<Wave>) -> Result<()> {
+    fn hook(&mut self, unit: &Unit, layer: usize, phase: plan::Phase, wave: &mut Option<Wave>) -> Result<()> {
+        let scope = self.unit_scope(unit)?;
         let core = &self.core;
         for chunk in core.plan.hook(layer, phase) {
             for index in chunk.range.clone() {
                 let entry = core.plan.ranks[chunk.rank][index];
                 match entry.op {
                     Op::Local(local) => core.local(chunk.rank, scope, entry.layer, local)?,
-                    Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join)?,
+                    Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join, Some(unit))?,
                 }
             }
         }
@@ -595,7 +627,7 @@ impl<'a> LingExecution<'a> {
             if !section {
                 if active.is_some_and(JoinedGraphs::warming) { continue; }
                 let Op::Join(join) = entries[0].op else { anyhow::bail!("Ling plan join chunk holds a launch") };
-                core.join(&mut self.experts, &mut wave, *rank, scope, entries[0].layer, join)?;
+                core.join(&mut self.experts, &mut wave, *rank, scope, entries[0].layer, join, None)?;
                 continue;
             }
             // The head has no live-row ABI. Its independent exact-row
@@ -780,7 +812,7 @@ impl<'a> Core<'a> {
 
     /// One host join of `rank` at `layer`; joins move the live rows only.
     fn join(&self, experts: &mut RoutedExperts<'a>, wave: &mut Option<Wave>, rank: usize, scope: Scope, layer: usize,
-        join: Join) -> Result<()> {
+        join: Join, unit: Option<&Unit>) -> Result<()> {
         let peer = || self.peer.as_ref().context("Ling peer join on one coordinator rank");
         let l = self.layer(rank, scope, layer)?;
         let live = |buffer: Result<Buffer>| live_rows_of(buffer?, scope.rows, scope.live);
@@ -800,12 +832,13 @@ impl<'a> Core<'a> {
             Join::Wait(slot) => peer()?.wait(rank, slot.index(scope.lane)),
             Join::SparkSend => {
                 ensure!(wave.is_none(), "Ling layer {layer} sends over a Spark wave still out");
+                let origins = unit.map(Unit::reply_origins).transpose()?.flatten();
                 // SAFETY: the normalized rows and routes were written on this stream, which the
                 // quantizer and staging copies follow; `delta` is free before `SparkLand` and the
                 // workspace outlives the wave.
                 *wave = Some(device.run(|| unsafe {
                     let (ids, weights) = l.routes()?;
-                    experts.send(layer, scope.live, scope.kind, live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
+                    experts.send(layer, scope.live, scope.kind, origins, live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
                         live(l.delta())?, l.stream)
                 })?);
                 Ok(())
@@ -892,34 +925,30 @@ impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
     fn replayed(&self) -> u64 { self.graphs.as_ref().map_or(0, JoinedGraphs::replayed) }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
-        let scope = self.unit_scope(unit)?;
-        self.hook(scope, layer, plan::Phase::Attention, &mut None)
+        self.hook(unit, layer, plan::Phase::Attention, &mut None)
     }
 
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
-        let scope = self.unit_scope(unit)?;
-        self.hook(scope, layer, plan::Phase::Ffn, &mut None)
+        self.hook(unit, layer, plan::Phase::Ffn, &mut None)
     }
 
     fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Ticket> {
-        let scope = self.unit_scope(unit)?;
         let mut wave = None;
-        self.hook(scope, layer, plan::Phase::Send, &mut wave)?;
+        self.hook(unit, layer, plan::Phase::Send, &mut wave)?;
         Ok(Ticket { slot: unit.slot, wave: wave.context("Ling send hook of a layer without a Spark wave")? })
     }
 
     fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Ticket) -> Result<()> {
         ensure!(ticket.slot == unit.slot && ticket.wave.layer == layer, "Ling wave lands on another unit or layer");
-        let scope = self.unit_scope(unit)?;
         let mut wave = Some(ticket.wave);
-        self.hook(scope, layer, plan::Phase::Land, &mut wave)?;
+        self.hook(unit, layer, plan::Phase::Land, &mut wave)?;
         ensure!(wave.is_none(), "Ling land hook left its Spark wave out");
         Ok(())
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         let scope = self.unit_scope(unit)?;
-        self.hook(scope, self.core.cfg.layers, plan::Phase::Exit, &mut None)?;
+        self.hook(unit, self.core.cfg.layers, plan::Phase::Exit, &mut None)?;
         let Some(mtp) = &self.mtp else { return Ok(()) };
         // The NextN input of every unit row: its final-normed hidden, kept for the call's catch-up.
         let core = &self.core;
@@ -1047,16 +1076,18 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     }
 
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
-        let capacity = self.core.ranks[0].units.get(unit.slot).context("Ling unit slot outside the admitted waves")?.rows;
-        ensure!(tokens.len() == unit.rows.len() && !tokens.is_empty() && tokens.len() <= capacity,
-            "Ling unit of {} rows exceeds its {capacity}-row workspace", tokens.len());
+        self.check_unit_slot(unit, tokens)?;
+        ensure!(unit.segments.is_empty(), "Ling singleton prefill cannot accept packed segments");
         let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
         let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
-        let scope = Scope::prefill(unit, &tables)?;
-        self.unit_scopes[unit.slot] = Some(scope);
-        self.core.upload(scope, &tables)?;
-        self.core.embed(scope, tokens)?;
-        self.hook(scope, 0, plan::Phase::Entry, &mut None)
+        self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens)
+    }
+
+    fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        self.check_unit_slot(unit, tokens)?;
+        ensure!(self.mtp.is_none() && self.core.resolved.mtp == 0, "Ling packed prefill cannot capture NextN");
+        let scope = Scope::packed(unit, tables, self.packed_members())?;
+        self.start_unit(unit, scope, tables, tokens)
     }
 
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
@@ -1227,6 +1258,33 @@ mod tests {
         let single = Tables::build(&[(2, 126, &[7, 9, 11], 4)])?;
         let scope = Scope::prefill(&unit, &single)?;
         assert_eq!((scope.batch, scope.sequences, scope.width), (1, 1, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_execution_checks_capacity_output_ownership_and_kda_chunk() -> Result<()> {
+        use crate::shared::prefill_pipeline::UnitSegment;
+        let mut unit = Unit::single(0..64, 1);
+        unit.segments = vec![
+            UnitSegment { sequence: 0, rows: 0..63, tokens: 63..126, head: false, snapshot: false, prompt_end: false },
+            UnitSegment { sequence: 1, rows: 63..64, tokens: 0..1, head: true, snapshot: false, prompt_end: true },
+        ];
+        let tables = Tables::build(&[(2, 63, &[7, 9], 63), (5, 0, &[3], 1)])?;
+        assert!(Scope::packed(&unit, &tables, 1).is_err());
+        let scope = Scope::packed(&unit, &tables, 2)?;
+        assert_eq!((scope.rows, scope.batch, scope.sequences, scope.width), (64, 2, 2, 2));
+        assert_eq!(tables.fresh, [5]);
+        unit.segments[0].head = true;
+        assert!(Scope::packed(&unit, &tables, 2).is_err());
+        unit.segments[0].head = false;
+        unit.segments[1].sequence = 0;
+        assert!(Scope::packed(&unit, &tables, 2).is_err());
+        unit.segments[1].sequence = 1;
+        unit.rows.end += 1;
+        unit.segments[1].rows.end += 1;
+        unit.segments[1].tokens.end += 1;
+        let oversized = Tables::build(&[(2, 63, &[7, 9], 63), (5, 0, &[3], 2)])?;
+        assert!(Scope::packed(&unit, &oversized, 2).is_err());
         Ok(())
     }
 

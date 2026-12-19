@@ -16,6 +16,7 @@ use crate::shared::{
     experts::{rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer}, staging::RouteStaging},
     launch_grid::Fp8QuantizeGrid,
     memory::device::copy_device_ordered,
+    prefill_pipeline::ReplyOrigins,
     spark_intake::SparkLink,
     spark_waves::WaveTicket,
 };
@@ -275,6 +276,7 @@ impl<'a> RoutedExperts<'a> {
         layer: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
+        origins: Option<ReplyOrigins>,
         input: Buffer,
         (ids, weights): (Buffer, Buffer),
         wire_scratch: Buffer,
@@ -299,13 +301,16 @@ impl<'a> RoutedExperts<'a> {
         let layout = RouteStaging::new(rows, topk, row_bytes)?;
         let exchange = spark.link.exchange()?;
         let payload = exchange.compact_payload(rows);
+        // Match reply selection to the same request identities the deferred builder sends.
+        let combined = origins.as_ref().map_or_else(
+            || crate::shared::spark_waves::single_reply_eligible(rows, kind),
+            ReplyOrigins::combined_reply_eligible);
         let build = Box::new(move |routes, wire| {
-            request(layer, rows, sequence, kind, version, hidden, topk, experts, dtype, routes, wire)
+            request(layer, rows, sequence, kind, origins, version, hidden, topk, experts, dtype, routes, wire)
         });
         // SAFETY: the caller's contract; the staging copies read the sources in stream order.
         let ticket = unsafe {
-            exchange.send(rows, payload, layout, [ids, weights, payload_src], stream,
-                crate::shared::spark_waves::single_reply_eligible(rows, kind), build)?
+            exchange.send(rows, payload, layout, [ids, weights, payload_src], stream, combined, build)?
         };
         spark.sequence = sequence;
         Ok(Wave { layer, rows, ticket })
@@ -331,6 +336,7 @@ fn request(
     rows: usize,
     sequence: u64,
     kind: ExpertV2SourceKind,
+    origins: Option<ReplyOrigins>,
     placement_version: u64,
     hidden: usize,
     topk: usize,
@@ -348,6 +354,7 @@ fn request(
         route_count: topk as u32 }).collect();
     let mut request = ExpertProtocolV2Request::new_bytes(sequence, placement_version, u32::try_from(layer)?,
         u32::try_from(hidden)?, dtype, descriptors, routes, wire)?;
+    if let Some(origins) = origins { origins.apply(&mut request)?; }
     request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
     Ok(request)
 }
@@ -392,19 +399,31 @@ mod tests {
     #[test]
     fn requests_carry_bf16_or_fp8_k32_rows_and_refuse_routes_outside_the_experts() -> Result<()> {
         let bf16 = bytes::Bytes::from(vec![0u8; 3 * 4096 * 2]);
-        let r = request(9, 3, 5, ExpertV2SourceKind::Prefill, 7, 4096, 8, 512,
+        let r = request(9, 3, 5, ExpertV2SourceKind::Prefill, None, 7, 4096, 8, 512,
             ExpertV2Dtype::Bf16, routes(3, 8, 511), bf16.clone())?;
         assert_eq!(r.header.row_count, 3);
         assert_ne!(r.header.flags & EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, 0);
+        assert_eq!(r.rows.iter().map(|row| (row.source_request_id, row.token_position)).collect::<Vec<_>>(),
+            [(5, 0), (5, 1), (5, 2)]);
+        use crate::shared::prefill_pipeline::{Unit, UnitSegment};
+        let mut unit = Unit::single(0..3, 1);
+        unit.segments = vec![
+            UnitSegment { sequence: 0, rows: 0..2, tokens: 63..65, head: true, snapshot: false, prompt_end: true },
+            UnitSegment { sequence: 1, rows: 2..3, tokens: 0..1, head: false, snapshot: false, prompt_end: false },
+        ];
+        let packed = request(9, 3, 5, ExpertV2SourceKind::Prefill, unit.reply_origins()?, 7, 4096, 8, 512,
+            ExpertV2Dtype::Bf16, routes(3, 8, 511), bf16.clone())?;
+        assert_eq!(packed.rows.iter().map(|row| (row.source_request_id, row.token_position, row.route_offset))
+            .collect::<Vec<_>>(), [(1, 63, 0), (1, 64, 8), (2, 0, 16)]);
         let fp8 = bytes::Bytes::from(vec![0u8; 3 * (4096 + 4096 / 32)]);
-        let r_fp8 = request(9, 3, 6, ExpertV2SourceKind::Decode, 7, 4096, 8, 512,
+        let r_fp8 = request(9, 3, 6, ExpertV2SourceKind::Decode, None, 7, 4096, 8, 512,
             ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes(3, 8, 511), fp8)?;
         assert_eq!(r_fp8.header.row_count, 3);
         assert_eq!(r_fp8.header.hidden_dtype, ExpertV2Dtype::Fp8E4m3Ue8m0K32);
         assert_ne!(r_fp8.header.flags & EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, 0);
-        assert!(request(9, 3, 5, ExpertV2SourceKind::Prefill, 7, 4096, 8, 512,
+        assert!(request(9, 3, 5, ExpertV2SourceKind::Prefill, None, 7, 4096, 8, 512,
             ExpertV2Dtype::Bf16, routes(3, 8, 512), bf16.clone()).is_err());
-        assert!(request(9, 3, 5, ExpertV2SourceKind::Prefill, 7, 4096, 8, 512,
+        assert!(request(9, 3, 5, ExpertV2SourceKind::Prefill, None, 7, 4096, 8, 512,
             ExpertV2Dtype::Bf16, routes(2, 8, 1), bf16).is_err());
         Ok(())
     }
