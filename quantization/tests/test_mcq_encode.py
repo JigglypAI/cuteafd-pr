@@ -194,8 +194,8 @@ def test_contract_bars_are_enforced(monkeypatch):
 
 
 def test_every_expert_width_has_a_held_out_bar_that_tightens_with_width():
-    # verify.py looks up ERROR_BARS[bits] for every routed width, K2 and K3 included (#607 second pass), and FITQ
-    # t2p5 (2.5, #631) and q2k3p5 (3.5).
+    # verify.py looks up ERROR_BARS[bits] for every routed width, K2 and K3 included (#607 second pass), and FITQp's
+    # 2.5 and 3.5.
     assert set(encode.ERROR_BARS) == {2, 2.5, 3, 3.5, 4, 6, 8}
     widths = sorted(encode.ERROR_BARS)
     assert all(encode.ERROR_BARS[low] >= encode.ERROR_BARS[high] for low, high in zip(widths, widths[1:]))

@@ -37,6 +37,8 @@ def _fine_words(fine, bits, steps):
     """Section 3.7's fine word of every step: ``fine`` uint32 [tiles, words] -> uint32 [tiles, 64], byte ``v`` value ``v``."""
     if bits == 0:
         return np.zeros((len(fine), 64), np.uint32)
+    if bits == 1:                                                                       # 8 steps a word
+        return (fine[:, steps >> 3] >> (steps & 7).astype(np.uint32)) & np.uint32(0x01010101)
     if bits == 2:
         return (fine[:, steps >> 2] >> (2 * (steps & 3)).astype(np.uint32)) & np.uint32(0x03030303)
     if bits == 4:
@@ -51,9 +53,9 @@ def _fine_words(fine, bits, steps):
     return np.where(i == 6, f6, np.where(i == 7, f7, f)).astype(np.uint32)
 
 
-def _q3_stream(window, ks, fine_bits, sc, delta):
-    """Section 3.7: the Q3 stream codes of window ``window`` and ``ks`` new bits per step -> a decoder of uint32
-    [tiles, words] to integer codes [tiles, 256] in stream order."""
+def _stream(value, window, ks, fine_bits, sc, delta):
+    """Section 3.7: the stream codes of value function ``value`` (Q2 or Q3), window ``window`` and ``ks`` new bits per
+    step -> a decoder of uint32 [tiles, words] to integer codes [tiles, 256] in stream order."""
     def decode(words):
         ring = np.unpackbits(words[:, :2 * ks].astype(">u4").view(np.uint8), axis=1)  # 64 ks bits, the most significant first
         steps = np.arange(64)
@@ -62,7 +64,7 @@ def _q3_stream(window, ks, fine_bits, sc, delta):
         a = state * MULTIPLIERS[steps & 3]
         b = state * SECOND_MULTIPLIERS[steps & 3]
         nibbles = np.uint32(0x0F0F0F0F)
-        c = (a & nibbles) + ((a >> 4) & nibbles) + (b & nibbles)
+        c = (a & nibbles) + ((a >> 4) & nibbles) + (b & nibbles if value == "q3" else np.uint32(0))
         r = np.uint32(sc) * c + np.uint32(delta) * _fine_words(words[:, 2 * ks:], fine_bits, steps)
         return np.stack([(r >> np.uint32(8 * v)) & np.uint32(0xFF) for v in range(4)], -1).reshape(len(words), 256)
     return decode
@@ -70,11 +72,13 @@ def _q3_stream(window, ks, fine_bits, sc, delta):
 
 # name -> (u32 words per tile, decoder, centre, unit as FP32 bits)
 CODES = {
+    "fitq_fq2": (16, _stream("q3", 32, 8, 0, 1, 0), 22.5, 0x3E004030),
+    "fitq_q3k2p5": (20, _stream("q3", 32, 10, 0, 1, 0), 22.5, 0x3E05617A),
+    "fitq_fq3": (24, _stream("q2", 32, 8, 1, 1, 8), 19.0, 0x3E18A01C),
     "fitq_q2k3p5": (28, _q2k3p5, 21.0, 0x3E14F4B8),
-    "fitq_q3k2p5": (20, _q3_stream(32, 10, 0, 1, 0), 22.5, 0x3E05617A),
-    "fitq_q3k4p5": (36, _q3_stream(32, 10, 2, 1, 4), 28.5, 0x3DFCE181),
-    "fitq_q3k5": (40, _q3_stream(32, 8, 3, 4, 7), 114.5, 0x3D073D59),
-    "fitq_q3k5p5": (44, _q3_stream(24, 6, 4, 3, 4), 97.5, 0x3D1DDC2B),
+    "fitq_q3k4p5": (36, _stream("q3", 32, 10, 2, 1, 4), 28.5, 0x3DFCE181),
+    "fitq_q3k5": (40, _stream("q3", 32, 8, 3, 4, 7), 114.5, 0x3D073D59),
+    "fitq_q3k5p5": (44, _stream("q3", 24, 6, 4, 3, 4), 97.5, 0x3D1DDC2B),
 }
 
 

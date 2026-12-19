@@ -104,7 +104,7 @@ class Recipe:
         codebooks = document["codebooks"]
         # An entry is a codebook name (routed experts at ``expert_bits``) or a table
         # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
-        # A width is an integer or a non-integer rate with whole int16 tiles (FITQ t2p5: 2.5).
+        # A width is an integer or a non-integer rate with whole int16 tiles (FITQp: 2.5).
         valid = isinstance(codebooks, list) and bool(codebooks) and all(
             (isinstance(entry, str) and entry) or (
                 isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
@@ -611,9 +611,10 @@ def _code_record(recipe, codec, plan):
     """What a FITQ package says about its routed experts' codes: name and encoder beam of each stored width, and the
     engine check where it is missing."""
     from . import verify as verifying
+    from .fork import fork_module
     codebook, widths = codec.codebook, _stored_widths(plan)
-    if codebook.marker_suffix != "fitq" or not isinstance(getattr(codebook, "codes", None), dict):
-        return {}
+    if not isinstance(codebook, fork_module("exllamav3.modules.quant.exl3_lib.codebooks.fitq").FitqCodebook):
+        return {}                                                   # not FITQ, or a test's stand-in without an encoder
     codes = [dict(name=codebook.code(bits), beam=codec.options["fitq_keep"]) for bits in widths]
     return dict(**({"expert_code": codes[0] if len(codes) == 1 else codes} if codes else {}),
                 **verifying.engine_gaps(codebook, (*recipe.core_widths, *widths)))

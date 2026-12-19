@@ -42,7 +42,7 @@ from .adapters import first_units
 from .fork import REPOSITORY, fork_module
 from .heldout import Captures
 from .journal import tensor_bytes
-from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, format_fields,
+from .writer import (MANIFEST, adapter_extras, adapter_stored, file_layout, format_fields,
                      package as mc_package,
                      packed_kind, packed_specs, required_features, storage_entry, view_widths)
 
@@ -216,7 +216,6 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
-        _fitq_codes(output, plan, codebook)
         _rotation_records(output, plan, codebook)
         _storage_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
@@ -243,15 +242,6 @@ def _planned_files(output, plan, reader):
         if (output / filename).stat().st_size != plan.sizes[filename] \
                 or _pread(reader.fd(filename), 0, len(header)) != header:
             raise ValueError(f"{filename} differs from its planned header or length")
-
-
-def _fitq_codes(output, plan, codebook):
-    """A package that stores FITQ Q codes carries the encoding codebook's units, and no other package does."""
-    expected = fitq_codes(codebook, plan.modules.values()).get(FITQ_CODES)
-    path = output / FITQ_CODES
-    if (path.read_bytes() if path.is_file() else None) != expected:
-        raise ValueError(f"{FITQ_CODES} differs from the encoding codebook's Q codes" if expected
-                         else f"{FITQ_CODES} in a package without FITQ Q codes")
 
 
 def rotation_records(storage, plan, codebook, modules):
@@ -366,7 +356,6 @@ def plain_package(adapter, plan, codebook, output):
     try:
         _planned_files(output, plan, reader)
         _markers(plan, codebook, reader)
-        _fitq_codes(output, plan, codebook)
     finally:
         reader.close()
     return dict(kind="plain", layout=layout, discovered=discovered.summary(), modules=len(plan.modules),
@@ -391,10 +380,6 @@ class FitqReference:
 
     def __init__(self, codebook):
         self.oracle, self.code = _reference_module("fitq_trellis.py"), codebook.code
-        # A Q code's unit is data of the package: the codebook that encoded it, never the oracle's own default (#802).
-        for code in getattr(codebook, "codes", {}).values():
-            if getattr(code, "value", None) in ("q2", "q3"):
-                self.oracle.UNIT_BITS[code.name] = code.unit_bits
 
     def decode_tiles(self, data, bits):
         # The codebook's code at this width, by name: 32- and 48-int16 tiles are shared by several codes.
@@ -442,7 +427,7 @@ def plugin_tiles(codebook, raw, bits, device):
     elif codebook.marker_suffix == "fitq":
         fitq = fork_module("exllamav3.modules.quant.exl3_lib.fitq")
         output = fitq.reconstruct_rotated(packed, torch.ones(128, dtype=torch.float16, device=device),
-                                          fitq.code_for_width(bits, codebook.codes))
+                                          fitq.code_for_width(bits))
     else:
         output = torch.empty((16, 128), dtype=torch.float16, device=device)
         fork_module("exllamav3.modules.quant.exl3_lib.quantize").ext.reconstruct(
@@ -455,7 +440,7 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
     import numpy as np
     reference = reference or engine_reference(codebook)
     entry = plan.entries[packed_kind(module, bits), module.name + ".trellis"]
-    count, tile_bytes = entry.shape[0] * entry.shape[1], entry.shape[2] * 2   # 32 * bits; t2p5: 80
+    count, tile_bytes = entry.shape[0] * entry.shape[1], entry.shape[2] * 2   # 32 * bits; 2.5 bits: 80
     indices = sorted({0, count - 1, *(i * (count - 1) // 7 for i in range(8))})
     chosen = (indices * 8)[:8]       # the plugin decodes groups of eight output tiles
     reader = Package(output, plan)
