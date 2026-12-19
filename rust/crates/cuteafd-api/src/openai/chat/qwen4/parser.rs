@@ -563,6 +563,12 @@ impl QwenOutputParser {
     }
 }
 
+impl crate::openai::chat::json_answer::JsonContent for QwenOutputParser {
+    fn emit_json(&mut self, text: &str, out: &mut Vec<OutputChunk>) {
+        self.emit_content(text, out);
+    }
+}
+
 impl TextParser for QwenOutputParser {
     fn push(&mut self, text: &str) -> Vec<OutputChunk> { QwenOutputParser::push(self, text) }
     fn finish(&mut self) -> Vec<OutputChunk> { QwenOutputParser::finish(self) }

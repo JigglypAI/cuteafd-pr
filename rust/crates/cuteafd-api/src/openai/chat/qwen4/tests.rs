@@ -528,16 +528,17 @@ mod router {
         let quoted = json!({"example":parsed}).to_string();
         let object = json!({"type":"json_object"});
         let schema = json!({"type":"json_schema","json_schema":{"name":"example","schema":{"type":"object"}}});
-        for (format, text, content, calls, finish) in [
-            (Value::Null, "Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(),
+        for (thinking, format, text, content, calls, finish) in [
+            (false, Value::Null, "Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(),
                 "Plan.\n<tool_call>\nsearch cats\n</tool_call>".to_owned(), 0, "stop"),
-            (Value::Null, format!("Plan.\n{parsed}"), "Plan.".to_owned(), 1, "tool_calls"),
-            (object.clone(), quoted.clone(), quoted.clone(), 0, "stop"),
-            (schema, quoted.clone(), quoted, 0, "stop"),
-            (object, parsed.to_owned(), String::new(), 1, "tool_calls"),
+            (false, Value::Null, format!("Plan.\n{parsed}"), "Plan.".to_owned(), 1, "tool_calls"),
+            (false, object.clone(), quoted.clone(), quoted.clone(), 0, "stop"),
+            (true, object.clone(), format!("plan</think>\n\n{quoted}\n"), quoted.clone(), 0, "stop"),
+            (false, schema, quoted.clone(), quoted, 0, "stop"),
+            (false, object, parsed.to_owned(), String::new(), 1, "tool_calls"),
         ] {
             for streaming in [false, true] {
-                let mut body = json!({"model": MODEL, "stream": streaming, "enable_thinking": false, "tools": tools,
+                let mut body = json!({"model": MODEL, "stream": streaming, "enable_thinking": thinking, "tools": tools,
                     "messages": [{"role": "user", "content": "Search for cats and return JSON."}]});
                 if !format.is_null() { body["response_format"] = format.clone(); }
                 let (status, bytes) = serve(body, &text).await;

@@ -9,11 +9,13 @@ fn tools() -> Option<Vec<ToolDefinition>> {
         parameters: json!({"type":"object","properties":{},"additionalProperties":false}), strict: None }])
 }
 
-fn check<P: TextParser>(close: &'static str, call: &str, make: impl Fn(bool) -> P) {
+fn check<P: JsonContent>(close: &'static str, call: &str, make: impl Fn(bool) -> P) {
     let quoted = json!({"a":"x\\","b":format!("台北 \" {call} {close}")}).to_string();
     let scalar = json!(call).to_string();
     let spaced = format!("\n\n{call}");
-    for answer in [quoted.as_str(), &scalar, call, &spaced] {
+    let padded = format!("\n\n{quoted}\n");
+    let plain = "\n\n{\"a\":1}\n";
+    for answer in [quoted.as_str(), &scalar, call, &spaced, &padded, plain] {
         let wire = format!("plan{close}{answer}");
         for stream in [false, true] {
             for pieces in [vec![wire.as_str()], wire.char_indices().map(|(at, c)| &wire[at..at+c.len_utf8()]).collect()] {
@@ -36,7 +38,19 @@ fn check<P: TextParser>(close: &'static str, call: &str, make: impl Fn(bool) -> 
                     assert_eq!(names, ["refresh"], "{wire}");
                     assert_eq!(parser.tool_calls(), 1);
                 } else {
-                    assert_eq!(raw, answer, "{wire}");
+                    // Use the dialect's ordinary JSON output as the oracle for
+                    // outer whitespace, including when tags occur in strings.
+                    let expected = if answer.starts_with('\n') {
+                        let mut native = make(stream);
+                        let mut output = native.push(&format!("plan{close}{plain}"));
+                        output.extend(native.finish());
+                        let content: String = output.into_iter().filter_map(|chunk| match chunk {
+                            OutputChunk::Raw { content } => Some(content), _ => None,
+                        }).collect();
+                        assert!(content.contains(plain.trim()));
+                        content.replace(plain.trim(), answer.trim())
+                    } else { answer.to_owned() };
+                    assert_eq!(raw, expected, "{wire}");
                     assert!(names.is_empty());
                     assert_eq!(parser.tool_calls(), 0);
                 }
@@ -87,7 +101,7 @@ fn qwen_without_tools_honors_client_stops_in_json_at_every_split() {
 #[test]
 fn qwen_still_stops_at_unquoted_turn_marker() {
     let answer = r#"{"a":"x\\","b":"\"<|im_end|>"}"#;
-    let wire = format!("{answer}<|im_end|>ignored");
+    let wire = format!("\n\n{answer}\n<|im_end|>ignored");
     for cut in wire.char_indices().map(|(at, _)| at).chain([wire.len()]) {
         let mut parser = JsonAnswer::new(qwen4::QwenOutputParser::new(Default::default()), true, None, &[]);
         let mut chunks = parser.push(&wire[..cut]);

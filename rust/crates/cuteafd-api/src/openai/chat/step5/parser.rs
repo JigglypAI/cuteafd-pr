@@ -26,6 +26,12 @@ impl Step5OutputParser {
     }
 }
 
+impl crate::openai::chat::json_answer::JsonContent for Step5OutputParser {
+    fn emit_json(&mut self, text: &str, out: &mut Vec<OutputChunk>) {
+        self.0.emit_json(text, out);
+    }
+}
+
 impl TextParser for Step5OutputParser {
     fn push(&mut self, text: &str) -> Vec<OutputChunk> { self.0.push(text) }
     fn finish(&mut self) -> Vec<OutputChunk> { self.0.finish() }

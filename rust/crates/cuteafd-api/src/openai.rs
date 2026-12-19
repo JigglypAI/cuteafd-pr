@@ -1426,6 +1426,7 @@ fn build_shielded(
             let parser = step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+            // Step-5's template always opens reasoning, as does its native parser.
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 Some(qwen4::parser::THINK_CLOSE), &stop_sequences);
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)))
