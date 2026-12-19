@@ -847,6 +847,13 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
+    fn poll_idle(&mut self) -> Result<()> {
+        // No next begin_persistent while parked. Leave any unfinished events pending.
+        ensure!(!self.graph_active, "Ling scheduler idle inside a graph cycle");
+        if let Some(graphs) = &mut self.graphs { graphs.poll()?; }
+        Ok(())
+    }
+
     fn shutdown(&mut self) -> Result<()> {
         if let Some(done) = self.terminal.retire() { return done; }
         let result = self.terminal_teardown();

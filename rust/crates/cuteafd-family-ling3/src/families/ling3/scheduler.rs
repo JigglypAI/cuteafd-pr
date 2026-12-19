@@ -88,6 +88,7 @@ pub trait Execution<'a> {
     type Ticket;
     fn library(&self) -> &'a NativeLibrary;
     fn require_live(&self) -> Result<()>;
+    fn poll_idle(&mut self) -> Result<()> { Ok(()) }
     fn shutdown(&mut self) -> Result<()>;
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()>;
     /// `Local` for dense and RTX-onboarded routed layers, `Spark` for Spark-hosted ones.
@@ -500,6 +501,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> { self.execution.borrow().require_live() }
+    fn poll_idle(&self) -> Result<()> { self.execution.borrow_mut().poll_idle() }
     fn log_table_stats(&self, _: &str) {}
     fn prefill_device(&self, p: &mut Placement, tokens: &[u32], rows: usize, pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
@@ -696,6 +698,7 @@ mod tests {
         Accept(Vec<Kept>),
         Cancel(usize),
         Complete,
+        PollIdle,
         MtpUpdate(Source, Vec<Catchup>),
         MtpDraft(Vec<Propose>),
         MtpDiscard(usize),
@@ -728,6 +731,7 @@ mod tests {
         type Ticket = (usize, usize);
         fn library(&self) -> &'a NativeLibrary { self.library }
         fn require_live(&self) -> Result<()> { Ok(()) }
+        fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
         fn shutdown(&mut self) -> Result<()> { Ok(()) }
         fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> { Ok(()) }
         fn route(&self, layer: usize) -> FfnRoute { if layer < self.dense { FfnRoute::Local } else { FfnRoute::Spark } }
@@ -829,6 +833,15 @@ mod tests {
 
     const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
         host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
+
+    #[test]
+    fn idle_does_not_start_or_complete_a_step() -> Result<()> {
+        with_adapter(4, 1, |adapter| {
+            adapter.poll_idle()?;
+            assert_eq!(adapter.execution.borrow().calls, [Call::PollIdle]);
+            Ok(())
+        })
+    }
 
     fn with_adapter(layers: usize, dense: usize,
         test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {

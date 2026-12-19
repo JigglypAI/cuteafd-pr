@@ -150,6 +150,8 @@ pub trait Backend<'a> {
     /// Read one complete decode round's table rows, each member's tokens after its history.
     fn prefetch_decode(&self, _members: &[(&[u32], &[u32])]) {}
     fn require_live(&self) -> Result<()>;
+    /// Query outstanding completion markers once before parking. Never wait or submit work.
+    fn poll_idle(&self) -> Result<()> { Ok(()) }
     fn log_table_stats(&self, phase: &str);
     // Family write validation uses the actual cache pool after admission/COW.
     fn prefill_device(&self, placement: &mut Self::Placement, tokens: &[u32], logit_rows: usize,
@@ -775,6 +777,16 @@ mod readiness_tests {
     }
 
     #[test]
+    fn idle_poll_only_precedes_blocking_receive() {
+        let schedule = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1
+            .split_once("\n#[cfg(test)]").unwrap().0;
+        assert_eq!(schedule.matches("engine.poll_idle()").count(), 1);
+        let idle = schedule.split_once("let job = if !busy && media.is_empty() {").unwrap().1
+            .split_once("} else {").unwrap().0;
+        assert!(idle.split_once("engine.poll_idle()?;").unwrap().1.contains("turn.receive("));
+    }
+
+    #[test]
     fn every_publish_site_goes_through_the_gate() {
         let source = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1
             .split_once("\n#[cfg(test)]").unwrap().0;
@@ -1287,6 +1299,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 &reserve, stalled.len());
                         }
                         let job = if !busy && media.is_empty() {
+                            engine.poll_idle()?;
                             match crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(&runtime, receive))? {
                                 Some(job) => job,
                                 None => return Ok(()),

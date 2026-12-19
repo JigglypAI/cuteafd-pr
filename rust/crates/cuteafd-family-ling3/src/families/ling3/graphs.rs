@@ -490,14 +490,34 @@ mod tests {
             assert_eq!(count, expected);
         }
         fixture.configure_capture_nodes(&library, 3)?;
-        // SAFETY: the fixture records no real work. Lazy misses under off
-        // must capture and launch immediately, without a first-touch pass.
+        fixture.queued_experts(&library)?;
+        let marker = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
+        // SAFETY: the fixture owns the marker until the queued copy retires below.
+        // Lazy misses must capture and launch immediately, without a first-touch pass.
         unsafe {
             graphs.begin(Cycle::Verify)?;
             let verify = Key { rows: 12, route: Route::Verify, ..key };
             graphs.run(0, verify, stream.raw, &mut runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, saved| *n = saved)?;
+            library.copy_h2d_async(marker.buffer, &[1], stream.raw)?;
             graphs.complete()?;
         }
+        assert_eq!((runs, graphs.progress(), launches()), (1, 2, 2));
+        // An idle poll must neither synchronize the queued copy nor invent a completion.
+        let snapshot = || decode_graph::device::snapshots().pop().unwrap();
+        let before = snapshot();
+        assert_eq!(before.epochs.event_pending_cycles, 1);
+        graphs.poll()?;
+        let blocked = snapshot();
+        assert_eq!(blocked.epochs.completed, before.epochs.completed);
+        assert_eq!(blocked.epochs.event_pending_cycles, 1);
+        assert_eq!(blocked.pending_capture, before.pending_capture);
+        fixture.advance_queued_experts(&library, 1)?;
+        graphs.poll()?;
+        let after = snapshot();
+        assert_eq!(after.epochs.completed, before.epochs.cycles);
+        assert_eq!(after.epochs.cycles, before.epochs.cycles);
+        assert_eq!((after.epochs.event_pending_cycles, after.pending_capture), (0, 0));
+        assert_eq!((after.epochs.boundary_drains, after.epochs.boundary_wait_us), (0, 0));
         assert_eq!((runs, graphs.progress(), launches()), (1, 2, 2));
         // A recording that fails ends the capture, restores the checkpoint and is terminal.
         let failing = Key { rows: 16, ..key };
