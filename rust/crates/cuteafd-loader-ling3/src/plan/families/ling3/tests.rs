@@ -181,7 +181,10 @@ fn fp8_catalog_preserves_routed_layers_and_activation_classes() {
         let groups = fp8.homogeneous_layers(&(1..8).collect::<Vec<_>>()).unwrap();
         assert_eq!(groups.into_iter().map(|(_, ids)| ids).collect::<Vec<_>>(), vec![(1..6).collect::<Vec<_>>(), vec![6, 7]]);
         let report = input.plan(&cluster(1, 2)).unwrap();
-        assert!(!report.executable() && !report.wip_launchable());
+        let mut text = cluster(1, 2);
+        text.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        assert!(!report.executable());
+        assert_eq!(report.wip_launchable(), input.plan(&text).unwrap().wip_launchable());
     }
 }
 
@@ -222,7 +225,7 @@ fn catalog_refuses_incomplete_mixed_or_orphan_routed_headers() {
 }
 
 #[test]
-fn tiny_layouts_fit_rankwise_and_stay_sizing_only() {
+fn tiny_text_layouts_fit_rankwise_and_gate_mtp_on_one_gpu() {
     let dir = tiny_snapshot(true);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     for (gpus, sparks) in [(1, 2), (2, 2), (1, 0), (2, 0)] {
@@ -231,7 +234,8 @@ fn tiny_layouts_fit_rankwise_and_stay_sizing_only() {
         let report = input.plan(&options).unwrap();
         assert!(report.fits && report.placement_supported && report.sizing_admitted,
             "{gpus} RTX + {sparks}: {:?}", report.hints);
-        assert!(!report.executable() && !report.wip_launchable(), "planned family must not launch");
+        assert!(!report.executable(), "planned family must not launch in release");
+        assert_eq!(report.wip_launchable(), gpus == 1, "NextN requires one RTX");
         let memory = report.memory_layout.as_ref().unwrap();
         assert_eq!(memory.devices.len(), gpus + sparks);
         assert_eq!(report.onboard_layers, Some(if sparks == 0 { 7 } else { report.onboard_layers.unwrap() }));
@@ -964,7 +968,8 @@ fn native_serving_admission_checks_coordinator_shapes_and_spark_only_replies() {
         let input = PlanInput::open_with_families(path, crate::FAMILIES).unwrap();
         let plan_report = |gpus: usize, sparks: usize, decode_rows: u32, concurrency: u64, replies: SparkReplyFormats| {
             let mut options = cluster(gpus, sparks);
-            options.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+            // Text-only checkpoints must remain launchable with the default automatic vision policy.
+            options.vision = cuteafd_loader_plan::plan::MediaMode::Auto;
             options.decode_rows = Some(decode_rows);
             let layout = options.layout.as_mut().unwrap();
             layout.native_mtp_layers = 0;

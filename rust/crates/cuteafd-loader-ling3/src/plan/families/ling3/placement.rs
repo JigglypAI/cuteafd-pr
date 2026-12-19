@@ -241,7 +241,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let replies_ok = !sparks_serve || !settings.replies.can_compress();
     let routed_partition_ok = (sparks == 0 && onboarded == inv.routed.len()) || sparks_serve;
     let mtp_ok = gpus == 1 || !settings.mtp;
-    let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && report.vision == MediaMode::Off
+    let served = matches!(gpus, 1 | 2) && routed_partition_ok && mtp_ok && inv.vision.is_none()
         && coordinator_decode_shape_ok && spark_decode_rows_ok && replies_ok && !settings.record.is_bms()
         && supported_package;
     report.native_serving_admitted = report.sizing_admitted && served;
