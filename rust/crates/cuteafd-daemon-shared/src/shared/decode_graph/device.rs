@@ -461,6 +461,7 @@ struct KeyStats {
     evictions: u64,
     recaptures: u64,
     ghost_hits: u64,
+    eager_unmeasured_cycle: u64,
     cycles: [u64; 5],
     first_seen_ms: u64,
     last_hit_ms: Option<u64>,
@@ -477,7 +478,7 @@ struct KeyStats {
 impl KeyStats {
     fn new(now: u64) -> Box<Self> {
         Box::new(Self { count: 0, hits: 0, misses: 0, captures: 0, evictions: 0,
-            recaptures: 0, ghost_hits: 0, cycles: [0; 5], first_seen_ms: now,
+            recaptures: 0, ghost_hits: 0, eager_unmeasured_cycle: 0, cycles: [0; 5], first_seen_ms: now,
             last_hit_ms: None, hit_intervals: [0; HIT_INTERVALS], interval: now / HIT_INTERVAL_MS,
             capture_bytes: None, native_nodes: None, declared_capture_streams: 1, max_parallel_width: 0,
             spans_devices: false, evicted_since_capture: false })
@@ -593,6 +594,9 @@ pub struct TraceRow {
     evictions: u64,
     recaptures: u64,
     ghost_hits: u64,
+    /// Counts only this key's retained history, including misses before its first capture.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    eager_unmeasured_cycle: u64,
     last_hit_ms: Option<u64>,
     hit_histogram: HitHistogram,
     capture_bytes: Option<u64>,
@@ -3101,6 +3105,7 @@ impl DeviceCache {
             stats.event(site.cycle, 1);
             stats.misses += 1;
             stats.ghost_hits += u64::from(ghost.is_some());
+            stats.eager_unmeasured_cycle += u64::from(blocked_by_cycle);
         }
         for counters in [
             self.counters.entry(site.cycle).or_default(),
@@ -3722,6 +3727,7 @@ fn raw_row(device: i32, basis: Basis, record: &RawRecord, now: u64) -> TraceRow 
                 .into_iter().map(|cycle| (cycle, stats.cycles[cycle as usize])).collect(),
             first_seen_ms: stats.first_seen_ms, hits: stats.hits, misses: stats.misses, captures: stats.captures,
             evictions: stats.evictions, recaptures: stats.recaptures, ghost_hits: stats.ghost_hits,
+            eager_unmeasured_cycle: stats.eager_unmeasured_cycle,
             last_hit_ms: stats.last_hit_ms, hit_histogram: HitHistogram {
                 rolling: true, interval_ms: HIT_INTERVAL_MS, start_ms: start * HIT_INTERVAL_MS, counts },
             capture_bytes: stats.capture_bytes, nodes: stats.native_nodes.or_else(|| matches!(basis, Basis::Nodes { .. }).then_some(record.nodes)),
@@ -3945,17 +3951,27 @@ mod tests {
             }
             cache.complete_lane(0);
             cache.begin_lane(0);
-            assert!(matches!(cache.miss(key(3), adaptive, None, false), Miss::Eager));
+            for n in [3, 3, 5] {
+                assert!(matches!(cache.miss(key(n), adaptive, None, false), Miss::Eager));
+            }
             assert!(matches!(cache.miss(key(4), site(Preference::Eager), None, false), Miss::Eager));
             assert_eq!(cache.pending_bytes, 20);
             cache.measured_capture(20);
             assert!(matches!(cache.miss(key(3), adaptive, None, false), Miss::Capture(_)));
             let snapshot = cache.snapshot();
             for counts in [&snapshot.cycles[&Cycle::Decode], &snapshot.update_sites["test"][&Cycle::Decode]] {
-                assert_eq!(counts.eager_runs, 2);
-                assert_eq!(counts.eager_unmeasured_cycle, 1);
+                assert_eq!(counts.eager_runs, 4);
+                assert_eq!(counts.eager_unmeasured_cycle, 3);
                 assert_eq!(counts.eager_preference, 1);
                 assert_eq!((counts.eager_other, counts.eager_soft_room), (0, 0));
+            }
+            let trace: serde_json::Value = serde_json::from_slice(&cache.trace_snapshot().bytes().unwrap()).unwrap();
+            let rows = trace["graphs"].as_array().unwrap();
+            let row = |id: u64| rows.iter().find(|r| r["key_id"] == id).unwrap();
+            assert_eq!(row(3)["eager_unmeasured_cycle"], 2); // captured on retry
+            assert_eq!(row(5)["eager_unmeasured_cycle"], 1); // still a ghost
+            for id in [1, 2, 4] {
+                assert!(row(id).get("eager_unmeasured_cycle").is_none());
             }
         }
     }
