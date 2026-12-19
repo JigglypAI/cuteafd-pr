@@ -1433,13 +1433,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn fitq_explicit_pairs_preserve_order_for_uniform_and_mixed_layers() -> Result<()> {
+        use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
+        for pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+            for occupied in [&pair[..], &pair[..1], &pair[1..]] {
+                let mut manifest = fixture_geometry(occupied, 4096, 2048, 8);
+                for p in manifest.projections.values_mut() { p.codebook = FitqF32; }
+                assert_eq!(decoder_family_preferring(&manifest.projections, pair)?, *pair);
+                assert!(decoder_family_preferring(&manifest.projections, &[pair[1], pair[0]]).is_err());
+                manifest.projections.values_mut().next().unwrap().codebook = Fitq;
+                assert!(decoder_family_preferring(&manifest.projections, pair).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq_q_tiers_place_their_native_factor_before_the_row_table() -> Result<()> {
         let tiers = [10325, 10235];
         let mut manifest = fixture_geometry(&tiers, 4096, 2048, 8);
-        manifest.decoder_tiers = tiers.to_vec();
+        use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
         for codebook in [cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::FitqF32] {
             manifest.codebook = codebook;
             for projection in manifest.projections.values_mut() { projection.codebook = codebook; }
+            manifest.decoder_tiers = decoder_family_preferring(&manifest.projections, &tiers)?;
+            assert_eq!(manifest.decoder_tiers(), tiers);
+            for bad in [&[][..], &[10235, 10325], &[10325], &[10325, 4], &[25, 3]] {
+                assert!(decoder_family_preferring(&manifest.projections, bad).is_err());
+            }
             let plan = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0)?;
             for (tier, factor) in [0x3d85_617a, 0x3d94_f4b8].into_iter().enumerate() {
                 for plane in ["w13", "w2"] {

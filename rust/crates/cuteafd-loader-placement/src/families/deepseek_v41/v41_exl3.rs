@@ -390,16 +390,30 @@ fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
 /// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
 /// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
 /// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
-/// uniform K3 on k23 and a uniform K5 on k45. FITQ and half-rate MUL1 K=2.5 always resolve
-/// their own pair (`[25, 3]` for K=2.5).
+/// uniform K3 on k23 and a uniform K5 on k45. FITQ can use an explicitly
+/// exported pair, otherwise only t4/q4k6 is inferred. MUL1 K=2.5 always uses [25, 3].
 pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
+    if fitq_projections(projections) {
+        let book = projections.values().next().context("missing FITQ projections")?.codebook;
+        ensure!(projections.values().all(|p| p.codebook == book),
+            "mixed FITQ codebooks or row-scale dtypes in one decoder package");
+        // Ordinary EXL3 preferences carry integer widths. A FITQ marker pair
+        // must match the exported ABI in the declared order, even for an empty tier.
+        if preferred.iter().any(|&key| key > 8) {
+            ensure!(preferred.len() % 2 == 0, "incomplete FITQ decoder pair");
+            return preferred.chunks_exact(2).find(|pair| {
+                cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|native| native.as_slice() == *pair)
+                    && projections.values().all(|p| pair.contains(&p.bits))
+            }).map(<[usize]>::to_vec)
+                .with_context(|| format!("no exported FITQ pair in {preferred:?} covers the routed experts"));
+        }
+        return decoder_family(projections);
+    }
     let family = decoder_family(projections)?;
-    if fitq_projections(projections)
-        || projections.values().any(|p| p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
-    {
+    if projections.values().any(|p| p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5) {
         return Ok(family);
     }
     let covering = preferred.chunks_exact(2).find(|pair| {
