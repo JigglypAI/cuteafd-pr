@@ -593,8 +593,9 @@ def test_moved_capability_probes_parity_and_missing_tree_refusal(tmp_path: Path)
 
 def test_routed_ungated_clamped_relu2_fitq_capability_probe_distinguishes_pins(tmp_path: Path) -> None:
     """#993 Phase 3: supports/require_routed_ungated_clamped_relu2_fitq returns False on
-    pinned 246f3646234f (and incomplete trees), and True only when all ungated clamped_relu2
-    FITQ 2.0 markers plus 2787cc171ee3 physical fc2_counts validation are present."""
+    pre-#993 trees (without clamped_relu2 FITQ 2.0), and True on upgraded trees and the
+    pinned SparkInfer revision (ea3258c57e90) with all ungated clamped_relu2 FITQ 2.0
+    markers plus 2787cc171ee3 physical fc2_counts validation."""
     source, _, _, _ = _make_verified_repo(tmp_path)
     env = minimal_env()
     env["PYTHONPATH"] = os.fspath(source / "python/tools/lib")
@@ -653,5 +654,5 @@ def test_routed_ungated_clamped_relu2_fitq_capability_probe_distinguishes_pins(t
     payload = json.loads(res.stdout)
     assert payload["old"] is False
     assert payload["new"] is True
-    assert payload["real_pin"] is False
+    assert payload["real_pin"] is True
     assert "old-rev" in payload["old_err"] and "clamped_relu2" in payload["old_err"]
