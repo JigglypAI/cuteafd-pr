@@ -245,7 +245,6 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
             .map(|p| p.bits).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(widths("model.language_model.layers."), std::collections::BTreeSet::from([bits]));
         assert!(widths("mtp.").is_empty() && shape.draft_stages == 0, "{codebook} K{bits}");
-        // FITQ projections are the width's code (t2/t2p5/t3/t4, or the Q code the storage map names).
         if codebook == "fitq" {
             let code = cuteafd_loader_io::Exl3Codebook::Fitq.native_name(bits);
             assert!(exl3.projections.values().filter(|p| p.name.starts_with("model.")).all(|p|
@@ -263,7 +262,7 @@ fn mc_package_follows_the_routed_width_family() {
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         // Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4).
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
-        (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")),
+        (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (1046, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, Fitq, None),
         (2, Fitq, None), (3, Fitq, None), (25, Fitq, None),
         (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
         (25, Mcg, None), (25, Mul1, None)] {
@@ -378,8 +377,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
             .plan(&options(1, &manifest, Default::default()))?;
         assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
             "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-        // EXL3_PREFILL=auto sizes the FITQ A8 prefill exports; other codebooks, and the
-        // cooperative-only FITQ t2p5/t3 package (#631), stay exact.
+        // Auto sizes FITQ A8 prefill exports. Other codebooks stay exact.
         if workspace.len() == 2 {
             assert_eq!(workspace[0] != workspace[1], codebook == "fitq",
                 "{codebook} K{bits}: {workspace:?}");
@@ -583,7 +581,6 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
         let package = manifest.parent().unwrap().join("exl3")
             .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
         let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
-        // The t2p5/t3 package (#631) is cooperative A16 only: installed without A8 siblings.
         let a8 = codebook == "fitq";
         for gpus in [1usize, 2] {
             let root = package.join(format!("rtx-tp{gpus}"));

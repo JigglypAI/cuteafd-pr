@@ -30,11 +30,8 @@ const MEASURED: &[MeasuredCells] = &[
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, &["original", "k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S1, R1S2, R1S4]), (KV, &["fp8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original", "k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2, R1S1, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2, R1S1, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
@@ -49,14 +46,14 @@ const MEASURED: &[MeasuredCells] = &[
         (SPECULATOR, &["mtp"]),
         (KV, &["fp8"]),
     ]),
-    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
-    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
     MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
     MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k2", "mul1-k4", "fitq-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k2", "mul1-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
 ];
@@ -132,10 +129,10 @@ mod tests {
     }
 
     #[test]
-    fn fitqp_never_inherits_a_fitq_result() {
-        let (fitq, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
-        assert!(areas(&fitq, CoreView::Original, (1, 0), "dflash2").is_empty());
-        assert_eq!(areas(&fitqp, CoreView::Original, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
+    fn retired_flat_fitq_never_inherits_a_fitqp_measurement() {
+        let (flat, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
+        assert_eq!(areas(&flat, CoreView::K6Compact, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
+        assert!(areas(&fitqp, CoreView::K6Compact, (1, 0), "dflash2").is_empty());
     }
 
     #[test]
@@ -169,7 +166,7 @@ mod tests {
                 for value in *values {
                     let known = match *key {
                         CHECKPOINT => *value == "fp8" || value.split_once("-k").is_some_and(|(codebook, bits)|
-                            ["mcg", "mul1", "fitq", "fitqp"].contains(&codebook) && bits.parse::<u32>().is_ok()),
+                            ["mcg", "mul1", "fitqp"].contains(&codebook) && bits.parse::<u32>().is_ok()),
                         CORE => ALL_CORES.contains(value),
                         LAYOUT => value.strip_suffix("xSpark").and_then(|v| v.split_once("xRTX+"))
                             .is_some_and(|(rtx, sparks)| ["1", "2"].contains(&rtx) && sparks.parse::<usize>().is_ok_and(|n| n <= 8)),

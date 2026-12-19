@@ -362,6 +362,7 @@ impl FamilyModel for Model {
             _ if operand.exl3_codebook().is_some() => {
                 use crate::{families::qwen4::core::compact_core_shape, families::qwen4::core::COMPACT_CORE_WIDTHS};
                 let (bits, codebook) = operand.exl3_codebook().expect("trellis operand");
+                let bits = cuteafd_loader_io::formats::exl3_storage::core_width(bits);
                 let shape = compact_core_shape(&self.cfg, stem)
                     .ok_or_else(|| format!("{stem}: outside the Qwen4 MoE trellis core keep-list"))?;
                 let declared = self.codebook.ok_or_else(|| format!(
@@ -453,7 +454,7 @@ fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<
     let tiers = match (bits, codebook.is_fitq()) {
         (4 | 5, false) => "k45",
         (2 | 3, false) => "k23",
-        (4 | 6, true) => "k4q4k6",
+        (4 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6, true) => "k4q4k6",
         _ => return None,
     };
     Some(format!("qwen4moe:exl3-{tiers}{}", codebook.package_suffix()))

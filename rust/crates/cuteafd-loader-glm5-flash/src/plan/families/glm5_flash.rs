@@ -530,8 +530,8 @@ impl GlmFlashModel {
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
         if let Some((bits, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
-            return require(matches!(bits, 4 | 6), || format!(
-                "{stem}: EXL3 FITQ routed experts run K4 or K6 (the t4/t6 tiers), found K{bits}"));
+            return require(cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS.contains(&bits), || format!(
+                "{stem}: EXL3 FITQ routed experts run K4 or K6 (the t4/q4k6 tiers), found K{bits}"));
         }
         require(operand.is_fp8_block(128, &[ScaleEncoding::F32, ScaleEncoding::Bf16])
             || operand.exl3_routed().is_some_and(|(bits, _)| (3..=4).contains(&bits))
@@ -587,6 +587,7 @@ impl FamilyModel for GlmFlashModel {
                     | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq), || format!(
                     "glm5_flash {stem}: unsupported dense core codebook {}", codebook.marker()))?;
                 let widths = crate::families::glm5_flash::core::NATIVE_CORE_WIDTHS;
+                let bits = cuteafd_loader_io::formats::exl3_storage::core_width(bits);
                 require(widths.contains(&bits), || format!(
                     "glm5_flash {stem}: unsupported dense core width K{bits}; shipping widths {widths:?}; add a native trellis_linear exporter program and family dispatch before loading this width"))?;
                 let shape = self.core_shapes.get(&format!("{stem}.weight"))

@@ -8,7 +8,7 @@ use cuteafd_loader_io::{
     formats::exl3_storage::{
         adopt_declared_codes, check_quantization_config, derive_storage_map,
         fitq_package::check_payloads, parse_storage_metadata,
-        Exl3Codebook, Exl3StorageMap, FITQ_FORMAT_ROTATION,
+        Exl3StorageMap, FITQ_FORMAT_ROTATION,
     },
     read_safetensors_metadata, SafetensorsTensorMetadata,
 };
@@ -309,50 +309,6 @@ mod tests {
         modules.retain(|name, _| !name.contains(".layers.2."));
         let err = plan(&modules, &metadata).unwrap_err();
         assert!(err.to_string().contains(".layers.2."), "{err}");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires the encoder's tiny mixed GLM Flash packages"]
-    fn glm_expert_ranges() -> Result<()> {
-        let samples =
-            std::path::PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").context("samples")?);
-        for mix in ["3P5", "4"] {
-            let root = samples.join(format!("glm5-flash-tiny-FITQp-K3-{mix}M3P25-MC"));
-            for mode in ["original", "k6-compact", "k8-compact"] {
-                let layers = plan_view(&root, mode)?;
-                assert_eq!(layers.len(), if mode == "original" { 2 } else { 3 });
-                for layer in layers.values() {
-                    assert_eq!(
-                        layer.bytes_by_code.values().sum::<u64>(),
-                        layer.stored_bytes
-                    );
-                }
-            }
-            let view = CheckpointView::select(&root, CoreView::K6Compact)?;
-            let config = view.config()?;
-            let headers = selected_headers(&root, view.weight_map().unwrap())?;
-            let mut modules = derive_storage_map(&headers)?;
-            modules.retain(|name, _| routed(name));
-            check_experts(&config, &modules, true)?;
-            if mix == "3P5" {
-                assert!(plan_map(&modules, &serde_json::json!({"bits":4}), 5).is_err());
-            }
-            let up = "model.language_model.layers.3.mlp.experts.0.up_proj";
-            let original = modules[up].bits;
-            modules.get_mut(up).unwrap().bits = if original == 3 { 4 } else { 3 };
-            assert!(check_experts(&config, &modules, true)
-                .unwrap_err()
-                .to_string()
-                .contains("gate/up"));
-            modules.remove(up).unwrap();
-            assert!(check_experts(&config, &modules, true)
-                .unwrap_err()
-                .to_string()
-                .contains(up));
-            modules.retain(|k, _| !k.contains(".layers.3."));
-            assert!(check_experts(&config, &modules, true).is_err());
-        }
         Ok(())
     }
 

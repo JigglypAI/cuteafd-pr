@@ -32,7 +32,7 @@ pub struct V41Exl3Load {
 fn false_value(value: &bool) -> bool { !*value }
 
 /// The decoder tier holding width key `bits`. Tiers are in kernel order, which is not
-/// always ascending: FITQ t2p5 + t3 is [25, 3] (#631).
+/// always ascending: MUL1 K2.5 + K3 uses [25, 3].
 fn tier_index(tiers: &[usize], bits: usize) -> Option<usize> {
     tiers.iter().position(|&tier| tier == bits)
 }
@@ -1141,7 +1141,7 @@ pub(super) mod tests {
             experts: shape,
             naming: crate::V41Exl3Naming::CheckpointNative,
             codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
-            // FITQ-only widths (t2p5) form no MCG family; `fitq_fixture` resolves its own.
+            // FITQ-only markers form no MCG family; `fitq_fixture` resolves its own.
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap_or_default(),
             draft_decoder_tiers: None,
             projections,
@@ -1452,7 +1452,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// FITQ adds one `fitq_srow` load per projection and one F16 row-scale
+    /// FITQ adds one `fitq_srow` load per projection and one native row-scale
     /// table per tier and plane; every other buffer and load matches MCG's.
     #[test]
     fn fitq_residency_places_row_scales_beside_each_tier_slot() -> Result<()> {
