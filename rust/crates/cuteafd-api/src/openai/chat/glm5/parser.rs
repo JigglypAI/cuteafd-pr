@@ -417,7 +417,7 @@ impl GlmOutputParser {
                 if self.streamed && duplicate {
                     call.skip_value = true;
                 }
-                if accepts_string(&call.name, key, self.options.tools.as_deref().unwrap_or_default()) {
+                if xml_string(&call.name, key, self.options.tools.as_deref().unwrap_or_default()) {
                     let label = format!("{}:\"", serde_json::to_string(key).expect("string key"));
                     call.value.push(label.clone());
                     call.string_open = true;
@@ -454,7 +454,6 @@ impl GlmOutputParser {
         };
         let raw = self.take(end);
         self.take(ARG_VALUE_END.len());
-        let tools = self.options.tools.as_deref().unwrap_or_default();
         let call = self.call.as_mut().expect("a call is open");
         let key = call.key.take().expect("a key precedes its value");
         let string_open = call.string_open;
@@ -462,7 +461,8 @@ impl GlmOutputParser {
             call.string_open = false;
             format!("{}\"", json_string_contents(&raw))
         } else {
-            let value = parse_value(&call.name, &key, &raw, tools);
+            let raw = raw.trim();
+            let value: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
             format!("{}:{}", serde_json::to_string(&key).expect("string key"),
                 serde_json::to_string(&value).expect("JSON value"))
         };
@@ -624,32 +624,62 @@ fn excerpt(text: &str) -> String {
     }
 }
 
-fn parse_value(tool: &str, key: &str, raw: &str, tools: &[ToolDefinition]) -> Value {
-    if accepts_string(tool, key, tools) { return Value::String(raw.to_owned()); }
-    let value = raw.trim();
-    serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
-}
-
-/// Whether the declared schema for `tool.key` admits a string, so the raw
-/// `<arg_value>` text is the value itself rather than JSON.
+// Muse only reads direct declarations. GLM and Ling also follow local
+// references before streaming the first byte of an XML argument.
 pub fn accepts_string(tool: &str, key: &str, tools: &[ToolDefinition]) -> bool {
     tools.iter().find(|definition| definition.name == tool)
         .and_then(|definition| definition.parameters.get("properties"))
         .and_then(|properties| properties.get(key))
-        .is_some_and(schema_accepts_string)
+        .is_some_and(|schema| schema_accepts_string(schema, None))
 }
 
-fn schema_accepts_string(schema: &Value) -> bool {
-    let direct = match schema.get("type") {
-        Some(Value::String(kind)) => kind == "string",
-        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("string")),
-        _ => false,
-    };
-    direct
-        || ["anyOf", "oneOf"].into_iter()
-            .filter_map(|key| schema.get(key).and_then(Value::as_array))
-            .flatten()
-            .any(schema_accepts_string)
-        || schema.get("enum").and_then(Value::as_array)
-            .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
+fn xml_string(tool: &str, key: &str, tools: &[ToolDefinition]) -> bool {
+    let Some(tool) = tools.iter().find(|definition| definition.name == tool) else { return false };
+    let root = &tool.parameters;
+    let mut object = root;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if let Some(schema) = object.get("properties").and_then(|properties| properties.get(key)) {
+            return schema_accepts_string(schema, Some(root));
+        }
+        let Some(target) = local_target(object, root, &mut seen) else { return false };
+        object = target;
+    }
+}
+
+// Visit each pointer once per search, even for cyclic or shared definitions.
+fn local_target<'a>(schema: &'a Value, root: &'a Value, seen: &mut std::collections::HashSet<&'a str>) -> Option<&'a Value> {
+    if let Some(pointer) = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')) {
+        if !seen.insert(pointer) { return None; }
+        return root.pointer(pointer);
+    }
+    match schema.get("allOf")?.as_array()?.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+fn schema_accepts_string<'a>(schema: &'a Value, root: Option<&'a Value>) -> bool {
+    let mut pending = vec![schema];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        let direct = match node.get("type") {
+            Some(Value::String(kind)) => kind == "string",
+            Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("string")),
+            _ => false,
+        };
+        if direct || node.get("enum").and_then(Value::as_array)
+            .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string)) {
+            return true;
+        }
+        if let Some(root) = root {
+            pending.extend(local_target(node, root, &mut seen));
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(branches) = node.get(key).and_then(Value::as_array) {
+                pending.extend(branches);
+            }
+        }
+    }
+    false
 }

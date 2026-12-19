@@ -714,6 +714,37 @@ mod streamed_args {
         (chunks, parser.tool_calls())
     }
 
+    #[test]
+    fn local_references_preserve_raw_strings_and_json_numbers() {
+        let params = json!({"type":"object","$ref":"#/$defs/request","$defs":{
+            "request":{"type":"object","properties":{
+                "city":{"allOf":[{"$ref":"#/$defs/name"}]},
+                "days":{"$ref":"#/$defs/count"},
+                "threshold":{"$ref":"#/$defs/cycle"}}},
+            "name":{"type":"string"},"count":{"type":"integer"},"cycle":{"$ref":"#/$defs/cycle"}}});
+        let declarations = vec![tool("get_weather", params)];
+        // Muse's direct-schema helper must retain its independent behavior.
+        assert!(!parser::accepts_string("get_weather", "city", &declarations));
+        let parser_options = options(false, Some(declarations));
+        let wire = concat!("<tool_call>get_weather<arg_key>city</arg_key><arg_value>2</arg_value>",
+            "<arg_key>days</arg_key><arg_value>2</arg_value>",
+            "<arg_key>threshold</arg_key><arg_value>1.0</arg_value></tool_call>");
+        for streaming in [false, true] {
+            for ling in [false, true] {
+                let parser = GlmOutputParser::with_stream_args(parser_options.clone(), streaming);
+                let mut parser = if ling { parser.with_ling_roles() } else { parser };
+                let mut chunks = Vec::new();
+                for ch in wire.chars() {
+                    chunks.extend(parser.push(&ch.to_string()));
+                }
+                chunks.extend(parser.finish());
+                assert_eq!(parser.tool_calls(), 1);
+                assert_eq!(serde_json::from_str::<Value>(&assembled(&chunks)).unwrap(),
+                    json!({"city":"2","days":2,"threshold":1.0}));
+            }
+        }
+    }
+
     /// Every two-way split, including one inside a close tag, must stream the
     /// same bytes the hold path assembles.
     fn assert_streamed_matches_hold(shape: &str, text: &str) {
