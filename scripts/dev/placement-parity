@@ -81,11 +81,14 @@ ARCHIVE_COMMIT = "b23d41047c586a62a1ee0ca1da51b42914e85419"
 ARCHIVE_JOBS = "1698594b593a94531af002d1f8ec5a19122097654fae061367cbfa593d756e4d"
 ARCHIVE_DENSE = "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
 ARCHIVE_DENSE_SHA256 = "87f64a30c4e39cb1f86c431e1dd0c607b304d6fd8077bbe458c92192f2efce36"
+ARCHIVE_PINNED = "python/tools/lib/_pinned_sparkinfer.py"
+ARCHIVE_PINNED_SHA256 = "d3ef20b5edb2c2a3dd08bac496861396ed6df89b77bca441d4f88f9252ecb455"
 SUCCESSOR = {
     parity.MANIFEST: "3df3cde2b330ba11f57293ce6ff606e29bb3b1c562acda896d1a2166da34c143",
     sources.LOCK: "c96d51aa1e4265908d7e9d8ffeb1d2fdc74c61fe74af51b55c2f6fbf875bd9f7",
     parity.JOBS: "6c3ac90eab4937d8ea6f514e2ed43620fbec6d8e1816f60c304fd1c07fd30aa3",
     ARCHIVE_DENSE: "5894c150060f6ffb3c58b7947090da401f4b7667b398eb1cd16e9f140254fb56",
+    ARCHIVE_PINNED: "aec907f56473c1a8d1b6e8442b4de1fa30bf797501109ffc8465835182b50c7c",
 }
 
 
@@ -108,8 +111,10 @@ def historical_checkout(head, destination):
         raise ValueError("wrong archive jobs")
     if inputs[ARCHIVE_DENSE].sha256 != ARCHIVE_DENSE_SHA256:
         raise ValueError("wrong archive dense exporter")
+    if inputs[ARCHIVE_PINNED].sha256 != ARCHIVE_PINNED_SHA256:
+        raise ValueError("wrong archive pinned sparkinfer")
     files = dict(candidate.files)
-    for path in (sources.LOCK, parity.JOBS, ARCHIVE_DENSE):
+    for path in (sources.LOCK, parity.JOBS, ARCHIVE_DENSE, ARCHIVE_PINNED):
         files[path] = inputs[path]
     files.update({f"{sources.FORK}/{path}": entry for path, entry in archived["fork"].files.items()})
     sources.Tree(files).project(destination)
