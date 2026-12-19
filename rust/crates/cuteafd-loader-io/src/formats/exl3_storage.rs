@@ -39,11 +39,16 @@ pub const EXL3_MUL1_MULTIPLIER: u64 = 0x83dc_d12d;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Exl3Codebook { Mcg, Mul1, Fitq }
+pub enum Exl3Codebook {
+    Mcg, Mul1,
+    /// FITQ packages carry the same marker and code ids at both row-scale widths.
+    Fitq,
+    FitqF32,
+}
 impl Exl3Codebook {
     /// Every codebook marker suffix; a module carries at most one.
     pub const MARKERS: [&'static str; 3] = ["mcg", "mul1", "fitq"];
-    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1", Self::Fitq => "fitq" } }
+    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1", Self::Fitq | Self::FitqF32 => "fitq" } }
     pub fn from_marker(marker: &str) -> Option<Self> {
         match marker {
             "mcg" => Some(Self::Mcg),
@@ -55,19 +60,19 @@ impl Exl3Codebook {
     /// The marker multiplier. FITQ has none (its marker holds the bit width,
     /// see [`Self::marker_value`]); zero never equals a FITQ marker payload.
     pub fn multiplier(self) -> u32 {
-        match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::Fitq => 0 }
+        match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::Fitq | Self::FitqF32 => 0 }
     }
     /// The four marker bytes a `bits`-wide module of this codebook stores: FITQ's is the
     /// code id (its width key, [`FITQ_T2P5`] for t2p5).
     pub fn marker_value(self, bits: usize) -> u32 {
-        match self { Self::Fitq => bits as u32, _ => self.multiplier() }
+        match self { Self::Fitq | Self::FitqF32 => bits as u32, _ => self.multiplier() }
     }
     /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
     /// code follows from the width key (t2/t3: the SyAv family; t4/t6: split;
     /// plain8; the Q codes and q4k6 by their code id); an undefined width
     /// yields the bare marker, which no exported program carries.
     pub fn native_name(self, bits: usize) -> &'static str {
-        match (self, bits) {
+        match (self.marker_book(), bits) {
             (Self::Fitq, 2) => "fitq_t2",
             (Self::Fitq, FITQ_T2P5) => "fitq_t2p5",
             (Self::Fitq, FITQ_Q3K2P5) => "fitq_q3k2p5",
@@ -87,12 +92,25 @@ impl Exl3Codebook {
             _ => self.marker(),
         }
     }
-    /// Bytes of the per-output FITQ row scale (`fitq_srow`, F16) that follow
+    pub fn is_fitq(self) -> bool { matches!(self, Self::Fitq | Self::FitqF32) }
+
+    /// For comparisons with marker-only declarations. Never erase the width at dispatch.
+    pub fn marker_book(self) -> Self { if self.is_fitq() { Self::Fitq } else { self } }
+
+    pub fn fitq_export(width: Option<u64>) -> anyhow::Result<Self> {
+        match width {
+            None | Some(2) => Ok(Self::Fitq),
+            Some(4) => Ok(Self::FitqF32),
+            Some(other) => anyhow::bail!("unsupported FITQ export fitq_srow_bytes={other}"),
+        }
+    }
+
+    /// Bytes of the per-output FITQ row scale (`fitq_srow`) that follow
     /// the native tile payload of `outputs` output features; zero otherwise.
     pub fn row_scale_bytes(self, outputs: usize) -> usize {
-        match self { Self::Fitq => 2 * outputs, _ => 0 }
+        match self { Self::Fitq => 2 * outputs, Self::FitqF32 => 4 * outputs, _ => 0 }
     }
-    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::Fitq => "-fitq" } }
+    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::Fitq | Self::FitqF32 => "-fitq" } }
     pub fn package_name(self, family: &str, tiers: &[usize]) -> String {
         format!("exl3-{family}-k{}{}", tier_tag(tiers), self.package_suffix())
     }
@@ -100,14 +118,13 @@ impl Exl3Codebook {
         let actual = match manifest.get("codebook") {
             None => Self::Mcg,
             Some(Value::String(s)) if s == "mul1" => Self::Mul1,
-            Some(Value::String(s)) if s == "fitq" => Self::Fitq,
+            Some(Value::String(s)) if s == "fitq" => Self::fitq_export(manifest.get("fitq_srow_bytes")
+                .map(|v| v.as_u64().ok_or_else(|| anyhow::anyhow!("invalid fitq_srow_bytes {v}"))).transpose()?)?,
             Some(other) => anyhow::bail!("invalid EXL3 AOT manifest codebook {other}"),
         };
         anyhow::ensure!(
             actual == self,
-            "EXL3 AOT manifest codebook ({}) differs from checkpoint ({})",
-            actual.marker(),
-            self.marker()
+            "EXL3 AOT manifest codebook ({actual:?}) differs from checkpoint ({self:?})"
         );
         Ok(())
     }
@@ -119,7 +136,7 @@ impl Exl3Codebook {
         exl3_roots: &[std::path::PathBuf],
     ) -> String {
         let stem = self.package_name(family, tiers);
-        if self == Self::Fitq {
+        if self.is_fitq() {
             return format!(
                 "EXL3 FITQ routed-expert programs are not exported ({stem}/{layout} missing; \
                  refusing fallback to MCG or MUL1; export and install {stem} with --codebook fitq)"
@@ -165,7 +182,7 @@ pub const MUL1_K2P5_TIERS: [usize; 2] = [EXL3_K2P5, 3];
 /// Q3 at 2.5 bits has a fixed unit and shares the 40-int16 tile shape with SyAv.
 /// Only an explicit storage name or the marker distinguishes the two.
 pub const FITQ_Q3K2P5: usize = 10325;
-/// Split 3.5-bit tiles have a fixed unit. No integer Q codes.json or unit header.
+/// Split 3.5-bit tiles have a fixed unit. No codes.json entry.
 pub const FITQ_Q2K3P5: usize = 10235;
 pub const FITQ_Q3K4P5: usize = 10345;
 pub const FITQ_Q3K5: usize = 1035;
@@ -238,9 +255,23 @@ pub const FITQ_CODES_JSON: &str = "codes.json";
 /// kernels read 4 bytes before the table's first row. Other codes bind their table as is.
 pub const FITQ_Q_SROW_HEADER_BYTES: usize = 16;
 
-/// The row-scale header bytes of a `bits`-keyed tier: [`FITQ_Q_SROW_HEADER_BYTES`] for a Q code, else 0.
+/// Fixed MC stream codes carry no unit on disk. The routed kernels consume
+/// fp32(unit) / 2 at byte -4 just like the older package-defined Q codes.
+/// Unit words are the encoder's StreamCode values in exl3_lib/fitq.py.
+pub const fn fitq_fixed_factor(bits: usize) -> Option<u32> {
+    let unit = match bits {
+        FITQ_Q3K2P5 => 0x3e05_617a,
+        FITQ_Q2K3P5 => 0x3e14_f4b8,
+        FITQ_Q3K4P5 => 0x3dfc_e181,
+        FITQ_Q3K5 => 0x3d07_3d59,
+        _ => return None,
+    };
+    Some((f32::from_bits(unit) * 0.5).to_bits())
+}
+
+/// Physical prefix for a routed tier. This never contributes to stored bytes.
 pub const fn fitq_srow_header_bytes(bits: usize) -> usize {
-    if fitq_q(bits) { FITQ_Q_SROW_HEADER_BYTES } else { 0 }
+    if fitq_q(bits) || fitq_fixed_factor(bits).is_some() { FITQ_Q_SROW_HEADER_BYTES } else { 0 }
 }
 
 /// The FP32 bits of each FITQ Q code's `fp32(unit) / 2` in a package's [`FITQ_CODES_JSON`], by
@@ -344,7 +375,7 @@ pub const EXL3_SUFFIXES: [&str; 9] = ["trellis", "suh", "svh", "mcg", "mul1", "f
 /// Pass a classified routed codebook through unless it is FITQ: only GLM 5.3
 /// Flash has FITQ routed-expert programs (the `exl3-glmf-k46-fitq` package).
 pub fn refuse_routed_fitq(family: &str, codebook: Option<Exl3Codebook>) -> anyhow::Result<Option<Exl3Codebook>> {
-    anyhow::ensure!(codebook != Some(Exl3Codebook::Fitq),
+    anyhow::ensure!(!codebook.is_some_and(Exl3Codebook::is_fitq),
         "unsupported {family} routed EXL3 FITQ codebook (FITQ routed experts run on GLM 5.3 Flash only)");
     Ok(codebook)
 }
@@ -411,7 +442,11 @@ pub fn check_fitq_format<'a>(metadata: &Value, modules: impl IntoIterator<Item =
         Some(value) => return Err(format!("{FITQ_FORMAT_KEY} {value} is not a format this build reads \
             (absent: 1.0; {FITQ_FORMAT_ROTATION}: stated rotations)")),
     };
-    for (name, module) in modules.into_iter().filter(|(_, module)| module.codebook == Exl3Codebook::Fitq) {
+    let mut book = None;
+    for (name, module) in modules.into_iter().filter(|(_, module)| module.codebook.is_fitq()) {
+        if *book.get_or_insert(module.codebook) != module.codebook {
+            return Err(format!("{name}: mixed FITQ fitq_srow dtypes in one package"));
+        }
         if module.states_rotation() != stated {
             return Err(if stated {
                 format!("{name}: flat FITQ signs in a {FITQ_FORMAT_KEY} {FITQ_FORMAT_ROTATION} package; no width is implied")
@@ -562,7 +597,15 @@ pub fn exl3_module<'a>(
         ("svh", DType::F16, vec![n], 2 * n as u64),
         (marker, DType::I32, vec![], 4),
     ];
-    if fitq { expected.push(("fitq_srow", DType::F16, vec![n], 2 * n as u64)); }
+    let mut codebook = codebook;
+    if fitq {
+        let dtype = if member("fitq_srow").is_some_and(|t| t.dtype == DType::F32) {
+            codebook = Exl3Codebook::FitqF32;
+            DType::F32
+        } else { DType::F16 };
+        let bytes = n.checked_mul(codebook.row_scale_bytes(1)).ok_or_else(overflow)?;
+        expected.push(("fitq_srow", dtype, vec![n], bytes as u64));
+    }
     for (suffix, dtype, shape, bytes) in expected {
         let Some(tensor) = member(suffix) else {
             return Err(if suffix == marker {
@@ -933,7 +976,7 @@ fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(),
     if declared.and_then(Value::as_str) == Some("fitq_q3k2p5") && !module.states_rotation() {
         return Err("fitq_q3k2p5 requires explicit FITQ format 2 rotations".into());
     }
-    match (module.codebook, declared) {
+    match (module.codebook.marker_book(), declared) {
         (Exl3Codebook::Fitq, Some(value)) if value.as_str() == Some(code) => Ok(()),
         // A code that shares its tile width: headers derive the width, the map names the code.
         (Exl3Codebook::Fitq, Some(value)) if value.as_str().and_then(fitq_declared_key)
@@ -950,7 +993,7 @@ fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(),
 /// rotation block may be padded, and every stored row contributes bytes.
 fn check_fitq_extent(module: &Exl3Module, input: Option<&Value>, logical: Option<&Value>,
     stored: Option<&Value>) -> Result<(), String> {
-    if module.codebook != Exl3Codebook::Fitq || !module.states_rotation() { return Ok(()); }
+    if !module.codebook.is_fitq() || !module.states_rotation() { return Ok(()); }
     let output = module.output_features as u64;
     if input.is_some_and(|v| v.as_u64() != Some(module.input_features as u64))
         || stored.is_some_and(|v| v.as_u64() != Some(output))
@@ -964,7 +1007,7 @@ fn check_fitq_extent(module: &Exl3Module, input: Option<&Value>, logical: Option
 /// `{"input": R_in, "output": R_out}`. No other entry has a rotation.
 fn check_entry_rotation(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
     let [input, output] = module.rotation();
-    match (module.codebook == Exl3Codebook::Fitq && module.states_rotation(), declared) {
+    match (module.codebook.is_fitq() && module.states_rotation(), declared) {
         (true, Some(value)) if *value == serde_json::json!({"input": input, "output": output}) => Ok(()),
         (true, Some(value)) => Err(format!(
             "storage rotation {value} disagrees with the sign records ({input} x {output})")),
@@ -987,7 +1030,7 @@ pub fn adopt_declared_codes(derived: &mut Exl3StorageMap, metadata: &Value) -> a
             check_entry_code(module, declared).map_err(|reason| anyhow::anyhow!("{name}: {reason}"))?;
         }
         let Some(key) = declared.and_then(Value::as_str).and_then(fitq_declared_key) else { continue };
-        anyhow::ensure!(module.codebook == Exl3Codebook::Fitq && trellis_width(key) == trellis_width(module.bits),
+        anyhow::ensure!(module.codebook.is_fitq() && trellis_width(key) == trellis_width(module.bits),
             "{name}: storage code {} on a K{} {} module", bits_tag(key), bits_tag(module.bits), module.codebook.marker());
         anyhow::ensure!(!(fitq_q(key) || key == FITQ_Q3K2P5) || super::exl3_contract::routed(name),
             "{name}: EXL3 FITQ code {} outside routed experts (the Q codes decode in the routed-expert kernels)",
@@ -1315,6 +1358,27 @@ mod tests {
         headers[3].name = format!("{stem}.fitq");
         headers.push(header(&format!("{stem}.fitq_srow"), DType::F16, &[n]));
         headers
+    }
+
+    #[test]
+    fn fitq_srow_width_comes_from_the_headers_and_must_match_the_export() {
+        let mut headers = fitq_projection("core.q_proj", 256, 512, 4);
+        let row = headers.iter_mut().find(|t| t.name.ends_with(".fitq_srow")).unwrap();
+        row.dtype = DType::F32;
+        assert!(derive_storage_map(&headers).is_err());
+        headers.iter_mut().find(|t| t.name.ends_with(".fitq_srow")).unwrap().byte_length = 4 * 256;
+        let modules = derive_storage_map(&headers).unwrap();
+        let book = modules["core.q_proj"].codebook;
+        assert_eq!(book, Exl3Codebook::FitqF32);
+        assert_eq!(book.native_name(4), "fitq_t4");
+        assert_eq!(book.row_scale_bytes(256), 1024);
+        let legacy = serde_json::json!({"codebook":"fitq"});
+        let native = serde_json::json!({"codebook":"fitq","fitq_srow_bytes":4});
+        book.check_aot_manifest(&native).unwrap();
+        assert!(book.check_aot_manifest(&legacy).is_err());
+        assert!(Exl3Codebook::Fitq.check_aot_manifest(&native).is_err());
+        let second = derive_storage_map(&fitq_projection("core.v_proj", 256, 512, 4)).unwrap();
+        assert!(check_fitq_format(&legacy, modules.iter().chain(&second)).unwrap_err().contains("mixed FITQ"));
     }
 
     #[test]

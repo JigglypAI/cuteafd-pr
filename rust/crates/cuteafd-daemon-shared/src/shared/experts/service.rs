@@ -2296,7 +2296,7 @@ impl NativeExpertServiceConfig {
     /// seals one; any other checkpoint's only when it is int8 (`SparkAdmission::with_fitq_prefill`).
     pub fn exl3_exports(&self, codebook: cuteafd_loader_io::Exl3Codebook)
         -> Result<crate::shared::experts::exl3::execution::Exl3Exports> {
-        ensure!(self.fitq_prefill.is_some() || codebook != cuteafd_loader_io::Exl3Codebook::Fitq,
+        ensure!(self.fitq_prefill.is_some() || !codebook.is_fitq(),
             "the coordinator's Spark selection names no FITQ routed prefill");
         let policy = self.fitq_prefill.unwrap_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact);
         Ok(crate::shared::experts::exl3::execution::Exl3Exports { schedule: self.exl3_schedule,

@@ -108,7 +108,7 @@ impl CoreInventory {
     /// Whether a projection of this core is stored in FITQ, which is what int8 prefill runs on. The LM head never does.
     pub fn runs_fitq(&self) -> bool {
         self.projections.iter().any(|(stem, projection)| stem != "lm_head"
-            && projection.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+            && projection.codebook.is_fitq())
     }
 
     pub fn from_checkpoint(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<Self> {
@@ -1302,7 +1302,7 @@ mod tests {
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
             let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
             assert_eq!(fitq_core.projections.len(), mul1_core.projections.len());
-            assert!(fitq_core.projections.values().all(|p| p.codebook == Exl3Codebook::Fitq && p.bits == key
+            assert!(fitq_core.projections.values().all(|p| p.codebook.is_fitq() && p.bits == key
                 && p.codebook.native_name(p.bits) == code));
 
             // Each FITQ shard owns its tiles plus the F16 row scales of its outputs; MUL1 bytes do not move.

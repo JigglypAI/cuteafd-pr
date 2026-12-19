@@ -77,7 +77,7 @@ impl<'a> Rank<'a> {
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
             // EXL3_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
-            if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
+            if engine.fitq_prefill.dense() && weights.codebook.is_fitq() {
                 p.program.bind_a8(engine.programs)
                     .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
@@ -1134,7 +1134,7 @@ mod tests {
         // Only EXL3_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
         // slot (index 1) alone charges their scratch.
         let new = source.split("fn new(engine: &GlmfEngine<'a>").nth(1).unwrap().split("fn slot(").next().unwrap();
-        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {"));
+        assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook.is_fitq() {"));
         assert!(new.contains("program.a8_scratch_bytes().filter(|_| index == 1)"));
     }
 
@@ -1598,7 +1598,7 @@ mod tests {
         };
 
         let make_weights = |side: TrellisSide, book: Exl3Codebook| -> Result<(CoreWeights<'_>, (u64, u64, u64))> {
-            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let tail = book.row_scale_bytes(n);
             let mut weights = CoreWeights {
                 rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
@@ -1985,7 +1985,7 @@ mod tests {
                 "glm5_flash", DecodeGraphBuckets::On, true, buckets128, || req_of(&tp2, 128), aligned128
             )?);
 
-            let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
+            let tail = book.row_scale_bytes(n);
             let mut weights = CoreWeights {
                 rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,

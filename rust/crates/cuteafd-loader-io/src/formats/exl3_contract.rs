@@ -345,7 +345,7 @@ fn check_gptqmodel_manifest_with_role(
     }
     if let Some(declared) = manifest.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = super::exl3_storage::Exl3Codebook::from_marker(declared) {
-            ensure!(derived.is_empty() || derived.values().any(|module| module.codebook == codebook),
+            ensure!(derived.is_empty() || derived.values().any(|module| module.codebook.marker_book() == codebook),
                 "EXL3 manifest codebook={declared:?} disagrees with the safetensors headers");
         }
     }

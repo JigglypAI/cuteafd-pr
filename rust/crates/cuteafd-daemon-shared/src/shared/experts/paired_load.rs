@@ -34,8 +34,9 @@ impl Projection {
         let finite = |values: &[u8]| values.chunks_exact(2).all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00);
         if [".suh", ".svh"].iter().any(|suffix| self.name.ends_with(suffix)) {
             ensure!(finite(destination), "non-finite EXL3 rotation in {}", self.name);
-        } else if self.name.ends_with(".fitq_srow") {
-            ensure!(finite(destination), "non-finite EXL3 FITQ row scale in {}", self.name);
+        } else if let Some(stem) = self.name.strip_suffix(".fitq_srow") {
+            let book = catalog.exl3().context("FITQ scale without a trellis catalog")?.codebook();
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, destination, book)?;
         }
         Ok(read)
     }

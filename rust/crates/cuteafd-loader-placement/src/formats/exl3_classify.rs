@@ -81,7 +81,7 @@ pub fn classify_routed_exl3_codebook(
             );
         };
         anyhow::ensure!(
-            state.srow == (codebook == Exl3Codebook::Fitq),
+            state.srow == (codebook.is_fitq()),
             "{stem}: {family} routed EXL3 {}",
             if state.srow {
                 "row scale .fitq_srow without a .fitq marker"

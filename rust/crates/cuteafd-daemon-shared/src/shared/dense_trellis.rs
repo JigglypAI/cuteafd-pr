@@ -79,7 +79,7 @@ impl CoreWeightLayout {
     /// The checkpoint members of this projection, by suffix.
     fn members(&self) -> Vec<&'static str> {
         let mut members = vec!["trellis", "suh", "svh", self.codebook.marker()];
-        if self.codebook == Exl3Codebook::Fitq { members.push("fitq_srow"); }
+        if self.codebook.is_fitq() { members.push("fitq_srow"); }
         members
     }
 
@@ -181,15 +181,16 @@ impl CoreWeightLayout {
             dense.operand(Operand { device: device.id, buffer: allocation.buffer, lands, bytes })?;
             Ok(allocation)
         };
-        if self.codebook == Exl3Codebook::Fitq {
+        if self.codebook.is_fitq() {
             // The FITQ row scales follow the tiles in the payload owner, in the shard's output order.
             let name = format!("{stem}.fitq_srow");
             let row_scale = crate::shared::checkpoint_read::read_tensor(checkpoint, &name)?;
-            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes, self.codebook)?;
+            let stride = self.codebook.row_scale_bytes(1);
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in bands {
-                let rect = Rect::run(checkpoint, &name, span.start*2..span.end*2)?;
+                let rect = Rect::run(checkpoint, &name, span.start*stride..span.end*stride)?;
                 let size = rect.bytes();
                 lands.push((rect, bytes));
                 bytes += size;

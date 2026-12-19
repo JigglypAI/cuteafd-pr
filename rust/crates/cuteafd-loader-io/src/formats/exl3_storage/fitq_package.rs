@@ -63,14 +63,14 @@ pub fn checked_map(
     check_fitq_format(metadata, &declared).map_err(anyhow::Error::msg)?;
     for (name, module) in &declared {
         ensure!(
-            module.codebook == Exl3Codebook::Fitq,
+            module.codebook.is_fitq(),
             "{name}: expected FITQ"
         );
     }
     Ok(declared)
 }
 
-/// Verify the marker and the binary16 companion payloads. Trellis bytes have
+/// Verify the marker and the companion payloads. Trellis bytes have
 /// no forbidden bit patterns and are never materialized during this pass.
 pub fn check_payloads(
     headers: &[SafetensorsTensorMetadata],
@@ -112,7 +112,7 @@ pub fn check_payloads(
             continue;
         }
         if suffix == "fitq_srow" {
-            crate::formats::dense_trellis::validate_fitq_row_scale(name, &bytes)?;
+            crate::formats::dense_trellis::validate_fitq_row_scale(name, &bytes, module.codebook)?;
             continue;
         }
         for (i, pair) in bytes.chunks_exact(2).enumerate() {
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(trellis_width(key), 40);
         assert_eq!(tile_bytes(key), 80);
         assert_eq!(bits_per_weight(key), 2.5);
-        assert_eq!(fitq_srow_header_bytes(key), 0);
+        assert_eq!(fitq_srow_header_bytes(key), 16);
         assert!(fitq_shares_width(key) && !fitq_q(key));
         assert!(declares_bits(&Value::from(2.5), key));
         for bad in [
@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(trellis_width(key), 56);
         assert_eq!(tile_bytes(key), 112);
         assert_eq!(bits_per_weight(key), 3.5);
-        assert_eq!(fitq_srow_header_bytes(key), 0);
+        assert_eq!(fitq_srow_header_bytes(key), 16);
         assert!(!fitq_shares_width(key));
         for bad in [
             Value::from("3.5"),

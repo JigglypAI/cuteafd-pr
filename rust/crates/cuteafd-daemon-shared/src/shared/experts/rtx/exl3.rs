@@ -277,12 +277,18 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
     let expected_codebook = [cuteafd_loader_io::Exl3Codebook::Mul1, cuteafd_loader_io::Exl3Codebook::Fitq].into_iter()
         .find(|codebook| package_name.ends_with(codebook.package_suffix()))
         .unwrap_or(cuteafd_loader_io::Exl3Codebook::Mcg);
+    let mut package_book = None;
     for (path, capacity) in selected_directories(package, rows, policy, selection, prefill)?.into_iter()
         .zip(selected_capacities(rows, policy, selection)?) {
         let meta: serde_json::Value = serde_json::from_slice(
             &crate::shared::experts::exl3::read_export_manifest_bytes(&path, Some(expected_codebook))?
         )?;
-        expected_codebook.check_aot_manifest(&meta)?;
+        // The directory suffix identifies FITQ only. Its exports must agree on
+        // scale width, then dispatch compares that width to the actual residency.
+        let book = if expected_codebook.is_fitq() {
+            cuteafd_loader_io::Exl3Codebook::fitq_export(meta["fitq_srow_bytes"].as_u64())?
+        } else { expected_codebook };
+        package_book.get_or_insert(book).check_aot_manifest(&meta)?;
         prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
         ensure!(meta["hidden"].as_u64() == Some(geometry.hidden as u64)
             && meta["intermediate"].as_u64() == Some(intermediate)

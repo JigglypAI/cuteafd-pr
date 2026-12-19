@@ -344,6 +344,7 @@ impl<'a> DenseTrellis<'a> {
         let fused = match fused_name {
             Some(name) => {
                 let spec = programs.spec(name)?;
+                check_fitq_stride(&programs.spec(names[1])?.geometry, &spec.geometry)?;
                 let max_rows = validate_fused_manifest(spec, geometry, codebook)?;
                 let (raw_f32, prerotated) = (geometry.side == 2, prerotated(spec));
                 workspace.fused = Some(fused_scratch_bytes(
@@ -366,7 +367,7 @@ impl<'a> DenseTrellis<'a> {
             fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None },
             geometry, workspace, ctas, static_prefill: false,
-            payload_tail: fitq_row_scale_bytes(codebook, geometry), split_every_row,
+            payload_tail: fitq_row_scale_bytes(codebook, geometry, fitq_stride(&programs.spec(names[1])?.geometry)?), split_every_row,
         };
         trellis.workspace.partial = trellis.partial_bytes(geometry.rows);
         Ok(trellis)
@@ -410,7 +411,7 @@ impl<'a> DenseTrellis<'a> {
             static_prefill: true, payload_tail: 0, split_every_row: false })
     }
 
-    /// The payload operand's extent: the native tiles, then a FITQ program's F16 row scales.
+    /// The payload operand's extent: the native tiles, then a FITQ program's native row scales.
     pub fn payload_bytes(&self) -> usize {
         let g = self.geometry;
         g.input * g.output * g.bits / 8 + self.payload_tail
@@ -1070,14 +1071,41 @@ fn thresholds_from_specs(
 }
 
 /// FITQ codes are width-bound: t4 at K4, t6 and q4k6 at K6, plain8 at K8. Their
-/// payload operand is the native tiles followed by the F16 row scales.
+/// payload operand is the native tiles followed by the native row scales.
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
     matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6" | "fitq_q4k6", 6) | ("fitq_plain8", 8))
 }
 
-/// A FITQ core program reads one F16 row scale per output after its tiles.
-fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry) -> usize {
-    if fitq_codebook(codebook, g.bits) { 2 * g.output } else { 0 }
+/// Absent on the original FP16 programs. Reject explicit malformed values.
+fn fitq_stride(geometry: &serde_json::Value) -> Result<usize> {
+    match geometry.get("fitq_srow_bytes") {
+        None => Ok(2),
+        Some(value) => match value.as_u64() {
+            Some(2) => Ok(2),
+            Some(4) => Ok(4),
+            _ => Err(DenseTrellisError::Invalid("FITQ fitq_srow_bytes")),
+        }
+    }
+}
+
+fn check_fitq_stride(a: &serde_json::Value, b: &serde_json::Value) -> Result<()> {
+    if fitq_stride(a)? != fitq_stride(b)? {
+        return Err(DenseTrellisError::Invalid("FITQ row-scale width mismatch"));
+    }
+    Ok(())
+}
+
+/// Compare a checkpoint's physical scale width to the dense package ABI.
+pub fn validate_fitq_srow(manifest: &serde_json::Value, stride: usize) -> Result<()> {
+    if stride != 0 && fitq_stride(&manifest["families"]["dense_trellis_k6"])? != stride {
+        return Err(DenseTrellisError::Invalid("FITQ row-scale width differs from checkpoint"));
+    }
+    Ok(())
+}
+
+/// A FITQ core program reads one native row scale per output after its tiles.
+fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry, stride: usize) -> usize {
+    if fitq_codebook(codebook, g.bits) { stride * g.output } else { 0 }
 }
 
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
@@ -1163,7 +1191,7 @@ pub fn validate_static_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometr
 }
 
 fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook: &str) -> Result<usize> {
-    // fitq_plain8 fused payloads carry the F16 row scales after the tiles (payload_tail).
+    // fitq_plain8 fused payloads carry the native row scales after the tiles (payload_tail).
     if g.bits != 8 || !(matches!(codebook, "mcg" | "mul1") || fitq_codebook(codebook, 8))
         || g.input_dtype != TrellisDType::Bf16 {
         return Err(DenseTrellisError::Invalid("fused K8 geometry/codebook"));
@@ -1210,6 +1238,7 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
     if live_spec.geometry["live_rows"].as_bool() != Some(true) {
         return Err(DenseTrellisError::Invalid("fused K8 _live manifest missing live_rows"));
     }
+    check_fitq_stride(&live_spec.geometry, &base_spec.geometry)?;
     let live_max_rows = validate_fused_manifest(live_spec, g, codebook)?;
     if live_max_rows != base_max_rows {
         return Err(DenseTrellisError::Invalid("fused K8 _live capacity differs from base"));
@@ -1309,9 +1338,13 @@ fn validate_policy(manifest: &serde_json::Value, policy: &DenseTrellisPolicy, ro
     let geometry = DenseTrellisGeometry { input, output, bits, side, rows,
         input_dtype: TrellisDType::Bf16, output_dtype };
     validate_manifest([&specs[0], &specs[1], &specs[2]], geometry, codebook, geometry.workspace()?)?;
+    if fitq_codebook(codebook, bits) {
+        check_fitq_stride(&manifest["families"]["dense_trellis_k6"], &specs[1].geometry)?;
+    }
     policy.check_rotation(&specs[0])?;
     if let Some(fused_name) = policy.fused_program_for(output_dtype) {
         let fused_spec = parse_manifest_spec(entries, fused_name)?;
+        check_fitq_stride(&specs[1].geometry, &fused_spec.geometry)?;
         policy.check_rotation(&fused_spec)?;
         validate_fused_manifest(&fused_spec, geometry, codebook)?;
         names.push(fused_name.to_owned());
@@ -1407,6 +1440,7 @@ fn buffers(stage: &'static str, items: &[(&'static str, Buffer, usize)]) -> Resu
     for &(operand, b, required) in items {
         let reason = if b.ptr.is_null() { "null pointer" }
             else if b.bytes < required { "short extent" }
+            else if matches!(operand, "payload" | "member payload") && b.bytes != required { "payload extent differs from program" }
             else if device < 0 || b.device_id != device { "device mismatch" }
             else if b.flags != 0 { "unsupported flags" }
             else if b.ptr as usize % 16 != 0 { "misaligned pointer" }
@@ -2307,20 +2341,24 @@ mod tests {
     fn fitq_programs_require_their_row_scales_after_the_tiles() {
         for (codebook, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
-            assert_eq!(fitq_row_scale_bytes(codebook, g), 2 * g.output);
+            assert_eq!(fitq_row_scale_bytes(codebook, g, 2), 2 * g.output);
+            assert_eq!(fitq_row_scale_bytes(codebook, g, 4), 4 * g.output);
+            let native = serde_json::json!({"fitq_srow_bytes":4});
+            assert!(check_fitq_stride(&native, &serde_json::json!({})).is_err());
+            assert!(fitq_stride(&serde_json::json!({"fitq_srow_bytes":null})).is_err());
             let mut s = specs(g);
             s[1].geometry["codebook"] = json!(codebook);
             validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
             // A FITQ code at another width is no codebook at all.
             let other = DenseTrellisGeometry { bits: if bits == 6 { 8 } else { 6 }, ..g };
-            assert_eq!(fitq_row_scale_bytes(codebook, other), 0);
+            assert_eq!(fitq_row_scale_bytes(codebook, other, 2), 0);
             let mut s = specs(other);
             s[1].geometry["codebook"] = json!(codebook);
             assert!(validate_manifest([&s[0], &s[1], &s[2]], other, codebook, other.workspace().unwrap()).is_err());
         }
         for codebook in ["mcg", "mul1", "e4m3", "f16"] {
             for bits in [4, 6, 8] {
-                assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }), 0);
+                assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }, 2), 0);
             }
         }
     }
@@ -2719,7 +2757,9 @@ pub fn validate_package_a8_rotated(manifest: &serde_json::Value, input: usize, o
     let Some(program) = &policy.a8_program else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let input = policy.a8_input_program.as_deref().map(|name| parse_manifest_spec(entries, name)).transpose()?;
-    let capacity_rows = validate_a8_manifest(input.as_ref(), &parse_manifest_spec(entries, program)?, &policy)?;
+    let spec = parse_manifest_spec(entries, program)?;
+    check_fitq_stride(&manifest["families"]["dense_trellis_k6"], &spec.geometry)?;
+    let capacity_rows = validate_a8_manifest(input.as_ref(), &spec, &policy)?;
     if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
     let programs = policy.a8_input_program.iter().chain([program]).cloned().collect();
     Ok(Some(A8Bundle { programs, capacity_rows, scratch: fitq_a8_scratch_bytes(capacity_rows, policy.input)? }))
@@ -3398,6 +3438,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         let name = self.policy.a8_program.clone()
             .ok_or(DenseTrellisError::Invalid("FITQ A8 program absent from the row policy"))?;
         let input = self.policy.a8_input_program.as_deref();
+        check_fitq_stride(&self.native.core.spec().geometry, &programs.spec(&name)?.geometry)?;
         let max_rows = validate_a8_manifest(input.map(|name| programs.spec(name)).transpose()?, programs.spec(&name)?,
             &self.policy)?;
         if self.native.geometry.rows > max_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
@@ -3742,6 +3783,10 @@ impl<'a> GroupedTrellis<'a> {
             .map(|name| programs.spec(name));
         let (input, core, output) = (input?, core?, output?);
         let splits = k.div_ceil(1024);
+        let tail = if fitq_codebook(&base.codebook, base.bits) {
+            check_fitq_stride(&programs.spec(&base.native)?.geometry, &core.geometry)?;
+            fitq_stride(&core.geometry)? * n
+        } else { 0 };
         let capacity = grouped.max_rows as u32;
         if base.side != 1 || [input, core, output].iter().any(|spec| spec.capacity_rows != capacity
             || spec.geometry["max_rows"].as_u64() != Some(capacity as u64)
@@ -3788,8 +3833,8 @@ impl<'a> GroupedTrellis<'a> {
             core: programs.program(&grouped.native, GROUPED_CORE)?,
             output: programs.program(&grouped.output_program, GROUPED_OUTPUT)?,
             live, policy: grouped.clone(), k, n, bits: base.bits, ctas,
-            // A FITQ member's payload is its tiles followed by its F16 row scales.
-            payload_bytes: if fitq_codebook(&base.codebook, base.bits) { k*n*base.bits/8 + 2*n } else { k*n*base.bits/8 } })
+            // A FITQ member's payload is its tiles followed by its native row scales.
+            payload_bytes: k*n*base.bits/8 + tail })
     }
 
     pub fn bits(&self) -> usize { self.bits }

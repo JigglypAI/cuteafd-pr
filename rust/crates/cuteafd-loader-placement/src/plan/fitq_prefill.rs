@@ -60,10 +60,10 @@ impl Request {
     pub fn routed_for(self, codebook: Option<cuteafd_loader_io::Exl3Codebook>, ships_a8: bool) -> anyhow::Result<Policy> {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
         // MCG has no int8 form, whatever a package claims.
-        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook, Fitq | Mul1));
+        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook.marker_book(), Fitq | Mul1));
         match self {
             Self::Exact => Ok(Policy::Exact),
-            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook)) => Ok(Policy::Int8),
+            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook.marker_book())) => Ok(Policy::Int8),
             Self::Auto => Ok(Policy::Exact),
             Self::Int8 if runs => Ok(Policy::Int8),
             Self::Int8 => Err(no_int8(&match codebook {
@@ -91,7 +91,7 @@ impl Request {
         match int8_codebook(family) {
             _ if self != Self::Int8 => Ok(()),
             None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-            Some(has) => self.routed_for(codebook, codebook == Some(has)).map(drop),
+            Some(has) => self.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
         }.map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
     }
 }
@@ -213,7 +213,7 @@ pub fn check_a8_form(manifest: &serde_json::Value) -> anyhow::Result<()> {
 /// is not refused.
 pub fn check_spark_replies(policy: Request, codebook: Option<cuteafd_loader_io::Exl3Codebook>, spark_layers: bool,
     prefill_reply: cuteafd_core::SparkReplyFormat) -> anyhow::Result<()> {
-    let fitq = codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq);
+    let fitq = codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq);
     anyhow::ensure!(!(fitq && spark_layers) || prefill_reply == cuteafd_core::SparkReplyFormat::Bf16,
         "SPARK_PREFILL_REPLY_FORMAT compresses Spark prefill replies, which FITQ routed prefill \
          ({KEY}={policy}) cannot produce: its Spark programs write token sums in the core and keep \

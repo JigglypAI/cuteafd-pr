@@ -78,7 +78,7 @@ pub fn visit_view(
         })
         .collect();
     ensure!(
-        modules.values().all(|m| m.codebook == Exl3Codebook::Fitq),
+        modules.values().all(|m| m.codebook.is_fitq()),
         "mixed codebook in FITQ package"
     );
     check_payloads(&members, &modules, |h| {

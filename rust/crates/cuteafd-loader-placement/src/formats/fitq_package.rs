@@ -148,7 +148,7 @@ fn plan_map(
         for (field, bytes) in [
             (&mut entry.trellis, trellis_bytes(k, n, key) as u64),
             (&mut entry.signs, 2 * (k as u64 + n as u64)),
-            (&mut entry.row_scales, 2 * n as u64),
+            (&mut entry.row_scales, module.codebook.row_scale_bytes(n) as u64),
             (&mut entry.markers, 4),
         ] {
             add(field, bytes)?;

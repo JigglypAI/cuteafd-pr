@@ -256,7 +256,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
         let segment_width = working.selected_ranks().contains(&rank)
             .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
-        let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
+        let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
         let resolved = catalog.worker_prefill_by_codebook(requested)?;
         return Ok((exl3_owner_bytes_for(family, geometry, extent, segment_width, fitq)?, resolved));
     }
@@ -306,7 +306,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
 fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
-    if (codebook == cuteafd_loader_io::Exl3Codebook::Fitq || resolved.routed())
+    if (codebook.is_fitq() || resolved.routed())
         && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
         tracing::info!(%requested, %resolved, %package, "EXL3 Spark routed prefill plan");
     }
@@ -962,7 +962,7 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
         _ => None,
     };
     let family = family.to_owned();
-    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
+    let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
     Ok(move |extent| {
         if let Some(artifacts) = &artifacts {
             return mxfp4_owner_bytes(geometry, artifacts, coded, extent);

@@ -2092,7 +2092,7 @@ pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits:
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_SPLIT_TIERS, FITQ_SYAV_TIERS};
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
     let package = book.package_name("qwen4moe", &bits);
-    let a8 = book == cuteafd_loader_io::Exl3Codebook::Fitq && (bits == FITQ_SPLIT_TIERS || bits == FITQ_SYAV_TIERS);
+    let a8 = book.is_fitq() && (bits == FITQ_SPLIT_TIERS || bits == FITQ_SYAV_TIERS);
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {

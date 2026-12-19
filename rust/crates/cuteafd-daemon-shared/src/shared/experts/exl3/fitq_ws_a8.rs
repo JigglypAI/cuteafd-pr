@@ -6,7 +6,7 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use cuteafd_loader_io::formats::exl3_storage::{fitq_q, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
+use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
     FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -146,10 +146,11 @@ const SYAV_ZERO_POINT: f64 = 421.0 / 256.0;
 /// (`FITQ_WS_A8_CODE_MAX_MAG`); for SyAv, `(128 + 421/256) * u_t` bounds `|q - centre| * u_t`.
 fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
     // Q fragments are centered at twice the code's centre. The resident header
-    // carries fp32(unit)/2 from this package, never the reference's default.
-    if fitq_q(bits) {
+    // carries fp32(unit)/2 from the MC marker or the legacy codes.json.
+    if fitq_srow_header_bytes(bits) != 0 {
         let centre2 = match bits {
             FITQ_Q2K2 => 30, FITQ_Q2K3 => 36, FITQ_Q3K2 => 45, FITQ_Q3K3 => 53,
+            FITQ_Q3K2P5 => 45, FITQ_Q2K3P5 => 42, FITQ_Q3K4P5 => 57, FITQ_Q3K5 => 229,
             _ => bail!("unknown FITQ Q code {bits}"),
         };
         let Some(half) = factor.filter(|v| v.is_finite() && *v > 0.0) else {
@@ -173,6 +174,10 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
 /// checkpoint still ships its family's pair (the other tier empty), so a duplicate or
 /// single tier is a malformed export.
 pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
+    if matches!(bits, [FITQ_Q3K2P5, FITQ_Q2K3P5] | [FITQ_Q2K3P5, 4 | FITQ_Q3K4P5]
+        | [4, FITQ_Q3K4P5 | FITQ_Q3K5] | [FITQ_Q3K4P5, FITQ_Q3K5]) {
+        return Ok(());
+    }
     let mut sorted = bits.to_vec();
     sorted.sort_unstable();
     ensure!([SPLIT_TIERS, SYAV_TIERS, FITQ_Q2_TIERS, FITQ_Q3_TIERS].iter().any(|family| sorted == family),
@@ -184,14 +189,14 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
 /// Read the same rows as the native FC2 pointer. An empty Q tier retains a
 /// 16-byte addressable pad, which contains no scales and need not be initialized.
 pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader_placement::V41Exl3ResidentBuffer,
-    raw: &'a [u8], rows: usize, hidden: usize) -> Result<(&'a [u8], Option<f32>)> {
+    raw: &'a [u8], rows: usize, hidden: usize, stride: usize) -> Result<(&'a [u8], Option<f32>)> {
     super::execution::fitq_q_unit_header(bits, spec)?;
     ensure!(raw.len() == spec.bytes, "FITQ WS A8 row-scale read differs from residency");
-    if !fitq_q(bits) { return Ok((raw, None)); }
+    if fitq_srow_header_bytes(bits) == 0 { return Ok((raw, None)); }
     let (header, payload) = raw.split_at(FITQ_Q_SROW_HEADER_BYTES);
     ensure!(header.chunks_exact(4).zip(&spec.initial_words).all(|(word, expected)| word == expected.to_le_bytes()),
         "FITQ Q tier {bits} device unit header differs from package codes.json");
-    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(2))
+    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(stride))
         .ok_or_else(|| anyhow::anyhow!("FITQ Q FC2 row-scale extent overflow"))?;
     ensure!(payload.len() == if rows == 0 { 16 } else { bytes },
         "FITQ Q tier {bits} FC2 row-scale payload differs from {rows} rows of {hidden}");
@@ -209,25 +214,37 @@ fn f16_magnitude(bits: u16) -> Option<f32> {
     }
 }
 
-/// Per-row, per-H128-block maxima of |x| over an F16 `[rows, hidden]` table. Only a tier's
+pub(super) trait Scale: Copy {
+    fn magnitude(self) -> Option<f32>;
+}
+
+impl Scale for u16 {
+    fn magnitude(self) -> Option<f32> { f16_magnitude(self) }
+}
+
+impl Scale for f32 {
+    fn magnitude(self) -> Option<f32> { self.is_finite().then_some(self.abs()) }
+}
+
+/// Per-row, per-H128-block maxima of |x| over a native `[rows, hidden]` table. Only a tier's
 /// FC2 table may be empty: a layer whose experts all sit in the other tier (Python skips it).
-fn block_maxima(table: &[u16], hidden: usize, what: &str, empty: bool) -> Result<(usize, Vec<f32>)> {
+fn block_maxima(table: &[impl Scale], hidden: usize, what: &str, empty: bool) -> Result<(usize, Vec<f32>)> {
     ensure!((empty || !table.is_empty()) && table.len() % hidden == 0,
         "FITQ WS A8 {what} element count {} is not a positive multiple of {hidden}", table.len());
     let blocks = table.chunks_exact(128).map(|block| block.iter().try_fold(0f32, |max, &bits|
-        f16_magnitude(bits).map(|value| max.max(value))))
+        bits.magnitude().map(|value| max.max(value))))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 requires finite w2 row scales and down_svh"))?;
     Ok((table.len() / hidden, blocks))
 }
 
 /// Host copies of one resident layer's FC2 scale tables, as bound to the kernel.
-pub(super) struct ScaleTables<'s> {
+pub(super) struct ScaleTables<'s, T> {
     pub hidden: usize,
     pub bits: [usize; 2],
     pub q_factors: [Option<f32>; 2],
-    /// Each tier's raw F16 `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
-    pub w2_srow: [&'s [u16]; 2],
+    /// Each tier's native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
+    pub w2_srow: [&'s [T]; 2],
     /// F16 `down_svh`, `[svh_rows, hidden]`.
     pub down_svh: &'s [u16],
     /// The resident descriptor map's words.
@@ -239,7 +256,7 @@ pub(super) struct ScaleTables<'s> {
 
 /// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope
 /// (`compute_fitq_w2_scale_bound` with `broadcast_svh=False` and a descriptor map).
-pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
+pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result<f64> {
     let hidden = tables.hidden;
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
     check_tiers(&tables.bits)?;
@@ -340,7 +357,7 @@ mod tests {
             };
             let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
             raw.extend_from_slice(&block[..256]);
-            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128)?;
+            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128, 2)?;
             Ok((halves(rows), unit))
         };
         for (blocks, expected) in [([high, low], 45.0 * f64::from(f32::from_bits(factors[&FITQ_Q3K2]))),
@@ -378,7 +395,7 @@ mod tests {
                     initial_words: vec![0, 0, 0, factors[&key] as i32] };
                 let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
                 raw.resize(32, 0xff); // A NaN if the unused addressable pad is read as F16.
-                let (empty, unit) = w2_rows(key, &spec, &raw, 0, 128)?;
+                let (empty, unit) = w2_rows(key, &spec, &raw, 0, 128, 2)?;
                 assert!(empty.is_empty());
                 assert_eq!(unit, Some(factor));
                 let expected = centres[tier] * f64::from(factor);
@@ -399,10 +416,10 @@ mod tests {
                 for invalid in [None, Some(0.0), Some(-factor), Some(f32::INFINITY), Some(f32::NAN)] {
                     assert!(code_max_magnitude(key, invalid).is_err());
                 }
-                assert!(w2_rows(key, &spec, &raw, 1, 128).is_err());
-                assert!(w2_rows(key, &spec, &raw[..15], 0, 128).is_err());
+                assert!(w2_rows(key, &spec, &raw, 1, 128, 2).is_err());
+                assert!(w2_rows(key, &spec, &raw[..15], 0, 128, 2).is_err());
                 raw[12] ^= 1;
-                assert!(w2_rows(key, &spec, &raw, 0, 128).is_err());
+                assert!(w2_rows(key, &spec, &raw, 0, 128, 2).is_err());
             }
         }
         Ok(())
@@ -451,7 +468,7 @@ mod tests {
                 let name = format!("tier{tier}_w2_srow");
                 let spec = layout.buffers.iter().find(|b| b.name == name).unwrap();
                 let raw = stage(&name)?;
-                let (payload, factor) = w2_rows(key, spec, &raw, layout.projection_counts[tier][2], hidden)?;
+                let (payload, factor) = w2_rows(key, spec, &raw, layout.projection_counts[tier][2], hidden, 2)?;
                 rows[tier] = halves(payload);
                 q_factors[tier] = factor;
             }

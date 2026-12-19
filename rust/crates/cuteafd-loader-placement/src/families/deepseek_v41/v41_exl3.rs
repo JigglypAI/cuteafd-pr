@@ -73,7 +73,7 @@ impl V41Exl3Projection {
 
     /// Stored members: trellis, suh, svh and the marker, plus FITQ's fitq_srow.
     pub fn stored_tensors(&self) -> usize {
-        4 + usize::from(self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+        4 + usize::from(self.codebook.is_fitq())
     }
 
     pub fn trellis_bytes(&self) -> usize {
@@ -99,12 +99,12 @@ impl V41Exl3Projection {
             ),
             // FITQ format 2 signs carry their rotation width in their shape ([`Exl3Module::rotation`]);
             // format 1.0's flat ones take the arms below.
-            "suh" if tensor.shape.len() == 2 && self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq => (
+            "suh" if tensor.shape.len() == 2 && self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.input_features / self.input_rotation, self.input_rotation],
                 self.input_features * 2,
             ),
-            "svh" if tensor.shape.len() == 2 && self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq => (
+            "svh" if tensor.shape.len() == 2 && self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.output_features / 128, 128],
                 self.output_features * 2,
@@ -120,10 +120,10 @@ impl V41Exl3Projection {
                 self.output_features * 2,
             ),
             // FITQ's per-output row scale, copied raw beside the tier payload.
-            "fitq_srow" if self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq => (
-                DType::F16,
+            "fitq_srow" if self.codebook.is_fitq() => (
+                if self.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 { DType::F32 } else { DType::F16 },
                 vec![self.output_features],
-                self.output_features * 2,
+                self.codebook.row_scale_bytes(self.output_features),
             ),
             marker if marker == self.codebook.marker() => (DType::I32, vec![], 4),
             _ => anyhow::bail!("unexpected EXL3 tensor {}", tensor.name),
@@ -404,7 +404,7 @@ pub fn decoder_family(
 }
 
 fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
-    projections.values().any(|p| p.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+    projections.values().any(|p| p.codebook.is_fitq())
 }
 
 /// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
@@ -605,7 +605,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
-                derived.values().any(|module| module.codebook == codebook),
+                derived.values().any(|module| module.codebook.marker_book() == codebook),
                 "quantization_config.codebook={declared:?} disagrees with the safetensors headers ({})",
                 manifest.codebook.marker()
             );
@@ -838,12 +838,12 @@ fn build_deepseek_v4_manifest(
                         (2..=6).contains(&module.bits)
                             || (module.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
                                 && matches!(
-                                    module.codebook,
+                                    module.codebook.marker_book(),
                                     cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
                                         | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                                 ))
                             || (cuteafd_loader_io::formats::exl3_storage::fitq_q(module.bits)
-                                && module.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq),
+                                && module.codebook.is_fitq()),
                         "projection {name} is K{}; the expert kernels run K2..K6 (and MUL1 K2.5, FITQ t2p5 and Q codes)",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(module.bits)
                     );

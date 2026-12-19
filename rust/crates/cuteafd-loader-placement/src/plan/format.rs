@@ -296,7 +296,7 @@ impl QuantOperand {
     /// FITQ is excluded: only GLM Flash runs FITQ routed experts, and it reads
     /// [`Self::exl3_codebook`] for them.
     pub fn exl3_routed(&self) -> Option<(usize, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook)> {
-        self.exl3_codebook().filter(|&(_, codebook)| codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+        self.exl3_codebook().filter(|&(_, codebook)| !codebook.is_fitq())
     }
 
     /// EXL3 trellis bits and the marker-selected codebook (`mcg`, `mul1` or `fitq`).
@@ -718,7 +718,7 @@ fn detect_exl3(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOpe
         global_scale: None,
         input_scale: None,
         companions: [module.codebook.marker(), "suh", "svh"].into_iter()
-            .chain((module.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq).then_some("fitq_srow"))
+            .chain((module.codebook.is_fitq()).then_some("fitq_srow"))
             .map(Into::into).collect(),
         expert_scale: None,
     })

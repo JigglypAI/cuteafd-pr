@@ -251,7 +251,7 @@ impl Exl3ReductionPlan {
             for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation", "mul1_routed_decode"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
-            for key in ["bits", "swiglu_limit", "output_dtype",
+            for key in ["bits", "fitq_srow_bytes", "swiglu_limit", "output_dtype",
                 "hidden", "intermediate", "experts", "top_k", "sparkinfer_revision"] {
                 result.push(meta[key].clone());
             }
@@ -318,6 +318,8 @@ struct Manifest {
     /// Absent for default MCG; `"mul1"` or `"fitq"` for MUL1 or FITQ exports.
     #[serde(default)]
     codebook: Option<String>,
+    #[serde(default = "default_fitq_stride")]
+    fitq_srow_bytes: u64,
     /// `null` for an unclamped SwiGLU (GLM).
     swiglu_limit: Option<f32>,
     /// Absent for SiLU; otherwise the family's expert arithmetic (`situ`, `silu_post_clamp`, `relu2`).
@@ -370,6 +372,7 @@ struct Manifest {
     #[serde(default)]
     warp_specialized: bool,
 }
+fn default_fitq_stride() -> u64 { 2 }
 fn default_route_block() -> usize { 8 }
 
 /// The native launches of one layer binding (`Manifest::dispatch`).
@@ -450,7 +453,7 @@ impl Manifest {
         // Three shipped contracts: FP8 K32 wire rows in, BF16 sums out (MCG/MUL1);
         // BF16 rows decoded per member in, BF16 sums out (FITQ, #659); or BF16 rows
         // in, native FP32 sums out (FP32-reply families, #662).
-        let fitq = self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
+        let fitq = self.codebook()?.is_fitq();
         let wire = self.wire_input()?;
         ensure!(self.row_addresses && !self.direct
             && ((self.output_dtype == "bf16" && wire != fitq)
@@ -492,7 +495,7 @@ impl Manifest {
         match self.codebook.as_deref() {
             None => Ok(cuteafd_loader_io::Exl3Codebook::Mcg),
             Some("mul1") => Ok(cuteafd_loader_io::Exl3Codebook::Mul1),
-            Some("fitq") => Ok(cuteafd_loader_io::Exl3Codebook::Fitq),
+            Some("fitq") => cuteafd_loader_io::Exl3Codebook::fitq_export(Some(self.fitq_srow_bytes)),
             Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
             Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
         }
@@ -614,7 +617,7 @@ impl Manifest {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
             (Some("a8"), Some(contract)) => {
-                ensure!(self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq && !self.direct
+                ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
                     && (!self.row_addresses || self.bits.iter().all(|bits| matches!(bits, 4 | 6)))
                     && !self.wire_input()?
@@ -623,7 +626,7 @@ impl Manifest {
                 // The tiers are the export's own (bound against the checkpoint's residency
                 // tiers); only tiers the pinned kernel cannot certify are refused (#680).
                 super::fitq_ws_a8::check_tiers(&self.bits)?;
-                if cuteafd_loader_io::formats::exl3_storage::fitq_q(self.bits[0]) {
+                if self.bits.iter().any(|&key| cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(key) != 0) {
                     ensure!(self.warp_specialized && contract.broadcast_suh != contract.shared_fc1_rotation,
                         "FITQ Q WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
                          PerExpertGU");
@@ -656,7 +659,7 @@ impl Manifest {
     fn fused_sum(&self) -> Result<bool> {
         let Some(contract) = &self.fitq_ws_a16_fused_sum else { return Ok(false) };
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
-        ensure!(self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq && self.fitq_ws_a8()?.is_none()
+        ensure!(self.codebook()?.is_fitq() && self.fitq_ws_a8()?.is_none()
             && self.warp_specialized && !self.direct && !self.row_addresses && !self.wire_input()?
             && self.fc2_dtype()? == PartialFc2Dtype::Fp16 && self.is_gated(),
             "EXL3 fused top-k sum must be a packed-route BF16-input gated FITQ WS A16 program");
@@ -692,7 +695,7 @@ impl Manifest {
         }
         let core_has_svh = self.objects[0].pointer_slots.iter().any(|name| name == "down_svh_ptr");
         let core_has_out = self.objects[0].pointer_slots.iter().any(|name| name == "output_ptr");
-        if a8 && cuteafd_loader_io::formats::exl3_storage::fitq_q(self.bits[0]) {
+        if a8 && self.bits.iter().any(|&key| cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(key) != 0) {
             ensure!(core_has_svh && self.objects[0].scalar_slots.iter().any(|name| name == "accum_shift"),
                 "FITQ Q WS A8 core lacks its down_svh_ptr or certified accum_shift");
         }
@@ -703,7 +706,7 @@ impl Manifest {
             ensure!(
                 core_has_svh
                     && core_has_out
-                    && self.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq
+                    && self.codebook()?.is_fitq()
                     && bits == [2, 3]
                     && self.warp_specialized
                     && !self.direct
@@ -751,7 +754,7 @@ impl Manifest {
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
             && self.bits.len() == 2 && self.wire_input()? == self.row_addresses;
         if compact && self.row_addresses {
-            ensure!(self.is_gated() && self.codebook()? != cuteafd_loader_io::Exl3Codebook::Fitq,
+            ensure!(self.is_gated() && !self.codebook()?.is_fitq(),
                 "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
         }
@@ -808,7 +811,7 @@ impl Manifest {
         ensure!(codebook == layout.codebook,
             "EXL3 export codebook ({}) differs from checkpoint ({})",
             codebook.marker(), layout.codebook.marker());
-        if codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
+        if codebook.is_fitq() {
             for (tier, &bits) in layout.tiers.iter().enumerate() {
                 for (_, source) in &tier_weight_sources(codebook, tier)[4..] {
                     let table = layout.buffers.iter().find(|buffer| &buffer.name == source)
@@ -1153,10 +1156,10 @@ impl<'a> Exl3Workspace<'a> {
 
 /// The resident buffers behind one tier's weight pointer fields. The
 /// `w13_global`/`w2_global` slots take FP32 unit scales for MCG/MUL1 and the
-/// tier's raw F16 `fitq_srow` tables for FITQ (the kernel applies srow * unit/2).
+/// tier's native `fitq_srow` tables for FITQ (the kernel applies srow * unit/2).
 fn tier_weight_sources(codebook: cuteafd_loader_io::Exl3Codebook, tier: usize) -> [(&'static str, String); 6] {
     let (w13_global, w2_global) = match codebook {
-        cuteafd_loader_io::Exl3Codebook::Fitq => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
+        cuteafd_loader_io::Exl3Codebook::Fitq | cuteafd_loader_io::Exl3Codebook::FitqF32 => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
         cuteafd_loader_io::Exl3Codebook::Mcg | cuteafd_loader_io::Exl3Codebook::Mul1 => ("unit_scales".into(), "unit_scales".into()),
     };
     [
@@ -1170,7 +1173,7 @@ fn tier_weight_sources(codebook: cuteafd_loader_io::Exl3Codebook, tier: usize) -
 }
 
 /// A FITQ Q tier's row-scale table must open with its 16-byte unit header, whose last word is the
-/// code's `fp32(unit) / 2` from the package's codes.json (positive and finite); other codes carry none.
+/// code's `fp32(unit) / 2` from its marker or codes.json (positive and finite); other codes carry none.
 /// The residency holds the only copy of that word, so its value is proven where the loader writes it
 /// (`fitq_q_tiers_take_the_unit_of_their_own_code`).
 pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader_placement::V41Exl3ResidentBuffer) -> Result<()> {
@@ -1181,9 +1184,12 @@ pub(super) fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader_placement::
     }
     let factor = (table.initial_words.len() == header / 4 && table.bytes > header)
         .then(|| f32::from_bits(table.initial_words[header / 4 - 1] as u32));
+    if let Some(expected) = cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor(bits) {
+        ensure!(factor.map(f32::to_bits) == Some(expected), "FITQ tier {bits} has a noncanonical unit header");
+    }
     ensure!(factor.is_some_and(|factor| factor.is_finite() && factor > 0.0)
             && table.initial_words[..header / 4 - 1].iter().all(|&word| word == 0),
-        "FITQ Q row-scale table {} lacks its unit header (fp32(unit) / 2 from the package's codes.json)", table.name);
+        "FITQ Q row-scale table {} lacks its unit header (fp32(unit) / 2 from its marker or codes.json)", table.name);
     Ok(())
 }
 
@@ -1733,7 +1739,7 @@ impl<'a> Exl3Execution<'a> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         meta.fitq_ws_a8()?;
         let geometry = meta.segment_geometry()?;
-        let fitq = meta.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
+        let fitq = meta.codebook()?.is_fitq();
         let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
         Ok((geometry, ingress, fitq))
     }
@@ -1746,7 +1752,7 @@ impl<'a> Exl3Execution<'a> {
         meta.validate_shared_segment_zeroed()?;
         meta.fitq_ws_a8()?;
         let geometry = meta.segment_geometry()?;
-        let fitq = meta.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
+        let fitq = meta.codebook()?.is_fitq();
         let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
         Ok((geometry, ingress, fitq))
     }
@@ -2123,7 +2129,7 @@ impl<'a> Exl3Execution<'a> {
                 let source_bits = *weight.layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
                 for (field, source) in tier_weight_sources(weight.layout.codebook, source_tier) {
                     let mut buffer = weight.buffer(&source)?;
-                    if field.ends_with("_global") && weight.layout.codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
+                    if field.ends_with("_global") && weight.layout.codebook.is_fitq() {
                         buffer = fitq_row_scale_rows(source_bits, buffer)?;
                     }
                     pointers.insert(format!("t{tier}_{field}_ptr"), buffer);

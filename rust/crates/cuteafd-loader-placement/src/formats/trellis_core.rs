@@ -80,7 +80,7 @@ impl CoreWeightLayout {
     pub fn width(&self) -> usize { core_width(self.bits) }
 
     /// Bytes of the `trellis` owner: the native tiles, then a FITQ shard's
-    /// F16 row scales for its outputs.
+    /// native row scales for its outputs.
     pub fn payload_bytes(&self) -> Result<usize> {
         let [n, k] = self.shape;
         n.checked_mul(k).and_then(|v| v.checked_mul(self.width())).map(|v| v / 8)
@@ -451,6 +451,8 @@ pub fn read_projections(
             names.into_iter().collect::<Vec<_>>().join(", "));
     }
     let mut projections = BTreeMap::new();
+    // Dense readers also run on a selected subset of the storage map.
+    let mut fitq_book = None;
     let mut view_codes = BTreeMap::<usize, &'static str>::new();
     for (stem, members) in format::group_by_stem(&selected) {
         if !members.contains_key("trellis") { continue; }
@@ -470,6 +472,10 @@ pub fn read_projections(
             "{stem}: unsupported fractional dense core width K{}",
             bits_tag(module.bits)
         );
+        if module.codebook.is_fitq() {
+            ensure!(*fitq_book.get_or_insert(module.codebook) == module.codebook,
+                "{stem}: mixed FITQ fitq_srow dtypes in the dense core");
+        }
         let width = core_width(module.bits);
         contract.validate_width(&stem, width)?;
         if contract.view_varying {

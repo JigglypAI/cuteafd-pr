@@ -98,7 +98,7 @@ impl DenseTrellisCheckpoint<'_> {
 
 /// Owned native bytes, read through the checkpoint's ordinary tensor reader.
 /// Codebook markers are validated on the host and never uploaded to the GPU.
-/// A FITQ shard's payload is its tiles followed by the shard's F16 row scales
+/// A FITQ shard's payload is its tiles followed by the shard's native row scales
 /// in output order (the FITQ native trellis programs read them from there).
 #[derive(Debug)]
 pub struct LoadedDenseTrellis {
@@ -128,26 +128,37 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
     let svh = load("svh")?;
     let checkpoint = DenseTrellisCheckpoint { shape: [module.output_features,module.input_features],
         bits: super::exl3_storage::core_width(module.bits), payload: &payload, suh: &suh, svh: &svh };
-    if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
+    if module.codebook.is_fitq() {
         ensure!(matches!(checkpoint.bits, 4 | 6 | 8),
             "{stem}: dense FITQ supports K4/K6/K8 only (got K{})",
             super::exl3_storage::bits_tag(module.bits));
     }
     let mut shard = checkpoint.native_shard(side,rank,ranks)?;
-    if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
+    if module.codebook.is_fitq() {
         let row_scale = load("fitq_srow")?;
-        ensure!(row_scale.len() == 2 * module.output_features,
+        let stride = module.codebook.row_scale_bytes(1);
+        ensure!(row_scale.len() == stride * module.output_features,
             "{stem}.fitq_srow: {} bytes for {} outputs", row_scale.len(), module.output_features);
-        validate_fitq_row_scale(stem, &row_scale)?;
+        validate_fitq_row_scale(stem, &row_scale, module.codebook)?;
         let local_n = shard.shape[0];
         let n0 = match side { TrellisSide::Output => rank * local_n, TrellisSide::Input => 0 };
-        shard.payload.extend_from_slice(&row_scale[2 * n0..2 * (n0 + local_n)]);
+        shard.payload.extend_from_slice(&row_scale[stride * n0..stride * (n0 + local_n)]);
     }
     Ok(LoadedDenseTrellis { codebook: module.codebook, shard })
 }
 
-/// FITQ row scales are F16, finite and positive (MC-FITQ layout, section 2).
-pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8]) -> anyhow::Result<()> {
+/// Validate at the stored precision without converting the payload.
+pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8], book: super::exl3_storage::Exl3Codebook) -> anyhow::Result<()> {
+    anyhow::ensure!(book.is_fitq(), "{stem}: unexpected FITQ row scales");
+    if book == super::exl3_storage::Exl3Codebook::FitqF32 {
+        anyhow::ensure!(bytes.len() % 4 == 0, "{stem}.fitq_srow: invalid F32 byte extent");
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            let scale = f32::from_le_bytes(word.try_into()?);
+            anyhow::ensure!(scale.is_finite() && scale > 0.0,
+                "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not finite and positive");
+        }
+        return Ok(());
+    }
     anyhow::ensure!(bytes.len() % 2 == 0, "{stem}.fitq_srow: odd F16 byte extent");
     for (index, pair) in bytes.chunks_exact(2).enumerate() {
         let half = u16::from_le_bytes([pair[0], pair[1]]);
