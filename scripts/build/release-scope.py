@@ -178,11 +178,20 @@ def entry_scopes(repo, entry, environ=None):
                 and values.get('EXPERT_BACKEND') == 'local' and values.get('VISION') == 'off'):
             require(values.get('FAMILY', 'nemochonk') == 'nemochonk', 'conflicting pinned Nano family')
             snapshot = wip.checkpoint_snapshot(values)
-            if snapshot is None or not any((snapshot / name).is_file() for name in ('config.json', 'params.json')):
-                scopes = wip.family_scopes([], wip.read_config)
-                scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = 'nemochonk_nano:mxfp4'
-                scopes['CUTEAFD_WIP_NEMOCHONK_AOT'] = 'ON'
-                return 'nemochonk', values, scopes
+            if snapshot is not None:
+                for name in ('config.json', 'params.json'):
+                    if (snapshot / name).is_file():
+                        cfg = json.loads((snapshot / name).read_text())
+                        require(isinstance(cfg, dict) and wip.checkpoint_family._is_nemochonk_config(cfg)
+                                and cfg.get('dim') == 3072 and cfg['moe'].get('expert_hidden_dim') == 4096
+                                and cfg['moe']['expert_latent_dim'] == 768
+                                and cfg['moe'].get('experts_fake_quant') == 'mxfp4',
+                                'pinned Nano metadata conflicts with the MXFP4 TP1 profile')
+                        break
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = 'nemochonk_nano:mxfp4'
+            scopes['CUTEAFD_WIP_NEMOCHONK_AOT'] = 'ON'
+            return 'nemochonk', values, scopes
         family, scopes = wip.config_scopes(values)
     return family, values, scopes
 
@@ -633,6 +642,11 @@ def check_inventory(root, role, wanted, symbols=None):
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
+                if 'nemochonk_nano:mxfp4' in entry['experts']:
+                    names = {p.get('name') for p in programs if p.get('family') == 'nemochonk'
+                             and p.get('geometry', {}).get('route') == 'narrow_fused'}
+                    require({'nemochonk_index_topk_decode_h4_m64', 'nemochonk_index_topk_decode_h4_m128'} <= names,
+                            'PROGRAMS.json lacks NemoChonk Nano narrow decode at m64 or m128')
                 if entry['family'] == 'ernie55_flash':
                     # This shared checker is needed only by the local
                     # coordinator inventory, never the stdin-only Spark leg.
