@@ -1173,3 +1173,42 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
     assert len(twins_real) > 0
 
     assert not torch.cuda.is_initialized(), "offline SM120 AOT export must never initialize CUDA"
+
+
+def test_nano_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer, monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Program:
+        name: str
+        geometry: dict
+
+    changes = {}
+
+    def compile_topk(**kwargs):
+        return Program("nemochonk_index_topk_decode_h4_logical", {
+            **kwargs, "route": "paged_fused", "deterministic": True,
+            "runtime_sm_count": False, "supertile_tokens": 0, **changes,
+        })
+
+    module = sys.modules["b12x.integration.cuteafd.nemochonk_attn"]
+    monkeypatch.setattr(module, "compile_nemochonk_index_topk_aot", compile_topk)
+    work = list(exporter.nano_serving_programs())
+    work += live_nemochonk.nemochonk_live_twins(work)
+    seen = set()
+    for _, _, op, params, factory in work:
+        if op != "index_topk":
+            continue
+        if params["mode"] == "prefill":
+            assert factory.func is compile_topk
+            continue
+        g = factory().geometry
+        assert g["route"] == "narrow_fused"
+        seen.add((g["max_rows"], g["live_rows"]))
+        for override in ({"num_heads": 64}, {"minimum_sms": 48}, {"deterministic": False},
+                         {"runtime_sm_count": True}, {"max_rows": 256}, {"supertile_tokens": 128}):
+            changes = override
+            with pytest.raises(ValueError, match="unexpected Nano narrow indexer"):
+                factory()
+        changes = {}
+    assert seen == {(cap, live) for cap in (64, 128) for live in (False, True)}

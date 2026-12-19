@@ -164,6 +164,7 @@ def export_jobs(ernie55f_target=False):
     # The current release cells also include Qwen Next, whose old example path
     # has retired cards. Its live checkpoint still needs native workspace inputs.
     experts.add("qwen4:exl3-k45")
+    experts.add("nemochonk_nano:mxfp4")
     # Inkling 2 has no live example config yet; its MXFP8 W8A8, native dynamic-amax
     # NVFP4 W4A4 and K4 MC EXL3 expert packages are registered here.
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
@@ -178,7 +179,7 @@ def export_jobs(ernie55f_target=False):
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
-                  "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32"]
+                  "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",
@@ -204,12 +205,12 @@ def export_jobs(ernie55f_target=False):
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,
                 "--role", "coordinator", *codebook_args]))
-        elif kind in ("fp8", "bf16"):
+        elif kind in ("fp8", "bf16") or expert == "nemochonk_nano:mxfp4":
             geometry = family + ("_bf16" if kind == "bf16" else "")
             suffix = "-bf16-weights" if kind == "bf16" else ""
             jobs.append((f"fp8/fp8-{family}{suffix}", "package_fp8_moe_aot.py", [
                 "--geometry", geometry, "--capacities", native_capacities,
-                "--layouts", "tp1,tp2", "--role", "coordinator"]))
+                "--layouts", "tp1" if family == "nemochonk_nano" else "tp1,tp2", "--role", "coordinator"]))
         elif family in ("inkling2", "inkling2_mini") and kind in ("mxfp8", "nvfp4a4"):
             jobs.append((f"fp8/fp8-{family}-{kind}", "package_fp8_moe_aot.py", [
                 "--geometry", f"{family}_{kind.removesuffix('a4')}", "--capacities", native_capacities,

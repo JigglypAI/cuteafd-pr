@@ -4202,8 +4202,17 @@ impl<'a> NemoChonkIndexTopK<'a> {
         }
         let g = &spec.geometry;
         let narrow_fused = uses_narrow_fused_decode(desc.index_heads, max_rows, mode, desc.topk);
+        // The shared serving table distinguishes Nano's barrier-free narrow
+        // indexer from co-resident fused kernels. Standalone SparkInfer records
+        // the underlying paged_fused route for the same narrow ABI.
+        let nano_serving = desc == NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::NANO)
+            && matches!(max_rows, DECODE_ROWS | WIDE_DECODE_ROWS)
+            && output_space == NemoChonkIndexSpace::Logical
+            && g["route"].as_str() == Some("narrow_fused")
+            && g.get("minimum_sms").is_none();
         let expected_route = match mode {
             NemoChonkMqaMode::Prefill => "packed_contiguous",
+            NemoChonkMqaMode::Decode if narrow_fused && nano_serving => "narrow_fused",
             NemoChonkMqaMode::Decode if narrow_fused => "paged_fused",
             NemoChonkMqaMode::Decode => "paged_tiled",
         };
@@ -6810,6 +6819,17 @@ mod tests {
             true,
         )
         .unwrap();
+
+        let mut serving = idx_spec.clone();
+        serving.geometry["route"] = json!("narrow_fused");
+        let validate_serving = |spec: &ProgramSpec| {
+            NemoChonkIndexTopK::validate_spec(
+                spec, idx, NemoChonkMqaMode::Decode, 64, NemoChonkIndexSpace::Logical, true,
+            )
+        };
+        validate_serving(&serving).unwrap();
+        serving.geometry["minimum_sms"] = json!(48);
+        assert!(validate_serving(&serving).is_err());
 
         // Flash H=8 m128 narrow-head deterministic paged_fused
         let flash_idx = NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::FLASH);

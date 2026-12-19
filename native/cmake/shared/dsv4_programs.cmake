@@ -35,6 +35,13 @@ set(CUTEAFD_PROGRAM_GEOMETRY "")
 if(CUTEAFD_ENABLE_DSV4_AOT)
   set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_DSV4_GEOMETRY}")
 endif()
+if(CUTEAFD_DSV4_CAPABILITY EQUAL 120 AND "nemochonk_nano:mxfp4" IN_LIST CUTEAFD_EXPERT_FAMILIES)
+  if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+    set(CUTEAFD_PROGRAM_GEOMETRY "nemochonk_nano")
+  else()
+    set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},nemochonk_nano")
+  endif()
+endif()
 if(CUTEAFD_ENABLE_GLM_AOT)
   # glm = GLM 5.x, glm2 = one GPU of its two-GPU head split.
   string(REPLACE ";" "," glm_geometries "${CUTEAFD_GLM_GEOMETRIES}")
@@ -403,6 +410,8 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
       elseif(_ns STREQUAL "ergo" AND (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)ergo_"
              OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "ergo" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)))
         set(_ns_active ON)
+      elseif(_ns STREQUAL "nemochonk" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)nemochonk_nano(,|$)")
+        set(_ns_active ON)
       elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe_fp8)(,|$)")
         set(_ns_active ON)
       elseif(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"
@@ -474,6 +483,7 @@ add_custom_command(
   ${pmul_import_command}
   COMMAND sh -c "${CMAKE_AR} qcs '${CUTEAFD_DSV4_ARCHIVE}' '${CUTEAFD_DSV4_DIR}'/*.o"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}" ${pmul_import_inputs}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_nemochonk_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ernie55_aot.py"

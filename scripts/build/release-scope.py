@@ -170,6 +170,19 @@ def entry_scopes(repo, entry, environ=None):
     if entry.get('family'):
         values['FAMILY'] = entry['family']
     with _scoped_hf_environ(environ):
+        # The pinned local Nano qualification profiles also feed offline placement
+        # inventories. Only this exact checkpoint can supply a missing config.
+        if ((values.get('MODEL_ID'), values.get('MODEL_REVISION')) ==
+                ('mistralai/NemoChonk-Nano-95B-A7B-Preview', '734979ee6f2e51b194a223139ce58b00f7a6dde2')
+                and values.get('RTX_GPUS') == '1' and values.get('SPARK_COUNT') == '0'
+                and values.get('EXPERT_BACKEND') == 'local' and values.get('VISION') == 'off'):
+            require(values.get('FAMILY', 'nemochonk') == 'nemochonk', 'conflicting pinned Nano family')
+            snapshot = wip.checkpoint_snapshot(values)
+            if snapshot is None or not any((snapshot / name).is_file() for name in ('config.json', 'params.json')):
+                scopes = wip.family_scopes([], wip.read_config)
+                scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = 'nemochonk_nano:mxfp4'
+                scopes['CUTEAFD_WIP_NEMOCHONK_AOT'] = 'ON'
+                return 'nemochonk', values, scopes
         family, scopes = wip.config_scopes(values)
     return family, values, scopes
 
@@ -339,6 +352,8 @@ def requirements(repo, matrix, scope):
         elif family == 'ernie55_flash':
             # Both HCA head geometries share the ERNIE target/drafter table.
             programs = {'ernie55f', 'dense_trellis_k6'}
+        elif family == 'nemochonk':
+            programs = {'nemochonk'}
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling3':
@@ -700,8 +715,8 @@ def check_inventory(root, role, wanted, symbols=None):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
                         require(metadata.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
                                 f'{package}: FITQ row-scale width mismatch')
-                elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item == 'step5:bf16':
-                    suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind == 'fp8' else '-' + kind
+                elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in ('step5:bf16', 'nemochonk_nano:mxfp4'):
+                    suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind
                     if item == 'step5:nvfp4':
                         suffix = '-nvfp4a4'
                     layouts = [f'tp{entry["spark_tp"]}'] if role == 'expert' else ['tp1']
