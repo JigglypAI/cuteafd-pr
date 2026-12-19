@@ -60,7 +60,7 @@ def _load_sparkinfer_trellis_validators(monkeypatch):
 
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_PLANAR", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     fused_k8_scope = _exec_ast_symbols(
         fused_k8_py,

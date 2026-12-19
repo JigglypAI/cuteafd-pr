@@ -11,7 +11,9 @@ FORK = FORK_B12X / "integration/cuteafd"
 def _fitq_bits():
     path = FORK_B12X / "gemm/trellis_linear/_fitq.py"
     tree = ast.parse(path.read_text())
-    assigns = [node for node in tree.body if isinstance(node, ast.Assign)]
+    selected = {"FITQ_T4", "FITQ_T6", "FITQ_Q4K6", "FITQ_PLAIN8", "FITQ_PLANAR", "FITQ_BITS"}
+    assigns = [node for node in tree.body if isinstance(node, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id in selected for t in node.targets)]
     namespace = {}
     exec(compile(ast.Module(body=assigns, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["FITQ_BITS"]
@@ -19,7 +21,7 @@ def _fitq_bits():
 
 def geometry(module):
     tree = ast.parse((FORK / (module + ".py")).read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "geometry"]
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ("_srow_geometry", "geometry")]
     namespace = {"ABI_VERSION": 1, "CTAS_PER_SM": 4}
     if module == "trellis_linear":
         namespace["FITQ_BITS"] = _fitq_bits()
