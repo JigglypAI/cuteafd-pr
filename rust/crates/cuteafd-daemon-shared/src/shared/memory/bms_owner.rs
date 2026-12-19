@@ -137,6 +137,10 @@ mod tests {
         ("glm5/engine.rs", "\"glm.usage.lookup\""),
         ("glm5/engine.rs", "&format!(\"glm.usage.{kind}.{slot}\")"),
         ("glm5/weights.rs", "\"glm.load.rope_alpha\""),
+        // Token I/O and both lane constructors use the admitted demand group.
+        ("kimi_k3/admission.rs", "&group"),
+        ("kimi_k3/draft.rs", "\"Kimi K6 draft head scratch\""),
+        ("kimi_k3/draft.rs", "\"Kimi FP8 draft head scratch\""),
         ("mimo_v2/engine.rs", "\"mimo/transport/peer\""),
         ("mimo_v2/engine.rs", "&format!(\"mimo/owner-{rank}/state.prefill_kv_wide\")"),
         ("mimo_v2/engine.rs", "&format!(\"{prefix}.{name}\")"),
