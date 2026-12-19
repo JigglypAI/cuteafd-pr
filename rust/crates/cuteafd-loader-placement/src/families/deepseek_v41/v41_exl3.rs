@@ -275,9 +275,6 @@ pub struct V41Exl3Manifest {
     pub storage: Exl3StorageSource,
     /// Explicit LayerRotation contract, bound only by Ling catalog admission.
     pub ling3: Option<crate::family_options::LingRoutedMeta>,
-    /// FP32 bits of `fp32(unit) / 2` of each FITQ Q decoder tier (by width key), from the
-    /// package's `codes.json`: the header word in front of the tier's row-scale tables.
-    pub fitq_q_units: BTreeMap<usize, u32>,
     pub resident_bytes: super::v41_exl3_residency::ResidentBytesCache,
 }
 
@@ -336,32 +333,15 @@ pub fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
     use cuteafd_loader_io::formats::exl3_storage::{
-        bits_tag, fitq_q, tier_tag, Exl3Codebook, EXL3_K2P5, FITQ_Q2_TIERS, FITQ_Q3_TIERS,
-        FITQ_SPLIT_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SYAV_TIERS, FITQ_T2P5, MUL1_K2P5_TIERS,
+        bits_tag, tier_tag, Exl3Codebook, EXL3_K2P5, FITQ_SPLIT_TIERS, MUL1_K2P5_TIERS,
     };
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
-    // FITQ routed programs decode one trellis family: the split t4/t6 pair, the SyAv
-    // t2/t3 pair (#619), the SyAv t2p5/t3 pair (#631) or a Q pair (Q3 or Q2 at K2/K3, #796),
-    // a uniform checkpoint keeping the other tier empty. The t2p5 pair is ordered t2p5 then t3
-    // (its width key 25 sorts last).
     if fitq_projections(projections) {
         ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
         let widths = format!("K{{{}}}", bits.iter().map(|&b| tier_tag(&[b])).collect::<Vec<_>>().join(", "));
-        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SPLIT_TIERS, [4, 6], FITQ_Q3_TIERS, FITQ_Q2_TIERS]
-            .into_iter().find(|tiers| bits.iter().all(|b| tiers.contains(b))) {
-            return Ok(tiers.to_vec());
-        }
-        ensure!(!bits.iter().any(|&b| fitq_q(b)),
-            "unsupported: EXL3 FITQ routed experts at {widths}: a FITQ Q routed package decodes one Q pair \
-             (q3k2/q3k3 or q2k2/q2k3), with no other code");
-        ensure!(!(bits.contains(&2) && bits.contains(&FITQ_T2P5)),
-            "unsupported: EXL3 FITQ routed experts at {widths} mix t2 and t2p5; a FITQ SyAv routed package \
-             decodes t2/t3 or t2p5/t3");
-        ensure!(!bits.iter().all(|b| matches!(*b, 2 | FITQ_T2P5 | 3 | 4 | 6)),
-            "unsupported: EXL3 FITQ routed experts at {widths} mix SyAv (t2/t2p5/t3) and split (t4/t6) widths; \
-             a FITQ routed package decodes one family");
-        anyhow::bail!("unsupported: EXL3 FITQ routed experts at {widths} (FITQ expert tiers are t2/t3, t2p5/t3, t4/t6, \
-            q3k2/q3k3 or q2k2/q2k3)");
+        ensure!(bits.iter().all(|b| FITQ_SPLIT_TIERS.contains(b)),
+            "unsupported: EXL3 FITQ routed experts at {widths}");
+        return Ok(FITQ_SPLIT_TIERS.to_vec());
     }
     // ExLlamaV3 half-rate MUL1 K=2.5 (width key 25, 40 int16/tile) decodes in the
     // ordered [25, 3] (k2p53-mul1) package, either uniform K=2.5 (leaving K=3 empty;
@@ -598,10 +578,6 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
         TierScope::Routed
     };
     let mut manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
-    let all_tiers: Vec<usize> = manifest.decoder_tiers.iter().copied()
-        .chain(manifest.draft_decoder_tiers.iter().flatten().copied())
-        .collect::<BTreeSet<_>>().into_iter().collect();
-    manifest.fitq_q_units = fitq_q_units(view, &all_tiers)?;
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
@@ -837,15 +813,10 @@ fn build_deepseek_v4_manifest(
                     ensure!(
                         (2..=6).contains(&module.bits)
                             || (module.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
-                                && matches!(
-                                    module.codebook.marker_book(),
-                                    cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
-                                        | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                                ))
-                            || ((cuteafd_loader_io::formats::exl3_storage::fitq_q(module.bits)
-                                || module.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)
-                                && module.codebook.is_fitq()),
-                        "projection {name} is K{}; the expert kernels run K2..K6 (and MUL1 K2.5, FITQ t2p5 and Q codes)",
+                                && module.codebook == cuteafd_loader_io::Exl3Codebook::Mul1)
+                            || (module.codebook.is_fitq()
+                                && cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(module.bits)),
+                        "projection {name} has unsupported K{}",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(module.bits)
                     );
                     ensure!(
@@ -910,30 +881,8 @@ fn build_deepseek_v4_manifest(
         projections,
         storage,
         ling3: None,
-        fitq_q_units: BTreeMap::new(),
         resident_bytes: Default::default(),
     })
-}
-
-/// The `fp32(unit) / 2` header word of every FITQ Q decoder tier, from the package's own
-/// `codes.json` (#802): the unit is data of the encoded weights, so a Q package without it, or
-/// without an entry for one of its Q tiers, is refused. Never a built-in default.
-fn fitq_q_units(view: &crate::plan::checkpoint::CheckpointView, tiers: &[usize]) -> Result<BTreeMap<usize, u32>> {
-    use cuteafd_loader_io::formats::exl3_storage::{bits_tag, fitq_q, fitq_q_unit_factors, FITQ_CODES_JSON};
-    let q_tiers = tiers.iter().copied().filter(|&bits| fitq_q(bits)).collect::<Vec<_>>();
-    if q_tiers.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let path = view.snapshot().join(FITQ_CODES_JSON);
-    let bytes = view.fitq_codes().with_context(|| format!(
-        "the routed experts store FITQ Q codes, whose units are data of the package: {} is missing",
-        path.display()))?;
-    let factors = fitq_q_unit_factors(&path.display().to_string(), bytes)?;
-    q_tiers.into_iter().map(|bits| {
-        let factor = factors.get(&bits).copied().with_context(|| format!(
-            "{} has no unit for fitq_{}, a decoder tier of the routed experts", path.display(), bits_tag(bits)))?;
-        Ok((bits, factor))
-    }).collect()
 }
 
 #[cfg(test)]
@@ -1450,7 +1399,7 @@ mod tests {
         let (_, _, shape, mcg) = deepseek_v4_publication_with(|name| if name.contains("down") { 6 } else { 4 }, &[]);
         let headers = fitq_headers(&mcg);
         let parsed = read_publication(&config, &[], shape, &headers, &[3, 4]).unwrap();
-        assert_eq!(parsed.decoder_tiers(), &[4, 6]);
+        assert_eq!(parsed.decoder_tiers(), &[4, 1046]);
         for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
             parsed.projections[tensor.name.rsplit_once('.').unwrap().0].validate_tensor(tensor).unwrap();
         }
@@ -1474,89 +1423,6 @@ mod tests {
         k3[wide].shape[2] = 16 * 3;
         k3[wide].byte_length = k3[wide].byte_length / 4 * 3;
         assert!(read_publication(&config, &[], shape, &k3, &[3, 4]).is_err());
-    }
-
-    /// FITQ SyAv routed experts (t2/t3, #619) resolve the (2,3) decoder pair whatever the
-    /// family's preferred pair; K2 and K3 share it, and SyAv beside split widths is refused.
-    #[test]
-    fn fitq_syav_routed_experts_resolve_k23_and_refuse_split_mixes() {
-        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
-            "bits": 2, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
-        for (bits, preferred) in [(2, &[4, 5][..]), (3, &[4, 5]), (2, &[2, 3]), (3, &[])] {
-            let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
-            let headers = fitq_headers(&mcg);
-            let parsed = read_publication(&config, &[], shape, &headers, preferred).unwrap();
-            assert_eq!((parsed.codebook(), parsed.decoder_tiers()), (cuteafd_loader_io::Exl3Codebook::Fitq, &[2, 3][..]),
-                "K{bits} preferring {preferred:?}");
-            assert_eq!(parsed.package_name("qwen4moe"), "exl3-qwen4moe-k23-fitq");
-            for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
-                parsed.projections[tensor.name.rsplit_once('.').unwrap().0].validate_tensor(tensor).unwrap();
-            }
-        }
-        let (_, _, shape, mixed) = deepseek_v4_publication_with(|name| if name.contains("down") { 3 } else { 2 }, &[]);
-        assert_eq!(read_publication(&config, &[], shape, &fitq_headers(&mixed), &[4, 5]).unwrap().decoder_tiers(), &[2, 3]);
-        for split in [4, 6] {
-            let (_, _, shape, mixed) = deepseek_v4_publication_with(
-                |name| if name.contains("down") { split } else { 2 }, &[]);
-            let error = format!("{:#}", read_publication(&config, &[], shape, &fitq_headers(&mixed), &[]).unwrap_err());
-            assert!(error.contains("mix SyAv (t2/t2p5/t3) and split (t4/t6) widths"), "K{split}: {error}");
-        }
-    }
-
-    /// FITQ t2p5 routed experts (#631) resolve the (t2p5, t3) decoder pair [25, 3] alone or
-    /// beside t3, whatever the family's preferred pair, and name `exl3-<family>-k2p53-fitq`.
-    /// Their 40-int16 tiles validate at 80 bytes; t2 beside t2p5 and t2p5 beside a split
-    /// width are refused.
-    #[test]
-    fn fitq_t2p5_routed_experts_resolve_k2p53_and_refuse_t2_and_split_mixes() {
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_SYAV_T2P5_TIERS, FITQ_T2P5};
-        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
-            "bits": 2.5, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
-        let t2p5_down = |name: &str| if name.contains("down") { 3 } else { FITQ_T2P5 };
-        let uniform = |_: &str| FITQ_T2P5;
-        for (widths, preferred) in [(&uniform as &dyn Fn(&str) -> usize, &[4, 5][..]), (&uniform, &[2, 3]),
-            (&uniform, &[]), (&t2p5_down, &[4, 5]), (&t2p5_down, &[2, 3])] {
-            let (_, _, shape, mcg) = deepseek_v4_publication_with(widths, &[]);
-            let headers = fitq_headers(&mcg);
-            let parsed = read_publication(&config, &[], shape, &headers, preferred).unwrap();
-            assert_eq!((parsed.codebook(), parsed.decoder_tiers()), (cuteafd_loader_io::Exl3Codebook::Fitq, &FITQ_SYAV_T2P5_TIERS[..]),
-                "preferring {preferred:?}");
-            assert_eq!(parsed.package_name("qwen4moe"), "exl3-qwen4moe-k2p53-fitq");
-            for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
-                let projection = &parsed.projections[tensor.name.rsplit_once('.').unwrap().0];
-                projection.validate_tensor(tensor).unwrap();
-                if tensor.name.ends_with(".trellis") && projection.bits == FITQ_T2P5 {
-                    assert_eq!((projection.trellis_shape()[2], projection.tile_bytes()), (40, 80));
-                    assert_eq!(projection.trellis_bytes() as u64, tensor.byte_length);
-                    assert_eq!(projection.trellis_bytes(), projection.input_features * projection.output_features * 5 / 16);
-                }
-            }
-            // A t2p5 projection checked as a 32- or 48-wide tile (or the reverse) fails closed.
-            let tensor = headers.iter().find(|h| h.name.ends_with("gate_proj.trellis")).unwrap();
-            let projection = &parsed.projections[tensor.name.rsplit_once('.').unwrap().0];
-            for bits in [2, 3] {
-                assert!(V41Exl3Projection { bits, ..projection.clone() }.validate_tensor(tensor).is_err(), "K{bits}");
-            }
-        }
-        for (other, text) in [(2, "mix t2 and t2p5"), (4, "mix SyAv (t2/t2p5/t3) and split (t4/t6)"),
-            (6, "mix SyAv (t2/t2p5/t3) and split (t4/t6)")] {
-            let (_, _, shape, mixed) = deepseek_v4_publication_with(
-                |name| if name.contains("down") { other } else { FITQ_T2P5 }, &[]);
-            let error = format!("{:#}", read_publication(&config, &[], shape, &fitq_headers(&mixed), &[]).unwrap_err());
-            assert!(error.contains(text) && error.contains("2p5"), "K{other}: {error}");
-        }
-        // Direct decoder_family: [25, 3] for t2p5 alone and with t3; refused with t2 or t4.
-        let (_, _, shape, mcg) = deepseek_v4_publication_with(uniform, &[]);
-        let parsed = read_publication(&config, &[], shape, &fitq_headers(&mcg), &[]).unwrap();
-        let with = |bits: usize| {
-            let mut projections = parsed.projections.clone();
-            projections.values_mut().next().unwrap().bits = bits;
-            decoder_family(&projections)
-        };
-        assert_eq!(decoder_family(&parsed.projections).unwrap(), FITQ_SYAV_T2P5_TIERS);
-        assert_eq!(with(3).unwrap(), FITQ_SYAV_T2P5_TIERS);
-        assert!(with(2).unwrap_err().to_string().contains("mix t2 and t2p5"));
-        assert!(with(4).unwrap_err().to_string().contains("split (t4/t6)"));
     }
 
     /// A storage map that disagrees with the headers is an error naming the

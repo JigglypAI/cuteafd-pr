@@ -554,9 +554,6 @@ mod tests {
             "qwen4moe:exl3-k45",
             "qwen4moe:exl3-k45-mul1",
             "qwen4moe:exl3-k4q4k6-fitq",
-            "qwen4moe:exl3-k23-fitq",
-            "qwen4moe:exl3-k23q3-fitq",
-            "qwen4moe:exl3-k23q2-fitq",
         ] {
             assert_eq!(spark_worlds(package, 512), [1, 2, 4], "{package}");
             for world in [1, 2, 4] {
@@ -578,7 +575,7 @@ mod tests {
         }
         // MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631): refused by name at
         // every world.
-        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k2p53-fitq"] {
+        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1"] {
             assert!(spark_worlds(k23, 512).is_empty(), "{k23}");
             for world in [1, 2, 4] {
                 assert!(matches!(spark_recipe(k23, 512, world), Err(SparkRecipeRefusal::Qwen4MoeK23Spark { .. })),

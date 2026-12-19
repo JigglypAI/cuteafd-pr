@@ -136,8 +136,7 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view(),
-            fitq_t2p5: routed_fitq_t2p5(checkpoint)?, fitq_q: routed_fitq_q(checkpoint)? }))
+        Ok(Box::new(Model { cfg, spec, publication, codebook, core_view: checkpoint.core_view() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -220,51 +219,6 @@ struct Model {
     /// The selected core view: fixes the keep-list's storage (BF16 at `original`, K8/K6
     /// trellis at `k8-compact`/`k6-compact`).
     core_view: cuteafd_loader_placement::plan::checkpoint::CoreView,
-    /// Whether any routed expert stores FITQ t2p5 (#631): its t3 projections then decode in
-    /// the t2p5/t3 package, as the expert catalog resolves the checkpoint's tiers.
-    fitq_t2p5: bool,
-    /// The FITQ Q value function (3 or 2) the routed experts' storage codes name (#796): their
-    /// K2 / K3 projections then decode in the Q package, not the SyAv t2/t3 one.
-    fitq_q: Option<usize>,
-}
-
-/// The Q value function of a checkpoint's target routed experts, from the storage codes its
-/// quantization metadata names (`fitq_q3k2` ...; the headers cannot tell a Q tile from a t2 / t3
-/// one). The native MTP layer (`mtp.*`) does not select the package.
-fn routed_fitq_q(checkpoint: &Checkpoint) -> Result<Option<usize>, ConfigError> {
-    use cuteafd_loader_io::formats::exl3_storage::fitq_q_key;
-    let storage = checkpoint.quantize_config.as_ref().and_then(|q| q.get("tensor_storage"))
-        .and_then(serde_json::Value::as_object);
-    let values: std::collections::BTreeSet<usize> = storage.into_iter().flatten()
-        .filter(|(name, _)| !name.starts_with("mtp.") && cuteafd_loader_io::formats::exl3_contract::routed(name))
-        .filter_map(|(_, entry)| entry.get("codebook").and_then(serde_json::Value::as_str).and_then(fitq_q_key))
-        .map(|key| key / 10 % 10).collect();
-    if values.len() > 1 {
-        return Err(ConfigError("Qwen4 MoE routed experts mix FITQ Q2 and Q3 codes".into()));
-    }
-    Ok(values.into_iter().next())
-}
-
-/// Header-only plans need the declared code of every 40-word FITQ tile.
-/// The residency reader checks the corresponding physical marker before use.
-/// MTP cannot select a package, but it cannot silently borrow t2p5 for Q3 either.
-fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> Result<bool, ConfigError> {
-    use cuteafd_loader_io::formats::exl3_storage::{fitq_package::identify_2p5, trellis_width, FITQ_T2P5};
-    let storage = checkpoint.quantize_config.as_ref().and_then(|q| q.get("tensor_storage"));
-    let mut target = false;
-    for tensor in &checkpoint.tensors {
-        let Some(stem) = tensor.meta.name.strip_suffix(".trellis") else { continue };
-        if tensor.meta.shape.last() != Some(&trellis_width(FITQ_T2P5))
-            || !cuteafd_loader_io::formats::exl3_contract::routed(stem)
-            || !checkpoint.contains_tensor(&format!("{stem}.fitq")) { continue; }
-        let code = storage.and_then(|map| map.get(stem)).and_then(|entry| entry["codebook"].as_str());
-        let id = identify_2p5(None, code).map_err(|err| ConfigError(format!("{stem}: {err}")))?;
-        if id != FITQ_T2P5 {
-            return Err(ConfigError(format!("{stem}: no Qwen4 expert package for FITQ marker {id}")));
-        }
-        target |= !stem.starts_with("mtp.");
-    }
-    Ok(target)
 }
 
 impl Model {
@@ -384,7 +338,7 @@ impl FamilyModel for Model {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     // The MTP layer's experts run whole on RTX rank 0 from the target's package (#615).
-                    Publication::Exl3 => mc_routed(operand, self.fitq_t2p5, self.fitq_q, "MC native MTP experts"),
+                    Publication::Exl3 => mc_routed(operand, "MC native MTP experts"),
                 }
             }
             Component::Vision => {
@@ -400,7 +354,7 @@ impl FamilyModel for Model {
                 match self.publication {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
-                    Publication::Exl3 => mc_routed(operand, self.fitq_t2p5, self.fitq_q, "MC routed experts"),
+                    Publication::Exl3 => mc_routed(operand, "MC routed experts"),
                 }
             }
             // Compact core views (k8-compact, k6-compact): every keep-list projection is one whole
@@ -464,7 +418,7 @@ impl FamilyModel for Model {
             return None;
         }
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
-            let package = mc_package(bits, codebook, self.fitq_t2p5, self.fitq_q)?;
+            let package = mc_package(bits, codebook)?;
             return Some(ExpertContract {
                 // Spark ranks take the even worlds of the K4 and FITQ K2/K3 (SyAv or Q) exl3-qwen4moe
                 // packages (1, 2 or 4): no compact storage. MCG/MUL1 K2 and FITQ t2p5 have no
@@ -490,33 +444,18 @@ impl FamilyModel for Model {
 /// An MC EXL3 routed operand (target or MTP layer) at a width some qwen4moe package decodes
 /// ([`mc_package`]); whether the target's package decodes the MTP layer's width is checked
 /// where the package is known (`moe_plan::Exl3Experts::with_mtp`).
-fn mc_routed(operand: &QuantOperand, fitq_t2p5: bool, fitq_q: Option<usize>, what: &str) -> Result<(), String> {
-    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook, fitq_t2p5, fitq_q).is_some()),
+fn mc_routed(operand: &QuantOperand, what: &str) -> Result<(), String> {
+    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(bits, codebook).is_some()),
         || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2/K3 MCG or MUL1 \
-         (qwen4moe:exl3-k23[-mul1]), FITQ t4/q4k6 (qwen4moe:exl3-k4q4k6-fitq), FITQ SyAv t2/t3 \
-         (qwen4moe:exl3-k23-fitq), FITQ SyAv t2p5/t3 (qwen4moe:exl3-k2p53-fitq) or FITQ Q3 / Q2 \
-         (qwen4moe:exl3-k23q3-fitq, qwen4moe:exl3-k23q2-fitq); found {}", describe(operand)))
+         (qwen4moe:exl3-k23[-mul1]) or FITQ t4/q4k6 (qwen4moe:exl3-k4q4k6-fitq), found {}", describe(operand)))
 }
 
-/// The `qwen4moe` routed package decoding an MC expert projection of `bits` in `codebook`,
-/// at the decoder tiers the expert catalog resolves from the target layers: K4/K5 MCG or
-/// MUL1 (k45), K2/K3 MCG or MUL1 (k23), FITQ t4/q4k6 (k46), FITQ SyAv t2/t3 (k23, #619),
-/// FITQ SyAv t2p5/t3 (k2p53, #631; t3 joins it when the checkpoint's routed experts include
-/// t2p5, `fitq_t2p5`) and the FITQ Q pairs (k23q3 / k23q2, #796: the operand's K2 / K3 width
-/// with the Q value function its storage codes name, `fitq_q`). Other widths have no package.
-fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook, fitq_t2p5: bool, fitq_q: Option<usize>) -> Option<String> {
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5;
-    use cuteafd_loader_io::Exl3Codebook::Fitq;
-    let tiers = match (bits, codebook, fitq_q) {
-        (4 | 5, codebook, _) if codebook != Fitq => "k45",
-        (2 | 3, codebook, _) if codebook != Fitq => "k23",
-        (4 | 6, Fitq, _) => "k4q4k6",
-        (2 | 3, Fitq, Some(3)) => "k23q3",
-        (2 | 3, Fitq, Some(2)) => "k23q2",
-        (FITQ_T2P5, Fitq, None) if fitq_t2p5 => "k2p53",
-        (3, Fitq, None) if fitq_t2p5 => "k2p53",
-        (2 | 3, Fitq, None) => "k23",
+fn mc_package(bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {
+    let tiers = match (bits, codebook.is_fitq()) {
+        (4 | 5, false) => "k45",
+        (2 | 3, false) => "k23",
+        (4 | 6, true) => "k4q4k6",
         _ => return None,
     };
     Some(format!("qwen4moe:exl3-{tiers}{}", codebook.package_suffix()))

@@ -7,7 +7,7 @@ use cuteafd_loader_io::{
     formats::exl3_contract::{check_gptqmodel_manifest, check_retained_native_tensors, routed},
     formats::exl3_storage::{
         adopt_declared_codes, check_quantization_config, derive_storage_map,
-        fitq_package::check_payloads, fitq_q, fitq_q_unit_factors, parse_storage_metadata,
+        fitq_package::check_payloads, parse_storage_metadata,
         Exl3Codebook, Exl3StorageMap, FITQ_FORMAT_ROTATION,
     },
     read_safetensors_metadata, SafetensorsTensorMetadata,
@@ -95,25 +95,6 @@ pub fn visit_view(
         Ok(bytes)
     })?;
     modules.retain(|name, _| routed(name));
-    let q_codes: BTreeSet<_> = modules
-        .values()
-        .map(|m| m.bits)
-        .filter(|&key| fitq_q(key))
-        .collect();
-    if !q_codes.is_empty() {
-        let factors = fitq_q_unit_factors(
-            "codes.json",
-            selected
-                .fitq_codes()
-                .context("missing FITQ Q units in codes.json")?,
-        )?;
-        for key in q_codes {
-            ensure!(
-                factors.contains_key(&key),
-                "codes.json lacks FITQ Q unit for marker {key}"
-            );
-        }
-    }
     let layers = plan_experts(&config, &modules, mode.compact(), &manifest)?;
     for h in &members {
         let (stem, _) = h.name.rsplit_once('.').context("missing field suffix")?;

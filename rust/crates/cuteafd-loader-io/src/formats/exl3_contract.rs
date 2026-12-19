@@ -136,8 +136,8 @@ fn check_header_widths_with_role(
             if let Some(width) = declared {
                 // A numeric 2.5 declaration constrains the rate, never the code.
                 // The storage name and marker carry that identity.
-                use super::exl3_storage::{FITQ_T2P5, FITQ_Q3K2P5};
-                ensure!(module.bits == width || (width == FITQ_T2P5 && module.bits == FITQ_Q3K2P5),
+                use super::exl3_storage::trellis_width;
+                ensure!(trellis_width(module.bits) == trellis_width(width),
                     "EXL3 routed width K{} disagrees with the headers at {name} (K{})",
                     super::exl3_storage::bits_tag(width), super::exl3_storage::bits_tag(module.bits));
             }
@@ -285,7 +285,7 @@ fn check_gptqmodel_manifest_with_role(
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
         ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v))
-            || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::FITQ_T2P5)
+            || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5)
             || super::exl3_storage::FITQ_STREAMS.into_iter().any(|id| super::exl3_storage::declares_bits(&manifest["bits"], id)),
             "EXL3 FITQ base bits must be 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5 or 6 (routed FITQ), not {}", manifest["bits"]);
     } else if manifest["codebook"] == "mul1" {
@@ -541,10 +541,10 @@ mod tests {
     /// Qwen4 MoE FITQ-K3 quant (SyAv t3, #619) bits=3 and a FITQ t2p5 quant (#631) bits=2.5.
     #[test]
     fn fitq_base_bits_are_the_routed_widths() {
-        use crate::formats::exl3_storage::{bits_per_weight, FITQ_T2P5, FITQ_STREAMS};
+        use crate::formats::exl3_storage::{bits_per_weight, EXL3_K2P5, FITQ_STREAMS};
         let fitq = |bits| Exl3Module { codebook: Exl3Codebook::Fitq, bits,
             input_features: 128, output_features: 128, tensors: BTreeMap::new() };
-        for routed in [2, FITQ_T2P5, 3, 4, 6].into_iter().chain(FITQ_STREAMS) {
+        for routed in [2, EXL3_K2P5, 3, 4, 6].into_iter().chain(FITQ_STREAMS) {
             let rate = bits_per_weight(routed);
             let declared = if rate.fract() == 0.0 { serde_json::json!(rate as usize) } else { serde_json::json!(rate) };
             let storage = BTreeMap::from([
@@ -572,13 +572,13 @@ mod tests {
             for codebook in ["mcg", "mul1"] {
                 let mut other = manifest.clone();
                 other["codebook"] = codebook.into();
-                if rate > 5.0 || (rate.fract() != 0.0 && !(codebook == "mul1" && routed == FITQ_T2P5)) {
+                if rate > 5.0 || (rate.fract() != 0.0 && !(codebook == "mul1" && routed == EXL3_K2P5)) {
                     let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
                     assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
                     if codebook == "mul1" {
                         assert!(error.to_string().contains(&format!("not {declared}")), "{codebook} K{routed}: {error}");
                     }
-                } else if codebook == "mul1" && routed == FITQ_T2P5 {
+                } else if codebook == "mul1" && routed == EXL3_K2P5 {
                     let mul1_storage: Exl3StorageMap = storage
                         .iter()
                         .map(|(k, v)| (k.clone(), Exl3Module { codebook: Exl3Codebook::Mul1, ..v.clone() }))
@@ -588,7 +588,7 @@ mod tests {
             }
         }
         // A t2p5 routed width declared against t2 or t3 headers (or the reverse) disagrees.
-        for (declared, headers) in [(serde_json::json!(2.5), 2), (serde_json::json!(2.5), 3), (serde_json::json!(2), FITQ_T2P5)] {
+        for (declared, headers) in [(serde_json::json!(2.5), 2), (serde_json::json!(2.5), 3), (serde_json::json!(2), EXL3_K2P5)] {
             let storage = BTreeMap::from([("model.layers.1.mlp.experts.0.gate_proj".into(), fitq(headers))]);
             let (compact, mut manifest) = publication();
             manifest["codebook"] = "fitq".into();

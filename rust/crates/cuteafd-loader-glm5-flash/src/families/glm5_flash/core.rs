@@ -1295,7 +1295,7 @@ mod tests {
         use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, Exl3Codebook, FITQ_Q4K6}};
         use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout};
 
-        for (key, code) in [(4usize, "fitq_t4"), (6, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+        for (key, code) in [(4usize, "fitq_t4"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
             let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = fitq_checkpoint(key);
@@ -1351,7 +1351,7 @@ mod tests {
         // EXL3_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
         // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
         // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
-        for (key, code) in [(6usize, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+        for (key, code) in [(FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
             let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = fitq_checkpoint(key);
@@ -1403,16 +1403,16 @@ mod tests {
                 }
             }
         }
-        // The two 6-bit codes never share programs, and one core holds one of them.
+        // Refuse the retired t6 in the kernel manifest or the storage metadata.
         let (cfg, named) = fitq_checkpoint(FITQ_Q4K6);
         let core = CoreInventory::from_checkpoint(&cfg, &named)?;
         let t6_only = codebook_manifest(&cfg, &core, 6, &["fitq_t6"], None)?;
         assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 1, None, 4096, 1, 64, None, false, EXACT, &t6_only).is_err());
         let mut mixed = named;
         let stem = core.projections.keys().next().unwrap();
-        mixed.quantize_config.as_mut().unwrap()["tensor_storage"].as_object_mut().unwrap().remove(stem);
+        mixed.quantize_config.as_mut().unwrap()["tensor_storage"][stem]["codebook"] = "fitq_t6".into();
         let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &mixed).unwrap_err());
-        assert!(error.contains("the K6 core mixes trellis codes fitq_t6 and fitq_q4k6"), "{error}");
+        assert!(error.contains("fitq_t6"), "{error}");
         // A FITQ marker without its row scale, and a second marker, both fail closed.
         let (cfg, mut missing) = codebook_checkpoint(6, "fitq");
         missing.tensors.retain(|t| !t.meta.name.ends_with(".fitq_srow"));

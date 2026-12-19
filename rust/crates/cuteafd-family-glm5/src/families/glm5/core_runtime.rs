@@ -1244,7 +1244,7 @@ mod tests {
                 "geometry": geom})
         };
 
-        for (codebook, bits, side) in [("mcg", 6usize, 1usize), ("mul1", 6, 2), ("fitq_t6", 6, 1), ("fitq_t6", 6, 2)] {
+        for (codebook, bits, side) in [("mcg", 6usize, 1usize), ("mul1", 6, 2), ("fitq_q4k6", 6, 1), ("fitq_q4k6", 6, 2)] {
             let stem = format!("wide_{codebook}_s{side}");
             let policy = json!({
                 "shape": stem, "input_features": k, "output_features": n, "sharded_side": side,

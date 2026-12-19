@@ -651,15 +651,10 @@ impl V41Exl3Manifest {
                 ensure!(
                     (2..=6).contains(&p.bits)
                         || (p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5
-                            && matches!(
-                                p.codebook.marker_book(),
-                                cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
-                                    | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                            ))
-                        || ((cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits)
-                            || p.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)
-                            && p.codebook.is_fitq()),
-                    "EXL3 projection tier outside K2..K6, MUL1 K2.5, FITQ t2p5 and the FITQ Q codes"
+                            && p.codebook == cuteafd_loader_io::Exl3Codebook::Mul1)
+                        || (p.codebook.is_fitq()
+                            && cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(p.bits)),
+                    "unsupported EXL3 projection tier"
                 );
                 row.push(p);
             }
@@ -788,8 +783,8 @@ impl V41Exl3Manifest {
                 let header = cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(tiers[tier]);
                 let words = if header == 0 { Vec::new() } else {
                     let factor = cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor(tiers[tier])
-                        .or_else(|| self.fitq_q_units.get(&tiers[tier]).copied()).with_context(|| format!(
-                        "FITQ Q tier {} has no unit from the package's codes.json",
+                        .with_context(|| format!(
+                        "FITQ tier {} has no canonical unit",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(tiers[tier])))?;
                     let mut words = vec![0; header / 4];
                     *words.last_mut().unwrap() = factor as i32;
@@ -1152,7 +1147,6 @@ pub(super) mod tests {
             projections,
             storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,
-            fitq_q_units: Default::default(),
             resident_bytes: Default::default(),
         }
     }
@@ -1438,51 +1432,22 @@ pub(super) mod tests {
         manifest
     }
 
-    /// #802: in a layer whose experts mix a Q code's K2 and K3 tiles, every projection's row scales land
-    /// behind the unit `codes.json` gives the code id of its own tiles (their `.fitq` marker), whatever
-    /// the order of the file. Two codes' units exchanged in the file exchange the headers.
     #[test]
-    fn fitq_q_tiers_take_the_unit_of_their_own_code() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_q_unit_factors;
-        let (hidden, intermediate, experts) = (4096, 2048, 8);
-        let entry = |id: usize, unit: f64| { // the K2 code, or K3 with its delta
-            let (v, k) = (id / 10 % 10, id % 10);
-            let delta = match (v, k) { (2, 3) => 6, (3, 3) => 8, _ => 0 };
-            serde_json::json!({"name": format!("fitq_q{v}k{k}"), "code_id": id, "value": format!("q{v}"), "K": k,
-                "delta": delta, "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
-        };
-        for pair in [[1032, 1033], [1022, 1023]] {
-            let mut headers = Vec::new();
-            for (units, reversed) in [([0.5, 0.25], false), ([0.5, 0.25], true), ([0.25, 0.5], false)] {
-                let mut codes = vec![entry(pair[0], units[0]), entry(pair[1], units[1])];
-                if reversed { codes.reverse(); }
-                let mut manifest = fitq_fixture(&pair, hidden, intermediate, experts);
-                assert_eq!(manifest.decoder_tiers(), &pair);
-                manifest.fitq_q_units = fitq_q_unit_factors("codes.json",
-                    &serde_json::to_vec(&serde_json::json!({"codes": codes}))?)?;
-                for (world, rank) in [(1, 0), (2, 0), (2, 1)] {
-                    let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?;
-                    assert!(plan.projection_counts.iter().all(|counts| counts.iter().all(|&n| n > 0)), "both tiers hold experts");
-                    let mut seen = std::collections::BTreeSet::new();
-                    for loads in plan.loads.chunks_exact(4) {
-                        let marker = plan.trellis_marker(&loads[0])?.unwrap().1 as usize;
-                        let unit = units[pair.iter().position(|&code| code == marker).unwrap()] as f32;
-                        let (buffer, offset) = loads[3].destinations[0];
-                        let buffer = &plan.buffers[buffer];
-                        assert_eq!(buffer.initial_words, [0, 0, 0, (unit * 0.5).to_bits() as i32], "{}", loads[3].tensor);
-                        assert!(offset >= 16 && offset + loads[3].bytes <= buffer.bytes, "{}", loads[3].tensor);
-                        seen.insert((marker, buffer.name.clone()));
-                    }
-                    assert_eq!(seen.len(), 4, "two planes of two codes");
-                    if world == 1 {
-                        headers.push(plan.buffers.iter().filter(|b| b.name.ends_with("_srow"))
-                            .map(|b| b.initial_words[3]).collect::<Vec<_>>());
-                    }
+    fn fitq_q_tiers_place_their_native_factor_before_the_row_table() -> Result<()> {
+        let tiers = [10325, 10235];
+        let mut manifest = fixture_geometry(&tiers, 4096, 2048, 8);
+        manifest.decoder_tiers = tiers.to_vec();
+        for codebook in [cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::FitqF32] {
+            manifest.codebook = codebook;
+            for projection in manifest.projections.values_mut() { projection.codebook = codebook; }
+            let plan = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0)?;
+            for (tier, factor) in [0x3d85_617a, 0x3d94_f4b8].into_iter().enumerate() {
+                for plane in ["w13", "w2"] {
+                    let name = format!("tier{tier}_{plane}_srow");
+                    let buffer = plan.buffers.iter().find(|b| b.name == name).unwrap();
+                    assert_eq!(buffer.initial_words, [0, 0, 0, factor]);
                 }
             }
-            assert_eq!(headers[0], headers[1], "entries are found by code, not by position");
-            assert_eq!(headers[2], [headers[0][2], headers[0][3], headers[0][0], headers[0][1]]);
-            assert_ne!(headers[0], headers[2]);
         }
         Ok(())
     }
@@ -1568,51 +1533,6 @@ pub(super) mod tests {
             }
             let error = manifest.balanced_residency(V41Exl3Layer::Backbone(0), 3, 0).unwrap_err().to_string();
             assert!(error.contains("FITQ"), "{error}");
-        }
-        Ok(())
-    }
-
-    /// FITQ t2p5 (#631) residency: tiers in kernel order [25, 3] (not ascending), each
-    /// tier's payload sized from its tile width (80 bytes per t2p5 tile), and the trellis
-    /// marker each load must hold is the code id of its tier (25 for t2p5, 3 for t3), so a
-    /// t2/t3 marker under a 40-wide tile, or 25 under a 32/48-wide one, is refused on read.
-    #[test]
-    fn fitq_t2p5_residency_keeps_kernel_tier_order_and_tile_width_bytes() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::{trellis_bytes, FITQ_SYAV_T2P5_TIERS, FITQ_T2P5};
-        let (hidden, intermediate, experts) = (2048, 512, 8);
-        for tiers in [&[FITQ_T2P5][..], &[FITQ_T2P5, 3]] {
-            let manifest = fitq_fixture(tiers, hidden, intermediate, experts);
-            assert_eq!(manifest.decoder_tiers(), &FITQ_SYAV_T2P5_TIERS);
-            for world in [1, 2] {
-                let width = intermediate / world;
-                let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, 0)?;
-                assert_eq!(plan.tiers, FITQ_SYAV_T2P5_TIERS);
-                for (tier, &bits) in plan.tiers.iter().enumerate() {
-                    let one = trellis_bytes(hidden, width, bits);
-                    let counts = plan.projection_counts[tier];
-                    let bytes = |name: String| plan.buffers.iter().find(|b| b.name == name).unwrap().bytes;
-                    assert_eq!(bytes(format!("tier{tier}_w13")), (counts[0] + counts[1]) * one);
-                    assert_eq!(bytes(format!("tier{tier}_w2")), counts[2] * one);
-                }
-                assert_eq!(plan.projection_counts.iter().map(|c| c.iter().sum::<usize>()).sum::<usize>(), experts * 3);
-                if tiers.len() == 1 {
-                    assert_eq!(plan.projection_counts[1], [0, 0, 0], "uniform t2p5 leaves t3 empty");
-                }
-                for load in plan.loads.iter().filter(|load| load.tensor.ends_with(".trellis")) {
-                    let name = load.tensor.strip_suffix(".trellis").unwrap();
-                    let bits = manifest.projections[name].bits;
-                    assert_eq!(load.bytes, trellis_bytes(hidden, width, bits));
-                    let expected = plan.trellis_marker(load)?.unwrap().1;
-                    assert_eq!(expected, bits as u32);
-                    assert!(bits != FITQ_T2P5 || ![2, 3].contains(&expected));
-                }
-            }
-            // t2p5 bytes are 2.5/16 of a K16 plane: 5/4 of a uniform K2 plan, 5/6 of K3.
-            let k2 = fitq_fixture(&[2], hidden, intermediate, experts).residency(V41Exl3Layer::Backbone(0), 1, 0)?;
-            let t2p5 = fitq_fixture(&[FITQ_T2P5], hidden, intermediate, experts).residency(V41Exl3Layer::Backbone(0), 1, 0)?;
-            let payload = |plan: &V41Exl3Residency| plan.buffers.iter().filter(|b| b.name == "tier0_w13" || b.name == "tier0_w2")
-                .map(|b| b.bytes).sum::<usize>();
-            assert_eq!(payload(&t2p5) * 4, payload(&k2) * 5);
         }
         Ok(())
     }
