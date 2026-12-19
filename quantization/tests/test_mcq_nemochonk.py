@@ -435,7 +435,7 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     (root / "corpus").mkdir(parents=True)
     (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
     path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output, codebook="fitq", rotation="wide")
-    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\ninput_scales = "signs"\n' + path.read_text())
+    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n' + path.read_text())
     recipe = cli.Recipe.load(path)
     result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
     (package,) = [Path(package["output"]) for package in result["packages"].values()]
