@@ -10,7 +10,8 @@ use super::{
 };
 use crate::shared::{
     latent_moe::{
-        run_latent_moe_layer, LatentCoordinator, LatentExpertRoute, LatentNormMode,
+        begin_latent_routed, finish_latent_routed, run_latent_moe_layer, LatentCoordinator,
+        LatentExpertRoute, LatentNormMode, LatentWaveKind, LatentWaveTicket,
     },
     prefill_pipeline::ReplyOrigins,
     prefix::view,
@@ -874,6 +875,8 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub sm_count: usize,
     pub stream: *mut c_void,
     pub combine: FCombine,
+    // Split prefill must retain the exact request-plane slot and packed reply origins.
+    prefill: Option<(usize, Option<ReplyOrigins>)>,
     // Disjoint staging views carved once up front.
     act: Buffer,
     latent_down: Buffer,
@@ -888,10 +891,13 @@ impl<'r, 'a, FCombine> LocalLatentCoord<'r, 'a, FCombine>
 where
     FCombine: FnMut(Buffer, Buffer) -> Result<()>,
 {
-    /// Execute one LatentMoE layer (route -> down_proj -> routed experts -> shared overlap ->
+    /// Drive a complete layer or one phase of a split LatentMoE layer (route -> down_proj -> routed experts -> shared overlap ->
     /// latent norm -> up_proj -> `combine`) on `stream`.
     ///
     /// # Safety
+    /// - `drive` must invoke only the shared driver for the matching sublayer. For a split
+    ///   dispatch, the same slot and planes must remain reserved until finish or abort.
+    ///   Each input must be populated before its consuming phase on the same stream.
     /// - **Liveness, device, and sizing**: `routed_in`, `shared_in`, `routed_out`, optional
     ///   `shared_out_override`, `ws`, `moe`, and `experts` must hold live, appropriately sized
     ///   device buffers on `stream`'s active CUDA device (`[rows, cfg.dim]` BF16 for the four
@@ -928,7 +934,7 @@ where
     ///   `experts`'s scratch/output/in-flight Spark request-plane slot until all work enqueued on
     ///   `stream` (including `combine`) is ordered or drained.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run(
+    pub unsafe fn with_coord<T>(
         cfg: &'r NemoChonkConfig,
         phase: &'r PhasePrograms<'a>,
         clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
@@ -941,7 +947,7 @@ where
         is_mtp: bool,
         kind: ExpertV2SourceKind,
         slot: Option<usize>,
-        layer: usize,
+        drive: impl FnOnce(&mut Self) -> Result<T>,
         routed_in: Buffer,
         shared_in: Buffer,
         routed_out: Buffer,
@@ -950,7 +956,7 @@ where
         sm_count: usize,
         stream: *mut c_void,
         combine: FCombine,
-    ) -> Result<()> {
+    ) -> Result<T> {
         let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
         let shared_out = shared_out_override.unwrap_or(st[1]);
         let mut coord = Self {
@@ -973,6 +979,7 @@ where
             sm_count,
             stream,
             combine,
+            prefill: None,
             act: st[0],
             latent_down: st[2],
             latent_sum: st[3],
@@ -981,7 +988,7 @@ where
             topk_weights: st[6],
             wire_quant: st[7],
         };
-        run_latent_moe_layer(&mut coord, layer, |_| Ok(()))
+        drive(&mut coord)
     }
 }
 
@@ -1014,7 +1021,7 @@ where
             .phase
             .bf16(self.cfg.dim, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
         // SAFETY: `self.router_logits`, `self.topk_ids`, and `self.topk_weights` are disjoint
-        // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::run` guarantees
+        // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::with_coord` guarantees
         // `self.routed_in`, `self.moe`, and `self.stream` are valid on the active device.
         unsafe {
             gate.launch(self.rows, self.routed_in, self.moe.gate, self.router_logits, self.stream)?;
@@ -1036,7 +1043,7 @@ where
             self.cfg.moe.expert_latent_dim,
             NemoChonkProjectionOutput::Bf16,
         )?;
-        // SAFETY: `self.latent_down` is a carved staging slice of `self.ws`; `LocalLatentCoord::run`
+        // SAFETY: `self.latent_down` is a carved staging slice of `self.ws`; `LocalLatentCoord::with_coord`
         // guarantees `self.routed_in`, `self.moe.down_proj`, and `self.stream` live on the active device.
         unsafe {
             down.launch(self.rows, self.routed_in, self.moe.down_proj, self.latent_down, self.stream)?;
@@ -1051,7 +1058,7 @@ where
         latent: Self::LatentInput,
     ) -> Result<()> {
         // SAFETY: `latent`, `ids`, `weights`, and `self.latent_sum` are disjoint views carved in
-        // `LocalLatentCoord::run` populated earlier on `self.stream`; `self.experts` owns weights on this device.
+        // `LocalLatentCoord::with_coord` populated earlier on `self.stream`; `self.experts` owns weights on this device.
         unsafe {
             if self.is_mtp {
                 self.experts
@@ -1071,21 +1078,36 @@ where
     ) -> Result<Self::SparkTicket> {
         ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on the head RTX GPU");
         // SAFETY: `latent`, `routes`, `self.wire_quant`, and `self.latent_sum` are disjoint views
-        // in `self.ws` on `self.stream`'s device; `LocalLatentCoord::run` retains `self.ws` through drain.
+        // in `self.ws` on `self.stream`'s device; `LocalLatentCoord::with_coord` retains `self.ws` through drain.
         let wave = unsafe {
-            self.experts.dispatch_spark(
-                &self.phase.expert_input_quant,
-                self.sm_count,
-                layer,
-                self.rows,
-                self.kind,
-                self.slot,
-                latent,
-                routes,
-                self.wire_quant,
-                self.latent_sum,
-                self.stream,
-            )?
+            if let Some((slot, origins)) = self.prefill.take() {
+                self.experts.send_spark_prefill(
+                    &self.phase.expert_input_quant,
+                    self.sm_count,
+                    layer,
+                    slot,
+                    self.rows,
+                    latent,
+                    routes,
+                    self.wire_quant,
+                    origins,
+                    self.stream,
+                )?
+            } else {
+                self.experts.dispatch_spark(
+                    &self.phase.expert_input_quant,
+                    self.sm_count,
+                    layer,
+                    self.rows,
+                    self.kind,
+                    self.slot,
+                    latent,
+                    routes,
+                    self.wire_quant,
+                    self.latent_sum,
+                    self.stream,
+                )?
+            }
         };
         Ok(RefCell::new(Some(wave)))
     }
@@ -1093,7 +1115,7 @@ where
     fn prepare_shared(&mut self, _layer: usize, _has_routed: bool) -> Result<()> {
         // SAFETY: `self.act` (at `SLOT_STAGE0`) is a disjoint carved staging view of `self.ws`,
         // `self.shared_in` (`SLOT_X`) and `self.shared_out` are live on `self.stream`'s device per
-        // `LocalLatentCoord::run`, and `self.moe.shared` weights live on the same device.
+        // `LocalLatentCoord::with_coord`, and `self.moe.shared` weights live on the same device.
         unsafe {
             project_linear(
                 self.phase,
@@ -1174,7 +1196,7 @@ where
             NemoChonkProjectionOutput::Bf16,
         )?;
         // SAFETY: `self.latent_sum` was populated earlier on `self.stream`, `self.moe.up_proj` is
-        // resident, and `LocalLatentCoord::run` guarantees `self.routed_out` is live on `self.stream`'s device.
+        // resident, and `LocalLatentCoord::with_coord` guarantees `self.routed_out` is live on `self.stream`'s device.
         unsafe {
             up.launch(self.rows, self.latent_sum, self.moe.up_proj, self.routed_out, self.stream)?;
         }
@@ -1187,6 +1209,21 @@ where
 
     fn finalize_shared_only(&mut self, _layer: usize) -> Result<()> {
         bail!("NemoChonk MoE block requires routed experts")
+    }
+}
+
+/// Covers device selection and fallible coordinator setup before the shared finish guard
+/// takes ownership of a split prefill wave.
+pub(super) struct PendingSpark<'r, 'a> {
+    pub experts: &'r mut RoutedExperts<'a>,
+    pub wave: Option<SparkWave>,
+}
+
+impl Drop for PendingSpark<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(wave) = self.wave.take() {
+            self.experts.abort_spark(wave);
+        }
     }
 }
 
@@ -1929,92 +1966,65 @@ impl<'a> StepCtx<'_, 'a> {
             .blocks
             .get(block_idx)
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
-        let d = self.cfg.dim;
-        let streams = self.wide_residual()?;
-        let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
-
         match block.ffn {
             BlockFfn::None => Ok(()),
-            // SAFETY: `delta` is a bounds-checked `[rows, dim]` view of `self.ws`; caller guarantees
-            // all workspace and weight operands are live and ordered on `self.stream`.
-            BlockFfn::Dense { .. } => unsafe {
-                self.run_dense_body(block_idx, delta, false)?;
-                self.wide_write_ffn(block_idx, delta, None)
-            },
-            BlockFfn::Moe { sublayer } => {
-                let ffn_conn = self.weights.ffn_conn(sublayer)?;
-                let moe_w = self.weights.moe_core(self.cfg, sublayer)?;
-                // SAFETY: caller guarantees `self.ws`, weights, and `self.stream` are live on this device.
-                let x = unsafe { self.run_moe_wide_read(sublayer)? };
-                let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
-                    self.ws.rows("update", 0, self.rows, d, 2)?
-                } else {
-                    x
-                };
-                let max_forget = self.max_forget();
-                let phase = self.phase;
-                let stream = self.stream;
-                let rows = self.rows;
-                let shared_w = self.ffn_act_width(false)?;
-                let combine = |routed_out, shared_out| {
-                    // M0-GPU bisect invariant: FP32 `routed_out + shared_out` inside
-                    // `wide_residual_write(has_extra_update=true)` -> single final BF16 cast!
-                    // SAFETY: `streams` (`"wide_residual"`), `routed_out` (`"delta"`), and
-                    // `shared_out` (`st[1]` in `"stage"`) are disjoint live views on
-                    // distinct planes of `self.ws` populated earlier on `stream`
-                    // (`wide_write_extra` permits in-place `streams` -> `new_streams`),
-                    // and `ffn_conn` is resident on this device.
-                    unsafe {
-                        phase.wide_write_extra.launch(
-                            WideResidualWriteBatch {
-                                rows,
-                                max_forget,
-                                streams,
-                                update: routed_out,
-                                extra_update: Some(shared_out),
-                                write_logit: ffn_conn.write_logit,
-                                retention_logit: ffn_conn.retention_logit,
-                                new_streams: streams,
-                            },
-                            stream,
-                        )?;
-                    }
-                    Ok(())
-                };
-                // SAFETY: `routed_in` (`"update"` when `shortcut_moe_pos1`, else read-only alias
-                // of `x`), `shared_in` (`x`, matching `SLOT_X` in `rotated_inputs`), and
-                // `routed_out` (`delta`) are bounds-checked `[rows, d]` BF16 views on distinct
-                // named planes of `self.ws`, all disjoint from `self.ws`'s `"stage"` (which holds
-                // the carved scratch sub-planes and default `shared_out` at `st[1]`), `"scratch"`,
-                // and `"rotated_inputs"` planes; caller guarantees `self.ws`, `moe_w`, and
-                // `experts` live on `self.stream`'s active device, outlive queued work, and have
-                // no concurrent stream writing live reads or sharing `self.ws`'s outputs/scratch.
+            BlockFfn::Dense { .. } => {
+                let delta = self.ws.rows("delta", 0, self.rows, self.cfg.dim, 2)?;
+                // SAFETY: the caller retains the disjoint delta and residual planes on this stream.
                 unsafe {
-                    LocalLatentCoord::run(
-                        self.cfg,
-                        self.phase,
-                        &self.phase.clamped_relu2_shared,
-                        shared_w,
-                        self.weights,
-                        CompactOverrides::default(),
-                        self.ws,
-                        moe_w,
-                        experts,
-                        false,
-                        kind,
-                        slot,
-                        sublayer,
-                        routed_in,
-                        x,
-                        delta,
-                        None,
-                        self.rows,
-                        self.sm_count,
-                        self.stream,
-                        combine,
-                    )
+                    self.run_dense_body(block_idx, delta, false)?;
+                    self.wide_write_ffn(block_idx, delta, None)
                 }
             }
+            BlockFfn::Moe { sublayer } => {
+                // SAFETY: the caller retains the unit workspace and weights through completion.
+                unsafe {
+                    self.run_moe_wide_read(sublayer)?;
+                    self.with_trunk(block_idx, sublayer, kind, slot, experts, |coord| {
+                        run_latent_moe_layer(coord, sublayer, |_| Ok(()))
+                    })
+                }
+            }
+        }
+    }
+
+    /// Bind one unit's disjoint workspace views for either a full layer or a split phase.
+    ///
+    /// # Safety
+    /// The caller must satisfy `run_ffn`'s lifetime and ordering contract across both phases,
+    /// and populate the shared input before finish (after dispatch for shortcut prefill).
+    unsafe fn with_trunk<T>(
+        &self,
+        block_idx: usize,
+        sublayer: usize,
+        kind: ExpertV2SourceKind,
+        slot: Option<usize>,
+        experts: &mut RoutedExperts<'a>,
+        drive: impl FnOnce(&mut LocalLatentCoord<'_, 'a, &mut dyn FnMut(Buffer, Buffer) -> Result<()>>) -> Result<T>,
+    ) -> Result<T> {
+        let x = self.ws.rows("x", 0, self.rows, self.cfg.dim, 2)?;
+        let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
+            self.ws.rows("update", 0, self.rows, self.cfg.dim, 2)?
+        } else {
+            x
+        };
+        let delta = self.ws.rows("delta", 0, self.rows, self.cfg.dim, 2)?;
+        let mut combine = |routed, shared| {
+            // SAFETY: the shared driver populated distinct delta and stage[1] views on this
+            // stream. The FP32 wide write combines them with a single final BF16 cast.
+            unsafe { self.wide_write_ffn(block_idx, routed, Some(shared)) }
+        };
+        // SAFETY: update (or read-only alias of x), x (SLOT_X), and delta are named planes
+        // disjoint from stage, scratch and rotated_inputs. Caller retains the slot, weights
+        // and experts on this stream through both phases and orders the wide reads.
+        unsafe {
+            LocalLatentCoord::with_coord(
+                self.cfg, self.phase, &self.phase.clamped_relu2_shared, self.ffn_act_width(false)?,
+                self.weights, CompactOverrides::default(), self.ws,
+                self.weights.moe_core(self.cfg, sublayer)?, experts, false, kind, slot, drive,
+                routed_in, x, delta, None, self.rows, self.sm_count, self.stream,
+                &mut combine as &mut dyn FnMut(Buffer, Buffer) -> Result<()>,
+            )
         }
     }
 
@@ -2046,29 +2056,21 @@ impl<'a> StepCtx<'_, 'a> {
             !experts.has_trunk(sublayer),
             "NemoChonk send_spark_ffn called on RTX-onboarded sublayer {sublayer}"
         );
-        let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
-            self.ws.rows("update", 0, self.rows, self.cfg.dim, 2)?
-        } else {
-            // SAFETY: caller guarantees workspace, weights, and `self.stream` are live on this device.
-            unsafe { self.run_moe_wide_read(sublayer)? }
-        };
-        // SAFETY: `routed_in` is a live `[rows, dim]` view in `self.ws` populated earlier on `self.stream`.
-        let (latent_down, topk_ids, topk_weights, wire_quant) =
-            unsafe { self.run_moe_route_and_down(sublayer, routed_in)? };
-        // SAFETY: `latent_down`, `topk_ids`, `topk_weights`, and `wire_quant` are disjoint stage
-        // views in `self.ws` populated above on `self.stream`, retained until wave landing.
+        // SAFETY: the caller retains this slot through landing. Shortcut input is already
+        // in update; without a shortcut both branches consume the same wide read of x.
         unsafe {
-            experts.send_spark_prefill(
-                &self.phase.expert_input_quant,
-                self.sm_count,
-                sublayer,
-                slot,
-                self.rows,
-                latent_down,
-                (topk_ids, topk_weights),
-                wire_quant,
-                origins,
-                self.stream,
+            if !self.cfg.moe.shortcut_moe_pos1 {
+                self.run_moe_wide_read(sublayer)?;
+            }
+            self.with_trunk(
+                block_idx, sublayer, ExpertV2SourceKind::Prefill, Some(slot), experts,
+                |coord| {
+                    coord.prefill = Some((slot, origins));
+                    match begin_latent_routed(coord, sublayer)?.kind {
+                        LatentWaveKind::Spark(ticket) => ticket.into_inner().context("empty Spark ticket"),
+                        _ => bail!("NemoChonk split prefill requires a Spark wave"),
+                    }
+                },
             )
         }
     }
@@ -2080,71 +2082,39 @@ impl<'a> StepCtx<'_, 'a> {
     ///
     /// # Safety
     /// All workspace, weight, and Spark exchange operands are valid on `self.stream`.
-    pub unsafe fn land_spark_ffn(
+    pub(super) unsafe fn land_spark_ffn(
         &self,
         block_idx: usize,
-        experts: &mut RoutedExperts<'a>,
-        wave: SparkWave,
+        pending: &mut PendingSpark<'_, 'a>,
     ) -> Result<()> {
-        let mut pending = Some(wave);
-        let result = (|| -> Result<()> {
-            let block = self
-                .cfg
-                .blocks
-                .get(block_idx)
-                .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
-            let BlockFfn::Moe { sublayer } = block.ffn else {
-                bail!("NemoChonk land_spark_ffn called on non-MoE block {block_idx}");
-            };
-            {
-                let w = pending.as_ref().expect("pending wave");
-                ensure!(
-                    w.layer == sublayer && w.rows == self.rows,
-                    "NemoChonk land_spark_ffn wave (sublayer={}, rows={}) differs from block {block_idx} (sublayer={}, rows={})",
-                    w.layer,
-                    w.rows,
-                    sublayer,
-                    self.rows
-                );
+        let block = self.cfg.blocks.get(block_idx).context("missing Spark prefill block")?;
+        let BlockFfn::Moe { sublayer } = block.ffn else {
+            bail!("NemoChonk land_spark_ffn called on non-MoE block {block_idx}");
+        };
+        let wave = pending.wave.as_ref().context("missing Spark prefill wave")?;
+        ensure!(
+            wave.layer == sublayer && wave.rows == self.rows,
+            "NemoChonk land_spark_ffn wave (sublayer={}, rows={}) differs from block {block_idx} (sublayer={}, rows={})",
+            wave.layer, wave.rows, sublayer, self.rows
+        );
+        // SAFETY: the caller reserved the same workspace and stream as dispatch. The
+        // shortcut wide read writes only x, independent of the in-flight routed wave.
+        unsafe {
+            if self.cfg.moe.shortcut_moe_pos1 {
+                self.run_moe_wide_read(sublayer)?;
             }
-            let d = self.cfg.dim;
-            let x = if self.cfg.moe.shortcut_moe_pos1 {
-                // SAFETY: caller guarantees workspace, weights, and `self.stream` are live on this device.
-                unsafe { self.run_moe_wide_read(sublayer)? }
-            } else {
-                self.ws.rows("x", 0, self.rows, d, 2)?
-            };
-            let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
-            let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
-            let (shared_out, latent_sum) = (st[1], st[3]);
-
-            // Overlap shared FFN with in-flight Spark wave.
-            // SAFETY: `x` (`SLOT_X`) and `shared_out` are disjoint bounds-checked views of `self.ws`
-            // on `self.stream`'s device, independent of the in-flight Spark wave.
-            unsafe { self.run_shared_body(sublayer, x, shared_out, false)? };
-
-            // Land Spark wave and FP32-reduce all rank partials into `latent_sum` (null residual).
-            let wave = pending.take().expect("pending wave");
-            // SAFETY: `latent_sum` is a disjoint carved BF16 staging view in `self.ws` on
-            // `self.stream`'s device, retained through completion of `land_spark`.
-            unsafe { experts.land_spark(wave, latent_sum, self.stream)? };
-
-            // Post-reduce latent RMSNorm -> up_proj -> FP32 wide-residual combine.
-            // SAFETY: `latent_sum` was populated by `land_spark` and `shared_out` by `run_shared_body`
-            // earlier on `self.stream`; `delta` and `wide_residual` are bounds-checked views in `self.ws`.
-            unsafe {
-                let normed = self.run_moe_latent_norm(sublayer, latent_sum, latent_sum)?;
-                self.run_moe_up_proj(sublayer, normed, delta)?;
-                self.wide_write_ffn(block_idx, delta, Some(shared_out))?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            if let Some(wave) = pending.take() {
-                experts.abort_spark(wave);
-            }
+            self.with_trunk(
+                block_idx, sublayer, ExpertV2SourceKind::Prefill, wave.slot, pending.experts,
+                |coord| {
+                    let wave = pending.wave.take().expect("checked Spark prefill wave");
+                    let ticket = LatentWaveTicket {
+                        layer: wave.layer,
+                        kind: LatentWaveKind::Spark(RefCell::new(Some(wave))),
+                    };
+                    finish_latent_routed(coord, sublayer, ticket)
+                },
+            )
         }
-        result
     }
 
     /// Final 3-stream wide-residual readout + `norm.weight` into `ws.plane("x")`.

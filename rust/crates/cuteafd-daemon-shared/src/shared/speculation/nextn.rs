@@ -23,6 +23,8 @@ use cuteafd_engine::prefix::{DraftBinding, DraftPageAttachment, DraftPagePool, D
     DRAFT_PAGE_ROWS};
 use cuteafd_engine::reserve::DraftDemand;
 
+pub mod driver;
+
 /// Where one row's hidden input comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hidden {
@@ -568,6 +570,43 @@ mod tests {
         model.update(&mut cache.table(), 1, 0, &tokens(64))?;
         model.update(&mut cache.table(), 1, 64, &tokens(100)[64..])?;
         Ok(cache)
+    }
+
+    #[test]
+    fn batched_driver_rolls_back_partial_plans_and_failed_launches() -> Result<()> {
+        use driver::{catch_up, draft_chains, Catchup, Input, Propose};
+
+        let cache = NextnCache::new(pages(), Order::default());
+        let updates = [0, 1].map(|slot| Catchup { slot, start: 0, tokens: tokens(32), first: slot * 32 });
+        let mut launches = 0;
+        let err = catch_up(&cache, &updates, 64, &mut |rows, inputs, pending| {
+            launches += 1;
+            assert_eq!(rows.len(), 62);
+            assert_eq!(inputs[31], Input::Source(32));
+            assert_eq!([pending[0].1, pending[1].1], [31, 63]);
+            anyhow::bail!("launch failed")
+        }).unwrap_err();
+        assert_eq!(err.to_string(), "launch failed");
+        assert_eq!(launches, 1);
+        for slot in 0..2 { assert_eq!(cache.table().frontier(slot)?, 0); }
+        catch_up(&cache, &updates, 64, &mut |_, _, _| Ok(()))?;
+
+        let mut proposals = [0, 1].map(|slot| Propose { slot, frontier: 32, anchor: 7, depth: 3 });
+        let free = cache.table().free_pages();
+        proposals[1].frontier = 31;
+        assert!(draft_chains(&cache, &proposals, &mut |_, _| unreachable!()).is_err());
+        proposals[1].frontier = 32;
+        assert!(draft_chains(&cache, &proposals, &mut |_, _| Ok(vec![])).is_err());
+        proposals[0].depth = 1;
+        let out = draft_chains(&cache, &proposals, &mut |rows, inputs| {
+            if rows.len() == 2 { return Ok(vec![1, 2]); }
+            assert_eq!(inputs, &[Input::Feedback(if rows[0].0.token == 2 { 1 } else { 0 })]);
+            Ok(vec![rows[0].0.token + 1])
+        })?;
+        assert_eq!(out, [vec![1], vec![2, 3, 4]]);
+        for slot in 0..2 { assert_eq!(cache.table().frontier(slot)?, 32); }
+        assert_eq!(cache.table().free_pages(), free);
+        Ok(())
     }
 
     /// Restore: a refused copy whose drain succeeded unpins the source; a failed copy drain

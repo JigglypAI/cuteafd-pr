@@ -16,7 +16,7 @@ use super::{
     graphs::{self, JoinedGraphs},
     layers::{
         carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
-        upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch, StepCtx,
+        upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch, PendingSpark, StepCtx,
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
     options::Resolved,
@@ -2680,7 +2680,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 unit.slot
             );
         }
-        let rows = self.unit_info(unit)?.rows;
+        let rows = match self.unit_info(unit) {
+            Ok(state) => state.rows,
+            Err(err) => {
+                self.experts.abort_spark(ticket.wave);
+                return Err(err);
+            }
+        };
         if self.ranks.len() == 1 {
             let ctx = StepCtx {
                 cfg: &self.cfg,
@@ -2692,10 +2698,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 rows,
                 sm_count: self.ranks[0].sm_count,
             };
+            let mut pending = PendingSpark { experts: &mut self.experts, wave: Some(ticket.wave) };
             return self.ranks[0].stream.device.run(|| {
                 // SAFETY: `device.run` selects rank 0; `ticket.wave` was validated for `(slot, block_idx)`
                 // above and `ctx` owns unit `unit.slot`'s workspace on rank 0's stream.
-                unsafe { ctx.land_spark_ffn(block_idx, &mut self.experts, ticket.wave) }
+                unsafe { ctx.land_spark_ffn(block_idx, &mut pending) }
             });
         }
         let BlockFfn::Moe { sublayer } = self.cfg.blocks[block_idx].ffn else {
