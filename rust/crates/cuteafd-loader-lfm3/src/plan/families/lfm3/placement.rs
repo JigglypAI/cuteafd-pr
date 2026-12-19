@@ -160,7 +160,9 @@ pub(super) fn layout(
                 formats: opts.lfm3_kv,
                 slots,
                 rows: unit_rows,
-                head_rows: heads.min(unit_rows),
+                // The native ceiling is not the allocated head extent. Startup
+                // sizes the selector, vocabulary planes and workspace by budget.
+                head_rows: launch.decode_rows,
                 device_sampling: true,
                 peer_diagnostics,
                 mark_slots: usize::try_from(marks)?,

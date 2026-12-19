@@ -50,11 +50,10 @@ pub fn solve(
     ensure!(
         matches!(world, 1 | 2)
             && context <= cfg.max_position_embeddings
-            && s.slots > 0
-            && s.head_rows >= s.slots
-            && s.head_rows <= s.rows,
+            && s.slots > 0,
         "invalid LFM3 serving extent"
     );
+    shared::validate_rows(s.slots, s.head_rows, s.rows)?;
     let layout = CacheLayout::new(&cfg, s.formats, world, s.rows, 1, s.slots)?;
     let mark_bytes = layout.mark_bytes * world;
     let mark_slots = s.prefix.mark_rule(s.slots).slots(mark_bytes);
@@ -268,13 +267,15 @@ mod parity {
         );
         let input = BudgetedPlanInput::open(&snapshot)?;
         let programs = super::super::programs::manifest(&path)?;
-        for (world, full, swa, host_cache) in
-            [(1, "bf16", "fp8", 0u64), (2, "i8:i4", "i8", 1u64 << 30)]
-        {
+        for (world, full, swa, host_cache, heads) in [
+            (1, "bf16", "fp8", 0u64, 4),
+            (1, "bf16", "fp8", 0, 64),
+            (2, "i8:i4", "i8", 1u64 << 30, 33),
+            (2, "i8:i4", "i8", 1u64 << 30, 64),
+        ] {
             let formats = KvFormats::resolve(Some(full.parse()?), Some(swa.parse()?))?;
             let super::super::programs::Inventory {
                 rows,
-                head_rows: heads,
                 scratch_bytes: scratch,
                 ..
             } = super::super::programs::inventory(&programs, world, formats)?;
@@ -285,6 +286,7 @@ mod parity {
             let opts = PlanOptions {
                 placement: ExpertPlacement::Local,
                 lfm3_kv: formats,
+                decode_rows: Some(heads as u32),
                 layout: Some(LayoutOptions {
                     rtx_bytes: vec![32 << 30; world],
                     host_memory: Some((host.total, host.available)),
@@ -349,7 +351,21 @@ mod parity {
                 host,
                 scratch,
             )?;
-            assert_eq!(predicted.phases, live.plan.phases);
+            // Offline forecasts deduct context and modules from the budget.
+            // Startup moves the same occupancy into one resident allowance.
+            let mut expected = predicted.phases.clone();
+            for (rank, &(free, total)) in gpu.iter().enumerate() {
+                let location = p::Location::coordinator(rank as u8);
+                assert!(cuteafd_loader_placement::placement::sampled_baseline::charged_once(
+                    &live.plan, location, total, free,
+                ));
+                let budget = &predicted.budgets[rank];
+                for phase in expected.iter_mut().filter(|row| row.budget == budget.id) {
+                    phase.available += total - free;
+                    phase.opaque += total - free;
+                }
+            }
+            assert_eq!(expected, live.plan.phases);
             assert_eq!(predicted.served_context_tokens, live.served_context as u64);
             assert_eq!(layout.pool_tokens, live.plan.pool_tokens);
             assert_eq!(

@@ -260,6 +260,79 @@ fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
 }
 
 #[test]
+fn decode_head_must_fit_the_prefill_workspace() {
+    assert!(lfm3_placement::validate_rows(4, 64, 64).is_ok());
+    let err = lfm3_placement::validate_rows(4, 65, 64).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "LFM3 prefill rows (64) are fewer than decode rows (65)"
+    );
+}
+
+#[test]
+fn public_plan_prices_the_resolved_width_and_keeps_the_shipping_cap() -> Result<()> {
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
+    };
+    let dir = tempfile::tempdir()?;
+    let input = BudgetedPlanInput::from_checkpoint_with_families(synthetic_checkpoint(), crate::FAMILIES);
+    for world in [1, 2] {
+        let plan = |heads, capacity| {
+            let path = dir.path().join(format!("M{capacity}.json"));
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&programs::tests::synthetic_fused_manifest(capacity, 4096)).unwrap(),
+            )
+            .unwrap();
+            input.plan(&PlanOptions {
+                placement: ExpertPlacement::Local,
+                decode_rows: heads,
+                layout: Some(LayoutOptions {
+                    rtx_bytes: vec![32 << 30; world],
+                    head_split: world == 2,
+                    host_memory: Some((128 << 30, 96 << 30)),
+                    concurrency: 4,
+                    pool_tokens: Some(32768),
+                    context_tokens: 8192,
+                    workspace_manifest: Some(path),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let default = plan(None, 64)?.phase_ledger.unwrap().phases;
+        for heads in [4, 33, 64] {
+            let exact = plan(Some(heads), heads as usize)?.phase_ledger.unwrap();
+            assert_eq!(exact.phases == default, heads == 64);
+            for capacity in [64, 128] {
+                let wide = plan(Some(heads), capacity)?.phase_ledger.unwrap();
+                assert_eq!(exact.phases, wide.phases);
+            }
+        }
+        assert_eq!(plan(None, 128)?.phase_ledger.unwrap().phases, default);
+        let refused = plan(Some(33), 32)?;
+        assert!(refused.phase_ledger.is_none());
+        let layout = refused.memory_layout.unwrap();
+        assert!(layout.devices.is_empty());
+        assert!(
+            layout
+                .notes
+                .iter()
+                .any(|note| note.contains("decode rows exceed the private program manifest")),
+            "{:?}",
+            layout.notes
+        );
+        for rows in [65, 128] {
+            assert!(matches!(
+                plan(Some(rows), 128),
+                Err(plan::PlanError::UnsupportedDecodeRows { capacity: 64, .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn serving_lfm3_admits_deployments_only_with_native_layout() -> Result<()> {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::testing::BudgetedPlanInput, plan::ExpertPlacement, plan::PlanOptions};

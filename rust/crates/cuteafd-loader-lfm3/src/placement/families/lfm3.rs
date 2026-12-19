@@ -94,6 +94,13 @@ pub fn solve_bms_candidate(
     solve_inner(checkpoint, s, budgets, scratch, Some(decode_rows))
 }
 
+/// The decode head covers every slot and shares the prefill workspace.
+pub fn validate_rows(slots: usize, decode: usize, prefill: usize) -> Result<()> {
+    ensure!(decode >= slots, "LFM3 decode rows ({decode}) are fewer than slots ({slots})");
+    ensure!(prefill >= decode, "LFM3 prefill rows ({prefill}) are fewer than decode rows ({decode})");
+    Ok(())
+}
+
 fn solve_inner(
     checkpoint: &Checkpoint,
     s: Settings<'_>,
@@ -110,11 +117,10 @@ fn solve_inner(
         matches!(world, 1 | 2)
             && budgets.len() == world + 1
             && context <= cfg.max_position_embeddings
-            && s.slots > 0
-            && s.head_rows >= s.slots
-            && s.rows >= s.head_rows,
+            && s.slots > 0,
         "invalid LFM3 serving extent"
     );
+    validate_rows(s.slots, s.head_rows, s.rows)?;
     let candidate = bms_decode_rows.map(|decode_rows| CandidateAdmission::new(
         &cfg, s.formats, world,
         RequestShape {
