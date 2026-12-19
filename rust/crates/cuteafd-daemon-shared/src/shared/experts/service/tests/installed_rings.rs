@@ -383,6 +383,16 @@ fn check_profiled_deployment() -> Result<()> {
 #[test]
 #[ignore = "requires installed V4 Pro EXL3 or Mistral Large 4 EXL3 snapshot and PROGRAMS.json"]
 fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
+    check_exl3_worker_parity(true)
+}
+
+#[test]
+#[ignore = "requires installed EXL3 snapshot and PROGRAMS.json, independent of SM121 exports"]
+fn installed_v4_pro_and_ml4_exl3_worker_arena_parity() -> Result<()> {
+    check_exl3_worker_parity(false)
+}
+
+fn check_exl3_worker_parity(check_workspace: bool) -> Result<()> {
     use crate::shared::experts::{exl3, weight_layout};
     use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat};
     use crate::shared::experts::exl3::worker::Exl3Worker;
@@ -394,13 +404,13 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
         "deepseek_v4" => (
             ExpertGeometry::DEEPSEEK_V4_PRO,
             "models--wrldsuksgo2mars--DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1/snapshots/7a63f24905223aff19212d65226be708950823ac",
-            &[4, 5, 6],
+            &[4, 5, 6, 7, 8],
             Some("batch36-compare-sm/sm121-r2/exl3-dsv4p-k23-spark/candidate"),
         ),
         "mistral_large4" => (
             ExpertGeometry::MISTRAL_LARGE4,
             "models--wrldsuksgo2mars--Mistral-Large-4-EXL3-K4/snapshots/9c354cee78cd6feddb057549b8edde6e3b319822",
-            &[5, 6, 7, 8],
+            &[4, 5, 6, 7, 8],
             None,
         ),
         other => anyhow::bail!("unknown intake parity family {other}"),
@@ -424,8 +434,9 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
     let intake_per_row = cuteafd_core::spark_worker_intake_row_bytes(geometry, input_row, false);
 
     for &world in worlds {
+        let first_auto = if family == "deepseek_v4" { 4 } else { 5 };
         let mut cases: Vec<(usize, u32, u64, u32, Option<OnboardSetting>)> = vec![
-            (if world == worlds[0] { 1 } else { 2 }, 2752, 3, 64, None),
+            (if world == first_auto { 1 } else { 2 }, 2752, 3, 64, None),
             (1, 2752, 3, 64, Some(OnboardSetting::Layers(0))),
             (1, 4096, 1, 64, Some(OnboardSetting::Layers(0))),
             (1, 64, 1, 64, Some(OnboardSetting::Layers(0))),
@@ -436,6 +447,12 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
         }
         if world == 6 {
             cases.push((1, 2752, 3, 128, Some(OnboardSetting::Layers(0))));
+        }
+        // TP4 has no ML4 execution census. Still check every resident
+        // backing in the refused plan without claiming executable admission.
+        let missing = family == "mistral_large4" && world == 4;
+        if missing {
+            cases.retain(|&(_, unit, _, decode, _)| unit == 64 && decode == 64);
         }
         for (rtx, unit, waves, decode, onboard) in cases {
             let report = input.plan(&PlanOptions {
@@ -504,15 +521,9 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
             let model = ModelAdmission::new(endpoints, rings, executions.clone())?;
             model.validate(geometry)?;
 
-            for rank in [0usize, world - 1] {
+            for rank in 0..world {
                 let device = sparks.iter().find(|d| d.index as usize == rank).context("missing spark rank")?;
                 let get = |g: &str| device.items.iter().filter(|i| i.group == g).map(|i| i.bytes).sum::<u64>();
-                assert!(device.items.iter().all(|i| i.group != "expert intake"),
-                    "{family} tp{world} rank={rank} {unit}x{waves}/d{decode}: duplicate expert intake present");
-                assert!(device.items.iter().all(|i| i.group != "other"),
-                    "{family} tp{world} rank={rank}: unexpected 'other' ledger item");
-                assert!(get("expert waves") > 0, "{family} tp{world} rank={rank}: expert waves must be retained");
-
                 let mut worker = config(world, rank);
                 worker.snapshot = snap_path.clone();
                 worker.model_admission = Some(model.clone());
@@ -528,6 +539,28 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
                 let regions = exl3::regions(catalog, selected)?;
                 let worker_resident = weight_layout::layout(0, "exl3", regions)?.bytes();
 
+                assert_eq!(worker_resident, plans.iter().map(|plan| plan.resident_bytes).sum::<usize>());
+                if matches!(onboard, Some(OnboardSetting::Layers(0))) {
+                    assert_eq!(spark_layers, all_routed);
+                }
+                let mut owners = device.items.iter().filter(|i| i.group == "routed_expert");
+                let owner = owners.next().context("missing Spark weight owner")?;
+                assert!(owners.next().is_none());
+                assert_eq!(owner.basis, cuteafd_core::memory_layout::Basis::Exact);
+                assert_eq!(owner.bytes, worker_resident as u64, "{family} tp{world} rank={rank} {onboard:?}");
+                if missing {
+                    assert!(!report.placement_supported);
+                    assert!(report.hints.iter().any(|h| h.what.contains("no Mistral Large 4 TP4 EXL3 allocation census")),
+                        "unexpected refusal: {:?}", report.hints);
+                    println!("RESIDENT_ONLY {family} {world} {rank} {worker_resident} refused missing census");
+                    continue;
+                }
+                assert!(device.items.iter().all(|i| i.group != "expert intake"),
+                    "{family} tp{world} rank={rank} {unit}x{waves}/d{decode}: duplicate expert intake present");
+                assert!(device.items.iter().all(|i| i.group != "other"),
+                    "{family} tp{world} rank={rank}: unexpected 'other' ledger item");
+                assert!(get("expert waves") > 0, "{family} tp{world} rank={rank}: expert waves must be retained");
+
                 let owner_fn = spark_slots::owner_bytes(input.raw(), &working, &family, rank)?;
                 let planned_ws = executions.workspace_bytes(&owner_fn)?.context("planned ws overflow")?;
                 let prefill_owner = owner_fn(executions.owners().last().unwrap())?;
@@ -539,6 +572,16 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
                 assert_eq!(plan_stg, planned_ws.pinned_bytes,
                     "{family} tp{world} rank={rank} {unit}x{waves}/d{decode} execution staging");
                 assert!(plan_waves + plan_exec >= planned_ws.device_bytes);
+
+                let serving = plan_waves + plan_exec + plan_stg + get("host expert exchange")
+                    + get("expert row indices") + get("rdma rings") + get("endpoint response prefixes");
+                let excess = ((staging + pinned + scratch) as u64).saturating_sub(serving);
+                let charges = device.items.iter().filter(|i| i.group == "EXL3 mount staging above serve")
+                    .map(|i| i.bytes).collect::<Vec<_>>();
+                assert_eq!(charges, if excess == 0 { vec![] } else { vec![excess] });
+                println!("ARENA {family} {world} {rank} {unit} {waves} {decode} {onboard:?} {worker_resident} {} {excess}",
+                    device.used_bytes());
+                if !check_workspace { continue; }
 
                 let worker_ws = if family == "deepseek_v4" {
                     let art = artifacts.as_ref().context("CUTEAFD_DEV_ARTIFACTS required for V4 Pro SM121 manifest check")?;
@@ -619,6 +662,16 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
                     assert!(get("rdma rings") >= peak.rings as u64);
                     assert!(get("endpoint response prefixes") >= peak.endpoint_staging as u64);
                 }
+                // The worker starts after the process reserve is resident.
+                // Exclude it when checking both future peaks.
+                use cuteafd_core::memory_layout::{SPARK_WORKER_PROCESS_RESIDENT_GROUP, SPARK_WORKER_PROCESS_RESIDENT_BYTES};
+                let process = get(SPARK_WORKER_PROCESS_RESIDENT_GROUP);
+                assert_eq!(process, SPARK_WORKER_PROCESS_RESIDENT_BYTES);
+                let future = usize::try_from(device.used_bytes() - process)?;
+                let required = peak.load_peak.max(peak.serve_peak);
+                check_worker_peaks(rank, LoadPath::Mount, peak.load_peak, peak.serve_peak, future)?;
+                check_worker_peaks(rank, LoadPath::Mount, peak.load_peak, peak.serve_peak, required)?;
+                assert!(check_worker_peaks(rank, LoadPath::Mount, peak.load_peak, peak.serve_peak, required - 1).is_err());
                 println!(
                     "PARITY {family} tp{world} rtx{rtx} rank={rank} {unit}x{waves}/d{decode} onboard={onboard:?}: \
                      intake_removed={} plan_waves={plan_waves} plan_exec={plan_exec} planned_ws_dev={} worker_ws_dev={} \

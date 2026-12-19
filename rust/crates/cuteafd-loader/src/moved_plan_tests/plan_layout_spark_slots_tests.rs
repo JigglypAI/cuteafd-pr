@@ -1066,6 +1066,66 @@ mod tests {
     }
 
     #[test]
+    fn exl3_resident_tracks_selected_layers_across_recharges() -> anyhow::Result<()> {
+        use cuteafd_loader_plan::plan::spark_executions::admit_family;
+        for family in ["deepseek_v4", "mistral_large4"] {
+            let dir = tempfile::tempdir()?;
+            if family == "deepseek_v4" {
+                cuteafd_loader_deepseek::plan::testing::write_v4_pro_exl3_snapshot(dir.path());
+            } else {
+                cuteafd_loader_placement::plan::testing::write_mistral_large4_snapshot(dir.path(), None, true);
+            }
+            let input = crate::plan::open(dir.path())?;
+            let catalog = input.expert_catalog()?;
+            let shape = catalog.routed_experts();
+            let first = shape.first_layer;
+            let last = shape.layers - 1;
+            let exec = admit_family(family, &cuteafd_core::EXL3_CAPACITIES, Some(64), 64, 1)?;
+            let mut working = SparkWorkingSet { spark_ranks: 5, prefill_lanes: 1, ..Default::default() };
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 4,
+                capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, kv_tokens: 0,
+                items: vec![Item::new(Category::Experts, "routed_expert", "", 0, Basis::Formula)] };
+            let charge = |device: &mut DeviceLayout, working: &SparkWorkingSet|
+                charge_installed_executions(device, &input, working, family, &exec, &LayoutOptions::default());
+            let arena = |layer| -> anyhow::Result<u64> {
+                let plan = catalog.exl3_spark_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), 5, 4)?;
+                Ok(plan.device_arena_layout()?.1 as u64)
+            };
+            let both = arena(first)? + arena(last)?;
+            for (layers, expected) in [(vec![first, last], both), (vec![last], arena(last)?), (vec![first, last], both)] {
+                working.spark_layers = layers;
+                charge(&mut device, &working)?;
+                let mut peaks = [0u64; 3];
+                for &layer in &working.spark_layers {
+                    for (peak, size) in peaks.iter_mut().zip(catalog.exl3_spark_mount_bytes(layer, 5, 4)?) {
+                        *peak = (*peak).max(size);
+                    }
+                }
+                let serving = device.items.iter().filter(|i| matches!(i.group.as_str(),
+                    "execution owners" | "execution staging")).map(|i| i.bytes).sum::<u64>();
+                let excess = peaks.iter().sum::<u64>().saturating_sub(serving);
+                let charged = device.items.iter().filter(|i| i.group == "EXL3 mount staging above serve")
+                    .map(|i| i.bytes).collect::<Vec<_>>();
+                assert_eq!(charged, if excess == 0 { vec![] } else { vec![excess] });
+                assert_eq!(device.items[0].bytes, expected);
+                assert_eq!(device.items[0].basis, Basis::Exact);
+                assert_eq!(device.items.iter().filter(|i| i.group == "routed_expert").count(), 1);
+            }
+            for layers in [vec![first, first], vec![last, first], vec![first, shape.layers]] {
+                working.spark_layers = layers;
+                assert!(charge(&mut device, &working).is_err());
+                assert_eq!(device.items[0].bytes, both);
+            }
+            working.spark_layers = vec![last];
+            device.items.push(device.items[0].clone());
+            assert!(charge(&mut device, &working).unwrap_err().to_string().contains("duplicate Spark expert"));
+            device.items.clear();
+            assert!(charge(&mut device, &working).unwrap_err().to_string().contains("missing Spark expert"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v4_pro_and_ml4_exl3_drop_duplicate_intake_while_preserving_waves_and_controls() -> anyhow::Result<()> {
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
         use cuteafd_loader_plan::plan::layout::{charge_spark_io, charge_spark_links, configured_spark_rings, spark_ring_geometry, LayoutOptions};

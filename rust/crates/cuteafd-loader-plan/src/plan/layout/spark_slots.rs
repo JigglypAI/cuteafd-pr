@@ -741,11 +741,25 @@ pub fn owners_hold_intake(family: &str, backend: crate::plan::spark_executions::
     family == "deepseek_v41" && sized_from_package(family, backend)
 }
 
+// A full package replaces both legacy rows. A bounded input proof only
+// covers an intake that fits, never the independent wave residual.
+enum ExecutionCoverage {
+    Package,
+    Intake(u64),
+}
+
+fn remove_covered_io(device: &mut DeviceLayout, covered: ExecutionCoverage) {
+    device.items.retain(|item| match covered {
+        ExecutionCoverage::Package => !matches!(item.group.as_str(), "expert waves" | "expert intake"),
+        ExecutionCoverage::Intake(bytes) => item.group != "expert intake" || item.bytes > bytes,
+    });
+}
+
 /// [`charge_owners`] for [`owners_hold_intake`]. They hold the request, decoded and route planes as well
 /// as the scratch, so neither the separate intake nor the old wave allowance is charged beside them.
 pub fn charge_package_owners(device: &mut DeviceLayout, executions: &cuteafd_core::SparkExecutions,
     bytes: impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes>) -> anyhow::Result<()> {
-    device.items.retain(|item| !matches!(item.group.as_str(), "expert waves" | "expert intake"));
+    remove_covered_io(device, ExecutionCoverage::Package);
     charge_owners(device, executions, bytes)
 }
 
@@ -1054,6 +1068,67 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
     })
 }
 
+fn verified_exl3_shape(family: &str) -> Option<cuteafd_core::ExpertGeometry> {
+    match family {
+        "deepseek_v4" => Some(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_PRO),
+        "mistral_large4" => Some(cuteafd_core::ExpertGeometry::MISTRAL_LARGE4),
+        _ => None,
+    }
+}
+
+// The worker packs one page-rounded region per routed layer into one
+// weight arena. Reprice the selected suffix even when no layer was moved
+// to RTX. Preliminary GLM-family solves may still include a dense prefix.
+fn charge_exl3_arena(device: &mut DeviceLayout, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    working: &SparkWorkingSet) -> anyhow::Result<()> {
+    let rank = device.index as usize;
+    anyhow::ensure!(working.selected_ranks().contains(&rank), "inactive EXL3 Spark rank");
+    anyhow::ensure!(working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "Spark layers must be sorted and unique");
+    let shape = catalog.routed_experts();
+    let mut resident = 0u64;
+    for &layer in &working.spark_layers {
+        if layer < shape.first_layer { continue; }
+        anyhow::ensure!(layer < shape.layers, "EXL3 Spark layer outside backbone");
+        let arenas = catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?;
+        resident = resident.checked_add(*arenas.get(rank).context("Spark arena rank")?)
+            .context("Spark EXL3 arena overflow")?;
+    }
+    anyhow::ensure!(resident > 0, "Spark rank has no selected EXL3 layers");
+    let mut weights = device.items.iter_mut().filter(|item| item.group == "routed_expert");
+    let owner = weights.next().context("missing Spark expert arena owner")?;
+    anyhow::ensure!(weights.next().is_none(), "duplicate Spark expert arena owner");
+    owner.bytes = resident;
+    owner.basis = Basis::Exact;
+    Ok(())
+}
+
+fn charge_exl3_mount(device: &mut DeviceLayout, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    working: &SparkWorkingSet, group: &'static str) -> anyhow::Result<()> {
+    let rank = device.index as usize;
+    let mut mount = [0u64; 3];
+    for &layer in &working.spark_layers {
+        if layer < catalog.routed_experts().first_layer { continue; }
+        for (peak, bytes) in mount.iter_mut().zip(catalog.exl3_spark_mount_bytes(layer, working.spark_ranks, rank)?) {
+            *peak = (*peak).max(bytes);
+        }
+    }
+    // load_exl3 checks the mount fallback even for push. The arena and
+    // runtime are common to both phases, so compare only disjoint owners.
+    let load = mount.into_iter().try_fold(0u64, u64::checked_add).context("EXL3 mount staging overflow")?;
+    let serve = device.items.iter().filter(|i| matches!(i.group.as_str(),
+        "expert waves" | "expert intake" | "execution owners" | "execution staging" | "host expert exchange" | "expert row indices"
+        | "endpoint response prefixes" | "rdma rings"))
+        .try_fold(0u64, |n, i| n.checked_add(i.bytes)).context("EXL3 serve owners overflow")?;
+    if load > serve {
+        let [packing, pinned, read] = mount;
+        device.items.push(Item::new(Category::Reserved, group,
+            format!("load only: {packing} packing + {pinned} pinned + {read} read scratch; {serve} reused at serve"),
+            load - serve, Basis::Formula).with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve));
+    }
+    Ok(())
+}
+
 /// Charge one selected Spark rank's typed execution owners: one prefill
 /// scratch, every decode owner's scratch, and per-unit pinned staging times
 /// the buffered units, through the same owner sum the worker uses.
@@ -1065,7 +1140,8 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
 fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::PlanInput, working: &SparkWorkingSet,
     family: &str, executions: &cuteafd_core::SparkExecutions,
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>) -> anyhow::Result<()> {
-    device.items.retain(|item| !matches!(item.group.as_str(), "execution owners" | "execution staging" | "GLM mount staging above serve"));
+    device.items.retain(|item| !matches!(item.group.as_str(), "execution owners" | "execution staging"
+        | "GLM mount staging above serve" | "EXL3 mount staging above serve"));
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
     if input.expert_catalog()?.exlr8_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         let limit = pmul_unit_limit(working, device.index as usize)?;
@@ -1076,45 +1152,13 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
     }
     let rank = device.index as usize;
     if matches!(family, "glm5" | "glm5_flash") && input.expert_catalog()?.exl3().is_some() {
-        // The coordinator's preliminary GLM solve includes the dense prefix.
-        // Price only the routed layers in the selected suffix. The checkpoint
-        // share omits padding and per-layer tables in the worker's arenas.
         let catalog = input.expert_catalog()?;
-        let shape = catalog.routed_experts();
-        let mut resident = 0u64;
-        let mut mount = [0u64; 3];
-        for &layer in &working.spark_layers {
-            if layer < shape.first_layer { continue; }
-            let arenas = catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?;
-            resident = resident.checked_add(*arenas.get(rank).context("GLM Spark arena rank")?)
-                .context("GLM Spark EXL3 arena overflow")?;
-            for (peak, bytes) in mount.iter_mut().zip(catalog.exl3_spark_mount_bytes(layer, working.spark_ranks, rank)?) {
-                *peak = (*peak).max(bytes);
-            }
-        }
-        anyhow::ensure!(resident > 0, "GLM Spark rank has no selected EXL3 layers");
-        let weights = device.items.iter_mut().find(|i| i.group == "routed_expert")
-            .context("missing GLM Spark expert arena owner")?;
-        weights.bytes = resident;
-        weights.basis = Basis::Exact;
+        charge_exl3_arena(device, catalog, working)?;
         // The EXL3 execution plan already retains wire, route and output
         // planes. Only the independent exchange and endpoint owners remain.
-        device.items.retain(|i| !matches!(i.group.as_str(), "expert waves" | "expert intake"));
+        remove_covered_io(device, ExecutionCoverage::Package);
         charge_owners(device, executions, owner_bytes_beside(input, working, family, rank, prefill, manifest)?)?;
-        // load_exl3 checks the mount fallback even for push. The arena and
-        // runtime are common to both phases, so compare only disjoint owners.
-        let load = mount.into_iter().try_fold(0u64, u64::checked_add).context("GLM mount staging overflow")?;
-        let serve = device.items.iter().filter(|i| matches!(i.group.as_str(),
-            "execution owners" | "execution staging" | "host expert exchange" | "expert row indices"
-            | "endpoint response prefixes" | "rdma rings"))
-            .try_fold(0u64, |n, i| n.checked_add(i.bytes)).context("GLM serve owners overflow")?;
-        if load > serve {
-            let [packing, pinned, read] = mount;
-            device.items.push(Item::new(Category::Reserved, "GLM mount staging above serve",
-                format!("load only: {packing} packing + {pinned} pinned + {read} read scratch; {serve} reused at serve"),
-                load - serve, Basis::Formula).with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve));
-        }
-        return Ok(());
+        return charge_exl3_mount(device, catalog, working, "GLM mount staging above serve");
     }
     // Only width-keyed package censuses verified against the worker's
     // allocations qualify. Legacy backends can report scratch with no I/O.
@@ -1135,7 +1179,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
             // and the independent legacy wave residual.
             if geometry.same_shape(&shape) && groups.iter().all(|&(kind, _)| kind == format) {
                 let covered = group_io_bytes(family, format, geometry, executions.capacity());
-                device.items.retain(|item| item.group != "expert intake" || item.bytes > covered);
+                remove_covered_io(device, ExecutionCoverage::Intake(covered));
             }
             return Ok(());
         }
@@ -1150,12 +1194,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
     // V4 Pro and Mistral Large 4 EXL3 workers allocate wire input, route and
     // Sum-epilogue BF16 output planes inside their execution owners. Preserve
     // larger ingress and the independent legacy wave residual (#897).
-    let verified_exl3 = match family {
-        "deepseek_v4" => Some(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_PRO),
-        "mistral_large4" => Some(cuteafd_core::ExpertGeometry::MISTRAL_LARGE4),
-        _ => None,
-    };
-    if let Some(shape) = verified_exl3 {
+    if let Some(shape) = verified_exl3_shape(family) {
         if matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
             && !input.checkpoint().spark_input_is_bf16()
             && Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::Sum
@@ -1166,7 +1205,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
                 let covered = u64::from(executions.capacity())
                     .checked_mul(cuteafd_core::spark_worker_intake_row_bytes(geometry, input_row, false))
                     .context("EXL3 intake coverage overflow")?;
-                device.items.retain(|item| item.group != "expert intake" || item.bytes > covered);
+                remove_covered_io(device, ExecutionCoverage::Intake(covered));
             }
         }
     }
@@ -1182,11 +1221,21 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     let catalog = input.expert_catalog()?;
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
+    let installed_exl3 = matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
+        && verified_exl3_shape(family).is_some_and(|shape| geometry.same_shape(&shape))
+        && working.selected_ranks().contains(&(device.index as usize));
+    if installed_exl3 {
+        charge_exl3_arena(device, catalog, working)?;
+    }
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
     if !native {
-        return charge_executions_beside(device, input, working, family, executions,
+        charge_executions_beside(device, input, working, family, executions,
             options.fitq_prefill.for_decode_rows(options.decode_rows)?,
-            options.workspace_manifest.as_deref());
+            options.workspace_manifest.as_deref())?;
+        if installed_exl3 {
+            charge_exl3_mount(device, catalog, working, "EXL3 mount staging above serve")?;
+        }
+        return Ok(());
     }
     let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let programs = input.manifest(path)?;
