@@ -19,8 +19,8 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import (calibrate, cli, encode, file_layout, journal as journaling, mc_package, naming, source as sourcing,
-                 verify, writer)
+from mcq import (calibrate, cli, encode, file_layout, journal as journaling, mc_package, naming, probe,
+                 source as sourcing, verify, writer)
 from mcq.adapters import Module, first_units, glm5_flash
 import mcq_glm5_flash_tiny as tiny
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
@@ -46,6 +46,8 @@ def reference(snapshot, tmp_path_factory):
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
     with pytest.MonkeyPatch.context() as patch:
         tiny.prepare(root, patch.setattr)
+        patch.setattr(probe, "ROUNDS", 1)
+        patch.setattr(probe, "EXPERT_ROUNDS", 1)
         result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
     assert result["status"] == "complete" and result["output"] == str(output) and list(result["packages"]) == [NAME]
     assert sorted(path.name for path in output.iterdir()) == [NAME]
@@ -229,6 +231,8 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
             return self.state.hexdigest()
 
     monkeypatch.setattr(hashlib, "sha256", Tracked)
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
     other = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     cli.run(other, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
@@ -254,11 +258,13 @@ def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot
 
 
 @pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 2)])
-def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(reference, snapshot, tmp_path, unit,
-                                                                          groups, workers):
+def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(reference, snapshot, tmp_path,
+                                                                         unit, groups, workers):
     _, reference_root, reference_output, _ = reference
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
-    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
+    run_root = tmp_path / "root"
+    run_root.mkdir()
+    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(run_root),
                "--workers", str(workers)]
     environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
     killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True,
@@ -275,8 +281,8 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
     resumed = subprocess.run(command, capture_output=True, env=environment)
     assert resumed.returncode == 0, resumed.stderr.decode()
     assert package_files(tmp_path / "output" / NAME) == package_files(reference_output)
-    layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
-                           for path in sorted((root / "journal/layers").iterdir())]
+    layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
+                        for path in sorted((r / "journal/layers").iterdir())]
     assert layers(tmp_path / "root") == layers(reference_root)
     assert json.loads((tmp_path / "root/journal/frontier.json").read_text())["files"] == \
         json.loads((reference_root / "journal/frontier.json").read_text())["files"]
@@ -674,6 +680,8 @@ def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monke
 def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(reference, snapshot, tmp_path, stubs, monkeypatch):
     limit = dict(share=.8, cap_bytes=8, device_bytes=10, allocator="x")
     monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: limit)
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     root, output = tmp_path / "root", tmp_path / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
     tiny.prepare(root, monkeypatch.setattr)
@@ -690,6 +698,8 @@ def test_attention_outputs_in_host_memory_give_the_same_package(reference, snaps
     monkeypatch.setattr(cli, "_admit", lambda *arguments: (admit(*arguments)[0], True, False))
     monkeypatch.setattr(journaling.Journal, "scratch", lambda self, unit, name, **options: (
         memory.append((name, options)), scratch(self, unit, name, **options))[1])
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     root, output = tmp_path / "root", tmp_path / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
     tiny.prepare(root, monkeypatch.setattr)
@@ -718,6 +728,7 @@ def test_run_needs_an_admission_and_the_same_identity(reference, snapshot, tmp_p
     assert not any(output.rglob("*.safetensors"))
     # A pilot over the leading layers: sealed units, no package, held-out bars only.
     root = tmp_path / "pilot"
+    shutil.copy(reference[1] / "probe.json", root / "probe.json")
     audit = cli.audit(recipe, root, layers=2)
     assert audit["views"] == ["original", "k8-compact", "k6-compact"] and audit["working_set"]["disk"]["edge"] > 0
     assert list(audit["packages"]) == [NAME]
@@ -811,6 +822,8 @@ def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(referen
 def test_a_journal_of_other_rotation_rules_is_not_resumed(reference, snapshot, tmp_path, monkeypatch):
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     run = lambda: cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
     create = journaling.numeric_identity

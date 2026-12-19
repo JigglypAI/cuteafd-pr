@@ -118,31 +118,30 @@ mod tests {
                 "isolated Step-5 reconciliation: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
-        planner_equals_measured_daemon(false, None)
+        planner_equals_measured_daemon(false, &[None])
     }
 
     #[test]
     fn public_max_card_planner_equals_measured_daemon_before_allocation() -> Result<()> {
-        planner_equals_measured_daemon(false, None)
+        planner_equals_measured_daemon(false, &[None])
     }
 
     #[test]
     fn public_nvfp4_min_card_planner_equals_measured_daemon_before_allocation() -> Result<()> {
-        planner_equals_measured_daemon(true, None)
+        planner_equals_measured_daemon(true, &[None])
     }
 
     #[test]
     fn step5_cpu_decode_budget_planner_equals_measured_daemon() -> Result<()> {
-        for nvfp4 in [false, true] {
-            for budget in [1, 16, 32, 64] {
-                planner_equals_measured_daemon(nvfp4, Some(budget))?;
-            }
-        }
-        Ok(())
+        planner_equals_measured_daemon(false, &[Some(1), Some(16), Some(32), Some(64)])
     }
 
-    fn planner_equals_measured_daemon(nvfp4: bool, budget: Option<u32>) -> Result<()> {
-        let sequences = if budget == Some(1) { 1 } else { 16 };
+    #[test]
+    fn step5_cpu_decode_budget_nvfp4_planner_equals_measured_daemon() -> Result<()> {
+        planner_equals_measured_daemon(true, &[Some(1), Some(16), Some(32), Some(64)])
+    }
+
+    fn planner_equals_measured_daemon(nvfp4: bool, budgets: &[Option<u32>]) -> Result<()> {
         let ranks = if nvfp4 { 1 } else { 2 };
         let sparks = if nvfp4 { 4 } else { 6 };
         let package = if nvfp4 { "fp8-step5-nvfp4a4" } else { "fp8-step5" };
@@ -301,7 +300,6 @@ mod tests {
             };
             admission::spark_owners(&catalog, &probe)?
         };
-        let mut checked_planned_refusal = false;
         // Boundary matrix: both Bf16 and Fp8 on 262k fit and 1M auto-pool
         // (covering nvfp4 1M Bf16 refusal vs Fp8 fit), plus Fp8 on explicit
         // pool < context, host=0 retention pressure, and entries=0.
@@ -314,14 +312,17 @@ mod tests {
             ((1_048_576, None, full_context_fits, Some(0), 20), cuteafd_core::GqaPlaneKvLayout::Fp8),
             ((1_048_576, None, full_context_fits, None, 0), cuteafd_core::GqaPlaneKvLayout::Fp8),
         ];
-        for ((context, pool, launchable, host, entries), kv_format) in cases {
-            if budget.is_some() && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
-                continue;
-            }
-            if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
-                && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
-                continue;
-            }
+        for &budget in budgets {
+            let mut checked_planned_refusal = false;
+            let sequences = if budget == Some(1) { 1 } else { 16 };
+            for ((context, pool, launchable, host, entries), kv_format) in cases {
+                if budget.is_some() && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
+                    continue;
+                }
+                if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
+                    && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
+                    continue;
+                }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                 step5_kv: kv_format.into(),
                 concurrency: sequences as u64,
@@ -498,6 +499,7 @@ mod tests {
                     .expect("live requires measured baseline");
                 assert!(error.to_string().contains("measured baseline"));
                 checked_planned_refusal = true;
+            }
             }
         }
         Ok(())
