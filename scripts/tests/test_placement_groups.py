@@ -418,7 +418,10 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
             else:
                 assert identity.key("package-labels", group.job.recipe_xxh128) == group.job.labels_xxh128
     assert labels == 8573
-    assert {g.job.owner for g in groups} == set(catalog.FAMILIES)
+    expected_owners = set(catalog.FAMILIES)
+    if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
+        expected_owners.remove("nemochonk")
+    assert {g.job.owner for g in groups} == expected_owners
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]
                                                            for k, (_, m) in archives.items()}), publisher.pmul_inputs())
