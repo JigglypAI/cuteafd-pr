@@ -910,8 +910,8 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
 
 @pytest.mark.parametrize("widths,names", [((3, 3.5), ["fitq_fq3", "fitq_q2k3p5", "fitq_t4"]), ((3, 4), ["fitq_fq3", "fitq_t4"])])
 def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
-    """The tool reference of fq3 and the 3.5-bit code agrees bit for bit with the pinned fork's decoder; the engine's
-    oracle does not know either yet."""
+    """Both the engine's oracle and the pinned fork's decoder decode fq3 and the 3.5-bit code bit for bit, leaving no
+    engine decode gap."""
     import numpy as np
     codec = encode.ForkCodec("fitq")
     reference = verify.engine_reference(codec.codebook)
@@ -919,8 +919,8 @@ def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
     stored = lambda *bits: SimpleNamespace(modules={str(i): SimpleNamespace(expert=True, bits=(b,)) for i, b in enumerate(bits)})
     record = cli._code_record(recipe, codec, stored(*widths, 4))      # the drafter's experts at expert_bits
     assert record["expert_code"] == [dict(name=name, beam=1024) for name in names]
-    missing = ", ".join(name for name in names if name != "fitq_t4")
-    assert record["engine_decode_check"].startswith(f"missing: {missing} checked only")
+    assert all(reference.engine_decodes(bits) for bits in (*widths, 4))
+    assert "engine_decode_check" not in record
     # Without experts at expert_bits (no drafter, or a pilot before it) the record names only the mix's widths.
     alone = cli._code_record(recipe, codec, stored(*widths))
     assert alone["expert_code"] == [dict(name=codec.codebook.code(bits), beam=1024) for bits in widths]
