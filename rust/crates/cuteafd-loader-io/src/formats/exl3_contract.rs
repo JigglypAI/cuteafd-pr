@@ -499,14 +499,14 @@ mod tests {
         assert!(check_fused_expert_layout(&layout, &derived, 1).unwrap_err().to_string().contains("count"));
     }
 
-    /// `core_bits` states bits per weight: 6 for the core's second 6-bit FITQ code (key 1046) as for t6.
+    /// `core_bits` states bits per weight: 6 for the FITQ q4k6 code (key 1046).
     #[test]
     fn core_bits_state_the_width_of_a_code_key() {
         use super::super::exl3_storage::{Exl3Codebook, Exl3Module, FITQ_Q4K6};
         let core = |bits| Exl3StorageMap::from([("model.layers.0.self_attn.q_proj".to_owned(), Exl3Module {
             codebook: Exl3Codebook::Fitq, bits, input_features: 128, output_features: 128, tensors: Default::default() })]);
         let quant = |bits: Value| serde_json::json!({"core_bits": bits});
-        for bits in [6, FITQ_Q4K6] {
+        for bits in [FITQ_Q4K6] {
             for declared in [Value::from(6), Value::from(6.0)] { check_header_widths(&quant(declared), &core(bits), 1).unwrap(); }
         }
         let error = check_header_widths(&quant(8.into()), &core(FITQ_Q4K6), 1).unwrap_err().to_string();
@@ -562,7 +562,7 @@ mod tests {
             manifest["codebook"] = "fitq".into();
             manifest["lm_head"] = false.into();
             check_gptqmodel_manifest(&compact, &manifest, &storage, 1).unwrap();
-            // The routed width may also be declared as expert_bits: 2.5 maps to the t2p5 key.
+            // The routed width may also be declared as expert_bits: the code remains a separate identity.
             let mut expert = manifest.clone();
             expert["expert_bits"] = declared.clone();
             check_gptqmodel_manifest(&compact, &expert, &storage, 1).unwrap();

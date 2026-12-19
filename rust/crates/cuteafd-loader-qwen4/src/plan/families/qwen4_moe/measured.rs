@@ -32,18 +32,12 @@ const MEASURED: &[MeasuredCells] = &[
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S1, R1S2, R1S4]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original", "k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R1S2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k4", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2, R1S1, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2", "fitqp-k3", "fitqp-k4"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S1]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2, R1S2, R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1S4]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["k8-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["int8"])]),
-    MeasuredCells(FIDELITY, &[(CHECKPOINT, &["fitq-k2", "fitq-k3"]), (CORE, &["original"]), (LAYOUT, &[R1]), (KV, &["fp8"]), (FITQ_PREFILL, &["exact"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mcg-k2", "mul1-k2", "mul1-k3"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mul1-k2"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
     MeasuredCells(FIDELITY, &[(CHECKPOINT, &["mul1-k2", "mul1-k3"]), (CORE, &["original"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
@@ -57,14 +51,14 @@ const MEASURED: &[MeasuredCells] = &[
     ]),
     MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
     MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
-    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
-    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
+    MeasuredCells(LOSSLESS, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (SPECULATOR, &["dflash2"]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["fp8"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, ALL_CORES), (LAYOUT, &[R1]), (KV, &["fp8"])]),
     MeasuredCells(PREFIX, &[(CHECKPOINT, &["mcg-k4", "mul1-k4", "fitq-k4"]), (CORE, &["original"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k2", "mul1-k4", "fitq-k2", "fitq-k3", "fitq-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k3", "fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
-    MeasuredCells(PREFIX, &[(CHECKPOINT, &["fitqp-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k2", "mul1-k4", "fitq-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1, R2]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["mul1-k3", "fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R1]), (KV, &["fp8"])]),
+    MeasuredCells(PREFIX, &[(CHECKPOINT, &["fitqp-k4"]), (CORE, &["k6-compact"]), (LAYOUT, &[R2]), (KV, &["fp8"])]),
 ];
 
 /// The settings a Qwen4 MoE result depends on.
@@ -147,10 +141,10 @@ mod tests {
     #[test]
     fn fitqp_int8_fidelity_covers_only_the_layouts_that_ran() {
         let missing = |bits, layout| areas(&exl3("fitq", bits, Some(2)), CoreView::K6Compact, layout, "off");
-        for (bits, layout) in [(2, (2, 0)), (2, (1, 2)), (2, (1, 4)), (4, (1, 4))] {
+        for (bits, layout) in [(4, (1, 4))] {
             assert_eq!(missing(bits, layout), ["prefix_cache"], "K{bits} {layout:?}");
         }
-        for (bits, layout) in [(4, (1, 2)), (3, (1, 2)), (3, (1, 4)), (2, (2, 4))] {
+        for (bits, layout) in [(4, (1, 2)), (3, (1, 2)), (3, (1, 4)), (2, (2, 0)), (2, (1, 4))] {
             assert_eq!(missing(bits, layout), ["fidelity", "prefix_cache"], "K{bits} {layout:?}");
         }
     }

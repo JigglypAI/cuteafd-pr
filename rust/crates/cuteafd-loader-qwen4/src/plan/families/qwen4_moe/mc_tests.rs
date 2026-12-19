@@ -22,7 +22,7 @@ struct Quant {
     package: &'static str,
 }
 
-const QUANTS: [Quant; 14] = [
+const QUANTS: [Quant; 9] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
     Quant { codebook: "fitq", bits: 4, tiers: [4, 1046], package: "qwen4moe:exl3-k4q4k6-fitq" },
@@ -281,8 +281,7 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
         assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark ranks take the K4/K5 (k45, k46) and FITQ K2/K3 (SyAv or Q) packages' even worlds only
-        // (no compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631).
+        // Spark ranks take the even worlds only for K4/K5 and t4/q4k6.
         let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();

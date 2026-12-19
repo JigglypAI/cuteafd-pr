@@ -37,7 +37,7 @@ impl Layer {
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         ensure!(
             pair.iter().all(
-                |&k| !matches!(k, 8 | FITQ_Q4K6) && Exl3Codebook::Fitq.native_name(k) != "fitq"
+                |&k| k != 8 && Exl3Codebook::Fitq.native_name(k) != "fitq"
             ),
             "invalid routed code"
         );
@@ -45,7 +45,7 @@ impl Layer {
             matches!(
                 trellis_width(pair[1]).checked_sub(trellis_width(pair[0])),
                 Some(8 | 16)
-            ),
+            ) || pair == [4, FITQ_Q4K6],
             "invalid ordered FITQ pair"
         );
         ensure!(
@@ -88,7 +88,7 @@ pub fn plan_file(
 /// Input headers and tensor_storage must both contain just routed projections.
 /// GLM names drafter layers like backbone layers, so the model's num_hidden_layers
 /// is needed to keep drafter-only codes out of the base width check.
-/// A layer may use a single code, or two distinct rates up to one bit apart.
+/// A layer may use a single code, the canonical K4 pair, or two rates up to one bit apart.
 /// Existing executable packages (including 4+q4k6) use their own decoder policy.
 pub fn plan(
     headers: &[SafetensorsTensorMetadata],
@@ -123,7 +123,7 @@ fn plan_map(
             .context("missing routed layer")?;
         let key = module.bits;
         ensure!(
-            !matches!(key, 8 | FITQ_Q4K6),
+            key != 8,
             "{name}: unsupported routed code {}",
             bits_tag(key)
         );
@@ -136,7 +136,7 @@ fn plan_map(
             ensure!(entry.codes.len() <= 2, "{layer}: more than two FITQ codes");
             if let [lo, hi] = entry.codes.as_slice() {
                 ensure!(
-                    matches!(trellis_width(*hi) - trellis_width(*lo), 8 | 16),
+                    matches!(trellis_width(*hi) - trellis_width(*lo), 8 | 16) || [*lo, *hi] == [4, FITQ_Q4K6],
                     "{layer}: invalid FITQ pair {} + {}",
                     bits_tag(*lo),
                     bits_tag(*hi)
@@ -363,6 +363,7 @@ mod tests {
             [4, 10345],
             [10345, 1035],
             [1035, 10355],
+            [4, 1046],
             [10355, 1046],
             [1035, 1046],
         ] {

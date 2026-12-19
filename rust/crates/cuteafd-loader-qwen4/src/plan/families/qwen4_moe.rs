@@ -199,7 +199,7 @@ impl Family for Qwen4Moe {
             };
             match config["quantization_config"]["quant_method"].as_str() {
                 // The decoder tiers follow the target layers' stored widths: k23 (K2 or K3) or k45 (K4 or
-                // K5) for MCG/MUL1, k46 (t4), k23 (SyAv t2/t3), k2p53 or a Q pair for FITQ. The first
+                // K5) for MCG/MUL1, t4/q4k6 for FITQ. The first
                 // preferred pair that covers the stored bits wins: a uniform K3 lands on k23's K3 tier (its
                 // own family would be [3, 4], which no package ships) and a uniform K5 on k45's K5 tier.
                 Some("exl3") => cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3_catalog_or_read(snapshot, shape, &[2, 3, 4, 5], checkpoint),

@@ -1,7 +1,7 @@
 //! EXL3 storage maps, read from the checkpoint itself.
 //!
 //! exllamav3 stores a quantized linear `M` (`K` inputs, `N` outputs) as
-//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ t2p5, q3k2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
+//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ q3k2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
 //! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ format 2 stores them as
 //! `[K/R, R]` and `[N/R, R]`, `R` the width of the Hadamard blocks of that side, and its storage
 //! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]), and a
@@ -68,9 +68,7 @@ impl Exl3Codebook {
         match self { Self::Fitq | Self::FitqF32 => bits as u32, _ => self.multiplier() }
     }
     /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
-    /// code follows from the width key (t2/t3: the SyAv family; t4/t6: split;
-    /// plain8; the Q codes and q4k6 by their code id); an undefined width
-    /// yields the bare marker, which no exported program carries.
+    /// code follows from the marker. No export carries the bare FITQ name.
     pub fn native_name(self, bits: usize) -> &'static str {
         match (self.marker_book(), bits) {
             (Self::Fitq, FITQ_Q3K2P5) => "fitq_q3k2p5",
@@ -169,8 +167,7 @@ pub const FITQ_Q2K3P5: usize = 10235;
 pub const FITQ_Q3K4P5: usize = 10345;
 pub const FITQ_Q3K5: usize = 1035;
 pub const FITQ_Q3K5P5: usize = 10355;
-/// These format-2 routed codes have unique FITQ tile sizes. Q3 K2.5
-/// instead needs an explicit code name to distinguish it from SyAv.
+/// Format-2 stream codes whose tile sizes differ from MUL1 K2.5.
 pub(super) const FITQ_STREAMS: [usize; 4] =
     [FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
 /// The 96-int16 tile code uses a constant unit in the kernel.
@@ -197,7 +194,7 @@ pub const fn fitq_routed_code(bits: usize) -> bool {
 }
 
 /// Fixed MC stream codes carry no unit on disk. The routed kernels consume
-/// fp32(unit) / 2 at byte -4 just like the older package-defined Q codes.
+/// fp32(unit) / 2 at byte -4.
 /// Unit words are the encoder's StreamCode values in exl3_lib/fitq.py.
 pub const fn fitq_fixed_factor(bits: usize) -> Option<u32> {
     let unit = match bits {
@@ -268,12 +265,9 @@ pub fn declares_bits(value: &Value, bits: usize) -> bool {
     else { value.as_u64() == Some(bits as u64) }
 }
 
-/// The decoder-tier tag of a package name: `23`, `46`, `2p53` for FITQ t2p5 + t3, and `23q3` /
-/// `23q2` for the FITQ Q3 / Q2 pairs.
+/// Package tags concatenate width labels in kernel tier order.
 pub fn tier_tag(tiers: &[usize]) -> String {
-    match tiers {
-        _ => tiers.iter().map(|&bits| bits_tag(bits)).collect(),
-    }
+    tiers.iter().map(|&bits| bits_tag(bits)).collect()
 }
 
 /// Tensor suffixes that belong to an EXL3 module (`bias` aside).
@@ -460,9 +454,7 @@ pub fn exl3_module<'a>(
     if trellis.dtype != DType::I16 {
         return Err(malformed("trellis", format!("trellis dtype {} (expected i16)", dtype_label(&trellis.dtype))));
     }
-    // Half-rate 2.5 bpw stores 40 int16 per tile (80 bytes): supported for FITQ t2p5 (#631)
-    // and ExLlamaV3 half-rate MUL1 K=2.5, both keyed [`EXL3_K2P5`] (25) and distinguished
-    // by `(codebook, bits)`. FITQ Q3 K2.5 is resolved from the storage map.
+    // A 40-word FITQ tile is q3k2p5. MUL1 keeps its independent K2.5 key.
     let half_rate_codebook = codebook == Exl3Codebook::Mul1;
     let stream = FITQ_STREAMS.into_iter().find(|&key| fitq && trellis_width(key) == *packed);
     let bits = if half_rate_codebook && *packed == trellis_width(EXL3_K2P5) {
@@ -670,11 +662,10 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
             de.deserialize_map(Entries(std::marker::PhantomData))
         }
     }
-    /// Retain both names of a 40-word tile. A header-only planner must be
-    /// able to distinguish explicit legacy t2p5 from a missing declaration.
+    /// Keep code identities for later validation against selected shard headers.
     fn declared_codes<E: Coded>(storage: &Storage<E>) -> serde_json::Map<String, Value> {
         storage.0.iter().filter_map(|(name, entry)| entry.codebook().and_then(Value::as_str)
-            .filter(|code| *code == "fitq_t2p5" || fitq_declared_key(code).is_some())
+            .filter(|code| code.starts_with("fitq_"))
             .map(|code| (name.clone(), serde_json::json!({"codebook": code})))).collect()
     }
     /// `tensor_storage` as the parsed metadata keeps it: `true`, or the FITQ codes only it names
@@ -865,10 +856,6 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
         check_fitq_extent(&parsed, entry.get("in_features"), entry.get("out_features"), entry.get("stored_out_features"))
             .map_err(|reason| map_error(module, reason))?;
         check_entry_rotation(&parsed, entry.get("rotation")).map_err(|reason| map_error(module, reason))?;
-        let mut parsed = parsed;
-        if let Some(key) = entry.get("codebook").and_then(Value::as_str).and_then(fitq_declared_key) {
-            parsed.bits = key;
-        }
         if !entry.get("bits_per_weight").is_some_and(|value| declares_bits(value, parsed.bits)) {
             return Err(map_error(module, format!("bits_per_weight {} but its trellis is K{}",
                 entry.get("bits_per_weight").unwrap_or(&Value::Null), bits_tag(parsed.bits))));
@@ -1565,7 +1552,6 @@ mod tests {
         assert_eq!(Exl3Codebook::Mul1.native_name(EXL3_K2P5), "mul1");
         assert_eq!(Exl3Codebook::Mul1.marker_value(EXL3_K2P5), EXL3_MUL1_MULTIPLIER as u32);
         assert_eq!(Exl3Codebook::Mul1.package_name("v41", &MUL1_K2P5_TIERS), "exl3-v41-k2p53-mul1");
-        // FITQ t2p5 remains strictly distinct from MUL1 K=2.5.
 
         // Verbatim Mia DS4.1 tensor_storage entry shape for a K=2.5 MUL1 expert.
         let entry = serde_json::json!({

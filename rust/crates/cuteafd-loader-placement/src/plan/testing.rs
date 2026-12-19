@@ -632,7 +632,7 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
     let storage: serde_json::Map<String, Value> = projections
         .iter()
         .map(|(name, bits, k, n)| {
-            // FITQ t2p5 (#631, width key 25) declares 2.5 over its 40-int16 tile.
+            // Rates are independent of the marker and may be fractional.
             let rate = cuteafd_loader_io::formats::exl3_storage::bits_per_weight(*bits);
             let bits_per_weight = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
             let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
@@ -1773,7 +1773,6 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let excerpt: Value = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"))
         .expect("qwen4_moe FP8 excerpt fixture");
     config["vision_config"] = excerpt["vision_config"].clone();
-    // FITQ t2p5 (width key 25, #631) declares its 2.5 bits per weight, a FITQ Q code (#796) its K.
     let rate = cuteafd_loader_io::formats::exl3_storage::bits_per_weight(bits);
     let declared = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
@@ -2074,7 +2073,7 @@ pub fn write_mistral_large4_snapshot(dir: &Path, expert_layers: Option<&[usize]>
 /// The installed `exl3-qwen4moe-k<tiers>[-mul1|-fitq]` RTX package beside `manifest`
 /// (PROGRAMS.json): `rtx-tp1` (I512) and `rtx-tp2` (I256) BF16-input FP32-sum exports at every
 /// capacity, plus `m<capacity>-a8` prefill siblings above the decode capacities exactly for the
-/// FITQ tier sets whose packages the packager ships with A8 programs: split t4/t6 and SyAv t2/t3
+/// FITQ t4/q4k6 package.
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
