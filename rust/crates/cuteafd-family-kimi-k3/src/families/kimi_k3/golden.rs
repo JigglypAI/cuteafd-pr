@@ -957,6 +957,21 @@ fn score_verify(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engin
     Ok(())
 }
 
+fn check_wide_logits(values: &[f32], rows: usize, vocab: usize) -> Result<()> {
+    ensure!(rows > 0 && vocab > 0 && rows.checked_mul(vocab) == Some(values.len()),
+        "Kimi wide-batch expected {rows} x {vocab} logits, got {}", values.len());
+    ensure!(values.iter().all(|v| v.is_finite()), "Kimi wide-batch nonfinite logits");
+    Ok(())
+}
+
+// Top-1 and cosine remain diagnostics. Every path must preserve the target bits,
+// including the next decode after a partial KDA commit.
+fn require_wide_parity(stage: &str, rows: usize, identical: [usize; 3]) -> Result<()> {
+    ensure!(rows > 0 && identical == [rows; 3],
+        "Kimi wide-batch {stage} mismatch: bit-identical rows {identical:?}, expected {rows} per comparison");
+    Ok(())
+}
+
 /// Multi-sequence 128-row verify + KDA commit + graphed replay oracle.
 /// Runs 16 independent sequences (distinct prefixes, 8 verify tokens each = 128 rows)
 /// solo (1x8), batched 16x8 eager, and batched 16x8 graphed (capture + replay),
@@ -982,6 +997,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
     const TOTAL_ROWS: usize = SEQS * VERIFY;
     // Build 16 distinct (prefix, verify[8], kept, followup_tok) samples from the sealed quick windows.
     struct Sample { prefix: Vec<u32>, verify: Vec<u32>, kept: usize, followup: u32 }
+    ensure!(!windows.is_empty(), "Kimi --wide-batch requires reference windows");
     let mut samples = Vec::with_capacity(SEQS);
     for idx in 0..SEQS {
         let win = &windows[idx % windows.len()];
@@ -1006,16 +1022,16 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         }
         dot / (na.sqrt() * nb.sqrt()).max(1e-12)
     };
-    let compare_rows = |a: &[Vec<f32>], b: &[Vec<f32>]| -> (usize, usize, f32, f64) {
+    let compare_rows = |a: &[Vec<f32>], b: &[Vec<f32>]| -> (usize, usize, f64, f64) {
         let mut bit_eq = 0usize;
         let mut top1_eq = 0usize;
-        let mut max_abs = 0.0f32;
+        let mut max_abs = 0.0f64;
         let mut min_cos = 1.0f64;
         for (ra, rb) in a.iter().zip(b.iter()) {
             let mut exact = true;
             for (&x, &y) in ra.iter().zip(rb.iter()) {
                 if x.to_bits() != y.to_bits() { exact = false; }
-                let diff = (x - y).abs();
+                let diff = (f64::from(x) - f64::from(y)).abs();
                 if diff > max_abs { max_abs = diff; }
             }
             if exact { bit_eq += 1; }
@@ -1047,7 +1063,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         let logits = engine.verify_device(&mut [(&mut placement, &sample.verify)], pool, false)?;
         library.cuda_set_device(head_device)?;
         let values = logits.to_host(library)?;
-        ensure!(values.len() == VERIFY * vocab, "Kimi solo verify logits shape");
+        check_wide_logits(&values, VERIFY, vocab)?;
         for row in values.chunks_exact(vocab) { solo_verify.push(row.to_vec()); }
         let mut seq = super::backend::DraftState::default();
         placement.len = start + sample.kept;
@@ -1057,7 +1073,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         let follow = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut [(&mut placement, &[sample.followup])], pool, 1, false)?;
         library.cuda_set_device(head_device)?;
         let follow_vals = follow.to_host(library)?;
-        ensure!(follow_vals.len() == vocab, "Kimi solo follow-up logits shape");
+        check_wide_logits(&follow_vals, 1, vocab)?;
         solo_followup.push(follow_vals);
         family.drain().map_err(|error| anyhow::anyhow!("{error}"))?;
         family.discard(&mut placement).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1089,7 +1105,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         let values = logits.to_host(library)?;
         let captures_delta = cuteafd_ffi::graph_captures() - captures_before;
         let replays_delta = engine.graph_replays()? - replays_before;
-        ensure!(values.len() == TOTAL_ROWS * vocab, "Kimi wide-batch verify logits shape");
+        check_wide_logits(&values, TOTAL_ROWS, vocab)?;
         let verify_rows: Vec<Vec<f32>> = values.chunks_exact(vocab).map(|r| r.to_vec()).collect();
         let mut states: Vec<super::backend::DraftState> = (0..SEQS).map(|_| Default::default()).collect();
         for ((p, &start), s) in placements.iter_mut().zip(&starts).zip(&samples) { p.len = start + s.kept; }
@@ -1109,7 +1125,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
             let follow_logits = engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, &mut [(p, &[s.followup])], pool, 1, false)?;
             library.cuda_set_device(head_device)?;
             let follow_vals = follow_logits.to_host(library)?;
-            ensure!(follow_vals.len() == vocab, "Kimi wide-batch follow-up logits shape");
+            check_wide_logits(&follow_vals, 1, vocab)?;
             follow_rows.push(follow_vals);
         }
         family.drain().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1132,7 +1148,7 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
     let (follow_rep1_vs_rep2_bit, follow_rep1_vs_rep2_top1, follow_rep1_vs_rep2_max, follow_rep1_vs_rep2_cos) = compare_rows(&rep1_follow, &rep2_follow);
 
     let per_slot_followup: Vec<serde_json::Value> = (0..SEQS).map(|i| {
-        let max_d = solo_followup[i].iter().zip(&rep1_follow[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_d = solo_followup[i].iter().zip(&rep1_follow[i]).map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs()).fold(0.0f64, f64::max);
         serde_json::json!({
             "slot": i, "kept": samples[i].kept,
             "solo_top1": argmax(&solo_followup[i]), "eager_top1": argmax(&eager_follow[i]), "rep_top1": argmax(&rep1_follow[i]),
@@ -1171,13 +1187,9 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
 
     ensure!(warmed_128 > 0 && rep1_caps == 0 && rep2_caps == 0 && rep1_replays > eager_replays && rep2_replays == rep1_replays,
         "Kimi 128-row graphed replay failed (warmed={warmed_128}, eager_replays={eager_replays}, rep1=({rep1_caps},{rep1_replays}), rep2=({rep2_caps},{rep2_replays}))");
-    ensure!(solo_vs_eager_top1 == TOTAL_ROWS && solo_vs_eager_cos >= 0.80,
-        "Kimi 128-row solo vs batched verify mismatch ({solo_vs_eager_top1}/{TOTAL_ROWS}, min_cos={solo_vs_eager_cos}, max_abs={solo_vs_eager_max})");
-    ensure!(eager_vs_rep_bit == TOTAL_ROWS && rep1_vs_rep2_bit == TOTAL_ROWS && follow_rep1_vs_rep2_bit == SEQS,
-        "Kimi 128-row graphed replay diverged (eager_vs_rep bit={eager_vs_rep_bit}/{TOTAL_ROWS} max={eager_vs_rep_max}, rep1_vs_rep2 bit={rep1_vs_rep2_bit}/{TOTAL_ROWS})");
-    ensure!(follow_solo_vs_eager_cos >= 0.98 && follow_solo_vs_rep_cos >= 0.98 && follow_solo_vs_eager_top1 >= SEQS - 1 && follow_solo_vs_rep_top1 >= SEQS - 1,
-        "Kimi 16-slot kda_commit_m128 follow-up mismatch (eager={follow_solo_vs_eager_top1}/{SEQS} cos={follow_solo_vs_eager_cos}, rep={follow_solo_vs_rep_top1}/{SEQS} cos={follow_solo_vs_rep_cos})");
-    Ok(())
+    require_wide_parity("verify", TOTAL_ROWS, [solo_vs_eager_bit, eager_vs_rep_bit, rep1_vs_rep2_bit])?;
+    require_wide_parity("kda_commit_m128 follow-up", SEQS,
+        [follow_solo_vs_eager_bit, follow_solo_vs_rep_bit, follow_rep1_vs_rep2_bit])
 }
 
 fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cuteafd_ffi::NativeLibrary>,
@@ -1276,6 +1288,24 @@ use super::startup::{code_demand, exchange_demands};
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wide_batch_requires_complete_finite_logits_and_exact_rows_on_every_path() {
+        check_wide_logits(&[1., -0.], 1, 2).unwrap();
+        assert!(check_wide_logits(&[1.], 1, 2).is_err());
+        assert!(check_wide_logits(&[], 1, 0).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(check_wide_logits(&[1., bad], 1, 2).is_err());
+        }
+        for rows in [128, 16] {
+            require_wide_parity("test", rows, [rows; 3]).unwrap();
+            for path in 0..3 {
+                let mut counts = [rows; 3];
+                counts[path] -= 1;
+                assert!(require_wide_parity("test", rows, counts).is_err());
+            }
+        }
+    }
 
     #[test]
     fn golden_engine_thread_drives_its_transport_runtime_outside_async_command() -> Result<()> {
