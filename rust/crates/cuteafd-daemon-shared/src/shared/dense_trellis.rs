@@ -1181,12 +1181,11 @@ mod upload_tests {
         Ok(())
     }
 
-    /// FITQ core matrices through the recorded loader, from files (#843): format 2 stores a sign vector in rows of its
-    /// rotation width, format 1.0 flat. The same bytes land from both, for each code, whole and split over two RTX, by
-    /// mount and as pushed records, and equal the host loader's. A sign record of another shape is refused by name.
+    /// Compare recorded loads to the host loader, whole and split, by mount and as pushed records.
+    /// Stream codes require explicit rotations. Other codes also accept the same sign bytes flat.
     #[test]
     fn recorded_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6};
         use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, plan::{testing, Checkpoint}};
         use crate::shared::experts::rtx::dense::DenseLoad;
         use std::os::unix::fs::FileExt;
@@ -1198,7 +1197,8 @@ mod upload_tests {
         let matrices = [("a.qkv", 1024, 2048, CoreSplit::Output, 2048), ("a.o", 2048, 512, CoreSplit::Input, 128),
             ("a.q_b", 512, 1536, CoreSplit::Output, 512), ("a.gate", 256, 4096, CoreSplit::Output, 4096),
             ("lm_head", 1920, 2048, CoreSplit::Whole, 2048)];
-        for bits in [4, 10345, 1035, 10355, FITQ_Q4K6, 8] {
+        for bits in [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8] {
+            let stream = matches!(bits, FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5);
             let write = |shape: &dyn Fn(&str, &str, usize, usize) -> Vec<usize>| -> Result<(tempfile::TempDir, Checkpoint)> {
                 let dir = tempfile::tempdir()?;
                 let mut tensors = Vec::new();
@@ -1238,7 +1238,13 @@ mod upload_tests {
                     let side = if split == CoreSplit::Input && ranks == 2 { TrellisSide::Input } else { TrellisSide::Output };
                     let device = Device { library: &library, id: rank as i32 };
                     let mut landed = Vec::new();
-                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)] {
+                    if stream {
+                        let error = layout(stem, side, rank, ranks, 128)?
+                            .read(|name| crate::shared::checkpoint_read::read_tensor(&flat, name))
+                            .err().context("stream loaded without rotation widths")?;
+                        assert!(format!("{error:#}").contains("requires stated rotations"), "{error:#}");
+                    }
+                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)].into_iter().skip(usize::from(stream)) {
                         let label = format!("{stem} K{bits} rank {rank}/{ranks} rotation {rotation}");
                         let layout = layout(stem, side, rank, ranks, rotation)?;
                         let host = layout.read(|name| crate::shared::checkpoint_read::read_tensor(checkpoint, name))?.shard;
@@ -1264,7 +1270,7 @@ mod upload_tests {
                         }
                         landed.push(got);
                     }
-                    assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ");
+                    if !stream { assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ"); }
                 }
             }
             // Sign records whose shape is not the matrix's: refused by the matrix's name, whichever vector it is.
