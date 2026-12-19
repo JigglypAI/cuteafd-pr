@@ -658,12 +658,20 @@ def fitq_native_scope(values, env):
         for tensor, record in (entry.get('stored_tensors') or {}).items():
             if tensor.endswith('.fitq_srow'):
                 dtypes.add(record.get('torch_dtype'))
-    # Index-only published K4 configs predate typed scale metadata.
-    if not dtypes:
-        dtypes.add('float16')
-    if len(dtypes) != 1 or not dtypes <= {'float16', 'float32'}:
-        raise ValueError(f'unsupported or mixed FITQ row-scale dtypes in {path}')
-    width = '4' if 'float32' in dtypes else '2'
+    config = checkpoint_config(values, default_model='') or {}
+    declarations = (metadata, config.get('quantization_config') or {},
+                    (config.get('text_config') or {}).get('quantization_config') or {})
+    formats = [record['fitq_format'] for record in declarations if 'fitq_format' in record]
+    if (any(type(version) is not int or version not in (2, 3) for version in formats)
+            or len(set(formats)) > 1
+            or (formats and any(record and 'fitq_format' not in record for record in declarations))):
+        raise ValueError(f'unsupported or conflicting fitq_format declarations in {snapshot}: {formats}')
+    # An index alone may identify a published FP16 K4 release. An explicit
+    # declaration must agree with the stored rows, including compact cores.
+    expected = 'float32' if formats and formats[0] == 3 else 'float16'
+    if dtypes and dtypes != {expected}:
+        raise ValueError(f'fitq_format {formats[0] if formats else 1} requires {expected} FITQ row scales in {path}')
+    width = '4' if expected == 'float32' else '2'
     if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', width) != width:
         raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
     if not codes:
@@ -672,6 +680,8 @@ def fitq_native_scope(values, env):
     spec = importlib.util.spec_from_file_location('wip_fitq_aot', _SPARK_PACKAGES_PATH.with_name('_fitq_aot.py'))
     registry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(registry)
+    if codes <= {'fitq_fq2', 'fitq_fq3'}:
+        return f':exl3-k{registry.FITQ_NATIVE_TAGS[(2020, 2030)]}-fitq'
     if codes <= {'fitq_t4', 'fitq_q4k6'}:
         return f':exl3-k{registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR]}-fitq'
     for pair, tag in registry.FITQ_NATIVE_TAGS.items():

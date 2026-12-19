@@ -1000,16 +1000,26 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
     metadata = json.loads(src.read_text())
     first, = metadata['tensor_storage']
     second = first.replace('.up_proj', '.gate_proj')
-    for dtype, width, codes, tag in [
+    for case, (dtype, width, codes, tag) in enumerate([
             ('float16', '2', ('fitq_t4', 'fitq_t4'), '4q4k6'),
-            ('float32', '4', ('fitq_q3k2p5', 'fitq_q2k3p5'), 'q3k2p5q2k3p5')]:
-        model = 'test/FITQ-' + dtype
+            ('float32', '4', ('fitq_q3k2p5', 'fitq_q2k3p5'), 'q3k2p5q2k3p5'),
+            ('float32', '4', ('fitq_fq2', 'fitq_fq2'), 'fq2fq3'),
+            ('float32', '4', ('fitq_fq3', 'fitq_fq3'), 'fq2fq3'),
+            ('float32', '4', ('fitq_fq3', 'fitq_fq2'), 'fq2fq3'),
+            ('float32', '4', ('fitq_fq2', 'fitq_q3k2p5'), 'fq2q3k2p5'),
+            ('float32', '4', ('fitq_q3k2p5', 'fitq_fq3'), 'q3k2p5fq3'),
+            ('float32', '4', ('fitq_fq3', 'fitq_q2k3p5'), 'fq3q2k3p5'),
+            ('float32', '4', ('fitq_t4', 'fitq_fq3'), 'fq34')]):
+        model = f'test/FITQ-{case}'
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True)
-        (snap / 'config.json').write_text(json.dumps({'quantization_config': {'quant_method': 'exl3'}}))
+        fmt = 2 if width == '2' else 3
+        quant = {'quant_method': 'exl3', 'fitq_format': fmt}
+        config = {'quantization_config': quant, 'text_config': {'quantization_config': quant.copy()}}
+        (snap / 'config.json').write_text(json.dumps(config))
         storage = {name: dict(codebook=code, stored_tensors={name + '.fitq_srow': dict(torch_dtype=dtype)})
                    for name, code in zip((first, second), codes)}
-        (snap / 'quantize_config.json').write_text(json.dumps({'tensor_storage': storage}))
+        (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': fmt, 'tensor_storage': storage}))
         (snap / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {
             f'{name}.{suffix}': 's1.safetensors' for name in storage for suffix in ('trellis', 'fitq', 'fitq_srow')}}))
         values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT='2', RTX_GPUS='1')
@@ -1021,8 +1031,27 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
                 assert f'{geometry}:exl3-k{tag}-fitq' in env[key].split(';')
                 assert cmake_flags(role, env)['CUTEAFD_FITQ_SROW_BYTES'] == width
     with pytest.raises(ValueError, match='different row-scale widths'):
-        aot.family_scopes([dict(family='qwen4_moe', resolved_values=dict(values, MODEL_ID='test/FITQ-' + dtype))
-                           for dtype in ('float16', 'float32')], None)
+        aot.family_scopes([dict(family='qwen4_moe', resolved_values=dict(values, MODEL_ID=f'test/FITQ-{case}'))
+                           for case in (0, 1)], None)
+    for invalid in (2, 4, '3', 3.0, None):
+        config['text_config']['quantization_config']['fitq_format'] = invalid
+        (snap / 'config.json').write_text(json.dumps(config))
+        with pytest.raises(ValueError, match='fitq_format'):
+            aot.fitq_native_scope(values, {})
+    del config['text_config']['quantization_config']['fitq_format']
+    (snap / 'config.json').write_text(json.dumps(config))
+    with pytest.raises(ValueError, match='conflicting fitq_format'):
+        aot.fitq_native_scope(values, {})
+    (snap / "config.json").write_text("{}")
+    (snap / "quantize_config.json").write_text(json.dumps({"tensor_storage": storage}))
+    with pytest.raises(ValueError, match="fitq_format 1 requires float16"):
+        aot.fitq_native_scope(values, {})
+    for version, dtype in ((2, 'float32'), (3, 'float16')):
+        (snap / 'config.json').write_text(json.dumps({'quantization_config': {'fitq_format': version}}))
+        storage[first]['stored_tensors'][first + '.fitq_srow']['torch_dtype'] = dtype
+        (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': version, 'tensor_storage': storage}))
+        with pytest.raises(ValueError, match='fitq_format'):
+            aot.fitq_native_scope(values, {})
 
 
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):

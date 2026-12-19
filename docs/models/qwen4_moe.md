@@ -268,7 +268,8 @@ across the experts in a layer. Use `EXL3_PREFILL=exact` when gate and up project
 require different rotations across experts.
 
 FITQ packages may rotate a matrix's input in blocks wider than 128 (#843). Such a package states
-`"fitq_format": 2`. Without that key, rotations use blocks of 128. In format 2 each matrix
+`"fitq_format": 2` for FP16 row scales or `"fitq_format": 3` for FP32 row scales.
+Without that key, rotations use blocks of 128 and scales are FP16. In formats 2 and 3 each matrix
 states its own widths. The checkpoint stores
 `suh` as `[K / R, R]`, `svh` as `[N / 128, 128]`, and the storage map repeats both as `rotation`. Qwen4 MoE runs
 2048-wide inputs, the whole hidden state in one block, for `qkv`, `z`, `q`, `k`, `v`, `index_qk`, the
@@ -283,7 +284,7 @@ all outputs rotate in 128. A width without an installed program is refused by na
   `expert_reply_exl3_input_mix_h2048_r2048`, then runs the unchanged expert kernels. The expert packages
   are the same for both formats.
 - Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and `index_qk`;
-  the shared gate and up) rotate them once in the split decode chain, in either format, and in format 2 also
+  the shared gate and up) rotate them once in the split decode chain, in either format, and in formats 2 and 3 also
   in INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not
   share.
 - Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
