@@ -128,9 +128,9 @@ impl Request {
             }
         }
     }
-    /// The request of a DeepSeek V4.1 launch with `sparks` Sparks (0: none). `auto` is int8 without Sparks only: the
-    /// int8 kernel takes 12 to 20 % less time on RTX, but on Sparks from 5 % less to 18 % more, and one mode serves the
-    /// whole launch.
+    /// V4.1 uses one prefill mode across RTX and Spark experts. With Sparks, `auto` keeps A16
+    /// until end-to-end speed and generated-row fidelity qualify INT8 (#961). The GB10 kernel
+    /// benchmark alone (#935) measured a 1.0435× geometric mean speedup and a 0.9914× minimum.
     /// `int8` is refused on a number of Sparks without an int8 kernel for every slice ([`V41_INT8_SPARKS`]).
     pub fn for_v41_sparks(self, sparks: usize) -> anyhow::Result<Self> {
         if self == Self::Auto && sparks > 0 { return Ok(Self::Exact); }

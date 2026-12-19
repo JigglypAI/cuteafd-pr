@@ -1604,20 +1604,22 @@ and on 2, 3 or 6 Sparks. With 4, 5, 7 or 8 Sparks it is refused: their compact e
 needs `DECODE_ROWS` of at most 128: with wider decode lanes, decode itself would run the INT8 programs. The dense core
 and the dSpark drafter always run at 16 bits, and the startup log says so.
 
-INT8 is not always the faster one for V4.1's experts. This is the time of one expert launch, INT8 against 16 bits, on
-the new kernels of both (2026-12-17, 8 layers at K2.5 and 32 at K3; below 1 means that INT8 is faster). The first number
-is for evenly spread routes, the second for skewed ones:
+For V4.1, the following ratios give INT8 time divided by 16-bit time for the routed experts
+(2026-12-17, #898 on RTX and #935 on GB10). Lower is faster. Each cell shows uniform routes first,
+then skewed routes. The mix uses 8 layers at K2.5 and 32 at K3 except on 2 RTX.
 
-| Experts on | 2048 rows | 4096 rows |
-| --- | --- | --- |
-| 1 RTX | 0.85 / 0.88 | 0.80 / 0.82 |
-| 2 RTX (all 40 layers at K2.5) | 0.87 / 0.87 | 0.81 / 0.83 |
-| 2 Sparks | 1.07 / 0.97 | 0.90 / 0.92 |
-| 3 Sparks | 1.12 / 1.02 | 0.99 / 0.97 |
-| 6 Sparks | 1.21 / 1.10 | 1.14 / 1.15 |
+| Experts on | 2048 rows | 2752 rows | 4096 rows |
+| --- | --- | --- | --- |
+| 1 RTX | 0.85 / 0.88 | — | 0.80 / 0.82 |
+| 2 RTX (all 40 layers at K2.5) | 0.87 / 0.87 | — | 0.81 / 0.83 |
+| 2 Sparks | 0.97 / 0.99 | 0.99 / 0.96 | 0.90 / 0.92 |
+| 3 Sparks | 0.99 / 0.97 | 0.96 / 0.94 | 0.93 / 0.91 |
+| 6 Sparks | 0.98 / 0.98 | 1.01 / 0.97 | 0.92 / 0.96 |
 
-With Sparks, V4.1 prefills at most 2752 rows per launch by default. So INT8 pays on the RTX cards, makes little
-difference on 2 or 3 Sparks, and is slower on 6. Whole-prompt speed has not been measured.
+The Spark rows use the #935 hybrid kernel on one GB10 at each layout's expert width, with each
+capacity timed against adjacent 16-bit runs. V4.1 defaults to at most 2752 rows per launch with Sparks.
+At that capacity the six-Spark slice was about 1% slower with uniform routes. The default stays at
+16 bits pending whole-prompt timing and generated-row fidelity checks.
 
 With INT8 prefill, FITQ and FITQp checkpoints use INT8 activations in two places. Both depend on how many rows a prefill step has, so INT8 prefill is not bit-stable across
 step sizes:
