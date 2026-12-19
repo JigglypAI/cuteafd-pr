@@ -2170,7 +2170,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_fitq_row_scale_abi_matches_all_package_variants(self):
         for role in ('coordinator', 'spark'):
-            for bits in ((10325, 10235), (4, 1046)):
+            for bits in package.FITQ_NATIVE_TAGS:
                 with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
                     out, manifest, calls, _ = self.build_fixture(
                         Path(root), role, bits, geometry='qwen4moe', capacities=(16, 256), codebook='fitq',
@@ -2185,7 +2185,9 @@ class PackageProfileTests(unittest.TestCase):
                         package.verify(out)
 
     def test_native_pair_requires_explicit_scale_width_and_preserves_marker_order(self):
-        for bits in ((10325, 10235), (10235, 4), (10235, 10345), (4, 10345), (4, 1035), (10345, 1035)):
+        for bits in (
+                (2020, 2030), (2020, 10325), (10325, 2030), (2030, 10235), (2030, 4),
+                (10325, 10235), (10235, 4), (10235, 10345), (4, 10345), (4, 1035), (10345, 1035)):
             self.assertTrue(package.fitq_q('fitq', bits))
             self.assertFalse(package.fitq_q('fitq', bits[::-1]))
             for width in (2, 4):
@@ -2197,7 +2199,7 @@ class PackageProfileTests(unittest.TestCase):
             package.validate_srow('mul1', (4, 5), 4)
 
     def test_fitq_q_default_is_exact_even_with_an_a8_capable_pin(self):
-        for bits in ((10325, 10235), (10235, 10345)):
+        for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', bits,
                     geometry='qwen4moe', capacities=(128, 256, 4096), codebook='fitq')
@@ -2210,7 +2212,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-        for bits, tag in (((10325, 10235), 'q3k2p5q2k3p5'), ((10235, 10345), 'q2k3p5q3k4p5')):
+        for bits, tag in (((2020, 2030), "fq2fq3"), ((10325, 10235), 'q3k2p5q2k3p5'), ((10235, 10345), 'q2k3p5q3k4p5')):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
                     Path(root), 'coordinator', bits, geometry='qwen4moe', capacities=capacities, codebook='fitq',
@@ -2304,7 +2306,7 @@ class PackageProfileTests(unittest.TestCase):
         native = recipe((10325, 10235), fitq_q_a8=True)
         self.assertEqual(native[0] - exact(*native)[0], {f'tp{w}-rank{r}/m{c}-a8' for w in (1, 2, 4) for r in range(w)
                                                      for c in (256, 1024, 2048, 2752, 4096)})
-        for bits in ((10325, 10235), (10235, 10345)):
+        for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
             with self.subTest(bits=bits):
                 self.assertEqual(recipe(bits), exact(*native))
                 self.caps.require_routed_fitq_q.assert_called_once_with()

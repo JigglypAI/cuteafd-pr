@@ -2599,7 +2599,7 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
 
 
 @pytest.mark.parametrize("q_a8", [False, True])
-@pytest.mark.parametrize("bits", ["10325,10235", "10235,10345"])
+@pytest.mark.parametrize("bits", ["2020,2030", "2030,4", "10325,10235", "10235,10345"])
 @pytest.mark.parametrize("role, arch, count", [("spark", (12, 1), (27, 42)), ("coordinator", (12, 0), (18, 28))])
 def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8, role, arch, count):
     extra = ["--geometry", "qwen4moe", "--bits", bits, "--capacities", "1,16,80,128,256,1024,2048,2752,4096",

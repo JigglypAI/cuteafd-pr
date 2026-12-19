@@ -3,11 +3,13 @@
 # The mixed compiler uses None for the non-Q t4 tier. Keep marker identity
 # through planning. A half-step marker is not a packed (version, K) tuple.
 FITQ_Q_CODES = {
+    2020: "fitq_fq2", 2030: "fitq_fq3",
     10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 4: None,
     10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 1046: "fitq_q4k6",
 }
 FITQ_K4_PAIR = (4, 1046)
 FITQ_NATIVE_PAIRS = (
+    (2020, 2030), (2020, 10325), (10325, 2030), (2030, 10235), (2030, 4),
     (10325, 10235), (10235, 4), (10235, 10345),
     (4, 10345), (4, 1035), (10345, 1035),
 )

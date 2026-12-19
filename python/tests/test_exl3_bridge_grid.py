@@ -40,8 +40,9 @@ class FitqQExportTests(unittest.TestCase):
                 _projection_mixed_tile_config=lambda *a, **kw: None),
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, modules), patch.dict(os.environ):
-            for srow in (2, 4):
-                bits = (10325, 10235)
+            for srow, bits, codes in ((2, (10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5")),
+                                      (4, (10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5")),
+                                      (4, (2020, 2030), ("fitq_fq2", "fitq_fq3"))):
                 args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8', fitq_srow_bytes=srow,
                             intermediate=512, experts=256, hidden=2048, topk=8, output_dtype='fp32',
                             capacity=256, route_block=64, routing='packed', swiglu_limit=None,
@@ -59,7 +60,6 @@ class FitqQExportTests(unittest.TestCase):
                 with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'requires SM120'):
                     tool.export(**args)
                 compile_core.assert_not_called()
-                codes = ("fitq_q3k2p5", "fitq_q2k3p5")
                 compile_core.return_value = SimpleNamespace(fitq_q_codes=codes, fitq_srow_bytes=6 - srow)
                 with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
                     tool.export(**{**args, 'activations': 'a16', 'broadcast_suh': False, 'warp_specialized': False})
