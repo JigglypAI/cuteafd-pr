@@ -1212,3 +1212,50 @@ def test_nano_serving_identifies_only_deterministic_narrow_decode(stubbed_sparki
                 factory()
         changes = {}
     assert seen == {(cap, live) for cap in (64, 128) for live in (False, True)}
+
+
+@pytest.mark.parametrize("geometry,heads", [
+    ("nano", {16}), ("nano2", {8, 16}), ("flash", {32}), ("flash2", {16, 32}), ("all", {8, 16, 32}),
+])
+def test_plain_k1_inventory(geometry, heads):
+    plan = exporter.plan_programs(geometries=geometry, k1_only=True)
+    names = [d.name for d in plan]
+    assert names == sorted(set(names))
+    assert len(plan) == 3 * (4 + 5 * len(heads))
+    assert all(":" not in name for name in names)
+    for fmt in ("i8", "i8:i4", "i4"):
+        with pytest.raises(ValueError, match="unsupported NemoChonk kv_format"):
+            exporter.plan_programs(geometries=geometry, kv_formats=fmt)
+        programs = [d for d in plan if d.params["kv_format"] == fmt]
+        assert all(d.params["page_size"] == 64 and fmt.replace(":", "_") in d.name for d in programs)
+        assert {(d.params["slot_dtype"], d.live_rows) for d in programs if d.op == "kv_cache_write"} == {
+            (slot, live) for slot in ("int32", "int64") for live in (False, True)
+        }
+        assert {
+            (d.params["num_q_heads"], d.params["mode"], d.max_rows, d.params["num_splits"], d.live_rows)
+            for d in programs if d.op == "sparse_mqa" and d.params["selection_mode"] == "sparse"
+        } == {
+            (h, "decode", cap, 8, live) for h in heads for cap in (64, 128) for live in (False, True)
+        } | {(h, "prefill", 4096, 1, False) for h in heads}
+
+
+def test_k1_export_cli_is_separate_from_serving(tmp_path):
+    path = tmp_path / "k1.json"
+    args = ["--k1-only", "--dry-run", "--manifest", str(path)]
+    exporter.main([*args, "--geometry", "flash2", "--decode-rows", "128", "--no-live"])
+    manifest = json.loads(path.read_text())
+    assert manifest["families"]["flash2"]["kv_formats"] == ["i8", "i8:i4", "i4"]
+    assert all(
+        not entry["name"].endswith("_live") and "_m64" not in entry["name"]
+        for entry in manifest["programs"]
+    )
+    assert set(exporter.required_builder_symbols(exporter.plan_programs(k1_only=True))) == {
+        ("b12x.integration.cuteafd._nemochonk_k1", "_compile_rows"),
+        ("b12x.integration.cuteafd.nemochonk_attn", "_compile_sparse_mqa"),
+    }
+    for incompatible in (
+        ["--kv-format", "fp8"], ["--include-dense-mqa"], ["--include-gdp-full"],
+        ["--prefill-rows", "2048"], ["--core-view", "fp8-compact"],
+    ):
+        with pytest.raises(SystemExit):
+            exporter.main([*args, *incompatible])

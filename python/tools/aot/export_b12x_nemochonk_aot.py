@@ -41,6 +41,7 @@ from typing import Any
 FAMILY = "nemochonk"
 
 SUPPORTED_GEOMETRIES: tuple[str, ...] = ("nano", "nano2", "flash", "flash2")
+K1_FORMATS = ("i8", "i8:i4", "i4")
 SUPPORTED_KV_FORMATS: tuple[str, ...] = ("bf16", "fp8")
 SUPPORTED_CORE_VIEWS: tuple[str, ...] = ("original", "fp8-compact")
 SUPPORTED_DECODE_ROWS: tuple[int, ...] = (64, 128)
@@ -715,6 +716,95 @@ def _add_with_live(
         _add_descriptor(by_name, f"{suffix}_live", op, live_params)
 
 
+def _add_mqa_programs(
+    by_name: dict[str, ProgramDescriptor],
+    spec: NemoChonkGeometrySpec,
+    selected_kv: Sequence[str],
+    caps: Sequence[int],
+    prefill_rows: int,
+    include_live: bool,
+    include_dense_mqa: bool,
+) -> None:
+    selection_modes = ("sparse", "dense") if include_dense_mqa else ("sparse",)
+    for kv_fmt in selected_kv:
+        # The mixed K1 layout keeps its canonical colon in the manifest only.
+        tag = kv_fmt.replace(":", "_")
+        for slot_dtype in SUPPORTED_SLOT_DTYPES:
+            _add_with_live(
+                by_name,
+                kv_cache_write_suffix(tag, page_size=PAGE_SIZE, slot_dtype=slot_dtype),
+                "kv_cache_write",
+                {
+                    "max_rows": prefill_rows,
+                    "kv_format": kv_fmt,
+                    "page_size": PAGE_SIZE,
+                    "slot_dtype": slot_dtype,
+                },
+                include_live=include_live,
+            )
+        for h_q in spec.dsa_q_heads:
+            for sel in selection_modes:
+                for cap in caps:
+                    _add_with_live(
+                        by_name,
+                        sparse_mqa_suffix(tag, "decode", h_q, cap, selection_mode=sel),
+                        "sparse_mqa",
+                        {
+                            "max_rows": cap,
+                            "num_q_heads": h_q,
+                            "kv_format": kv_fmt,
+                            "mode": "decode",
+                            "selection_mode": sel,
+                            "page_size": PAGE_SIZE,
+                            "topk": INDEX_TOPK,
+                            "num_splits": MQA_DECODE_SPLITS,
+                        },
+                        include_live=include_live,
+                        live_max_rows=cap,
+                    )
+                _add_descriptor(
+                    by_name,
+                    sparse_mqa_suffix(tag, "prefill", h_q, prefill_rows, selection_mode=sel),
+                    "sparse_mqa",
+                    {
+                        "max_rows": prefill_rows,
+                        "num_q_heads": h_q,
+                        "kv_format": kv_fmt,
+                        "mode": "prefill",
+                        "selection_mode": sel,
+                        "page_size": PAGE_SIZE,
+                        "topk": INDEX_TOPK,
+                        "num_splits": MQA_PREFILL_SPLITS,
+                    },
+                )
+
+
+def _compile_plain_k1_write(builder, *, kv_format: str, slot_dtype: str, live_rows: bool):
+    program = builder(kv_format, gather=False, slot_dtype=_torch_dtype(slot_dtype), live_rows=live_rows)
+    # The private row builder records the page geometry only. Check its inputs
+    # before recording the remaining writer geometry required by the Rust FFI.
+    _check_k1_writer_inputs(program.abi.get("pointers"), slot_dtype, live_rows)
+    return replace(program, geometry={**program.geometry, "head_dim": MQA_HEAD_DIM, "slot_dtype": slot_dtype})
+
+
+def _check_k1_writer_inputs(pointers, slot_dtype: str, live_rows: bool) -> None:
+    names = ["key", "value", "kv_cache", "slot_mapping"]
+    if live_rows:
+        names.append("live_rows_ptr")
+    if (
+        not isinstance(pointers, (tuple, list))
+        or any(not isinstance(p, (tuple, list)) or len(p) != 4 for p in pointers)
+        or [p[0] for p in pointers] != names
+    ):
+        raise ValueError(f"NemoChonk K1 writer expected pointers {names}, got {pointers!r}")
+    key, value, _, slots, *_ = pointers
+    if (
+        key[1] != "bfloat16" or key[2] != f"[rows,{MQA_HEAD_DIM}]"
+        or value[1:] != key[1:] or slots[1] != slot_dtype or slots[2] != "[rows]"
+    ):
+        raise ValueError(f"NemoChonk K1 writer input geometry mismatch: {key=}, {value=}, {slots=}")
+
+
 def plan_programs(
     *,
     geometries: Iterable[str] | str = ("nano",),
@@ -727,6 +817,7 @@ def plan_programs(
     include_projections: bool = True,
     include_gdp_full: bool = False,
     include_dense_mqa: bool = False,
+    k1_only: bool = False,
 ) -> list[ProgramDescriptor]:
     """Build the complete, deduplicated, deterministically sorted program descriptor plan.
 
@@ -740,6 +831,19 @@ def plan_programs(
         prefill_rows=prefill_rows,
         max_context=max_context,
     )
+    if k1_only:
+        if prefill_rows != PREFILL_ROWS:
+            raise ValueError(f"K1 requires {PREFILL_ROWS} prefill rows")
+        if selected_kv != SUPPORTED_KV_FORMATS or include_dense_mqa or include_gdp_full or core_view != "original":
+            raise ValueError("K1-only export requires sparse DSA and no core or KV format overrides")
+        writers_and_readers: dict[str, ProgramDescriptor] = {}
+        for geometry in selected_geoms:
+            _add_mqa_programs(
+                writers_and_readers, GEOMETRY_SPECS[geometry], K1_FORMATS, caps, prefill_rows,
+                include_live=include_live, include_dense_mqa=False,
+            )
+        return [writers_and_readers[name] for name in sorted(writers_and_readers)]
+
     wide_live_cap = max(caps)
     max_pages = max_pages_for_context(max_context, PAGE_SIZE)
 
@@ -942,56 +1046,7 @@ def plan_programs(
         )
 
         # 4. NoPE Sparse (/ optional Dense) MQA & KV Cache Write
-        selection_modes = ("sparse", "dense") if include_dense_mqa else ("sparse",)
-        for kv_fmt in selected_kv:
-            for slot_dtype in SUPPORTED_SLOT_DTYPES:
-                _add_with_live(
-                    by_name,
-                    kv_cache_write_suffix(kv_fmt, page_size=PAGE_SIZE, slot_dtype=slot_dtype),
-                    "kv_cache_write",
-                    {
-                        "max_rows": prefill_rows,
-                        "kv_format": kv_fmt,
-                        "page_size": PAGE_SIZE,
-                        "slot_dtype": slot_dtype,
-                    },
-                    include_live=include_live,
-                )
-            for h_q in spec.dsa_q_heads:
-                for sel in selection_modes:
-                    for cap in caps:
-                        _add_with_live(
-                            by_name,
-                            sparse_mqa_suffix(kv_fmt, "decode", h_q, cap, selection_mode=sel),
-                            "sparse_mqa",
-                            {
-                                "max_rows": cap,
-                                "num_q_heads": h_q,
-                                "kv_format": kv_fmt,
-                                "mode": "decode",
-                                "selection_mode": sel,
-                                "page_size": PAGE_SIZE,
-                                "topk": INDEX_TOPK,
-                                "num_splits": MQA_DECODE_SPLITS,
-                            },
-                            include_live=include_live,
-                            live_max_rows=cap,
-                        )
-                    _add_descriptor(
-                        by_name,
-                        sparse_mqa_suffix(kv_fmt, "prefill", h_q, prefill_rows, selection_mode=sel),
-                        "sparse_mqa",
-                        {
-                            "max_rows": prefill_rows,
-                            "num_q_heads": h_q,
-                            "kv_format": kv_fmt,
-                            "mode": "prefill",
-                            "selection_mode": sel,
-                            "page_size": PAGE_SIZE,
-                            "topk": INDEX_TOPK,
-                            "num_splits": MQA_PREFILL_SPLITS,
-                        },
-                    )
+        _add_mqa_programs(by_name, spec, selected_kv, caps, prefill_rows, include_live, include_dense_mqa)
 
         # 5. Router, Latent/Plain RMSNorm, and Expert Input MXFP8 Wire Quant
         _add_with_live(
@@ -1195,6 +1250,20 @@ OP_BUILDER_SYMBOLS: dict[str, tuple[str, str]] = {
 }
 
 
+# The pinned fork exposes plain K1 through separate builders. Its public
+# BF16/FP8 entry points deliberately reject all integer formats.
+K1_BUILDERS = {
+    "kv_cache_write": ("b12x.integration.cuteafd._nemochonk_k1", "_compile_rows"),
+    "sparse_mqa": ("b12x.integration.cuteafd.nemochonk_attn", "_compile_sparse_mqa"),
+}
+
+
+def _builder_symbol(desc: ProgramDescriptor) -> tuple[str, str]:
+    if desc.params.get("kv_format") in K1_FORMATS:
+        return K1_BUILDERS[desc.op]
+    return OP_BUILDER_SYMBOLS[desc.op]
+
+
 def required_builder_symbols(
     plan: Sequence[ProgramDescriptor] | None = None,
 ) -> tuple[tuple[str, str], ...]:
@@ -1207,7 +1276,7 @@ def required_builder_symbols(
         for desc in plan:
             if desc.op not in OP_BUILDER_SYMBOLS:
                 raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
-            symbols.add(OP_BUILDER_SYMBOLS[desc.op])
+            symbols.add(_builder_symbol(desc))
             if desc.op in GDP_OPS:
                 symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
     return tuple(sorted(symbols))
@@ -1245,10 +1314,11 @@ def require_nemochonk_kernels(plan: Sequence[ProgramDescriptor] | None = None) -
         )
 
 
-def _resolve_builder(op: str):
+def _resolve_builder(desc: ProgramDescriptor):
+    op = desc.op
     if op not in OP_BUILDER_SYMBOLS:
         raise ValueError(f"unrecognized NemoChonk op {op!r}")
-    mod_name, attr_name = OP_BUILDER_SYMBOLS[op]
+    mod_name, attr_name = _builder_symbol(desc)
     mod = importlib.import_module(mod_name)
     fn = getattr(mod, attr_name, None)
     if not callable(fn):
@@ -1291,7 +1361,7 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
 
     if op not in OP_BUILDER_SYMBOLS:
         raise ValueError(f"unrecognized NemoChonk op {op!r} for {desc.name!r}")
-    builder = _resolve_builder(op)
+    builder = _resolve_builder(desc)
 
     if op == "gdp_core":
         g = _make_gdp_geometry(p)
@@ -1402,6 +1472,11 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "kv_cache_write":
+        if p["kv_format"] in K1_FORMATS:
+            return partial(
+                _compile_plain_k1_write, builder, kv_format=p["kv_format"],
+                slot_dtype=p["slot_dtype"], live_rows=live,
+            )
         return partial(
             builder,
             kv_format=str(p["kv_format"]),
@@ -1676,7 +1751,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="export all four NemoChonk geometries (nano, nano2, flash, flash2)",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--k1-only", action="store_true",
+        help="export only the offline i8, i8:i4 and i4 DSA writers and sparse readers (no serving support)",
+    )
+    selection.add_argument(
         "--kv-format",
         default="all",
         help="KV cache formats: bf16, fp8, all, or comma-separated (default: all)",
@@ -1750,7 +1830,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             include_projections=not args.no_projections,
             include_gdp_full=args.include_gdp_full,
             include_dense_mqa=args.include_dense_mqa,
+            k1_only=args.k1_only,
         )
+        if args.k1_only:
+            kv_formats = K1_FORMATS
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 

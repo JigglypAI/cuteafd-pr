@@ -17,6 +17,7 @@
 
 use crate::programs::{Program, ProgramSpec, Programs, Scalar, PROGRAM_NAME_MAX};
 use crate::CuteafdDeviceBuffer as Buffer;
+use cuteafd_core::GqaRowIntKvLayout;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 
@@ -226,15 +227,36 @@ impl NemoChonkCoreView {
 pub enum NemoChonkKvFormat {
     Bf16,
     Fp8,
+    // K1 bindings are for offline packages only. Serving parse and ALL stay restricted.
+    I8,
+    I8I4,
+    I4,
 }
 
 impl NemoChonkKvFormat {
     pub const ALL: [Self; 2] = [Self::Bf16, Self::Fp8];
 
+    const fn integer(self) -> Option<GqaRowIntKvLayout> {
+        match self {
+            Self::Bf16 | Self::Fp8 => None,
+            Self::I8 => Some(GqaRowIntKvLayout::I8),
+            Self::I8I4 => Some(GqaRowIntKvLayout::I8I4),
+            Self::I4 => Some(GqaRowIntKvLayout::I4),
+        }
+    }
+
+    const fn program_tag(self) -> &'static str {
+        if let Some(layout) = self.integer() {
+            return layout.program_tag();
+        }
+        self.as_str()
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
+            _ => self.integer().unwrap().label(),
         }
     }
 
@@ -252,10 +274,17 @@ impl NemoChonkKvFormat {
         match self {
             Self::Bf16 => BF16_KV_ROW_BYTES,
             Self::Fp8 => FP8_KV_ROW_BYTES,
+            _ => self
+                .integer()
+                .unwrap()
+                .record_bytes(MQA_KV_HEADS, MQA_HEAD_DIM, MQA_HEAD_DIM),
         }
     }
 
     pub fn page_bytes(self, page_size: usize) -> Result<usize> {
+        if self.integer().is_some() && page_size != PAGE_SIZE {
+            return Err(NemoChonkError::Invalid("K1 requires 64-token pages"));
+        }
         if page_size == 0 {
             return Err(NemoChonkError::Invalid("KV page_size must be positive"));
         }
@@ -1651,7 +1680,7 @@ impl NemoChonkMqaDescriptor {
         let live = if live_rows { "_live" } else { "" };
         Ok(format!(
             "{FAMILY}_kv_cache_write_{}_p{page_size}{}{live}",
-            kv_format.as_str(),
+            kv_format.program_tag(),
             slot_dtype.name_suffix()
         ))
     }
@@ -1672,7 +1701,7 @@ impl NemoChonkMqaDescriptor {
         Ok(format!(
             "{FAMILY}_{}_mqa_{}_{}_h{}_m{max_rows}{live}",
             selection.as_str(),
-            self.kv_format.as_str(),
+            self.kv_format.program_tag(),
             mode.as_str(),
             self.num_q_heads
         ))
@@ -4423,7 +4452,7 @@ pub struct KvCacheWriteLayout {
 pub struct KvCacheWriteBatch {
     pub rows: usize,
     pub pool_pages: usize,
-    /// Only used for `NemoChonkKvFormat::Fp8` (`>= 0.0`, default `0.0`); ignored for `Bf16`.
+    /// Only used for `NemoChonkKvFormat::Fp8` (`>= 0.0`, default `0.0`).
     pub scale_floor: f32,
     pub key: Buffer,
     pub value: Buffer,
@@ -4443,8 +4472,8 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
 
     pub const fn expected_scalar_kinds(kv_format: NemoChonkKvFormat) -> &'static [u8] {
         match kv_format {
-            NemoChonkKvFormat::Bf16 => b"i",
             NemoChonkKvFormat::Fp8 => b"if",
+            _ => b"i",
         }
     }
 
@@ -4460,6 +4489,9 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
         )?;
         if spec.name != name || spec.capacity_rows == 0 || page_size == 0 {
             return Err(NemoChonkError::Invalid("kv_cache_write name/capacity"));
+        }
+        if kv_format.integer().is_some() && spec.capacity_rows as usize != PREFILL_ROWS {
+            return Err(NemoChonkError::Invalid("K1 writer capacity"));
         }
         let ptrs = Self::expected_pointers(live_rows);
         check_abi_pointers_and_scalars(
@@ -4517,11 +4549,11 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
             ));
         }
         let scalars = match self.layout.kv_format {
-            NemoChonkKvFormat::Bf16 => vec![Scalar::I32(rows_i32)],
             NemoChonkKvFormat::Fp8 => {
                 check_nonneg_f32(b.scale_floor, "kv_cache_write scale_floor must be finite >= 0")?;
                 vec![Scalar::I32(rows_i32), Scalar::F32(b.scale_floor)]
             }
+            _ => vec![Scalar::I32(rows_i32)],
         };
         let kv_vec = checked_prod(&[b.rows, MQA_HEAD_DIM, 2], "kv_cache_write k/v")?;
         let items = [
@@ -4670,6 +4702,20 @@ impl<'a> NemoChonkSparseMqa<'a> {
         }
         let g = &spec.geometry;
         let store_lse = g["store_lse"].as_bool().unwrap_or(false);
+        if desc.kv_format.integer().is_some()
+            && (selection != NemoChonkSelectionMode::Sparse
+                || !matches!(desc.num_q_heads, 8 | 16 | 32)
+                || desc.topk != INDEX_TOPK
+                || g["has_cache_seqlens"] != true
+                || g["store_lse"] != false
+                || !matches!(
+                    (mode, max_rows),
+                    (NemoChonkMqaMode::Decode, DECODE_ROWS | WIDE_DECODE_ROWS)
+                        | (NemoChonkMqaMode::Prefill, PREFILL_ROWS)
+                ))
+        {
+            return Err(NemoChonkError::Invalid("K1 sparse_mqa contract"));
+        }
         let ptrs = Self::expected_pointers(selection, store_lse, live_rows);
         check_abi_pointers_and_scalars(
             spec,
@@ -7494,6 +7540,133 @@ mod tests {
                 "Python/Rust program inventory drift for {:?}",
                 cli_args
             );
+        }
+    }
+
+    const PLAIN_K1: [NemoChonkKvFormat; 3] = [
+        NemoChonkKvFormat::I8,
+        NemoChonkKvFormat::I8I4,
+        NemoChonkKvFormat::I4,
+    ];
+
+    fn plain_k1_names() -> Vec<String> {
+        inventory_program_names(
+            &NemoChonkGeometry::ALL,
+            &PLAIN_K1,
+            "original",
+            &[DECODE_ROWS, WIDE_DECODE_ROWS],
+            PREFILL_ROWS,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|n| {
+            n.starts_with("nemochonk_kv_cache_write_") || n.starts_with("nemochonk_sparse_mqa_")
+        })
+        .collect()
+    }
+
+    #[test]
+    fn plain_k1_inventory_matches_exporter() {
+        for fmt in PLAIN_K1 {
+            assert!(NemoChonkKvFormat::parse(fmt.as_str()).is_err());
+            assert!(!NemoChonkKvFormat::ALL.contains(&fmt));
+            assert!(fmt.page_bytes(PAGE_SIZE / 2).is_err());
+        }
+        let output = std::process::Command::new("python3")
+            .current_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot"),
+            )
+            .args([
+                "-B",
+                "export_b12x_nemochonk_aot.py",
+                "--all",
+                "--k1-only",
+                "--list",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let names = plain_k1_names();
+        assert_eq!(names.len(), 57);
+        assert_eq!(
+            names,
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Point at nemochonk_programs.json from --all --k1-only for either target.
+    #[test]
+    #[ignore = "requires an offline K1 exporter manifest"]
+    fn plain_k1_compiler_specs() {
+        let path = std::env::var_os("NEMOCHONK_K1_MANIFEST").unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let entries = manifest["programs"].as_array().unwrap();
+        let names = entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, plain_k1_names());
+        for entry in entries {
+            let mut spec = spec_from_manifest_record(entry);
+            let params = &entry["params"];
+            let fmt = PLAIN_K1
+                .into_iter()
+                .find(|f| params["kv_format"] == f.as_str())
+                .unwrap();
+            let live = params["live_rows"].as_bool().unwrap_or(false);
+            if entry["op"] == "kv_cache_write" {
+                let slot = NemoChonkSlotDtype::ALL
+                    .into_iter()
+                    .find(|s| params["slot_dtype"] == s.as_str())
+                    .unwrap();
+                let validate = |spec: &ProgramSpec| {
+                    NemoChonkKvCacheWrite::validate_spec(spec, fmt, PAGE_SIZE, slot, live)
+                };
+                validate(&spec).unwrap();
+                spec.capacity_rows -= 1;
+                assert!(validate(&spec).is_err());
+                spec.capacity_rows += 1;
+                spec.geometry["page_bytes"] = json!(0);
+                assert!(validate(&spec).is_err());
+            } else {
+                assert_eq!(entry["op"], "sparse_mqa");
+                let heads = params["num_q_heads"].as_u64().unwrap() as usize;
+                let rows = params["max_rows"].as_u64().unwrap() as usize;
+                let mode = match params["mode"].as_str().unwrap() {
+                    "decode" => NemoChonkMqaMode::Decode,
+                    "prefill" => NemoChonkMqaMode::Prefill,
+                    other => panic!("unexpected mode {other}"),
+                };
+                let desc = NemoChonkMqaDescriptor::new(heads, fmt, PAGE_SIZE, INDEX_TOPK).unwrap();
+                let validate = |spec: &ProgramSpec| {
+                    NemoChonkSparseMqa::validate_spec(
+                        spec,
+                        desc,
+                        mode,
+                        NemoChonkSelectionMode::Sparse,
+                        rows,
+                        live,
+                    )
+                };
+                validate(&spec).unwrap();
+                *spec.scratch.get_mut("scratch").unwrap() += 1;
+                assert!(validate(&spec).is_err());
+                *spec.scratch.get_mut("scratch").unwrap() -= 1;
+                spec.scalar_kinds[1] = b'i';
+                assert!(validate(&spec).is_err());
+            }
         }
     }
 
