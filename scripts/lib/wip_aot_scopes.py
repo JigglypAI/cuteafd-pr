@@ -1504,7 +1504,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
-    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe'}) or None
+    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)
