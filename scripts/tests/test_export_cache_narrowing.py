@@ -1662,6 +1662,7 @@ def test_exl3_compiler_cache_shim_cacheable_and_sound_across_parent_and_spawn_wo
     )
     (source / "python/tools/aot").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "python/tools/aot/package_exl3_aot.py", source / "python/tools/aot/package_exl3_aot.py")
+    shutil.copy2(ROOT / "python/tools/lib/_fitq_aot.py", source / "python/tools/lib/_fitq_aot.py")
 
     def write_exec(path: Path, text: str) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

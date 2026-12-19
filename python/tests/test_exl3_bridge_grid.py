@@ -233,7 +233,7 @@ static int wrapper_core({module_type}*,void*,void*,void*,int32_t active_m,int32_
                 f'{module_type} *module', 'void *rotation_input_ptr', 'void *down_svh_ptr', 'void *output_ptr',
                 'int32_t active_m', 'int32_t grid_x', 'cudaStream_t stream'])
             manifest = dict(compute=[12, 1], sms=48, blocks_per_sm=1, capacity=256, hidden=4096,
-                            intermediate=1024, experts=288, top_k=8, bits=[4, 6], output_dtype='bf16',
+                            intermediate=1024, experts=288, top_k=8, bits=[4, 1046], fitq_srow_bytes=2, output_dtype='bf16',
                             objects=[core], fitq_ws_a16_fused_sum=dict(workspace_words=4160))
             with self.assertRaisesRegex(ValueError, 'fused-sum core'):
                 exporter().write_bridge(root, {**manifest, 'fitq_ws_a16_fused_sum': None})

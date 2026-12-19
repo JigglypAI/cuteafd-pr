@@ -4,7 +4,7 @@ At pin 2b084e9d (#647) the SM121 FITQ WS A16 FC2 finalizes the exact top-k sum w
 fits, so those variants ship a core without a sum object. This drives installed package
 variants the way the engine binds them (pointer and scalar slots by name, packed route
 preparation, then every shipped object; the fused core reads `down_svh_ptr` and writes
-`output_ptr`), with synthetic FITQ t4/t6 experts at the export's real geometry, and checks:
+`output_ptr`), with synthetic FITQ t4/q4k6 experts at the export's real geometry, and checks:
 
 - each variant is bitwise equal to SparkInfer's independent FITQ oracle;
 - fused and separate-sum variants give the same bytes for the same rows;
@@ -12,7 +12,7 @@ preparation, then every shipped object; the fused core reads `down_svh_ptr` and 
   counters are re-armed every launch).
 
 Opt-in: CUTEAFD_EXL3_FITQ_AOT is an os.pathsep list of package variant directories (for
-example .../exl3-glmf-k46-fitq/tp2-rank0/m256:.../m1024:.../m2048), run on an SM121 GPU in
+example .../exl3-glmf-k4q4k6-fitq/tp2-rank0/m256:.../m1024:.../m2048), run on an SM121 GPU in
 the Spark dev image with the pinned SparkInfer at third_party/sparkinfer.
 """
 import ctypes as ct
@@ -48,7 +48,7 @@ class FitqFusedSumGpuTests(unittest.TestCase):
         self.assertEqual([props.major, props.minor], [12, 1])
         fused = [bool(meta.get("fitq_ws_a16_fused_sum")) for meta in metas]
         self.assertTrue(any(fused) and not all(fused), f"want fused and separate-sum variants, got {fused}")
-        for key in ("hidden", "intermediate", "experts", "top_k", "bits", "output_dtype", "swiglu_limit", "codebook"):
+        for key in ("hidden", "intermediate", "experts", "top_k", "bits", "fitq_srow_bytes", "output_dtype", "swiglu_limit", "codebook"):
             self.assertEqual({json.dumps(meta[key]) for meta in metas}.__len__(), 1, key)
         oracle = _sparkinfer_oracle()
         fixture = self._fixture(metas[0], oracle, torch)
@@ -67,14 +67,15 @@ class FitqFusedSumGpuTests(unittest.TestCase):
         export's full expert range, routed top-k among themselves."""
         hidden, width, experts, topk = (int(meta[k]) for k in ("hidden", "intermediate", "experts", "top_k"))
         bits = tuple(int(b) for b in meta["bits"])
+        srow_dtype = {2: torch.float16, 4: torch.float32}[meta["fitq_srow_bytes"]]
         device = torch.device("cuda", 0)
         active = 8
         gate_tiers = tuple(e % 2 for e in range(active))
         up_tiers = tuple((e + 1) % 2 for e in range(active))
         down_tiers = tuple((e // 2) % 2 for e in range(active))
-        gate = [oracle.FitqProjection(hidden, width, bits[gate_tiers[e]], 67_900 + 3 * e, device) for e in range(active)]
-        up = [oracle.FitqProjection(hidden, width, bits[up_tiers[e]], 67_901 + 3 * e, device) for e in range(active)]
-        down = [oracle.FitqProjection(width, hidden, bits[down_tiers[e]], 67_902 + 3 * e, device) for e in range(active)]
+        gate = [oracle.FitqProjection(hidden, width, bits[gate_tiers[e]], 67_900 + 3 * e, device, srow_dtype=srow_dtype) for e in range(active)]
+        up = [oracle.FitqProjection(hidden, width, bits[up_tiers[e]], 67_901 + 3 * e, device, srow_dtype=srow_dtype) for e in range(active)]
+        down = [oracle.FitqProjection(width, hidden, bits[down_tiers[e]], 67_902 + 3 * e, device, srow_dtype=srow_dtype) for e in range(active)]
         rotations = oracle.MixedTrellisRotations(
             intermediate=torch.cat((torch.stack([p.svh for p in gate]), torch.stack([p.svh for p in up]),
                                     torch.stack([p.suh for p in down])), dim=1).contiguous(),
@@ -119,7 +120,7 @@ class FitqFusedSumGpuTests(unittest.TestCase):
             prepared = prepare_trellis256_moe_weights(
                 w13, w2, hidden_size=hidden, intermediate_size=width, num_experts=len(g), activation="silu",
                 fc1_tile_n=tile[1], fc2_tile_n=tile[3], params_dtype=torch.float16,
-                w13_layout="trellis_t256_proj", trellis_bits=tier_bits, codebook="mul1",
+                w13_layout="trellis_t256_proj", trellis_bits=tier_bits, codebook="fitq",
                 gate_suh=rot.gate_suh[:len(g)].contiguous(), up_suh=rot.up_suh[:len(g)].contiguous(),
                 intermediate_rotations=rot.intermediate[:len(g)].contiguous(),
                 down_svh=rot.down_svh[:len(g)].contiguous(), tile_config=tile)
