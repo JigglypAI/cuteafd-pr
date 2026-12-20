@@ -57,7 +57,23 @@ def client(url, key_file):
 
 def tool_stream(events, chat, expected):
     if chat:
-        chunks = [event["choices"][0] for event in events]
+        chunks = []
+        for index, event in enumerate(events):
+            require(isinstance(event, dict) and "error" not in event, "invalid Chat event")
+            choices = event.get("choices")
+            if choices == []:
+                # include_usage emits exactly one usage-only chunk just before [DONE].
+                usage = event.get("usage")
+                require(index == len(events) - 1 and isinstance(usage, dict)
+                        and not any(k in event for k in ("delta", "finish_reason", "message", "tool_calls"))
+                        and all(type(usage.get(k)) is int and usage[k] >= 0
+                                for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+                        and usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"],
+                        "invalid Chat usage trailer")
+                continue
+            require(isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict),
+                    "expected one Chat choice")
+            chunks.append(choices[0])
         require([c.get("finish_reason") for c in chunks if c.get("finish_reason")] == ["tool_calls"]
                 and chunks[-1]["finish_reason"] == "tool_calls", "Chat tool completion")
         deltas = [c["delta"] for c in chunks]
@@ -69,7 +85,7 @@ def tool_stream(events, chat, expected):
                 "Chat call identity")
         arguments = "".join(c["function"].get("arguments") or "" for c in calls)
     else:
-        require(events[-1]["type"] == "response.completed"
+        require(events and events[-1]["type"] == "response.completed"
                 and sum(e["type"] == "response.completed" for e in events) == 1
                 and not any(e["type"] in ("error", "response.failed", "response.incomplete",
                                           "response.output_text.delta") for e in events),
@@ -93,7 +109,7 @@ def tool_stream(events, chat, expected):
                 and events.index(deltas[-1]) < events.index(done) < events.index(item)
                 and arguments == done["arguments"] == call["arguments"],
                 "Responses argument deltas differ from completed call")
-    require(reasoning.strip() and not any(s in reasoning for s in ("<think>", "</think>", "<tool_call>")),
+    require(reasoning.strip() and not any(s in reasoning for s in ("<think>", "</think>", "<tool_call>", "</tool_call>")),
             "missing or unseparated reasoning")
     require(json.dumps(json.loads(arguments), sort_keys=True) == json.dumps(expected, sort_keys=True),
             "raw tool types")
