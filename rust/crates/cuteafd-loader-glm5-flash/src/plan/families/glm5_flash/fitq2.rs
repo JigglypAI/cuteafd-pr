@@ -6,9 +6,8 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExpertTileOrder, dense_batch_peak_transient_bytes,
-        dense_staging_arena_layout, plan_dense_staging, plan_exact_staging, plan_routed_staging,
-        resident_accounting,
+        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, plan_dense_staging,
+        plan_exact_staging, plan_routed_staging, resident_accounting,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -17,12 +16,16 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
 
+pub fn layer_leaf(stem: &str) -> Option<(usize, &str)> {
+    let (layer, leaf) = stem
+        .strip_prefix("model.language_model.layers.")?
+        .split_once('.')?;
+    Some((layer.parse().ok()?, leaf))
+}
+
 fn attention_layer(stem: &str) -> Option<usize> {
-    stem.strip_prefix("model.language_model.layers.")?
-        .split_once(".self_attn.")?
-        .0
-        .parse()
-        .ok()
+    let (layer, leaf) = layer_leaf(stem)?;
+    leaf.starts_with("self_attn.").then_some(layer)
 }
 
 pub(super) fn split(
@@ -58,10 +61,11 @@ fn dense_slices(
     })
 }
 
-/// Native dense owners after placement. A rank without local projections needs no arena.
+/// Native dense owners after placement. Only ranks with local tensors need an arena.
 pub struct DenseRank<'a> {
     snapshot: &'a std::path::Path,
     projections: Vec<DenseProjectionStaging>,
+    exact: Vec<ExactTensorStaging>,
     layout: WeightArenaLayout,
     peak: u64,
 }
@@ -75,6 +79,22 @@ impl<'a> DenseRank<'a> {
         ranks: usize,
         mla_owners: Option<&[u8]>,
     ) -> Result<Option<Self>> {
+        Self::with_embedding(view, rank, ranks, mla_owners, 0)
+    }
+
+    /// Mount the active exact records verbatim alongside the trellises. This
+    /// describes raw staging, before KDA packing and MLA absorption for serving.
+    pub fn with_embedding(
+        view: &'a CheckpointView,
+        rank: usize,
+        ranks: usize,
+        mla_owners: Option<&[u8]>,
+        embedding_rank: usize,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            rank < ranks && embedding_rank < ranks,
+            "invalid GLM Flash FITQ rank"
+        );
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
         let attention = if let Some(owners) = mla_owners {
             ensure!(
@@ -92,19 +112,72 @@ impl<'a> DenseRank<'a> {
         } else {
             AttentionPlacement::Heads
         };
-        Self::build(&cfg, view, rank, ranks, attention, mla_owners)
+        let mut exact = Vec::new();
+        for tensor in plan_exact_staging(view)? {
+            let name = tensor.record_name.as_str();
+            let local = if let Some((layer, leaf)) = layer_leaf(name) {
+                ensure!(
+                    layer < cfg.layers && tensor.layer == layer as i64,
+                    "{name}: invalid GLM Flash exact layer"
+                );
+                !leaf.starts_with("self_attn.")
+                    || cfg.attention[layer] != GlmNextAttention::Mla
+                    || mla_owners.is_none_or(|owners| usize::from(owners[layer]) == rank)
+            } else {
+                ensure!(
+                    tensor.layer == -1,
+                    "{name}: invalid GLM Flash global tensor"
+                );
+                if name == "model.language_model.embed_tokens.weight" {
+                    rank == embedding_rank
+                } else {
+                    rank == 0
+                }
+            };
+            if local {
+                exact.push(tensor);
+            }
+        }
+        let projections = Self::placed_projections(&cfg, view, rank, ranks, attention, mla_owners)?;
+        if projections.is_empty() && exact.is_empty() {
+            return Ok(None);
+        }
+        let exact_views = exact
+            .iter()
+            .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let layout = WeightArenaLayout::new(
+            format!("glmf/fitq2/dense/{rank}"),
+            projections
+                .iter()
+                .flat_map(DenseProjectionStaging::arena_regions)
+                .chain(exact_views),
+        )?;
+        let accounting = resident_accounting(&exact, &projections, &[])?;
+        ensure!(
+            layout.payload_bytes() as u64
+                == accounting.dense_matrix_bytes.total()? + accounting.exact_bytes,
+            "GLM Flash FITQ mount payload disagrees with inventory"
+        );
+        Ok(Some(Self {
+            snapshot: view.snapshot(),
+            projections,
+            exact,
+            layout,
+            peak: accounting.peak_transient_staging_bytes,
+        }))
     }
 
     // Before placement, Layers counts each whole MLA once in the aggregate
     // inventory. Only a solved owner vector can produce a mountable Layers plan.
-    fn build(
+    fn placed_projections(
         cfg: &GlmNextConfig,
         view: &'a CheckpointView,
         rank: usize,
         ranks: usize,
         attention: AttentionPlacement,
         mla_owners: Option<&[u8]>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Vec<DenseProjectionStaging>> {
         let mut projections = dense_slices(cfg, view, rank, ranks, attention)?;
         projections.retain(|p| {
             if p.stem == "lm_head" {
@@ -119,17 +192,11 @@ impl<'a> DenseRank<'a> {
             };
             cfg.attention[layer] != GlmNextAttention::Mla || usize::from(owners[layer]) == rank
         });
-        if projections.is_empty() {
-            return Ok(None);
-        }
-        let layout = dense_staging_arena_layout(format!("glmf/fitq2/dense/{rank}"), &projections)?;
-        let peak = dense_batch_peak_transient_bytes(&projections)?;
-        Ok(Some(Self {
-            snapshot: view.snapshot(),
-            projections,
-            layout,
-            peak,
-        }))
+        Ok(projections)
+    }
+
+    pub fn exact(&self) -> &[ExactTensorStaging] {
+        &self.exact
     }
 
     pub fn layout(&self) -> &WeightArenaLayout {
@@ -153,7 +220,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }
     let cfg = GlmNextConfig::from_hf(&ctx.view.config()?)?;
     let exact = plan_exact_staging(ctx.view)?;
-    let dense_rank = DenseRank::build(
+    let dense = DenseRank::placed_projections(
         &cfg,
         ctx.view,
         0,
@@ -161,7 +228,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         ctx.attention_placement,
         None,
     )?;
-    let dense = dense_rank.as_ref().map_or(&[][..], DenseRank::projections);
+
     let slices = inv
         .dense_slices
         .as_ref()
@@ -229,14 +296,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         layers.len() == routed.len(),
         "unexpected or ambiguous GLM Flash routed layer"
     );
-    let mut accounting = resident_accounting(&exact, dense, &layers)?;
-    if let Some(rank) = dense_rank {
-        ensure!(
-            rank.layout().bytes() as u64
-                == accounting.dense_matrix_bytes.total()? + accounting.dense_arena_alignment_bytes,
-            "GLM Flash FITQ dense backing mismatch"
-        );
-    }
+    let mut accounting = resident_accounting(&exact, &dense, &layers)?;
     ensure!(
         accounting.exact_bytes == inv.exact_bytes,
         "GLM Flash FITQ exact tensor bytes mismatch"
@@ -329,7 +389,48 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
         Some(Some(128)),
         &[("input", 256, 0, 0)],
         &linears,
-        &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+        &[
+            (
+                "model.language_model.norm.weight",
+                "BF16",
+                vec![256],
+                -1,
+                "norm",
+                0,
+            ),
+            (
+                "model.language_model.embed_tokens.weight",
+                "BF16",
+                vec![256, 256],
+                -1,
+                "embedding",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.dt_bias",
+                "F32",
+                vec![2],
+                0,
+                "bias",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.q_a_layernorm.weight",
+                "BF16",
+                vec![256],
+                1,
+                "norm",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.input_layernorm.weight",
+                "BF16",
+                vec![256],
+                1,
+                "norm",
+                0,
+            ),
+        ],
     );
     let path = dir.join("config.json");
     let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -357,6 +458,16 @@ mod tests {
         generate_dense_checkpoint(dir.path())?;
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let cfg = GlmNextConfig::from_hf(&input.checkpoint().view.as_ref().unwrap().config()?)?;
+        let view = input.checkpoint().view.as_ref().unwrap();
+        let original = plan_dense_staging(view, &core::expected(&cfg), 0, 1, |stem| {
+            core::split(&cfg, stem)
+        })?;
+        let whole = dense_slices(&cfg, view, 0, 1, AttentionPlacement::Heads)?;
+        use cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout;
+        assert_eq!(
+            dense_staging_arena_layout("tp1", &original)?.bytes(),
+            dense_staging_arena_layout("tp1", &whole)?.bytes()
+        );
         let mla = "model.language_model.layers.1.self_attn.q_b_proj";
         assert_eq!(
             split(&cfg, mla, AttentionPlacement::Heads),
@@ -387,7 +498,7 @@ mod tests {
             let a = inv.resident_accounting.as_ref().unwrap();
             a.validate()?;
             assert_eq!(a.other_bytes, 0);
-            assert_eq!(a.exact_bytes, 512);
+            assert_eq!(a.exact_bytes, 3 * 512 + 256 * 256 * 2 + 8);
             let first = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
                 input.checkpoint().view.as_ref().unwrap(),
                 "model.layers.0.mlp",

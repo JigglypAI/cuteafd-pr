@@ -773,6 +773,16 @@ pub fn stage_dense_projections_to_device_arena<'a>(
     let mut sink = DeviceWeightArenaSink::new(device, arena)?;
     let stats = stage_dense_projections(snapshot, plans, &mut sink)?;
     let mut allocations = sink.into_allocations()?;
+    let out = take_dense_weights(plans, &mut allocations)?;
+    ensure!(allocations.is_empty(), "unexpected FITQ dense arena views");
+    Ok((out, stats))
+}
+
+/// Consume just the trellis views after a combined dense and exact staging pass.
+pub fn take_dense_weights<'a>(
+    plans: &[DenseProjectionStaging],
+    allocations: &mut BTreeMap<String, Allocation<'a>>,
+) -> Result<BTreeMap<String, CoreWeights<'a>>> {
     let mut out = BTreeMap::new();
     for plan in plans {
         let payload = allocations
@@ -804,7 +814,7 @@ pub fn stage_dense_projections_to_device_arena<'a>(
             },
         );
     }
-    Ok((out, stats))
+    Ok(out)
 }
 
 /// Diagnostic summary returned after a staging pass (zero resident data retained).
