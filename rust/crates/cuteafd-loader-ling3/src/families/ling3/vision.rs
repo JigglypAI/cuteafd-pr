@@ -12,8 +12,7 @@ use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Native profile ID shared with LING_STILL in vision_qwen.cuh.
-pub const LING_STILL: u32 = 8;
+pub use cuteafd_ffi::vision::LING_STILL;
 pub const MAX_MERGED_ROWS: usize = 4096;
 const HIDDEN: usize = 1152;
 const INTERMEDIATE: usize = 4304;

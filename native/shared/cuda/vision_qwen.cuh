@@ -41,7 +41,8 @@ size_t scratch_qwen(Owner* o) {
     ptr=o->arena?reinterpret_cast<P>(o->arena+cursor):nullptr;
     cursor+=aligned(bytes);
   };
-  take(o->x,n*1152*4);take(o->xt,n*1152*4);take(o->norm,n*1152*2);
+  o->xt_bytes=n*1152*sizeof(float);
+  take(o->x,n*1152*4);take(o->xt,o->xt_bytes);take(o->norm,n*1152*2);
   take(o->patches,n*1536*2);take(o->q,n*1152*2);take(o->k,n*1152*2);
   take(o->v,n*1152*2);take(o->attn,n*1152*2);take(o->output,max_tokens*output_width*2);
   take(o->qkv,CHUNK*3456ULL*4);take(o->proj,CHUNK*1152ULL*4);take(o->gu,CHUNK*4304ULL*4);
@@ -123,6 +124,7 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   const int width=s.output_width,mid=projector_hidden(s);
   if(!o->uploaded || gh<2 || gw<2 || gh%2 || gw%2 || count>int64_t(s.max_tokens)*4 ||
+     (paired && rgb_bytes>o->xt_bytes) ||
      rgb_bytes!=uint64_t(count)*16*16*3*(paired?2:1) || output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;

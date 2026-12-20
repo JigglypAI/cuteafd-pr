@@ -1,5 +1,7 @@
 //! Resident ViT owner. Construct, use and drop on its dedicated CUDA thread.
 mod tower;
+mod ling;
+pub use ling::LING_STILL;
 use libloading::Library;
 use std::{ffi::c_void, fmt, marker::PhantomData, path::Path, rc::Rc, sync::Arc};
 pub use tower::{TowerExtension, TowerNorm, TowerProjector};
@@ -405,6 +407,7 @@ pub struct NativeVision {
     _library: Arc<Library>,
     owner: *mut c_void,
     encode: Encode,
+    ling: bool,
     ledger: Ledger,
     max_tokens: usize,
     output_width: usize,
@@ -524,6 +527,8 @@ impl NativeVision {
                 encode: *library.get::<Encode>(b"cuteafd_vision_encode")?,
                 ledger: *library.get::<Ledger>(b"cuteafd_vision_get_ledger")?,
                 _library: library,
+                ling: spec.abi_version == 2 && spec.reserved == LING_STILL
+                    && spec.tower.is_none() && spec.perception.is_none(),
                 max_tokens: spec.max_tokens as usize,
                 output_width: spec.output_width as usize,
                 patch_size: if spec.abi_version == 1 {

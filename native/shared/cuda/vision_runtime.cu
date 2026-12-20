@@ -52,6 +52,7 @@ struct Owner {
   std::shared_ptr<cuteafd::BlasOwner> blas_owner;
   cublasHandle_t blas = nullptr;
   unsigned char *weights = nullptr, *arena = nullptr;
+  size_t xt_bytes = 0;  // Qwen scratch region reused for Ling frame pairs.
   float *x = nullptr, *xt = nullptr, *qkv = nullptr, *proj = nullptr, *gu = nullptr, *fc1 = nullptr, *fc2 = nullptr;
   uint16_t *patches = nullptr, *norm = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *attn = nullptr;
   uint16_t *mlp = nullptr, *gelu = nullptr, *output = nullptr;

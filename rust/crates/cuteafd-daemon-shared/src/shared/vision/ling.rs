@@ -59,6 +59,21 @@ impl TowerSpec {
     }
 }
 
+impl VitRuntime {
+    /// Private qualification only. Input is resized RGB8 THWC, with the
+    /// original frame count and the spatial grid measured in 16px patches.
+    pub fn encode_ling_video_into(
+        &mut self,
+        rgb: &[u8],
+        frames_hw: [usize; 3],
+        lut: &[f32; 768],
+        output: &mut [u16],
+    ) -> Result<()> {
+        self.native.encode_ling_video_into(rgb, frames_hw, lut, output)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

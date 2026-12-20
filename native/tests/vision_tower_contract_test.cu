@@ -30,9 +30,14 @@ int main() {
       return cuteafd_vision_encode_ling_pair(&owner,rgb.data(),bytes,lut.data(),gh,gw,
         out.data(),sizeof(out),nullptr,nullptr);
     };
+    scratch_qwen(&owner);
     if(encode(rgb.size()/2)!=cudaErrorInvalidValue)return 18;
     if(cuteafd_vision_encode(&owner,rgb.data(),rgb.size(),lut.data(),gh,gw,
         out.data(),sizeof(out),nullptr,nullptr)!=cudaErrorInvalidValue)return 19;
+    if(owner.xt_bytes!=gh*gw*1152*sizeof(float))return 21;
+    owner.xt_bytes=rgb.size()-1;
+    if(encode(rgb.size())!=cudaErrorInvalidValue)return 22;
+    scratch_qwen(&owner);
     owner.spec.reserved=2;
     if(encode(rgb.size())!=cudaErrorInvalidValue)return 20;
   }
