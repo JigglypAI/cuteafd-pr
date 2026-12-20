@@ -1,4 +1,4 @@
-//! Explicit Ling still-image qualification. Public startup and the LM adapter
+//! Private Ling vision qualification. Public startup and the LM adapter
 //! remain text-only until feature injection and device admission are qualified.
 use crate::shared::{probe, qwen::scheduler::Prompt, vision::TowerSpec};
 use anyhow::{Context, Result, ensure};
@@ -62,6 +62,50 @@ impl StillProcessor {
 
     pub fn preparer(&self) -> Arc<MediaPreparer> {
         self.preparer.clone()
+    }
+
+    /// Position-only qualification of one clip in a fully expanded prompt.
+    /// As in encode_ling_video_into, H/W count patches before spatial merge.
+    /// Bailing e3042e5f _expand_video_tokens wraps each temporal pair in its
+    /// own vision markers. Timestamps and wrappers are ordinary text rows.
+    pub fn video_positions(&self, tokens: &[u32], [frames, h, w]: [usize; 3]) -> Result<Positions> {
+        let config = self.preparer.config();
+        let (height, width, len) = config
+            .token_geometry()
+            .extent([1, h.try_into()?, w.try_into()?])
+            .context("Ling video grid")?;
+        ensure!(
+            frames > 0 && len <= config.max_image_tokens,
+            "invalid Ling video extent"
+        );
+        let mut positions = Positions::default();
+        let mut offset = 0;
+        let pad = self.video[0];
+        for run in tokens.chunk_by(|a, b| (*a == pad) == (*b == pad)) {
+            let end = offset + run.len();
+            if run[0] == pad {
+                ensure!(
+                    run.len() == len
+                        && offset > 0
+                        && tokens[offset - 1] == self.markers.start
+                        && tokens.get(end) == Some(&self.markers.end),
+                    "Ling video grid does not match expanded tokens"
+                );
+                positions.push_grid(None, offset, end, height, width);
+            } else {
+                ensure!(
+                    !run.contains(&self.markers.placeholder),
+                    "unexpected Ling image"
+                );
+            }
+            offset = end;
+        }
+        // The last unpaired frame is repeated within its pair.
+        ensure!(
+            positions.0.len() == frames.div_ceil(config.temporal as usize),
+            "Ling video temporal group count mismatch"
+        );
+        Ok(positions)
     }
 
     /// Input is the tokenized template, including its text separators. Only
@@ -158,7 +202,6 @@ impl Positions {
             "Ling image count or prompt length mismatch"
         );
         let mut positions = Positions::default();
-        let mut skipped = 0;
         for (span, image) in media.spans().iter().zip(&job.media) {
             let (height, width, len) = cuteafd_core::media::ImageTokenGeometry::MERGED
                 .extent([image.grid.t, image.grid.h, image.grid.w])
@@ -167,29 +210,27 @@ impl Positions {
                 span.len == len && span.key == image.key.into(),
                 "Ling image order or extent mismatch"
             );
-            let base = span.start - skipped;
-            skipped += span.len - height.max(width);
-            positions.0.push(Grid {
-                key: span.key,
-                start: span.start,
-                end: span.checked_end().context("image end")?,
-                base,
+            positions.push_grid(
+                Some(span.key),
+                span.start,
+                span.checked_end().context("image end")?,
+                height,
                 width,
-                skipped,
-            });
+            );
         }
         Ok(positions)
     }
 }
 
-/// Sparse Bailing get_rope_index. A still advances the text cursor by the
+/// Sparse Bailing get_rope_index. Each grid advances the text cursor by the
 /// longer merged edge. KV slots always use the uncompressed token offset.
 #[derive(Clone, Default, Debug)]
 pub struct Positions(Vec<Grid>);
 
 #[derive(Clone, Debug)]
 struct Grid {
-    key: cuteafd_core::media::MediaKey,
+    // Position-only video grids have no cache identity and cannot bind as stills.
+    key: Option<cuteafd_core::media::MediaKey>,
     start: usize,
     end: usize,
     base: usize,
@@ -198,10 +239,29 @@ struct Grid {
 }
 
 impl Positions {
+    fn push_grid(
+        &mut self,
+        key: Option<cuteafd_core::media::MediaKey>,
+        start: usize,
+        end: usize,
+        height: usize,
+        width: usize,
+    ) {
+        let skipped = self.0.last().map_or(0, |grid| grid.skipped);
+        self.0.push(Grid {
+            key,
+            start,
+            end,
+            base: start - skipped,
+            width,
+            skipped: skipped + (end - start - height.max(width)),
+        });
+    }
+
     pub(super) fn matches(&self, media: &RequestMedia) -> bool {
         self.0.len() == media.spans().len()
             && self.0.iter().zip(media.spans()).all(|(grid, span)| {
-                grid.key == span.key
+                grid.key == Some(span.key)
                     && grid.start == span.start
                     && Some(grid.end) == span.checked_end()
             })
@@ -278,6 +338,10 @@ mod tests {
 
     #[test]
     fn ling_async_still_reuses_features_and_keeps_absolute_coordinates() -> Result<()> {
+        exercise_async(fixture_processor()?)
+    }
+
+    fn fixture_processor() -> Result<StillProcessor> {
         use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../cuteafd-loader/src/families/ling3/fixtures");
@@ -291,7 +355,52 @@ mod tests {
             cuteafd_api::openai::media::ImageUrlFetch::Off,
             1,
         )?;
-        exercise_async(StillProcessor::bind(&fixture, prep)?)
+        StillProcessor::bind(&fixture, prep)
+    }
+
+    #[test]
+    fn ling_video_positions_match_interleaved_bailing_grids() -> Result<()> {
+        let processor = fixture_processor()?;
+        // inclusionAI/Ling-3.2-flash e3042e5f, _expand_video_tokens + tokenizer.json
+        // + get_rope_index for [2,4,6] with pair timestamps 0.5 and 2.0 seconds.
+        let tokens = [
+            157160, 27, 15, 13, 20, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909,
+            156909, 157159, 27, 17, 13, 15, 10118, 29, 157158, 156909, 156909, 156909, 156909,
+            156909, 156909, 157159, 157161,
+        ];
+        let axes: [[i64; 30]; 3] = [
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 19,
+                19, 19, 19, 19, 22, 23,
+            ],
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 9, 9, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 19,
+                19, 20, 20, 20, 22, 23,
+            ],
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 19, 20, 21, 22, 23,
+            ],
+        ];
+        let expected: Vec<_> = (0..30).flat_map(|i| axes.map(|axis| axis[i])).collect();
+        for frames in [3, 4] {
+            let positions = processor.video_positions(&tokens, [frames, 4, 6])?;
+            assert_eq!(positions.rows(0, tokens.len())?, expected);
+            assert_eq!(positions.rows(10, 15)?, expected[30..75]);
+            assert_eq!(positions.rows(tokens.len(), 1)?, [24; 3]); // rope delta -6
+        }
+        for shape in [[0, 4, 6], [2, 4, 6], [5, 4, 6], [3, 3, 6], [3, 4, 4]] {
+            assert!(processor.video_positions(&tokens, shape).is_err());
+        }
+        assert!(
+            processor
+                .prepare(request(vec![]), tokens.to_vec(), 64)
+                .is_err()
+        );
+        let mut broken = tokens;
+        broken[14] = tokens[1];
+        assert!(processor.video_positions(&broken, [3, 4, 6]).is_err());
+        Ok(())
     }
 
     fn exercise_async(processor: StillProcessor) -> Result<()> {
