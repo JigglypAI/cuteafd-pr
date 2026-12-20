@@ -4,6 +4,7 @@ import json
 import re
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).parents[1] / "qualify/qualify-prefix-cache.py"
 
@@ -94,7 +95,23 @@ def test_torture_checks_probes_and_idle_accounting():
     reference = [q.conversation(a, c, send=FakeServer(cache=False)) for c in range(4)]
     good = dict(prefix_cache=dict(pages=100, pages_free=60, pages_retained=40, marks_in_use=3, entries_prompt=2,
                                   entries_turn=1))
-    report = q.torture(a, reference, send=FakeServer(), get_stats=lambda base: good)
+    server = FakeServer()
+    snapshots = []
+
+    def get_stats(base):
+        snapshots.append(server.calls)
+        return good
+
+    with patch.object(q, "cache_failures", wraps=q.cache_failures) as check:
+        report = q.torture(a, reference, send=server, get_stats=get_stats)
+        assert snapshots == [0, a.torture_requests]
+        check.assert_called_once_with(good["prefix_cache"], good["prefix_cache"])
+        # Even an empty baseline supplied by the CLI must not be replaced after conversations.
+        snapshots.clear()
+        q.torture(a, reference, send=server, get_stats=get_stats, before={})
+        assert snapshots == [2 * a.torture_requests]
+        check.assert_called_with({}, good["prefix_cache"])
+
     assert report["problems"] == [] and report["notes"] == [] and len(report["results"]) == 12
     assert any(r["mode"] == "probe" and r["exact"] for r in report["results"])
     leaked = dict(prefix_cache=dict(good["prefix_cache"], pages_free=59))

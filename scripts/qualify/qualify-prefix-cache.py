@@ -211,6 +211,9 @@ def cache_failures(before: dict, idle: dict) -> list[str]:
 
 def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=stats, *, before=None) -> dict:
     """Random cancellations and evictions under concurrency, with exactness probes."""
+    # CLI check starts accounting before its conversations. Direct calls start here.
+    if before is None:
+        before = get_stats(args.base_url).get("prefix_cache") or {}
     rng = random.Random(args.seed)
     plan = []
     for i in range(args.torture_requests):
@@ -268,7 +271,7 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
     if len(results) != args.torture_requests:
         problems.append(f"completed {len(results)} of {args.torture_requests} pressure requests")
     if idle:
-        problems.extend(cache_failures(before or {}, idle))
+        problems.extend(cache_failures(before, idle))
         if idle.get("pages", 0) - idle.get("pages_free", 0) != idle.get("pages_retained"):
             problems.append(f"idle pages leaked: {idle}")
         # Every retained snapshot of a mark family holds exactly one mark, on the device or, once
