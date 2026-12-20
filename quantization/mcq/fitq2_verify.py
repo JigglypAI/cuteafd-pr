@@ -366,9 +366,9 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     for (stack, key), files in sorted(spans.items(), key=str):
         check(len(files) == 1, f"{stack} {key} spans {len(files)} shards")
     check.done("file layout")
-    for count, (rname, r) in enumerate(sorted(tensors.items()), 1):
-        if progress is not None and count % PROGRESS_RECORDS == 0:
-            progress(f"row scales {count}/{len(tensors)}")
+    for seen, (rname, r) in enumerate(sorted(tensors.items()), 1):
+        if progress is not None and seen % PROGRESS_RECORDS == 0:
+            progress(f"row scales {seen}/{len(tensors)}")
         if r["kind"] in ("packed", "plain8"):
             s_row = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["s_row"], headers), "<f4")
             check(bool(np.all(np.isfinite(s_row) & (s_row >= np.finfo(np.float32).tiny))),

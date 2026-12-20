@@ -337,7 +337,7 @@ def test_verify_parses_each_shard_header_once_and_reports_progress(tmp_path, mon
     steps = []
     monkeypatch.setattr(fitq2_verify, "PROGRESS_RECORDS", 16)
     report = fitq2_verify.verify(output, progress=steps.append)
-    assert report["status"] == "passed" and report["records"] > 100
+    assert report["status"] == "passed" and report["records"] >= 100 and report["shards"] == len(plan.files)
     # One read for the shard check, one for every later part read: never one per record.
     assert set(calls) == set(plan.files) and max(calls.values()) <= 2, calls
     assert steps[:2] == ["manifest", "records"] and "row scales" in steps and "file layout" in steps
@@ -804,8 +804,8 @@ def test_headers_are_read_bounded(tmp_path):
 def test_decode_sample_reads_only_the_sampled_tiles(tmp_path, monkeypatch):
     output, _, _ = write(tmp_path, small_plan())
     whole, real = [], fitq2_verify._read_part
-    monkeypatch.setattr(fitq2_verify, "_read_part", lambda out, shard, name: whole.append(name) or real(out, shard,
-                                                                                                        name))
+    monkeypatch.setattr(fitq2_verify, "_read_part", lambda out, shard, name, headers=None: whole.append(name) or real(
+        out, shard, name, headers))
     assert fitq2_verify.verify(output)["status"] == "passed"
     assert whole and not [name for name in whole if name.endswith(".streams")]
     # The fork's comparison alone reads whole matrices.
