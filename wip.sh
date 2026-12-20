@@ -370,7 +370,7 @@ fi
 case "${CUTEAFD_WIP_ERGO_BMS:-OFF}" in
   OFF) ;;
   ON)
-    [[ ( "$role" == coordinator || "$role" == both ) && -z "$from_slot" && "$wip_program_family" == ergo &&
+    [[ ( "$role" == coordinator || "$role" == both ) && -z "$from_slot" && "${wip_program_family:-}" == ergo &&
        "$RTX_GPUS" == 1 && "${CUTEAFD_WIP_ERGO_AOT:-OFF}" == ON ]] ||
       release_die "CUTEAFD_WIP_ERGO_BMS requires a TP1 Ergo --role coordinator or both build without --from-slot"
     ;;

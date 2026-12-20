@@ -3605,16 +3605,16 @@ def require_p3c_k3_kv():
         raise SystemExit("--p3c-k3-kv needs the K3 kernels in the verified sparkinfer pin")
 
 
-def build_worklist(args, props):
-    """Build the deterministic manifest header and program worklist for args/props."""
+def validated_geometries(args, props):
+    """Check private Ergo export scope before loading the compiler dependencies."""
     geometries = list(dict.fromkeys(name.strip() for name in args.geometry.split(",") if name.strip()))
     if getattr(args, "ergo_bms_only", False):
         if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
                 or args.only is not None or args.live_rows or args.context_split != "off"):
             raise ValueError("--ergo-bms-only requires unfiltered SM120 ergo_attention without live rows")
+    # CMake checks the WIP environment and records the opt-in in the export argv.
     if getattr(args, "wip_ergo_bms", False):
         if (os.environ.get("CUTEAFD_BUILD_KIND") != "development"
-                or os.environ.get("CUTEAFD_WIP_ERGO_BMS") != "ON"
                 or (props.major, props.minor) != (12, 0)
                 or set(geometries) != {*ERGO_AOT_FAMILIES, "dense_trellis_k6", "expert_reply"}
                 or args.dense_trellis_families != "ergo" or args.context_split != "off"
@@ -3622,6 +3622,12 @@ def build_worklist(args, props):
                 or globals().get("_placement_mode") or globals().get("_catalog_only")
                 or globals().get("_selected_object_labels") is not None or globals().get("_program_records") is not None):
             raise ValueError("--wip-ergo-bms requires the complete SM120 Ergo WIP coordinator")
+    return geometries
+
+
+def build_worklist(args, props):
+    """Build the deterministic manifest header and program worklist for args/props."""
+    geometries = validated_geometries(args, props)
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
     from export_b12x_p3d_k3 import FAMILIES as p3d_families, require_p3d_k3

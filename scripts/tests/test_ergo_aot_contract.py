@@ -254,21 +254,24 @@ def test_wip_bms_requires_complete_development_union(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(AOT))
     import export_b12x_dsv4_aot as union
 
-    argv = ["--output-dir", str(tmp_path), "--wip-ergo-bms", "--capability", "120",
-            "--geometry", ",".join((*union.ERGO_AOT_FAMILIES, "dense_trellis_k6", "expert_reply")),
-            "--dense-trellis-families", "ergo"]
+    # The SM120 coordinator argument list from dsv4_programs.cmake.
+    geometry = "ergo_attention,ergo_mxfp4,ergo_exl3,ergo_tp,dense_trellis_k6,expert_reply"
+    argv = ["--output-dir", str(tmp_path), "--capability", "120", "--geometry", geometry,
+            "--decode-rows", "64", "--prefill-rows", "4096", "--glmf-wide-decode-rows", "128",
+            "--max-context", "1048576", "--context-split", "off", "--wip-ergo-bms",
+            "--live-rows", "ergo", "--dense-trellis-families", "ergo"]
 
     def refused(*extra, minor=0):
         with pytest.raises(ValueError, match="--wip-ergo-bms"):
             union.build_worklist(union.parse_args([*argv, *extra]), SimpleNamespace(major=12, minor=minor))
 
-    monkeypatch.setenv("CUTEAFD_WIP_ERGO_BMS", "ON")
     monkeypatch.setenv("CUTEAFD_BUILD_KIND", "release")
     refused()
     monkeypatch.setenv("CUTEAFD_BUILD_KIND", "development")
-    monkeypatch.delenv("CUTEAFD_WIP_ERGO_BMS")
-    refused()
-    monkeypatch.setenv("CUTEAFD_WIP_ERGO_BMS", "ON")
+    monkeypatch.delenv("CUTEAFD_WIP_ERGO_BMS", raising=False)
+    args = union.parse_args(argv)
+    assert args.wip_ergo_bms
+    assert union.validated_geometries(args, SimpleNamespace(major=12, minor=0)) == geometry.split(",")
     refused(minor=1)
     refused("--geometry", "ergo_attention")
     refused("--dense-trellis-families", "glmf")
