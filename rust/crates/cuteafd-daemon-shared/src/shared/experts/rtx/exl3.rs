@@ -1,4 +1,5 @@
 //! Shared EXL3 whole/TP2 execution: FP32 token sums, without finish or re-quantization.
+mod glmf_fitq2;
 use super::native::{output_bytes, validate_layers, RankCompletion};
 use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxSelectionPolicy, RtxShard};
 use crate::shared::experts::{

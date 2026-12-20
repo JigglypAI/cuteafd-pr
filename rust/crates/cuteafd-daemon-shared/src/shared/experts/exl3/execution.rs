@@ -320,6 +320,8 @@ struct Manifest {
     codebook: Option<String>,
     #[serde(default = "default_fitq_stride")]
     fitq_srow_bytes: u64,
+    #[serde(default)]
+    fitq2_routed_layout: Option<String>,
     /// `null` for an unclamped SwiGLU (GLM).
     swiglu_limit: Option<f32>,
     /// Absent for SiLU; otherwise the family's expert arithmetic (`situ`, `silu_post_clamp`, `relu2`).
@@ -721,6 +723,12 @@ impl Manifest {
                 "a warp-specialized mul1 k2p5 (key 25) export must be a packed-route BF16-input prefill program above \
                  {} rows over ordinary weights", Exl3Prefill::DECODE_ROWS);
         }
+        Ok(())
+    }
+    fn check_glmf_fitq2_layout(&self) -> Result<()> {
+        ensure!(self.fitq2_routed_layout.as_deref() == Some("option_c_input_major")
+            && self.compute == Some([12, 0]) && !self.row_addresses && !self.wire_input()?,
+            "native GLM Flash FITQ 2.0 requires SM120 Option-C input-major routed programs");
         Ok(())
     }
     fn validate_native_contract(&self) -> Result<()> {
@@ -1683,6 +1691,20 @@ impl<'a> Exl3Execution<'a> {
         Ok(Self::segment_program(directory)?.1)
     }
 
+    pub(in crate::shared::experts) fn validate_glmf_fitq2(value: serde_json::Value, capacity: u32, tp: usize) -> Result<()> {
+        let meta: Manifest = serde_json::from_value(value)?;
+        let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+        meta.check_glmf_fitq2_layout()?;
+        meta.validate_native_contract()?;
+        meta.dispatch(Exl3Epilogue::Sum)?;
+        ensure!(meta.capacity == capacity as usize && meta.intermediate == geometry.intermediate as usize / tp
+            && meta.decode_capacity == Some(capacity <= Exl3Prefill::DECODE_ROWS)
+            && meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
+            && meta.output_dtype == "fp32" && meta.swiglu_limit == geometry.swiglu_limit(),
+            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export");
+        Ok(())
+    }
+
     pub fn validate_artifact(directory: &Path) -> Result<()> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         meta.validate_native_contract()
@@ -1874,6 +1896,9 @@ impl<'a> Exl3Execution<'a> {
         let lead = &weights[members[0]];
         for weight in bound() {
             meta.validate_residency(&weight.layout, geometry)?;
+            if matches!(weight._arena, super::ArenaOwner::GlmfFitq2(_)) {
+                meta.check_glmf_fitq2_layout()?;
+            }
             ensure!(
                 weight.layout.world == lead.layout.world
                     && weight.layout.rank == lead.layout.rank

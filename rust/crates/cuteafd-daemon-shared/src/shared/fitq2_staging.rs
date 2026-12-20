@@ -823,6 +823,29 @@ fn words_to_le_bytes(words: &[i32]) -> Vec<u8> {
     out
 }
 
+/// Keep executor metadata and staged descriptor and scale bytes in sync.
+pub(crate) fn routed_initial_words(
+    plan: &RoutedLayerStaging,
+    mut emit: impl FnMut(&str, &[i32]) -> Result<()>,
+) -> Result<()> {
+    emit("descriptor_map", &plan.descriptor_map)?;
+    emit("global_to_combined", &plan.global_to_combined)?;
+    emit("dummy_scales", &plan.dummy_scales)?;
+    emit("unit_scales", &plan.unit_scales)?;
+    for tier in &plan.tiers {
+        if tier.srow_header_bytes > 0 {
+            let factor = tier
+                .srow_fixed_factor_bits
+                .context("Q-tier missing canonical fixed factor")?;
+            let mut header = vec![0i32; tier.srow_header_bytes / 4];
+            *header.last_mut().context("empty Q-tier header")? = factor as i32;
+            emit(&format!("tier{}_w13_srow", tier.tier_index), &header)?;
+            emit(&format!("tier{}_w2_srow", tier.tier_index), &header)?;
+        }
+    }
+    Ok(())
+}
+
 /// Stream one routed FITQ 2.0 MoE layer into `sink` using only a bounded per-expert
 /// transient buffer (never holding a full layer or tier in host memory).
 ///
@@ -840,17 +863,11 @@ pub fn stage_routed_layer(
     let mut sign_cache = SignUnpackCache::new();
     let mut scratch = Fitq2StagingScratch::new();
 
-    // 1. Write descriptor and scale tables.
-    sink.write_view("descriptor_map", 0, &words_to_le_bytes(&plan.descriptor_map))?;
-    sink.write_view(
-        "global_to_combined",
-        0,
-        &words_to_le_bytes(&plan.global_to_combined),
-    )?;
-    sink.write_view("dummy_scales", 0, &words_to_le_bytes(&plan.dummy_scales))?;
-    sink.write_view("unit_scales", 0, &words_to_le_bytes(&plan.unit_scales))?;
+    routed_initial_words(plan, |name, words| {
+        sink.write_view(name, 0, &words_to_le_bytes(words))
+    })?;
 
-    // 2. Initialize empty-tier 16-byte guards and Q-tier 16-byte s_row headers.
+    // Initialize empty-tier guards following any Q-tier headers.
     for tier in &plan.tiers {
         let w13_name = format!("tier{}_w13", tier.tier_index);
         let w2_name = format!("tier{}_w2", tier.tier_index);
@@ -867,14 +884,6 @@ pub fn stage_routed_layer(
             (&w13_srow_name, tier.w13_srow_logical_bytes, tier.w13_srow_arena_bytes),
             (&w2_srow_name, tier.w2_srow_logical_bytes, tier.w2_srow_arena_bytes),
         ] {
-            if tier.srow_header_bytes > 0 {
-                let factor = tier
-                    .srow_fixed_factor_bits
-                    .context("Q-tier missing canonical fixed factor")?;
-                let mut hdr = vec![0i32; tier.srow_header_bytes / 4];
-                *hdr.last_mut().unwrap() = factor as i32;
-                sink.write_view(srow_name, 0, &words_to_le_bytes(&hdr))?;
-            }
             if logical_bytes == tier.srow_header_bytes {
                 // Empty tier row-scale guard bytes immediately following the header.
                 let guard = arena_bytes - tier.srow_header_bytes;

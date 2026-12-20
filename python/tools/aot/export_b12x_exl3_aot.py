@@ -917,6 +917,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["codebook"] = codebook
     if fitq_srow_bytes is not None:
         manifest["fitq_srow_bytes"] = fitq_srow_bytes
+    # Pre-C6 exports used the same tier IDs with incompatible lane and activation order.
+    if (codebook == "fitq" and list(bits) == [2020, 2030] and fitq_srow_bytes == 4
+            and (_pinned_sparkinfer.SOURCE / "b12x/moe/_shared/kernels/w4a16/fitq2_routed.py").is_file()):
+        manifest["fitq2_routed_layout"] = "option_c_input_major"
     if activations == "a8":
         manifest["activations"] = "a8"
         if codebook == "mul1":

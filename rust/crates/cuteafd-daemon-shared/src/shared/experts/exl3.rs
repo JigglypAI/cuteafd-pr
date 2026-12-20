@@ -16,6 +16,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
 use cuteafd_loader_io::EXL3_READ_BANKS as BANKS;
 pub mod execution;
 mod fitq_ws_a8;
+pub(super) mod glmf_fitq2;
 pub mod partial;
 #[cfg(test)]
 mod partial_screen;
@@ -118,6 +119,7 @@ pub struct Exl3Weights<'a> {
 }
 
 enum ArenaOwner<'a> {
+    GlmfFitq2(Vec<crate::shared::memory::device::Allocation<'a>>),
     Mount(DeviceAllocation<'a>),
     Push { _rank: std::rc::Rc<crate::shared::memory::weight_arena::ReadyArena<'a>> },
 }
@@ -250,6 +252,12 @@ impl<'a> Exl3Weights<'a> {
             }
         }
         let owner = match &self._arena {
+            ArenaOwner::GlmfFitq2(views) => {
+                for (index, view) in views.iter().enumerate() {
+                    view.inventory(inventory, &format!("{name}.{index}"))?;
+                }
+                return Ok(());
+            }
             ArenaOwner::Mount(owner) => owner.backing.as_ref().and_then(|a| a.weight_backing()).map_or(owner.buffer, |b| b.buffer),
             ArenaOwner::Push { _rank } => _rank.allocation_buffer(),
         };
@@ -262,7 +270,7 @@ impl<'a> Exl3Weights<'a> {
     pub fn resident_bytes(&self) -> usize {
         match &self._arena {
             ArenaOwner::Mount(arena) => arena.buffer.bytes,
-            ArenaOwner::Push { .. } => self.budget.resident_bytes,
+            ArenaOwner::Push { .. } | ArenaOwner::GlmfFitq2(_) => self.budget.resident_bytes,
         }
     }
 
