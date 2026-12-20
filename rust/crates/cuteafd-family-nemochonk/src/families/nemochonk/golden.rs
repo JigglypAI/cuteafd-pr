@@ -2795,7 +2795,7 @@ mod tests {
     }
 
     fn bms_cache_exact(hosted: bool) -> Result<()> {
-        with_nano_target(hosted, |harness, prompts| {
+        with_nano_runtime(NanoMode::Target { hosted }, |harness, prompts| {
             ensure!(harness.adapter.shape().kv.dsa.bms_layout().is_some());
             ensure!((harness.adapter.shape().host_prefix_bytes > 0) == hosted);
             ensure!(harness.cache.host_config().is_some() == hosted);
@@ -2809,11 +2809,51 @@ mod tests {
     #[ignore = "requires CUDA, Nano K1 package and golden prompts"]
     fn device_k1_cache_exact() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::{I4, I8, I8I4};
-        with_nano_target(false, |harness, prompts| {
+        with_nano_runtime(NanoMode::Target { hosted: false }, |harness, prompts| {
             ensure!(matches!(harness.adapter.shape().kv.dsa, I8 | I8I4 | I4));
             ensure!(harness.adapter.shape().host_prefix_bytes == 0 && harness.cache.host_config().is_none());
             let report = run_cache_exact(harness, prompts)?;
             ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_long_sparse_2113"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires installed Nano MTP snapshot, K1 manifest and prompts, no CUDA"]
+    fn nano_i8_draft_preflight() -> Result<()> {
+        with_nano_request(NanoMode::I8Draft, |_, _| Ok(()))
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Nano MTP snapshot, K1 package and golden prompts"]
+    fn device_i8_draft_cache_exact() -> Result<()> {
+        with_nano_runtime(NanoMode::I8Draft, |harness, prompts| {
+            let shape = harness.adapter.shape();
+            ensure!(shape.kv.dsa == cuteafd_core::GqaRowServingLayout::Fp8);
+            ensure!(shape.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8);
+            ensure!(shape.mtp == SPEC_QUALIFICATION_MTP_DEPTH);
+            ensure!(shape.host_prefix_bytes == 0 && harness.cache.host_config().is_none());
+            let report = run_cache_exact(harness, prompts)?;
+            ensure!(report.all_passed);
+            for name in [
+                "exact_aligned_64",
+                "exact_unaligned_100_partial_page",
+                "exact_long_sparse_2113",
+                "markless_cold_len0",
+                "forced_gdp_commit_accept_0_keep_1",
+                "forced_gdp_commit_accept_1_keep_2",
+                "forced_gdp_commit_accept_2_keep_3",
+                "forced_gdp_commit_accept_3_keep_4",
+            ] {
+                let case = report.cases.iter().find(|c| c.name == name)
+                    .with_context(|| format!("missing i8 MTP case {name}"))?;
+                ensure!(
+                    case.draft_state_sha256_match == Some(true)
+                        && case.mtp_drafts_match == Some(true)
+                        && case.mtp_draft_logits_bitwise_match == Some(true),
+                    "{name}: incomplete i8 MTP comparison"
+                );
+            }
             Ok(())
         })
     }
@@ -2826,7 +2866,7 @@ mod tests {
             &fs::read(std::env::var("NEMOCHONK_BMS_TEACHER")?)?,
         )?;
         let dump = std::path::PathBuf::from(std::env::var("NEMOCHONK_BMS_DUMP")?);
-        with_nano_target(false, |harness, prompts| {
+        with_nano_runtime(NanoMode::Target { hosted: false }, |harness, prompts| {
             let ids: std::collections::BTreeSet<_> = prompts.iter().map(|p| &p.id).collect();
             ensure!(
                 ids.len() == 4 && prompts.len() == 4 && teacher.keys().eq(ids)
@@ -2841,11 +2881,16 @@ mod tests {
         })
     }
 
-    fn with_nano_target(
-        hosted: bool,
+    enum NanoMode {
+        Target { hosted: bool },
+        I8Draft,
+    }
+
+    fn with_nano_runtime(
+        mode: NanoMode,
         run: impl FnOnce(&mut Harness<'_, '_, '_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
-        with_nano_request(hosted, |request, prompts| {
+        with_nano_request(mode, |request, prompts| {
             startup::with_runtime(request, |runtime| {
                 let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
                 (runtime.check_usage)()?;
@@ -2857,11 +2902,11 @@ mod tests {
     #[test]
     #[ignore = "requires installed Nano snapshot, manifest and prompts, no CUDA"]
     fn nano_target_preflight() -> Result<()> {
-        with_nano_request(false, |_, _| Ok(()))
+        with_nano_request(NanoMode::Target { hosted: false }, |_, _| Ok(()))
     }
 
     fn with_nano_request(
-        hosted: bool,
+        mode: NanoMode,
         run: impl FnOnce(startup::Request<'_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
         use clap::Parser;
@@ -2891,11 +2936,23 @@ mod tests {
         let (mut resolved, mut prefix) = serve::checked(&args, &input, &cfg)?;
         ensure!(
             cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
-                && resolved.decode_rows == 64 && !resolved.decode_graphs && resolved.mtp == 0
+                && resolved.decode_rows == 64 && !resolved.decode_graphs
                 && !resolved.host_prefix_enabled && resolved.concurrency >= 2 && resolved.context >= 2200,
             "expected text-only Nano with two cache slots and a 2200-token window"
         );
-        // Only the ignored tests override public resolution for private integer targets.
+        // Only these ignored tests override public resolution for integer KV.
+        let hosted = match mode {
+            NanoMode::Target { hosted } => {
+                ensure!(resolved.mtp == 0, "target-only tests require MTP off");
+                hosted
+            }
+            NanoMode::I8Draft => {
+                ensure!(layout == GqaRowServingLayout::Fp8 && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
+                    "expected FP8 target with depth-three native MTP");
+                resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
+                false
+            }
+        };
         ensure!(!hosted || layout.bms_layout().is_some(), "host promotion requires BMS");
         if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
             ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
