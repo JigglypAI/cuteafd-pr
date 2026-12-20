@@ -456,6 +456,29 @@ def collect_buffer_layouts(buffers, *, fc2_dtype: str = "fp16") -> dict:
     return layouts
 
 
+def fitq2_routed_layout(codebook: str, bits, fitq_srow_bytes: int | None, *,
+                        row_addresses: bool = False, wire_input: bool = False,
+                        compact_weights: bool = False) -> str | None:
+    """Return the C6 FITQ 2.0 Option-C routed layout marker, or None when unmarked.
+
+    On SparkInfer C6 (``fitq2_routed.py`` present), every resident (non-row-addressed)
+    FITQ 2.0 routed export (all native ``FITQ_Q_BITS`` and ``FITQ_K4_PAIR`` pairs with
+    FP32 row scales, gated or ungated ``clamped_relu2``, A16 or WS A8, SM120 or SM121)
+    compiles through ``b12x/moe/_shared/kernels/w4a16/fitq2_routed.py`` with Option-C
+    input-major layout. Row-addressed/segments exports, MC-FITQ (``fitq_srow_bytes != 4``),
+    non-FITQ codebooks, and pre-C6 pins stay unmarked.
+    """
+    pair = tuple(bits)
+    source = getattr(_pinned_sparkinfer, "SOURCE", None)
+    if (codebook == "fitq" and (pair in FITQ_Q_BITS or pair == FITQ_K4_PAIR)
+            and type(fitq_srow_bytes) is int and fitq_srow_bytes == 4
+            and not row_addresses and not wire_input and not compact_weights
+            and source is not None
+            and (Path(source) / "b12x/moe/_shared/kernels/w4a16/fitq2_routed.py").is_file()):
+        return "option_c_input_major"
+    return None
+
+
 def mul1_decode_override(compute, *, sm120: bool, sm121: bool, compiler) -> dict:
     """The two persistent kernels have distinct, mutually exclusive overrides."""
     if not (sm120 or sm121):
@@ -918,9 +941,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if fitq_srow_bytes is not None:
         manifest["fitq_srow_bytes"] = fitq_srow_bytes
     # Pre-C6 exports used the same tier IDs with incompatible lane and activation order.
-    if (codebook == "fitq" and list(bits) == [2020, 2030] and fitq_srow_bytes == 4
-            and (_pinned_sparkinfer.SOURCE / "b12x/moe/_shared/kernels/w4a16/fitq2_routed.py").is_file()):
-        manifest["fitq2_routed_layout"] = "option_c_input_major"
+    if (routed_layout := fitq2_routed_layout(
+            codebook, bits, fitq_srow_bytes,
+            row_addresses=row_addresses, wire_input=wire_input, compact_weights=compact_weights)) is not None:
+        manifest["fitq2_routed_layout"] = routed_layout
     if activations == "a8":
         manifest["activations"] = "a8"
         if codebook == "mul1":
