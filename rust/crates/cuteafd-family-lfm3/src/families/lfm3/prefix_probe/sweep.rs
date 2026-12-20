@@ -2,18 +2,23 @@
 //! the oldest request consumes continuation token W-1 and the newest token 0.
 use super::*;
 
-fn segments(frontier: usize, width: usize) -> Vec<UnitSegment> {
-    (0..width)
-        .map(|row| {
-            let pos = frontier + (width - 1 - row);
-            UnitSegment {
-                sequence: row,
-                rows: row..row + 1,
-                tokens: pos..pos + 1,
-                prompt_end: false,
-                snapshot: false,
-                head: false,
-            }
+use super::super::backend::pack_rows;
+
+fn members<'a>(
+    lanes: &'a [Placement],
+    frontier: usize,
+    input: &'a [u32],
+) -> Result<Vec<(&'a Placement, &'a [u32])>> {
+    lanes
+        .iter()
+        .zip(input.iter().rev())
+        .enumerate()
+        .map(|(row, (lane, token))| {
+            ensure!(
+                lane.len == frontier + input.len() - 1 - row,
+                "decode frontier mismatch at row {row}"
+            );
+            Ok((lane, std::slice::from_ref(token)))
         })
         .collect()
 }
@@ -99,29 +104,17 @@ pub(super) fn check(
                 .map_err(anyhow::Error::from_boxed)?;
         }
         lanes.push(lane);
-        let units = segments(frontier, width);
-        let mut tables = Tables::new(
-            &units,
-            width,
+        let members = members(&lanes, frontier, &input[..width])?;
+        let (_, units, tables, tokens) = pack_rows(
+            cache,
             rank.work.context,
-            cache.ring,
-            cache.pages,
-            cache.slots,
-            |i| {
-                let lane = &lanes[i];
-                ensure!(
-                    lane.len == units[i].tokens.start,
-                    "decode frontier mismatch"
-                );
-                Ok(Address {
-                    pages: &lane.pages,
-                    slot: lane.slot,
-                })
-            },
+            rank.work.context,
+            &members,
+            Some(pool),
+            true,
+            width,
+            None,
         )?;
-        tables.decode = true;
-        tables.decode_stride(cache.pages, rank.work.context)?;
-        let tokens: Vec<_> = input[..width].iter().rev().copied().collect();
         let logits = engine.verify_and_head(
             &tables,
             &tokens,
@@ -152,21 +145,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_lane_advances_one_position_per_width() {
-        let mut positions = Vec::new();
+    #[ignore = "requires the sealed LFM3 vendor own-text set"]
+    fn vendor_decode_frontiers() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("LFM3_TEST_REFERENCE")?);
+        let set: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("windows.json"))?)?;
+        let window = set["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == "a00")
+            .unwrap();
+        let tokens: Vec<u32> = serde_json::from_value(window["tokens"].clone())?;
+        let mut lanes = Vec::new();
         for width in 1..=128 {
-            positions.push(1359);
-            let units = segments(1359, width);
-            assert_eq!(units.len(), width);
-            for (row, unit) in units.iter().enumerate() {
-                let pos = &mut positions[row];
-                assert_eq!(unit.sequence, row);
-                assert_eq!(unit.rows, row..row + 1);
-                assert_eq!(unit.tokens, *pos..*pos + 1);
-                *pos += 1;
+            lanes.push(Placement {
+                len: 1359,
+                ..Default::default()
+            });
+            let batch = members(&lanes, 1359, &tokens[1359..1359 + width])?;
+            assert_eq!(batch.len(), width);
+            for (lane, token) in batch {
+                assert_eq!(token, &tokens[lane.len..lane.len + 1]);
+            }
+            for lane in &mut lanes {
+                lane.len += 1;
             }
         }
-        assert_eq!(positions[0], 1487);
-        assert_eq!(positions[127], 1360);
+        assert_eq!(lanes[0].len, 1487);
+        assert_eq!(lanes[127].len, 1360);
+        assert!(members(&lanes, 1359, &tokens[1359..1487]).is_err());
+        Ok(())
     }
 }

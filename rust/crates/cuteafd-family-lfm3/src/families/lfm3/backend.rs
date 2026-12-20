@@ -129,7 +129,7 @@ fn plan_prefill_append(
 
 /// The actual LFM3 table builder used by legacy and candidate paths. The
 /// candidate calls it with a live pool witness, one eager unit, no graph cycle.
-fn pack_rows(
+pub(super) fn pack_rows(
     cap: &CacheLayout,
     context: usize,
     served_context: usize,
