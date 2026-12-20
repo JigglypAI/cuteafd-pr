@@ -954,7 +954,19 @@ def test_ling_release_scope_and_placement(ling_release, tmp_path):
         assert entry["ling_spark_contract"] == release.ling_spark_contract(ROOT)
 
 
-def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, monkeypatch):
+@pytest.fixture
+def ling_bank_symbols():
+    return {
+        "libcuteafd_exl3.so": {"cuteafd_exl3_" + op for op in (
+            "class_info_v1", "info", "create", "core", "sum", "destroy")},
+        "libv41_exl3_routes.so": {"cuteafd_exl3_routes_" + op for op in ("create", "launch", "destroy")},
+        "libcuteafd_fp8moe.so": {"cuteafd_fp8moe_" + op for op in (
+            "info", "scratch_bytes", "decode_recipe", "segment_info", "segment_scratch_bytes",
+            "create", "launch", "launch_segments", "launch_core", "launch_segments_core", "reply_layout", "destroy")},
+    }
+
+
+def test_ling_release_installed_coordinator(ling_release, ling3_env, ling_bank_symbols, tmp_path, monkeypatch):
     release, matrix = ling_release
     exporter, _, _ = ling3_env
     work_tp1 = exporter.programs(tp=1)
@@ -992,12 +1004,22 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
             return SimpleNamespace(stdout="")
         if command == ["nm", "-D", "--defined-only", kernels]:
             return SimpleNamespace(stdout="".join(f"0 T {name}\n" for name in api))
+        if command[:3] == ["nm", "-D", "--defined-only"]:
+            exports = ling_bank_symbols[Path(command[3]).name]
+            return SimpleNamespace(stdout="".join(f"0 T {name}\n" for name in exports))
         assert command == ["nm", "--defined-only", kernels]
         return SimpleNamespace(stdout="".join(f"0 t {name}\n" for name in symbols))
 
     monkeypatch.setattr(release, "subprocess", SimpleNamespace(run=nm))
     wanted = release.requirements(ROOT, matrix, "ling3")
     release.check_inventory(tmp_path, "coordinator", wanted)
+    for library, symbol in (("libcuteafd_exl3.so", "cuteafd_exl3_class_info_v1"),
+                            ("libv41_exl3_routes.so", "cuteafd_exl3_routes_launch"),
+                            ("libcuteafd_fp8moe.so", "cuteafd_fp8moe_segment_info")):
+        ling_bank_symbols[library].remove(symbol)
+        with pytest.raises(ValueError, match="missing Ling RTX symbols.*" + symbol):
+            release.check_inventory(tmp_path, "coordinator", wanted)
+        ling_bank_symbols[library].add(symbol)
     wanted_2x = release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
     release.check_inventory(tmp_path, "coordinator", wanted_2x)
     for name in ("ling3_kda_core_m4096", "ling32_kda_core_m4096_bf16"):
@@ -1041,7 +1063,7 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
         release.check_inventory(tmp_path, "coordinator", wanted)
 
 
-def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
+def test_ling_release_installed_spark(ling_release, ling_bank_symbols, tmp_path, monkeypatch):
     from test_ling3_routed_decode_worklist import REV, TREE, _script, sealed_banks
 
     release, matrix = ling_release
@@ -1057,13 +1079,9 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
     union = dict(schema=1, programs=[], capability=[12, 1], sparkinfer_revision=REV, ling3_spark=kit)
     manifest.write_text(json.dumps(union))
     assert spark.verify(manifest, worlds) == kit
-    exl3_symbols = {"cuteafd_exl3_" + name for name in (
-        "class_info_v1", "info", "create", "core", "sum", "destroy",
-        "routes_create", "routes_launch", "routes_destroy")}
-    fp8_symbols = {"cuteafd_fp8moe_" + name for name in (
-        "info", "scratch_bytes", "decode_recipe", "create", "launch", "destroy")}
-    monkeypatch.setattr(release, "library_symbols",
-                        lambda path: fp8_symbols if path.name == "libcuteafd_fp8moe.so" else exl3_symbols)
+    exl3_symbols = ling_bank_symbols["libcuteafd_exl3.so"]
+    fp8_symbols = ling_bank_symbols["libcuteafd_fp8moe.so"]
+    monkeypatch.setattr(release, "library_symbols", lambda path: ling_bank_symbols[path.name])
     release.check_inventory(tmp_path, "expert", wanted, set())
     for world in (2, 3, 4, 6):
         kit["banks"] = [entry for entry in entries if entry["key"]["world"] != world]
@@ -1082,10 +1100,11 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="missing Ling Spark symbols"):
         release.check_inventory(tmp_path, "expert", wanted, set())
     exl3_symbols.add("cuteafd_exl3_class_info_v1")
-    fp8_symbols.remove("cuteafd_fp8moe_launch")
-    with pytest.raises(ValueError, match="missing Ling Spark symbols"):
-        release.check_inventory(tmp_path, "expert", wanted, set())
-    fp8_symbols.add("cuteafd_fp8moe_launch")
+    for symbol in ("cuteafd_fp8moe_launch", "cuteafd_fp8moe_launch_segments_core"):
+        fp8_symbols.remove(symbol)
+        with pytest.raises(ValueError, match="missing Ling Spark symbols.*" + symbol):
+            release.check_inventory(tmp_path, "expert", wanted, set())
+        fp8_symbols.add(symbol)
     (root / entries[0]["directory"] / "libcuteafd_exl3.so").unlink()
     with pytest.raises(ValueError, match="missing or corrupt"):
         release.check_inventory(tmp_path, "expert", wanted, set())

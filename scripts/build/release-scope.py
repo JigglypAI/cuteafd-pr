@@ -673,6 +673,14 @@ def check_ling_spark(share, contract):
                 and receipt.get('fork_revision') == kit['fork_revision']
                 and receipt.get('source_tree_sha256') == kit['source_tree_sha256'],
                 f'wrong Ling Spark class receipt in {directory}')
+    check_ling_bank_symbols(root, kit, 'Spark')
+
+
+def check_ling_bank_symbols(root, kit, role):
+    # Both hosts load the same routed expert ABI, including FP8 segment and core
+    # entry points even when a particular bank only runs decode.
+    for bank in kit['banks']:
+        directory = root / bank['directory']
         if bank['key']['format'] == 'exl3-k45-mul1':
             required_libs = (
                 ('libcuteafd_exl3.so', 'cuteafd_exl3_', ('class_info_v1', 'info', 'create', 'core', 'sum', 'destroy')),
@@ -680,12 +688,14 @@ def check_ling_spark(share, contract):
             )
         else:
             required_libs = (
-                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', ('info', 'scratch_bytes', 'decode_recipe', 'create', 'launch', 'destroy')),
+                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', (
+                    'info', 'scratch_bytes', 'decode_recipe', 'segment_info', 'segment_scratch_bytes',
+                    'create', 'launch', 'launch_segments', 'launch_core', 'launch_segments_core',
+                    'reply_layout', 'destroy')),
             )
         for library, prefix, suffixes in required_libs:
-            symbols = library_symbols(directory / library)
-            require(all(prefix + suffix in symbols for suffix in suffixes),
-                    f'missing Ling Spark symbols in {directory / library}')
+            missing = {prefix + suffix for suffix in suffixes} - library_symbols(directory / library)
+            require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
 
 
 def check_inventory(root, role, wanted, symbols=None):
@@ -722,9 +732,10 @@ def check_inventory(root, role, wanted, symbols=None):
                 if entry['family'] == 'ling3':
                     if ling_symbols is None:
                         ling_symbols = ling_kernel_symbols(root)
+                        packager = runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))
+                        kit = packager['verify_rtx'](share / 'PROGRAMS.json')
+                        check_ling_bank_symbols(share / 'ling3', kit, 'RTX')
                     check_ling_coordinator(manifest, ling_symbols, dual=entry['dual'])
-                    runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))['verify_rtx'](
-                        share / 'PROGRAMS.json')
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')
