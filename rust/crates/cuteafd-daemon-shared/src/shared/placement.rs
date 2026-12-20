@@ -304,26 +304,9 @@ impl SparkAdmission {
         prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
         ranks: &[Fitq2SparkRankInput<'_>],
     ) -> Result<Self> {
-        use super::{
-            experts::exl3::{
-                execution::{
-                    Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan,
-                    Exl3RowPolicy,
-                },
-                fitq2,
-                worker::Exl3Worker,
-            },
-            memory::push_exl3::Fitq2RankPlan,
-        };
-        use cuteafd_core::OwnerBytes;
-        use cuteafd_loader_io::Exl3Codebook;
-        use cuteafd_loader_placement::{
-            V41Exl3Layer,
-            placement::rtx_onboard::routed_capacity_manifest,
-            plan::checkpoint::CoreView,
-            serving_capacity::Exl3WorkspaceLayout,
-        };
-        use std::collections::{BTreeMap, BTreeSet};
+        use super::{experts::exl3::fitq2, memory::push_exl3::Fitq2RankPlan};
+        use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::CoreView};
+        use std::collections::BTreeSet;
 
         let manifest = view
             .fitq2()
@@ -407,46 +390,6 @@ impl SparkAdmission {
 
         let expected_width = geometry.intermediate as usize / routed_tp;
         let expected_experts = geometry.experts as usize / ep_groups;
-        let input_format = Exl3Worker::input_format(Some(&model))?;
-        let fp8_wire = input_format == Exl3InputFormat::Fp8K32;
-        let epilogue = if geometry.partial_replies() {
-            Exl3Epilogue::PartialReplies
-        } else {
-            Exl3Epilogue::Sum
-        };
-        let expected_output_dtype = if geometry.fp32_combined_reply() {
-            "fp32"
-        } else {
-            "bf16"
-        };
-        let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let exl3_prefill = Exl3Prefill::from(prefill);
-        let hidden = u64::from(geometry.hidden);
-        let input_row = if fp8_wire {
-            hidden
-                .checked_mul(33)
-                .map(|v| v / 32)
-                .context("FITQ 2.0 Spark FP8 wire row overflow")?
-        } else {
-            hidden
-                .checked_mul(2)
-                .context("FITQ 2.0 Spark BF16 row overflow")?
-        };
-        let topk_route_row = u64::from(geometry.topk)
-            .checked_mul(8)
-            .context("FITQ 2.0 Spark route row overflow")?;
-
-        let mut required_capacities = BTreeSet::new();
-        for extent in model.executions.owners() {
-            for cap in row_policy.capacities(extent.capacity as usize)? {
-                required_capacities.insert(cap);
-            }
-        }
-        ensure!(
-            !required_capacities.is_empty(),
-            "FITQ 2.0 Spark admission resolved zero required capacities"
-        );
-
         // Track global expert sets per (layer_idx, ep_rank) to prove exact disjoint coverage across EP groups.
         let mut ep_expert_sets: Vec<Vec<Option<BTreeSet<usize>>>> =
             vec![vec![None; ep_groups]; working.spark_layers.len()];
@@ -512,78 +455,9 @@ impl SparkAdmission {
                 geometry.experts as usize,
                 input.device_budget,
             )?;
-            let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
+            let workspace = Self::fitq2_workspace(&model, geometry, routed_tp, ep_groups, rank,
+                input.package, prefill, rank_plan.tile_order, &rank_plan.residencies)?;
 
-            ensure!(
-                Exl3Worker::segments_directory(input.package, epilogue, exl3_prefill).is_none(),
-                "FITQ 2.0 Spark rank {rank} package contains an unsupported row-addressed segments program; \
-                 native Option-C FITQ 2.0 supports non-segment programs only"
-            );
-
-            let mut manifests = BTreeMap::<u32, serde_json::Value>::new();
-            let mut reduction_dirs = Vec::with_capacity(required_capacities.len());
-            for &cap in &required_capacities {
-                let meta = routed_capacity_manifest(
-                    input.package,
-                    Exl3Codebook::FitqF32,
-                    cap,
-                    prefill,
-                )?;
-                Exl3Execution::validate_fitq2_manifest(
-                    &meta,
-                    geometry,
-                    cap,
-                    routed_tp,
-                    ep_groups,
-                    rank_plan.tile_order,
-                    [12, 1],
-                )?;
-                ensure!(
-                    meta.get("output_dtype").and_then(serde_json::Value::as_str)
-                        == Some(expected_output_dtype),
-                    "FITQ 2.0 Spark rank {rank} m{cap} requires SM121 non-segment {expected_output_dtype}-output Option-C export (got output_dtype={:?})",
-                    meta.get("output_dtype")
-                );
-                let dir = exl3_prefill.directory(input.package, cap);
-                Exl3Execution::validate_planned_residencies(&dir, &residency_refs, geometry)?;
-                reduction_dirs.push(dir);
-                manifests.insert(cap, meta);
-            }
-            Exl3ReductionPlan::new(&reduction_dirs)?;
-
-            let workspace = model
-                .executions
-                .workspace_bytes(|extent| -> Result<OwnerBytes> {
-                    let caps = row_policy.capacities(extent.capacity as usize)?;
-                    let owner_manifests: Vec<serde_json::Value> = caps
-                        .iter()
-                        .map(|c| {
-                            manifests
-                                .get(c)
-                                .cloned()
-                                .with_context(|| format!("missing validated FITQ 2.0 m{c} manifest"))
-                        })
-                        .collect::<Result<_>>()?;
-                    let layout =
-                        Exl3WorkspaceLayout::from_manifests(&owner_manifests, fp8_wire, epilogue)?;
-                    let route_io = u64::from(extent.capacity)
-                        .checked_mul(topk_route_row)
-                        .context("FITQ 2.0 Spark route I/O overflow")?;
-                    let pinned_routes = u64::from(extent.staging_rows)
-                        .checked_mul(topk_route_row)
-                        .context("FITQ 2.0 Spark route staging overflow")?;
-                    let scratch = layout.bytes()?;
-                    let io = u64::from(extent.capacity)
-                        .checked_mul(input_row)
-                        .and_then(|v| v.checked_add(route_io))
-                        .context("FITQ 2.0 Spark singleton owner I/O overflow")?;
-                    Ok(OwnerBytes {
-                        scratch,
-                        io,
-                        pinned_staging: pinned_routes,
-                    })
-                })?
-                .context("FITQ 2.0 Spark execution workspace overflow")?;
 
             let io = working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)?;
             ensure!(
@@ -665,6 +539,161 @@ impl SparkAdmission {
             engram_is_local_mount: false,
             push_view: view.clone(),
         })
+    }
+
+    /// Quote execution owners independently of which layers fit. Only plan_fitq2
+    /// binds the selected rank residencies and admits a worker against its budget.
+    pub fn fitq2_tp_workspace(
+        model: &ModelAdmission, geometry: ExpertGeometry, world: usize, rank: usize,
+        package: &std::path::Path, prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world, "invalid FITQ Spark rank");
+        model.validate(geometry)?;
+        Self::fitq2_workspace(model,geometry,world,1,rank,package,prefill,order,&[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fitq2_workspace(
+        model: &ModelAdmission, geometry: ExpertGeometry, routed_tp: usize, ep_groups: usize,
+        rank: usize, package: &std::path::Path,
+        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        residencies: &[cuteafd_loader_placement::V41Exl3Residency],
+    ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+        use super::{
+            experts::exl3::{
+                execution::{
+                    Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan,
+                    Exl3RowPolicy,
+                },
+                worker::Exl3Worker,
+            },
+        };
+        use cuteafd_core::OwnerBytes;
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::{
+            placement::rtx_onboard::routed_capacity_manifest,
+            serving_capacity::Exl3WorkspaceLayout,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let input_format = Exl3Worker::input_format(Some(model))?;
+        let fp8_wire = input_format == Exl3InputFormat::Fp8K32;
+        let epilogue = if geometry.partial_replies() {
+            Exl3Epilogue::PartialReplies
+        } else {
+            Exl3Epilogue::Sum
+        };
+        let expected_output_dtype = if geometry.fp32_combined_reply() {
+            "fp32"
+        } else {
+            "bf16"
+        };
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        let exl3_prefill = Exl3Prefill::from(prefill);
+        let hidden = u64::from(geometry.hidden);
+        let input_row = if fp8_wire {
+            hidden
+                .checked_mul(33)
+                .map(|v| v / 32)
+                .context("FITQ 2.0 Spark FP8 wire row overflow")?
+        } else {
+            hidden
+                .checked_mul(2)
+                .context("FITQ 2.0 Spark BF16 row overflow")?
+        };
+        let topk_route_row = u64::from(geometry.topk)
+            .checked_mul(8)
+            .context("FITQ 2.0 Spark route row overflow")?;
+
+        let mut required_capacities = BTreeSet::new();
+        for extent in model.executions.owners() {
+            for cap in row_policy.capacities(extent.capacity as usize)? {
+                required_capacities.insert(cap);
+            }
+        }
+        ensure!(
+            !required_capacities.is_empty(),
+            "FITQ 2.0 Spark admission resolved zero required capacities"
+        );
+
+        let residency_refs: Vec<&_> = residencies.iter().collect();
+
+        ensure!(
+            Exl3Worker::segments_directory(package, epilogue, exl3_prefill).is_none(),
+            "FITQ 2.0 Spark rank {rank} package contains an unsupported row-addressed segments program; \
+             native Option-C FITQ 2.0 supports non-segment programs only"
+        );
+
+        let mut manifests = BTreeMap::<u32, serde_json::Value>::new();
+        let mut reduction_dirs = Vec::with_capacity(required_capacities.len());
+        for &cap in &required_capacities {
+            let meta = routed_capacity_manifest(
+                package,
+                Exl3Codebook::FitqF32,
+                cap,
+                prefill,
+            )?;
+            Exl3Execution::validate_fitq2_manifest(
+                &meta,
+                geometry,
+                cap,
+                routed_tp,
+                ep_groups,
+                tile_order,
+                [12, 1],
+            )?;
+            ensure!(
+                meta.get("output_dtype").and_then(serde_json::Value::as_str)
+                    == Some(expected_output_dtype),
+                "FITQ 2.0 Spark rank {rank} m{cap} requires SM121 non-segment {expected_output_dtype}-output Option-C export (got output_dtype={:?})",
+                meta.get("output_dtype")
+            );
+            let dir = exl3_prefill.directory(package, cap);
+            if !residency_refs.is_empty() {
+                Exl3Execution::validate_planned_residencies(&dir, &residency_refs, geometry)?;
+            }
+            reduction_dirs.push(dir);
+            manifests.insert(cap, meta);
+        }
+        Exl3ReductionPlan::new(&reduction_dirs)?;
+
+        let workspace = model
+            .executions
+            .workspace_bytes(|extent| -> Result<OwnerBytes> {
+                let caps = row_policy.capacities(extent.capacity as usize)?;
+                let owner_manifests: Vec<serde_json::Value> = caps
+                    .iter()
+                    .map(|c| {
+                        manifests
+                            .get(c)
+                            .cloned()
+                            .with_context(|| format!("missing validated FITQ 2.0 m{c} manifest"))
+                    })
+                    .collect::<Result<_>>()?;
+                let layout =
+                    Exl3WorkspaceLayout::from_manifests(&owner_manifests, fp8_wire, epilogue)?;
+                let route_io = u64::from(extent.capacity)
+                    .checked_mul(topk_route_row)
+                    .context("FITQ 2.0 Spark route I/O overflow")?;
+                let pinned_routes = u64::from(extent.staging_rows)
+                    .checked_mul(topk_route_row)
+                    .context("FITQ 2.0 Spark route staging overflow")?;
+                let scratch = layout.bytes()?;
+                let io = u64::from(extent.capacity)
+                    .checked_mul(input_row)
+                    .and_then(|v| v.checked_add(route_io))
+                    .context("FITQ 2.0 Spark singleton owner I/O overflow")?;
+                Ok(OwnerBytes {
+                    scratch,
+                    io,
+                    pinned_staging: pinned_routes,
+                })
+            })?
+            .context("FITQ 2.0 Spark execution workspace overflow")?;
+
+        Ok(workspace)
     }
 
     pub fn execution_owners(&self) -> Option<&[cuteafd_core::expert_geometry::SparkWorkspaceBytes]> {

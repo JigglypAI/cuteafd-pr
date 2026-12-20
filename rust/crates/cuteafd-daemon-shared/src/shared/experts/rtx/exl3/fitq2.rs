@@ -245,12 +245,11 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixture {
     use super::*;
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
-
-    fn write_rtx_package(
+    pub fn write_rtx_package(
         root: &Path,
         geometry: ExpertGeometry,
         tp: usize,
@@ -360,6 +359,14 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
+
+    use super::fixture::write_rtx_package;
 
     #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {

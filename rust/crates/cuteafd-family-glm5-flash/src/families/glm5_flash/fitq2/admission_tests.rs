@@ -357,3 +357,113 @@ fn glmf_fitq2_split_validates_ownership_before_package_io() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        placement::{Onboard, ResidentWeights, planner as p},
+    };
+    let dir = tempfile::tempdir()?;
+    checkpoint(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let spark = tempfile::tempdir()?;
+    let rtx = tempfile::tempdir()?;
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let tiers = cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    let order = ExpertTileOrder::InputMajor;
+    crate::shared::placement::fitq2_fixture::write_spark_fitq2_package(
+        spark.path(),
+        geometry,
+        2,
+        1,
+        tiers,
+        order,
+        &[1, 80, 128, 256],
+        "bf16",
+        None,
+        None,
+    )?;
+    crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_package(
+        rtx.path(),
+        geometry,
+        2,
+        tiers,
+        order,
+        [12, 0],
+        "fp32",
+        false,
+    )?;
+    let run = |waves, limit, cap| {
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 2;
+        input.onboard = Onboard::Auto;
+        input.prefill_rows = 256;
+        input.prefill_lanes = waves;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        input.drafter_weights.0 = 0;
+        input.drafter_bytes = 0;
+        input.resident_weight_limit = limit;
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+            .with_spark_capacities(vec![96 << 30, cap]);
+        admit_auto(
+            &view,
+            input,
+            188,
+            &[1, 0],
+            rtx.path(),
+            &[spark.path(); 2],
+            Policy::Exact,
+            process,
+        )
+    };
+    // Two waves need at least one real Spark layer. The solver can place
+    // layer 43 locally even when the full Spark inventory exceeds capacity.
+    let (mixed, _, workers) = run(2, None, 96 << 30)?;
+    assert_eq!(mixed.working.rtx_layers, [43]);
+    assert_eq!(workers.unwrap().admitted().0, [44]);
+    let cap = mixed
+        .solved
+        .phases
+        .iter()
+        .filter(|row| row.budget == "spark1")
+        .map(|row| row.owned + row.opaque)
+        .max()
+        .unwrap();
+    let (tight, _, _) = run(2, None, cap)?;
+    assert_eq!(tight.working, mixed.working);
+    assert!(run(2, None, cap - 1).is_err());
+
+    // A coordinator weight limit can leave both routed layers on Sparks.
+    let limit = Some(ResidentWeights(512 << 20));
+    let (remote, _, workers) = run(2, limit, 96 << 30)?;
+    assert!(remote.working.rtx_layers.is_empty());
+    assert!(remote.fitq2_workspace.is_none());
+    assert_eq!(workers.unwrap().admitted().0, [43, 44]);
+    assert!(
+        !remote
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .any(|a| a.group == "FITQ RTX workspace")
+    );
+    assert!(run(2, limit, cap).is_err());
+
+    // A single wave also admits all-local, with no idle Spark charges.
+    let (local, _, workers) = run(1, None, cap - 1)?;
+    assert_eq!(local.working.rtx_layers, [43, 44]);
+    assert!(workers.is_none());
+    assert!(
+        !local
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .any(|a| matches!(a.location.device, p::Device::Spark(_))
+                || a.group == "Spark endpoint rings")
+    );
+    Ok(())
+}

@@ -98,19 +98,86 @@ pub fn admit_split<'a>(
     Vec<DenseRank<'a>>,
     crate::shared::placement::SparkAdmission,
 )> {
-    use crate::shared::placement::{Fitq2SparkRankInput, SparkAdmission};
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
-        admit_pinned, pinned_prefix,
-    };
-    use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
-    use cuteafd_transport::worker_selection::ModelAdmission;
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::pinned_prefix;
     validate_geometry(&input)?;
     let count = pinned_prefix(&input)?;
+    let (target, plans, worker) = solve_split(
+        view,
+        input,
+        sms,
+        devices,
+        rtx_package,
+        spark_packages,
+        policy,
+        process,
+        count > 0,
+    )?;
+    Ok((
+        target,
+        plans,
+        worker.context("missing pinned Spark admission")?,
+    ))
+}
+
+/// Choose the local prefix and Spark TP suffix with the common pool-first
+/// solver. A fully local winner has no worker admission or endpoint owners.
+pub fn admit_auto<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[i32],
+    rtx_package: &std::path::Path,
+    spark_packages: &[&std::path::Path],
+    policy: Policy,
+    process: ProcessOwners,
+) -> Result<(
+    AdmittedGlmf,
+    Vec<DenseRank<'a>>,
+    Option<crate::shared::placement::SparkAdmission>,
+)> {
+    validate_geometry(&input)?;
+    ensure!(
+        input.onboard == cuteafd_loader_placement::placement::Onboard::Auto
+            && input.spark_ranks > 0,
+        "automatic FITQ split requires Auto and Spark ranks"
+    );
+    solve_split(
+        view,
+        input,
+        sms,
+        devices,
+        Some(rtx_package),
+        spark_packages,
+        policy,
+        process,
+        true,
+    )
+}
+
+fn solve_split<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[i32],
+    rtx_package: Option<&std::path::Path>,
+    spark_packages: &[&std::path::Path],
+    policy: Policy,
+    process: ProcessOwners,
+    needs_rtx: bool,
+) -> Result<(
+    AdmittedGlmf,
+    Vec<DenseRank<'a>>,
+    Option<crate::shared::placement::SparkAdmission>,
+)> {
+    use crate::shared::placement::{Fitq2SparkRankInput, SparkAdmission};
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
+    use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
+    use cuteafd_transport::worker_selection::ModelAdmission;
     ensure!(
         spark_packages.len() == input.spark_ranks,
         "missing per-rank FITQ Spark package"
     );
-    let requests = if count == 0 {
+    let requests = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
@@ -128,7 +195,10 @@ pub fn admit_split<'a>(
         input.prefill_rows,
         input.prefill_lanes,
     )?;
-    admit_pinned(
+    let model = |link: cuteafd_loader_placement::placement::SparkEndpointOwners| {
+        ModelAdmission::new(vec![link.endpoint], link.rings, executions.clone())
+    };
+    admit_workers(
         view,
         input,
         sms,
@@ -138,8 +208,26 @@ pub fn admit_split<'a>(
             policy,
         },
         process,
+        |link| {
+            let model = model(link)?;
+            spark_packages
+                .iter()
+                .enumerate()
+                .map(|(rank, package)| {
+                    SparkAdmission::fitq2_tp_workspace(
+                        &model,
+                        geometry,
+                        link.ranks,
+                        rank,
+                        package,
+                        policy,
+                        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                    )
+                })
+                .collect()
+        },
         |working, link, ranks, caps| {
-            let model = ModelAdmission::new(vec![link.endpoint], link.rings, executions)?;
+            let model = model(link)?;
             let inputs = ranks
                 .iter()
                 .enumerate()

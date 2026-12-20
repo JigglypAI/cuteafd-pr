@@ -12,8 +12,8 @@ use cuteafd_loader_placement::{
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
-pub use spark::{admit_pinned, pinned_prefix};
-use std::rc::Rc;
+pub use spark::{admit_workers, pinned_prefix};
+use std::{collections::BTreeMap, rc::Rc};
 
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
 pub struct Rtx<'a> {
@@ -23,11 +23,16 @@ pub struct Rtx<'a> {
     pub requests: [usize; 2],
 }
 
-struct Routed {
-    spark: Vec<spark::Rank>,
+#[derive(Default)]
+struct Prefix {
     layouts: Vec<WeightArenaLayout>,
-    requests: [u64; 2],
     staging: u64,
+}
+
+struct Routed {
+    spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
+    prefixes: BTreeMap<usize, Prefix>,
+    requests: [u64; 2],
 }
 
 impl Routed {
@@ -43,8 +48,7 @@ impl Routed {
             input.expert_workspace == 0 && input.tp2_workspace == [0; 2],
             "legacy expert workspace conflicts with FITQ package requests"
         );
-        let mut layouts = Vec::new();
-        let mut staging = 0;
+
         input.experts = input
             .cfg
             .dense
@@ -59,21 +63,24 @@ impl Routed {
             })
             .collect();
         let count = match (input.spark_ranks, input.onboard) {
-            (0, Onboard::Auto) => input.experts.len(),
+            (_, Onboard::Auto) => input.experts.len(),
             (0, Onboard::Layers(n)) if n == input.experts.len() => n,
             (_, Onboard::Layers(n)) if input.spark_ranks > 0 && n < input.experts.len() => n,
             _ => anyhow::bail!("invalid FITQ expert split"),
         };
+        let automatic = input.spark_ranks > 0 && input.onboard == Onboard::Auto;
+        let first = if automatic { 0 } else { count };
+        let mut prefixes: BTreeMap<_, _> =
+            (first..=count).map(|n| (n, Prefix::default())).collect();
         if count == 0 {
             ensure!(
                 rtx.requests == [0; 2],
                 "unexpected RTX workspace without local layers"
             );
             return Ok(Self {
-                spark: vec![],
-                layouts,
+                spark: Rc::default(),
+                prefixes,
                 requests: [0; 2],
-                staging,
             });
         }
         ensure!(
@@ -96,7 +103,8 @@ impl Routed {
             let layers = &layers[..count];
             let layout = rank_arena_layout(device, "fitq2", layers)?;
             let mut end = 0;
-            for (layer, cost) in layers.iter().zip(&mut input.experts) {
+            let mut staging = 0;
+            for (index, (layer, cost)) in layers.iter().zip(&mut input.experts).enumerate() {
                 verify_fitq2_ep_expert_block(layer, 0, 1, input.cfg.experts)?;
                 ensure!(
                     !layer.spark
@@ -124,15 +132,28 @@ impl Routed {
                 };
                 part.resident = (next - end) as u64;
                 end = next;
+                let n = index + 1;
+                if let Some(prefix) = prefixes.get_mut(&n) {
+                    prefix.staging = prefix.staging.max(staging);
+                    if n < count {
+                        // The prefix has the same offsets and no trailing alignment.
+                        let selected = rank_arena_layout(device, "fitq2", &layers[..n])?;
+                        ensure!(selected.bytes() == end, "FITQ prefix arena extent mismatch");
+                        prefix.layouts.push(selected);
+                    }
+                }
             }
             ensure!(layout.bytes() == end, "incomplete FITQ expert arena");
-            layouts.push(layout);
+            prefixes
+                .get_mut(&count)
+                .context("missing FITQ prefix")?
+                .layouts
+                .push(layout);
         }
         Ok(Self {
-            spark: vec![],
-            layouts,
+            spark: Rc::default(),
+            prefixes,
             requests: rtx.requests.map(|bytes| bytes as u64),
-            staging,
         })
     }
 }
@@ -181,17 +202,28 @@ impl<'a> Profile<'a> {
         &self,
         contract: &mut p::Contract,
         rank: usize,
+        count: usize,
         activation: &p::Activation,
     ) -> Result<u64, p::Refusal> {
-        if rank == 0 {
-            for worker in &self.routed.spark {
+        if rank == 0 && !self.routed.spark.is_empty() {
+            let workers = self
+                .routed
+                .spark
+                .get(&count)
+                .ok_or_else(|| invalid("missing FITQ Spark candidate"))?;
+            for worker in workers {
                 worker.add(contract, activation);
             }
         }
-        if self.routed.layouts.is_empty() {
+        if count == 0 {
             return Ok(0);
         }
-        let layout = &self.routed.layouts[rank];
+        let layout = self
+            .routed
+            .prefixes
+            .get(&count)
+            .and_then(|p| p.layouts.get(rank))
+            .ok_or_else(|| invalid("missing FITQ RTX candidate"))?;
         add_arena(
             contract,
             layout,
@@ -250,16 +282,23 @@ impl<'a> Profile<'a> {
     pub(super) fn staging<'b>(
         &self,
         home: usize,
+        count: usize,
         maximum: u64,
         activation: &'b p::Activation,
-    ) -> impl Iterator<Item = p::Component> + 'b {
+    ) -> Result<impl Iterator<Item = p::Component> + 'b, p::Refusal> {
         let plans = &self.homes[home];
         let bytes = plans
             .iter()
             .map(DenseRank::peak_transient_bytes)
             .max()
             .unwrap()
-            .max(self.routed.staging);
+            .max(
+                self.routed
+                    .prefixes
+                    .get(&count)
+                    .ok_or_else(|| invalid("missing FITQ staging candidate"))?
+                    .staging,
+            );
         let pinned = plans
             .iter()
             .flat_map(|plan| plan.absorptions())
@@ -269,7 +308,7 @@ impl<'a> Profile<'a> {
         // The shared host budget counts both pieces. Only the pinned extent
         // creates portable mappings on every GPU. The pageable portion is
         // the excess of the serial peak, never a second full scratch request.
-        [
+        Ok([
             ("glmf.fitq2.dense.mla", p::Location::PINNED, pinned),
             ("glmf.fitq2.target.load", p::Location::HOST, bytes - pinned),
         ]
@@ -291,7 +330,7 @@ impl<'a> Profile<'a> {
                 p::Component::allocation(owner, p::ByteCurve::fixed(size, maximum), false, maximum);
             component.activation = activation.clone();
             component
-        })
+        }))
     }
 }
 
@@ -304,7 +343,7 @@ pub fn admit_rtx<'a>(
     rtx: Rtx<'_>,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    admit_target(view, input, sms, rtx, process, vec![])
+    admit_target(view, input, sms, rtx, process, Rc::default())
 }
 
 fn admit_target<'a>(
@@ -313,7 +352,7 @@ fn admit_target<'a>(
     sms: usize,
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
-    spark: Vec<spark::Rank>,
+    spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let ranks = input.gpus.len();
     let mut cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -354,7 +393,7 @@ fn admit_target<'a>(
     };
     // Preserve typed geometry errors before checking the worker inventory.
     ensure!(
-        spark.len() == input.spark_ranks && process.spark_candidates.is_empty(),
+        (spark.is_empty() == (input.spark_ranks == 0)) && process.spark_candidates.is_empty(),
         "conflicting Spark inventory"
     );
     let mut routed = Routed::new(view, &mut input, rtx)?;

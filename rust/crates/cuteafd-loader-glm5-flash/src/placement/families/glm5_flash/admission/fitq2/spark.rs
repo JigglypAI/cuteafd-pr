@@ -1,17 +1,19 @@
-//! One explicitly selected RTX prefix and its Spark TP suffix.
+//! Exact Spark TP suffixes for the shared onboarding solver.
 use super::*;
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
 use cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging;
 
 pub(super) struct Rank {
-    assignment: SparkAssignment,
+    rank: usize,
+    resident: u64,
+    io: SparkIoBytes,
     workspace: SparkWorkspaceBytes,
     staging: u64,
 }
 
 impl Rank {
     pub(super) fn add(&self, contract: &mut p::Contract, activation: &p::Activation) {
-        let rank = self.assignment.rank;
+        let rank = self.rank;
         let location = p::Location {
             device: p::Device::Spark(rank as u8),
             domain: p::Domain::Managed,
@@ -23,8 +25,8 @@ impl Rank {
             first: p::Phase::Load,
             last: p::Phase::Load,
         };
-        let io = self.assignment.io;
-        let bytes = self.assignment.resident_bytes;
+        let io = self.io;
+        let bytes = self.resident;
         let backing = format!("glmf.fitq2.spark.{rank}.arena");
         let curve = p::ByteCurve::fixed(bytes, maximum);
         let weight = p::ResidentWeight {
@@ -171,30 +173,39 @@ pub fn pinned_prefix(input: &GlmfInputs<'_>) -> Result<usize> {
     Ok(count)
 }
 
-/// Bind a pinned split to the worker package planner before solving the combined
-/// physical contract. The caller keeps the same worker selection for startup.
-pub fn admit_pinned<'a, T>(
+/// Prepare every candidate from one set of staged layers per worker, then bind
+/// only the solver's selected suffix against actual package and device budgets.
+pub fn admit_workers<'a, T>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
-    validate: impl FnOnce(
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+    bind: impl FnOnce(
         &GlmfWorkingSet,
         SparkEndpointOwners,
         &[Vec<RoutedLayerStaging>],
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
-) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, T)> {
-    let count = pinned_prefix(&input)?;
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
+    let first = match input.onboard {
+        Onboard::Auto => 0,
+        Onboard::Layers(_) => pinned_prefix(&input)?,
+    };
     let world = input.spark_ranks;
     ensure!(
-        process.spark_rank_caps.len() >= world
+        (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world)
+            && process.spark_rank_caps.len() >= world
             && process.links.is_empty()
             && process.spark_candidates.is_empty(),
         "invalid FITQ Spark owners"
     );
-    let working = GlmfWorkingSet::candidate(&input, count)?;
+    let working = GlmfWorkingSet::candidate(&input, first)?;
+    ensure!(
+        !working.spark_layers.is_empty(),
+        "missing FITQ Spark suffix"
+    );
     process.spark_link(&input, false)?;
     let endpoints = process
         .links
@@ -202,9 +213,20 @@ pub fn admit_pinned<'a, T>(
         .context("missing FITQ Spark link")?
         .geometry()
         .endpoints;
+    let owners = quote(endpoints)?;
+    ensure!(
+        owners.len() == world,
+        "incomplete FITQ Spark workspace inventory"
+    );
+    let caps = process.spark_rank_caps[..world].to_vec();
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.routed())?;
+    let n = working.spark_layers.len();
+    let mut candidates = BTreeMap::new();
+    if input.onboard == Onboard::Auto {
+        candidates.insert(n, Vec::new()); // No worker owners if every layer lands on RTX.
+    }
     let mut ranks = Vec::new();
-    for rank in 0..world {
+    for (rank, &workspace) in owners.iter().enumerate() {
         let mut routed = plan_routed_staging(
             view,
             world,
@@ -215,9 +237,47 @@ pub fn admit_pinned<'a, T>(
         )?;
         let layers = routed_layers(input.cfg, &routed, &inventory)?
             .context("missing FITQ Spark inventory")?;
+        let layers = layers.get(first..).context("invalid FITQ Spark suffix")?;
+        ensure!(layers.len() == n, "invalid FITQ Spark layer inventory");
+        let io = working.rank_endpoints_io(
+            rank,
+            endpoints.geometry,
+            &[endpoints.endpoint],
+            endpoints.rings,
+        )?;
+        io.validate_workspace(workspace)?;
+        let layout = rank_arena_layout(0, "spark-fitq2", layers)?;
+        let mut staging = 0;
+        for (at, layer) in layers.iter().enumerate().rev() {
+            staging = staging.max(layer.transient_expert_staging_bytes);
+            if input.onboard != Onboard::Auto && at != 0 {
+                continue;
+            }
+            // Every layer starts on the same 256-byte boundary, so removing a
+            // prefix shifts all remaining views by the first retained offset.
+            let (name, _) = layer
+                .arena_regions
+                .first()
+                .context("empty FITQ Spark layer")?;
+            let offset = layout
+                .view(&format!("{}.{name}", layer.layer_prefix))
+                .context("missing FITQ Spark arena view")?
+                .offset();
+            let resident = u64::try_from(
+                layout
+                    .bytes()
+                    .checked_sub(offset)
+                    .context("invalid FITQ Spark offset")?,
+            )?;
+            candidates.entry(first + at).or_default().push(Rank {
+                rank,
+                resident,
+                io,
+                workspace,
+                staging,
+            });
+        }
         let names = layers
-            .get(count..)
-            .context("invalid FITQ Spark suffix")?
             .iter()
             .map(|l| l.layer_prefix.clone())
             .collect::<Vec<_>>();
@@ -232,50 +292,37 @@ pub fn admit_pinned<'a, T>(
                 .collect::<Result<Vec<_>>>()?,
         );
     }
-    let (selection, assignments, owners) = validate(
-        &working,
-        endpoints,
-        &ranks,
-        &process.spark_rank_caps[..world],
-    )?;
+    let candidates = Rc::new(candidates);
+    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone())?;
+    let count = admitted.working.rtx_layers.len();
+    let expected = candidates
+        .get(&count)
+        .context("missing solved FITQ Spark split")?;
+    if admitted.working.spark_layers.is_empty() {
+        ensure!(expected.is_empty(), "unexpected idle Spark owners");
+        return Ok((admitted, plans, None));
+    }
+    let start = count.checked_sub(first).context("invalid FITQ prefix")?;
     ensure!(
-        assignments.len() == world && owners.len() == world,
-        "incomplete FITQ Spark owners"
+        working.spark_layers.get(start..) == Some(admitted.working.spark_layers.as_slice()),
+        "invalid solved FITQ Spark suffix"
     );
-    let mut spark = Vec::new();
-    for (rank, (assignment, workspace)) in assignments.into_iter().zip(owners).enumerate() {
-        let plans = ranks[rank].iter().collect::<Vec<_>>();
-        let layout = rank_arena_layout(0, "spark-fitq2", &plans)?;
-        let io = working.rank_endpoints_io(
-            rank,
-            endpoints.geometry,
-            &[endpoints.endpoint],
-            endpoints.rings,
-        )?;
+    for layers in &mut ranks {
+        layers.drain(..start);
+    }
+    let (selection, assignments, actual) = bind(&admitted.working, endpoints, &ranks, &caps)?;
+    ensure!(
+        expected.len() == world && assignments.len() == world && actual == owners,
+        "FITQ Spark workspace changed after placement"
+    );
+    for (rank, assignment) in expected.iter().zip(assignments) {
         ensure!(
-            assignment.rank as usize == rank
-                && assignment.resident_bytes == layout.bytes() as u64
-                && assignment.io == io
-                && assignment.slices.len() == working.spark_layers.len(),
+            assignment.rank as usize == rank.rank
+                && assignment.resident_bytes == rank.resident
+                && assignment.io == rank.io
+                && assignment.slices.len() == admitted.working.spark_layers.len(),
             "FITQ Spark assignment mismatch"
         );
-        io.validate_workspace(workspace)?;
-        let staging = plans
-            .iter()
-            .map(|layer| layer.transient_expert_staging_bytes)
-            .max()
-            .context("empty FITQ Spark plan set")?;
-        spark.push(Rank {
-            assignment,
-            workspace,
-            staging,
-        });
     }
-    drop(ranks);
-    let (admitted, plans) = admit_target(view, input, sms, rtx, process, spark)?;
-    ensure!(
-        working == admitted.working,
-        "solver changed pinned FITQ Spark assignment"
-    );
-    Ok((admitted, plans, selection))
+    Ok((admitted, plans, Some(selection)))
 }

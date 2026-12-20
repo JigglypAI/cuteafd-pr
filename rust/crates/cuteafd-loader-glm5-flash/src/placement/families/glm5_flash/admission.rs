@@ -895,7 +895,13 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     for (home, layouts) in target_arenas.iter().enumerate() {
         let activation = p::Activation::choice(embedding_variable, home);
         if let Some(profile) = fitq {
-            contract.components.extend(profile.staging(home, maximum, &activation));
+            for (option, &count) in counts.iter().enumerate() {
+                let selected = p::Activation { clauses: vec![vec![
+                    p::Choice { variable: embedding_variable, option: home },
+                    p::Choice { variable: onboard_variable, option },
+                ]] };
+                contract.components.extend(profile.staging(home, count, maximum, &selected)?);
+            }
         }
         for (rank, layout) in layouts.iter().enumerate() {
             add_arena(&mut contract, layout, rank, p::Lifetime::RESIDENT, &activation, cuteafd_core::memory_layout::MemoryKind::Weights)?;
@@ -1086,7 +1092,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         let mut peak = vec![0; gpus];
         for gpu in 0..gpus {
             if let Some(profile) = fitq {
-                peak[gpu] = profile.add_experts(&mut contract, gpu, &activation)?;
+                peak[gpu] = profile.add_experts(&mut contract, gpu, count, &activation)?;
                 continue;
             }
             let mut resident = if count == 0 { 0 } else if gpus == 2 { i.tp2_workspace[gpu] } else { i.expert_workspace };
