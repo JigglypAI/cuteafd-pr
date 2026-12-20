@@ -541,7 +541,7 @@ mod tests {
         use serde_json::Value;
         let manifest: Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/inkling2_bms_records.json"))?;
         // Actual pinned coordinator exporter and native table receipt (SparkInfer eb9e8c7d; zero Inkling2 BMS/integer source changes since 52f7efb5).
-        let revision = "6eae0d65328aefd425436071191277b2f0a980c7";
+        let revision = "0640d2f7329359107a1c2ad25ffe37c0d3f2cad3";
         let entries = manifest["programs"].as_array().unwrap();
         let specs: BTreeMap<String,ProgramSpec> = entries.iter().map(|entry| {
             let name = entry["name"].as_str().unwrap().to_owned();
