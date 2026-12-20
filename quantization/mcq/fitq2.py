@@ -37,7 +37,7 @@ import struct
 import numpy as np
 
 from . import file_layout, fitq_reference as reference
-from .journal import atomic_json, canonical, fsync_directory
+from .journal import FINISH, atomic_json, canonical, fsync_directory
 
 CODEBOOK = "fitq2"
 SNAPSHOT = "2.0-dev"           # what the spec asks a writer to put in meta.snapshot; nothing reads it back
@@ -219,13 +219,18 @@ class Plan:
                                           role=item.role, unit=item.unit, stack=item.stack))
         if not self.records:
             raise ValueError("a package needs tensors")
-        # Shards: whole layers per file, one stack per file, then one global numbering in stack order.
+        # Shards (TJ's file layout rule, ``file_layout``): whole units per file, one stack per file, then one global
+        # numbering in stack order. Core is everything that is neither a routed expert nor a table, so a unit's exact
+        # tensors (norms, router, a drafter's projections, the embedding) share its core file with its core matrices;
+        # routed experts (``experts``, a drafter's ``mtp``) and each table keep files of their own.
+        self.place = {name: "core" if r["kind"] == "exact" and r["stack"] in ("native", "mtp") else r["stack"]
+                      for name, r in self.records.items()}
         stacks, keys = {}, {}
         for name in self.order:
             r = self.records[name]
-            stacks.setdefault(r["stack"], {})[name] = sum(p[3] for p in self._parts(name))
+            stacks.setdefault(self.place[name], {})[name] = sum(p[3] for p in self._parts(name))
             keys[name] = (("table", name) if r["stack"] == "tables" else
-                          ("layer", ("", r["layer"])) if r["layer"] >= 0 else ("outer", name))
+                          ("layer", ("", r["layer"])) if r["layer"] >= 0 else ("outer", r["unit"]))
         planned = [(stack, names) for stack in STACKS if stack in stacks
                    for names in file_layout.pack_stack(stacks[stack], min_bytes=min_bytes, max_bytes=max_bytes,
                                                        unit_of=keys.__getitem__)]
@@ -239,6 +244,12 @@ class Plan:
                 self.shard_of[name] = filename
         # Files whose header waits for a mix's codes: reserved at the start, filled once every unit is sealed.
         self.mixed_files = frozenset(self.shard_of[n] for n in self.order if self.records[n].get("open"))
+        # A unit's exact tensors and its encoded matrices arrive in no fixed order between them (leases against
+        # encodes), so where both share a file the exact ones wait in the unit's tail and are written at its seal.
+        encoded = {(self.shard_of[n], self.records[n]["unit"]) for n in self.order
+                   if self.records[n]["kind"] in ("packed", "plain8")}
+        self.deferred = frozenset(n for n in self.order if self.records[n]["kind"] == "exact"
+                                  and (self.shard_of[n], self.records[n]["unit"]) in encoded)
         self._layout()
         self.rooms = {filename: self._room(filename) for filename in self.files}
         self._place()
@@ -274,7 +285,7 @@ class Plan:
                 r = self.records[name]
                 for f, st, dtype, nbytes, shape in self._parts(name):
                     part = Slot(st, dtype, tuple(shape), nbytes, 0, r["unit"], name, f)
-                    small = r["kind"] == "signs" or f == "out_signs" or nbytes < ALIGN
+                    small = r["kind"] == "signs" or f == "out_signs" or nbytes < ALIGN or name in self.deferred
                     (tail if small else body).setdefault(r["unit"], []).append(replace(part, tail=small))
             slots, cursor, pads = [], 0, 0
             for unit in [u for u in self.units if u in body or u in tail]:
@@ -899,6 +910,8 @@ class Writer:
         config_bytes = (adapter.source.snapshot / "config.json").read_bytes()
         shards = []
         for filename in plan.files:
+            # Each shard's hash is progress: the run's stall watchdog holds the finish to it, not to the last seal.
+            journal.progress(phase=FINISH, unit=self.directory, step=f"sha256 {filename}")
             row = dict(file=filename, bytes=plan.sizes[filename], data_offset=plan.data_offsets[filename],
                        sha256=_file_sha256(self.output / filename), group=plan.group[filename])
             shards.append(row)

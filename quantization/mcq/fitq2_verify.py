@@ -39,6 +39,7 @@ KIND_KEYS = {"packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in"
              "plain8": {"rot_in", "rot_out", "sign_in"}, "exact": {"dtype"}, "signs": {"n", "block"}}
 COMMON = {"kind", "layer", "role", "shape", "parts", "shard"}
 SAMPLE_TILES = 8
+PROGRESS_RECORDS = 4096   # records between progress calls in a per-record step
 MAX_HEADER = 100 << 20  # bytes: a safetensors header claiming more is refused before it is read
 ORACLE_CODES = {"fq2": "fitq_fq2", "fq2p5": "fitq_q3k2p5", "fq3": "fitq_fq3", "fq3p5": "fitq_q2k3p5",
                 "fq4": "fitq_t4", "fq4p5": "fitq_q3k4p5", "fq5": "fitq_q3k5", "fq5p5": "fitq_q3k5p5", "fq6": "fitq_q4k6"}
@@ -123,8 +124,8 @@ def _document(path):
 
 
 class Check:
-    def __init__(self):
-        self.errors = []
+    def __init__(self, progress=None):
+        self.errors, self.progress = [], progress
 
     def __call__(self, condition, message):
         if not condition:
@@ -135,6 +136,8 @@ class Check:
         if self.errors:
             shown = "; ".join(self.errors[:8]) + (f"; and {len(self.errors) - 8} more" if len(self.errors) > 8 else "")
             raise Problems(f"{what}: {shown}")
+        if self.progress is not None:
+            self.progress(what)
 
 
 def _part_spec(name, r):
@@ -293,10 +296,12 @@ def _loader_inventory(output, planner, stored_bytes):
     return dict(check="inventory_only", stored_bytes=stored_bytes)
 
 
-def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planner=None):
-    """Check one FITQ 2.0 package directory; return the report, or raise ``Problems`` naming what fails."""
+def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planner=None, progress=None):
+    """Check one FITQ 2.0 package directory; return the report, or raise ``Problems`` naming what fails.
+    ``progress(step)`` is called as each step passes and every ``PROGRESS_RECORDS`` records of a long one."""
     output = Path(output)
-    check = Check()
+    check = Check(progress)
+    headers = {}          # each shard's header, parsed once: per-record reads stay linear in the records
     config = _document(output / "config.json")
     q = config.get("quantization_config")
     check(isinstance(q, dict) and set(q) == set(fitq2.QUANTIZATION_CONFIG) and q.get("quant_method") == "fitq"
@@ -345,19 +350,27 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     document = _document(output / fitq2.INDEX)
     check(document.get("weight_map") == weight_map, "the index weight_map differs from the manifest")
     check.done("shards")
-    # The layout rule: whole layers per shard, one stack per shard.
+    # The layout rule (TJ, ``file_layout``): a layer's routed experts in one shard and its core (every tensor that is
+    # neither a routed expert nor a table: native and encoded alike) in one shard; expert shards hold experts only.
     spans = {}
     for rname, r in tensors.items():
         group = shards[r["shard"]]["group"]
+        if group in ("experts", "mtp"):
+            check(r["role"] in ("expert", "signs"), f"{rname} ({r['role']}) sits in a {group} shard")
+        else:
+            check(r["role"] != "expert", f"{rname} is a routed expert in a {group} shard")
+        stack = "core" if group in ("native", "core") else group
         key = ("table", rname) if group == "tables" else ("layer", r["layer"]) if r["layer"] >= 0 else None
         if key is not None:
-            spans.setdefault((group, key), set()).add(r["shard"])
-    for (group, key), files in sorted(spans.items(), key=str):
-        check(len(files) == 1, f"{group} {key} spans {len(files)} shards")
+            spans.setdefault((stack, key), set()).add(r["shard"])
+    for (stack, key), files in sorted(spans.items(), key=str):
+        check(len(files) == 1, f"{stack} {key} spans {len(files)} shards")
     check.done("file layout")
-    for rname, r in sorted(tensors.items()):
+    for count, (rname, r) in enumerate(sorted(tensors.items()), 1):
+        if progress is not None and count % PROGRESS_RECORDS == 0:
+            progress(f"row scales {count}/{len(tensors)}")
         if r["kind"] in ("packed", "plain8"):
-            s_row = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["s_row"]), "<f4")
+            s_row = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["s_row"], headers), "<f4")
             check(bool(np.all(np.isfinite(s_row) & (s_row >= np.finfo(np.float32).tiny))),
                   f"{rname}: s_row must hold positive normal FP32 scales")
     check.done("row scales")
@@ -374,7 +387,8 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
         # Use validated part extents. Shard file sizes include headers and padding.
         stored = sum(math.prod(shape) * fitq2.ITEM_BYTES[dtype] for _, _, dtype, shape in index.values())
         report["loader"] = _loader_inventory(output, planner, stored)
-    report["decode"] = _decode_sample(output, tensors, shards, sample=sample, fork_decode=fork_decode, oracle=oracle)
+    report["decode"] = _decode_sample(output, tensors, shards, sample=sample, fork_decode=fork_decode, oracle=oracle,
+                                      headers=headers)
     return report
 
 
@@ -447,7 +461,7 @@ def _tiles(input_tiles, output_tiles, sample_count):
     return sorted({0, tiles - 1, *(i * (tiles - 1) // (sample_count - 1) for i in range(sample_count))})
 
 
-def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
+def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle, headers=None):
     """Per code, the first ``sample`` records: a few tiles through MCQ's reference and the engine oracle, bit for
     bit; whole matrices through the fork's 2.0 decoder when it has one."""
     chosen, rows = {}, []
@@ -466,13 +480,13 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
             if code == "plain8":
                 rows.append(dict(record=rname, code=code, comparison="plain8 has no stream to decode"))
                 continue
-            s_row = np.frombuffer(_read_part(output, shard, r["parts"]["s_row"]), "<f4")
+            s_row = np.frombuffer(_read_part(output, shard, r["parts"]["s_row"], headers), "<f4")
             words = fitq2.CODES[code]["words"]
             picks = _tiles(k // 16, n // 16, SAMPLE_TILES)
             if fork_decode is None:
-                flat = _read_tiles(output, shard, r["parts"]["streams"], picks, words)
+                flat = _read_tiles(output, shard, r["parts"]["streams"], picks, words, headers)
             else:
-                streams = np.frombuffer(_read_part(output, shard, r["parts"]["streams"]), "<u4").reshape(
+                streams = np.frombuffer(_read_part(output, shard, r["parts"]["streams"], headers), "<u4").reshape(
                     k // 16, n // 16, words)
                 flat = streams.reshape(-1, words)[picks]
             ours = reference.v2_values(flat, code)
@@ -509,10 +523,17 @@ def fork_decoder():
     return fork_module("exllamav3.modules.quant.exl3_lib.fitq2").reconstruct_rotated
 
 
-def _part_extent(output, shard, name):
-    """``(path, absolute start, end)`` of one part, from the shard's bounded header."""
+def _part_extent(output, shard, name, headers=None):
+    """``(path, absolute start, end)`` of one part, from the shard's bounded header (parsed once per path when the
+    caller keeps ``headers``)."""
     path = output / shard["file"]
-    header, _, data_offset, size = read_header(path)
+    if headers is None:
+        header, _, data_offset, size = read_header(path)
+    else:
+        if path not in headers:
+            header, _, data_offset, size = read_header(path)
+            headers[path] = header, data_offset, size
+        header, data_offset, size = headers[path]
     entry = header.get(name)
     if entry is None:
         raise Problems(f"{path.name}: no part {name}")
@@ -522,8 +543,8 @@ def _part_extent(output, shard, name):
     return path, data_offset + start, data_offset + end
 
 
-def _read_part(output, shard, name):
-    path, start, end = _part_extent(output, shard, name)
+def _read_part(output, shard, name, headers=None):
+    path, start, end = _part_extent(output, shard, name, headers)
     with path.open("rb") as file:
         file.seek(start)
         data = file.read(end - start)
@@ -532,10 +553,10 @@ def _read_part(output, shard, name):
     return data
 
 
-def _read_tiles(output, shard, name, picks, words):
+def _read_tiles(output, shard, name, picks, words, headers=None):
     """The sampled tiles of a streams part, each read at its own offset (``index * words * 4``): the declared
     geometry places them, so the rest of the matrix is never read."""
-    path, start, end = _part_extent(output, shard, name)
+    path, start, end = _part_extent(output, shard, name, headers)
     size = words * 4
     out = np.empty((len(picks), words), np.uint32)
     with path.open("rb") as file:

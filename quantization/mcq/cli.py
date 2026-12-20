@@ -832,9 +832,11 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})
+        journal.progress(phase=journaling.FINISH, unit=None, step="headers")
         for sink in sinks.values():
             sink.fill_headers()
         if adapter.complete:
+            journal.progress(phase=journaling.FINISH, unit=None, step="reply-ref")
             reply = None if sums is None else _reply_ref(root, adapter, records, manifest["dataset"], commit)
             result = dict(status="complete", output=str(recipe.output),
                           packages={row.name: dict(sinks[row.name].finalize(reply), codebook=row.codebook,
@@ -844,7 +846,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
             if fitq:
                 # Fail closed: a package that does not verify ends the run before run.json says it is complete.
                 for row in rows:
-                    report = fitq2_verify.verify(row.output, name=row.name, fork_decode=fitq2_verify.fork_decoder())
+                    report = fitq2_verify.verify(row.output, name=row.name, fork_decode=fitq2_verify.fork_decoder(),
+                                                 progress=lambda step, name=row.name: journal.progress(
+                                                     phase=journaling.FINISH, unit=name, step=f"verify {step}"))
                     row.receipts.mkdir(parents=True, exist_ok=True)
                     journaling.atomic_json(row.receipts / FITQ2_RECEIPT, report)
                     result["packages"][row.name]["verify_fitq2"] = report["status"]

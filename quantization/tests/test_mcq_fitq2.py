@@ -94,8 +94,10 @@ class Records:
         return self.rng.integers(0, 256, fitq2._nbytes(record["dtype"], record["shape"]), dtype=np.uint8)
 
 
-def write(tmp_path, plan, *, directory="pkg", records=None, reply_ref=None, decide=None, before_seal=None):
-    """Drive the writer as the causal pass does: per unit its exact tensors and matrices in plan order, then seal."""
+def write(tmp_path, plan, *, directory="pkg", records=None, reply_ref=None, decide=None, before_seal=None,
+          exact_last=False):
+    """Drive the writer as the causal pass does: per unit its exact tensors and matrices in plan order (``exact_last``:
+    the matrices first, as encodes may finish before a later lease), then seal."""
     records = records or Records()
     journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test=directory),
                                  [f"{directory}/{f}" for f in plan.files])
@@ -105,7 +107,8 @@ def write(tmp_path, plan, *, directory="pkg", records=None, reply_ref=None, deci
         for unit in plan.units:
             if decide and unit in decide:
                 plan.decide(decide[unit])
-            for name in plan.order:
+            order = sorted(plan.order, key=lambda n: plan.records[n]["kind"] == "exact") if exact_last else plan.order
+            for name in order:
                 r = plan.records[name]
                 if r["unit"] != unit or r["kind"] == "signs":
                     continue
@@ -172,7 +175,7 @@ def test_weights_digest_is_float_free_and_layout_invariant():
 
 def test_package_end_to_end(tmp_path):
     plan = small_plan()
-    assert len(plan.files) > 3 and set(plan.group.values()) == {"native", "core", "experts"}
+    assert len(plan.files) > 3 and set(plan.group.values()) == {"core", "experts"}
     output, result, written = write(tmp_path, plan)
     report = fitq2_verify.verify(output)
     assert report["status"] == "passed" and report["codes"] == ["fq4", "fq6"]
@@ -244,24 +247,108 @@ def test_verify_refuses_row_scales_that_are_not_positive_normal(tmp_path):
 
 def test_resharding_keeps_the_weights_digest(tmp_path):
     split, whole = small_plan(), fitq2.Plan(items(), names=NAMES, model_type="qwen4_moe")
-    assert len(whole.files) == 3 < len(split.files)       # one file per stack at the default sizes
+    assert len(whole.files) == 2 < len(split.files)       # one file per stack (core, experts) at the default sizes
     many = write(tmp_path / "a", split)[1]
     few = write(tmp_path / "b", whole)[1]
     assert many["weights_sha256"] == few["weights_sha256"]
-    assert fitq2_verify.verify(tmp_path / "b/out/pkg")["shards"] == 3
+    assert fitq2_verify.verify(tmp_path / "b/out/pkg")["shards"] == 2
+
+
+def layout_items():
+    """``items`` with a PLE-style table in layer 1 and a drafter unit after the head: native tensors (one of them large)
+    and routed experts of its own, as Qwen4's MTP has."""
+    rows = items()
+    at = max(i for i, item in enumerate(rows) if item.unit == "layer-01") + 1
+    table = Exact("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "BF16", (VOCAB, HIDDEN),
+                  "layer-01", 1, "tables", "table")
+    rows[at:at] = [table]
+    rows += [Exact("mtp.fc_hidden.weight", "BF16", (HIDDEN, 2 * HIDDEN), "mtp", 3, "mtp"),
+             Exact("mtp.norm.weight", "BF16", (HIDDEN,), "mtp", 3, "mtp")]
+    rows += [Linear(f"mtp.layers.0.mlp.experts.{e}.{part}.weight", "fq4", shape, "mtp", 3, "mtp", "expert")
+             for e in range(2) for part, shape in (("gate_proj", (INNER, HIDDEN)), ("down_proj", (HIDDEN, INNER)))]
+    return rows
 
 
 def test_files_follow_the_layout_rule(tmp_path):
-    plan = small_plan()
+    """TJ's rule: per layer (drafter included) the routed experts in one file and the core, native tensors with the
+    encoded matrices, in one file; files hold several whole layers; stacks never mix; each table in its own stack."""
+    plan = fitq2.Plan(layout_items(), names=NAMES, model_type="qwen4_moe", min_bytes=1, max_bytes=300_000)
+    expert = {n for n, r in plan.records.items() if r["role"] == "expert"}
     spans = {}
     for name, r in plan.records.items():
-        spans.setdefault((r["stack"], r["layer"]), set()).add(plan.shard_of[name])
-    assert all(len(files) == 1 for (stack, layer), files in spans.items() if layer >= 0)
+        stack = "tables" if r["stack"] == "tables" else "experts" if name in expert or (
+            r["kind"] == "signs" and r["stack"] in ("experts", "mtp")) else "core"
+        key = r["layer"] if r["layer"] >= 0 else r["unit"]
+        spans.setdefault((stack, key), set()).add(plan.shard_of[name])
+    assert all(len(files) == 1 for files in spans.values()), spans
+    assert spans["core", 3] != spans["experts", 3]                     # the drafter's core and experts never share
+    assert spans["core", "embed"] and spans["core", "head"]
     for filename in plan.files:
-        assert {plan.records[n]["stack"] for n in plan.records if plan.shard_of[n] == filename} == {plan.group[filename]}
+        names = [n for n in plan.records if plan.shard_of[n] == filename]
+        group = plan.group[filename]
+        if group in ("experts", "mtp"):
+            assert all(n in expert or plan.records[n]["kind"] == "signs" for n in names), filename
+        elif group == "tables":
+            assert all(plan.records[n]["role"] == "table" for n in names), filename
+        else:
+            assert group == "core" and not any(n in expert for n in names), filename
         for slot in plan.slots[filename]:
             if slot.nbytes >= 256 or slot.field in ("streams", "s_row"):
                 assert slot.offset % 256 == 0, slot
+    assert "native" not in plan.group.values()
+    layers = [{plan.records[n]["layer"] for n in plan.records if plan.shard_of[n] == f and plan.records[n]["layer"] >= 0}
+              for f in plan.files if plan.group[f] == "core"]
+    assert max(map(len, layers)) > 1                                       # files hold several whole layers
+    # A unit's exact tensors may arrive after its encodes: they wait in its tail. The package verifies as laid out.
+    output, _, _ = write(tmp_path, plan, exact_last=True)
+    report = fitq2_verify.verify(output)
+    assert report["status"] == "passed" and set(report["groups"]) == {"core", "experts", "mtp", "tables"}
+
+
+def test_verify_refuses_a_layer_core_in_several_shards(tmp_path, monkeypatch):
+    """A layer's core across shards (as the old native/core split had it) breaks the rule, as does an expert shard
+    holding core."""
+    monkeypatch.setattr(fitq2.file_layout, "pack_stack", lambda sizes, **bounds: [[name] for name in sizes])
+    output, _, _ = write(tmp_path / "split", fitq2.Plan(items(layers=1, experts=1), names=NAMES,
+                                                        model_type="qwen4_moe"))
+    with pytest.raises(fitq2_verify.Problems, match=r"file layout: .*core \('layer', 0\) spans"):
+        fitq2_verify.verify(output)
+    monkeypatch.undo()
+    output, _, _ = write(tmp_path / "mixed", small_plan())
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    for row in manifest["meta"]["shards"]:
+        row["group"] = "experts" if row["group"] == "core" else row["group"]
+    (output / fitq2.MANIFEST).write_text(json.dumps(manifest))
+    with pytest.raises(fitq2_verify.Problems, match=r"file layout: .*\(core\) sits in a experts shard"):
+        fitq2_verify.verify(output)
+
+
+def test_verify_parses_each_shard_header_once_and_reports_progress(tmp_path, monkeypatch):
+    plan = small_plan(layers=3, experts=8)
+    output, _, _ = write(tmp_path, plan)
+    calls = {}
+    real = fitq2_verify.read_header
+
+    def counted(path):
+        calls[Path(path).name] = calls.get(Path(path).name, 0) + 1
+        return real(path)
+
+    monkeypatch.setattr(fitq2_verify, "read_header", counted)
+    steps = []
+    monkeypatch.setattr(fitq2_verify, "PROGRESS_RECORDS", 16)
+    report = fitq2_verify.verify(output, progress=steps.append)
+    assert report["status"] == "passed" and report["records"] > 100
+    # One read for the shard check, one for every later part read: never one per record.
+    assert set(calls) == set(plan.files) and max(calls.values()) <= 2, calls
+    assert steps[:2] == ["manifest", "records"] and "row scales" in steps and "file layout" in steps
+    assert any(step.startswith("row scales ") and "/" in step for step in steps)
+
+
+def test_finish_reports_progress_to_the_journal(tmp_path):
+    """Hashing the shards is progress: the stall watchdog holds the finish to it, never to the last seal."""
+    write(tmp_path, small_plan())
+    progress = json.loads((tmp_path / "journal/progress.json").read_text())
+    assert progress["phase"] == journaling.FINISH and progress["step"].startswith("sha256 model-")
 
 
 def test_a_mix_decides_codes_in_place(tmp_path):
@@ -532,11 +619,14 @@ def test_plan_from_an_adapter(tmp_path):
     assert records["model.layers.1.mlp.experts.1.down_proj.weight"]["code"] == "fq4"
     drafter = records["mtp.layers.0.mlp.experts.0.down_proj.weight"]
     assert drafter["stack"] == "mtp" and drafter["layer"] == 2 and records["mtp.norm.weight"]["stack"] == "mtp"
+    # The drafter's native tensors are its core: a core file, never the file of its routed experts.
+    assert plan.place["mtp.norm.weight"] == "core" and plan.group[plan.shard_of["mtp.norm.weight"]] == "core"
+    assert plan.shard_of["mtp.norm.weight"] != plan.shard_of["mtp.layers.0.mlp.experts.0.down_proj.weight"]
     # No original core and no drafter source: only native tensors are stored exact.
     assert {n for n, r in records.items() if r["kind"] == "exact"} == {
         "model.embed_tokens.weight", "model.layers.0.input_layernorm.weight", "model.layers.1.input_layernorm.weight",
         "model.norm.weight", "mtp.norm.weight"}
-    assert set(plan.group.values()) == {"native", "core", "experts", "mtp"}
+    assert set(plan.group.values()) == {"core", "experts", "mtp"}
     with pytest.raises(ValueError, match="core_code fq6 is 6"):
         stub.mods["head"][0] = stub.mods["head"][0].__class__("lm_head", HIDDEN, VOCAB, (8,))
         fitq2.Plan.from_adapter(stub)

@@ -32,6 +32,9 @@ STAGE_BYTES = 64 << 20       # smallest record staging buffer
 STAGE_DEPTH = 3              # staging buffers per record stream: read-ahead or write-behind depth
 STALL_SECONDS = {"core": 600}  # alert, by phase
 STOP_SECONDS = 900
+# A complete pass's packages (headers, shard hashes, verify): each step reports progress, so a healthy finish is never
+# held to the time since the last seal.
+FINISH = "finish"
 # Expert groups finish at a steady pace, so a hung kernel shows early there: stop after four times the run's longest group of
 # the phase, at least this. A dense layer or the head gives no sign for minutes (GLM Flash: 334 and 268 s) and keeps the long limit.
 GROUP_PHASES = ("predict", "experts")
