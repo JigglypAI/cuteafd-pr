@@ -19,6 +19,8 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
 use std::collections::BTreeMap;
 
+pub(crate) const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+
 pub fn layer_leaf(stem: &str) -> Option<(usize, &str)> {
     let (layer, leaf) = stem
         .strip_prefix("model.language_model.layers.")?
@@ -376,7 +378,7 @@ impl<'a> DenseRank<'a> {
                     tensor.layer == -1,
                     "{name}: invalid GLM Flash global tensor"
                 );
-                if name == "model.language_model.embed_tokens.weight" {
+                if name == EMBEDDING {
                     rank == embedding_rank
                 } else {
                     rank == 0
@@ -624,6 +626,15 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
+    generate_with_geometry(dir, 256, 256)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn generate_with_geometry(
+    dir: &std::path::Path,
+    latent: usize,
+    vocab: usize,
+) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
     };
@@ -667,6 +678,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
             }
         }
     }
+    linears[3].shape = [vocab, 256];
     linears[0].shape = [2048, 256];
     linears[1].shape = [256, 2048];
     linears[1].sign_in = "out".into();
@@ -686,14 +698,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
                 "norm",
                 0,
             ),
-            (
-                "model.language_model.embed_tokens.weight",
-                "BF16",
-                vec![256, 256],
-                -1,
-                "embedding",
-                0,
-            ),
+            (EMBEDDING, "BF16", vec![vocab, 256], -1, "embedding", 0),
             (
                 "model.language_model.layers.0.self_attn.f_a_proj.weight",
                 "BF16",
@@ -793,7 +798,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
             (
                 "model.language_model.layers.1.self_attn.kv_a_layernorm.weight",
                 "BF16",
-                vec![256],
+                vec![latent],
                 1,
                 "native",
                 0,
@@ -801,7 +806,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
             (
                 "model.language_model.layers.1.self_attn.kv_b_proj.weight",
                 "BF16",
-                vec![512, 256],
+                vec![512, latent],
                 1,
                 "native",
                 0,
@@ -877,10 +882,10 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
     let config = json!({
         "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
         "quantization_config": generated["quantization_config"], "num_hidden_layers": 2,
-        "vocab_size": 256, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
+        "vocab_size": vocab, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
         "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
-        "kv_lora_rank": 256, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
+        "kv_lora_rank": latent, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
         "index_head_dim": 128, "index_n_heads": 2, "index_kpool": 4,
         "linear_attn_config": {"num_heads": 16, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
     });

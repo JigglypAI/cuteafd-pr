@@ -1,4 +1,5 @@
 //! Finite GLM Flash physical alternatives; the shared planner owns selection.
+pub mod fitq2;
 use super::*;
 use cuteafd_loader_placement::placement::planner as p;
 
@@ -525,7 +526,13 @@ fn modes(i: &GlmfInputs<'_>) -> Vec<LayerMode> {
     }).collect()
 }
 
-pub fn prepare<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, mut process: ProcessOwners)
+pub fn prepare<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, process: ProcessOwners)
+    -> Result<PreparedGlmf<'a>, p::Refusal> {
+    prepare_targets(i, sms, rtx_experts, process, None)
+}
+
+fn prepare_targets<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, mut process: ProcessOwners,
+    fitq: Option<&[fitq2::Profile<'_>]>)
     -> Result<PreparedGlmf<'a>, p::Refusal> {
     let started = std::time::Instant::now();
     let alternate = process.alternate_resident.take();
@@ -539,13 +546,13 @@ pub fn prepare<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, mut pro
         input.resident = resident;
         Ok(input)
     }).transpose()?;
-    let mut prepared = prepare_fixed(i, sms, rtx_experts, process.clone(), alternate.as_ref())?;
+    let mut prepared = prepare_fixed(i, sms, rtx_experts, process.clone(), alternate.as_ref(), fitq.map(|profiles| &profiles[0]))?;
     if let Some(input) = alternate {
         if !process.target_arenas.is_empty() && alternate_arenas.is_empty() {
             return Err(invalid("Flash alternate attention arena inventory"));
         }
         process.target_arenas = alternate_arenas;
-        let alternate = prepare_fixed(&input, sms, rtx_experts, process, Some(i))?;
+        let alternate = prepare_fixed(&input, sms, rtx_experts, process, Some(i), fitq.map(|profiles| &profiles[1]))?;
         let first_mla = i.cfg.attention[..i.layers].iter().position(|kind| *kind == GlmNextAttention::Mla)
             .ok_or_else(|| invalid("Flash alternating ownership lacks MLA layer"))?;
         let selector = first_mla;
@@ -587,7 +594,7 @@ fn pool_policy(i: &GlmfInputs<'_>, facts: &GlmfFacts) -> Result<PoolPolicy, p::R
 
 /// `other` is the opposite MLA owner order, when the solver chooses between the two.
 fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, process: ProcessOwners,
-    other: Option<&GlmfInputs<'_>>) -> Result<PreparedGlmf<'a>, p::Refusal> {
+    other: Option<&GlmfInputs<'_>>, fitq: Option<&fitq2::Profile<'_>>) -> Result<PreparedGlmf<'a>, p::Refusal> {
     let facts = facts(i).map_err(invalid)?;
     let gpus = i.gpus.len();
     let physical_sparks = i.spark_ranks.max(process.physical_sparks);
@@ -886,15 +893,20 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     }
     for (home, layouts) in target_arenas.iter().enumerate() {
         let activation = p::Activation::choice(embedding_variable, home);
+        if let Some(profile) = fitq {
+            contract.components.push(profile.staging(home, maximum, &activation));
+        }
         for (rank, layout) in layouts.iter().enumerate() {
             add_arena(&mut contract, layout, rank, p::Lifetime::RESIDENT, &activation, cuteafd_core::memory_layout::MemoryKind::Weights)?;
-            if layout.views().keys().any(|name| name.ends_with(".trellis")) {
+            // FITQ streams host-transformed tiles directly to their final views.
+            if fitq.is_none() && layout.views().keys().any(|name| name.ends_with(".trellis")) {
                 let mut owner = cuteafd_loader_placement::shared::dense_read::trellis_device_staging(rank as u8, maximum);
                 owner.activation = activation.clone();
                 contract.components.push(owner);
             }
             for (name, view) in layout.views().iter().filter(|(name, _)|
-                name.as_str() == "embedding.table" && embedding > 0 && process.shared_arenas.is_empty()
+                name.as_str() == crate::plan::families::glm5_flash::fitq2::EMBEDDING && fitq.is_some()
+                    || name.as_str() == "embedding.table" && embedding > 0 && process.shared_arenas.is_empty()
                     || name.starts_with("embedding.") && name.as_str() != "embedding.table") {
                 let mut alias = p::Allocation::buffer(format!("glmf.embedding.{rank}.{name}"),
                     p::Location::coordinator(rank as u8), view.bytes() as u64,
