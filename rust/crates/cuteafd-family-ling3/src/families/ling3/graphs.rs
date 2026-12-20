@@ -275,6 +275,15 @@ impl<'a> JoinedGraphs<'a> {
         self.ranks.iter().any(|rank| rank.bank.borrow().cache_attached())
     }
 
+    /// A hard stop is device-wide and cannot be cleared by eviction. Keep
+    /// visiting geometries while either rank can still record sections.
+    pub fn can_prewarm(&self) -> bool {
+        self.ranks.iter().any(|rank| {
+            let bank = rank.bank.borrow();
+            bank.cache_attached() && !bank.cache_hard_stopped()
+        })
+    }
+
     /// The launch rows of a `rows`-row step: its rung when bucketing is live, else `rows`.
     pub fn bucket_rows(&self, rows: usize) -> usize {
         if self.attached() { bucket_rows(rows, &self.ladder) } else { rows }
@@ -421,6 +430,26 @@ mod tests {
         }
         // A section that reads no page table shares one graph across context lengths.
         assert_eq!(GraphGeometry::paged(64, 64, false), GraphGeometry::paged(4096, 4096, false));
+    }
+
+    #[test]
+    fn prewarm_stops_only_after_both_rank_caches_stop() -> Result<()> {
+        use cuteafd_loader_placement::placement::graph_reserve::resolve_envelope;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let devices = [5, 6].map(|id| Device { library: &library, id });
+        for device in devices { fixture.configure_memory(&library, device.id, 1 << 30)?; }
+        let streams = devices.map(crate::shared::memory::device::Stream::new);
+        let [first, second] = streams;
+        let (first, second) = (first?, second?);
+        for (bytes, expected) in [([0, 0], false), ([0, 64 << 20], true), ([64 << 20, 0], true)] {
+            let policies = vec![resolve_envelope(None, None, None, 0, bytes[0])?,
+                resolve_envelope(None, None, None, 1, bytes[1])?];
+            let graphs = JoinedGraphs::new(&devices, &[first.raw, second.raw], policies)?;
+            assert!(graphs.attached(), "serving keeps its banks even with zero reserve");
+            assert_eq!(graphs.can_prewarm(), expected, "rank reserves {bytes:?}");
+        }
+        Ok(())
     }
 
     /// The capture path on the CPU fixture library: record once without a launch,

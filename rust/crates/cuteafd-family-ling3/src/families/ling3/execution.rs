@@ -808,7 +808,7 @@ impl<'a> LingExecution<'a> {
     /// Record only local sections over their final persistent operands. No
     /// scratch requests, KDA writes, expert waves or peer publications.
     pub fn prewarm_graphs(&mut self) -> Result<()> {
-        let Some(graphs) = self.graphs.as_ref().filter(|g| g.attached()) else { return Ok(()) };
+        let Some(graphs) = self.graphs.as_ref().filter(|g| g.can_prewarm()) else { return Ok(()) };
         let Some(_startup) = decode_graph::sites::startup(graphs::spans()) else { return Ok(()) };
         let bucketed = graphs.live();
         let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
@@ -816,6 +816,8 @@ impl<'a> LingExecution<'a> {
         let slots = resolved.concurrency.min(pool);
         let steps = warm_steps(slots, resolved.decode_rows, self.drafter(), pool, resolved.context.div_ceil(PAGE));
         self.drain()?;
+        let planned = steps.len();
+        let mut completed = 0;
         for (width, mode, live) in steps {
             let graphs = self.graphs.as_mut().context("Ling graph owner absent")?;
             let rows = graphs.bucket_rows(live);
@@ -832,8 +834,12 @@ impl<'a> LingExecution<'a> {
                 mtp.prewarm(&target, live, width, !speculative)?;
             }
             self.complete()?;
+            completed += 1;
+            // complete() settled the capture charges. Avoid empty event cycles
+            // and joined stream drains for the rest of an exhausted ladder.
+            if !self.graphs.as_ref().is_some_and(JoinedGraphs::can_prewarm) { break; }
         }
-        tracing::info!(captures = self.graphs.as_ref().map_or(0, JoinedGraphs::progress), "Ling graph prewarm complete");
+        tracing::info!(completed, planned, captures = self.graphs.as_ref().map_or(0, JoinedGraphs::progress), "Ling graph prewarm complete");
         Ok(())
     }
 
