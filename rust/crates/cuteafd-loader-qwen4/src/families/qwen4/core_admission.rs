@@ -635,7 +635,7 @@ mod tests {
         use cuteafd_loader_placement::plan::fitq_prefill::Request;
         let cfg = cfg()?;
         let projection = |stem: &str, [n, k]: [usize; 2]| (stem.to_owned(), CoreProjection { stem: stem.to_owned(), bits: 6,
-            codebook: Exl3Codebook::Mul1, shape: [n, k], stored_outputs: n, split: CoreSplit::Whole, source_bytes: 0, rotation: 128 });
+            codebook: Exl3Codebook::Mul1, shape: [n, k], stored_outputs: n, split: CoreSplit::Whole, source_bytes: 0 });
         let core = BTreeMap::from([
             projection("model.language_model.layers.0.linear_attn.in_proj_qkv", [8192, 2048]),
             projection("model.language_model.layers.0.linear_attn.out_proj", [2048, 4096]),
