@@ -247,9 +247,17 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|srow=${CUTEAFD_FITQ_SROW_BYTES}")
   endif()
-  if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
+  # Pre-C6 pins register the same tier markers but decode a different weight layout.
+  # Only add GLM Flash's clamped A8 siblings with the native routed decoder and
+  # FP32 row scales. The package retains A16 for exact prefill and decode.
+  if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
      AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
-     AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6")
+     AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
+     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
+          OR (CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf"
+              AND CUTEAFD_FITQ_SROW_BYTES STREQUAL "4"
+              AND "${CUTEAFD_SPARKINFER_SOURCE_DIR}/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py"
+                  IN_LIST CUTEAFD_SPARKINFER_EXPORT_INPUTS)))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()

@@ -98,6 +98,34 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn('|srow=2', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
                 self.assertNotEqual(self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=3']).returncode, 0)
 
+    def test_glmf_native_routed_a8_tracks_pin_and_srow_in_warm_build(self):
+        # The real project populates these inputs from the verified SparkInfer tree.
+        decoder = 'b12x/moe/_shared/kernels/w4a16/fitq2_routed.py'
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('120'))
+            families = 'glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34'
+            for arch, native, srow, enabled in (
+                ('120', False, 4, False), ('120', True, 4, True),
+                ('120', True, 2, False), ('121', True, 4, False),
+            ):
+                with self.subTest(arch=arch, native=native, srow=srow):
+                    inputs = f'{root}/{decoder}' if native else ''
+                    result = self.cmake(root, build, [
+                        f'-DCUTEAFD_EXPERT_FAMILIES={families}',
+                        f'-DCUTEAFD_CUDA_ARCHITECTURES={arch}',
+                        f'-DCUTEAFD_FITQ_SROW_BYTES={srow}',
+                        f'-DCUTEAFD_SPARKINFER_SOURCE_DIR={root}',
+                        f'-DCUTEAFD_SPARKINFER_EXPORT_INPUTS={inputs}',
+                    ])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    rules = (build / 'build.ninja').read_text()
+                    self.assertEqual(rules.count('--fitq-q-a8'), int(enabled))
+                    self.assertEqual('--bits 2020 2030 --codebook fitq --fitq-srow-bytes 4 --fitq-q-a8'
+                                     in rules, enabled)
+                    stamp = (build / 'exl3_glmf_kfq2fq3_fitq_config.stamp').read_text()
+                    self.assertEqual('|fitq-q-a8' in stamp, enabled)
+
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
             with self.subTest(architecture=architecture):
@@ -433,7 +461,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 else:
                     self.assertNotIn('--fitq-q-a8', command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
-        # SM121 Spark and non-qwen4moe SM120 coordinators never pass --fitq-q-a8.
+        # Spark, pre-C6 GLM Flash and NemoChonk keep their exact-only Q profiles.
         for arch, family, extra in (
             ('121', 'qwen4moe:exl3-kq3k2p5q2k3p5-fitq', []),
             ('120', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
