@@ -1084,6 +1084,10 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         }
         let mut peak = vec![0; gpus];
         for gpu in 0..gpus {
+            if let Some(profile) = fitq {
+                peak[gpu] = profile.add_experts(&mut contract, gpu, &activation)?;
+                continue;
+            }
             let mut resident = if count == 0 { 0 } else if gpus == 2 { i.tp2_workspace[gpu] } else { i.expert_workspace };
             let mut weights = 0u64;
             let mut staging = 0;

@@ -15,6 +15,60 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{DenseRank, layer_leaf};
 use std::collections::BTreeMap;
 
+use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
+    GlmfInputs,
+    admission::{
+        AdmittedGlmf, ProcessOwners,
+        fitq2::{Rtx, admit_rtx},
+    },
+};
+use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_prefill::Policy};
+
+/// Resolve the same local package, TP width and row capacities as the RTX mount.
+/// This CPU-only entry point does not change launch selection.
+pub fn admit_local<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[i32],
+    package: &std::path::Path,
+    policy: Policy,
+    process: ProcessOwners,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
+    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let cfg = input.cfg;
+    ensure!(
+        cfg.layers == g.layers as usize
+            && cfg.hidden == g.hidden as usize
+            && cfg.experts == g.experts as usize
+            && cfg.topk == g.topk as usize
+            && cfg.moe_intermediate == g.intermediate as usize
+            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
+        "expected native GLM Flash geometry for the RTX FITQ package"
+    );
+    let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
+        input.prefill_rows,
+        input.decode_rows,
+    );
+    let requests = crate::shared::experts::rtx::exl3::glmf_fitq2::workspace_requests(
+        package,
+        input.gpus.len(),
+        usize::try_from(rows)?,
+        policy,
+    )?;
+    admit_rtx(
+        view,
+        input,
+        sms,
+        Rtx {
+            devices,
+            policy,
+            requests,
+        },
+        process,
+    )
+}
+
 /// Keys inside each layer match GlmfLayer::core. The exact map holds raw
 /// checkpoint views and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {

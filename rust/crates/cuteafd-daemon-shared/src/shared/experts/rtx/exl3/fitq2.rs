@@ -38,6 +38,19 @@ pub fn fitq2_rtx_workspace_bytes(
     policy: Policy,
     tile_order: ExpertTileOrder,
 ) -> Result<usize> {
+    let [scratch, output] = fitq2_rtx_workspace_requests(geometry, package, tp, rows, policy, tile_order)?;
+    scratch.checked_add(output).context("FITQ 2.0 RTX workspace overflow")
+}
+
+/// Physical requests for aligned execution scratch and the FP32 token output.
+pub fn fitq2_rtx_workspace_requests(
+    geometry: ExpertGeometry,
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: Policy,
+    tile_order: ExpertTileOrder,
+) -> Result<[usize; 2]> {
     ensure!(
         matches!(tp, 1 | 2) && (geometry.intermediate as usize) % tp == 0,
         "RTX FITQ 2.0 routed package requires TP1 or TP2 dividing intermediate {}",
@@ -57,7 +70,7 @@ pub fn fitq2_rtx_workspace_bytes(
         paths.push(prefill.directory(package, capacity));
     }
     Exl3ReductionPlan::new(&paths)?;
-    Exl3Tp2::workspace_bytes_for_selection_aligned(
+    Exl3Tp2::allocation_sizes_for_selection_aligned(
         package,
         geometry.hidden as usize,
         rows,

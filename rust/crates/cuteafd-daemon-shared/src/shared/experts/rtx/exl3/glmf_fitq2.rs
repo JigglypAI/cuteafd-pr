@@ -62,11 +62,26 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
 }
 
+/// Validate the GLM tier pair as well as the shared Option-C ABI.
+pub fn workspace_requests(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<[usize; 2]> {
+    use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest};
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(rows)? {
+        let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
+        Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
+    }
+    super::fitq2::fitq2_rtx_workspace_requests(
+        geometry, package, tp, rows, policy, ExpertTileOrder::InputMajor,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::experts::{
-        exl3::execution::{Exl3Execution, Exl3RowPolicy},
+        exl3::execution::Exl3Execution,
         rtx::exl3::fitq2,
     };
     use cuteafd_loader_io::Exl3Codebook;
@@ -77,19 +92,18 @@ mod tests {
 
     fn workspace(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<usize> {
         let geometry = ExpertGeometry::GLM5_FLASH;
-        let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        for capacity in row_policy.capacities(rows)? {
-            let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
-            Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
-        }
-        fitq2::fitq2_rtx_workspace_bytes(
+        let requests = workspace_requests(package, tp, rows, policy)?;
+        assert!(requests.iter().all(|&size| size > 0));
+        let total = fitq2::fitq2_rtx_workspace_bytes(
             geometry,
             package,
             tp,
             rows,
             policy,
             ExpertTileOrder::InputMajor,
-        )
+        )?;
+        assert_eq!(total, requests.iter().sum::<usize>());
+        Ok(total)
     }
 
     #[test]

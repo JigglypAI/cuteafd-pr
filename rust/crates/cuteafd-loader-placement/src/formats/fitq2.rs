@@ -1730,6 +1730,56 @@ pub fn plan_routed_staging(
     Ok(out)
 }
 
+/// Qualified `(layer_prefix.buffer_name, bytes)` region list for one rank-wide FITQ 2.0 arena.
+pub fn rank_arena_regions<'a>(
+    plans: impl IntoIterator<Item = &'a RoutedLayerStaging>,
+) -> Vec<(String, usize)> {
+    plans
+        .into_iter()
+        .flat_map(|p| {
+            p.arena_regions
+                .iter()
+                .map(move |(name, bytes)| (format!("{}.{name}", p.layer_prefix), *bytes))
+        })
+        .collect()
+}
+
+/// Exact single rank-wide [`WeightArenaLayout`] covering every plane of `plans`
+/// (256B aligned per view, zero duplicate names, zero `"other"` bytes).
+pub fn rank_arena_layout(
+    device: i32,
+    format: &str,
+    plans: &[&RoutedLayerStaging],
+) -> Result<WeightArenaLayout> {
+    ensure!(
+        !plans.is_empty(),
+        "FITQ 2.0 rank arena layout requires at least one layer"
+    );
+    let first = plans[0];
+    for plan in plans {
+        plan.verify_accounting()?;
+        ensure!(
+            plan.spark == first.spark
+                && plan.world == first.world
+                && plan.rank == first.rank
+                && plan.tile_order == first.tile_order,
+            "{}: FITQ 2.0 rank layers must share spark/world/rank/tile_order ({}/{}/{}/{:?} vs {}/{}/{}/{:?})",
+            plan.layer_prefix,
+            plan.spark,
+            plan.world,
+            plan.rank,
+            plan.tile_order,
+            first.spark,
+            first.world,
+            first.rank,
+            first.tile_order
+        );
+    }
+    let regions = rank_arena_regions(plans.iter().copied());
+    let id = crate::serving_capacity::expert_weight_arena_id(format, device, &regions)?;
+    WeightArenaLayout::new(id, regions)
+}
+
 /// Exact resident weight accounting for an executable native FITQ 2.0 plan.
 ///
 /// Every byte has one named owner; `other_bytes` is strictly `0`.

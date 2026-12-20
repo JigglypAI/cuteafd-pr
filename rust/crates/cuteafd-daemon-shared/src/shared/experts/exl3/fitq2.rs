@@ -34,7 +34,6 @@ use cuteafd_loader_placement::{
     V41Exl3ResidentBuffer,
     formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RoutedProjectionKind},
     plan::checkpoint::CheckpointView,
-    serving_capacity::WeightArenaLayout,
 };
 use std::collections::BTreeSet;
 
@@ -606,53 +605,7 @@ pub fn spark_slice_for_fitq2(residency: &V41Exl3Residency) -> Result<SparkSlice>
     spark_slice_from_residency(residency)
 }
 
-/// Qualified `(layer_prefix.buffer_name, bytes)` region list for one rank-wide FITQ 2.0 arena.
-pub fn rank_arena_regions<'a>(
-    plans: impl IntoIterator<Item = &'a RoutedLayerStaging>,
-) -> Vec<(String, usize)> {
-    plans
-        .into_iter()
-        .flat_map(|p| {
-            p.arena_regions
-                .iter()
-                .map(move |(name, bytes)| (format!("{}.{name}", p.layer_prefix), *bytes))
-        })
-        .collect()
-}
-
-/// Exact single rank-wide [`WeightArenaLayout`] covering every plane of `plans`
-/// (256B aligned per view, zero duplicate names, zero `"other"` bytes).
-pub fn rank_arena_layout(
-    device: i32,
-    format: &str,
-    plans: &[&RoutedLayerStaging],
-) -> Result<WeightArenaLayout> {
-    ensure!(
-        !plans.is_empty(),
-        "FITQ 2.0 rank arena layout requires at least one layer"
-    );
-    let first = plans[0];
-    for plan in plans {
-        plan.verify_accounting()?;
-        ensure!(
-            plan.spark == first.spark
-                && plan.world == first.world
-                && plan.rank == first.rank
-                && plan.tile_order == first.tile_order,
-            "{}: FITQ 2.0 rank layers must share spark/world/rank/tile_order ({}/{}/{}/{:?} vs {}/{}/{}/{:?})",
-            plan.layer_prefix,
-            plan.spark,
-            plan.world,
-            plan.rank,
-            plan.tile_order,
-            first.spark,
-            first.world,
-            first.rank,
-            first.tile_order
-        );
-    }
-    weight_layout::layout(device, format, rank_arena_regions(plans.iter().copied()))
-}
+pub use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, rank_arena_regions};
 
 // The shared staging sink expects layer-local names. Qualify them within
 // one rank-wide arena, so its coverage check spans every selected layer.

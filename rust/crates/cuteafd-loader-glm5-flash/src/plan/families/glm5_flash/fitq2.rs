@@ -8,8 +8,9 @@ use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, plan_dense_staging,
-        plan_exact_staging, plan_routed_staging, resident_accounting,
+        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, RoutedLayerStaging,
+        plan_dense_staging, plan_exact_staging, plan_routed_staging, rank_arena_regions,
+        resident_accounting,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -500,6 +501,44 @@ impl<'a> DenseRank<'a> {
     }
 }
 
+pub(crate) fn routed_layers<'a>(
+    cfg: &GlmNextConfig,
+    routed: &'a BTreeMap<String, RoutedLayerStaging>,
+) -> Result<Option<Vec<&'a RoutedLayerStaging>>> {
+    let mut layers = Vec::new();
+    for (i, &is_dense) in cfg.dense.iter().enumerate() {
+        if is_dense {
+            continue;
+        }
+        let short = format!("model.layers.{i}.mlp");
+        let long = format!("model.language_model.layers.{i}.mlp");
+        let Some(layer) = routed.get(&short).or_else(|| routed.get(&long)) else {
+            return Ok(None);
+        };
+        ensure!(
+            layer.hidden == cfg.hidden
+                && layer.experts == cfg.experts
+                && layer.global_intermediate == cfg.moe_intermediate
+                && layer.gated,
+            "invalid GLM Flash FITQ expert geometry at layer {i}"
+        );
+        if !layer
+            .tiers
+            .iter()
+            .map(|t| t.marker as usize)
+            .eq(FITQ_FQ_TIERS)
+        {
+            return Ok(None);
+        }
+        layers.push(layer);
+    }
+    ensure!(
+        layers.len() == routed.len(),
+        "unexpected or ambiguous GLM Flash routed layer"
+    );
+    Ok(Some(layers))
+}
+
 pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>> {
     let inv = ctx.inventory;
     if !ctx.input.checkpoint().missing_shards.is_empty() || inv.routed_per_rank.is_empty() {
@@ -548,41 +587,16 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         routed.keys().eq(inv.routed_per_rank.keys()),
         "GLM Flash FITQ routed layer mismatch"
     );
-    let mut layers = Vec::new();
-    for (i, &is_dense) in cfg.dense.iter().enumerate() {
-        if is_dense {
-            continue;
-        }
-        let short = format!("model.layers.{i}.mlp");
-        let long = format!("model.language_model.layers.{i}.mlp");
-        let Some(layer) = routed.get(&short).or_else(|| routed.get(&long)) else {
-            return Ok(None);
-        };
-        ensure!(
-            layer.hidden == cfg.hidden
-                && layer.experts == cfg.experts
-                && layer.global_intermediate == cfg.moe_intermediate
-                && layer.gated,
-            "invalid GLM Flash FITQ expert geometry at layer {i}"
-        );
-        if !layer
-            .tiers
-            .iter()
-            .map(|t| t.marker as usize)
-            .eq(FITQ_FQ_TIERS)
-        {
-            return Ok(None);
-        }
+    let Some(layers) = routed_layers(&cfg, &routed)? else {
+        return Ok(None);
+    };
+    for layer in &layers {
         ensure!(
             layer.matrix_bytes == inv.routed_per_rank[&layer.layer_prefix],
-            "GLM Flash FITQ routed staging disagrees with inventory at layer {i}"
+            "GLM Flash FITQ routed staging disagrees with inventory at {}",
+            layer.layer_prefix
         );
-        layers.push(layer);
     }
-    ensure!(
-        layers.len() == routed.len(),
-        "unexpected or ambiguous GLM Flash routed layer"
-    );
     let mut accounting = resident_accounting(&exact, &dense, &layers)?;
     ensure!(
         accounting.exact_bytes == inv.exact_bytes,
@@ -593,12 +607,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     // omit padding from the final view to the next layer's first view.
     let arena = WeightArenaLayout::new(
         "glmf/fitq2/routed",
-        layers.iter().flat_map(|layer| {
-            layer
-                .arena_regions
-                .iter()
-                .map(move |(name, bytes)| (format!("{}.{name}", layer.layer_prefix), *bytes))
-        }),
+        rank_arena_regions(layers.iter().copied()),
     )?;
     let padding = arena.padding_bytes() as u64;
     accounting.total_resident_bytes = accounting

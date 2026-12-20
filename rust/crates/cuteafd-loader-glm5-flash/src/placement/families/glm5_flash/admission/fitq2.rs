@@ -1,18 +1,117 @@
-//! Dense FITQ target alternatives for the GLM Flash physical solver.
+//! Local RTX FITQ target alternatives for the GLM Flash physical solver.
 use super::*;
-use crate::plan::families::glm5_flash::fitq2::{DenseRank, EMBEDDING};
+use crate::plan::families::glm5_flash::fitq2::{DenseRank, EMBEDDING, routed_layers};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::{
-    plan::checkpoint::CheckpointView, serving_capacity::WeightArenaLayout,
+    formats::fitq2::{ExpertTileOrder, plan_routed_staging, rank_arena_layout},
+    plan::checkpoint::CheckpointView,
+    plan::fitq_prefill::Policy,
+    serving_capacity::WeightArenaLayout,
 };
+use std::rc::Rc;
+
+/// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
+pub struct Rtx<'a> {
+    pub devices: &'a [i32],
+    pub policy: Policy,
+    /// Aligned scratch and FP32 output requests from the selected RTX package.
+    pub requests: [usize; 2],
+}
+
+struct Routed {
+    layouts: Vec<WeightArenaLayout>,
+    requests: [u64; 2],
+    staging: u64,
+}
+
+impl Routed {
+    fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>) -> Result<Self> {
+        let ranks = input.gpus.len();
+        ensure!(
+            input.spark_ranks == 0
+                && rtx.devices.len() == ranks
+                && rtx.devices.iter().all(|&id| id >= 0)
+                && (ranks == 1 || rtx.devices[0] != rtx.devices[1]),
+            "GLM Flash FITQ needs a distinct local RTX device for each rank"
+        );
+        ensure!(
+            rtx.requests.iter().all(|&bytes| bytes > 0),
+            "missing FITQ workspace request"
+        );
+        let mut layouts = Vec::new();
+        let mut staging = 0;
+        input.experts = input
+            .cfg
+            .dense
+            .iter()
+            .filter(|&&d| !d)
+            .map(|_| ExpertCost {
+                whole: Bytes2::default(),
+                half: [Bytes2::default(); 2],
+                tp2: ranks == 2,
+                whole_supported: ranks == 1,
+                spark_ok: false,
+            })
+            .collect();
+        ensure!(
+            input.onboard == Onboard::Auto || input.onboard == Onboard::Layers(input.experts.len()),
+            "local FITQ admission requires every routed layer on RTX"
+        );
+        for (rank, &device) in rtx.devices.iter().enumerate() {
+            let routed = plan_routed_staging(
+                view,
+                ranks,
+                rank,
+                false,
+                rtx.policy.routed(),
+                ExpertTileOrder::InputMajor,
+            )?;
+            let layers = routed_layers(input.cfg, &routed)?
+                .context("missing GLM Flash FITQ Q2/Q3 layers")?;
+            let layout = rank_arena_layout(device, "fitq2", &layers)?;
+            let mut end = 0;
+            for (layer, cost) in layers.iter().zip(&mut input.experts) {
+                ensure!(
+                    !layer.spark && layer.world == ranks && layer.rank == rank,
+                    "wrong FITQ RTX shard"
+                );
+                staging = staging.max(layer.transient_expert_staging_bytes);
+                // Attribute the gap before this layer to its prefix increment.
+                let (last, _) = layer
+                    .arena_regions
+                    .last()
+                    .context("empty FITQ expert layer")?;
+                let last = layout
+                    .view(&format!("{}.{last}", layer.layer_prefix))
+                    .context("missing FITQ arena view")?;
+                let next = last.offset() + last.bytes();
+                let part = if ranks == 1 {
+                    &mut cost.whole
+                } else {
+                    &mut cost.half[rank]
+                };
+                part.resident = (next - end) as u64;
+                end = next;
+            }
+            ensure!(layout.bytes() == end, "incomplete FITQ expert arena");
+            layouts.push(layout);
+        }
+        Ok(Self {
+            layouts,
+            requests: rtx.requests.map(|bytes| bytes as u64),
+            staging,
+        })
+    }
+}
 
 pub(super) struct Profile<'a> {
+    routed: Rc<Routed>,
     modes: Vec<LayerMode>,
     homes: Vec<Vec<DenseRank<'a>>>,
 }
 
 impl<'a> Profile<'a> {
-    fn new(view: &'a CheckpointView, input: &GlmfInputs<'_>) -> Result<Self> {
+    fn new(view: &'a CheckpointView, input: &GlmfInputs<'_>, routed: Rc<Routed>) -> Result<Self> {
         let ranks = input.gpus.len();
         let modes = modes(input);
         let owners = (input.attention.mode == AttentionPlacement::Layers).then(|| {
@@ -38,7 +137,48 @@ impl<'a> Profile<'a> {
             }
             homes.push(plans);
         }
-        Ok(Self { modes, homes })
+        Ok(Self {
+            modes,
+            homes,
+            routed,
+        })
+    }
+
+    pub(super) fn add_experts(
+        &self,
+        contract: &mut p::Contract,
+        rank: usize,
+        activation: &p::Activation,
+    ) -> Result<u64, p::Refusal> {
+        let layout = &self.routed.layouts[rank];
+        add_arena(
+            contract,
+            layout,
+            rank,
+            p::Lifetime::RESIDENT,
+            activation,
+            cuteafd_core::memory_layout::MemoryKind::Experts,
+        )?;
+        let requests = self.routed.requests;
+        let workspace = requests[0]
+            .checked_add(requests[1])
+            .ok_or(p::Refusal::Overflow("FITQ workspace"))?;
+        add_demand(
+            contract,
+            &Demand::new(
+                rank as u8,
+                Category::Workspace,
+                "FITQ RTX workspace",
+                workspace,
+                Basis::Exact,
+            ),
+            &requests,
+            format!("glmf.fitq2.workspace.{rank}"),
+            activation.clone(),
+        )?;
+        workspace
+            .checked_add(layout.bytes() as u64)
+            .ok_or(p::Refusal::Overflow("FITQ RTX budget"))
     }
 
     fn layouts(&self) -> Vec<Vec<WeightArenaLayout>> {
@@ -77,7 +217,8 @@ impl<'a> Profile<'a> {
             .iter()
             .map(DenseRank::peak_transient_bytes)
             .max()
-            .unwrap();
+            .unwrap()
+            .max(self.routed.staging);
         let pinned = plans
             .iter()
             .flat_map(|plan| plan.absorptions())
@@ -89,7 +230,7 @@ impl<'a> Profile<'a> {
         // the excess of the serial peak, never a second full scratch request.
         [
             ("glmf.fitq2.dense.mla", p::Location::PINNED, pinned),
-            ("glmf.fitq2.dense.load", p::Location::HOST, bytes - pinned),
+            ("glmf.fitq2.target.load", p::Location::HOST, bytes - pinned),
         ]
         .into_iter()
         .filter(|(_, _, size)| *size != 0)
@@ -103,7 +244,7 @@ impl<'a> Profile<'a> {
                     last: p::Phase::Load,
                 },
                 Category::Staging,
-                "FITQ dense reader",
+                "FITQ target reader",
             );
             let mut component =
                 p::Component::allocation(owner, p::ByteCurve::fixed(size, maximum), false, maximum);
@@ -113,13 +254,13 @@ impl<'a> Profile<'a> {
     }
 }
 
-/// Solve with caller-provided expert and workspace facts. Mount the returned
-/// dense ranks sequentially, in rank order. This does not qualify serving.
-pub fn admit_dense<'a>(
+/// Mount dense and routed ranks serially to reuse host staging. The selected
+/// expert budget includes execution workspace, excluding the driver tail.
+pub fn admit_rtx<'a>(
     view: &'a CheckpointView,
     mut input: GlmfInputs<'_>,
     sms: usize,
-    rtx_experts: bool,
+    rtx: Rtx<'_>,
     mut process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let ranks = input.gpus.len();
@@ -136,6 +277,7 @@ pub fn admit_dense<'a>(
             && process.shared_arenas.is_empty()
             && process.native_load.is_none()
             && process.mount_load.is_none()
+            && process.retained_expert_metadata.is_empty()
             && !process.push_required,
         "conflicting GLM Flash target owners"
     );
@@ -150,7 +292,8 @@ pub fn admit_dense<'a>(
     // Apply the same two-GPU contract as the launch planner before building
     // either whole-MLA profile. TP1 uses Heads with whole tensors.
     resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
-    let primary = Profile::new(view, &input)?;
+    let routed = Rc::new(Routed::new(view, &mut input, rtx)?);
+    let primary = Profile::new(view, &input, routed.clone())?;
     input.resident = primary.resident();
     process.target_arenas = primary.layouts();
     let mut profiles = vec![primary];
@@ -159,12 +302,12 @@ pub fn admit_dense<'a>(
     {
         let mut alternate = input.clone();
         alternate.attention.first_owner ^= 1;
-        let profile = Profile::new(view, &alternate)?;
+        let profile = Profile::new(view, &alternate, routed)?;
         process.alternate_resident = Some(profile.resident());
         process.alternate_target_arenas = profile.layouts();
         profiles.push(profile);
     }
-    let admitted = prepare_targets(&input, sms, rtx_experts, process, Some(&profiles))?.admit()?;
+    let admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));
     let profile = profiles
@@ -208,9 +351,19 @@ mod tests {
         let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
         input.attention.mode = AttentionPlacement::Layers;
         let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-        let err = admit_dense(view, input, 188, true, process)
-            .err()
-            .context("accepted TP1 Layers")?;
+        let err = admit_rtx(
+            view,
+            input,
+            188,
+            Rtx {
+                devices: &[0],
+                policy: Policy::Exact,
+                requests: [1, 1],
+            },
+            process,
+        )
+        .err()
+        .context("accepted TP1 Layers")?;
         assert!(matches!(
             err.downcast_ref::<PlacementError>(),
             Some(PlacementError::AttentionPlacement {
@@ -222,7 +375,31 @@ mod tests {
     }
 
     #[test]
-    fn glmf_fitq2_dense_admission() -> Result<()> {
+    fn glmf_fitq2_rejects_duplicate_devices() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 512, 256)?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 0;
+        let err = Routed::new(
+            view,
+            &mut input,
+            Rtx {
+                devices: &[1, 1],
+                policy: Policy::Exact,
+                requests: [3 << 20, 2 << 20],
+            },
+        )
+        .err()
+        .context("accepted duplicate physical devices")?;
+        assert!(err.to_string().contains("distinct local RTX device"));
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_local_admission() -> Result<()> {
         let dir = tempfile::tempdir()?;
         generate_with_geometry(dir.path(), 512, 8192)?;
         let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
@@ -247,7 +424,25 @@ mod tests {
             input.drafter_bytes = 0;
             input.drafter_weights = ResidentWeights(0);
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-            let (admitted, plans) = admit_dense(view, input, 188, true, process)?;
+            let devices = &[3, 1][..ranks];
+            let requests = [3 << 20, 2 << 20];
+            let policy = if expected == 1 {
+                Policy::Int8
+            } else {
+                Policy::Exact
+            };
+            input.experts.clear();
+            let (admitted, plans) = admit_rtx(
+                view,
+                input,
+                188,
+                Rtx {
+                    devices,
+                    policy,
+                    requests,
+                },
+                process,
+            )?;
             let home = usize::from(embedding_home(&admitted.placement));
             assert_eq!(home, expected);
             let facts = &admitted.solved.facts;
@@ -272,7 +467,7 @@ mod tests {
             let staging = facts
                 .allocations
                 .iter()
-                .filter(|a| a.group == "FITQ dense reader")
+                .filter(|a| a.group == "FITQ target reader")
                 .collect::<Vec<_>>();
             let peak = plans
                 .iter()
@@ -319,6 +514,67 @@ mod tests {
                         == cuteafd_loader_placement::shared::dense_read::DEVICE_STAGING_OWNER)
             );
             for (rank, plan) in plans.iter().enumerate() {
+                let staged = plan_routed_staging(
+                    view,
+                    ranks,
+                    rank,
+                    false,
+                    policy.routed(),
+                    ExpertTileOrder::InputMajor,
+                )?;
+                let layers = routed_layers(&cfg, &staged)?.unwrap();
+                let experts = rank_arena_layout(devices[rank], "fitq2", &layers)?;
+                assert_eq!(
+                    experts.bytes() as u64,
+                    layers.iter().map(|l| l.arena_bytes).sum::<u64>() + 240
+                );
+                let location = p::Location::coordinator(rank as u8);
+                let weights = facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.location == location && a.category == Category::Experts)
+                    .collect::<Vec<_>>();
+                assert_eq!(weights.len(), 1);
+                assert_eq!(weights[0].id, experts.id());
+                assert_eq!(weights[0].bytes, experts.bytes() as u64);
+                assert_eq!(
+                    facts
+                        .resident_weights
+                        .iter()
+                        .filter(|w| w.id == experts.id())
+                        .map(|w| (w.location, w.weights.0))
+                        .collect::<Vec<_>>(),
+                    [(location, experts.bytes() as u64)]
+                );
+                let workspace = facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.location == location && a.group == "FITQ RTX workspace")
+                    .collect::<Vec<_>>();
+                assert_eq!(workspace.len(), 1);
+                assert_eq!(workspace[0].bytes, requests.iter().sum::<usize>() as u64);
+                assert!(
+                    !facts
+                        .resident_weights
+                        .iter()
+                        .any(|w| w.id == workspace[0].id)
+                );
+                assert_eq!(
+                    facts
+                        .allocation_granularity
+                        .iter()
+                        .flat_map(|tail| &tail.backings)
+                        .filter(|b| b.backing == workspace[0].id)
+                        .flat_map(|b| b.requests.iter().copied())
+                        .collect::<Vec<_>>(),
+                    requests.map(|bytes| bytes as u64)
+                );
+                let peak = if ranks == 1 {
+                    admitted.placement.expert_ranges[rank].peak_bytes
+                } else {
+                    admitted.placement.tp2.as_ref().unwrap().peak_bytes[rank]
+                };
+                assert_eq!(peak, weights[0].bytes + workspace[0].bytes);
                 let layout = plan.layout();
                 let roots = facts
                     .allocations
