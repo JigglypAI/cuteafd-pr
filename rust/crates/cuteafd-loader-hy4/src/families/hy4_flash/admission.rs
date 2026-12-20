@@ -199,13 +199,7 @@ pub fn build_spark_charges(
         ingress: cuteafd_core::SparkIngress::Fp8K32,
         partial_reply_bytes: None,
     };
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
-    let rings = cuteafd_core::SparkRings {
-        max_frame_bytes: rings.max_frame_bytes,
-        depth: rings.depth,
-        slot_bytes: rings.slot_bytes,
-        alignment: rings.alignment,
-    };
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)?;
     let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
         .context("Spark runtime residual")?;
     let geometry = cuteafd_core::ExpertGeometry::HY4_FLASH;

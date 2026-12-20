@@ -6502,6 +6502,52 @@ fn v4_pro_exl3_tp6_and_explicit_refusal_keep_default_fallback_reason() {
 }
 
 #[test]
+fn direct_launch_spark_ring_overrides() -> anyhow::Result<()> {
+    use cuteafd_loader_hy4::placement::families::{hy4, hy4_flash};
+    use cuteafd_loader_inkling2::placement::families::inkling2;
+    use cuteafd_loader_minimax_m3::placement::families::minimax_m3;
+    use cuteafd_loader_placement::placement::planner::PrefillShape;
+    use cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS;
+
+    const CHILD: &str = "CUTEAFD_TEST_DIRECT_RING_CHILD";
+    const DEPTH: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+    const SLOT: &str = "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES";
+    let Ok(case) = std::env::var(CHILD) else {
+        for (case, depth, slot) in [("default", "", ""), ("custom", "3", "4194304"),
+            (DEPTH, "9", ""), (SLOT, "", "0")] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["direct_launch_spark_ring_overrides", "--nocapture"])
+                .env(CHILD, case).env(DEPTH, depth).env(SLOT, slot).output()?;
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{case}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    };
+    let shape = PrefillShape { rows: 256, waves: 1 };
+    let ingress = cuteafd_core::SparkIngress::Fp8K32;
+    for ranks in [0, 2] {
+        for result in [
+            hy4::spark_link(0, ranks, shape, Default::default()),
+            hy4_flash::spark_link(0, ranks, shape, Default::default()),
+            inkling2::spark_link(0, ranks, shape, Default::default(), ingress),
+            minimax_m3::spark_link(0, ranks, shape, Default::default(), ingress),
+        ] {
+            if ranks == 0 {
+                assert!(result?.is_empty());
+            } else if case == DEPTH || case == SLOT {
+                assert!(result.unwrap_err().to_string().contains(&case));
+            } else {
+                let expected = if case == "custom" {
+                    cuteafd_core::SparkRings { depth: 3, slot_bytes: 4 << 20, ..DEFAULT_SPARK_RINGS }
+                } else { DEFAULT_SPARK_RINGS };
+                assert_eq!(result?[0].geometry().endpoints.rings, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_onboard_preserves_invalid_ring_refusals() -> anyhow::Result<()> {
     const CHILD: &str = "CUTEAFD_TEST_INVALID_RING_CHILD";
     const KEY: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";

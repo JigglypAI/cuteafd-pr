@@ -421,6 +421,7 @@ fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::R
     use cuteafd_loader_placement::{placement::SparkAssignment, placement::SparkResidentLayout, placement::SparkWorkingSet};
     use crate::{placement::families::inkling2 as shared, placement::families::inkling2::SparkCharge};
     use cuteafd_loader_placement::placement::planner::PrefillShape;
+    let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
     for kind in [Fixture::Mxfp8, Fixture::Mixed] {
         let (dir, config, _) = fixture(kind);
         let checkpoint = Checkpoint::open(dir.path())?;
@@ -454,9 +455,6 @@ fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::R
                 assert_eq!(charges[count][rank].experts,expected);
                 let owners = executions.workspace_bytes(|extent| cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes(
                     &catalog,"inkling2",&working,rank,extent))?.unwrap().total().unwrap();
-                let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(shared::LANES as usize);
-                let rings = cuteafd_core::SparkRings { max_frame_bytes:rings.max_frame_bytes,depth:rings.depth,
-                    slot_bytes:rings.slot_bytes,alignment:rings.alignment };
                 let endpoint = cuteafd_core::SparkEndpoint { ring_depth:None,capacity:shape.rows as u32,
                     ingress,partial_reply_bytes:None };
                 let io = working.rank_endpoints_io(rank,cuteafd_core::ExpertGeometry::INKLING2,&[endpoint],rings)?;

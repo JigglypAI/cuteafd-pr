@@ -215,14 +215,13 @@ pub fn spark_link(gpu: u8, ranks: usize, prefill: PrefillShape, replies: SparkRe
     ingress: cuteafd_core::SparkIngress) -> Result<Vec<cuteafd_loader_placement::placement::PreparedSparkLink>, Refusal> {
     use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::SparkIntakeCandidates};
     if ranks == 0 { return Ok(Vec::new()); }
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks).map_err(invalid)?;
     Ok(vec![PreparedSparkLink::endpoint("inkling2.spark", gpu, SparkEndpointOwners { ranks,
         geometry: cuteafd_core::ExpertGeometry::INKLING2,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(prefill.rows).map_err(|_| Refusal::Overflow("Inkling 2 transport rows"))?,
             ingress, partial_reply_bytes: None },
-        rings: cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-            slot_bytes: rings.slot_bytes, alignment: rings.alignment } },
+        rings },
         usize::try_from(prefill.waves).map_err(|_| Refusal::Overflow("Inkling 2 transport waves"))?,
         true, true, SparkIntakeCandidates::Probed, replies.prefill(false), Lifetime::TARGET)?])
 }

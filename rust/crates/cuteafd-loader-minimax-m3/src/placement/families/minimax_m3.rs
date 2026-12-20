@@ -429,14 +429,13 @@ pub fn spark_link(gpu: u8, ranks: usize, prefill: PrefillShape, replies: SparkRe
     use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::SparkIntakeCandidates};
     if gpu != 0 { return Err(invalid("the sole minimax.spark endpoint belongs on GPU0")); }
     if ranks == 0 { return Ok(Vec::new()); }
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks).map_err(invalid)?;
     Ok(vec![PreparedSparkLink::endpoint("minimax.spark", gpu, SparkEndpointOwners { ranks,
         geometry: cuteafd_core::ExpertGeometry::MINIMAX_M3,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,
             capacity: u32::try_from(prefill.rows).map_err(|_| Refusal::Overflow("MiniMax transport rows"))?,
             ingress, partial_reply_bytes: None },
-        rings: cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-            slot_bytes: rings.slot_bytes, alignment: rings.alignment } },
+        rings },
         usize::try_from(prefill.waves).map_err(|_| Refusal::Overflow("MiniMax transport waves"))?,
         true, true, SparkIntakeCandidates::Probed, replies.prefill(false), Lifetime::TARGET)?])
 }

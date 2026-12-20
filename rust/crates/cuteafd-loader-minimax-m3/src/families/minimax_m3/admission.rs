@@ -184,9 +184,7 @@ pub fn spark_charges_for_rows(checkpoint:&cuteafd_loader_placement::plan::Checkp
     let executions = shared::spark_executions_for_rows(prefill,decode_rows)?;
     let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: u32::try_from(prefill.rows)?,
         ingress, partial_reply_bytes: None };
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(shared::LANES as usize);
-    let rings = cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-        slot_bytes: rings.slot_bytes, alignment: rings.alignment };
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)?;
     let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime residual")?;
     let geometry = cuteafd_core::ExpertGeometry::MINIMAX_M3;
     // One installed NVFP4 group per rank: equal native slices, one scratch arena.
