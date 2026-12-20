@@ -268,6 +268,7 @@ fn native_packed_text_matches_singleton_heads_and_cache() -> Result<()> {
     })
 }
 
+#[cfg(test)]
 fn bms_restore(mut args: GoldenArgs, record: cuteafd_core::MlaKvLayout) -> Result<GoldenArgs> {
     let engine = &mut args.serve.engine;
     ensure!(record.is_bms() && engine.mtp == 0 && engine.prefix.host_cache_bytes.enabled(),
