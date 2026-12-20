@@ -1753,7 +1753,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// layout are other bytes, so a host page of one identity is never shared into another's.
     pub(super) fn identities<F: PrefixFamily<M>>(&self, family: &F, identity: &PrefixIdentity, tokens: &[u32],
         media: &[MediaSpan], pages: &[u32], approximate_from: Option<usize>) -> Vec<DevicePageId> {
-        let chain = if family.write_frontier(tokens.len()) == tokens.len() {
+        let chain = if family.host_pages_by_tokens() && family.write_frontier(tokens.len()) == tokens.len() {
             let exact = approximate_from.unwrap_or(tokens.len()).min(tokens.len());
             page_chain_media(&tokens[..exact], media, self.layout.page_rows)
         } else { Vec::new() };

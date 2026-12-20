@@ -343,6 +343,11 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     fn record_format(&self) -> PrefixIdentity {
         PrefixIdentity::NATIVE
     }
+    /// Can independently computed full pages share host storage by token prefix?
+    /// If prefill shape can change their bytes, share only the same allocation generation.
+    fn host_pages_by_tokens(&self) -> bool {
+        true
+    }
     /// Earliest retained row a continuing writer may change. Lagging predictors can write
     /// before the target frontier; capture and restore must privately copy those pages.
     fn write_frontier(&self, len: usize) -> usize {

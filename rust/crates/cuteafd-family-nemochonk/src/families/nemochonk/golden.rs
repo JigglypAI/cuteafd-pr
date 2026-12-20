@@ -789,14 +789,14 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                 digests.insert(format!("r{rank}_gdp_b{block:02}_conv"), hex_digest(h_c));
             }
 
-            let mut h_dsa = Sha256::new();
             for (page_idx, &page) in p.pages[..used_pages].iter().enumerate() {
+                let mut h_dsa = Sha256::new();
                 let rows = page_rows(p.len, page_idx);
                 for view in dsa.page_copy_views(page as usize, rows)? {
                     self.read_hash(view, &mut h_dsa)?;
                 }
+                digests.insert(format!("r{rank}_dsa_kv_and_indexer_page{page_idx}"), hex_digest(h_dsa));
             }
-            digests.insert(format!("r{rank}_dsa_kv_and_indexer"), hex_digest(h_dsa));
             if self.adapter.shape().kv.dsa.bms_layout().is_some() {
                 let open = dsa.open.as_ref().context("BMS digest missing open pages")?;
                 // Only committed BF16 rows survive a mark. Cold staging can still contain

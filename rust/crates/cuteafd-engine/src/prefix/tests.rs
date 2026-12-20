@@ -109,6 +109,7 @@ struct Fake {
     slots: usize,
     queue: RefCell<Vec<Op>>,
     writable_lag: usize,
+    shape_dependent: bool,
     fail_restore: Cell<bool>,
     fail_discard: Cell<bool>,
     fail_draft_admission: Cell<bool>,
@@ -142,7 +143,7 @@ impl Fake {
     fn new(pages: usize, rings: usize, slots: usize) -> Self {
         let bytes = (pages * ROWS + rings * RING + slots * WINDOW) * ROW;
         let mem = Rc::new(RefCell::new(StubCopyEngine::new(CopyModel::default(), bytes, 1 << 26)));
-        Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), epoch: Cell::new(0), drains: Cell::new(0),
+        Self { mem, pages, rings, slots, writable_lag: 0, shape_dependent: false, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), epoch: Cell::new(0), drains: Cell::new(0),
             rule: ReuseRule::EXACT, open_page: OpenPageRows::NoBmsPages, markless: false, pooled: false, split_mark: false, reserved: 0, draft: RefCell::new(None) }
     }
     /// Marks in pool pages: no arena slot exists (any use of one panics). `pages` pages hand
@@ -245,6 +246,9 @@ impl Fake {
 
 impl PrefixFamily for Fake {
     type Placement = Placement;
+    fn host_pages_by_tokens(&self) -> bool {
+        !self.shape_dependent
+    }
     fn write_frontier(&self, len: usize) -> usize {
         len.saturating_sub(self.writable_lag)
     }
@@ -2248,6 +2252,31 @@ fn lagging_predictor_readers_and_writer_cannot_mutate_retained_snapshot() {
             }
         }
     }
+}
+
+#[test]
+fn shape_dependent_host_pages_preserve_the_deeper_cold_prefill() {
+    let fake = Fake { shape_dependent: true, ..Fake::new(24, 2, 2) };
+    let mut cache = cache(&fake, 2, 1 << 20);
+    let tokens = seq(100, 2 * ROWS);
+    let placement = |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 };
+    // Same first page of tokens, distinct bytes from two cold prefill shapes.
+    for (epoch, len) in [(0, ROWS), (1, 2 * ROWS - 1)] {
+        fake.epoch.set(epoch);
+        let mut p = cache.admit_cold(&fake, len, tokens.len(), placement).unwrap().placement;
+        fake.forward(&mut p, &tokens[..len]).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &tokens[..len], &p, After::default()).unwrap());
+        fake.mem.borrow_mut().advance(10_000_000);
+        cache.tick();
+        cache.release(&fake, &p.pages).unwrap();
+        cache.clear(&fake).unwrap();
+    }
+    let mut hit = cache.admit(&fake, &tokens, tokens.len(), false, placement).unwrap();
+    assert!(hit.source.unwrap().host);
+    assert_eq!(hit.resume, tokens.len() - 1);
+    fake.forward(&mut hit.placement, &tokens).unwrap();
+    cache.release(&fake, &hit.placement.pages).unwrap();
+    cache.clear(&fake).unwrap();
 }
 
 #[test]
