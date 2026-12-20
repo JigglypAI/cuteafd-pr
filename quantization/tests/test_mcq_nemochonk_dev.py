@@ -3,6 +3,7 @@
 Excluded from standard/full ``cpu-gate`` runs; invoke explicitly via:
   scripts/dev/cpu-gate --task <name> --dev quantization/tests/test_mcq_nemochonk_dev.py
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,7 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     for bits, bar in encode.ERROR_BARS.items():
         monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
+    monkeypatch.setattr(quantize, "quant_stream_scope", lambda device: contextlib.nullcontext(HostStream()))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: stream)
     monkeypatch.setattr(encode, "FITQ_BEAM", 1)

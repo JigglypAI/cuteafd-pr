@@ -4,6 +4,7 @@ An MC recipe: K8/K6 core views, MXFP4 routed experts encoded from their dequanti
 the drafter. The calibration path is held to the reference's one-call forward by the layer probe, one block of every
 kind; one complete run goes through the CLI to a verified package, and a kill mid-layer restarts byte-identical.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -523,6 +524,7 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     probe_hessian = {"H": torch.eye(128, dtype=torch.float32) * 16.0, "count": 16, "finalized": False}
     with monkeypatch.context() as real_patch:
         real_patch.setattr(quantize_mod, "get_quant_stream", lambda device: HostStream())
+        real_patch.setattr(quantize_mod, "quant_stream_scope", lambda device: contextlib.nullcontext(HostStream()))
         real_patch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
         real_patch.setattr(torch.cuda, "stream", lambda stream: stream)
         for bits in contract_widths:

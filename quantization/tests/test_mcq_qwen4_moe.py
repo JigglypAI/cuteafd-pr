@@ -1,6 +1,7 @@
 """The Qwen4 MoE adapter on a small snapshot with the real config shape (CPU), on the vendor Transformers 5.26.0
 overlay: collected with the suite, the module re-runs itself there (``mcq_vendor_overlay``); without the overlay it skips.
 """
+import contextlib
 import json
 from pathlib import Path
 import sys
@@ -142,6 +143,7 @@ else:
         quant = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
         with monkeypatch.context() as patch:
             patch.setattr(quant, "get_quant_stream", lambda device: torch.cpu.current_stream())
+            patch.setattr(quant, "quant_stream_scope", lambda device: contextlib.nullcontext(torch.cpu.current_stream()))
             patch.setattr(torch.cuda, "current_stream", lambda device=None: torch.cpu.current_stream())
             patch.setattr(torch.cuda, "stream", torch.cpu.stream)
             encoded = encode.encode_capture({"lm_head": head.head}, calibrate.raw_hessian(acc), "cpu",

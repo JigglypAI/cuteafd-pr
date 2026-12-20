@@ -43,6 +43,22 @@ ALLOWED = {
     "scripts/launch/spark-memory-probe.py": ["PRE_MOVE_CACHE = Path('.cache/cuteafd/spark-idle-memory.json')"],
     # Proves the pre-move builds tree is never admitted as a build root.
     "rust/crates/cuteafd-core/src/paths.rs": ['let safe_legacy = home.join(".cache/cuteafd/builds");'],
+    # Multi-host cache GC (#1048) sweeps pre-move legacy ~/.cache/cuteafd scraps
+    # (G5/G8) while preserving fidelity, bench, console, and instances.
+    "scripts/lib/cache_gc_host_agent.py": [
+        "# 10. G5 / G6 / G8: Strictly guarded secondary roots (legacy ~/.cache/cuteafd, remote work/scratch,",
+        "# 10a. G8a: Legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/ or builds/wip-* owner dirs).",
+    ],
+    "scripts/lib/cache_gc_multihost.py": [
+        "DEFAULT_LEGACY_CACHE_ROOT = '~/.cache/cuteafd'",
+    ],
+    "scripts/tests/test_cache_gc_multihost.py": [
+        "`~/.cache/cuteafd/{builds,wip-run}` even under Clean All (`older_than_hours=3`).",
+        "# G8a: legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/, NEVER builds/wip-*, >=72h!)",
+        '"""Review #3633 NIT 10: `/tmp` and `~/.cache/cuteafd` defaults apply for remote hosts even',
+        "monkeypatch.setattr(mh, 'DEFAULT_LEGACY_CACHE_ROOT', '~/.cache/cuteafd')",
+        "assert captured['cassowary']['legacy_cache_root'] == '~/.cache/cuteafd'",
+    ],
 }
 
 

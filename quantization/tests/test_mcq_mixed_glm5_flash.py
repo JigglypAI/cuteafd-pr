@@ -1,5 +1,6 @@
 """A whole tiny GLM Flash run with routed experts at 3 and 4 bits: dense layers, both cores, the head and the drafter, the
 real FITQ encoder on the CPU with a small beam, a kill between two encodes, and ``verify``."""
+import contextlib
 import json
 from pathlib import Path
 import sys
@@ -35,6 +36,7 @@ def snapshot(tmp_path, monkeypatch):
     for bits, bar in encode.ERROR_BARS.items():
         monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
+    monkeypatch.setattr(quantize, "quant_stream_scope", lambda device: contextlib.nullcontext(HostStream()))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: stream)
     monkeypatch.setattr(encode, "FITQ_BEAM", 1)

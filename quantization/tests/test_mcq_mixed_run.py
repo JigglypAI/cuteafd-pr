@@ -1,6 +1,7 @@
 """Whole tiny Qwen4 MoE runs with routed experts at two widths, chosen and encoded in one pass, with the real FITQ
 encoder on the CPU, on the vendor Transformers 5.26.0 overlay: collected with the suite, the module re-runs itself there
 (``mcq_vendor_overlay``); without the overlay it skips."""
+import contextlib
 from pathlib import Path
 import sys
 
@@ -57,6 +58,7 @@ else:
             for bits, bar in encode.ERROR_BARS.items():
                 patch.setitem(encode.ERROR_BARS, bits, 3 * bar)      # the worst matrix needs 2.5
             patch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
+            patch.setattr(quantize, "quant_stream_scope", lambda device: contextlib.nullcontext(HostStream()))
             patch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
             patch.setattr(torch.cuda, "stream", lambda stream: stream)
             patch.setattr(encode, "FITQ_BEAM", 1)
