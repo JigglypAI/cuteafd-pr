@@ -432,8 +432,16 @@ def stubbed_sparkinfer(monkeypatch):
         compile_nemochonk_latent_rmsnorm_aot=rec("compile_nemochonk_latent_rmsnorm_aot"),
         compile_nemochonk_expert_input_quant_aot=rec("compile_nemochonk_expert_input_quant_aot"),
     )
+    k1_mod = stub_mod("b12x.integration.cuteafd._nemochonk_k1", _compile_rows=rec("_compile_rows"))
+    bms_mod = stub_mod(
+        "b12x.integration.cuteafd.gqa_bms_seal",
+        compile_gqa_bms_open_pack_aot=rec("compile_gqa_bms_open_pack_aot"),
+        compile_gqa_bms_seal_aot=rec("compile_gqa_bms_seal_aot"),
+        compile_gqa_bms_seal_from_launch_rows_aot=rec("compile_gqa_bms_seal_from_launch_rows_aot"),
+    )
     attn_mod = stub_mod(
         "b12x.integration.cuteafd.nemochonk_attn",
+        _compile_sparse_mqa=rec("_compile_sparse_mqa"),
         compile_nemochonk_wide_residual_write_aot=rec("compile_nemochonk_wide_residual_write_aot"),
         compile_nemochonk_wide_residual_read_norm_aot=rec("compile_nemochonk_wide_residual_read_norm_aot"),
         compile_nemochonk_wide_residual_write_read_norm_aot=rec(
@@ -469,6 +477,8 @@ def stubbed_sparkinfer(monkeypatch):
         nemochonk_gdp=gdp_mod,
         nemochonk_router=router_mod,
         nemochonk_attn=attn_mod,
+        _nemochonk_k1=k1_mod,
+        gqa_bms_seal=bms_mod,
         native_projection=proj_mod,
         dense_mxfp8=mxfp8_mod,
         native_dense=dense_mod,
