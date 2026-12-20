@@ -203,7 +203,7 @@ mod tests {
             execution::{encode_packed_page_tables, Tables},
             scheduler::PackedSegmentRef,
             layers::{check_dsa_indexer_reuse, validate_dsa_mode, DsaKv, DsaSegment},
-            state::GdpStateLayout, workspace::Workspace,
+            state::GdpStateLayout, workspace::{BmsSingleton, Workspace},
         };
         use std::rc::Rc;
         use crate::shared::{bms_seal::commit_seals, memory::device::Stream, prefix::view};
@@ -436,6 +436,10 @@ mod tests {
                 let mut mask = vec![-1; 129];
                 mask[128] = 1;
                 unit.reset_step_state();
+                unit.bms_singleton.set(Some(BmsSingleton {
+                    start: 0,
+                    call_end: 129,
+                }));
                 fixture.record_program_launches(&library)?;
                 // SAFETY: the fixture retains both workspaces on the same
                 // stream. No decode work or embedding overlaps this unit.
@@ -467,6 +471,7 @@ mod tests {
                 assert_eq!(actual, mask.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
                 unit.reset_step_state();
                 assert!(unit.interior.borrow().is_none());
+                assert!(unit.bms_singleton.get().is_none());
                 target.retire();
                 assert!(decode.batch(block, 2, 3).is_err());
                 assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 1, 2).is_err());

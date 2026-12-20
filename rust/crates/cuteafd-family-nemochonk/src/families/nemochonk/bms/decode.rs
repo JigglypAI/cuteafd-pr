@@ -3,7 +3,7 @@
 use super::super::{
     layers::{carve_dsa_stage, validate_dsa_segments, DsaBatch, DsaKv, DsaSegment},
     state::DsaBank,
-    workspace::Workspace,
+    workspace::{BmsSingleton, Workspace},
 };
 use super::{bind_target_reader, WriterPackage};
 use crate::shared::{
@@ -27,6 +27,29 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
     workspace::Phase,
 };
 use std::rc::Rc;
+
+fn check_interior(
+    phase: Phase,
+    rows: usize,
+    packed_max: Option<usize>,
+    singleton: Option<BmsSingleton>,
+    present: bool,
+) -> Result<()> {
+    let page = cuteafd_core::KV_BMS_SEAL_ROWS;
+    let required = match (phase, packed_max, singleton) {
+        (Phase::Decode, None, None) => false,
+        (Phase::Prefill, Some(widest), None) => widest > page,
+        (Phase::Prefill, None, Some(BmsSingleton { start, call_end })) => {
+            let end = start.checked_add(rows).context("BMS frontier overflow")?;
+            let seals = cuteafd_core::prefill_seals(start..end, call_end)?;
+            // A resumed page seals from staging only after attention.
+            start % page == 0 && !seals.before.is_empty()
+        }
+        _ => anyhow::bail!("invalid BMS launch scope"),
+    };
+    ensure!(present == required, "missing or misplaced BMS interior seals");
+    Ok(())
+}
 
 pub struct TargetDecode<'a> {
     bank: Rc<DsaBank<'a>>,
@@ -319,15 +342,13 @@ impl<'a> TargetDecode<'a> {
         let stage = carve_dsa_stage(ws, &self.cfg, self.cfg.dsa.n_heads, rows)?;
         let physical = ws.rows("dsa.slots", 0, rows, 1, 8)?;
         let interior = ws.interior.borrow();
-        let widest = segments.iter().map(|s| s.rows).max().unwrap_or(rows);
-        // A full one-page singleton has a launch-row seal only when
-        // nonterminal. Packed members always end their own seal scope.
-        let page = cuteafd_core::KV_BMS_SEAL_ROWS;
-        let one_page_unit = !decode && segments.is_empty() && widest == page;
-        ensure!(
-            one_page_unit || interior.is_some() == (!decode && widest > page),
-            "missing or misplaced BMS interior seals"
-        );
+        check_interior(
+            ws.phase,
+            rows,
+            segments.iter().map(|s| s.rows).max(),
+            ws.bms_singleton.get(),
+            interior.is_some(),
+        )?;
         let slot_plane = if interior.is_some() {
             "tokens"
         } else {
@@ -454,5 +475,32 @@ impl<'a> TargetDecode<'a> {
         })?;
         open.failed.set(false);
         Ok(stage[3])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bms_launch_requires_exact_interior_seal_presence() -> Result<()> {
+        let page = cuteafd_core::KV_BMS_SEAL_ROWS;
+        let check = |start, rows, call_end, present| {
+            let scope = BmsSingleton { start, call_end };
+            check_interior(Phase::Prefill, rows, None, Some(scope), present)
+        };
+        // Equal launch widths on opposite sides of a call boundary.
+        check(page, page, 3 * page, true)?;
+        assert!(check(page, page, 3 * page, false).is_err());
+        check(2 * page, page, 3 * page, false)?;
+        assert!(check(2 * page, page, 3 * page, true).is_err());
+        check(1, page - 1, 3 * page, false)?;
+        assert!(check(1, page - 1, 3 * page, true).is_err());
+        assert!(check_interior(Phase::Prefill, page, None, None, false).is_err());
+        check_interior(Phase::Prefill, 2 * page, Some(page), None, false)?;
+        assert!(check_interior(Phase::Prefill, 2 * page, Some(page), None, true).is_err());
+        assert!(check_interior(Phase::Prefill, 2 * page, Some(page + 1), None, false).is_err());
+        assert!(check_interior(Phase::Decode, page, None, None, true).is_err());
+        Ok(())
     }
 }

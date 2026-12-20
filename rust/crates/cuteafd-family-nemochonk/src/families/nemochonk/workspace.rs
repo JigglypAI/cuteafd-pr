@@ -74,6 +74,12 @@ pub fn carve(step: &RankStep<'_>, phase: Phase, rows: usize) -> Result<(Vec<(&'s
     carve_list(&step.planes(phase, rows as u64)?)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BmsSingleton {
+    pub start: usize,
+    pub call_end: usize,
+}
+
 pub struct Workspace<'a> {
     pub owner: &'static str,
     pub phase: Phase,
@@ -85,6 +91,8 @@ pub struct Workspace<'a> {
     // A BMS seal list reuses dsa.slots once the last attention reader has issued.
     // Only a new physical slot upload can restore its mapping.
     dsa_mapping_rows: Cell<Option<usize>>,
+    // Independent of the seal upload so launch can detect a missing list.
+    pub(super) bms_singleton: Cell<Option<BmsSingleton>>,
     pub(super) interior: std::cell::RefCell<Option<crate::shared::bms_kernels::WaveSeals>>,
 }
 
@@ -122,6 +130,7 @@ impl<'a> Workspace<'a> {
             planes,
             last_indexer_block: Cell::new(None),
             dsa_mapping_rows: Cell::new(None),
+            bms_singleton: Cell::new(None),
             interior: Default::default(),
         })
     }
@@ -156,6 +165,7 @@ impl<'a> Workspace<'a> {
             planes,
             last_indexer_block: Cell::new(None),
             dsa_mapping_rows: Cell::new(None),
+            bms_singleton: Cell::new(None),
             interior: Default::default(),
         })
     }
@@ -170,6 +180,7 @@ impl<'a> Workspace<'a> {
     /// Clear per-step transient invariants (such as the active DSA indexer owner) at step start.
     pub fn reset_step_state(&self) {
         self.last_indexer_block.set(None);
+        self.bms_singleton.set(None);
         self.interior.borrow_mut().take();
         self.dsa_mapping_rows.set(None);
     }
