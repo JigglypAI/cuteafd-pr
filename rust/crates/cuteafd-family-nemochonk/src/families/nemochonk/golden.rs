@@ -2967,9 +2967,9 @@ mod tests {
             }
             NanoMode::I8Draft { hosted } => {
                 ensure!(
-                    matches!(layout, GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8)
+                    super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout)
                         && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
-                    "expected FP8 or i8 target with depth-three native MTP"
+                    "expected FP8 or K1 target with depth-three native MTP"
                 );
                 resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
                 hosted

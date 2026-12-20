@@ -1201,6 +1201,14 @@ pub fn bind_gdp_commit<'a>(
 }
 
 #[cfg(test)]
+pub(super) const NANO_I8_DRAFT_TARGETS: [GqaRowServingLayout; 4] = [
+    GqaRowServingLayout::Fp8,
+    GqaRowServingLayout::I8,
+    GqaRowServingLayout::I8I4,
+    GqaRowServingLayout::I4,
+];
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::families::nemochonk::options::{self, tests::nano_config};
@@ -1227,13 +1235,13 @@ mod tests {
         let mut resolved = options::resolve(&args, &cfg, true, 0)?;
         ensure!(resolved.mtp > 0);
         resolved.kv.draft = GqaPlaneKvLayout::I8;
-        // When both caches use i8 the same sparse decode export serves both roles.
-        for target in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I8] {
+        check_mtp_kv(&programs, &cfg, &resolved)?;
+        // Only i8 shares the draft reader. Other targets need both decode exports.
+        for target in NANO_I8_DRAFT_TARGETS {
             resolved.kv.dsa = target;
-            check_mtp_kv(&programs, &cfg, &resolved)?;
             let names = required_program_names(&cfg, &resolved)?;
             let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
-            ensure!(missing.is_empty(), "missing MTP package exports: {missing:?}");
+            ensure!(missing.is_empty(), "missing {target:?} target / i8 MTP package exports: {missing:?}");
         }
         Ok(())
     }
