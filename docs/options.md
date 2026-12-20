@@ -161,6 +161,13 @@ job ID, resolved server settings, teacher token digests and full row hashes afte
 all windows succeed. Use a real directory for the dump. The job logs the SHA-256
 of the completed manifest on stderr. Capture leaves the estimator and precision verdict unchanged.
 
+For the Flash 1214 EXL3 diagnostics, run `bench fidelity diagnose-full-1214`
+with `--captures DIR --source ARCHIVE --exact-job ID --repeat-job ID --int8-job ID`
+and optionally `--dataset-cache DIR`. Use the original recorder directory and
+the local PeerSwarm registry. Each completed job must log both paths' start
+events, manifest hashes and receipt hashes. The command prints full-vocabulary
+A/A and A/B statistics. Exit zero means the diagnostic completed.
+
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
 three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.

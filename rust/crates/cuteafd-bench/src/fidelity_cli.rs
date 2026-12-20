@@ -1,4 +1,5 @@
 //! Remote fidelity probes and local paired comparison, without a teacher service.
+mod diagnose_1214;
 use crate::fidelity::{compare_dual_paired, compare_paired, CrossCheckpoints, FullComparison, LayoutDifference, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_SEED};
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
@@ -23,6 +24,9 @@ pub enum Action {
     },
     /// Score a pinned family reference on the served engine (cold, drafts off).
     Run(RunArgs),
+    /// Verify three durable Flash 1214 capture jobs and print diagnostics only.
+    #[command(name = "diagnose-full-1214")]
+    Diagnose1214(diagnose_1214::Inputs),
     /// Gate Full on both paths: points <= margins, both upper95 strictly below margins.
     CompareFull {
         #[arg(long)]
@@ -662,6 +666,11 @@ fn emit_dual(comparison: &FullComparison, out: Option<PathBuf>) -> Result<bool> 
 /// Exit 0 pass / 3 gate failure / 1 error is handled at the daemon edge.
 pub fn execute(args: Args) -> Result<bool> {
     match args.action {
+        Action::Diagnose1214(inputs) => {
+            let diagnostics = diagnose_1214::run(inputs)?;
+            println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+            Ok(true) // Completed diagnostic, no qualification decision.
+        }
         Action::RescoreGolden { input, out } => {
             let bytes = std::fs::read(&input)?;
             let saved: Value = serde_json::from_slice(&bytes)?;
@@ -1205,6 +1214,17 @@ mod tests {
         argv.extend_from_slice(extra);
         let Action::Run(args) = Cli::try_parse_from(argv).unwrap().args.action else { panic!("run action") };
         args
+    }
+
+    #[test]
+    fn diagnose_1214_requires_distinct_job_ids_without_manual_provenance() {
+        let argv = ["fidelity", "diagnose-full-1214", "--captures", ".", "--source", ".",
+            "--exact-job", "7", "--repeat-job", "7", "--int8-job", "9"];
+        let parsed = Cli::try_parse_from(argv).unwrap();
+        assert!(execute(parsed.args).unwrap_err().to_string().contains("independent"));
+        for flag in ["--receipt", "--receipt-sha256", "--job-log", "--settings", "--bootstrap"] {
+            assert!(Cli::try_parse_from(argv.into_iter().chain([flag,"override"])).is_err());
+        }
     }
 
     #[test]
