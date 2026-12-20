@@ -4454,10 +4454,10 @@ def build_worklist(args, props):
         # it lacks, then its own shapes, after every existing object: no index moves.
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [item for item in shared_draft_bf16_work(ergo=True) if item[:2] not in existing]
-    if getattr(args, "wip_ergo_bms", False):
-        # Append after live twin discovery. The private programs are exact-row only.
-        from export_b12x_ergo_aot import private_bms_work
-        work.extend(private_bms_work())
+        if getattr(args, "wip_ergo_bms", False):
+            # Append after live twin discovery. The private programs are exact-row only.
+            from export_b12x_ergo_aot import private_bms_work
+            work.extend(private_bms_work())
     return manifest, work
 
 
