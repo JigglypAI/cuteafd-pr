@@ -11,6 +11,8 @@ use cuteafd_loader_placement::{plan::format::QuantOperand, plan::format::ScaleEn
 use cuteafd_loader_placement::plan::names::indexed;
 use cuteafd_loader_plan::plan::spec::*;
 
+mod fitq2;
+
 pub struct GlmFlash;
 
 /// GLM 5.3 Flash: serve-glmf / glmf-golden on the glmf coordinator programs.
@@ -49,20 +51,14 @@ impl Family for GlmFlash {
         ranks: usize, attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
-        use crate::families::glm5_flash::core::{expected, split, CoreSplit};
+        use crate::families::glm5_flash::core::expected;
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        dense_slices(view, ranks, &expected(&cfg), |stem| {
-            let split = split(&cfg, stem)?;
-            // In layer placement MLA stays whole. KDA and FFNs retain TP.
-            let layer = stem.strip_prefix("model.language_model.layers.")
-                .and_then(|s| s.split_once(".self_attn."))
-                .and_then(|(index, _)| index.parse::<usize>().ok());
-            if attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers
-                && layer.is_some_and(|i| cfg.attention[i] == GlmNextAttention::Mla) {
-                return Some(CoreSplit::Whole);
-            }
-            Some(split)
-        }).map(Some)
+        dense_slices(view, ranks, &expected(&cfg), |stem| fitq2::split(&cfg, stem, attention)).map(Some)
+    }
+
+    fn fitq2_executable_plan(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>)
+        -> Result<Option<cuteafd_loader_plan::plan::fitq2::ExecutablePlan>> {
+        fitq2::plan(ctx)
     }
 
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {

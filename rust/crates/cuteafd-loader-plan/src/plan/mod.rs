@@ -2450,7 +2450,8 @@ pub fn render(report: &PlanReport) -> String {
         }
         (Some(family), None) if report.fitq2.is_some() => {
             if report.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_some()) {
-                let _ = writeln!(out, "family     {family}: native FITQ executable");
+                let status = if report.runtime == Some(RuntimeStatus::Serving) { "executable" } else { "staging only" };
+                let _ = writeln!(out, "family     {family}: native FITQ {status}");
             } else {
                 let _ = writeln!(out, "family     {family}: native FITQ inventory only");
             }
