@@ -98,6 +98,9 @@ with `-DCUTEAFD_ENABLE_LFM3_AOT=ON -DCUTEAFD_LFM3_QUALIFY_M128=ON`. Run
 `lfm3-golden --prefix-check-at N --head-rows 128 --prefill-chunk 4096` with
 at least 128 continuation tokens. Widths 65–128 require eager execution and
 non-BMS KV. Each restored row is compared bitwise with a single-token forward.
+Add `--sweep-widths` with 128 head rows to check every width from 1 through 128
+for both single-request verification and mixed-context decode. Each mode checks
+8,256 full vocabulary rows against the same singleton continuation.
 Serving and normal builds retain their 64-row decode limit.
 
 ERNIE 5.5 Flash AOT is included in complete release builds

@@ -1,4 +1,6 @@
 //! Hardware qualification on checkpoint token IDs, including the production COW tail and retained marks.
+mod sweep;
+
 use super::{
     batch::{Placement as Address, Tables},
     bms::PreparedStep,
@@ -239,6 +241,7 @@ pub(super) fn check(
     frontier: usize,
     chunk: usize,
     check_graphs: bool,
+    sweep_widths: bool,
 ) -> Result<serde_json::Value> {
     ensure!(
         frontier > 0 && frontier < tokens.len() && chunk > 0,
@@ -323,6 +326,7 @@ pub(super) fn check(
             "LFM3 qualification needs a full real-token verify batch"
         );
     }
+    let mut swept_rows = 0;
     let mut max_verified_rows = 0;
     for range in pieces {
         let input = &continuation[range];
@@ -389,6 +393,11 @@ pub(super) fn check(
                 );
                 digest.update(expected);
             }
+            if sweep_widths {
+                ensure!(input.len() == 128 && direct.len() == 128 && !bms && !check_graphs,
+                    "width sweep requires one eager non-BMS M128 continuation");
+                swept_rows = sweep::check(engine, prefix, &mut pool, &source, input, &direct)?;
+            }
             max_verified_rows = max_verified_rows.max(input.len());
         } else {
             let source_end = source.len + input.len();
@@ -436,7 +445,7 @@ pub(super) fn check(
     prefix.drain().map_err(anyhow::Error::from_boxed)?;
     Ok(
         serde_json::json!({"frontier":frontier,"tail_copied_rows":copied,"continued_rows":continuation.len(),"max_verified_rows":max_verified_rows,
-        "decode_graphs":graph_counts,"mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
+        "swept_rows_per_mode":swept_rows,"decode_graphs":graph_counts,"mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
     )
 }
 

@@ -49,6 +49,9 @@ pub struct Args {
     /// heads and short SM peer reductions without changing default goldens.
     #[arg(long, default_value_t = 1)]
     head_rows: usize,
+    /// Compare eager verify and mixed-context decode at every width through 128.
+    #[arg(long, requires = "prefix_check_at")]
+    sweep_widths: bool,
     /// Replay the restored continuation through decode graphs and require real cache hits on every rank.
     #[arg(long, requires = "prefix_check_at")]
     check_decode_graphs: bool,
@@ -221,10 +224,20 @@ pub fn run(args: Args) -> Result<()> {
     let context = *meta.positions.last().unwrap();
     let chunk = args.prefill_chunk.min(context);
     ensure!(args.head_rows <= chunk, "LFM3 golden head rows exceed the reference window");
+    let extra = if args.sweep_widths {
+        ensure!(args.head_rows == 128, "LFM3 width sweep requires --head-rows 128");
+        let frontier = args.prefix_check_at.context("width sweep requires a prefix")?;
+        ensure!(frontier > 0 && frontier <= context.saturating_sub(args.head_rows),
+            "width sweep requires 128 continuation tokens");
+        // Fully shared pages precede the private copy-on-write tail of each fork.
+        args.head_rows * ((frontier + args.head_rows).div_ceil(64) - frontier / 64)
+    } else {
+        0
+    };
     let cap = Capacity {
         rows: unit_capacity(chunk, control.as_ref().map_or(0, |c| c.rows()), compiled_rows)?,
-        pages: context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
-        sequences: if args.prefix_check_at.is_some() { 2 } else { 1 },
+        pages: extra + context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
+        sequences: if args.sweep_widths { 2 + args.head_rows } else if args.prefix_check_at.is_some() { 2 } else { 1 },
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
         context,
         head_rows: args.head_rows,
@@ -254,6 +267,7 @@ pub fn run(args: Args) -> Result<()> {
                 n,
                 chunk,
                 args.check_decode_graphs,
+                args.sweep_widths,
             )
         })
         .transpose()?;
@@ -312,7 +326,7 @@ pub fn run(args: Args) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
-        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"head_rows":args.head_rows,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"workspace_rows":cap.rows,"head_rows":args.head_rows,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
         "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
         "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
     );
