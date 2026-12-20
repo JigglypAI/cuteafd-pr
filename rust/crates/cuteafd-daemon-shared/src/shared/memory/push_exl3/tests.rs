@@ -345,21 +345,21 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
     generate_custom_checkpoint(dir.path(), 1, 3, Some(Some(128)), &signs, &linears, &[]);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
 
-    for (layer, prefix, ungated, expected_width) in [
-        (0usize, "model.layers.0.mlp", false, 256u32),
-        (2usize, "layers.2", true, 128u32),
+    for (layer, prefix, ungated, total_experts, expected_width) in [
+        (0usize, "model.layers.0.mlp", false, 4usize, 256u32),
+        (2usize, "layers.2", true, 2usize, 128u32),
     ] {
         // BLOCKER 1: Spark plans MUST carry spark=true; spark=false fails closed!
         let p_rtx = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::InputMajor)?;
         assert!(
-            Fitq2RankPlan::new(&[(layer, &p_rtx)], 2, 0, usize::MAX).is_err(),
+            Fitq2RankPlan::new(&[(layer, &p_rtx)], 2, 0, total_experts, usize::MAX).is_err(),
             "Fitq2RankPlan::new must reject spark=false plans fail-closed"
         );
 
         let p_in = plan_routed_layer_staging(&view, prefix, 2, 0, true, true, ExpertTileOrder::InputMajor)?;
         let p_n64 = plan_routed_layer_staging(&view, prefix, 2, 0, true, true, ExpertTileOrder::N64Major)?;
-        let rp_in = Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, usize::MAX)?;
-        let rp_n64 = Fitq2RankPlan::new(&[(layer, &p_n64)], 2, 0, usize::MAX)?;
+        let rp_in = Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, total_experts, usize::MAX)?;
+        let rp_n64 = Fitq2RankPlan::new(&[(layer, &p_n64)], 2, 0, total_experts, usize::MAX)?;
         assert_eq!((rp_in.routed_tp, rp_in.ep_groups), (2, 1));
 
         // Same byte footprint (zero resident growth for N64Major), distinct seal fingerprints!
@@ -387,17 +387,32 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
         // Mismatched tile-order placement fails offer validation immediately.
         assert!(validate_offer(&offer, 0, &assignment, &rp_n64.placement, rp_n64.resident_bytes).is_err());
         // Undersized budget fails closed.
-        assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, rp_in.arena.bytes() - 1).is_err());
+        assert!(
+            Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, total_experts, rp_in.arena.bytes() - 1)
+                .is_err()
+        );
         // Wrong rank fails closed.
-        assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 1, usize::MAX).is_err());
+        assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 1, total_experts, usize::MAX).is_err());
+        // Review #3804 NIT: mismatched expected_total_experts (zero, too small, or uniformly short plan) fails closed!
+        for bad_total in [0usize, total_experts - 1, total_experts + 1, total_experts * 2] {
+            assert!(
+                Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, bad_total, usize::MAX).is_err(),
+                "Fitq2RankPlan::new must reject total_experts={bad_total} when plan covers {total_experts}"
+            );
+        }
     }
 
     // IMPORTANT 3: Swapping layer 0 and layer 1 plans while keeping outer layer IDs MUST fail closed!
     let p_l0 = plan_routed_layer_staging(&view, "model.layers.0.mlp", 2, 0, true, true, ExpertTileOrder::InputMajor)?;
     let p_l1 = plan_routed_layer_staging(&view, "model.layers.1.mlp", 2, 0, true, true, ExpertTileOrder::InputMajor)?;
-    assert!(Fitq2RankPlan::new(&[(0, &p_l0), (1, &p_l1)], 2, 0, usize::MAX).is_ok());
+    assert!(Fitq2RankPlan::new(&[(0, &p_l0), (1, &p_l1)], 2, 0, 4, usize::MAX).is_ok());
+    // Uniformly short multi-layer plan set (checkpoint expects 8 experts while every layer only covers 4) fails closed!
     assert!(
-        Fitq2RankPlan::new(&[(0, &p_l1), (1, &p_l0)], 2, 0, usize::MAX).is_err(),
+        Fitq2RankPlan::new(&[(0, &p_l0), (1, &p_l1)], 2, 0, 8, usize::MAX).is_err(),
+        "Fitq2RankPlan::new must reject uniformly short multi-layer plan set fail-closed"
+    );
+    assert!(
+        Fitq2RankPlan::new(&[(0, &p_l1), (1, &p_l0)], 2, 0, 4, usize::MAX).is_err(),
         "Fitq2RankPlan::new must reject swapped layer 0 / layer 1 plans fail-closed"
     );
 
@@ -418,20 +433,27 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
             false,
             ExpertTileOrder::InputMajor,
         )?;
-        let rp = Fitq2RankPlan::new(&[(0, &p_ep)], 8, spark_rank, usize::MAX)?;
+        let rp = Fitq2RankPlan::new(&[(0, &p_ep)], 8, spark_rank, 4, usize::MAX)?;
         assert_eq!((rp.routed_tp, rp.ep_groups), (4, 2));
         assert_eq!(rp.residencies[0].experts, 2);
         assert_eq!(rp.residencies[0].intermediate, 128);
         assert_eq!(rp.residencies[0].intermediate_start, tp_rank * 128);
         ep_fingerprints.push(rp.placement[0].fingerprint.clone());
+        // Review #3804 NIT: EP x TP cross-check rejects mismatched or non-divisible expected_total_experts!
+        for bad_total in [0usize, 2, 3, 5, 6, 8] {
+            assert!(
+                Fitq2RankPlan::new(&[(0, &p_ep)], 8, spark_rank, bad_total, usize::MAX).is_err(),
+                "Fitq2RankPlan::new EP2xTP4 must reject expected_total_experts={bad_total} (actual 2 * 2 = 4)"
+            );
+        }
         // Non-divisor world (world=6 with routed_tp=4) fails closed!
-        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 6, spark_rank % 6, usize::MAX).is_err());
+        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 6, spark_rank % 6, 4, usize::MAX).is_err());
         // Wrong spark_rank for tp_rank fails closed!
-        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 8, (spark_rank + 1) % 8, usize::MAX).is_err());
+        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 8, (spark_rank + 1) % 8, 4, usize::MAX).is_err());
         // Swapped EP group (same tp_rank, opposite ep_rank) MUST fail closed!
         let swapped_ep_rank = (spark_rank + 4) % 8;
         assert!(
-            Fitq2RankPlan::new(&[(0, &p_ep)], 8, swapped_ep_rank, usize::MAX).is_err(),
+            Fitq2RankPlan::new(&[(0, &p_ep)], 8, swapped_ep_rank, 4, usize::MAX).is_err(),
             "Fitq2RankPlan::new must reject swapped EP group plan on spark_rank {swapped_ep_rank}"
         );
         // Permuted local-to-global expert mapping (`proj.expert` swapped) MUST fail closed!
@@ -440,7 +462,7 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
             proj.expert = 1 - proj.expert;
         }
         assert!(
-            Fitq2RankPlan::new(&[(0, &permuted)], 8, spark_rank, usize::MAX).is_err(),
+            Fitq2RankPlan::new(&[(0, &permuted)], 8, spark_rank, 4, usize::MAX).is_err(),
             "Fitq2RankPlan::new must reject permuted local-to-global expert mapping"
         );
     }

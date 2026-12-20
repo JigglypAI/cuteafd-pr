@@ -949,3 +949,175 @@ fn sign_unpack_cache_running_counters_match_entries_across_insert_overwrite_evic
     bulk.assert_running_counters_match_entries();
     assert_eq!(bulk.peak_live_bytes(), 1024 * 256);
 }
+
+#[test]
+fn n64_major_parity_golden_matches_production_restage_exact_sha256() {
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GoldenFile {
+        schema: String,
+        producer: String,
+        #[allow(dead_code)]
+        producer_commit: String,
+        input_rule: String,
+        cases: Vec<GoldenCase>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GoldenCase {
+        code: String,
+        tile_bytes: usize,
+        word_transform: String,
+        n: usize,
+        k: usize,
+        n_groups: usize,
+        k_tiles: usize,
+        total_bytes: usize,
+        input_sha256: String,
+        output_sha256: String,
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    const GOLDEN_JSON: &str =
+        include_str!("../../../tests/fixtures/fitq2_n64_major_golden.json");
+    let golden: GoldenFile =
+        serde_json::from_str(GOLDEN_JSON).expect("parse fitq2_n64_major_golden.json");
+
+    assert_eq!(golden.schema, "fitq2.n64_major.parity_golden.v1");
+    assert_eq!(
+        golden.producer,
+        "cuteafd-loader-io::formats::fitq2::restage_expert_k16_row_n64_major_into"
+    );
+    assert_eq!(golden.input_rule, "byte[i] = ((i * 131 + 7) & 0xff)");
+    // 16 planar widths (fq0p5..fq6 + plain8) + 2 staged-word transforms (fq4, fq6) x 2 shapes = 36.
+    assert_eq!(golden.cases.len(), 36);
+
+    let tile_widths: BTreeSet<usize> = golden.cases.iter().map(|c| c.tile_bytes).collect();
+    assert_eq!(
+        tile_widths,
+        BTreeSet::from([
+            16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 256,
+        ])
+    );
+    let shapes: BTreeSet<(usize, usize)> = golden.cases.iter().map(|c| (c.n, c.k)).collect();
+    assert_eq!(shapes, BTreeSet::from([(128, 32), (192, 48)]));
+    let transforms: BTreeSet<&str> = golden
+        .cases
+        .iter()
+        .map(|c| c.word_transform.as_str())
+        .collect();
+    assert_eq!(
+        transforms,
+        BTreeSet::from(["planar", "fq4_staged_order", "fq6_staged_order"])
+    );
+
+    for case in &golden.cases {
+        assert_eq!(
+            fitq2_code_tile_bytes(&case.code),
+            Some(case.tile_bytes),
+            "unexpected tile_bytes for code {}",
+            case.code
+        );
+        assert_eq!(case.n % 64, 0);
+        assert_eq!(case.k % 16, 0);
+        let n_groups = case.n / 64;
+        let k_tiles = case.k / 16;
+        let n_tiles = case.n / 16;
+        let total_bytes = k_tiles * n_tiles * case.tile_bytes;
+        assert_eq!(case.n_groups, n_groups);
+        assert_eq!(case.k_tiles, k_tiles);
+        assert_eq!(case.total_bytes, total_bytes);
+
+        let raw: Vec<u8> = (0..total_bytes)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        assert_eq!(
+            sha256_hex(&raw),
+            case.input_sha256,
+            "input SHA-256 mismatch for {} ({}, {}x{})",
+            case.code,
+            case.word_transform,
+            case.n,
+            case.k
+        );
+
+        let word_transform = match case.word_transform.as_str() {
+            "planar" => TileWordTransform::Planar,
+            "fq4_staged_order" => {
+                assert_eq!(case.tile_bytes, FITQ2_FQ4_TILE_BYTES);
+                TileWordTransform::Fq4StagedOrder
+            }
+            "fq6_staged_order" => {
+                assert_eq!(case.tile_bytes, FITQ2_FQ6_TILE_BYTES);
+                TileWordTransform::Fq6StagedOrder
+            }
+            other => panic!("unexpected word_transform {other}"),
+        };
+
+        // Run CuteAFD's production streaming restager row-by-row into a poison-filled destination.
+        let mut dst = vec![0xA5u8; total_bytes];
+        let row_bytes = n_tiles * case.tile_bytes;
+        for kt in 0..k_tiles {
+            restage_expert_k16_row_n64_major_into(
+                &raw[kt * row_bytes..(kt + 1) * row_bytes],
+                kt,
+                k_tiles,
+                case.n,
+                case.tile_bytes,
+                word_transform,
+                &mut dst,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            sha256_hex(&dst),
+            case.output_sha256,
+            "output SHA-256 mismatch for {} ({}, {}x{})",
+            case.code,
+            case.word_transform,
+            case.n,
+            case.k
+        );
+
+        // Cross-check sequential word-staging + whole-expert N64 restage and exact inverse.
+        let mut staged_input_major = vec![0x5Au8; total_bytes];
+        match word_transform {
+            TileWordTransform::Planar => staged_input_major.copy_from_slice(&raw),
+            TileWordTransform::Fq4StagedOrder => {
+                stage_fq4_tiles_into(&raw, &mut staged_input_major).unwrap();
+            }
+            TileWordTransform::Fq6StagedOrder => {
+                stage_fq6_tiles_into(&raw, &mut staged_input_major).unwrap();
+            }
+        }
+        let mut seq_dst = vec![0x3Cu8; total_bytes];
+        restage_expert_n64_major_into(
+            &staged_input_major,
+            case.n,
+            case.k,
+            case.tile_bytes,
+            &mut seq_dst,
+        )
+        .unwrap();
+        assert_eq!(dst, seq_dst);
+
+        let mut roundtrip = vec![0xC3u8; total_bytes];
+        restage_expert_n64_major_to_input_major_into(
+            &dst,
+            case.n,
+            case.k,
+            case.tile_bytes,
+            &mut roundtrip,
+        )
+        .unwrap();
+        assert_eq!(roundtrip, staged_input_major);
+    }
+}

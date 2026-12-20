@@ -505,7 +505,13 @@ impl SparkAdmission {
                 layer_plans.push((layer, plan));
             }
 
-            let rank_plan = Fitq2RankPlan::new(&layer_plans, world, rank, input.device_budget)?;
+            let rank_plan = Fitq2RankPlan::new(
+                &layer_plans,
+                world,
+                rank,
+                geometry.experts as usize,
+                input.device_budget,
+            )?;
             let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
 
             ensure!(

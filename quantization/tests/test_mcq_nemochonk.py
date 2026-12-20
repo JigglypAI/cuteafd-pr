@@ -595,11 +595,11 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     assert report["status"] == "loader-pending"
 
 
-def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter):
-    """Review #3812 BLOCKER: ``record_layer(unit)`` emits the runtime consolidated sublayer index for every decoder
-    block (matching every routed expert's ``layers.{sub}.experts.*`` key) and ``config.n_sublayers`` (``n_layers``)
-    for MTP, across tiny (5 blocks / 9 sublayers), Nano (40 / 72), and Flash (52 / 92) block schedules."""
-    from types import SimpleNamespace
+def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter, tmp_path):
+    """Review #3812 BLOCKER & Review #3823 NIT: ``record_layer(unit)`` emits the runtime consolidated sublayer
+    index matching every MoE block's actual ``layers.<sublayer>.experts.`` checkpoint prefix and
+    ``config.n_sublayers`` (``72`` for Nano, ``92`` for Flash) for MTP, and ``-1`` for ``embed``/``head``,
+    verified through the real unmocked ``NemoChonkConfig`` + ``nemochonk.Adapter`` + ``fitq2.unit_layer``."""
     from mcq import fitq2
 
     assert [adapter.record_layer(u) for u in UNITS] == [-1, 0, 2, 3, 5, 7, -1, 9]
@@ -612,37 +612,160 @@ def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter)
             assert adapter.record_layer(unit) != adapter._index(unit)
     assert adapter.record_layer(UNITS[-1]) == adapter.config.n_sublayers == 9 != adapter.layers
 
-    # Verify the exact Nano (40 blocks / 72 sublayers) and Flash (52 blocks / 92 sublayers) schedules.
+    # Verify real Nano (40 blocks / 72 sublayers / 28 MoE blocks) and real Flash
+    # (52 blocks / 92 sublayers / 36 MoE blocks) configs through the real Adapter (no mocks).
     r = nemochonk._reference()
     nano_pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
     flash_pattern = (
         "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
     )
-    for pattern, expected_blocks, expected_n_layers in (
-        (nano_pattern, 40, 72),
-        (flash_pattern, 52, 92),
+
+    def make_params(
+        *,
+        pattern,
+        dim,
+        hidden_dim,
+        n_heads,
+        gdp_heads,
+        expert_hidden_dim,
+        expert_latent_dim,
+        dsa_heads,
+        router_bias_space,
+        mtp_shortcut_moe,
+        quantization=None,
     ):
-        raw = tiny.params()
-        raw["hybrid_layer_pattern"] = pattern
-        raw["n_layers"] = len(pattern)
-        raw["dsa"]["sharing"] = ",".join("full" if m == "*" else "off" for m in pattern)
-        cfg = r.config.NemoChonkConfig.from_dict(raw)
-        assert cfg.num_blocks == expected_blocks and cfg.n_sublayers == expected_n_layers
-        stub = SimpleNamespace(
-            config=cfg,
-            layers=cfg.num_blocks,
-            _index=nemochonk.Adapter._index.__get__(SimpleNamespace()),
-            _spec=lambda i, cfg=cfg: cfg.blocks[i],
+        sharing = ",".join("full" if m == "*" else "off" for m in pattern)
+        doc = dict(
+            dim=dim, n_layers=len(pattern), head_dim=256, hidden_dim=hidden_dim, n_heads=n_heads, n_kv_heads=1,
+            rope_theta=10000.0, norm_eps=1e-5, vocab_size=262144, tied_embeddings=False,
+            max_position_embeddings=1048576, ragged_attention=None, nope="nope",
+            dsa=dict(topk=2048, n_heads=dsa_heads, head_dim=128, rope_head_dim=0, match_nope=True,
+                     ssmax_scaling=False, norm_eps=1e-6, sharing=sharing, fp8_indexer=True, fp8_kv_cache=True),
+            moe=dict(expert_parallel=1, expert_model_parallel=1, route_every_n=1, first_k_dense_replace=0,
+                     num_experts=512, num_experts_per_tok=10, num_expert_groups=1, num_expert_groups_per_tok=1,
+                     routed_scale=3.16, expert_hidden_dim=expert_hidden_dim, num_shared_experts=1,
+                     expert_latent_dim=expert_latent_dim, expert_latent_rms_norm=True, shortcut_moe_pos1=True,
+                     experts_fake_quant="mxfp4", renorm_strategy="NORMALIZED_SIGMOID",
+                     use_load_balancing_bias=True, router_bias_space=router_bias_space),
+            mtp=dict(n_layers=1, depth=3, ragged_attention=None, target_activation_layers="-1",
+                     norm_strategy="megatron", dspark=None, is_moe=True, nope="nope",
+                     shortcut_moe=mtp_shortcut_moe,
+                     dsa=dict(topk=2048, n_heads=dsa_heads, head_dim=128, rope_head_dim=0, match_nope=True,
+                              ssmax_scaling=False, norm_eps=1e-6, sharing=None, fp8_indexer=True,
+                              fp8_kv_cache=False)),
+            hybrid_layer_pattern=pattern, layer_naming_convention="megatron", ffn_type="squared_relu",
+            squared_relu_tanh_clamp_scale=16.0, unemb_logits_in_fp32=True,
+            gdp=dict(n_qk_heads=gdp_heads, n_v_heads=gdp_heads, qk_head_dim=128, v_head_dim=64,
+                     conv_kernel_size=4, output_gate="mamba2",
+                     decay=dict(activation="softplus", lower_bound=None if quantization else -20.0),
+                     num_householder=3),
+            residual=dict(residual_discount=None, wide_residual=dict(num_residuals=3, wide_embedding=False,
+                          write_init_scale=0.01, retention=dict(init=0.999, max_forget=0.1))),
+            converted=dict(PackMxfp4RoutedExperts=True),
         )
-        record_layer = nemochonk.Adapter.record_layer.__get__(stub)
-        assert record_layer("embed") == -1 and record_layer("head") == -1
-        for spec in cfg.blocks:
-            unit = nemochonk.Adapter._unit(spec.block_idx)
-            assert record_layer(unit) == spec.mixer_sublayer_idx
-            if spec.is_moe:
-                assert spec.ffn_sublayer_idx == spec.mixer_sublayer_idx
-                assert record_layer(unit) < expected_n_layers
-        assert record_layer(nemochonk.Adapter._unit(cfg.num_blocks)) == expected_n_layers
+        if quantization is not None:
+            doc["quantization"] = quantization
+        return doc
+
+    class MetaSource:
+        def __init__(self, root, contract):
+            self.snapshot = root
+            self._inv = {
+                name: sourcing.Extent(name, "meta.safetensors", 0, 0, dtype, shape)
+                for name, (dtype, shape) in contract.items()
+            }
+
+        def inventory(self):
+            return dict(self._inv)
+
+    nano_mxfp8_quant = dict(
+        qscheme_act="BLOCK", qformat_weight="fp8_e4m3", qdynamic_act=True, qscheme_weight="BLOCK",
+        use_ue8m0_for_qscales=True, block_size_out=1, block_size_in=32, quantize_kv_a=False,
+        qformat_act="fp8_e4m3", quantize_attn_projections=True, quantize_indexer_q_projection=True,
+    )
+    nano_real_raw = make_params(
+        pattern=nano_pattern, dim=3072, hidden_dim=12288, n_heads=16, gdp_heads=24,
+        expert_hidden_dim=4096, expert_latent_dim=768, dsa_heads=4,
+        router_bias_space="score", mtp_shortcut_moe=True, quantization=nano_mxfp8_quant,
+    )
+    # Adapter.__init__ enforces the BF16-core Flash contract; pair real Nano's verbatim contract with a real
+    # Adapter built on Nano's exact 40-block / 72-sublayer geometry and schedule (zero method mocking).
+    nano_adapter_raw = make_params(
+        pattern=nano_pattern, dim=3072, hidden_dim=12288, n_heads=16, gdp_heads=24,
+        expert_hidden_dim=4096, expert_latent_dim=768, dsa_heads=4,
+        router_bias_space="logit", mtp_shortcut_moe=False, quantization=None,
+    )
+    flash_real_raw = make_params(
+        pattern=flash_pattern, dim=5632, hidden_dim=22528, n_heads=32, gdp_heads=40,
+        expert_hidden_dim=7168, expert_latent_dim=1536, dsa_heads=8,
+        router_bias_space="logit", mtp_shortcut_moe=False, quantization=None,
+    )
+
+    for label, real_raw, adapter_raw, expected_blocks, expected_n_layers, expected_moe_blocks in (
+        ("nano", nano_real_raw, nano_adapter_raw, 40, 72, 28),
+        ("flash", flash_real_raw, flash_real_raw, 52, 92, 36),
+    ):
+        real_cfg = r.config.NemoChonkConfig.from_dict(real_raw)
+        assert real_cfg.num_blocks == expected_blocks and real_cfg.n_sublayers == expected_n_layers
+        real_contract = real_cfg.expected_tensor_contract(include_mtp=True, include_vision=False)
+        contract_expert_sublayers = sorted({
+            int(name.split(".")[1])
+            for name in real_contract
+            if name.startswith("layers.") and ".experts." in name
+        })
+        assert len(contract_expert_sublayers) == expected_moe_blocks, label
+
+        adapter_cfg = r.config.NemoChonkConfig.from_dict(adapter_raw)
+        adapter_contract = adapter_cfg.expected_tensor_contract(include_mtp=True, include_vision=False)
+        assert sorted({
+            int(name.split(".")[1])
+            for name in adapter_contract
+            if name.startswith("layers.") and ".experts." in name
+        }) == contract_expert_sublayers, label
+
+        snap = tmp_path / f"real-{label}"
+        snap.mkdir()
+        (snap / "params.json").write_text(json.dumps(adapter_raw))
+        ad = nemochonk.Adapter(MetaSource(snap, adapter_contract), [])
+        assert ad.layers == expected_blocks and ad.config.n_sublayers == expected_n_layers
+
+        mtp_unit = f"layer-{expected_blocks:02d}"
+        assert ad.units() == ["embed", *[f"layer-{i:02d}" for i in range(expected_blocks)], "head", mtp_unit]
+        assert ad.record_layer("embed") == fitq2.unit_layer(ad, "embed", [mtp_unit]) == -1
+        assert ad.record_layer("head") == fitq2.unit_layer(ad, "head", [mtp_unit]) == -1
+
+        seen_expert_sublayers = []
+        for block_idx in range(expected_blocks):
+            unit = f"layer-{block_idx:02d}"
+            layer_id = ad.record_layer(unit)
+            assert layer_id == fitq2.unit_layer(ad, unit, [mtp_unit]), (label, unit)
+            assert 0 <= layer_id < expected_n_layers, (label, unit, layer_id)
+
+            mods = ad.modules(unit)
+            attn_sublayers = {int(m.name.split(".")[1]) for m in mods if ".attention." in m.name}
+            assert attn_sublayers == {layer_id}, (label, unit, attn_sublayers, layer_id)
+
+            expert_mods = [m for m in mods if m.expert]
+            if expert_mods:
+                assert len(expert_mods) == 2 * real_cfg.moe.num_experts, (label, unit)
+                expert_prefixes = {
+                    f"{m.name.split('.')[0]}.{m.name.split('.')[1]}.experts."
+                    for m in expert_mods
+                }
+                assert len(expert_prefixes) == 1, (label, unit, expert_prefixes)
+                (expert_prefix,) = expert_prefixes
+                sublayer = int(expert_prefix.removeprefix("layers.").removesuffix(".experts."))
+                assert f"layers.{sublayer}.experts.0.w1.weight" in real_contract, (label, unit, sublayer)
+                assert layer_id == sublayer, (label, unit, layer_id, sublayer)
+                seen_expert_sublayers.append(sublayer)
+
+        assert seen_expert_sublayers == contract_expert_sublayers, label
+        assert ad.record_layer(mtp_unit) == fitq2.unit_layer(ad, mtp_unit, [mtp_unit]) == expected_n_layers
+        assert ad.record_layer(mtp_unit) == real_cfg.n_sublayers
+        mtp_experts = [m for m in ad.modules(mtp_unit) if m.expert]
+        assert len(mtp_experts) == 2 * real_cfg.moe.num_experts
+        assert all(m.name.startswith("mtp_layers.0.experts.") for m in mtp_experts)
+        assert "mtp_layers.0.experts.0.w1.weight" in real_contract
 
 
 def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):

@@ -177,11 +177,14 @@ impl Fitq2RankPlan {
     ///
     /// Supports both pure-TP (`routed_tp == world`, `ep_groups == 1`) and `EP × TP`
     /// (`routed_tp` divides `world`, `ep_groups = world / routed_tp >= 1`,
-    /// `plan.rank == rank % routed_tp`).
+    /// `plan.rank == rank % routed_tp`), and cross-checks `first.experts * ep_groups`
+    /// against `expected_total_experts` from checkpoint/model geometry so a uniformly
+    /// short plan set fails closed.
     pub fn new(
         plans: &[(usize, &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)],
         world: usize,
         rank: usize,
+        expected_total_experts: usize,
         admitted: usize,
     ) -> Result<Self> {
         use crate::shared::experts::exl3::fitq2;
@@ -210,10 +213,22 @@ impl Fitq2RankPlan {
         let ep_groups = world / routed_tp;
         let ep_rank = rank / routed_tp;
         let expected_tp_rank = rank % routed_tp;
-        let total_experts = first
+        ensure!(
+            expected_total_experts > 0 && expected_total_experts % ep_groups == 0,
+            "{}: FITQ 2.0 Spark ep_groups {ep_groups} must evenly divide expected_total_experts {expected_total_experts}",
+            first.layer_prefix
+        );
+        let derived_total_experts = first
             .experts
             .checked_mul(ep_groups)
             .context("FITQ 2.0 Spark total expert count overflow")?;
+        ensure!(
+            derived_total_experts == expected_total_experts,
+            "{}: FITQ 2.0 Spark rank {rank} plan covers {derived_total_experts} total experts \
+             ({} local x {ep_groups} EP groups), expected {expected_total_experts}",
+            first.layer_prefix,
+            first.experts
+        );
         let tile_order = first.tile_order;
         let mut residencies = Vec::with_capacity(plans.len());
         let mut plan_refs = Vec::with_capacity(plans.len());
@@ -248,7 +263,7 @@ impl Fitq2RankPlan {
                 plan.layer_prefix
             );
             fitq2::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(layer), plan, None)?;
-            fitq2::verify_fitq2_ep_expert_block(plan, ep_rank, ep_groups, total_experts)?;
+            fitq2::verify_fitq2_ep_expert_block(plan, ep_rank, ep_groups, expected_total_experts)?;
             residencies.push(fitq2::residency_for_fitq2_layer(
                 V41Exl3Layer::Backbone(layer),
                 plan,
