@@ -25,14 +25,32 @@ use crate::shared::{
         rtx::exl3::fitq2::fitq2_rtx_workspace_bytes,
     },
     placement::{Fitq2SparkRankInput, SparkAdmission},
+    prefix::HostBudget,
+    token_io::EmbedPlacement,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{Exl3RowPolicy, ExpertGeometry, SparkReplyFormat};
-use cuteafd_loader_io::formats::{exl3_contract::mtp, fitq2::Kind};
+use cuteafd_core::{
+    memory_layout::Category,
+    remote_arena::EngramPlacementMode,
+    DType, Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
+};
+use cuteafd_loader_io::formats::{
+    exl3_contract::mtp,
+    fitq2::Kind,
+    mapped_preload::{host_memory_before_process, MappedPlacement},
+    mapped_table::table_reactor_workspace_bytes,
+};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging,
-    placement::{attention, AttentionPlacement, Onboard, SparkWorkingSet},
+    placement::{
+        attention,
+        planner::{
+            assess, Allocation, ComponentKind, Facts, Lifetime, Location, Phase, PhaseOrder,
+        },
+        reserve, AttentionPlacement, Onboard, SparkWorkingSet,
+    },
     plan::checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView},
+    serving_capacity::spark_host_transport,
     V41Exl3Layer,
 };
 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
@@ -44,9 +62,16 @@ use cuteafd_loader_qwen4::{
             Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
             Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
-        Qwen4Config,
+        packs_prefill, Qwen4Config,
     },
-    placement::families::qwen4::moe_plan::MountMode,
+    placement::families::qwen4::{
+        host::{
+            mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry_for_moe_rht128,
+            prefix_quota, scoring_logits_bytes_rows, units_of, HostMemory, PleHost, QwenHost,
+            UploadInputs, QWEN4_ENGRAM_DECODE_LANES,
+        },
+        moe_plan::{is_public_rht128_i4mr, MountMode},
+    },
 };
 use std::{
     net::SocketAddr,
@@ -116,6 +141,10 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     ensure!(
         requested_attn.is_none() || requested_attn == Some(AttentionPlacement::Layers),
         "Qwen4 MoE FITQ 2.0 supports whole-layer attention only (ATTENTION_PLACEMENT=auto or layers)"
+    );
+    ensure!(
+        args.engram_placement.into_mode() != EngramPlacementMode::Spark,
+        "Qwen4 MoE native FITQ 2.0 does not enable Spark Remote Engram (use local or auto engram placement)"
     );
 
     let mut devices = vec![args.device];
@@ -746,6 +775,410 @@ pub fn fitq2_exact_checkpoint(view: &CheckpointView, num_layers: usize) -> Resul
     tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     checkpoint.tensors = tensors;
     Ok(checkpoint)
+}
+
+/// Pre-allocation admitted coordinator host contract for Qwen4 MoE native FITQ 2.0:
+/// binds the solved [`QwenHost`] owner geometry (mapped PLE staging/worker/cache, table
+/// read reactor, per-owner retained step upload bounds, pinned/scoring logits, host prefix
+/// quota, and Spark transport rings/egress/intake) and validates every lifecycle phase
+/// (including `#1061` transient load staging) against the sampled coordinator host budget
+/// BEFORE any GPU weight mount or lazy host allocation.
+#[derive(Debug, Clone)]
+pub struct Fitq2AdmittedHost {
+    pub host: QwenHost,
+    pub mapped_placement: Option<MappedPlacement>,
+    pub pool_units: u64,
+    pub load_staging_peak_bytes: u64,
+    pub peak_required_bytes: u64,
+    pub budget_available_bytes: u64,
+}
+
+/// Inspect exact mapped PLE shard headers (`ngram_embedding.shard_{0..}.weight`) on a
+/// native FITQ 2.0 checkpoint without touching payload bytes, returning
+/// `Ok(Some((row_bytes, total_table_bytes)))` when an active PLE layer is configured.
+fn fitq2_ple_table_info(checkpoint: &Checkpoint, cfg: &Qwen4Config) -> Result<Option<(u64, u64)>> {
+    let Some(&layer) = cfg.ple_layers.first().filter(|&&layer| layer < cfg.layers) else {
+        return Ok(None);
+    };
+    let prefix = format!(
+        "{}layers.{layer}.ple.ple_embedding.ngram_embedding.shard_",
+        super::weights::PREFIX
+    );
+    let mut expected_header: Option<(DType, usize, u64)> = None;
+    let mut total_bytes = 0u64;
+    let mut total_rows = 0u64;
+    for shard in 0.. {
+        let name = format!("{prefix}{shard}.weight");
+        let Some(tensor) = checkpoint.tensors.iter().find(|t| t.meta.name == name) else {
+            break;
+        };
+        let elem_bytes: u64 = match &tensor.meta.dtype {
+            DType::Bf16 => 2,
+            DType::F8E4M3 => 1,
+            other => anyhow::bail!(
+                "Qwen4 MoE FITQ 2.0 PLE table {name} dtype {other:?} is not BF16 or E4M3"
+            ),
+        };
+        ensure!(
+            tensor.meta.shape.len() == 2,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} requires rank-2 shards, got {:?}",
+            tensor.meta.shape
+        );
+        let rows = u64::try_from(tensor.meta.shape[0])?;
+        let width = tensor.meta.shape[1];
+        ensure!(
+            rows > 0,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} has zero rows"
+        );
+        ensure!(
+            width * cfg.ple_rows() == cfg.ple_dim,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} width {width} does not tile ple_dim {}",
+            cfg.ple_dim
+        );
+        let row_bytes = u64::try_from(width)?
+            .checked_mul(elem_bytes)
+            .context("Qwen4 MoE FITQ 2.0 PLE row bytes overflow")?;
+        let expected_len = rows
+            .checked_mul(row_bytes)
+            .context("Qwen4 MoE FITQ 2.0 PLE shard byte length overflow")?;
+        ensure!(
+            tensor.meta.byte_length == expected_len,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} byte_length {} != expected {expected_len}",
+            tensor.meta.byte_length
+        );
+        if let Some((ref first_dtype, first_width, _)) = expected_header {
+            ensure!(
+                tensor.meta.dtype == *first_dtype && width == first_width,
+                "Qwen4 MoE FITQ 2.0 PLE shard {name} ({:?}, width {width}) disagrees with shard_0 ({first_dtype:?}, width {first_width})",
+                tensor.meta.dtype
+            );
+        } else {
+            expected_header = Some((tensor.meta.dtype.clone(), width, row_bytes));
+        }
+        total_rows = total_rows
+            .checked_add(rows)
+            .context("Qwen4 MoE FITQ 2.0 PLE row count overflow")?;
+        total_bytes = total_bytes
+            .checked_add(expected_len)
+            .context("Qwen4 MoE FITQ 2.0 PLE table byte sum overflow")?;
+    }
+    let (_, _, row_bytes) = expected_header.with_context(|| {
+        format!(
+            "Qwen4 MoE FITQ 2.0 mapped PLE layer {layer} missing {}0.weight",
+            prefix
+        )
+    })?;
+    ensure!(
+        total_rows > 0 && total_bytes > 0,
+        "Qwen4 MoE FITQ 2.0 mapped PLE layer {layer} has empty table extent"
+    );
+    Ok(Some((row_bytes, total_bytes)))
+}
+
+/// Sample live coordinator host memory before allocations and enforce the complete Qwen4 MoE
+/// native FITQ 2.0 host contract across all lifecycle phases.
+pub fn admit_fitq2_host_memory(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+) -> Result<Fitq2AdmittedHost> {
+    let (total, available) = host_memory_before_process()?;
+    admit_fitq2_host_memory_with_sample(
+        args,
+        cfg,
+        checkpoint,
+        live_fitq2,
+        pool_tokens,
+        max_context,
+        HostMemory { total, available },
+    )
+}
+
+/// Deterministic coordinator host admission for Qwen4 MoE native FITQ 2.0 over a supplied
+/// pre-allocation [`HostMemory`] sample. Charges every honest FITQ 2.0 host owner (mapped
+/// PLE staging/worker/row-cache, table read reactor, per-owner prefill/decode retained
+/// uploads, pinned and FP32 scoring logits, optional host prefix cache quota, Spark
+/// transport rings/egress/intake, and `#1061` transient load staging) through the shared
+/// phase-aware [`assess`] solver before any GPU/host allocation runs.
+pub fn admit_fitq2_host_memory_with_sample(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    checkpoint: &Checkpoint,
+    live_fitq2: &OpenedFitq2,
+    pool_tokens: usize,
+    max_context: usize,
+    memory: HostMemory,
+) -> Result<Fitq2AdmittedHost> {
+    ensure!(
+        cfg.architecture == Qwen4Architecture::Moe,
+        "admit_fitq2_host_memory requires Qwen4Architecture::Moe"
+    );
+    ensure!(
+        args.mtp == 0,
+        "Qwen4 MoE native FITQ 2.0 leaves stored MTP weights inactive"
+    );
+    ensure!(
+        args.draft.is_none(),
+        "Qwen4 MoE native FITQ 2.0 does not enable external DFlash2 drafting"
+    );
+    ensure!(
+        args.serving_encoder.is_none()
+            && args.planner_media_weights.is_none()
+            && args.planner_media_cache_bytes == 0,
+        "Qwen4 MoE native FITQ 2.0 does not enable bundled vision serving"
+    );
+    ensure!(
+        args.token_io.embed_placement == EmbedPlacement::Gpu,
+        "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
+    );
+    ensure!(
+        args.engram_placement.into_mode() != EngramPlacementMode::Spark,
+        "Qwen4 MoE native FITQ 2.0 does not enable Spark Remote Engram"
+    );
+    ensure!(
+        pool_tokens > 0 && max_context > 0,
+        "Qwen4 MoE native FITQ 2.0 host admission requires positive pool ({pool_tokens}) and context ({max_context})"
+    );
+    if let Some((prefix, _)) = &args.planner_host_prefix {
+        prefix.reject_spark_placement("Qwen4 MoE FITQ 2.0 host prefix cache")?;
+    }
+
+    let topology = &live_fitq2.topology;
+    let waves = topology.prefill_waves.max(1);
+    let unit_rows = u64::try_from(topology.bound_rows())?;
+    let span_rows = u64::try_from(topology.prefill_rows)?
+        .checked_mul(waves as u64)
+        .context("Qwen4 MoE FITQ 2.0 prefill span rows overflow")?;
+    let remote = topology.has_spark_layers();
+
+    let (ple, mapped_placement, table_reactor, ple_ids) =
+        match fitq2_ple_table_info(checkpoint, cfg)? {
+            Some((row_bytes, table_bytes)) => {
+                let ple_host = PleHost::new_for_placement(
+                    cfg,
+                    unit_rows,
+                    waves as u64,
+                    row_bytes,
+                    topology.decode_rows,
+                    QWEN4_ENGRAM_DECODE_LANES,
+                    false,
+                )?;
+                let mut placement = MappedPlacement::resolve(1, 0, 0, 0, 0).admit_tables(table_bytes);
+                placement.reason = "Qwen4 MoE PLE is mapped".into();
+                (
+                    Some(ple_host),
+                    Some(placement),
+                    table_reactor_workspace_bytes(1) as u64,
+                    false,
+                )
+            }
+            None => (None, None, 0, true),
+        };
+
+    let (bounds, mtp_upload) = UploadInputs {
+        prefill_rows: topology.prefill_rows,
+        waves,
+        spark: remote,
+        mtp: false,
+        ple_ids,
+        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, false),
+    }
+    .bounds_for_unit_prefill(cfg, topology.decode_rows, true)?;
+    ensure!(
+        mtp_upload.is_none(),
+        "Qwen4 MoE native FITQ 2.0 must not admit an MTP upload bound"
+    );
+
+    let vocab = u64::try_from(cfg.vocab_size)?;
+    let pinned_logits = pinned_logits_bytes_rows(topology.rtx_ranks, vocab, topology.decode_rows)?;
+    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, false, vocab)?;
+    let scoring_logits = scoring_logits_bytes_rows(span_rows, vocab, topology.decode_rows)?;
+
+    let (prefix_quota_bytes, prefix_chunk_bytes) = match &args.planner_host_prefix {
+        Some((prefix, concurrency))
+            if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() =>
+        {
+            let allow_rotated_i4mr =
+                is_public_rht128_i4mr(topology.rtx_ranks, topology.spark_ranks, args.kv_format);
+            let geometry = prefix_geometry_for_moe_rht128(
+                cfg,
+                cfg.layers,
+                false,
+                args.kv_format,
+                allow_rotated_i4mr,
+            )?;
+            let explicit = match prefix.host_cache_bytes {
+                HostBudget::Bytes(bytes) => Some(bytes),
+                HostBudget::Auto => None,
+            };
+            prefix_quota(
+                geometry,
+                explicit,
+                u64::try_from(max_context)?,
+                u64::try_from(*concurrency)?,
+                memory.total,
+            )?
+        }
+        _ => (0, 0),
+    };
+
+    let spark = if remote {
+        let intake_rows = if waves == 1 {
+            unit_rows
+        } else {
+            span_rows.max(topology.decode_rows as u64)
+        };
+        spark_host_transport(
+            ExpertGeometry::QWEN4_MOE,
+            1,
+            topology.spark_ranks,
+            false,
+            true,
+            true,
+            unit_rows,
+            intake_rows,
+            waves as u64,
+            None,
+        )?
+    } else {
+        [0; 3]
+    };
+
+    let host = QwenHost {
+        memory,
+        ple,
+        uploads: vec![bounds; topology.rtx_ranks],
+        mtp_upload,
+        pinned_logits,
+        mtp_pinned_logits,
+        scoring_logits,
+        prefix_quota: prefix_quota_bytes,
+        prefix_chunk: prefix_chunk_bytes,
+        loaded_media_cache: 0,
+        host_embedding: 0,
+        table_reactor,
+        preloaded_tables: 0,
+        spark,
+    };
+
+    let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);
+    let mut host_budget = host.budget("qwen4_moe")?;
+    let host_floor = args.planner_host_prefix.as_ref().map_or(
+        reserve::DEFAULT_HOST_FLOOR,
+        |(prefix, _)| prefix.host_cache_headroom_bytes.max(reserve::DEFAULT_HOST_FLOOR),
+    );
+    host_budget.headroom = reserve::host(memory.total, host_floor);
+    let budget_available_bytes = host_budget.available().with_context(|| {
+        format!(
+            "Qwen4 MoE native FITQ 2.0 coordinator host memory below reserve (available {} / total {}, reserve {})",
+            memory.available, memory.total, host_budget.headroom
+        )
+    })?;
+
+    let mut facts = Facts {
+        phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+        resident_weights: Vec::new(),
+        allocations: Vec::new(),
+        deferred: Vec::new(),
+        sequential: Vec::new(),
+        reservations: Vec::new(),
+        allowances: Vec::new(),
+        driver_page_tables: Vec::new(),
+        allocation_granularity: Vec::new(),
+    };
+    for component in host.components(pool_units)? {
+        let bytes = component.bytes.at(pool_units)?;
+        match component.kind {
+            ComponentKind::Allocation {
+                mut template,
+                deferred,
+                ..
+            } => {
+                template.bytes = bytes;
+                if deferred {
+                    facts.deferred.push(template);
+                } else {
+                    facts.allocations.push(template);
+                }
+            }
+            ComponentKind::Allowance(mut allowance)
+            | ComponentKind::PhysicalAllowance(mut allowance) => {
+                allowance.bytes = bytes;
+                facts.allowances.push(allowance);
+            }
+            ComponentKind::Reservation(mut reservation) => {
+                reservation.bytes = bytes;
+                facts.reservations.push(reservation);
+            }
+            other => anyhow::bail!(
+                "unexpected QwenHost component kind during FITQ 2.0 host admission: {other:?}"
+            ),
+        }
+    }
+
+    // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
+    // before target KV / warmup / ready).
+    let load_staging_peak_bytes = live_fitq2
+        .staging
+        .rtx_accounting
+        .iter()
+        .map(|a| a.peak_transient_staging_bytes)
+        .max()
+        .unwrap_or(0);
+    if load_staging_peak_bytes > 0 {
+        facts.allocations.push(Allocation::buffer(
+            "qwen.host.fitq2.load_staging",
+            Location::HOST,
+            load_staging_peak_bytes,
+            Lifetime {
+                first: Phase::Load,
+                last: Phase::Load,
+            },
+            Category::Staging,
+            "staging/fitq2-load",
+        ));
+    }
+
+    let assessment = assess(&facts, &[host_budget])?;
+    if !assessment.over_budget.is_empty() {
+        let details: Vec<String> = assessment
+            .over_budget
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        anyhow::bail!(
+            "Qwen4 MoE native FITQ 2.0 coordinator host admission refused launch: {}",
+            details.join("; ")
+        );
+    }
+    let peak_required_bytes = assessment
+        .rows
+        .iter()
+        .map(|row| row.owned.saturating_add(row.opaque))
+        .max()
+        .unwrap_or(0);
+    tracing::info!(
+        pool_units,
+        peak_required_bytes,
+        budget_available_bytes,
+        prefix_quota_bytes,
+        load_staging_peak_bytes,
+        ple_mapped = mapped_placement.is_some(),
+        spark_transport_bytes = spark.iter().sum::<u64>(),
+        "Qwen4 MoE native FITQ 2.0 coordinator host memory admitted"
+    );
+
+    Ok(Fitq2AdmittedHost {
+        host,
+        mapped_placement,
+        pool_units,
+        load_staging_peak_bytes,
+        peak_required_bytes,
+        budget_available_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -2239,6 +2672,437 @@ mod tests {
             "expected RTX rank 1 refusal from live sample, got: {sampled_busy_err:#}"
         );
         devices[1].run(|| library.free_device_buffer(&mut gpu1_occupied))?;
+        Ok(())
+    }
+
+    fn make_prefix_args(extra: &[&str]) -> Result<crate::shared::prefix::PrefixArgs> {
+        #[derive(Parser)]
+        struct PrefixCli {
+            #[command(flatten)]
+            prefix: crate::shared::prefix::PrefixArgs,
+        }
+        let mut argv = vec!["prefix".to_string()];
+        argv.extend(extra.iter().map(|s| (*s).to_string()));
+        Ok(PrefixCli::try_parse_from(argv)?.prefix)
+    }
+
+    fn attach_ple_shards(
+        checkpoint: &mut Checkpoint,
+        layer: usize,
+        dtype: DType,
+        shard_rows: &[usize],
+        width: usize,
+    ) {
+        let elem_bytes = match dtype {
+            DType::Bf16 => 2u64,
+            DType::F8E4M3 => 1u64,
+            DType::F32 => 4u64,
+            _ => 2u64,
+        };
+        for (shard, &rows) in shard_rows.iter().enumerate() {
+            let name = format!(
+                "{}layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{shard}.weight",
+                crate::families::qwen4::weights::PREFIX
+            );
+            checkpoint.tensors.push(CheckpointTensor {
+                shard: format!("ple-shard-{shard}.safetensors"),
+                meta: cuteafd_loader_io::SafetensorsTensorMetadata {
+                    name,
+                    dtype: dtype.clone(),
+                    shape: vec![rows, width],
+                    byte_offset: 0,
+                    byte_length: rows as u64 * width as u64 * elem_bytes,
+                },
+            });
+        }
+    }
+
+    /// Wave 50 host-admission contract for Qwen4 MoE native FITQ 2.0:
+    /// verifies honest `QwenHost` construction (mapped PLE staging/worker/cache in both E4M3 and
+    /// BF16, table read reactor, per-owner unit-prefill/decode upload bounds, pinned/scoring
+    /// logits, host prefix cache quota, Spark transport rings/egress/intake, and `#1061`
+    /// transient load staging), exact reconciliation against `engine::validate_admitted_host`,
+    /// and fail-closed enforcement on insufficient host RAM, missing/bad PLE headers,
+    /// `HOST_CACHE_PLACEMENT=spark`, and `ENGRAM_PLACEMENT=spark`.
+    #[test]
+    fn admit_fitq2_host_memory_reconciles_with_validate_admitted_host_and_enforces_budget()
+    -> Result<()> {
+        use crate::families::qwen4::admission::HostWorkspaceBytes;
+        use crate::families::qwen4::engine::{
+            validate_admitted_host, HostUploadFlags, UNIT_PAGES, UNIT_ROWS,
+        };
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        let ample_host = HostMemory {
+            total: 256 << 30,
+            available: 200 << 30,
+        };
+        let pool_tokens = 131_072usize;
+        let max_context = 65_536usize;
+        let pool_pages = pool_tokens / UNIT_ROWS;
+        let pages = pool_pages * UNIT_PAGES;
+
+        let peers2 = spark_peers(2);
+        let peers8 = spark_peers(8);
+        let cases: &[(&str, Vec<&str>, usize, usize, DType, u64)] = &[
+            ("1x RTX local (E4M3 PLE)", vec!["--local-experts"], 1, 0, DType::F8E4M3, 128),
+            (
+                "2x RTX local (BF16 PLE)",
+                vec!["--local-experts", "--split-device", "1"],
+                2,
+                0,
+                DType::Bf16,
+                256,
+            ),
+            (
+                "1x RTX + 2 Sparks (E4M3 PLE)",
+                vec!["--peers", peers2.as_str()],
+                1,
+                2,
+                DType::F8E4M3,
+                128,
+            ),
+            (
+                "2x RTX + 8 Sparks EP2xTP4 (E4M3 PLE)",
+                vec!["--split-device", "1", "--peers", peers8.as_str()],
+                2,
+                8,
+                DType::F8E4M3,
+                128,
+            ),
+        ];
+
+        for (label, extra, expected_rtx, expected_sparks, ple_dtype, expected_row_bytes) in cases {
+            let mut args = make_args(snap_dir.path(), &manifest, extra)?;
+            let mut prefix = make_prefix_args(&["--host-cache-bytes", "2GiB"])?;
+            prefix.resolve_entries(16);
+            args.planner_host_prefix = Some((prefix, 4));
+
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let live = prepare_fitq2_execution_gate(
+                &args,
+                &cfg,
+                view,
+                MountMode::DirectMount,
+                &vec![188; *expected_rtx],
+            )?;
+            let mut checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+
+            // Missing PLE shard_0 on a PLE-configured checkpoint must fail closed!
+            let missing_err = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool_tokens,
+                max_context,
+                ample_host,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{missing_err:#}").contains("ngram_embedding.shard_0.weight"),
+                "{label}: expected missing PLE shard refusal, got: {missing_err:#}"
+            );
+
+            // Attach 2 mapped PLE shards and verify exact accounting.
+            attach_ple_shards(&mut checkpoint, cfg.ple_layers[0], ple_dtype.clone(), &[1024, 512], 128);
+            let admitted = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool_tokens,
+                max_context,
+                ample_host,
+            )?;
+
+            assert_eq!(admitted.pool_units, pool_pages as u64, "{label}");
+            assert_eq!(admitted.host.uploads.len(), *expected_rtx, "{label}");
+            assert!(admitted.host.mtp_upload.is_none(), "{label}");
+            assert_eq!(admitted.host.mtp_pinned_logits, 0, "{label}");
+            assert_eq!(admitted.host.host_embedding, 0, "{label}");
+            assert_eq!(admitted.host.loaded_media_cache, 0, "{label}");
+            assert_eq!(admitted.host.preloaded_tables, 0, "{label}");
+            assert_eq!(admitted.host.prefix_quota, 2 << 30, "{label}");
+            assert!(admitted.host.prefix_chunk > 0, "{label}");
+            assert_eq!(
+                admitted.host.table_reactor,
+                table_reactor_workspace_bytes(1) as u64,
+                "{label}"
+            );
+            assert!(admitted.load_staging_peak_bytes > 0, "{label}");
+            assert!(
+                admitted.peak_required_bytes > (2 << 30),
+                "{label}: peak must include host prefix quota + PLE + logits + uploads"
+            );
+
+            // Verify mapped PLE extent & exact PleHost formula.
+            let expected_ple = PleHost::new_for_placement(
+                &cfg,
+                live.topology.bound_rows() as u64,
+                live.topology.prefill_waves.max(1) as u64,
+                *expected_row_bytes,
+                live.topology.decode_rows,
+                QWEN4_ENGRAM_DECODE_LANES,
+                false,
+            )?;
+            assert_eq!(admitted.host.ple, Some(expected_ple), "{label}");
+            assert_eq!(expected_ple.engram_scratch, 0, "{label}");
+            let mapped = admitted
+                .mapped_placement
+                .as_ref()
+                .context("expected mapped PLE placement")?;
+            assert_eq!(
+                (mapped.mapped, mapped.preloaded, mapped.preloaded_bytes, mapped.table_bytes),
+                (1, 0, 0, (1024 + 512) * *expected_row_bytes),
+                "{label}"
+            );
+
+            // Verify Spark transport host rings/egress/intake.
+            if *expected_sparks == 0 {
+                assert_eq!(admitted.host.spark, [0; 3], "{label}");
+            } else {
+                assert!(
+                    admitted.host.spark.iter().all(|&b| b > 0),
+                    "{label}: Spark host transport must charge rings, egress, and intake: {:?}",
+                    admitted.host.spark
+                );
+            }
+
+            // Reconcile the exact future_host_workspaces demand list against validate_admitted_host.
+            let remote = *expected_sparks > 0;
+            let flags = HostUploadFlags::new(cfg.architecture, *expected_rtx, remote, false, false);
+            let mut tables = vec![
+                ("staging/mapped-table-worker".to_owned(), expected_ple.worker),
+                ("mapped-table/row-cache".to_owned(), expected_ple.row_cache),
+            ];
+            for owner in 0..*expected_rtx {
+                for decode in [false, true] {
+                    let rows = if decode {
+                        live.topology.decode_rows
+                    } else {
+                        live.topology.prefill_rows
+                    };
+                    let logits = if decode { live.topology.decode_rows } else { 1 };
+                    let ws = flags.workspace(
+                        &cfg,
+                        rows,
+                        decode,
+                        pages,
+                        pool_pages,
+                        if decode { 0 } else { live.topology.prefill_waves },
+                        logits,
+                    )?;
+                    if decode && *expected_rtx == 2 && !remote {
+                        let unpacked = HostWorkspaceBytes::new(
+                            &cfg, rows, true, pages, pool_pages, 0, false, false, false, logits, false,
+                        )?;
+                        assert!(
+                            ws.staging > unpacked.staging,
+                            "{label}: 2-RTX local decode arena must include packed refill tables"
+                        );
+                    }
+                    let kind = if decode { "decode" } else { "prefill" };
+                    tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
+                    tables.push((format!("qwen4/owner-{owner}/{kind}/pinned-logits"), ws.logits));
+                }
+            }
+            validate_admitted_host(
+                &admitted.host,
+                &tables,
+                admitted.host.prefix_quota,
+                admitted.pool_units,
+            )
+            .with_context(|| format!("{label}: validate_admitted_host failed"))?;
+
+            // Any +1 byte overrun on host prefix, PLE cache, or pinned logits must fail closed!
+            assert!(
+                validate_admitted_host(
+                    &admitted.host,
+                    &tables,
+                    admitted.host.prefix_quota + 1,
+                    admitted.pool_units,
+                )
+                .is_err(),
+                "{label}: host prefix overrun must fail"
+            );
+            let mut over_ple = tables.clone();
+            over_ple[1].1 += 1;
+            assert!(
+                validate_admitted_host(
+                    &admitted.host,
+                    &over_ple,
+                    admitted.host.prefix_quota,
+                    admitted.pool_units,
+                )
+                .is_err(),
+                "{label}: PLE row cache overrun must fail"
+            );
+            let mut over_logits = tables.clone();
+            over_logits.last_mut().unwrap().1 += 1;
+            assert!(
+                validate_admitted_host(
+                    &admitted.host,
+                    &over_logits,
+                    admitted.host.prefix_quota,
+                    admitted.pool_units,
+                )
+                .is_err(),
+                "{label}: pinned logits overrun must fail"
+            );
+
+            // Host budget boundary: reserve + peak succeeds; reserve + peak - 1 fails closed!
+            let reserve_bytes = ample_host.reserve();
+            let exact_avail = reserve_bytes + admitted.peak_required_bytes;
+            let exact_ok = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool_tokens,
+                max_context,
+                HostMemory {
+                    total: ample_host.total,
+                    available: exact_avail,
+                },
+            )?;
+            assert_eq!(exact_ok.peak_required_bytes, admitted.peak_required_bytes, "{label}");
+
+            let short_err = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool_tokens,
+                max_context,
+                HostMemory {
+                    total: ample_host.total,
+                    available: exact_avail - 1,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{short_err:#}").contains("coordinator host admission refused launch"),
+                "{label}: expected host capacity refusal, got: {short_err:#}"
+            );
+        }
+
+        // Additional edge checks: Auto prefix quota (including rotated i4mr), HOST_CACHE_PLACEMENT=spark,
+        // ENGRAM_PLACEMENT=spark, invalid PLE dtype, and non-PLE config.
+        let mut auto_args = make_args(
+            snap_dir.path(),
+            &manifest,
+            &["--local-experts", "--gqa-kv-cache", "i4mr"],
+        )?;
+        let mut auto_prefix = make_prefix_args(&[])?;
+        auto_prefix.resolve_entries(16);
+        auto_args.planner_host_prefix = Some((auto_prefix, 4));
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live = prepare_fitq2_execution_gate(&auto_args, &cfg, view, MountMode::DirectMount, &[188])?;
+        let mut ckpt = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        attach_ple_shards(&mut ckpt, cfg.ple_layers[0], DType::F8E4M3, &[1024], 128);
+        let auto_admitted = admit_fitq2_host_memory_with_sample(
+            &auto_args,
+            &cfg,
+            &ckpt,
+            &live,
+            pool_tokens,
+            max_context,
+            ample_host,
+        )?;
+        assert!(auto_admitted.host.prefix_quota > 0);
+        assert!(auto_admitted.host.prefix_chunk > 0);
+
+        // HOST_CACHE_PLACEMENT=spark must fail closed before allocation.
+        let mut spark_kv_args = make_args(snap_dir.path(), &manifest, &["--local-experts"])?;
+        let mut spark_prefix = make_prefix_args(&["--host-cache-placement", "spark"])?;
+        spark_prefix.resolve_entries(16);
+        spark_kv_args.planner_host_prefix = Some((spark_prefix, 4));
+        assert!(admit_fitq2_host_memory_with_sample(
+            &spark_kv_args,
+            &cfg,
+            &ckpt,
+            &live,
+            pool_tokens,
+            max_context,
+            ample_host,
+        )
+        .is_err());
+
+        // ENGRAM_PLACEMENT=spark must fail closed in CLI validation AND host admission.
+        let engram_spark_args = make_args(
+            snap_dir.path(),
+            &manifest,
+            &["--peers", peers2.as_str(), "--engram-placement", "spark"],
+        )?;
+        let err = validate_qwen4_fitq2_cli_and_catalog(
+            &engram_spark_args,
+            &cfg,
+            &live.view,
+            MountMode::DirectMount,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Spark Remote Engram"), "{err:#}");
+
+        // Invalid PLE shard dtype (F32) fails closed.
+        let mut bad_ple_ckpt = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        attach_ple_shards(&mut bad_ple_ckpt, cfg.ple_layers[0], DType::F32, &[1024], 128);
+        let bad_ple_err = admit_fitq2_host_memory_with_sample(
+            &auto_args,
+            &cfg,
+            &bad_ple_ckpt,
+            &live,
+            pool_tokens,
+            max_context,
+            ample_host,
+        )
+        .unwrap_err();
+        assert!(format!("{bad_ple_err:#}").contains("not BF16 or E4M3"), "{bad_ple_err:#}");
+
+        // Non-PLE config admits ple = None, table_reactor = 0, and ple_ids = true uploads.
+        let mut no_ple_cfg = cfg.clone();
+        no_ple_cfg.ple_layers.clear();
+        let no_ple_args = make_args(snap_dir.path(), &manifest, &["--local-experts"])?;
+        let no_ple_ckpt = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        let no_ple = admit_fitq2_host_memory_with_sample(
+            &no_ple_args,
+            &no_ple_cfg,
+            &no_ple_ckpt,
+            &live,
+            pool_tokens,
+            max_context,
+            ample_host,
+        )?;
+        assert!(no_ple.host.ple.is_none());
+        assert!(no_ple.mapped_placement.is_none());
+        assert_eq!(no_ple.host.table_reactor, 0);
+        let no_ple_flags = HostUploadFlags::new(no_ple_cfg.architecture, 1, false, false, true);
+        let mut no_ple_tables = Vec::new();
+        for decode in [false, true] {
+            let rows = if decode { live.topology.decode_rows } else { live.topology.prefill_rows };
+            let logits = if decode { live.topology.decode_rows } else { 1 };
+            let ws = no_ple_flags.workspace(
+                &no_ple_cfg, rows, decode, pages, pool_pages, if decode { 0 } else { 1 }, logits,
+            )?;
+            let kind = if decode { "decode" } else { "prefill" };
+            no_ple_tables.push((format!("qwen4/owner-0/{kind}/staging"), ws.staging));
+            no_ple_tables.push((format!("qwen4/owner-0/{kind}/pinned-logits"), ws.logits));
+        }
+        validate_admitted_host(&no_ple.host, &no_ple_tables, 0, no_ple.pool_units)?;
         Ok(())
     }
 }

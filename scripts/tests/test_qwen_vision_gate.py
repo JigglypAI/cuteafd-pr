@@ -336,19 +336,25 @@ def test_qwen_joint_host_admission_precedes_lazy_allocations_on_every_layout():
     family = (root / "mod.rs").read_text()
     single, moe = family.split("fn with_engine_media<T>", 1)[1].split("fn with_moe_engine_media<T>", 1)
     moe = moe.split("fn local_mtp_experts", 1)[0]
+    moe, fitq2_moe = moe.split("fn with_fitq2_moe_engine_media<T>", 1)
     dual = (root / "dual.rs").read_text().split("fn with_dual_engine<T>", 1)[1]
-    # Flash Next single/dual and the MoE shared startup are separate layout
-    # paths. A file-wide count can hide a missing gate in one path.
+    # Flash Next single/dual, MoE shared startup, and native FITQ 2.0 MoE startup
+    # are separate layout paths. A file-wide count can hide a missing gate in one path.
     assert "return self.with_moe_engine_media(args, media, body)" in single
     assert "return self.with_dual_engine(" in single
-    for layout, startup in [("single", single), ("dual", dual), ("moe", moe)]:
+    assert "return self.with_fitq2_moe_engine_media(" in moe
+    for layout, startup in [("single", single), ("dual", dual), ("moe", moe), ("fitq2_moe", fitq2_moe)]:
         assert startup.count("engine.admit_host_memory(args)?;") == 1, layout
         admit_at = startup.index("engine.admit_host_memory(args)?;")
         assert startup.index("engine.admitted_host = Some(") < admit_at, layout
         assert admit_at < startup.index("crate::shared::memory_report::release_load_staging(&self.library)?;"), layout
         assert admit_at < startup.index("let result = body(&engine);"), layout
-        if layout in ("single", "moe"):
+        if layout in ("single", "moe", "fitq2_moe"):
             assert admit_at < startup.index("engine.prepare_prefill_units()?"), layout
+    fitq2_host_admit = fitq2_moe.index("fitq2_startup::admit_fitq2_host_memory(")
+    assert fitq2_host_admit < fitq2_moe.index("fitq2_weights::Qwen4Fitq2CoreArenas::allocate(")
+    assert fitq2_host_admit < fitq2_moe.index("self.load_fitq2_hybrid(")
+    assert fitq2_host_admit < fitq2_moe.index("ple::PleTable::load_with_options(")
 
     admit = engine[engine.index("    pub(super) fn admit_host_memory("):engine.index("    fn future_host_workspaces(")]
     assert "!self.host_memory_admitted" in admit

@@ -2953,6 +2953,10 @@ impl Opened {
             args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
             "Qwen4 MoE native FITQ 2.0 trellis core requires exact-row decode graphs"
         );
+        ensure!(
+            args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
+            "Qwen4 MoE native FITQ 2.0 does not enable Spark Remote Engram (use local or auto engram placement)"
+        );
 
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
         let mount_mode = match push_policy {
@@ -3192,6 +3196,14 @@ impl Opened {
                 .kv_tokens,
         )?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+        let admitted_host = fitq2_startup::admit_fitq2_host_memory(
+            args,
+            &self.cfg,
+            &self.checkpoint,
+            &live_fitq2,
+            pool,
+            max_context,
+        )?;
 
         // Derive exact RTX routed budgets from verified table and preflight BEFORE allocation.
         let mut rtx_routed_budgets = Vec::with_capacity(devices.len());
@@ -3381,7 +3393,7 @@ impl Opened {
                     live_fitq2.topology.prefill_rows,
                     live_fitq2.topology.prefill_waves,
                     live_fitq2.topology.decode_rows,
-                    None,
+                    admitted_host.mapped_placement.as_ref(),
                     None,
                     args.engram_warm,
                 )
@@ -3466,6 +3478,7 @@ impl Opened {
             },
         )?;
         engine.log_input_rotations();
+        engine.admitted_host = Some(admitted_host.host);
         engine.admit_host_memory(args)?;
         engine.prepare_prefill_units()?;
         crate::shared::memory_report::release_load_staging(&self.library)?;
