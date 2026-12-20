@@ -2783,7 +2783,20 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA, Nano snapshot, native BMS union package and golden prompts"]
     fn device_bms_cache_exact() -> Result<()> {
-        with_nano_target(|harness, prompts| {
+        bms_cache_exact(false)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Nano BMS package, host cache and golden prompts"]
+    fn host_bms_cache_exact() -> Result<()> {
+        bms_cache_exact(true)
+    }
+
+    fn bms_cache_exact(hosted: bool) -> Result<()> {
+        with_nano_target(hosted, |harness, prompts| {
+            ensure!(harness.adapter.shape().kv.dsa.bms_layout().is_some());
+            ensure!((harness.adapter.shape().host_prefix_bytes > 0) == hosted);
+            ensure!(harness.cache.host_config().is_some() == hosted);
             let report = run_cache_exact(harness, prompts)?;
             ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_bms_sparse_cross_seal"));
             Ok(())
@@ -2798,7 +2811,7 @@ mod tests {
             &fs::read(std::env::var("NEMOCHONK_BMS_TEACHER")?)?,
         )?;
         let dump = std::path::PathBuf::from(std::env::var("NEMOCHONK_BMS_DUMP")?);
-        with_nano_target(|harness, prompts| {
+        with_nano_target(false, |harness, prompts| {
             let ids: std::collections::BTreeSet<_> = prompts.iter().map(|p| &p.id).collect();
             ensure!(
                 ids.len() == 4 && prompts.len() == 4 && teacher.keys().eq(ids)
@@ -2814,6 +2827,7 @@ mod tests {
     }
 
     fn with_nano_target(
+        hosted: bool,
         run: impl FnOnce(&mut Harness<'_, '_, '_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
         use clap::Parser;
@@ -2837,7 +2851,7 @@ mod tests {
         )?;
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
         let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
-        let (mut resolved, prefix) = serve::checked(&args, &input, &cfg)?;
+        let (mut resolved, mut prefix) = serve::checked(&args, &input, &cfg)?;
         ensure!(
             cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
                 && resolved.decode_rows == 64 && !resolved.decode_graphs && resolved.mtp == 0
@@ -2847,6 +2861,12 @@ mod tests {
         // Only the ignored tests override public resolution for private BMS targets.
         if matches!(layout, GqaRowServingLayout::I4m | GqaRowServingLayout::I8I4m) {
             resolved.kv.dsa = layout;
+            // #990 promotion exercises the real staging budget, eviction and restore
+            // after public resolution. Keep host offload private to this ignored test.
+            if hosted {
+                prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(1 << 30);
+                resolved.host_prefix_enabled = true;
+            }
         } else {
             ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
         }

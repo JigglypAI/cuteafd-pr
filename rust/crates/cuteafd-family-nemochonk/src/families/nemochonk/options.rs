@@ -716,8 +716,14 @@ pub(super) mod tests {
                     assert_eq!(kv.dsa.label(), target.split(':').next().unwrap());
                     assert_eq!(kv.draft.label(), draft);
                 } else {
+                    let expected = if matches!(target, "fp8" | "bf16:bf16") {
+                        "NemoChonk DRAFT_KV_CACHE"
+                    } else {
+                        "NemoChonk GQA_KV_CACHE"
+                    };
                     assert!(
-                        matches!(runtime, Err(OptionError::Kv(KvFormatError::Unsupported { .. }))),
+                        matches!(runtime, Err(OptionError::Kv(KvFormatError::Unsupported { cache, .. }))
+                            if cache == expected),
                         "target={target}, draft={draft}: {runtime:?}"
                     );
                 }
