@@ -731,7 +731,7 @@ fn prefix_state_components(
     let location = Location::coordinator(gpu);
     let mut components = Vec::new();
     let label = if let Some(bank) = state.staging {
-        let owner = bank.owner().map_err(|_| Refusal::Overflow("Ergo BMS staging"))?;
+        let owner = bank.owner().map_err(|error| invalid(&error.to_string()))?;
         components.extend(device_buffer(
             format!("ergo.bms.open_pages.{gpu}"), location, owner.bytes, Lifetime::RESIDENT,
             Category::Kv, &owner.name, maximum,
@@ -761,6 +761,10 @@ fn check_bms_capacity(
     use cuteafd_loader_placement::placement::{prepare_pool, PoolFacts, PoolMemory};
     let bank = cache.staging.ok_or_else(|| invalid("Ergo BMS staging absent"))?;
     let mut facts = PoolFacts::new(pool.context(), pool.raw_requested(), PAGE_ROWS);
+    // The planner can override the ambient KV target independently of a
+    // strict pool request. Replay its resolved target, still deriving the
+    // physical ceiling from the writer's page stride and the card budget.
+    facts.target = Some(pool.target());
     facts.memory.push(PoolMemory {
         available_bytes: card_bytes,
         bytes_per_unit: cache.geometry.ranks[0].persistent_unit_bytes,
@@ -2266,17 +2270,22 @@ mod tests {
             let cache = ErgoCacheLayout::for_bms_writer(&cfg, format, I8, 2, 64)?;
             let state = ErgoStateLayout::new(&cfg, &cache, 2)?;
             let mark = state.mark_bytes()?;
-            let policy = |stride| {
-                let mut facts = PoolFacts::new(serving_context(context, Some(context)), None, PAGE_ROWS);
+            let policy = |stride, pin, target| {
+                let mut facts = PoolFacts::new(serving_context(context, pin), None, PAGE_ROWS);
+                facts.target = target;
                 facts.memory.push(PoolMemory { available_bytes: card, bytes_per_unit: stride });
                 prepare_pool(facts)
             };
-            let pool = policy(cache.geometry.ranks[0].persistent_unit_bytes)?;
             let check = |host, pool, marks| check_bms_capacity(&cache, card, pool, context, host, marks, 7 * mark);
-            check(host, pool, 7)?;
-            assert!(check(host, pool, 8).is_err());
-            let rows_only = policy(cfg.full_layers() as u64 * cache.record_bytes * PAGE_ROWS)?;
-            assert!(check(host, rows_only, 7).is_err());
+            let stride = cache.geometry.ranks[0].persistent_unit_bytes;
+            let rows_only = cfg.full_layers() as u64 * cache.record_bytes * PAGE_ROWS;
+            for (pin, target) in [(Some(context), None), (Some(context), Some(3 << 20)), (None, Some(context / 2))] {
+                let pool = policy(stride, pin, target)?;
+                check(host, pool, 7)?;
+                assert!(check(host, pool, 8).is_err());
+                assert!(check(host, policy(rows_only, pin, target)?, 7).is_err());
+            }
+            let pool = policy(stride, Some(context), None)?;
             let auto = HostInput { prefix_bytes: None, ..host };
             check(auto, pool, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS)?;
             assert!(check(auto, pool, 7).is_err());
