@@ -343,6 +343,14 @@ stated hardware or marked unmeasured. Debug, profiling and capacity knobs are
 documented in their own sections, not here. A PR that adds an optional,
 default-off performance lever adds its row here in the same PR (AGENTS.md).
 
+V4.1 coordinator builds can opt into native SM120 MXFP4 overlay scoring
+with CMake `-DCUTEAFD_V41_INDEX_MXFP4=ON` (default OFF). This requires
+`CUTEAFD_ENABLE_V41_FP8_AOT=ON`, a verified SparkInfer pin supporting
+native overlay scoring and 4-byte aligned packed queries, keys and proposals.
+Eager and captured launches reuse the same score and selection buffers.
+The MMA accumulation order changes. Serving fidelity and speed remain
+unqualified.
+
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |

@@ -6,6 +6,9 @@ cuteafd_v41_index_score_Kernel_Module_t module{};
 std::atomic<int> loaded_device[2]{{-1},{-1}};
 std::mutex initialization;
 }
+extern "C" int32_t cuteafd_v41_index_scores_packed_alignment() {
+  return CUTEAFD_V41_INDEX_PACKED_ALIGNMENT;
+}
 extern "C" int32_t cuteafd_v41_index_scores_initialize() {
   int device=-1;
   auto status=cudaGetDevice(&device); if(status)return status;
@@ -37,6 +40,11 @@ extern "C" int32_t cuteafd_v41_index_scores_overlay_aot(
     const uint64_t* metadata,const uint64_t* positions,float* output,
     const uint8_t* proposals,const uint8_t* ps,int32_t rows,int32_t width,
     int32_t slots,int32_t stride,uint64_t capacity,uint64_t proposal_capacity,void* stream) {
+  // Native packed word loads require aligned bases. All row strides are
+  // multiples of four. Scale bytes remain independently addressable.
+  if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(keys) |
+       reinterpret_cast<uintptr_t>(proposals)) % CUTEAFD_V41_INDEX_PACKED_ALIGNMENT)
+    return cudaErrorInvalidValue;
   // Normal serving initializes during planning. Direct ABI users must prewarm
   // outside graph capture, as for the existing native projection kernels.
   auto status=cuteafd_v41_index_scores_initialize();if(status)return status;

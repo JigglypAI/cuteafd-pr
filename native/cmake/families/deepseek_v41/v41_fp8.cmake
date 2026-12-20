@@ -59,13 +59,18 @@ set_source_files_properties(${CUTEAFD_V41_FP8_OBJECTS} PROPERTIES EXTERNAL_OBJEC
 list(APPEND CUTEAFD_NATIVE_SOURCES ${CUTEAFD_V41_FP8_OBJECTS} families/deepseek_v41/src/v41_fp8.cc families/deepseek_v41/cuda/v41_fp8.cu)
 
 # Independent scorer export keeps its pointer ABI auditable.
-set(CUTEAFD_V41_INDEX_DIR "${CMAKE_CURRENT_BINARY_DIR}/v41_index")
+set(v41_index_math bf16)
+if(CUTEAFD_V41_INDEX_MXFP4)
+  set(v41_index_math mxfp4)
+endif()
+# Separate output paths also cover incremental Makefile builds when toggled.
+set(CUTEAFD_V41_INDEX_DIR "${CMAKE_CURRENT_BINARY_DIR}/v41_index/${v41_index_math}")
 add_custom_command(
   OUTPUT "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.json" "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.h" "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o"
   COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
   COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
     ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_v41_index_aot.py"
-    --output-dir "${CUTEAFD_V41_INDEX_DIR}"
+    --output-dir "${CUTEAFD_V41_INDEX_DIR}" --score-math "${v41_index_math}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_v41_index_aot.py"
     ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
   VERBATIM)

@@ -45,15 +45,49 @@ pub struct V41IndexScores<'a> {
     _library: &'a NativeLibrary,
     scores: Scores,
     overlay: Overlay,
+    packed_alignment: usize,
 }
+fn check_overlay_alignment(alignment: usize, packed: [usize; 3]) -> Result<()> {
+    ensure!(
+        matches!(alignment, 1 | 4),
+        "unsupported V4.1 overlay packed alignment {alignment}"
+    );
+    for (name, ptr) in ["query", "keys", "proposals"].into_iter().zip(packed) {
+        ensure!(
+            ptr % alignment == 0,
+            "V4.1 overlay {name} must be {alignment}-byte aligned"
+        );
+    }
+    Ok(())
+}
+
 impl NativeLibrary {
     pub fn v41_index_scores(&self) -> Result<V41IndexScores<'_>> {
         // Optional in older ABI-compatible native libraries. Prewarm AOT before capture.
-        if let Ok(initialize) = unsafe { self.lib.get::<unsafe extern "C" fn() -> i32>(b"cuteafd_v41_index_scores_initialize") } {
+        if let Ok(initialize) = unsafe {
+            self.lib
+                .get::<unsafe extern "C" fn() -> i32>(b"cuteafd_v41_index_scores_initialize")
+        } {
             let status = unsafe { initialize() };
-            anyhow::ensure!(status == 0, "V4.1 index scorer initialization failed: {status}");
+            anyhow::ensure!(
+                status == 0,
+                "V4.1 index scorer initialization failed: {status}"
+            );
         }
+        // Resolve the build's fixed scorer before graph capture. Scalar and
+        // older BF16 builds use byte reads and have no alignment query.
+        // SAFETY: The optional C ABI takes no arguments and returns a constant.
+        let packed_alignment = unsafe {
+            match self
+                .lib
+                .get::<unsafe extern "C" fn() -> i32>(b"cuteafd_v41_index_scores_packed_alignment")
+            {
+                Ok(alignment) => alignment() as usize,
+                Err(_) => 1,
+            }
+        };
         Ok(V41IndexScores {
+            packed_alignment,
             _library: self,
             scores: unsafe { *self.lib.get(b"cuteafd_v41_index_scores")? },
             overlay: unsafe { *self.lib.get(b"cuteafd_v41_index_scores_overlay")? },
@@ -194,6 +228,10 @@ impl V41IndexScores<'_> {
                 "index score buffer is null, undersized or on another device"
             );
         }
+        check_overlay_alignment(
+            self.packed_alignment,
+            [q.ptr as usize, keys.ptr as usize, proposals.ptr as usize],
+        )?;
         let status = unsafe {
             (self.overlay)(
                 q.ptr.cast(),
@@ -219,5 +257,27 @@ impl V41IndexScores<'_> {
         };
         crate::cuda_status_to_result("native index scoring", status)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_overlay_alignment;
+
+    #[test]
+    fn overlay_alignment_tracks_the_exported_scorer() {
+        let packed = [0x1000, 0x2000, 0x3000];
+        check_overlay_alignment(4, packed).unwrap();
+        for i in 0..3 {
+            for offset in 1..4 {
+                let mut shifted = packed;
+                shifted[i] += offset;
+                check_overlay_alignment(1, shifted).unwrap();
+                assert!(check_overlay_alignment(4, shifted).is_err());
+            }
+        }
+        for invalid in [0, 2, 8, usize::MAX] {
+            assert!(check_overlay_alignment(invalid, packed).is_err());
+        }
     }
 }

@@ -13,11 +13,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native-lib', type=Path, required=True)
     parser.add_argument('--reference-dir', type=Path)
+    parser.add_argument('--bf16-lib', type=Path,
+                        help='with --partition-only, check MXFP4 packed alignment and compare native graph replay to eager BF16')
     parser.add_argument('--partition-only', action='store_true',
                         help='bitwise per-request versus batched launch and graph replay')
     parser.add_argument('--device', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.bf16_lib and not args.partition_only:
+        parser.error('--bf16-lib requires --partition-only')
     if args.partition_only:
         qualify_partitions(args)
         return
@@ -183,6 +187,19 @@ def qualify_partitions(args):
     score = library.cuteafd_v41_index_scores_overlay
     score.argtypes = [C.c_void_p] * 12 + [C.c_int32] * 4 + [C.c_uint64, C.c_uint64, C.c_void_p]
     score.restype = C.c_int32
+    eager = score
+    evidence = {}
+    if args.bf16_lib:
+        if args.bf16_lib.samefile(args.native_lib):
+            raise ValueError('expected distinct BF16 and native libraries')
+        baseline = C.CDLL(str(args.bf16_lib))
+        for lib, expected in [(baseline, 1), (library, 4)]:
+            if lib.cuteafd_v41_index_scores_packed_alignment() != expected:
+                raise ValueError('expected BF16 baseline and MXFP4 candidate AOT exports')
+        eager = baseline.cuteafd_v41_index_scores_overlay
+        eager.argtypes = score.argtypes
+        eager.restype = score.restype
+        evidence['eager_bf16_sha256'] = hashlib.sha256(args.bf16_lib.read_bytes()).hexdigest()
     stream = torch.cuda.Stream()
     cases = []
     with torch.cuda.stream(stream), torch.no_grad():
@@ -203,15 +220,15 @@ def qualify_partitions(args):
             batched = torch.empty(rows, width, device='cuda')
             separate = torch.empty_like(batched)
 
-            def launch(begin, count, table, published, descriptors, output, slot_count):
+            def launch(fn, begin, count, table, published, descriptors, output, slot_count):
                 tensors = [q[begin:], qs[begin:], weights[begin:], keys, scales,
                            table, published, descriptors[begin:], positions[begin:],
                            output[begin:], proposals, proposal_scales]
-                assert score(*(t.data_ptr() for t in tensors), count, width, slot_count,
+                assert fn(*(t.data_ptr() for t in tensors), count, width, slot_count,
                              stride, capacity, len(proposals), stream.cuda_stream) == 0
 
             def batch():
-                launch(0, rows, pages, lengths, meta, batched, slots)
+                launch(score, 0, rows, pages, lengths, meta, batched, slots)
 
             batch_graph = None
             for partition in [[1] * 16, [8, 8], [1, 15], [15, 1], [3, 5, 2, 6], [16]]:
@@ -234,10 +251,19 @@ def qualify_partitions(args):
                 offset = 0
                 for request, count in enumerate(partition):
                     slot = (request * 7 + 3) % slots
-                    launch(offset, count, pages[slot], lengths[slot:], local_meta, separate, 1)
+                    launch(eager, offset, count, pages[slot], lengths[slot:], local_meta, separate, 1)
                     offset += count
                 if batch_graph is None:
                     batch()
+                    if args.bf16_lib:
+                        for index in (0, 3, 10):
+                            buffers = [q, qs, weights, keys, scales, pages, lengths, meta,
+                                       positions, batched, proposals, proposal_scales]
+                            ptrs = [t.data_ptr() for t in buffers]
+                            ptrs[index] += 1
+                            assert score(*ptrs, rows, width, slots, stride, capacity,
+                                         len(proposals), stream.cuda_stream) == 1  # cudaErrorInvalidValue
+                        evidence['packed_alignment_guards'] = True
                     batch_graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(batch_graph, stream=stream):
                         batch()
@@ -245,20 +271,21 @@ def qualify_partitions(args):
                 batch_graph.replay()
                 stream.synchronize()
                 assert torch.equal(separate.view(torch.int32), batched.view(torch.int32))
-                assert torch.isfinite(batched).any().item()
-                assert torch.isneginf(batched).any().item()
+                valid = (positions >= 0) & (positions < meta[:, 1, None])
+                assert torch.equal(torch.isfinite(batched), valid)
+                assert torch.isneginf(batched[~valid]).all().item()
                 cases.append({'partition': partition, 'width': width,
-                              'score_bits_equal': True, 'replay_with_changed_metadata': True})
+                              'score_bits_equal': True, 'causal_mask_exact': True, 'replay_with_changed_metadata': True})
             del batch_graph
-        qualify_long_prefill(score, stream, cases)
+        qualify_long_prefill(score, eager, stream, cases)
         stream.synchronize()
-    args.output.write_text(json.dumps({'scope': 'bitwise partition invariance; committed and proposal rows',
+    args.output.write_text(json.dumps({**evidence, 'scope': 'bitwise partition invariance; committed and proposal rows',
         'native_library_sha256': hashlib.sha256(args.native_lib.read_bytes()).hexdigest(),
         'cases': cases}, indent=2) + '\n')
     print(f'PASS {len(cases)} bitwise partition/replay cases', flush=True)
 
 
-def qualify_long_prefill(score, stream, cases):
+def qualify_long_prefill(score, eager, stream, cases):
     """Exercise the full prefix wave, page crossings and mutable pooled tables."""
     rows, slots, stride = 1436, 16, 8
     capacity = slots * stride * 256
@@ -279,10 +306,10 @@ def qualify_long_prefill(score, stream, cases):
         pooled = torch.empty(rows, width, device='cuda')
         separate = torch.empty_like(pooled)
 
-        def launch(table, published, descriptors, output, slot_count):
+        def launch(fn, table, published, descriptors, output, slot_count):
             tensors = [q, qs, weights, keys, scales, table, published, descriptors,
                        positions, output, proposals, proposal_scales]
-            assert score(*(t.data_ptr() for t in tensors), rows, width, slot_count,
+            assert fn(*(t.data_ptr() for t in tensors), rows, width, slot_count,
                          stride, capacity, rows, stream.cuda_stream) == 0
 
         graph = None
@@ -302,20 +329,22 @@ def qualify_long_prefill(score, stream, cases):
                 local_meta.copy_(meta)
                 local_meta[:, 0] = 0
                 separate.fill_(12345)
-                launch(pages[slot], lengths[slot:], local_meta, separate, 1)
+                launch(eager, pages[slot], lengths[slot:], local_meta, separate, 1)
                 if graph is None:
-                    launch(pages, lengths, meta, pooled, slots)
+                    launch(score, pages, lengths, meta, pooled, slots)
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph, stream=stream):
-                        launch(pages, lengths, meta, pooled, slots)
+                        launch(score, pages, lengths, meta, pooled, slots)
                 pooled.fill_(54321)
                 graph.replay()
                 stream.synchronize()
                 assert torch.equal(separate.view(torch.int32), pooled.view(torch.int32))
-                assert torch.equal(torch.isfinite(pooled), positions < meta[:, 1, None])
+                valid = positions < meta[:, 1, None]
+                assert torch.equal(torch.isfinite(pooled), valid)
+                assert torch.isneginf(pooled[~valid]).all().item()
                 cases.append({'kind': 'long_prefill', 'rows': rows, 'width': width,
                               'step': step, 'committed': committed, 'slot': slot,
-                              'score_bits_equal': True, 'replaced_pool_metadata': True})
+                              'score_bits_equal': True, 'causal_mask_exact': True, 'replaced_pool_metadata': True})
                 print(f'PASS long prefill rows={rows} step={step} committed={committed} slot={slot}', flush=True)
         del graph
 

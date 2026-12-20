@@ -6,6 +6,8 @@ extern "C" {
 // Optional coordinator AOT entry point: prewarm on the serving CUDA device
 // before graph capture. Direct scoring callers must prewarm their first launch.
 int32_t cuteafd_v41_index_scores_initialize(void);
+// AOT overlay packed Q, key and proposal alignment in bytes (BF16 1, MXFP4 4).
+int32_t cuteafd_v41_index_scores_packed_alignment(void);
 
 // Q: E2M1 [queries,32,64] / E8M0 [queries,32,4]; weights BF16 [queries,32].
 // Keys: E2M1 [capacity,64] / E8M0 [capacity,4]. Pages U32 [slots,stride],
@@ -20,6 +22,7 @@ int32_t cuteafd_v41_index_scores(const uint8_t* q,const uint8_t* qs,const uint16
     const uint8_t* keys,const uint8_t* ks,const uint32_t* pages,const uint64_t* lengths,
     const uint64_t* metadata,const uint64_t* positions,float* output,
     int32_t queries,int32_t candidates,int32_t slots,int32_t stride,uint64_t capacity,void* stream);
+// Native MXFP4 overlay builds require 4-byte aligned q, keys and proposals.
 // Append-only proposal view. Metadata [queries,6] is
 // (slot,causal_rows,committed_start,proposal_count,proposal_offset,proposal_step).
 // Proposal step is 1 or 2, preserving completed rows in ratio-one/two waves.
