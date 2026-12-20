@@ -808,7 +808,7 @@ mod readiness_tests {
         let eager = source.split_once("\nfn score_appended").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(source.matches("engine.score_device(").count(), 1);
         assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_pages())"));
-        assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appended(").unwrap());
+        assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appends(").unwrap());
         let round = source.split_once("\nasync fn decode_round").unwrap().1;
         assert!(!round.contains("score_device("), "live decode never runs eagerly");
         assert_eq!(round.matches("engine.verify_device(").count(), 1);
@@ -1788,15 +1788,10 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     /// nothing, and rejected verify rows never complete a page.
     fn begin(&mut self) -> Result<()> {
         self.engine.accept(&mut self.verified, self.spec)?;
-        let Some(sealer) = self.engine.bms_sealer() else { return Ok(()) };
-        let mut seals = Vec::new();
-        for verified in &self.verified {
-            let Some((kept, _)) = verified.kept else { continue };
-            let placement = &*verified.placement;
-            seals.extend(commit_seals(placement.slot(), placement.units(), self.page_rows, verified.start,
-                verified.start + kept)?);
-        }
-        seal_commits(sealer, &seals)
+        seal_appends(self.engine, self.page_rows, self.verified.iter().filter_map(|v| {
+            let (kept, _) = v.kept?;
+            Some((&*v.placement, v.start..v.start + kept))
+        }))
     }
     fn ready(&mut self) -> Result<bool> { Ok(true) }
     fn publish(&mut self) -> Result<()> { Ok(()) }
@@ -1815,18 +1810,22 @@ fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, 
     let mut logits = None;
     for piece in append_pieces(start..start + chunk.len(), engine.bms_pages()) {
         logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
-        seal_appended(engine, placement, piece.start, pool.page_rows())?;
+        seal_appends(engine, pool.page_rows(), [(&*placement, piece.start..placement.len())])?;
     }
     Ok(logits)
 }
 
-/// Seal the BMS pages an eager append (teacher-forced scoring, a decode-shaped cold replay)
-/// completed, as the lane commit does for live decode.
-fn seal_appended<'a, B: Backend<'a>>(engine: &B, placement: &B::Placement, before: usize, page_rows: usize) -> Result<()> {
-    match engine.bms_sealer() {
-        Some(sealer) => seal_commits(sealer, &commit_seals(placement.slot(), placement.units(), page_rows, before, placement.len())?),
-        None => Ok(()),
+/// Seal all pages completed by one committed batch, including eager and golden appends.
+/// Pass only kept rows. Rejected verify rows must never complete a page.
+pub fn seal_appends<'a, 'p, B: Backend<'a>>(engine: &B, page_rows: usize,
+    commits: impl IntoIterator<Item = (&'p B::Placement, std::ops::Range<usize>)>) -> Result<()>
+where B::Placement: 'p {
+    let Some(sealer) = engine.bms_sealer() else { return Ok(()) };
+    let mut seals = Vec::new();
+    for (placement, rows) in commits {
+        seals.extend(commit_seals(placement.slot(), placement.units(), page_rows, rows.start, rows.end)?);
     }
+    seal_commits(sealer, &seals)
 }
 
 /// Drafts one request may plan in a round: the batch's spare verify rows,

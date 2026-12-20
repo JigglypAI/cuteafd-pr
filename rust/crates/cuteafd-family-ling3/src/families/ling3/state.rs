@@ -323,6 +323,18 @@ impl<'a> MlaBank<'a> {
         view(self.layer(layer)?, offset, bytes)
     }
 
+    /// Bytes shared by a fork and the restore identity check. Ling rank_norm_pack
+    /// writes each packed record (including RoPE and padding) alongside BF16 staging
+    /// and clears all four headers on row zero. Only the unused record gap is stale.
+    pub(super) fn open_records(&self, layer: usize, page: usize, rows: usize) -> Result<[CuteafdDeviceBuffer; 2]> {
+        let capacity = cache::PAGE_ROWS as usize;
+        ensure!((1..capacity).contains(&rows), "Ling BMS tail outside page");
+        let layout = self.layout.record().bms_page(cuteafd_core::MLA_ROPE_DIMS, capacity).context("Ling BMS page layout")?;
+        let whole = self.page(layer, page, capacity)?;
+        let header = layout.header_offset(0);
+        Ok([view(whole, 0, rows * layout.record)?, view(whole, header, layout.stride() - header)?])
+    }
+
     pub(super) fn open_mark(&self, mark: usize) -> Result<CuteafdDeviceBuffer> {
         let storage = self.open_marks.as_ref().context("Ling MLA retained marks absent")?;
         let bytes = self.layout.open_mark_bytes()?;

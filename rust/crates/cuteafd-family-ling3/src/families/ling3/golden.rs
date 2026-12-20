@@ -16,7 +16,7 @@ use crate::shared::{
     l2_prefetch::{L2PrefetchArgs, OTHER_DEFAULT},
     prefix::{HostCopyEngine, PrefixArgs},
     probe::RowConsumer,
-    qwen::scheduler::Backend,
+    qwen::scheduler::{Backend, seal_appends},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_bench::{fidelity::{verdict, Run}, fidelity_dataset, fidelity_precision, reference::{Fidelity, Reference, Window}};
@@ -231,14 +231,7 @@ impl Runner for Mounted<'_, '_, '_> {
             Route::Eager => adapter.score_device(s, pool)?,
         }.context("a Ling decode step returned no logits")?;
         // Golden steps bypass the shared scheduler's post-commit hook.
-        if let Some(sealer) = adapter.bms_sealer() {
-            use crate::shared::bms_seal::{commit_seals, seal_commits};
-            let mut seals = Vec::new();
-            for (p, tokens) in s {
-                seals.extend(commit_seals(i32::try_from(p.slot)?, &p.pages, PAGE_ROWS, p.len - tokens.len(), p.len)?);
-            }
-            seal_commits(sealer, &seals)?;
-        }
+        seal_appends(adapter, PAGE_ROWS, s.iter().map(|(p, tokens)| (&**p, p.len - tokens.len()..p.len)))?;
         Ok(logits.to_host(adapter.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
     }
 
@@ -263,14 +256,9 @@ impl Runner for Mounted<'_, '_, '_> {
                     let rows = page_rows(p.len, index);
                     let record = mla.layout().record();
                     if rows < PAGE_ROWS && record.is_bms() {
-                        // A fork owns the committed records and the discontiguous header.
-                        // Unwritten rows in either backing may belong to an earlier slot.
-                        use crate::shared::prefix::view;
-                        let layout = record.bms_page(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS).context("Ling BMS page")?;
-                        let whole = mla.page(layer, page as usize, PAGE_ROWS)?;
-                        let header = layout.header_offset(0);
-                        self.read(rank, view(whole, 0, rows * layout.record)?, &mut hash)?;
-                        self.read(rank, view(whole, header, layout.stride() - header)?, &mut hash)?;
+                        for buffer in mla.open_records(layer, page as usize, rows)? {
+                            self.read(rank, buffer, &mut hash)?;
+                        }
                         let mut staging = Sha256::new();
                         self.read(rank, mla.bms_binding(layer, None)?.staged_rows(p.slot, 0, rows)?, &mut staging)?;
                         parts.push(Part { name: format!("rank {rank} layer {layer} BMS open rows"),

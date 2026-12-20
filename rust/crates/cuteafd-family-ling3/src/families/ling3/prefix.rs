@@ -211,14 +211,9 @@ impl<'a> LingPrefix<'a> {
         if rows == PAGE_ROWS || !record.is_bms() {
             return bank.layout().owned_layers().map(|layer| bank.page(layer, page as usize, rows)).collect();
         }
-        ensure!((1..PAGE_ROWS).contains(&rows), "Ling BMS tail outside page");
-        let layout = record.bms_page(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS).context("Ling BMS page layout")?;
         let mut buffers = Vec::new();
         for layer in bank.layout().owned_layers() {
-            let whole = bank.page(layer, page as usize, PAGE_ROWS)?;
-            buffers.push(view(whole, 0, rows * layout.record)?);
-            let header = layout.header_offset(0);
-            buffers.push(view(whole, header, layout.stride() - header)?);
+            buffers.extend(bank.open_records(layer, page as usize, rows)?);
         }
         Ok(buffers)
     }
