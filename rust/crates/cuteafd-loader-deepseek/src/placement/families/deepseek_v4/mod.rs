@@ -452,6 +452,44 @@ mod default_tests {
         }
     }
 
+    #[test]
+    fn v4_host_links_use_configured_rings() {
+        use cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS;
+        const CHILD: &str = "CUTEAFD_V4_RING_TEST_CASE";
+        const DEPTH: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+        const SLOT: &str = "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES";
+        // Isolate direct-launch overrides from concurrent placement tests.
+        let Ok(case) = std::env::var(CHILD) else {
+            for (case, depth, slot) in [("default", "", ""), ("custom", "3", "12582913"),
+                ("invalid", "9", "12582913")] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("v4_host_links_use_configured_rings").env(CHILD, case)
+                    .env(DEPTH, depth).env(SLOT, slot).status().unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        };
+        let input = plan_inputs(&context_cfg());
+        if case == "invalid" {
+            assert!(matches!(host::links(&input), Err(Refusal::InvalidFact(reason)) if reason.contains(DEPTH)));
+            return;
+        }
+        let expected = if case == "custom" {
+            cuteafd_core::SparkRings { depth: 3, slot_bytes: 12_582_913, ..DEFAULT_SPARK_RINGS }
+        } else { DEFAULT_SPARK_RINGS };
+        let links = host::links(&input).unwrap();
+        assert_eq!(links.len(), 2);
+        for (link, rows) in links.iter().zip([input.spark_decode_rows, input.prefill_rows]) {
+            let owners = link.geometry().endpoints;
+            assert_eq!(owners.rings, expected);
+            assert_eq!(u64::from(owners.endpoint.capacity), rows);
+            let bytes = owners.allocations("v4", cuteafd_loader_placement::placement::planner::Lifetime::TARGET)
+                .unwrap().iter().map(|owner| owner.bytes).sum::<u64>();
+            let per_rank = owners.endpoint.ring_bytes(owners.geometry, expected).unwrap();
+            assert_eq!(bytes, (per_rank * input.spark_ranks) as u64);
+        }
+    }
+
     fn admitted(input: &V4Inputs) -> Result<Placement, Refusal> {
         let prepared = prepare(input)?;
         let request = production_request(input);

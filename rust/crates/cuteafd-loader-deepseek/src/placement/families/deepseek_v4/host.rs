@@ -28,10 +28,6 @@ pub struct V4Host {
     pub c128_width: u64,
 }
 
-/// Ring geometry both V4 Spark links register (as GLM 5.3's links).
-pub const RINGS: cuteafd_core::SparkRings = cuteafd_core::SparkRings {
-    max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
-
 /// Future pinned owners in the coordinator process, summed across its RTX ranks.
 /// `units` includes sequence-tail padding and context parity rounding from PoolShape.
 #[derive(Debug, Clone, Copy)]
@@ -258,11 +254,13 @@ pub fn links(inputs: &V4Inputs) -> Result<Vec<cuteafd_loader_placement::placemen
     let geometry = cuteafd_core::ExpertGeometry { hidden: narrow(cfg.dim)?, experts: narrow(cfg.n_routed_experts)?,
         topk: narrow(cfg.n_activated_experts)?, intermediate: narrow(cfg.moe_inter_dim)?, layers: narrow(cfg.n_layers)?,
         activation: cuteafd_core::ExpertActivation::SiluClamp10 };
+    let rings = cuteafd_loader_placement::serving_capacity::spark_rings_for_ranks(inputs.spark_ranks)
+        .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
     let endpoint = |name: &str, rows: u64, waves: u64, prefill: bool, reply| {
         PreparedSparkLink::endpoint(name, 0, SparkEndpointOwners { ranks: inputs.spark_ranks, geometry,
             endpoint: cuteafd_core::SparkEndpoint { capacity: u32::try_from(rows)
                 .map_err(|_| Refusal::Overflow("V4 Spark rows"))?, ingress: cuteafd_core::SparkIngress::Fp8K32,
-                ring_depth: None, partial_reply_bytes: None }, rings: RINGS },
+                ring_depth: None, partial_reply_bytes: None }, rings },
             waves as usize, prefill, true, SparkIntakeCandidates::Probed, reply, Lifetime::TARGET)
     };
     let decode_handoff = inputs.spark_decode_rows;
