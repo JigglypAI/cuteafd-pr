@@ -1737,32 +1737,22 @@ pub struct Fitq2LiveRtxSample {
     /// Already-tracked device allocations owned by this process at sample time
     /// (`memory_ledger::Space::Device`), excluded from untracked startup residency.
     pub tracked_bytes: u64,
-    /// Optional measured bytes consumed by this process's `PreWeight` program module loads
-    /// (`RuntimeInventory::measure`'s `module_bytes`). When `Some`, pending unloaded native
-    /// code is computed from `code_allowance` minus `loaded_module_bytes.saturating_sub(tracked_bytes)`
-    /// so external CUDA processes cannot mask unloaded code; when `None`, falls back to
-    /// `code_allowance.pending(occupied.saturating_sub(tracked_bytes), arch.context_bytes)`.
-    pub loaded_module_bytes: Option<u64>,
+    /// Measured bytes consumed by this process's `PreWeight` program module loads
+    /// (`RuntimeInventory::measure`'s `module_bytes`). Pending unloaded native code is
+    /// computed strictly from this process measurement (`code_allowance` minus
+    /// `loaded_module_bytes.saturating_sub(tracked_bytes).min(occupied)`), never inferred
+    /// from global VRAM occupancy so unrelated CUDA processes cannot mask unloaded code.
+    pub loaded_module_bytes: u64,
 }
 
 impl Fitq2LiveRtxSample {
-    /// Construct a live RTX sample from raw post-program-load `(free_bytes, total_bytes)`.
-    pub const fn from_free_total(free_bytes: u64, total_bytes: u64) -> Self {
-        Self {
-            free_bytes,
-            total_bytes,
-            tracked_bytes: 0,
-            loaded_module_bytes: None,
-        }
-    }
-
     /// Construct a live RTX sample carrying measured pre-weight loaded module bytes and
     /// already-tracked device allocations.
     pub const fn with_startup_measurements(
         free_bytes: u64,
         total_bytes: u64,
         tracked_bytes: u64,
-        loaded_module_bytes: Option<u64>,
+        loaded_module_bytes: u64,
     ) -> Self {
         Self {
             free_bytes,
@@ -1996,20 +1986,16 @@ pub fn solve_fitq2_memory_layout_with_live(
             // `occupied` already includes our CUDA context, any loaded program modules,
             // already-tracked startup allocations, and any external CUDA processes on this
             // rank. Charge `occupied` once (avoiding double-charging resident startup bytes)
-            // plus only the remaining pending native code not yet loaded into VRAM.
-            let pending_code = match sample.loaded_module_bytes {
-                Some(loaded_mod) => {
-                    let module_only = loaded_mod.saturating_sub(sample.tracked_bytes);
-                    code_allowance.pending(
-                        arch.context_bytes.saturating_add(module_only),
-                        arch.context_bytes,
-                    )
-                }
-                None => code_allowance.pending(
-                    occupied.saturating_sub(sample.tracked_bytes),
-                    arch.context_bytes,
-                ),
-            };
+            // plus only the remaining pending native code measured against this process's
+            // `loaded_module_bytes` (never inferred from global `occupied`).
+            let module_only = sample
+                .loaded_module_bytes
+                .saturating_sub(sample.tracked_bytes)
+                .min(occupied);
+            let pending_code = code_allowance.pending(
+                arch.context_bytes.saturating_add(module_only),
+                arch.context_bytes,
+            );
             items.push(MemoryItem::new(
                 Category::Runtime,
                 "pre-weight occupied VRAM",
@@ -3933,12 +3919,11 @@ mod tests {
 
         // (b) Idle GPU (`free == total - startup_resident`): startup bytes are NOT double-charged!
         for sample in [
-            Fitq2LiveRtxSample::from_free_total(total - startup_resident, total),
             Fitq2LiveRtxSample::with_startup_measurements(
                 total - startup_resident,
                 total,
                 0,
-                Some(code_bytes),
+                code_bytes,
             ),
             // Partially loaded modules (`code_bytes / 2` resident + `code_bytes / 2` pending):
             // total startup charge still equals `startup_resident` without double-charging.
@@ -3946,7 +3931,14 @@ mod tests {
                 total - ctx_bytes - (code_bytes / 2),
                 total,
                 0,
-                Some(code_bytes / 2),
+                code_bytes / 2,
+            ),
+            // Zero modules loaded yet (`loaded_module_bytes == 0`): full `code_bytes` charged as pending.
+            Fitq2LiveRtxSample::with_startup_measurements(
+                total - ctx_bytes,
+                total,
+                0,
+                0,
             ),
         ] {
             let (idle_mem, idle_fits, idle_hints) = solve_fitq2_memory_layout_with_live(
@@ -3996,7 +3988,12 @@ mod tests {
             &manifest,
             None,
             Fitq2LiveSamples {
-                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(busy_free, total)]),
+                rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                    busy_free,
+                    total,
+                    0,
+                    code_bytes,
+                )]),
                 spark: None,
             },
         )?;
@@ -4013,8 +4010,8 @@ mod tests {
 
         // Case a2: moderately busy GPU where weights fit and context fits, but external process
         // leaves only half of the idle KV pool's bytes so KV pool shrinks strictly below the
-        // idle KV pool; and with `loaded_module_bytes = Some(0)` on a busy GPU, unloaded
-        // `code_bytes` is STILL reserved.
+        // idle KV pool; and with `loaded_module_bytes = 0` on a busy GPU, unloaded
+        // `code_bytes` is STILL reserved (never masked by unrelated external occupancy).
         let offline_kv_bytes = offline_used - offline_non_kv;
         let external_mod = total - offline_non_kv - (offline_kv_bytes / 2);
         let mod_busy_free = total - ctx_bytes - external_mod;
@@ -4032,7 +4029,7 @@ mod tests {
                     mod_busy_free,
                     total,
                     0,
-                    Some(0),
+                    0,
                 )]),
                 spark: None,
             },
@@ -4069,9 +4066,11 @@ mod tests {
                 &manifest,
                 None,
                 Fitq2LiveSamples {
-                    rtx: Some(&[Fitq2LiveRtxSample::from_free_total(
+                    rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
                         total - startup_resident - (12 << 30),
                         total,
+                        0,
+                        code_bytes,
                     )]),
                     spark: None,
                 },
@@ -4113,8 +4112,18 @@ mod tests {
 
         let (ctx2_0, code2_0) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
         let (ctx2_1, code2_1) = fitq2_rtx_modeled_startup_bytes(total, 2, 1);
-        let idle_r0 = Fitq2LiveRtxSample::from_free_total(total - ctx2_0 - code2_0, total);
-        let idle_r1 = Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1, total);
+        let idle_r0 = Fitq2LiveRtxSample::with_startup_measurements(
+            total - ctx2_0 - code2_0,
+            total,
+            0,
+            code2_0,
+        );
+        let idle_r1 = Fitq2LiveRtxSample::with_startup_measurements(
+            total - ctx2_1 - code2_1,
+            total,
+            0,
+            code2_1,
+        );
 
         let (off2_mem, off2_fits, _) = solve_fitq2_memory_layout(
             &catalog,
@@ -4146,7 +4155,7 @@ mod tests {
         assert_eq!(idle2_mem.pool_tokens, off2_mem.pool_tokens);
 
         // GPU 0 idle, GPU 1 heavily busy (only 4 GiB free) -> MUST refuse naming RTX rank 1!
-        let busy_r1 = Fitq2LiveRtxSample::from_free_total(4 << 30, total);
+        let busy_r1 = Fitq2LiveRtxSample::with_startup_measurements(4 << 30, total, 0, code2_1);
         let (_, gpu1_busy_fits, gpu1_busy_hints) = solve_fitq2_memory_layout_with_live(
             &catalog,
             &topo2,
@@ -4176,8 +4185,12 @@ mod tests {
             .bytes;
         let off2_r1_non_kv = off2_mem.devices[1].used_bytes() - off2_r1_kv;
         let r1_external = total - off2_r1_non_kv - (off2_r1_kv / 2);
-        let tight_r1 =
-            Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1 - r1_external, total);
+        let tight_r1 = Fitq2LiveRtxSample::with_startup_measurements(
+            total - ctx2_1 - code2_1 - r1_external,
+            total,
+            0,
+            code2_1,
+        );
         let (tight2_mem, tight2_fits, tight2_hints) = solve_fitq2_memory_layout_with_live(
             &catalog,
             &topo2,
@@ -4256,7 +4269,12 @@ mod tests {
             &manifest,
             Some(spark_total),
             Fitq2LiveSamples {
-                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total - startup_resident, total)]),
+                rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                    total - startup_resident,
+                    total,
+                    0,
+                    code_bytes,
+                )]),
                 spark: Some(&idle_sp),
             },
         )?;
@@ -4282,7 +4300,12 @@ mod tests {
             &manifest,
             Some(spark_total),
             Fitq2LiveSamples {
-                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total - startup_resident, total)]),
+                rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                    total - startup_resident,
+                    total,
+                    0,
+                    code_bytes,
+                )]),
                 spark: Some(&busy_sp),
             },
         )?;
@@ -4304,7 +4327,12 @@ mod tests {
                 &manifest,
                 None,
                 Fitq2LiveSamples {
-                    rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total + 1, total)]),
+                    rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                        total + 1,
+                        total,
+                        0,
+                        0,
+                    )]),
                     spark: None,
                 },
             )

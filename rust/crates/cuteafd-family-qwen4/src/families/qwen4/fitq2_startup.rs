@@ -637,7 +637,7 @@ pub fn sample_fitq2_rtx_live_memory(
             free as u64,
             total as u64,
             tracked,
-            Some(inventory.gpus[rank].module_bytes),
+            inventory.gpus[rank].module_bytes,
         ));
     }
     Ok(samples)
@@ -2093,7 +2093,12 @@ mod tests {
             &args1,
             &live1,
             &table1,
-            &[Fitq2LiveRtxSample::from_free_total(total - startup1, total)],
+            &[Fitq2LiveRtxSample::with_startup_measurements(
+                total - startup1,
+                total,
+                0,
+                code1,
+            )],
             None,
         )?;
         assert_eq!(idle_layout.pool_tokens, clean_layout.pool_tokens);
@@ -2107,7 +2112,12 @@ mod tests {
             &args1,
             &live1,
             &table1,
-            &[Fitq2LiveRtxSample::from_free_total(16 << 30, total)],
+            &[Fitq2LiveRtxSample::with_startup_measurements(
+                16 << 30,
+                total,
+                0,
+                code1,
+            )],
             None,
         )
         .err()
@@ -2152,8 +2162,18 @@ mod tests {
         let (ctx2_0, code2_0) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
         let (ctx2_1, code2_1) = fitq2_rtx_modeled_startup_bytes(total, 2, 1);
         let idle2_samples = [
-            Fitq2LiveRtxSample::from_free_total(total - ctx2_0 - code2_0, total),
-            Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1, total),
+            Fitq2LiveRtxSample::with_startup_measurements(
+                total - ctx2_0 - code2_0,
+                total,
+                0,
+                code2_0,
+            ),
+            Fitq2LiveRtxSample::with_startup_measurements(
+                total - ctx2_1 - code2_1,
+                total,
+                0,
+                code2_1,
+            ),
         ];
         let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None)?;
         assert!(idle2_layout.pool_tokens >= 32_768);
@@ -2165,7 +2185,7 @@ mod tests {
             &table2,
             &[
                 idle2_samples[0],
-                Fitq2LiveRtxSample::from_free_total(8 << 30, total),
+                Fitq2LiveRtxSample::with_startup_measurements(8 << 30, total, 0, code2_1),
             ],
             None,
         )
