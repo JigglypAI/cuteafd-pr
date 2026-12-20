@@ -6,6 +6,7 @@ pub mod dspark;
 #[cfg(test)]
 mod draft_push_tests;
 pub mod engine;
+pub mod fitq2;
 pub use crate::shared::fp8_quant as fp8;
 pub mod prefix;
 pub mod serve;

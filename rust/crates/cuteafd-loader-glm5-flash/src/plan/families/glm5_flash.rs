@@ -11,7 +11,7 @@ use cuteafd_loader_placement::{plan::format::QuantOperand, plan::format::ScaleEn
 use cuteafd_loader_placement::plan::names::indexed;
 use cuteafd_loader_plan::plan::spec::*;
 
-mod fitq2;
+pub mod fitq2;
 
 pub struct GlmFlash;
 

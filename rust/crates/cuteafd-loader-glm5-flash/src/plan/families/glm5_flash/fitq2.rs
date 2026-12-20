@@ -6,14 +6,24 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, plan_dense_staging, plan_exact_staging, plan_routed_staging,
+        DenseProjectionStaging, ExpertTileOrder, dense_batch_peak_transient_bytes,
+        dense_staging_arena_layout, plan_dense_staging, plan_exact_staging, plan_routed_staging,
         resident_accounting,
     },
     placement::AttentionPlacement,
+    plan::checkpoint::CheckpointView,
     plan::fitq_prefill::Request,
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
+
+fn attention_layer(stem: &str) -> Option<usize> {
+    stem.strip_prefix("model.language_model.layers.")?
+        .split_once(".self_attn.")?
+        .0
+        .parse()
+        .ok()
+}
 
 pub(super) fn split(
     cfg: &GlmNextConfig,
@@ -22,16 +32,118 @@ pub(super) fn split(
 ) -> Option<CoreSplit> {
     let split = core::split(cfg, stem)?;
     // In layer placement MLA stays whole. KDA and FFNs retain TP.
-    let layer = stem
-        .strip_prefix("model.language_model.layers.")
-        .and_then(|s| s.split_once(".self_attn."))
-        .and_then(|(index, _)| index.parse::<usize>().ok());
+    let layer = attention_layer(stem);
     if attention == AttentionPlacement::Layers
         && layer.is_some_and(|i| cfg.attention[i] == GlmNextAttention::Mla)
     {
         return Some(CoreSplit::Whole);
     }
     Some(split)
+}
+
+fn dense_slices(
+    cfg: &GlmNextConfig,
+    view: &CheckpointView,
+    rank: usize,
+    ranks: usize,
+    attention: AttentionPlacement,
+) -> Result<Vec<DenseProjectionStaging>> {
+    plan_dense_staging(view, &core::expected(cfg), rank, ranks, |stem| {
+        // An unsplit input projection has no cross-rank reduction before egress.
+        if ranks == 1 {
+            core::split(cfg, stem).map(|_| CoreSplit::Whole)
+        } else {
+            split(cfg, stem, attention)
+        }
+    })
+}
+
+/// Native dense owners after placement. A rank without local projections needs no arena.
+pub struct DenseRank<'a> {
+    snapshot: &'a std::path::Path,
+    projections: Vec<DenseProjectionStaging>,
+    layout: WeightArenaLayout,
+    peak: u64,
+}
+
+impl<'a> DenseRank<'a> {
+    /// Use the same per-layer MLA owner vector as CoreCharges. Head and context
+    /// placements omit it and replicate only the unsplit attention projections.
+    pub fn new(
+        view: &'a CheckpointView,
+        rank: usize,
+        ranks: usize,
+        mla_owners: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let attention = if let Some(owners) = mla_owners {
+            ensure!(
+                ranks == 2
+                    && owners.len() == cfg.layers
+                    && cfg
+                        .attention
+                        .iter()
+                        .zip(owners)
+                        .all(|(kind, &owner)| *kind != GlmNextAttention::Mla
+                            || usize::from(owner) < ranks),
+                "invalid GLM Flash FITQ MLA owners"
+            );
+            AttentionPlacement::Layers
+        } else {
+            AttentionPlacement::Heads
+        };
+        Self::build(&cfg, view, rank, ranks, attention, mla_owners)
+    }
+
+    // Before placement, Layers counts each whole MLA once in the aggregate
+    // inventory. Only a solved owner vector can produce a mountable Layers plan.
+    fn build(
+        cfg: &GlmNextConfig,
+        view: &'a CheckpointView,
+        rank: usize,
+        ranks: usize,
+        attention: AttentionPlacement,
+        mla_owners: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
+        let mut projections = dense_slices(cfg, view, rank, ranks, attention)?;
+        projections.retain(|p| {
+            if p.stem == "lm_head" {
+                return rank == 0;
+            }
+            let Some(owners) = mla_owners else {
+                return true;
+            };
+            // Only validated layer stems reach here. KDA and FFNs stay split.
+            let Some(layer) = attention_layer(&p.stem) else {
+                return true;
+            };
+            cfg.attention[layer] != GlmNextAttention::Mla || usize::from(owners[layer]) == rank
+        });
+        if projections.is_empty() {
+            return Ok(None);
+        }
+        let layout = dense_staging_arena_layout(format!("glmf/fitq2/dense/{rank}"), &projections)?;
+        let peak = dense_batch_peak_transient_bytes(&projections)?;
+        Ok(Some(Self {
+            snapshot: view.snapshot(),
+            projections,
+            layout,
+            peak,
+        }))
+    }
+
+    pub fn layout(&self) -> &WeightArenaLayout {
+        &self.layout
+    }
+    pub fn snapshot(&self) -> &std::path::Path {
+        self.snapshot
+    }
+    pub fn projections(&self) -> &[DenseProjectionStaging] {
+        &self.projections
+    }
+    pub fn peak_transient_bytes(&self) -> u64 {
+        self.peak
+    }
 }
 
 pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>> {
@@ -41,9 +153,15 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }
     let cfg = GlmNextConfig::from_hf(&ctx.view.config()?)?;
     let exact = plan_exact_staging(ctx.view)?;
-    let dense = plan_dense_staging(ctx.view, &core::expected(&cfg), 0, ctx.rtx_gpus, |stem| {
-        split(&cfg, stem, ctx.attention_placement)
-    })?;
+    let dense_rank = DenseRank::build(
+        &cfg,
+        ctx.view,
+        0,
+        ctx.rtx_gpus,
+        ctx.attention_placement,
+        None,
+    )?;
+    let dense = dense_rank.as_ref().map_or(&[][..], DenseRank::projections);
     let slices = inv
         .dense_slices
         .as_ref()
@@ -111,7 +229,14 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         layers.len() == routed.len(),
         "unexpected or ambiguous GLM Flash routed layer"
     );
-    let mut accounting = resident_accounting(&exact, &dense, &layers)?;
+    let mut accounting = resident_accounting(&exact, dense, &layers)?;
+    if let Some(rank) = dense_rank {
+        ensure!(
+            rank.layout().bytes() as u64
+                == accounting.dense_matrix_bytes.total()? + accounting.dense_arena_alignment_bytes,
+            "GLM Flash FITQ dense backing mismatch"
+        );
+    }
     ensure!(
         accounting.exact_bytes == inv.exact_bytes,
         "GLM Flash FITQ exact tensor bytes mismatch"
@@ -151,69 +276,87 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
     };
-    use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
     use serde_json::json;
+    let mut linears = Vec::new();
+    let mut add = |layer, stem: String, code: &str| {
+        linears.push(FixtureLinearSpec {
+            record_name: format!("{stem}.weight"),
+            layer,
+            role: "proj".into(),
+            shape: [256, 256],
+            code: code.into(),
+            sign_in: "input".into(),
+            shard: 0,
+        });
+    };
+    add(
+        0,
+        "model.language_model.layers.0.self_attn.q_proj".into(),
+        "fq6",
+    );
+    add(
+        0,
+        "model.language_model.layers.0.self_attn.o_proj".into(),
+        "fq6",
+    );
+    add(
+        1,
+        "model.language_model.layers.1.self_attn.q_b_proj".into(),
+        "fq6",
+    );
+    add(-1, "lm_head".into(), "fq6");
+    for (layer, root) in [(0, "model"), (1, "model.language_model")] {
+        for (expert, code) in [(0, "fq2"), (1, "fq3")] {
+            for leaf in ["gate_proj", "up_proj", "down_proj"] {
+                add(
+                    layer,
+                    format!("{root}.layers.{layer}.mlp.experts.{expert}.{leaf}"),
+                    code,
+                );
+            }
+        }
+    }
+    generate_custom_checkpoint(
+        dir,
+        1,
+        2,
+        Some(Some(128)),
+        &[("input", 256, 0, 0)],
+        &linears,
+        &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+    );
+    let path = dir.join("config.json");
+    let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let config = json!({
+        "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
+        "quantization_config": generated["quantization_config"], "num_hidden_layers": 2,
+        "vocab_size": 256, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
+        "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
+        "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
+        "kv_lora_rank": 256, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
+        "linear_attn_config": {"num_heads": 2, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
+    });
+    std::fs::write(path, serde_json::to_vec(&config)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
 
     #[test]
     fn glmf_fitq2_staging_before_placement() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut linears = Vec::new();
-        let mut add = |layer, stem: String, code: &str| {
-            linears.push(FixtureLinearSpec {
-                record_name: format!("{stem}.weight"),
-                layer,
-                role: "proj".into(),
-                shape: [256, 256],
-                code: code.into(),
-                sign_in: "input".into(),
-                shard: 0,
-            });
-        };
-        add(
-            0,
-            "model.language_model.layers.0.self_attn.q_proj".into(),
-            "fq6",
-        );
-        for (layer, root) in [(0, "model"), (1, "model.language_model")] {
-            for (expert, code) in [(0, "fq2"), (1, "fq3")] {
-                for leaf in ["gate_proj", "up_proj", "down_proj"] {
-                    add(
-                        layer,
-                        format!("{root}.layers.{layer}.mlp.experts.{expert}.{leaf}"),
-                        code,
-                    );
-                }
-            }
-        }
-        generate_custom_checkpoint(
-            dir.path(),
-            1,
-            2,
-            Some(Some(128)),
-            &[("input", 256, 0, 0)],
-            &linears,
-            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
-        );
-        let path = dir.path().join("config.json");
-        let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        let config = json!({
-            "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
-            "quantization_config": generated["quantization_config"], "num_hidden_layers": 2,
-            "vocab_size": 256, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
-            "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
-            "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
-            "kv_lora_rank": 256, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
-            "linear_attn_config": {"num_heads": 2, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
-        });
-        std::fs::write(path, serde_json::to_vec(&config)?)?;
+        generate_dense_checkpoint(dir.path())?;
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let cfg = GlmNextConfig::from_hf(&config)?;
+        let cfg = GlmNextConfig::from_hf(&input.checkpoint().view.as_ref().unwrap().config()?)?;
         let mla = "model.language_model.layers.1.self_attn.q_b_proj";
         assert_eq!(
             split(&cfg, mla, AttentionPlacement::Heads),
