@@ -8,7 +8,7 @@ use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, RoutedLayerStaging,
+        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, MatrixBytes, RoutedLayerStaging,
         plan_dense_staging, plan_exact_staging, plan_routed_staging, rank_arena_regions,
         resident_accounting,
     },
@@ -504,7 +504,12 @@ impl<'a> DenseRank<'a> {
 pub(crate) fn routed_layers<'a>(
     cfg: &GlmNextConfig,
     routed: &'a BTreeMap<String, RoutedLayerStaging>,
+    inventory: &BTreeMap<String, MatrixBytes>,
 ) -> Result<Option<Vec<&'a RoutedLayerStaging>>> {
+    ensure!(
+        routed.keys().eq(inventory.keys()),
+        "GLM Flash FITQ routed layer mismatch"
+    );
     let mut layers = Vec::new();
     for (i, &is_dense) in cfg.dense.iter().enumerate() {
         if is_dense {
@@ -530,6 +535,11 @@ pub(crate) fn routed_layers<'a>(
         {
             return Ok(None);
         }
+        ensure!(
+            inventory.get(&layer.layer_prefix) == Some(&layer.matrix_bytes),
+            "GLM Flash FITQ routed staging disagrees with inventory at {}",
+            layer.layer_prefix
+        );
         layers.push(layer);
     }
     ensure!(
@@ -583,20 +593,9 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         prefill == Request::Int8,
         order,
     )?;
-    ensure!(
-        routed.keys().eq(inv.routed_per_rank.keys()),
-        "GLM Flash FITQ routed layer mismatch"
-    );
-    let Some(layers) = routed_layers(&cfg, &routed)? else {
+    let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank)? else {
         return Ok(None);
     };
-    for layer in &layers {
-        ensure!(
-            layer.matrix_bytes == inv.routed_per_rank[&layer.layer_prefix],
-            "GLM Flash FITQ routed staging disagrees with inventory at {}",
-            layer.layer_prefix
-        );
-    }
     let mut accounting = resident_accounting(&exact, &dense, &layers)?;
     ensure!(
         accounting.exact_bytes == inv.exact_bytes,

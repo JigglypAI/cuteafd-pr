@@ -855,33 +855,8 @@ pub mod tests {
         assert_eq!(resolve_attention(Some(AttentionPlacement::Heads), 2, context).unwrap().mode, AttentionPlacement::Heads);
     }
 
-    fn workspace_fixture(ranks: usize, bytes: u64) -> Vec<GlmfBufferDemand> {
-        (0..ranks).map(|rank| GlmfBufferDemand::new(GlmfComponent::Always,
-            rank as u8, Category::Workspace, "steps", bytes, Basis::Formula)).collect()
-    }
-
-    pub fn inputs(cfg: &GlmNextConfig, ranks: usize, capacity: u64) -> GlmfInputs<'_> {
-        let context = ArchContext::coordinator(capacity, None).context_bytes;
-        GlmfInputs { decode_graphs: true, target_pool_tokens: None, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, context: cuteafd_loader_placement::placement::planner::Context::pinned(262_144),
-            attention: Default::default(), cfg, layers: cfg.layers,
-            gpus: (0..ranks).map(|rank| (capacity, Baseline::Planned {
-                context_bytes: context + inventory::loaded_code_allowance("glmf", "exl3", ranks == 2,
-                    rank as u8, ArchContext::for_device("sm_120", capacity), None).bytes,
-                loaded_bytes: 0 })).collect(), pending_code: vec![0; ranks], local_tp2_exl3: false, headroom_bytes: 1 << 30,
-            spark_ranks: 4, prefill_lanes: 2, prefill_rows: 4096, decode_rows: 64, partial_bytes: 2,
-            max_context: 262_144, sequences: 8, speculation: true, state_slots: 8, mark_slots: 16, pool_marks: false,
-            index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys, kda_state_bytes: 4, shared_replay: false,
-            representation: GlmfRepresentation::default(), blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
-            resident: (0..ranks).map(|rank| GlmfResidentRank {
-                embedding: if rank == 0 { 1 << 30 } else { 0 }, weights: (5 << 30) + if rank == 1 { 64 << 20 } else { 0 } }).collect(), workspace: workspace_fixture(ranks, 3 << 30), local_workspace: workspace_fixture(ranks, 2 << 30),
-            experts: cfg.dense.iter().filter(|&&dense| !dense).map(|_| ExpertCost {
-                whole: Bytes2 { resident: 2 << 30, staging: 0 },
-                half: [Bytes2 { resident: 1 << 30, staging: 0 }; 2], tp2: ranks == 2, whole_supported: true, spark_ok: true }).collect(),
-            expert_workspace: 128 << 20, tp2_workspace: [128 << 20; 2], drafter_bytes: 3 << 30, drafter_weights: ResidentWeights(2 << 30),
-            drafter_scratch: vec![0; ranks], drafter_requests: None, drafter_bridge: None, requested_pool: None, onboard: default_onboard(),
-
-        }
-    }
+    pub use super::fixture::inputs;
+    use super::fixture::workspace_fixture;
 
     fn contract(input: &GlmfInputs<'_>) -> Result<admission::AdmittedGlmf, planner::Refusal> {
         admission::prepare(input, 188, true, admission::ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes()))?.admit()
@@ -2419,4 +2394,39 @@ pub mod tests {
         input.onboard = Onboard::Layers(1);
         assert!(contract(&input).map(|a| a.placement).is_err());
     }
+}
+
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixture {
+    use super::*;
+    pub(super) fn workspace_fixture(ranks: usize, bytes: u64) -> Vec<GlmfBufferDemand> {
+        (0..ranks).map(|rank| GlmfBufferDemand::new(GlmfComponent::Always,
+            rank as u8, Category::Workspace, "steps", bytes, Basis::Formula)).collect()
+    }
+
+    pub fn inputs(cfg: &GlmNextConfig, ranks: usize, capacity: u64) -> GlmfInputs<'_> {
+        let context = ArchContext::coordinator(capacity, None).context_bytes;
+        GlmfInputs { decode_graphs: true, target_pool_tokens: None, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, context: cuteafd_loader_placement::placement::planner::Context::pinned(262_144),
+            attention: Default::default(), cfg, layers: cfg.layers,
+            gpus: (0..ranks).map(|rank| (capacity, Baseline::Planned {
+                context_bytes: context + inventory::loaded_code_allowance("glmf", "exl3", ranks == 2,
+                    rank as u8, ArchContext::for_device("sm_120", capacity), None).bytes,
+                loaded_bytes: 0 })).collect(), pending_code: vec![0; ranks], local_tp2_exl3: false, headroom_bytes: 1 << 30,
+            spark_ranks: 4, prefill_lanes: 2, prefill_rows: 4096, decode_rows: 64, partial_bytes: 2,
+            max_context: 262_144, sequences: 8, speculation: true, state_slots: 8, mark_slots: 16, pool_marks: false,
+            index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys, kda_state_bytes: 4, shared_replay: false,
+            representation: GlmfRepresentation::default(), blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
+            resident: (0..ranks).map(|rank| GlmfResidentRank {
+                embedding: if rank == 0 { 1 << 30 } else { 0 }, weights: (5 << 30) + if rank == 1 { 64 << 20 } else { 0 } }).collect(), workspace: workspace_fixture(ranks, 3 << 30), local_workspace: workspace_fixture(ranks, 2 << 30),
+            experts: cfg.dense.iter().filter(|&&dense| !dense).map(|_| ExpertCost {
+                whole: Bytes2 { resident: 2 << 30, staging: 0 },
+                half: [Bytes2 { resident: 1 << 30, staging: 0 }; 2], tp2: ranks == 2, whole_supported: true, spark_ok: true }).collect(),
+            expert_workspace: 128 << 20, tp2_workspace: [128 << 20; 2], drafter_bytes: 3 << 30, drafter_weights: ResidentWeights(2 << 30),
+            drafter_scratch: vec![0; ranks], drafter_requests: None, drafter_bridge: None, requested_pool: None, onboard: default_onboard(),
+
+        }
+    }
+
 }

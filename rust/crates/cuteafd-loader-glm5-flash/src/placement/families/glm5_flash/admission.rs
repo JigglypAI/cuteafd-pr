@@ -337,6 +337,7 @@ pub struct PreparedGlmf<'a> {
 }
 
 pub struct AdmittedGlmf {
+    pub fitq2_workspace: Option<cuteafd_loader_placement::formats::fitq2::RtxWorkspace>,
     pub placement: Placement,
     pub graphs: GlmfGraphs,
     pub working: GlmfWorkingSet,
@@ -1200,7 +1201,7 @@ impl PreparedGlmf<'_> {
         tracing::debug!(target: "cuteafd::planner", complete_solve_us = self.started.elapsed().as_micros() as u64,
             graph_reserve = ?graphs.charges(),
             "Flash recipe preparation, search and exact reconciliation completed");
-        Ok(AdmittedGlmf { placement, graphs, working, solved,
+        Ok(AdmittedGlmf { fitq2_workspace: None, placement, graphs, working, solved,
             native_load: self.native_load, mount_load: self.mount_load, encoder })
     }
 }

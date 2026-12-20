@@ -198,6 +198,20 @@ pub fn generate_custom_checkpoint(
     linears: &[FixtureLinearSpec],
     exacts: &[(&str, &str, Vec<usize>, i64, &str, usize)],
 ) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let root = generate_sparse_checkpoint(dir, shards_count, num_hidden_layers, a8_block_size, signs, linears, exacts);
+    (root, populate_patterned_fixture(dir))
+}
+
+/// Same headers and extents without materializing multi-GiB data for admission tests.
+pub fn generate_sparse_checkpoint(
+    dir: &Path,
+    shards_count: usize,
+    num_hidden_layers: usize,
+    a8_block_size: Option<Option<u64>>,
+    signs: &[(&str, usize, i64, usize)],
+    linears: &[FixtureLinearSpec],
+    exacts: &[(&str, &str, Vec<usize>, i64, &str, usize)],
+) -> Value {
     assert!(shards_count >= 1);
     let names = json!({
         "embedding": "embed_tokens",
@@ -420,7 +434,7 @@ pub fn generate_custom_checkpoint(
             }
             let raw_len = serde_json::to_vec(&header).unwrap().len();
             if raw_len + 8 > offset {
-                offset += 256;
+                offset = (raw_len + 8).next_multiple_of(256);
                 continue;
             }
             let mut raw = serde_json::to_vec(&header).unwrap();
@@ -480,6 +494,5 @@ pub fn generate_custom_checkpoint(
         .to_string(),
     )
     .unwrap();
-    let raw = populate_patterned_fixture(dir);
-    (root, raw)
+    root
 }

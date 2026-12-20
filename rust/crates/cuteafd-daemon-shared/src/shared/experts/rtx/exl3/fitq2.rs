@@ -20,7 +20,7 @@ use cuteafd_core::{ExpertGeometry, expert_geometry};
 use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
-    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
     placement::rtx_onboard::routed_capacity_manifest,
     plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
 };
@@ -61,12 +61,17 @@ pub fn fitq2_rtx_workspace_requests(
     let mut paths = Vec::new();
     for capacity in row_policy.capacities(rows)? {
         let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
-        Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])?;
-        ensure!(
-            meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
-            "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",
-            geometry.key()
-        );
+        if geometry == ExpertGeometry::GLM5_FLASH {
+            ensure!(tile_order == ExpertTileOrder::InputMajor, "GLM Flash requires input-major FITQ");
+            Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
+        } else {
+            Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])?;
+            ensure!(
+                meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
+                "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",
+                geometry.key()
+            );
+        }
         paths.push(prefill.directory(package, capacity));
     }
     Exl3ReductionPlan::new(&paths)?;
@@ -144,10 +149,10 @@ impl<'a> Exl3Tp2Weights<'a> {
         package: &Path,
         shard: RtxShard,
         plans: Vec<(V41Exl3Layer, RoutedLayerStaging)>,
-        max_rows: usize,
+        workspace: RtxWorkspace,
         budget: usize,
-        policy: Policy,
     ) -> Result<Self> {
+        let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
         ensure!(
             geometry == expert_geometry(),
             "FITQ 2.0 routed geometry {} differs from native process geometry {}",
@@ -203,8 +208,9 @@ impl<'a> Exl3Tp2Weights<'a> {
 
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let prefill = Exl3Prefill::from(policy);
-        let workspace_bytes =
-            fitq2_rtx_workspace_bytes(geometry, package, world, max_rows, policy, tile_order)?;
+        let actual = fitq2_rtx_workspace_requests(geometry, package, world, max_rows, policy, tile_order)?;
+        ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
+        let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         let residencies: Vec<&_> = staged.iter().map(|(_, r)| r).collect();
         for capacity in row_policy.capacities(max_rows)? {
             Exl3Execution::validate_planned_residencies(
@@ -775,6 +781,10 @@ mod tests {
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         // 0. BLOCKER 1 & IMPORTANT 3: spark=true plan AND swapped layer plans fail closed before any alloc.
         let allocs_before = fixture.events()?.matches('D').count();
+        let workspace = |rows| -> Result<RtxWorkspace> {
+            Ok(RtxWorkspace { rows, policy: Policy::Exact,
+                requests: fitq2_rtx_workspace_requests(geom, pkg.path(), 2, rows, Policy::Exact, ExpertTileOrder::InputMajor)? })
+        };
         let spark_plan = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
             &view,
             "model.layers.1.mlp",
@@ -792,9 +802,8 @@ mod tests {
                 pkg.path(),
                 RtxShard::Tp2 { rank: 0 },
                 vec![(V41Exl3Layer::Backbone(1), spark_plan)],
-                128,
+                workspace(128)?,
                 2 << 30,
-                Policy::Exact,
             )
             .is_err(),
             "Exl3Tp2Weights::load_fitq2 must reject spark=true plans fail-closed"
@@ -828,13 +837,22 @@ mod tests {
                     (V41Exl3Layer::Backbone(1), p_l2),
                     (V41Exl3Layer::Backbone(2), p_l1),
                 ],
-                128,
+                workspace(128)?,
                 4 << 30,
-                Policy::Exact,
             )
             .is_err(),
             "Exl3Tp2Weights::load_fitq2 must reject swapped layer plans fail-closed"
         );
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // Matching totals cannot hide changed individual CUDA requests.
+        let mut stale = workspace(128)?;
+        stale.requests[0] += 256;
+        stale.requests[1] -= 256;
+        let err = Exl3Tp2Weights::load_glmf_fitq2(
+            device, &view, pkg.path(), RtxShard::Tp2 { rank: 0 }, vec![1], stale, 2 << 30,
+        ).err().context("accepted changed FITQ workspace")?;
+        assert!(err.to_string().contains("workspace changed after admission"));
         assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
 
         // 1. Undersized budget fails closed inside `load_fitq2` admission BEFORE any CUDA alloc.
@@ -844,9 +862,8 @@ mod tests {
             pkg.path(),
             RtxShard::Tp2 { rank: 0 },
             vec![1],
-            1024,
+            workspace(1024)?,
             1 << 30,
-            Policy::Exact,
         )
         .err()
         .expect("1 GiB budget must reject 1.15 GiB GLM Flash TP2 layer before allocation")
@@ -862,9 +879,8 @@ mod tests {
             pkg.path(),
             RtxShard::Tp2 { rank: 0 },
             vec![1],
-            128,
+            workspace(128)?,
             2 << 30,
-            Policy::Exact,
         )?;
         assert_eq!(weights.layers(), &[1]);
         assert_eq!(weights.max_rows(), 128);

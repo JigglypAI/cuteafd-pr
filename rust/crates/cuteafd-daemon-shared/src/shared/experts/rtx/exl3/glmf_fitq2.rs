@@ -5,14 +5,12 @@
 //! aligned workspace sizing, residency building, and rank-wide arena mounting
 //! straight into [`super::fitq2`].
 use super::{Exl3Tp2Weights, RtxShard, validate_layers};
-use crate::shared::{
-    experts::exl3::glmf_fitq2 as staging,
-    memory::device::Device,
-};
+use crate::shared::{experts::exl3::glmf_fitq2 as staging, memory::device::Device};
 use anyhow::{Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
 use cuteafd_loader_placement::{
     V41Exl3Layer,
+    formats::fitq2::RtxWorkspace,
     plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
 };
 use std::path::Path;
@@ -27,9 +25,8 @@ impl<'a> Exl3Tp2Weights<'a> {
         package: &Path,
         shard: RtxShard,
         layers: Vec<usize>,
-        max_rows: usize,
+        workspace: RtxWorkspace,
         budget: usize,
-        policy: Policy,
     ) -> Result<Self> {
         let geometry = ExpertGeometry::GLM5_FLASH;
         ensure!(
@@ -44,66 +41,48 @@ impl<'a> Exl3Tp2Weights<'a> {
         let plans = layers
             .iter()
             .map(|&layer| {
-                let plan = staging::plan(view, layer, world, rank as usize, policy.routed())?;
+                let plan =
+                    staging::plan(view, layer, world, rank as usize, workspace.policy.routed())?;
                 Ok((V41Exl3Layer::Backbone(layer), plan))
             })
             .collect::<Result<Vec<_>>>()?;
         Self::load_fitq2(
-            device,
-            geometry,
-            view,
-            package,
-            shard,
-            plans,
-            max_rows,
-            budget,
-            policy,
+            device, geometry, view, package, shard, plans, workspace, budget,
         )
     }
 }
 
 /// Validate the GLM tier pair as well as the shared Option-C ABI.
-pub fn workspace_requests(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<[usize; 2]> {
-    use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
-    use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest};
+pub fn workspace_requests(
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: Policy,
+) -> Result<[usize; 2]> {
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     let geometry = ExpertGeometry::GLM5_FLASH;
-    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(rows)? {
-        let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
-        Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
-    }
     super::fitq2::fitq2_rtx_workspace_requests(
-        geometry, package, tp, rows, policy, ExpertTileOrder::InputMajor,
+        geometry,
+        package,
+        tp,
+        rows,
+        policy,
+        ExpertTileOrder::InputMajor,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::experts::{
-        exl3::execution::Exl3Execution,
-        rtx::exl3::fitq2,
-    };
+    use crate::shared::experts::exl3::execution::Exl3Execution;
     use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::{
-        formats::fitq2::ExpertTileOrder,
-        placement::rtx_onboard::routed_capacity_manifest,
-    };
+    use cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest;
 
     fn workspace(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<usize> {
-        let geometry = ExpertGeometry::GLM5_FLASH;
-        let requests = workspace_requests(package, tp, rows, policy)?;
-        assert!(requests.iter().all(|&size| size > 0));
-        let total = fitq2::fitq2_rtx_workspace_bytes(
-            geometry,
-            package,
-            tp,
-            rows,
-            policy,
-            ExpertTileOrder::InputMajor,
-        )?;
-        assert_eq!(total, requests.iter().sum::<usize>());
-        Ok(total)
+        let [scratch, output] = workspace_requests(package, tp, rows, policy)?;
+        assert_eq!(output, rows * 4096 * 4);
+        assert!(scratch > 0);
+        Ok(scratch)
     }
 
     #[test]
@@ -120,8 +99,12 @@ mod tests {
                 assert!(workspace(&rank, tp, 1024, policy)? > 0);
                 assert!(workspace(&rank, 3 - tp, 1024, policy).is_err());
                 // A pre-C6 manifest can otherwise have identical tier IDs and scale width.
-                let mut unmarked = routed_capacity_manifest(&rank, Exl3Codebook::FitqF32, 1024, policy)?;
-                unmarked.as_object_mut().unwrap().remove("fitq2_routed_layout");
+                let mut unmarked =
+                    routed_capacity_manifest(&rank, Exl3Codebook::FitqF32, 1024, policy)?;
+                unmarked
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fitq2_routed_layout");
                 assert!(
                     Exl3Execution::validate_glmf_fitq2(unmarked, 1024, tp)
                         .unwrap_err()

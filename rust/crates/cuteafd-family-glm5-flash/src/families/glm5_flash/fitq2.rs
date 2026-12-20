@@ -409,3 +409,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod admission_tests;
