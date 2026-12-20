@@ -362,6 +362,29 @@ impl Tables {
         Ok(ids)
     }
 
+    /// A short prompt can fit an undersized table. Before advertising a pack to
+    /// the scheduler, require the full context for every member, including the
+    /// final cumulative query offset. Alignment padding is never usable space.
+    fn prefill_members<T>(phase: Phase, context: usize, units: impl Iterator<Item=T>,
+        capacity: impl Fn(&T, &'static str) -> Result<usize>) -> Result<usize> {
+        let Phase::Prefill { members } = phase else { anyhow::bail!("Ling decode workspace used for prefill") };
+        let members = usize::try_from(members)?;
+        let pages = context.div_ceil(PAGE).checked_mul(members).context("Ling prefill table overflow")?;
+        let offsets = members.checked_add(1).context("Ling prefill offset overflow")?;
+        let mut seen = false;
+        for (index, unit) in units.enumerate() {
+            for (name, entries) in [("page_table", pages), ("seqlens", members), ("cu_seqlens", offsets)] {
+                let needed = entries.checked_mul(4).context("Ling prefill metadata overflow")?;
+                let bytes = capacity(&unit, name)?;
+                ensure!(bytes == needed,
+                    "Ling prefill workspace {index} {name} has {bytes} B, expected {needed} B for {members} members");
+            }
+            seen = true;
+        }
+        ensure!(seen, "Ling has no prefill units");
+        Ok(members)
+    }
+
     /// Check the unaligned plane extents before any rank queues a write.
     fn check_uploads(encoded: &[(&'static str, Vec<u8>)],
         mut capacity: impl FnMut(&'static str) -> Result<usize>) -> Result<()> {
@@ -525,6 +548,7 @@ pub struct LingExecution<'a> {
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
     unit_scopes: Vec<Option<ActiveUnit>>,
+    prefill_members: usize,
     /// Rows of the last speculative verify awaiting `accept`.
     verified: Option<usize>,
     /// A decode/verify graph cycle is open until `complete`.
@@ -580,6 +604,7 @@ impl<'a> LingExecution<'a> {
             LiveDecodeRequirements::checked(Vec::new(), missing)
         })?;
         let mut ranks = Vec::with_capacity(count);
+        let phase = Phase::NATIVE_PREFILL;
         for (rank, mount) in mounts.into_iter().enumerate() {
             let Mount { programs, weights, kda, mla, stream, graph_reserve: _ } = mount;
             let device = stream.device;
@@ -605,7 +630,7 @@ impl<'a> LingExecution<'a> {
                 mla: owns_mla, context: resolved.context as u64, drafter };
             let decode_ws = Workspace::allocate(device, rank, "decode", &step, Phase::Decode, decode_rows)?;
             let units = (0..waves).map(|wave|
-                Workspace::allocate(device, rank, &format!("unit.{wave}"), &step, Phase::NATIVE_PREFILL, unit_rows))
+                Workspace::allocate(device, rank, &format!("unit.{wave}"), &step, phase, unit_rows))
                 .collect::<Result<Vec<_>>>()?;
             for kernels in std::iter::once(&decode).chain(&live) {
                 for (name, needed) in kernels.scratch_needs(cfg)? { decode_ws.require_scratch(&name, needed)?; }
@@ -643,6 +668,8 @@ impl<'a> LingExecution<'a> {
             } else { None };
             ranks.push(Rank { stream, weights, l2, decode, live, prefill, commit, seal, seal_from, kda, mla, decode_ws, units, kda_scratch });
         }
+        let prefill_members = Tables::prefill_members(phase, resolved.context,
+            ranks.iter().flat_map(|rank| &rank.units), |unit, name| Ok(unit.plane(name)?.bytes))?;
         ensure!(ranks.iter().all(|rank| rank.commit.is_some()) || ranks.iter().all(|rank| rank.commit.is_none()),
             "Ling ranks disagree on the drafter's KDA replay owners");
         let peer = match ranks.as_slice() {
@@ -674,7 +701,8 @@ impl<'a> LingExecution<'a> {
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
-        Ok(Self { graphs, core, selector_owners, experts, scatter: None, mtp: None, unit_scopes: vec![None; waves], verified: None, graph_active: false,
+        Ok(Self { graphs, core, selector_owners, experts, prefill_members, scatter: None, mtp: None,
+            unit_scopes: vec![None; waves], verified: None, graph_active: false,
             terminal: Terminal::Live })
     }
 
@@ -1354,6 +1382,8 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end), seals)
     }
 
+    fn packed_members(&self) -> usize { self.prefill_members }
+
     fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
         ensure!(tables.image.is_none(), "Ling packed prefill cannot contain images");
         ensure!(!self.core.resolved.record.is_bms(), "Ling BMS does not support packed prefill");
@@ -1476,6 +1506,34 @@ mod tests {
         for nextn in [false, true] {
             assert!(prefill_norm_rows(13, &(3..3), nextn).is_err());
             assert!(prefill_norm_rows(13, &(12..14), nextn).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_capacity_requires_full_tables_on_every_rank_and_wave() -> Result<()> {
+        let cfg = super::super::options::tests::config();
+        let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 2,
+            cuteafd_loader_ling3::families::ling3::cache::KdaState::F32)?, ranks: 2,
+            mla: true, context: 129, drafter: false };
+        for (phase, expected) in [(Phase::NATIVE_PREFILL, 1), (Phase::Prefill { members: 2 }, 2),
+            (Phase::Prefill { members: 64 }, 64)] {
+            let mut units = Vec::new();
+            for mla in [true, false] {
+                for _ in 0..3 {
+                    units.push(workspace::carve(&RankStep { mla, ..step }, phase, 1024)?.0);
+                }
+            }
+            let check = |context, short: &str| Tables::prefill_members(phase, context, units.iter().enumerate(),
+                |(index, planes), name| {
+                    let plane = planes.iter().find(|p| p.0 == name).context("missing upload")?;
+                    Ok(plane.2 - usize::from(*index == 5 && name == short))
+                });
+            assert_eq!(check(129, "")?, expected);
+            assert!(check(193, "").is_err());
+            for name in ["page_table", "seqlens", "cu_seqlens"] {
+                assert!(check(129, name).unwrap_err().to_string().contains(name));
+            }
         }
         Ok(())
     }
