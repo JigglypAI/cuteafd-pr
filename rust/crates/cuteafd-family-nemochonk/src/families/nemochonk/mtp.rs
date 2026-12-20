@@ -821,9 +821,9 @@ impl<'a> NemoChonkMtp<'a> {
         Ok(())
     }
 
-    fn dsa_batch(&self, rows: usize, width: usize) -> Result<DsaBatch<'static>> {
+    fn dsa_batch(&self, rows: usize, width: usize) -> Result<DsaBatch<'_>> {
         Ok(DsaBatch {
-            kv: self.pages.backing().kv,
+            kv: super::layers::DsaKv::rows(self.pages.backing().kv, &self.progs.kv_write, &self.progs.sparse_mqa)?,
             indexer_cache: Some(self.pages.indexer_cache()?),
             table_batch: rows,
             table_width: width,
@@ -844,7 +844,6 @@ impl<'a> NemoChonkMtp<'a> {
                 t.decode_phase,
                 &self.weights,
                 self.compact(),
-                &self.progs.kv_write,
                 &self.ws,
                 &self.core.dsa,
                 batch,
@@ -928,8 +927,6 @@ impl<'a> NemoChonkMtp<'a> {
                 t.decode_phase,
                 &self.weights,
                 self.compact(),
-                &self.progs.kv_write,
-                &self.progs.sparse_mqa,
                 &self.ws,
                 &self.core.dsa,
                 batch,

@@ -199,7 +199,12 @@ mod tests {
     fn bms_target_sparse_readers_match_compiled_pages() -> Result<()> {
         use crate::families::nemochonk::options::tests::{flash_config, nano_config};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use super::super::{state::GdpStateLayout, workspace::Workspace};
+        use super::super::{
+            execution::Tables,
+            layers::{check_dsa_indexer_reuse, validate_dsa_mode, DsaKv},
+            state::GdpStateLayout, workspace::Workspace,
+        };
+        use std::rc::Rc;
         use crate::shared::memory::device::Stream;
         use cuteafd_loader_nemochonk::families::nemochonk::{
             cache::GdpLayout, config::BlockMixer, workspace::{Phase, RankStep},
@@ -219,7 +224,7 @@ mod tests {
         };
         let programs = attach(entries)?;
         fixture.configure_device_flags(&library, 0)?;
-        let stream = Stream::new(device)?;
+        let stream = Rc::new(Stream::new(device)?);
         let mut check_failed_dispatch = true;
         for cfg in [nano_config(), flash_config()] {
             let gdp = GdpStateLayout::new(&cfg, 2, 2, 1, DECODE_ROWS, true)?;
@@ -228,6 +233,18 @@ mod tests {
                 context: 192, drafter: false,
             };
             let ws = Workspace::allocate(device, 1, "decode", &step, Phase::Decode, DECODE_ROWS)?;
+            // Two independent GDP slots, reversed and mapped to distinct KV pages.
+            let tables = Tables::decode(&[(1, 65, &[1, 2], 1), (0, 7, &[0], 1)], 3, 3)?;
+            assert_eq!(tables.dsa_slots, [129, 7]);
+            assert_eq!(tables.table_width, 3);
+            // SAFETY: this fixture device owns the workspace and stream through drain.
+            unsafe {
+                ws.reserve_uploads(&library, stream.raw)?;
+                for (plane, data) in tables.encoded() {
+                    ws.upload(&library, plane, &data, stream.raw)?;
+                }
+            }
+            stream.drain()?;
             for format in [I4m, I8I4m] {
                 let pages = DsaPageLayout::new(&cfg, 1, 2, format, 3)?;
                 let writers = WriterPackage::bind(device, &programs, &pages)?;
@@ -239,8 +256,8 @@ mod tests {
                 }
                 assert!(bind_target_reader(device, &programs, &pages, Prefill, true).is_err());
 
-                let bank = pages.allocate(1, device, &gdp)?;
-                let decode = TargetDecode::bind(&bank, &stream, &cfg, &programs)?;
+                let bank = Rc::new(pages.allocate(1, device, &gdp)?);
+                let decode = TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs)?;
                 let open = bank.open.as_ref().unwrap();
                 let (ord, block) = pages.owned_kv_blocks().enumerate().last().unwrap();
                 let BlockMixer::Dsa { indexer_source_block, .. } = cfg.blocks[block].mixer
@@ -252,8 +269,8 @@ mod tests {
                         .context("missing open writer")?;
                     fixture.fill_on_launch(&library, writer, 2, 1)?;
                     fixture.record_program_launches(&library)?;
-                    let damaged = pages.allocate(1, device, &gdp)?;
-                    let failed = TargetDecode::bind(&damaged, &stream, &cfg, &programs)?;
+                    let damaged = Rc::new(pages.allocate(1, device, &gdp)?);
+                    let failed = TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs)?;
                     ws.set_last_indexer_block(indexer_source_block);
                     // SAFETY: only the writer stores one float into an owned fixture
                     // allocation. All buffers remain live through both drains.
@@ -268,9 +285,17 @@ mod tests {
                     let calls = fixture.program_launches(&library)?;
                     assert_eq!(calls.len(), 1);
                     assert_eq!(calls[0].index as usize, writer);
-                    assert!(TargetDecode::bind(&damaged, &stream, &cfg, &programs).is_err());
+                    assert!(TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs).is_err());
                     check_failed_dispatch = false;
                 }
+                let owner = decode.batch(indexer_source_block, tables.rows(), tables.table_width)?;
+                assert_eq!(owner.indexer_cache.unwrap().ptr, bank.indexer_layer(indexer_source_block)?.ptr);
+                let batch = decode.batch(block, tables.rows(), tables.table_width)?;
+                assert_eq!(batch.indexer_cache.is_some(), indexer_source_block == block);
+                validate_dsa_mode(Decode, batch, tables.rows())?;
+                assert!(validate_dsa_mode(Prefill, batch, tables.rows()).is_err());
+                let DsaKv::Bms(target) = batch.kv else { panic!("expected header-bearing target") };
+                target.check_workspace(&ws, stream.raw)?;
                 let tail = bank.page_copy_views(2, 1)?;
                 let base = tail[ord * 2].ptr as usize - 2 * pages.kv_page_bytes();
                 fixture.record_program_launches(&library)?;
@@ -278,9 +303,10 @@ mod tests {
                 // SAFETY: the recording fixture only retains launch arguments.
                 // Bank, workspace and stream remain live through drain.
                 unsafe {
-                    assert!(decode.launch(&ws, block, 2, 3).is_err());
-                    ws.set_last_indexer_block(indexer_source_block);
-                    decode.launch(&ws, block, 2, 3)?;
+                    assert!(target.launch(&ws, block, tables.rows(), batch.table_width).is_err());
+                    let owner = check_dsa_indexer_reuse(None, indexer_source_block, true, indexer_source_block)?;
+                    ws.set_last_indexer_block(owner.unwrap());
+                    target.launch(&ws, block, tables.rows(), batch.table_width)?;
                 }
                 stream.drain()?;
                 let calls = fixture.program_launches(&library)?;
@@ -293,6 +319,11 @@ mod tests {
                 assert_eq!(calls[0].scalars, [(open.layout.slot_bytes()? / 2) as u64, 3, 2]);
                 assert_eq!(calls[1].ptrs[1], base);
                 assert_eq!(calls[1].scalars[..4], [2, 3, 2, 3]);
+                assert_eq!(calls[1].ptrs[2], ws.plane("page_table")?.ptr as usize);
+                assert_eq!(calls[1].ptrs[4], ws.plane("topk_indices")?.ptr as usize);
+                target.retire();
+                assert!(decode.batch(block, 2, 3).is_err());
+                assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs).is_err());
             }
         }
         let pages = DsaPageLayout::new(&nano_config(), 0, 1, I4m, 3)?;

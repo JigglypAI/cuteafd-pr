@@ -281,7 +281,7 @@ impl Tables {
         self.gdp_slots.len()
     }
 
-    fn encoded(&self) -> [(&'static str, Vec<u8>); 6] {
+    pub(super) fn encoded(&self) -> [(&'static str, Vec<u8>); 6] {
         let i32s = |v: &[i32]| le_bytes(v, i32::to_le_bytes);
         let i64s = |v: &[i64]| le_bytes(v, i64::to_le_bytes);
         [
@@ -346,6 +346,7 @@ struct Rank<'a> {
     commit: Option<NemoChonkGdpCommit<'a>>,
     gdp: Rc<GdpBank<'a>>,
     dsa: Rc<DsaBank<'a>>,
+    bms_decode: Option<super::bms::TargetDecode<'a>>,
     decode_ws: Workspace<'a>,
     units: Vec<Workspace<'a>>,
     gdp_scratch: Allocation<'a>,
@@ -509,6 +510,25 @@ impl<'a> NemoChonkExecution<'a> {
             "NemoChonk execution expects 1 or 2 coordinator ranks (got {} mounts for {num_ranks} ranks)",
             mounts.len()
         );
+        if bms_seals.is_some() {
+            ensure!(!resolved.decode_graphs, "BMS target requires eager execution");
+            ensure!(
+                resolved.decode_rows == cuteafd_ffi::nemochonk::DECODE_ROWS,
+                "BMS target requires fixed decode capacity"
+            );
+            // One decode table is uploaded to every rank. Its bounds must be
+            // valid for all writers before the first rank submits any work.
+            let pool = mounts[0].dsa.layout().pages();
+            for mount in &mounts {
+                let open = mount.dsa.open.as_ref().context("missing BMS staging")?;
+                ensure!(
+                    mount.dsa.layout().pages() == pool
+                        && open.layout.slots >= resolved.concurrency
+                        && mount.gdp.layout().slots() >= resolved.concurrency,
+                    "BMS rank cannot address the common decode table"
+                );
+            }
+        }
         let moe_sublayers: Vec<usize> = cfg
             .moe_blocks()
             .into_iter()
@@ -625,7 +645,16 @@ impl<'a> NemoChonkExecution<'a> {
                 Ok(())
             })?;
 
+            ensure!(dsa.layout().kv_layout() == resolved.kv.dsa, "target KV layout mismatch");
+            let bms_decode = if bms_seals.is_some() {
+                let target = super::bms::TargetDecode::bind(dsa.clone(), stream.clone(), cfg, programs)?;
+                target.check_workspace(&decode_ws, stream.raw)?;
+                Some(target)
+            } else {
+                None
+            };
             ranks.push(Rank {
+                bms_decode,
                 stream,
                 sm_count,
                 weights,
@@ -828,6 +857,7 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     fn upload_tables(&self, decode: bool, unit_slot: usize, tables: &Tables) -> Result<()> {
+        ensure!(decode || self.bms_seals.is_none(), "BMS prefill unavailable");
         let lib = self.library;
         for rank in &self.ranks {
             let ws = rank.ws(decode, unit_slot);
@@ -968,8 +998,8 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dsa_batch<'s>(
-        &self,
+    fn prefill_dsa_batch<'s>(
+        &'s self,
         rank_idx: usize,
         block_idx: usize,
         has_indexer: bool,
@@ -979,9 +1009,10 @@ impl<'a> NemoChonkExecution<'a> {
         segments: &'s [DsaSegment],
     ) -> Result<DsaBatch<'s>> {
         let rank = &self.ranks[rank_idx];
+        let (writer, reader) = rank.prefill.row_attention.as_ref().context("BMS prefill unavailable")?;
         let layer = rank.dsa.layer(block_idx)?;
         Ok(DsaBatch {
-            kv: layer.kv,
+            kv: super::layers::DsaKv::rows(layer.kv, writer, reader)?,
             indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
             table_batch,
             table_width,
@@ -1044,7 +1075,7 @@ impl<'a> NemoChonkExecution<'a> {
                 ),
                 BlockMixer::Dsa { has_indexer, .. } => (
                     None,
-                    Some(self.dsa_batch(
+                    Some(self.prefill_dsa_batch(
                         0,
                         block_idx,
                         has_indexer,
@@ -1131,7 +1162,7 @@ impl<'a> NemoChonkExecution<'a> {
                 peer.signal(other, attn)?;
 
                 let dsa_segs = self.dsa_segments_for_rank(owner, segments)?;
-                let dsa = self.dsa_batch(
+                let dsa = self.prefill_dsa_batch(
                     owner,
                     block_idx,
                     has_indexer,
@@ -1710,14 +1741,19 @@ impl<'a> NemoChonkExecution<'a> {
                 has_indexer,
                 ..
             } => {
-                let layer = rank.dsa.layer(block)?;
-                let dsa = DsaBatch {
-                    kv: layer.kv,
-                    indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
-                    table_batch: rows,
-                    table_width: width,
-                    table_stride: width,
-                    segments: &[],
+                let dsa = if let Some(target) = &rank.bms_decode {
+                    target.batch(block, rows, width)?
+                } else {
+                    let (writer, reader) = phase.row_attention.as_ref().context("missing target row programs")?;
+                    let layer = rank.dsa.layer(block)?;
+                    DsaBatch {
+                        kv: super::layers::DsaKv::rows(layer.kv, writer, reader)?,
+                        indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
+                        table_batch: rows,
+                        table_width: width,
+                        table_stride: width,
+                        segments: &[],
+                    }
                 };
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
                 // SAFETY: `device.run` selects `rank_idx`; `dsa` caches and `delta` belong to `rank_idx` ordered on `stream`.
@@ -2484,6 +2520,14 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
         if let Some(outcome) = self.terminal.retire() {
             return outcome;
         }
+        // A rejected submission or failed drain may have changed any rank's
+        // indexer, KV or staging. Retire shared banks before draining so even
+        // surviving prefix owners cannot rebind a partially updated bank.
+        for rank in &self.ranks {
+            if let Some(target) = &rank.bms_decode {
+                target.retire();
+            }
+        }
         let result = self.terminal_teardown();
         self.terminal.finish(result)
     }
@@ -2874,6 +2918,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
+        ensure!(self.bms_seals.is_none(), "BMS prefill unavailable");
         let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
         let specs: Vec<(&[u32], usize)> = placements
             .iter()

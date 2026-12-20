@@ -721,8 +721,7 @@ pub struct PhasePrograms<'a> {
     pub index_q_quant: NemoChonkIndexQQuant<'a>,
     pub index_k_write: NemoChonkIndexKWrite<'a>,
     pub index_topk: NemoChonkIndexTopK<'a>,
-    pub kv_write: NemoChonkKvCacheWrite<'a>,
-    pub sparse_mqa: NemoChonkSparseMqa<'a>,
+    pub row_attention: Option<(NemoChonkKvCacheWrite<'a>, NemoChonkSparseMqa<'a>)>,
     pub router: NemoChonkRouter<'a>,
     pub expert_input_quant: NemoChonkExpertInputQuant<'a>,
     pub rmsnorm_latent: NemoChonkRmsNorm<'a>,
@@ -753,14 +752,9 @@ impl<'a> PhasePrograms<'a> {
         } else {
             nemochonk::PREFILL_ROWS
         };
-        let q_heads = geom.variant().full_dsa_q_heads();
-        let dsa_kv = kv_format_dsa(resolved.kv.dsa)?;
-
         let gdp_desc = NemoChonkGdpDescriptor::from_geometry(geom);
         let wr_desc = NemoChonkWideResidualDescriptor::from_geometry(geom);
         let idx_desc = NemoChonkIndexerDescriptor::from_geometry(geom);
-        let mqa_desc =
-            NemoChonkMqaDescriptor::new(q_heads, dsa_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
         let router_desc = NemoChonkRouterDescriptor::from_geometry(geom);
 
         let gdp_core = NemoChonkGdpCore::bind(programs, gdp_desc, capacity, decode, false)?;
@@ -780,21 +774,19 @@ impl<'a> PhasePrograms<'a> {
             NemoChonkIndexSpace::Logical,
             false,
         )?;
-        let kv_write = NemoChonkKvCacheWrite::bind(
-            programs,
-            dsa_kv,
-            nemochonk::PAGE_SIZE,
-            NemoChonkSlotDtype::Int64,
-            false,
-        )?;
-        let sparse_mqa = NemoChonkSparseMqa::bind(
-            programs,
-            mqa_desc,
-            mode,
-            NemoChonkSelectionMode::Sparse,
-            capacity,
-            false,
-        )?;
+        // Header-bearing target pages have their own rank-bound writer and reader.
+        let row_attention = if resolved.kv.dsa.bms_layout().is_some() {
+            None
+        } else {
+            let format = kv_format_dsa(resolved.kv.dsa)?;
+            let desc = NemoChonkMqaDescriptor::new(
+                geom.variant().full_dsa_q_heads(), format, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK,
+            )?;
+            Some((
+                NemoChonkKvCacheWrite::bind(programs, format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false)?,
+                NemoChonkSparseMqa::bind(programs, desc, mode, NemoChonkSelectionMode::Sparse, capacity, false)?,
+            ))
+        };
         let router = NemoChonkRouter::bind(programs, router_desc, false)?;
         let expert_input_quant = NemoChonkExpertInputQuant::bind(programs, geom.latent_dim(), false)?;
         let rmsnorm_latent = NemoChonkRmsNorm::bind(programs, geom.latent_dim(), false)?;
@@ -844,8 +836,7 @@ impl<'a> PhasePrograms<'a> {
             index_q_quant,
             index_k_write,
             index_topk,
-            kv_write,
-            sparse_mqa,
+            row_attention,
             router,
             expert_input_quant,
             rmsnorm_latent,
@@ -875,8 +866,10 @@ impl<'a> PhasePrograms<'a> {
     pub fn scratch_needs(&self) -> Vec<(&'static str, usize)> {
         let mut out = vec![
             ("index_topk", self.index_topk.layout.scratch_bytes),
-            ("sparse_mqa", self.sparse_mqa.layout.scratch_bytes),
         ];
+        if let Some((_, reader)) = &self.row_attention {
+            out.push(("sparse_mqa", reader.layout.scratch_bytes));
+        }
         if self.mode == NemoChonkMqaMode::Prefill {
             out.push(("gdp_core_prefill", self.gdp_core.layout.scratch_bytes));
         }

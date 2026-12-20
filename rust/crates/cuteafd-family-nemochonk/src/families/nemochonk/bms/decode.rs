@@ -1,6 +1,10 @@
 //! Eager target decode/verify only. Open pages remain tentative until the
 //! existing acceptance path commits the kept rows.
-use super::super::{layers::carve_dsa_stage, state::DsaBank, workspace::Workspace};
+use super::super::{
+    layers::{carve_dsa_stage, DsaBatch, DsaKv},
+    state::DsaBank,
+    workspace::Workspace,
+};
 use super::{bind_target_reader, WriterPackage};
 use crate::shared::{bms_kernels::staging_slot_stride, memory::device::Stream, prefix::view};
 use anyhow::{ensure, Context, Result};
@@ -16,20 +20,21 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
     config::{BlockMixer, NemoChonkConfig},
     workspace::Phase,
 };
+use std::rc::Rc;
 
 pub struct TargetDecode<'a> {
-    bank: &'a DsaBank<'a>,
-    stream: &'a Stream<'a>,
-    cfg: &'a NemoChonkConfig,
+    bank: Rc<DsaBank<'a>>,
+    stream: Rc<Stream<'a>>,
+    cfg: NemoChonkConfig,
     writer: WriterPackage<'a>,
     reader: NemoChonkSparseMqa<'a>,
 }
 
 impl<'a> TargetDecode<'a> {
     pub fn bind(
-        bank: &'a DsaBank<'a>,
-        stream: &'a Stream<'a>,
-        cfg: &'a NemoChonkConfig,
+        bank: Rc<DsaBank<'a>>,
+        stream: Rc<Stream<'a>>,
+        cfg: &NemoChonkConfig,
         programs: &'a Programs<'a>,
     ) -> Result<Self> {
         let pages = bank.layout();
@@ -53,10 +58,47 @@ impl<'a> TargetDecode<'a> {
         Ok(Self {
             bank,
             stream,
-            cfg,
+            cfg: cfg.clone(),
             writer,
             reader,
         })
+    }
+
+    pub fn retire(&self) {
+        if let Some(open) = &self.bank.open {
+            open.failed.set(true);
+        }
+    }
+
+    pub fn pages(&self) -> usize {
+        self.bank.layout().pages()
+    }
+
+    pub fn batch(&self, block: usize, rows: usize, width: usize) -> Result<DsaBatch<'_>> {
+        let Some(BlockMixer::Dsa { has_indexer, .. }) =
+            self.cfg.blocks.get(block).map(|b| &b.mixer)
+        else {
+            anyhow::bail!("expected DSA block {block}")
+        };
+        self.bank.bms_layer(block)?;
+        Ok(DsaBatch {
+            kv: DsaKv::Bms(self),
+            indexer_cache: has_indexer
+                .then(|| self.bank.indexer_layer(block))
+                .transpose()?,
+            table_batch: rows,
+            table_width: width,
+            table_stride: width,
+            segments: &[],
+        })
+    }
+
+    pub fn check_workspace(&self, ws: &Workspace<'_>, stream: *mut std::ffi::c_void) -> Result<()> {
+        ensure!(
+            self.stream.raw == stream && ws.phase == Phase::Decode,
+            "BMS requires rank decode stream"
+        );
+        ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)
     }
 
     /// Run after this step's Q/K/V projections and FP8 index selection.
@@ -99,7 +141,7 @@ impl<'a> TargetDecode<'a> {
         let pages = self.bank.layout().pages();
         ensure!(table_width <= pages, "BMS table width exceeds the KV pool");
         ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)?;
-        let stage = carve_dsa_stage(ws, self.cfg, self.cfg.dsa.n_heads, rows)?;
+        let stage = carve_dsa_stage(ws, &self.cfg, self.cfg.dsa.n_heads, rows)?;
         let physical = ws.rows("dsa.slots", 0, rows, 1, 8)?;
         let slots = ws.rows("gdp.slots", 0, rows, 1, 4)?;
         let device = self.stream.device;
