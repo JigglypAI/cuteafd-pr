@@ -165,22 +165,10 @@ impl Shape {
         );
         Ok(())
     }
-    fn units(self, rows: usize, layers: usize) -> Result<Vec<Unit>> {
-        Ok(
-            prefill_pipeline::prefill_units(rows, self.unit_rows, self.waves, 64)?
-                .into_iter()
-                .enumerate()
-                .map(|(index, rows)| Unit {
-                    index,
-                    sequence: 0,
-                    segments: Vec::new(),
-                    rows,
-                    layers: 0..layers,
-                    slot: index % self.waves,
-                    barrier: false,
-                })
-                .collect(),
-        )
+    fn units(self, bms: bool, start: usize, rows: usize, layers: usize) -> Result<Vec<Unit>> {
+        // A resumed page owns its slot through its layer's seal and reader.
+        // Only the aligned remainder may reuse that slot for the final page.
+        crate::shared::bms_seal::call_units(bms, start, rows, self.unit_rows, self.waves, layers)
     }
 }
 
@@ -458,7 +446,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         if tokens.is_empty() {
             return Ok(None);
         }
-        let units = self.shape.units(tokens.len(), self.cfg.layers)?;
+        let units = self.shape.units(common::Backend::bms_pages(self), p.len, tokens.len(), self.cfg.layers)?;
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
                 execution,
@@ -648,6 +636,11 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             prefill_rows: self.shape.unit_rows * self.shape.waves,
             decode_rows: self.shape.decode_rows,
         }
+    }
+    // The common scheduler also needs page boundaries for packed admission
+    // and eager appends. Mounted owns the seals on its rank stream.
+    fn bms_pages(&self) -> bool {
+        self.caches.first().is_some_and(RankCache::bms_pages)
     }
     fn scoring_verify_capacity(&self) -> usize {
         self.shape.decode_rows.min(SWA_RING_STEP as usize)
@@ -1060,7 +1053,7 @@ mod tests {
             host_prefix_bytes: 0,
         };
         shape.validate()?;
-        let units = shape.units(8257, 64)?;
+        let units = shape.units(false, 0, 8257, 64)?;
         assert_eq!(
             units.iter().map(|u| u.rows.len()).collect::<Vec<_>>(),
             [2752, 2752, 2752, 1]
@@ -1071,6 +1064,24 @@ mod tests {
         );
         assert_eq!(units[3].rows.end, 8257);
         assert!(units.iter().all(|u| u.layers == (0..64)));
+        Ok(())
+    }
+
+    #[test]
+    fn bms_units_finish_a_resumed_page_before_reusing_its_slot() -> Result<()> {
+        let shape = Shape { unit_rows: 128, waves: 3, context: 1024, slots: 4, decode_rows: 64, host_prefix_bytes: 0 };
+        let units = shape.units(true, 63, 385, 8)?;
+        assert_eq!(units.iter().map(|u| (u.slot, u.rows.clone())).collect::<Vec<_>>(),
+            [(0, 0..1), (1, 1..129), (2, 129..257), (0, 257..385)]);
+        for unit in units {
+            let span = 63 + unit.rows.start..63 + unit.rows.end;
+            let seals = cuteafd_core::prefill_seals(span.clone(), 448)?;
+            assert_eq!(seals.after, (unit.index == 3).then_some(6));
+            for pos in span.clone() {
+                assert_eq!(cuteafd_core::prefill_stages(pos, &span, 448), pos == 63 || pos >= 384);
+            }
+        }
+        assert_eq!(shape.units(false, 63, 65, 8)?[0].rows, 0..65);
         Ok(())
     }
 
@@ -1186,7 +1197,7 @@ mod tests {
         }
         // A lone request keeps the default multi-wave depth-three units, the
         // same units at C1 and C4.
-        let units = shape.units(8257, 64)?;
+        let units = shape.units(false, 0, 8257, 64)?;
         assert_eq!(
             units
                 .iter()

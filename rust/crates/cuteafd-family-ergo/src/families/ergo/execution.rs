@@ -2530,8 +2530,18 @@ mod tests {
             let next_a = Sequence { start: 64, pages: &[3, 0], ..a };
             let next_b = Sequence { start: 64, pages: &[3, 1], ..b };
             let repeated = Sequence { start: 128, pages: &[3, 3, 0], ..a };
-            let crossing = build(&[Sequence { rows: 65, pages: &[3, 2], ..a }], true)?;
-            assert!(storage.upload(0, &crossing, stream.raw).is_err());
+            let crossing = Sequence { rows: 65, pages: &[3, 2], ..a };
+            let tail_history = Sequence { pages: &[2, 1], ..next_b };
+            for bad in [
+                vec![Sequence { pages: &[3, 3], ..crossing }],
+                vec![Sequence { start: 64, pages: &[0, 3, 0], ..crossing }],
+                vec![crossing, Sequence { pages: &[2], ..b }],
+                vec![crossing, tail_history],
+                vec![tail_history, crossing],
+                vec![crossing, next_b],
+            ] {
+                assert!(storage.upload(0, &build(&bad, true)?, stream.raw).is_err());
+            }
             for (bank, prefill) in [(0, true), (decode, false)] {
                 for bad in [
                     vec![next_a, Sequence { pages: next_a.pages, ..next_b }],
@@ -2598,19 +2608,31 @@ mod tests {
             for (prefill, members, order) in [
                 // A continues from its page-one commit above. Slot zero
                 // has been recycled, leaving one free page for each tail.
-                (false, [Sequence { start: 128, pages: &[3, 0, 2], ..a }, b], vec![0, 2]),
-                (true, [a, b], vec![0, 2]),
-                (false, [a, b], vec![0, 2]),
-                (true, [next_a, next_b], vec![0, 2]),
-                (false, [next_a, next_b], vec![0, 2]),
-                (true, [Sequence { start: 127, rows: 1, ..next_a },
+                (false, vec![Sequence { start: 128, pages: &[3, 0, 2], ..a }, b], vec![0, 2]),
+                (true, vec![a, b], vec![0, 2]),
+                (false, vec![a, b], vec![0, 2]),
+                (true, vec![next_a, next_b], vec![0, 2]),
+                (false, vec![next_a, next_b], vec![0, 2]),
+                (true, vec![Sequence { start: 127, rows: 1, ..next_a },
                     Sequence { rows: 64, call_end: Some(129), ..next_b }], vec![0, 5, 2, 4]),
-                (true, [final_page, interior], vec![0, 5, 2, 4]),
-                (true, [Sequence { call_end: Some(96), ..final_page }, interior], vec![0, 4, 5, 2]),
+                (true, vec![final_page, interior], vec![0, 5, 2, 4]),
+                // The second member seals its interior page from packed row
+                // one, then keeps its partial third page in staging.
+                (true, vec![final_page, Sequence { rows: 65, pages: &[0, 1, 2], ..next_b }], vec![0, 5, 2, 4]),
+                (true, vec![Sequence { call_end: Some(96), ..final_page }, interior], vec![0, 4, 5, 2]),
+                // One member supplies both the launch-row seal before
+                // attention and the staged final seal after attention.
+                (true, vec![Sequence { rows: 128, ..crossing }], vec![0, 5, 2, 4]),
             ] {
                 let bank = if prefill { 0 } else { tables.decode_bank() };
                 let metadata = build(&members, prefill)?;
                 let step = storage.upload(bank, &metadata, stream.raw)?.unwrap();
+                if metadata.rows() == 66 {
+                    let mut slots = [0u8; 66 * 4];
+                    stream.copy_d2h(&mut slots, view(storage.plane(bank, "staging_slots")?, 0, 66 * 4)?)?;
+                    let expected = [1i32].into_iter().chain([-1; 64]).chain([0]);
+                    assert_eq!(slots.as_slice(), expected.flat_map(i32::to_ne_bytes).collect::<Vec<_>>());
+                }
                 let rows = metadata.rows() as u64;
                 assert!(step.commit.is_none());
                 if step.seals.is_none() {
@@ -2626,7 +2648,11 @@ mod tests {
                     let mut data = [0u8; 16];
                     stream.copy_d2h(&mut data, view(storage.plane(bank, "prefill_seals")?, 0, 16)?)?;
                     let page = *members[0].pages.last().unwrap() as i32;
-                    let pairs = if order[1] == 5 { [1, 1, 1, page] } else { [1, page, 1, 1] };
+                    let pairs = match (members.len(), order[1]) {
+                        (1, 5) => [0, 3, 1, 2],
+                        (_, 5) => [1, 1, 1, page],
+                        _ => [1, page, 1, 1],
+                    };
                     assert_eq!(data, pairs.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>().as_slice());
                 }
                 let post = cuteafd_ffi::ergo::QkvPostBatch {

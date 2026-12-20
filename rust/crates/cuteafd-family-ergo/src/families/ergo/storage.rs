@@ -401,23 +401,26 @@ impl<'a> StepStorage<'a> {
             // Metadata::build replicates one table per member. Its committed
             // prefix (or earlier units on this stream) is sealed. Only those
             // pages may be shared, and only at the same logical position.
-            // Reserve the current page even when this step won't seal it.
+            // Reserve every written page, including a partially filled tail.
+            // An interior page sealed before attention is still a destination
+            // of this launch and cannot be another member's history.
             let mut history = HashMap::new();
             let mut owners = HashSet::new();
             for (row, &first) in m.seq_first.iter().enumerate() {
                 let first = usize::try_from(first)?;
-                let page = cuteafd_core::seal_page(usize::try_from(m.positions[row])?);
-                ensure!(page < m.table_stride, "Ergo BMS query past table");
-                if first != row {
-                    ensure!(first < row && page == cuteafd_core::seal_page(m.positions[first] as usize),
-                        "Ergo BMS member writes across pages");
+                let position = usize::try_from(m.positions[row])?;
+                let page = cuteafd_core::seal_page(position);
+                ensure!(first <= row && page < m.table_stride, "Ergo BMS query past table");
+                if first != row && position % PAGE_ROWS as usize != 0 {
                     continue;
                 }
                 let table = &m.page_table[row * m.table_stride..][..=page];
-                for (logical, &id) in table[..page].iter().enumerate() {
-                    ensure!((id as usize) < m.pool_pages && !owners.contains(&id)
-                        && *history.entry(id).or_insert(logical) == logical,
-                        "Ergo BMS invalid or aliased sealed page");
+                if first == row {
+                    for (logical, &id) in table[..page].iter().enumerate() {
+                        ensure!((id as usize) < m.pool_pages && !owners.contains(&id)
+                            && *history.entry(id).or_insert(logical) == logical,
+                            "Ergo BMS invalid or aliased sealed page");
+                    }
                 }
                 let id = table[page];
                 ensure!((id as usize) < m.pool_pages && !history.contains_key(&id) && owners.insert(id),
