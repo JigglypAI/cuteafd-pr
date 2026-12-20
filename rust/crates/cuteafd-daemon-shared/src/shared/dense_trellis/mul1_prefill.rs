@@ -46,9 +46,9 @@ pub fn validate_core_program(stem: &str, full: &str, pointers: &[&str], scalar_k
     Ok(())
 }
 
-/// The plain MUL1 matrix `weights` are, writing `output`. `None`: they are not MUL1 over 128-wide rotations.
+/// The plain MUL1 matrix `weights` are, writing `output`. `None`: they are not MUL1.
 pub fn matrix(weights: &CoreWeights<'_>, output: Output) -> Option<Dense> {
-    if weights.codebook != Exl3Codebook::Mul1 || weights.rotation != 128 { return None; }
+    if weights.codebook != Exl3Codebook::Mul1 { return None; }
     let [n, k] = weights.shape;
     let side = if weights.side == TrellisSide::Input { 2 } else { 1 };
     Dense::new(k, n, weights.width(), side, output).ok()

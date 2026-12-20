@@ -73,7 +73,6 @@ pub(super) fn core(
             shape: [r.shape[0], r.shape[1]],
             stored_outputs: r.shape[0],
             split: c.split,
-            rotation: 128,
             source_bytes: r.parts.values().map(|p| p.byte_length).sum(),
         };
         projection.resident_bytes(1)?;
@@ -159,7 +158,6 @@ pub fn dense_slices(
                 split,
                 padded_outputs: false,
                 view_varying: false,
-                wide_inputs: false,
             })
         },
     )?;
@@ -395,7 +393,6 @@ mod tests {
                         split: CoreSplit::Input,
                         padded_outputs: false,
                         view_varying: false,
-                        wide_inputs: false,
                     })
                 },
             )?;

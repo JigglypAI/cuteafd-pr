@@ -50,7 +50,7 @@ fn route_matrix(weights: &CoreWeights<'_>) -> Option<Dense> {
 }
 
 /// Whether a prefill slot whose MUL1 owner is `owner` runs `matrix` on it at `rows` ([`OwnerLayout::runs`]). Such a
-/// matrix rotates its own rows: it leaves none for a neighbour and stores no routed experts' mix.
+/// matrix rotates its own rows and leaves none for a neighbour.
 fn on_mul1(owner: Option<&OwnerLayout>, matrix: Option<Dense>, rows: usize) -> bool {
     owner.zip(matrix).is_some_and(|(owner, matrix)| owner.runs(matrix, rows))
 }
@@ -485,7 +485,6 @@ impl<'a> GlmfEngine<'a> {
         // and leave no rows behind for the next matrix.
         let routed = slot.scratch.mul1.as_ref().filter(|_| self.mul1_runs(rank, w, weights, rows));
         if let Some(mul1) = routed {
-            ensure!(!matches!(step, InputStep::RotateAndMix(_)), "{name}: MUL1 prefill stores no input mix");
             return self.on(rank, || {
                 if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
                     ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
@@ -787,15 +786,9 @@ mod tests {
             let other = OwnerLayout::new(vec![dense(2048, 4096)?], 4096, 188, Precision::A8)?;
             assert!(!on_mul1(Some(&other), Some(gate), 4096), "4096 to {n}");
         }
-        // The producer and its consumers ask the one predicate, the producer before the experts' mix.
+        // The producer and its consumers ask the one predicate (the routed input mix was removed in #961).
         let source = include_str!("core.rs").split("mod tests {").next().unwrap();
-        let premix = source.split("fn core_premix(").nth(1).unwrap().split("fn core_gate_up(").next().unwrap();
-        let asked = premix.find("self.mul1_runs(rank, w, gate, rows)").expect("core_premix asks the slot's MUL1 owner");
-        assert!(asked < premix.find("self.routed_premix(").unwrap());
         assert_eq!(source.matches("self.mul1_runs(rank, w, weights, rows)").count(), 2, "core_linear and core_linears");
-        assert_eq!(include_str!("../engine.rs").matches("self.core_premix(").count(),
-            include_str!("../engine.rs").matches("self.core_premix(rank, Some(w),").count()
-                + include_str!("../engine.rs").matches("self.core_premix(0, Some(w),").count(), "every consumer passes its slot");
         Ok(())
     }
 

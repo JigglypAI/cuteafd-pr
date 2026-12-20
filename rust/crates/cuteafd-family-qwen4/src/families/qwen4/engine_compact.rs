@@ -456,7 +456,6 @@ impl<'a> Qwen4Engine<'a> {
         let routed = slot.mul1.as_ref().filter(|_| !w.decode)
             .and_then(|mul1| mul1_prefill::matrix(weights, Output::Bf16).filter(|&matrix| mul1.runs(matrix, rows)).map(|matrix| (mul1, matrix)));
         if let Some((mul1, matrix)) = routed {
-            ensure!(mix.is_none(), "{name}: MUL1 prefill stores no input mix");
             // SAFETY: `input` holds `rows` BF16 rows of K and `output` `rows` BF16 rows of N on this rank's device for
             // the step; the weights and the slot outlive it, and the slot's matrices run on this one stream.
             unsafe { mul1.launch(matrix, rows, input, weights, output, self.execution_stream())? };

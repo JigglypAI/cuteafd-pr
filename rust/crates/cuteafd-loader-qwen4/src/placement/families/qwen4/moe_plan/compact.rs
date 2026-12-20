@@ -71,7 +71,7 @@ impl CompactCore {
     pub fn runs_mul1(&self) -> bool {
         matches!(&self.core, Keep::Trellis(core) if core.iter().any(|(stem, _)| !stem.ends_with("lm_head"))
             && core.iter().filter(|(stem, _)| !stem.ends_with("lm_head")).all(|(_, projection)| projection.codebook
-                == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1 && projection.rotation == 128))
+                == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1))
     }
 
     /// The program family the bound projections load from (`pending_code` charges it).

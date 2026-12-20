@@ -115,7 +115,7 @@ impl CoreInventory {
     pub fn runs_mul1(&self) -> bool {
         let mut body = self.projections.iter().filter(|(stem, _)| *stem != "lm_head").peekable();
         body.peek().is_some() && body.all(|(_, projection)| projection.codebook
-            == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1 && projection.rotation == 128)
+            == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1)
     }
 
     pub fn from_checkpoint(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<Self> {

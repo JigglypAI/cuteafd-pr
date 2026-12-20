@@ -268,8 +268,7 @@ impl CoreCharges {
             Ok(matrix.routes(precision, unit).then_some(matrix))
         };
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
-            if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                || w.rotation != 128) { return Ok(None); }
+            if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1) { return Ok(None); }
             let matrices = body.iter().map(routed).filter_map(Result::transpose).collect::<Result<Vec<_>>>()?;
             if matrices.is_empty() { return Ok(None); }
             let layout = OwnerLayout::new(matrices, unit, sms, precision)?;
