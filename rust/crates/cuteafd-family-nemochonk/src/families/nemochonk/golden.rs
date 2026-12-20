@@ -2803,7 +2803,20 @@ mod tests {
         })
     }
 
-    /// Use the same M0 teacher history for the BF16, FP8 and private BMS runs.
+    #[test]
+    #[ignore = "requires CUDA, Nano K1 package and golden prompts"]
+    fn device_k1_cache_exact() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4, I8, I8I4};
+        with_nano_target(false, |harness, prompts| {
+            ensure!(matches!(harness.adapter.shape().kv.dsa, I8 | I8I4 | I4));
+            ensure!(harness.adapter.shape().host_prefix_bytes == 0 && harness.cache.host_config().is_none());
+            let report = run_cache_exact(harness, prompts)?;
+            ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_long_sparse_2113"));
+            Ok(())
+        })
+    }
+
+    /// Use the same M0 teacher history for BF16, FP8, K1 and BMS runs.
     #[test]
     #[ignore = "requires CUDA, Nano package and M0 generated rows"]
     fn device_bms_generated_rows() -> Result<()> {
@@ -2830,6 +2843,25 @@ mod tests {
         hosted: bool,
         run: impl FnOnce(&mut Harness<'_, '_, '_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
+        with_nano_request(hosted, |request, prompts| {
+            startup::with_runtime(request, |runtime| {
+                let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
+                (runtime.check_usage)()?;
+                run(&mut harness, prompts)
+            })
+        })
+    }
+
+    #[test]
+    #[ignore = "requires installed Nano snapshot, manifest and prompts, no CUDA"]
+    fn nano_target_preflight() -> Result<()> {
+        with_nano_request(false, |_, _| Ok(()))
+    }
+
+    fn with_nano_request(
+        hosted: bool,
+        run: impl FnOnce(startup::Request<'_>, &[PromptEntry]) -> Result<()>,
+    ) -> Result<()> {
         use clap::Parser;
         use cuteafd_core::GqaRowServingLayout;
         #[derive(Parser)]
@@ -2842,6 +2874,9 @@ mod tests {
         let layout = match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
             "bf16" => GqaRowServingLayout::Bf16,
             "fp8" => GqaRowServingLayout::Fp8,
+            "i8" => GqaRowServingLayout::I8,
+            "i8:i4" => GqaRowServingLayout::I8I4,
+            "i4" => GqaRowServingLayout::I4,
             "i4m" => GqaRowServingLayout::I4m,
             "i8:i4m" => GqaRowServingLayout::I8I4m,
             other => anyhow::bail!("unsupported target {other}"),
@@ -2858,8 +2893,11 @@ mod tests {
                 && !resolved.host_prefix_enabled && resolved.concurrency >= 2 && resolved.context >= 2200,
             "expected text-only Nano with two cache slots and a 2200-token window"
         );
-        // Only the ignored tests override public resolution for private BMS targets.
-        if matches!(layout, GqaRowServingLayout::I4m | GqaRowServingLayout::I8I4m) {
+        // Only the ignored tests override public resolution for private integer targets.
+        ensure!(!hosted || layout.bms_layout().is_some(), "host promotion requires BMS");
+        if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
+            ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
+        } else {
             resolved.kv.dsa = layout;
             // #990 promotion exercises the real staging budget, eviction and restore
             // after public resolution. Keep host offload private to this ignored test.
@@ -2867,8 +2905,6 @@ mod tests {
                 prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(1 << 30);
                 resolved.host_prefix_enabled = true;
             }
-        } else {
-            ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
         }
         let prompts = load_prompts(Path::new(&std::env::var("NEMOCHONK_BMS_PROMPTS")?), None)?;
         ensure!(prompts.iter().any(|p| p.input_ids.len() >= 2200), "missing sparse golden prompt");
@@ -2879,11 +2915,7 @@ mod tests {
             .into_iter().filter(|name| !installed.contains(name.as_str())).collect();
         ensure!(missing.is_empty(), "incomplete {layout:?} Nano package: {}", missing.join(", "));
         let request = startup::Request { args: &args, input: &input, cfg: &cfg, resolved, prefix };
-        startup::with_runtime(request, |runtime| {
-            let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
-            (runtime.check_usage)()?;
-            run(&mut harness, &prompts)
-        })
+        run(request, &prompts)
     }
 
     fn entry(id: &str, len: usize) -> PromptEntry {
