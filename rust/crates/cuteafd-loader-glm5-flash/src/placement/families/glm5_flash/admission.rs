@@ -895,12 +895,17 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     for (home, layouts) in target_arenas.iter().enumerate() {
         let activation = p::Activation::choice(embedding_variable, home);
         if let Some(profile) = fitq {
-            for (option, &count) in counts.iter().enumerate() {
-                let selected = p::Activation { clauses: vec![vec![
-                    p::Choice { variable: embedding_variable, option: home },
-                    p::Choice { variable: onboard_variable, option },
-                ]] };
-                contract.components.extend(profile.staging(home, count, maximum, &selected)?);
+            if routed.is_empty() {
+                // No onboarding variable exists. Only the embedding home selects the reader.
+                contract.components.extend(profile.staging(home, 0, maximum, &activation)?);
+            } else {
+                for (option, &count) in counts.iter().enumerate() {
+                    let selected = p::Activation { clauses: vec![vec![
+                        p::Choice { variable: embedding_variable, option: home },
+                        p::Choice { variable: onboard_variable, option },
+                    ]] };
+                    contract.components.extend(profile.staging(home, count, maximum, &selected)?);
+                }
             }
         }
         for (rank, layout) in layouts.iter().enumerate() {

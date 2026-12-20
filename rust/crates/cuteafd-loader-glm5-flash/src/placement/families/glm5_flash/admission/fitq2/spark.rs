@@ -223,7 +223,7 @@ pub fn admit_workers<'a, T>(
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
     if input.onboard == Onboard::Auto {
-        candidates.insert(n, Vec::new()); // No worker owners if every layer lands on RTX.
+        candidates.insert(first + n, Vec::new()); // No worker owners if every layer lands on RTX.
     }
     let mut ranks = Vec::new();
     for (rank, &workspace) in owners.iter().enumerate() {

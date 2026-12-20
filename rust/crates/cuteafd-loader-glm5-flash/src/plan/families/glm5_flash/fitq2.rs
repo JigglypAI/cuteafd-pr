@@ -643,6 +643,16 @@ pub(crate) fn generate_with_geometry(
     latent: usize,
     vocab: usize,
 ) -> Result<()> {
+    generate_with_dense_prefix(dir, latent, vocab, 0)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn generate_with_dense_prefix(
+    dir: &std::path::Path,
+    latent: usize,
+    vocab: usize,
+    dense: usize,
+) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
     };
@@ -675,7 +685,10 @@ pub(crate) fn generate_with_geometry(
         "fq6",
     );
     add(-1, "lm_head".into(), "fq6");
-    for (layer, root) in [(0, "model"), (1, "model.language_model")] {
+    for (layer, root) in [(0, "model"), (1, "model.language_model")]
+        .into_iter()
+        .skip(dense)
+    {
         for (expert, code) in [(0, "fq2"), (1, "fq3")] {
             for leaf in ["gate_proj", "up_proj", "down_proj"] {
                 add(
@@ -891,7 +904,7 @@ pub(crate) fn generate_with_geometry(
         "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
         "quantization_config": generated["quantization_config"], "num_hidden_layers": 2,
         "vocab_size": vocab, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
-        "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
+        "first_k_dense_replace": dense, "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
         "kv_lora_rank": latent, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
         "index_head_dim": 128, "index_n_heads": 2, "index_kpool": 4,

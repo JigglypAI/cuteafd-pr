@@ -368,6 +368,29 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     checkpoint(dir.path())?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let absent = dir.path().join("absent");
+    for (onboard, ranks, packages, expected) in [
+        (Onboard::Layers(1), 2, 2, "requires Auto and Spark ranks"),
+        (Onboard::Auto, 0, 0, "requires Auto and Spark ranks"),
+        (Onboard::Auto, 2, 1, "missing per-rank FITQ Spark package"),
+    ] {
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.onboard = onboard;
+        input.spark_ranks = ranks;
+        let error = admit_auto(
+            &view,
+            input,
+            188,
+            &[1, 0],
+            &absent,
+            &[absent.as_path(); 2][..packages],
+            Policy::Exact,
+            ProcessOwners::new((512 << 30, 512 << 30), 8 << 30),
+        )
+        .err()
+        .context("accepted invalid automatic split")?;
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
     let spark = tempfile::tempdir()?;
     let rtx = tempfile::tempdir()?;
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
@@ -456,6 +479,17 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     let (local, _, workers) = run(1, None, cap - 1)?;
     assert_eq!(local.working.rtx_layers, [43, 44]);
     assert!(workers.is_none());
+    assert!(local.fitq2_workspace.is_some());
+    let facts = &local.solved.facts;
+    assert!(
+        facts
+            .allowances
+            .iter()
+            .map(|a| a.location)
+            .chain(facts.driver_page_tables.iter().map(|m| m.location))
+            .chain(facts.resident_weights.iter().map(|w| w.location))
+            .all(|location| !matches!(location.device, p::Device::Spark(_)))
+    );
     assert!(
         !local
             .solved

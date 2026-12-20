@@ -540,6 +540,87 @@ mod tests {
     }
 
     #[test]
+    fn glmf_fitq2_dense_only_reader_follows_embedding_without_onboarding() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::generate_with_dense_prefix;
+        use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
+        let dir = tempfile::tempdir()?;
+        generate_with_dense_prefix(dir.path(), 512, 8192, 2)?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        assert!(cfg.dense.iter().all(|&dense| dense));
+        // Without an encoder the next variable index is out of bounds. With one,
+        // force option 1 so an accidental dependency on option 0 loses the reader.
+        for encoder in [false, true] {
+            let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+            input.spark_ranks = 0;
+            input.prefill_lanes = 1;
+            input.drafter_bytes = 0;
+            input.drafter_weights = ResidentWeights(0);
+            input.expert_workspace = 0;
+            input.tp2_workspace = [0; 2];
+            let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+            if encoder {
+                process.encoders = [EncoderKind::Rtx { gpu: 0 }, EncoderKind::Off]
+                    .into_iter()
+                    .map(|kind| EncoderPlacement {
+                        kind,
+                        weights: 128 << 30,
+                        scratch: 4096,
+                        replicas: vec![],
+                        reason: "dense-only test".into(),
+                        shortfall: 0,
+                    })
+                    .collect();
+            }
+            let (admitted, plans) = admit_rtx(
+                view,
+                input,
+                188,
+                Rtx {
+                    devices: &[1, 0],
+                    policy: Policy::Exact,
+                    requests: [0; 2],
+                },
+                process,
+            )?;
+            assert_eq!(admitted.solved.decisions.encoder, encoder.then_some(1));
+            assert!(admitted.fitq2_workspace.is_none());
+            let facts = &admitted.solved.facts;
+            let readers: Vec<_> = facts
+                .allocations
+                .iter()
+                .filter(|a| a.group == "FITQ target reader")
+                .collect();
+            assert_eq!(readers.len(), 2);
+            assert_eq!(
+                readers.iter().map(|a| a.bytes).sum::<u64>(),
+                plans
+                    .iter()
+                    .map(DenseRank::peak_transient_bytes)
+                    .max()
+                    .unwrap()
+            );
+            let pinned = readers
+                .iter()
+                .find(|r| r.location == p::Location::PINNED)
+                .unwrap();
+            for rank in 0..2 {
+                assert!(
+                    facts
+                        .driver_page_tables
+                        .iter()
+                        .any(|m| m.backing == pinned.id
+                            && m.model == p::DriverPageTableModel::Sm120Portable
+                            && m.mapped_bytes == pinned.bytes
+                            && m.location == p::Location::coordinator(rank))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn glmf_fitq2_local_admission() -> Result<()> {
         let dir = tempfile::tempdir()?;
         generate_with_geometry(dir.path(), 512, 8192)?;

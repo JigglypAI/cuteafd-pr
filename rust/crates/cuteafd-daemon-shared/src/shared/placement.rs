@@ -550,7 +550,7 @@ impl SparkAdmission {
     ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
         ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world, "invalid FITQ Spark rank");
         model.validate(geometry)?;
-        Self::fitq2_workspace(model,geometry,world,1,rank,package,prefill,order,&[])
+        Self::fitq2_workspace(model, geometry, world, 1, rank, package, prefill, order, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
