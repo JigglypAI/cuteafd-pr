@@ -35,27 +35,8 @@ pub fn admit_local<'a>(
     policy: Policy,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let cfg = input.cfg;
-    ensure!(
-        cfg.layers == g.layers as usize
-            && cfg.hidden == g.hidden as usize
-            && cfg.experts == g.experts as usize
-            && cfg.topk == g.topk as usize
-            && cfg.moe_intermediate == g.intermediate as usize
-            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
-        "expected native GLM Flash geometry for the RTX FITQ package"
-    );
-    let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
-        input.prefill_rows,
-        input.decode_rows,
-    );
-    let requests = crate::shared::experts::rtx::exl3::glmf_fitq2::workspace_requests(
-        package,
-        input.gpus.len(),
-        usize::try_from(rows)?,
-        policy,
-    )?;
+    validate_geometry(&input)?;
+    let requests = rtx_requests(&input, package, policy)?;
     admit_rtx(
         view,
         input,
@@ -66,6 +47,113 @@ pub fn admit_local<'a>(
             requests,
         },
         process,
+    )
+}
+
+fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
+    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let cfg = input.cfg;
+    ensure!(
+        cfg.layers == g.layers as usize
+            && cfg.hidden == g.hidden as usize
+            && cfg.experts == g.experts as usize
+            && cfg.topk == g.topk as usize
+            && cfg.moe_intermediate == g.intermediate as usize
+            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
+        "expected native GLM Flash geometry for the FITQ package"
+    );
+    Ok(())
+}
+
+fn rtx_requests(
+    input: &GlmfInputs<'_>,
+    package: &std::path::Path,
+    policy: Policy,
+) -> Result<[usize; 2]> {
+    let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
+        input.prefill_rows,
+        input.decode_rows,
+    );
+    crate::shared::experts::rtx::exl3::glmf_fitq2::workspace_requests(
+        package,
+        input.gpus.len(),
+        usize::try_from(rows)?,
+        policy,
+    )
+}
+
+/// Validate one explicit RTX prefix plus Spark TP suffix. No handshakes or device allocations.
+pub fn admit_split<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[i32],
+    rtx_package: Option<&std::path::Path>,
+    spark_packages: &[&std::path::Path],
+    policy: Policy,
+    process: ProcessOwners,
+) -> Result<(
+    AdmittedGlmf,
+    Vec<DenseRank<'a>>,
+    crate::shared::placement::SparkAdmission,
+)> {
+    use crate::shared::placement::{Fitq2SparkRankInput, SparkAdmission};
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_pinned;
+    use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
+    use cuteafd_transport::worker_selection::ModelAdmission;
+    validate_geometry(&input)?;
+    ensure!(
+        spark_packages.len() == input.spark_ranks,
+        "missing per-rank FITQ Spark package"
+    );
+    let requests = match input.onboard {
+        cuteafd_loader_placement::placement::Onboard::Layers(0) => [0; 2],
+        _ => rtx_requests(&input, rtx_package.context("missing RTX package")?, policy)?,
+    };
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let backend = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry));
+    let executions = admit_family(
+        "glm5_flash",
+        &backend.exports(),
+        Some(backend.decode_handoff_rows(u32::try_from(input.decode_rows)?)),
+        input.prefill_rows,
+        input.prefill_lanes,
+    )?;
+    admit_pinned(
+        view,
+        input,
+        sms,
+        Rtx {
+            devices,
+            requests,
+            policy,
+        },
+        process,
+        |working, link, ranks, caps| {
+            let model = ModelAdmission::new(vec![link.endpoint], link.rings, executions)?;
+            let inputs = ranks
+                .iter()
+                .enumerate()
+                .map(|(rank, plans)| {
+                    Ok(Fitq2SparkRankInput {
+                        plans,
+                        package: spark_packages[rank],
+                        device_budget: usize::try_from(caps[rank])?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let admission = SparkAdmission::plan_fitq2(
+                view, geometry, working, link.ranks, model, policy, &inputs,
+            )?;
+            let (layers, assignments) = admission.admitted();
+            ensure!(layers == working.spark_layers, "invalid FITQ Spark layers");
+            let owners = admission
+                .execution_owners()
+                .context("missing FITQ Spark execution owners")?
+                .to_vec();
+            let assignments = assignments.to_vec();
+            Ok((admission, assignments, owners))
+        },
     )
 }
 

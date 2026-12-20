@@ -1,4 +1,4 @@
-//! Native expert geometry, one routed layer and sparse extents only. No weight reads.
+//! Native expert geometry, two routed layers and sparse extents only. No weight reads.
 use super::*;
 use cuteafd_loader_glm5_flash::{
     families::glm5_flash::GlmNextConfig, placement::families::glm5_flash::fixture::inputs,
@@ -18,21 +18,23 @@ fn checkpoint(dir: &Path) -> Result<()> {
         sign_in: "hidden".into(),
         shard: 0,
     }];
-    for expert in 0..288 {
-        for (leaf, shape, sign) in [
-            ("gate_proj", [2048, 4096], "hidden"),
-            ("up_proj", [2048, 4096], "hidden"),
-            ("down_proj", [4096, 2048], "intermediate"),
-        ] {
-            linears.push(FixtureLinearSpec {
-                record_name: format!("model.layers.44.mlp.experts.{expert}.{leaf}.weight"),
-                layer: 44,
-                role: "proj".into(),
-                shape,
-                code: if expert % 2 == 0 { "fq2" } else { "fq3" }.into(),
-                sign_in: sign.into(),
-                shard: 0,
-            });
+    for layer in 43..45 {
+        for expert in 0..288 {
+            for (leaf, shape, sign) in [
+                ("gate_proj", [2048, 4096], "hidden"),
+                ("up_proj", [2048, 4096], "hidden"),
+                ("down_proj", [4096, 2048], "intermediate"),
+            ] {
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("model.layers.{layer}.mlp.experts.{expert}.{leaf}.weight"),
+                    layer,
+                    role: "proj".into(),
+                    shape,
+                    code: if expert % 2 == 0 { "fq2" } else { "fq3" }.into(),
+                    sign_in: sign.into(),
+                    shard: 0,
+                });
+            }
         }
     }
     let mut tensors = Vec::new();
@@ -106,7 +108,7 @@ fn checkpoint(dir: &Path) -> Result<()> {
     attention.push("deepseek_sparse_attention");
     let config = json!({
         "model_type":"glm5_next","quantization_config":generated["quantization_config"],
-        "num_hidden_layers":45,"first_k_dense_replace":44,"layer_types":attention,
+        "num_hidden_layers":45,"first_k_dense_replace":43,"layer_types":attention,
         "hidden_size":4096,"vocab_size":8192,"intermediate_size":2048,"n_routed_experts":288,
         "num_experts_per_tok":8,"moe_intermediate_size":2048,"swiglu_limit":10.0,
         "hc_mult":4,"mla_use_nope":true,"num_attention_heads":2,"q_lora_rank":256,
@@ -188,4 +190,131 @@ fn glmf_fitq2_admit_local() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
+    use cuteafd_core::memory_layout::{Category, DriverPageTableModel};
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        placement::{Onboard, planner as p},
+    };
+    let dir = tempfile::tempdir()?;
+    checkpoint(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let spark = tempfile::tempdir()?;
+    crate::shared::placement::fitq2_fixture::write_spark_fitq2_package(
+        spark.path(),
+        cuteafd_core::ExpertGeometry::GLM5_FLASH,
+        2,
+        1,
+        cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS,
+        ExpertTileOrder::InputMajor,
+        &[1, 80, 128, 256],
+        "bf16",
+        None,
+        None,
+    )?;
+    let run = |cap| {
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 2;
+        input.onboard = Onboard::Layers(local);
+        input.prefill_rows = 256;
+        input.prefill_lanes = 2;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        input.drafter_bytes = 0;
+        input.drafter_weights.0 = 0;
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+            .with_spark_capacities(vec![96 << 30, cap]);
+        admit_split(
+            &view,
+            input,
+            188,
+            &[1, 0],
+            package,
+            &[spark.path(); 2],
+            Policy::Exact,
+            process,
+        )
+    };
+    let (admitted, _, workers) = run(96 << 30)?;
+    assert_eq!(admitted.working.rtx_layers, &[43, 44][..local]);
+    assert_eq!(admitted.working.spark_layers, &[43, 44][local..]);
+    assert_eq!(admitted.fitq2_workspace.is_some(), local > 0);
+    let facts = &admitted.solved.facts;
+    assert_eq!(
+        facts
+            .allocations
+            .iter()
+            .filter(|a| a.group == "FITQ RTX workspace")
+            .count(),
+        if local > 0 { 2 } else { 0 }
+    );
+    let (_, assignments) = workers.admitted();
+    let workspace = workers.execution_owners().unwrap();
+    for rank in 0..2 {
+        let location = p::Location {
+            device: p::Device::Spark(rank as u8),
+            domain: p::Domain::Managed,
+        };
+        let owners: Vec<_> = facts
+            .allocations
+            .iter()
+            .filter(|a| a.location == location)
+            .collect();
+        let arena = owners
+            .iter()
+            .find(|a| a.category == Category::Experts)
+            .unwrap();
+        assert_eq!(arena.bytes, assignments[rank].resident_bytes);
+        assert_eq!(arena.lifetime, p::Lifetime::RESIDENT);
+        assert!(
+            facts
+                .resident_weights
+                .iter()
+                .any(|w| w.id == arena.id && w.weights.0 == arena.bytes)
+        );
+        let mapping = facts
+            .driver_page_tables
+            .iter()
+            .find(|m| m.backing == arena.id)
+            .unwrap();
+        assert_eq!(mapping.model, DriverPageTableModel::Sm121Arena);
+        assert_eq!(mapping.mapped_bytes, arena.bytes);
+        assert!(owners.iter().any(|a| a.group == "FITQ Spark expert reader"
+            && a.lifetime.last == p::Phase::Load
+            && a.bytes > 0));
+        let serve = owners
+            .iter()
+            .filter(|a| a.lifetime == p::Lifetime::TARGET)
+            .map(|a| a.bytes)
+            .sum::<u64>();
+        assert_eq!(serve, assignments[rank].io.serve_owners(workspace[rank])?);
+    }
+    // The coordinator also prices process residency, which the worker's live
+    // free-memory check excludes. Exercise the combined solver at its boundary.
+    let cap = admitted
+        .solved
+        .phases
+        .iter()
+        .filter(|row| row.budget == "spark1")
+        .map(|row| row.owned + row.opaque)
+        .max()
+        .unwrap();
+    run(cap)?;
+    assert!(run(cap - 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn glmf_fitq2_spark_only() -> Result<()> {
+    spark_split(0, None)
+}
+
+#[test]
+#[ignore = "requires the native GLM Flash C6 Q2/Q3 coordinator package"]
+fn glmf_fitq2_admit_local_prefix_with_spark_suffix() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
+    spark_split(1, Some(&root.join("rtx-tp2")))
 }

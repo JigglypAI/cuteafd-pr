@@ -1,5 +1,6 @@
-//! Local RTX FITQ target alternatives for the GLM Flash physical solver.
+//! Native FITQ target alternatives for the GLM Flash physical solver.
 use super::*;
+mod spark;
 use crate::plan::families::glm5_flash::fitq2::{DenseRank, EMBEDDING, routed_layers};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::{
@@ -11,6 +12,7 @@ use cuteafd_loader_placement::{
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
+pub use spark::admit_pinned;
 use std::rc::Rc;
 
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
@@ -22,6 +24,7 @@ pub struct Rtx<'a> {
 }
 
 struct Routed {
+    spark: Vec<spark::Rank>,
     layouts: Vec<WeightArenaLayout>,
     requests: [u64; 2],
     staging: u64,
@@ -31,22 +34,15 @@ impl Routed {
     fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>) -> Result<Self> {
         let ranks = input.gpus.len();
         ensure!(
-            input.spark_ranks == 0
-                && rtx.devices.len() == ranks
+            rtx.devices.len() == ranks
                 && rtx.devices.iter().all(|&id| id >= 0)
                 && (ranks == 1 || rtx.devices[0] != rtx.devices[1]),
             "GLM Flash FITQ needs a distinct local RTX device for each rank"
         );
         ensure!(
-            rtx.requests.iter().all(|&bytes| bytes > 0),
-            "missing FITQ workspace request"
-        );
-        ensure!(
             input.expert_workspace == 0 && input.tp2_workspace == [0; 2],
             "legacy expert workspace conflicts with FITQ package requests"
         );
-        // Independent manifest inventory used by the executable planner for EP1.
-        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.routed())?;
         let mut layouts = Vec::new();
         let mut staging = 0;
         input.experts = input
@@ -59,13 +55,33 @@ impl Routed {
                 half: [Bytes2::default(); 2],
                 tp2: ranks == 2,
                 whole_supported: ranks == 1,
-                spark_ok: false,
+                spark_ok: input.spark_ranks > 0,
             })
             .collect();
+        let count = match (input.spark_ranks, input.onboard) {
+            (0, Onboard::Auto) => input.experts.len(),
+            (0, Onboard::Layers(n)) if n == input.experts.len() => n,
+            (_, Onboard::Layers(n)) if input.spark_ranks > 0 && n < input.experts.len() => n,
+            _ => anyhow::bail!("invalid FITQ expert split"),
+        };
+        if count == 0 {
+            ensure!(
+                rtx.requests == [0; 2],
+                "unexpected RTX workspace without local layers"
+            );
+            return Ok(Self {
+                spark: vec![],
+                layouts,
+                requests: [0; 2],
+                staging,
+            });
+        }
         ensure!(
-            input.onboard == Onboard::Auto || input.onboard == Onboard::Layers(input.experts.len()),
-            "local FITQ admission requires every routed layer on RTX"
+            rtx.requests.iter().all(|&bytes| bytes > 0),
+            "missing FITQ workspace request"
         );
+        // Independent manifest inventory used by the executable planner for EP1.
+        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.routed())?;
         for (rank, &device) in rtx.devices.iter().enumerate() {
             let routed = plan_routed_staging(
                 view,
@@ -77,7 +93,8 @@ impl Routed {
             )?;
             let layers = routed_layers(input.cfg, &routed, &inventory)?
                 .context("missing GLM Flash FITQ Q2/Q3 layers")?;
-            let layout = rank_arena_layout(device, "fitq2", &layers)?;
+            let layers = &layers[..count];
+            let layout = rank_arena_layout(device, "fitq2", layers)?;
             let mut end = 0;
             for (layer, cost) in layers.iter().zip(&mut input.experts) {
                 verify_fitq2_ep_expert_block(layer, 0, 1, input.cfg.experts)?;
@@ -112,6 +129,7 @@ impl Routed {
             layouts.push(layout);
         }
         Ok(Self {
+            spark: vec![],
             layouts,
             requests: rtx.requests.map(|bytes| bytes as u64),
             staging,
@@ -165,6 +183,14 @@ impl<'a> Profile<'a> {
         rank: usize,
         activation: &p::Activation,
     ) -> Result<u64, p::Refusal> {
+        if rank == 0 {
+            for worker in &self.routed.spark {
+                worker.add(contract, activation);
+            }
+        }
+        if self.routed.layouts.is_empty() {
+            return Ok(0);
+        }
         let layout = &self.routed.layouts[rank];
         add_arena(
             contract,
@@ -273,10 +299,21 @@ impl<'a> Profile<'a> {
 /// expert budget includes execution workspace, excluding the driver tail.
 pub fn admit_rtx<'a>(
     view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    process: ProcessOwners,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
+    admit_target(view, input, sms, rtx, process, vec![])
+}
+
+fn admit_target<'a>(
+    view: &'a CheckpointView,
     mut input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
+    spark: Vec<spark::Rank>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let ranks = input.gpus.len();
     let mut cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -315,7 +352,14 @@ pub fn admit_rtx<'a>(
         policy: rtx.policy,
         requests: rtx.requests,
     };
-    let routed = Rc::new(Routed::new(view, &mut input, rtx)?);
+    // Preserve typed geometry errors before checking the worker inventory.
+    ensure!(
+        spark.len() == input.spark_ranks && process.spark_candidates.is_empty(),
+        "conflicting Spark inventory"
+    );
+    let mut routed = Routed::new(view, &mut input, rtx)?;
+    routed.spark = spark;
+    let routed = Rc::new(routed);
     let primary = Profile::new(view, &input, routed.clone())?;
     input.resident = primary.resident();
     process.target_arenas = primary.layouts();
@@ -331,7 +375,7 @@ pub fn admit_rtx<'a>(
         profiles.push(profile);
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
-    admitted.fitq2_workspace = Some(workspace);
+    admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));
     let profile = profiles

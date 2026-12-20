@@ -829,9 +829,8 @@ impl SparkAdmission {
         self.start_with(peers, None)
     }
 
-    /// Test-only: the exact layer list and per-rank assignments the workers
-    /// are told, for plan dumps that rebuild the group's plans offline.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The exact layer list and per-rank assignments sent to workers.
+    /// Coordinator placement uses these same resident and endpoint owners.
     pub fn admitted(&self) -> (Vec<usize>, &[cuteafd_loader_placement::placement::SparkAssignment]) {
         (self.selection.layers(), &self.assignments)
     }
@@ -1534,6 +1533,88 @@ pub fn load_while_admitting<T>(pending: Option<PendingSparkAdmission>,
         "coordinator target weights loaded; awaiting Spark admission");
     if let Some(pending) = pending { pending.wait()?; }
     Ok(loaded)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fitq2_fixture {
+    use super::*;
+    use std::path::Path;
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_spark_fitq2_package(
+        root: &Path,
+        geometry: ExpertGeometry,
+        routed_tp: usize,
+        ep_groups: usize,
+        bits: [usize; 2],
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        capacities: &[u32],
+        output_dtype: &str,
+        layout_override: Option<Option<&str>>,
+        srow_override: Option<Option<u64>>,
+    ) -> Result<()> {
+        let hidden = geometry.hidden as usize;
+        let width = geometry.intermediate as usize / routed_tp;
+        let experts = geometry.experts as usize / ep_groups;
+        let activation = match geometry.activation() {
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+            _ => "silu",
+        };
+        let layout_val = layout_override.unwrap_or(Some(
+            crate::shared::experts::exl3::fitq2::routed_layout_name(tile_order),
+        ));
+        let srow_val = srow_override.unwrap_or(Some(4));
+        for &cap in capacities {
+            let dir = root.join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir)?;
+            let routed = cap as usize * geometry.topk as usize;
+            let mut doc = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "sparkinfer_revision": "test-rev",
+                "compute": [12, 1],
+                "sms": 48,
+                "capacity": cap,
+                "decode_capacity": cap <= crate::shared::experts::exl3::execution::Exl3Prefill::DECODE_ROWS,
+                "hidden": hidden,
+                "intermediate": width,
+                "experts": experts,
+                "top_k": geometry.topk,
+                "output_dtype": output_dtype,
+                "activation": activation,
+                "codebook": "fitq",
+                "bits": bits,
+                "swiglu_limit": geometry.swiglu_limit(),
+                "direct": false,
+                "route_block": 8,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+                "objects": [
+                    { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
+                    { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
+                ],
+                "buffers": {
+                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
+                    "output": {
+                        "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
+                        "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
+                        "allocation": "output",
+                        "zero_on_create": false
+                    },
+                    "workspace": { "bytes": 1024, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true }
+                }
+            });
+            if let Some(tag) = layout_val {
+                doc["fitq2_routed_layout"] = serde_json::json!(tag);
+            }
+            if let Some(srow) = srow_val {
+                doc["fitq_srow_bytes"] = serde_json::json!(srow);
+            }
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        }
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]
@@ -3284,80 +3365,7 @@ mod tests {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_spark_fitq2_package(
-        root: &Path,
-        geometry: ExpertGeometry,
-        routed_tp: usize,
-        ep_groups: usize,
-        bits: [usize; 2],
-        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
-        capacities: &[u32],
-        output_dtype: &str,
-        layout_override: Option<Option<&str>>,
-        srow_override: Option<Option<u64>>,
-    ) -> Result<()> {
-        let hidden = geometry.hidden as usize;
-        let width = geometry.intermediate as usize / routed_tp;
-        let experts = geometry.experts as usize / ep_groups;
-        let activation = match geometry.activation() {
-            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-            _ => "silu",
-        };
-        let layout_val = layout_override.unwrap_or(Some(
-            crate::shared::experts::exl3::fitq2::routed_layout_name(tile_order),
-        ));
-        let srow_val = srow_override.unwrap_or(Some(4));
-        for &cap in capacities {
-            let dir = root.join(format!("m{cap}"));
-            std::fs::create_dir_all(&dir)?;
-            let routed = cap as usize * geometry.topk as usize;
-            let mut doc = serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1",
-                "sparkinfer_revision": "test-rev",
-                "compute": [12, 1],
-                "sms": 48,
-                "capacity": cap,
-                "decode_capacity": cap <= crate::shared::experts::exl3::execution::Exl3Prefill::DECODE_ROWS,
-                "hidden": hidden,
-                "intermediate": width,
-                "experts": experts,
-                "top_k": geometry.topk,
-                "output_dtype": output_dtype,
-                "activation": activation,
-                "codebook": "fitq",
-                "bits": bits,
-                "swiglu_limit": geometry.swiglu_limit(),
-                "direct": false,
-                "route_block": 8,
-                "tile": [64, 256, 64, 256],
-                "blocks_per_sm": 1,
-                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
-                "objects": [
-                    { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
-                    { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
-                ],
-                "buffers": {
-                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
-                    "output": {
-                        "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
-                        "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
-                        "allocation": "output",
-                        "zero_on_create": false
-                    },
-                    "workspace": { "bytes": 1024, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true }
-                }
-            });
-            if let Some(tag) = layout_val {
-                doc["fitq2_routed_layout"] = serde_json::json!(tag);
-            }
-            if let Some(srow) = srow_val {
-                doc["fitq_srow_bytes"] = serde_json::json!(srow);
-            }
-            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
-        }
-        Ok(())
-    }
+    use super::fitq2_fixture::write_spark_fitq2_package;
 
     /// Hand-computed 256B-aligned rank-wide arena bytes for `num_layers` identical even/odd
     /// two-tier FITQ 2.0 layers (completely independent of `rank_arena_layout` / `Fitq2RankPlan`).
