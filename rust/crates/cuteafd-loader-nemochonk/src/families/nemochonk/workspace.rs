@@ -1098,7 +1098,7 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     let root = manifest
         .and_then(|p| p.parent())
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share"));
-    let pkg_dir = root.join("exl3").join(&pkg_name);
+    let pkg_dir = super::fitq2::resolve_exl3_package_dir(root, &pkg_name);
     let any_installed = recipe
         .required_layouts
         .iter()
@@ -1131,21 +1131,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             "NemoChonk partial SM121 FITQ 2.0 package: missing {}",
             layout_dir.display()
         );
-        let mut manifests = Vec::with_capacity(caps.len());
-        for &cap in &caps {
-            let cap_dir = layout_dir.join(policy.routed_export(cap));
-            let path = cap_dir.join("v41_exl3.json");
-            let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
-                .with_context(|| format!("reading NemoChonk SM121 FITQ 2.0 manifest {}", path.display()))?;
-            codebook.check_aot_manifest(&doc)?;
-            cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;
-            let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
-            ensure!(
-                is_a8 == policy.routed_a8(cap),
-                "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
-                path.display()
-            );
-            manifests.push(doc);
+        if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+            super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
         }
         let width = u32::try_from(
             *recipe
@@ -1154,6 +1141,49 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
                 .with_context(|| format!("NemoChonk Spark FITQ 2.0 recipe lacks width for rank {rank}"))?,
         )
         .context("NemoChonk Spark FITQ 2.0 width overflows u32")?;
+        let mut rank_tile_order = None;
+        let mut manifests = Vec::with_capacity(caps.len());
+        for &cap in &caps {
+            let cap_dir = layout_dir.join(policy.routed_export(cap));
+            let path = cap_dir.join("v41_exl3.json");
+            let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
+                .with_context(|| format!("reading NemoChonk SM121 FITQ 2.0 manifest {}", path.display()))?;
+            if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+                super::fitq2::verify_fitq2_routed_manifest(
+                    &doc,
+                    cfg,
+                    tiers,
+                    Some(width as usize),
+                    Some([12, 1]),
+                    a8_block,
+                    requested,
+                )
+                .with_context(|| format!("verifying {}", path.display()))?;
+                let order = super::fitq2::parse_fitq2_routed_layout(&doc)
+                    .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                if let Some(prev) = rank_tile_order {
+                    ensure!(
+                        prev == order,
+                        "{}: Spark Option-C layout {:?} disagrees with {:?}",
+                        path.display(),
+                        order,
+                        prev
+                    );
+                } else {
+                    rank_tile_order = Some(order);
+                }
+            } else {
+                codebook.check_aot_manifest(&doc)?;
+                cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;
+            }
+            let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
+            ensure!(
+                is_a8 == policy.routed_a8(cap),
+                "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
+                path.display()
+            );
+            manifests.push(doc);
+        }
         workspaces.push(spark_exl3_workspace_from_manifests(
             cfg,
             &manifests,

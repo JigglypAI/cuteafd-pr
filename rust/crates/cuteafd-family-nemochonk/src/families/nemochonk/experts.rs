@@ -20,10 +20,10 @@ use crate::shared::{
         },
         fp8::{self, Fp8Experts, Fp8Modules, Fp8Weights},
         rtx::{
-            exl3::{Exl3Tp2, Exl3Tp2Weights},
+            exl3::{fitq2::fitq2_rtx_workspace_bytes, Exl3Tp2, Exl3Tp2Weights},
             fp8moe::Fp8MoeTp2,
             whole::Whole,
-            ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy,
+            ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy, RtxShard,
         },
     },
     fitq2_staging::{
@@ -55,8 +55,12 @@ use cuteafd_loader_nemochonk::{
     plan::families::nemochonk as plan,
 };
 use cuteafd_loader_placement::{
-    formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors},
-    OfficialV41Catalog,
+    formats::{
+        fitq2::ExpertTileOrder,
+        fp8_experts::{ExpertFormat, Fp8ExpertTensors},
+    },
+    plan::{checkpoint::CheckpointView, fitq_prefill},
+    OfficialV41Catalog, V41Exl3Layer,
 };
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{
@@ -795,7 +799,7 @@ impl<'a> SparkExperts<'a> {
 }
 
 /// Onboarded RTX trunk routed-expert owner: whole MXFP4 layers on 1 GPU, balanced TP2 MXFP4
-/// halves on 2 GPUs, or ungated EXL3/FITQ `Exl3Tp2` on 1 GPU.
+/// halves on 2 GPUs, or ungated EXL3/FITQ `Exl3Tp2` on 1 or 2 GPUs.
 pub enum TrunkExperts<'a> {
     Whole(Whole<'a>),
     Tp2(Box<[Fp8MoeTp2<'a>; 2]>),
@@ -804,6 +808,7 @@ pub enum TrunkExperts<'a> {
         narrow: F32Bf16Narrow<'a>,
         latent_dim: usize,
     },
+    Exl3Tp2(Box<[Exl3Tp2<'a>; 2]>),
 }
 
 impl<'a> TrunkExperts<'a> {
@@ -812,6 +817,7 @@ impl<'a> TrunkExperts<'a> {
             Self::Whole(w) => w.layers(),
             Self::Tp2(pair) => pair[0].layers(),
             Self::Exl3 { exec, .. } => exec.layers(),
+            Self::Exl3Tp2(pair) => pair[0].layers(),
         }
     }
 
@@ -820,6 +826,7 @@ impl<'a> TrunkExperts<'a> {
             Self::Whole(w) => w.workspace_bytes(),
             Self::Tp2(pair) => pair[0].workspace_bytes(),
             Self::Exl3 { exec, .. } => exec.workspace_bytes(),
+            Self::Exl3Tp2(pair) => pair[0].workspace_bytes(),
         }
     }
 
@@ -857,7 +864,7 @@ impl<'a> TrunkExperts<'a> {
                     )
                 }
             }
-            Self::Tp2(_) => {
+            Self::Tp2(_) | Self::Exl3Tp2(_) => {
                 bail!("NemoChonk TP2 trunk routed sublayer {sublayer} requires run_trunk_tp2_rank")
             }
             Self::Exl3 {
@@ -923,6 +930,21 @@ impl<'a> MtpExpertsBackend<'a> {
         Ok(u64::try_from(bytes)?)
     }
 
+    pub fn plan_fitq2_workspace_bytes(
+        package: &Path,
+        geometry: ExpertGeometry,
+        max_rows: usize,
+        policy: fitq_prefill::Policy,
+        tile_order: ExpertTileOrder,
+    ) -> Result<u64> {
+        ensure!(
+            policy == fitq_prefill::Policy::Exact,
+            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
+        );
+        let bytes = fitq2_rtx_workspace_bytes(geometry, package, 1, max_rows, policy, tile_order)?;
+        Ok(u64::try_from(bytes)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_exl3(
         device: Device<'a>,
@@ -947,6 +969,67 @@ impl<'a> MtpExpertsBackend<'a> {
             narrow,
             layer,
             latent_dim,
+        })
+    }
+
+    /// Load native FITQ 2.0 MTP layer 0 (`mtp_layers.0`, `V41Exl3Layer::Dspark(0)`) straight
+    /// into one admitted `DeviceWeightArena` through shared `Exl3Tp2Weights::load_fitq2`
+    /// (zero legacy `Exl3Catalog`, zero repacking, fail-closed `fitq_srow_bytes == 4` and
+    /// Option-C `fitq2_routed_layout`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fitq2(
+        device: Device<'a>,
+        cfg: &NemoChonkConfig,
+        catalog: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+        view: &CheckpointView,
+        geometry: ExpertGeometry,
+        package: &Path,
+        max_rows: usize,
+        budget: usize,
+        policy: fitq_prefill::Policy,
+        tile_order: ExpertTileOrder,
+        preloaded: Option<Vec<Exl3Modules<'a>>>,
+    ) -> Result<Self> {
+        ensure!(
+            catalog.has_mtp && catalog.mtp_routed_is_fitq2,
+            "NemoChonk MTP FITQ 2.0 routed loader requires native FITQ 2.0 MTP routed experts"
+        );
+        ensure!(
+            policy == fitq_prefill::Policy::Exact,
+            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
+        );
+        let mtp_plan = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_mtp_routed_staging(
+            catalog, view, tile_order,
+        )?
+        .context("NemoChonk native FITQ 2.0 MTP routed staging plan missing")?;
+        let weights = Exl3Tp2Weights::load_fitq2(
+            device,
+            geometry,
+            view,
+            package,
+            RtxShard::Whole,
+            vec![(V41Exl3Layer::Dspark(0), mtp_plan)],
+            max_rows,
+            budget,
+            policy,
+        )?;
+        let exec = weights.execution_with_modules(preloaded)?;
+        ensure!(
+            !exec.uses_fp8_input(),
+            "NemoChonk coordinator RTX FITQ 2.0 MTP package must accept BF16 latent activations"
+        );
+        let layer = cfg.n_layers;
+        ensure!(
+            exec.layers().contains(&layer),
+            "NemoChonk MTP FITQ 2.0 weights layers {:?} lack expected layer {layer}",
+            exec.layers()
+        );
+        let narrow = device.library.f32_bf16_narrow()?;
+        Ok(Self::Exl3 {
+            exec,
+            narrow,
+            layer,
+            latent_dim: cfg.moe.expert_latent_dim,
         })
     }
 
@@ -1168,6 +1251,140 @@ impl<'a> RoutedExperts<'a> {
         }
     }
 
+    /// Static package metadata query returning exact `scratch_bytes + output_bytes`
+    /// for onboarded native FITQ 2.0 trunk routed layers on 1 or 2 RTX GPUs
+    /// (`fitq2_rtx_workspace_bytes`: enforces SM120, FP32 output, `fitq_srow_bytes == 4`,
+    /// Option-C `fitq2_routed_layout`, `clamped_relu2`, and `Exl3ReductionPlan`).
+    pub fn plan_trunk_fitq2_workspace_bytes(
+        package: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        max_rows: usize,
+        policy: fitq_prefill::Policy,
+        tile_order: ExpertTileOrder,
+    ) -> Result<u64> {
+        ensure!(
+            matches!(tp, 1 | 2),
+            "NemoChonk native FITQ 2.0 RTX trunk onboarding supports 1 or 2 GPUs, not {tp}"
+        );
+        ensure!(
+            policy == fitq_prefill::Policy::Exact,
+            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
+        );
+        let bytes = fitq2_rtx_workspace_bytes(geometry, package, tp, max_rows, policy, tile_order)?;
+        Ok(u64::try_from(bytes)?)
+    }
+
+    /// Load onboarded native FITQ 2.0 trunk routed experts onto 1 (`RtxShard::Whole`) or
+    /// 2 (`RtxShard::Tp2`) RTX coordinator GPUs straight from `#1061` [`RoutedLayerStaging`]
+    /// plans into ONE rank-wide `DeviceWeightArena` per GPU via shared
+    /// [`Exl3Tp2Weights::load_fitq2`] (zero legacy `Exl3Catalog`, zero per-layer allocations,
+    /// fail-closed `fitq_srow_bytes == 4` and Option-C `fitq2_routed_layout`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_trunk_fitq2(
+        devices: &[Device<'a>],
+        cfg: &NemoChonkConfig,
+        catalog: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+        view: &CheckpointView,
+        geometry: ExpertGeometry,
+        package: &Path,
+        sublayers: Vec<usize>,
+        max_rows: usize,
+        budgets: &[usize],
+        policy: fitq_prefill::Policy,
+        tile_order: ExpertTileOrder,
+        mut preloaded: Vec<Option<Vec<Exl3Modules<'a>>>>,
+    ) -> Result<TrunkExperts<'a>> {
+        let world = devices.len();
+        ensure!(
+            matches!(world, 1 | 2),
+            "NemoChonk native FITQ 2.0 RTX trunk onboarding supports 1 or 2 GPUs, not {world}"
+        );
+        ensure!(
+            world == budgets.len() && world == preloaded.len(),
+            "NemoChonk FITQ 2.0 trunk expert load device/budget/module count mismatch"
+        );
+        ensure!(
+            !sublayers.is_empty(),
+            "NemoChonk FITQ 2.0 trunk expert load requires at least one sublayer"
+        );
+        ensure!(
+            policy == fitq_prefill::Policy::Exact,
+            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
+        );
+
+        let mut loaded = Vec::with_capacity(world);
+        for rank in 0..world {
+            let mut all_plans =
+                cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_trunk_routed_staging(
+                    cfg, catalog, view, world, rank, false, tile_order,
+                )?;
+            let mut selected = Vec::with_capacity(sublayers.len());
+            for &sublayer in &sublayers {
+                let plan = all_plans.remove(&sublayer).with_context(|| {
+                    format!(
+                        "NemoChonk FITQ 2.0 rank {rank}/{world} missing trunk routed sublayer {sublayer}"
+                    )
+                })?;
+                selected.push((V41Exl3Layer::Backbone(sublayer), plan));
+            }
+            let shard = if world == 1 {
+                RtxShard::Whole
+            } else {
+                RtxShard::Tp2 {
+                    rank: u8::try_from(rank)?,
+                }
+            };
+            let weights = Exl3Tp2Weights::load_fitq2(
+                devices[rank],
+                geometry,
+                view,
+                package,
+                shard,
+                selected,
+                max_rows,
+                budgets[rank],
+                policy,
+            )?;
+            let exec = weights.execution_with_modules(preloaded[rank].take())?;
+            ensure!(
+                !exec.uses_fp8_input(),
+                "NemoChonk coordinator RTX FITQ 2.0 rank {rank}/{world} package must accept BF16 latent activations"
+            );
+            loaded.push(exec);
+        }
+
+        match world {
+            1 => {
+                let exec = loaded.pop().expect("world == 1");
+                let narrow = devices[0].library.f32_bf16_narrow()?;
+                Ok(TrunkExperts::Exl3 {
+                    exec,
+                    narrow,
+                    latent_dim: cfg.moe.expert_latent_dim,
+                })
+            }
+            2 => {
+                let exec1 = loaded.pop().expect("rank 1");
+                let exec0 = loaded.pop().expect("rank 0");
+                ensure!(
+                    exec0.layers() == exec1.layers(),
+                    "NemoChonk TP2 RTX FITQ 2.0 ranks disagree on layers ({:?} vs {:?})",
+                    exec0.layers(),
+                    exec1.layers()
+                );
+                ensure!(
+                    exec0.workspace_bytes() == exec1.workspace_bytes(),
+                    "NemoChonk TP2 RTX FITQ 2.0 ranks disagree on workspace bytes ({} vs {})",
+                    exec0.workspace_bytes(),
+                    exec1.workspace_bytes()
+                );
+                Ok(TrunkExperts::Exl3Tp2(Box::new([exec0, exec1])))
+            }
+            _ => unreachable!("checked world in 1|2"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_trunk_exl3(
         device: Device<'a>,
@@ -1251,23 +1468,45 @@ impl<'a> RoutedExperts<'a> {
         unsafe { mtp.prime(latent, ids, weights, latent_out, stream) }
     }
 
-    /// Return the fixed persistent BF16 partial output buffer `[rows, latent_dim]` for TP2 `rank`.
+    /// Whether onboarded TP2 trunk routed experts emit FP32 latent partials (`TrunkExperts::Exl3Tp2`)
+    /// rather than BF16 latent partials (`TrunkExperts::Tp2`).
+    pub fn trunk_tp2_is_f32(&self) -> bool {
+        matches!(self.trunk, Some(TrunkExperts::Exl3Tp2(_)))
+    }
+
+    /// Return the fixed persistent partial output buffer (`BF16` for `Fp8MoeTp2`, `FP32` for
+    /// `Exl3Tp2`) `[rows, latent_dim]` for TP2 `rank`.
     pub fn trunk_tp2_output(&self, rank: usize, rows: usize, latent_dim: usize) -> Result<Buffer> {
         ensure!(rank < 2, "NemoChonk TP2 trunk expert rank {rank} out of bounds");
-        let Some(TrunkExperts::Tp2(pair)) = self.trunk.as_ref() else {
-            bail!("NemoChonk TP2 trunk routed experts not onboarded as Fp8MoeTp2");
-        };
-        let bytes = rows
-            .checked_mul(latent_dim)
-            .and_then(|n| n.checked_mul(2))
-            .context("NemoChonk TP2 latent partial extent overflow")?;
-        let owner = &pair[rank];
-        Ok(Buffer {
-            ptr: owner.output(),
-            bytes,
-            device_id: owner.device(),
-            flags: 0,
-        })
+        match self.trunk.as_ref() {
+            Some(TrunkExperts::Tp2(pair)) => {
+                let bytes = rows
+                    .checked_mul(latent_dim)
+                    .and_then(|n| n.checked_mul(2))
+                    .context("NemoChonk TP2 latent partial extent overflow")?;
+                let owner = &pair[rank];
+                Ok(Buffer {
+                    ptr: owner.output(),
+                    bytes,
+                    device_id: owner.device(),
+                    flags: 0,
+                })
+            }
+            Some(TrunkExperts::Exl3Tp2(pair)) => {
+                let bytes = rows
+                    .checked_mul(latent_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .context("NemoChonk TP2 FITQ 2.0 FP32 latent partial extent overflow")?;
+                let owner = &pair[rank];
+                Ok(Buffer {
+                    ptr: owner.output(),
+                    bytes,
+                    device_id: owner.device(),
+                    flags: 0,
+                })
+            }
+            _ => bail!("NemoChonk TP2 trunk routed experts not onboarded as Fp8MoeTp2 or Exl3Tp2"),
+        }
     }
 
     /// Prime TP2 `Fp8MoeTp2` modules on both ranks BEFORE any peer wait exists so CUDA lazy
@@ -1499,8 +1738,9 @@ impl<'a> RoutedExperts<'a> {
         unsafe { trunk.enqueue_routed(sublayer, rows, latent_in, ids, weights, latent_out, stream) }
     }
 
-    /// Execute one rank's balanced TP2 half of onboarded trunk routed MXFP4 experts for
-    /// consolidated `sublayer`, returning its BF16 partial `[rows, latent]` buffer on `rank`.
+    /// Execute one rank's balanced TP2 half of onboarded trunk routed experts (`Fp8MoeTp2`
+    /// emitting BF16 partials or `Exl3Tp2` emitting FP32 partials) for consolidated `sublayer`,
+    /// returning its partial `[rows, latent]` buffer on `rank`.
     ///
     /// # Safety
     /// All operand buffers are live on `rank`'s device and ordered on `stream`.
@@ -1518,35 +1758,67 @@ impl<'a> RoutedExperts<'a> {
         abort: &mut dyn FnMut(),
     ) -> Result<Buffer> {
         ensure!(rank < 2, "NemoChonk TP2 trunk expert rank {rank} out of bounds");
-        let Some(TrunkExperts::Tp2(pair)) = self.trunk.as_mut() else {
-            bail!("NemoChonk TP2 trunk routed sublayer {sublayer} not onboarded as Fp8MoeTp2");
-        };
-        let bytes = rows
-            .checked_mul(latent_dim)
-            .and_then(|n| n.checked_mul(2))
-            .context("NemoChonk TP2 latent partial extent overflow")?;
-        let owner = &mut pair[rank];
-        // SAFETY: `rank < 2` and `bytes` overflow were checked above; caller guarantees all
-        // operand buffers are live on `rank`'s device and ordered on `stream`.
-        unsafe {
-            owner.enqueue(
-                sublayer,
-                rows,
-                ExpertInput::Bf16(latent_in.ptr),
-                Routes {
-                    ids: ids.ptr,
-                    weights: weights.ptr,
-                },
-                stream,
-                abort,
-            )?;
+        match self.trunk.as_mut() {
+            Some(TrunkExperts::Tp2(pair)) => {
+                let bytes = rows
+                    .checked_mul(latent_dim)
+                    .and_then(|n| n.checked_mul(2))
+                    .context("NemoChonk TP2 latent partial extent overflow")?;
+                let owner = &mut pair[rank];
+                // SAFETY: `rank < 2` and `bytes` overflow were checked above; caller guarantees all
+                // operand buffers are live on `rank`'s device and ordered on `stream`.
+                unsafe {
+                    owner.enqueue(
+                        sublayer,
+                        rows,
+                        ExpertInput::Bf16(latent_in.ptr),
+                        Routes {
+                            ids: ids.ptr,
+                            weights: weights.ptr,
+                        },
+                        stream,
+                        abort,
+                    )?;
+                }
+                Ok(Buffer {
+                    ptr: owner.output(),
+                    bytes,
+                    device_id: owner.device(),
+                    flags: 0,
+                })
+            }
+            Some(TrunkExperts::Exl3Tp2(pair)) => {
+                let bytes = rows
+                    .checked_mul(latent_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .context("NemoChonk TP2 FITQ 2.0 FP32 latent partial extent overflow")?;
+                let owner = &mut pair[rank];
+                // SAFETY: `rank < 2` and `bytes` overflow were checked above; caller guarantees all
+                // operand buffers are live on `rank`'s device and ordered on `stream`.
+                unsafe {
+                    owner.enqueue(
+                        sublayer,
+                        rows,
+                        ExpertInput::Bf16(latent_in.ptr),
+                        Routes {
+                            ids: ids.ptr,
+                            weights: weights.ptr,
+                        },
+                        stream,
+                        abort,
+                    )?;
+                }
+                Ok(Buffer {
+                    ptr: owner.output(),
+                    bytes,
+                    device_id: owner.device(),
+                    flags: 0,
+                })
+            }
+            _ => bail!(
+                "NemoChonk TP2 trunk routed sublayer {sublayer} not onboarded as Fp8MoeTp2 or Exl3Tp2"
+            ),
         }
-        Ok(Buffer {
-            ptr: owner.output(),
-            bytes,
-            device_id: owner.device(),
-            flags: 0,
-        })
     }
 
     /// Execute onboarded MTP routed MXFP4 experts (`mtp_layers.0`).
@@ -1804,6 +2076,7 @@ mod tests {
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "codebook": "fitq",
                 "fitq_srow_bytes": 4,
+                "fitq2_routed_layout": "option_c_input_major",
                 "activation": "clamped_relu2",
                 "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
                 "hidden": cfg.moe.expert_latent_dim,
@@ -1812,6 +2085,45 @@ mod tests {
                 "bits": tiers,
                 "input_format": "bf16",
             });
+
+            // Both Option-C layout spellings are accepted; missing or non-Option-C fails closed.
+            let mut n64 = valid.clone();
+            n64["fitq2_routed_layout"] = json!("option_c_n64_major");
+            assert_eq!(
+                validate_fitq2_routed_manifest(
+                    &n64,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .unwrap(),
+                fitq_prefill::Policy::Exact
+            );
+            let mut missing_layout = valid.clone();
+            missing_layout.as_object_mut().unwrap().remove("fitq2_routed_layout");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &missing_layout,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+            let mut bad_layout = valid.clone();
+            bad_layout["fitq2_routed_layout"] = json!("option_a");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &bad_layout,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
 
             // Auto & Exact accept across all three a8_block_size states and resolve to Policy::Exact (A16).
             for a8 in [
@@ -1929,6 +2241,62 @@ mod tests {
                     fitq_prefill::Request::Auto,
                 )
                 .is_err()
+            );
+
+            // #1042 / #3792 IMPORTANT 5: `row_addresses: true` (segments) claiming Option-C,
+            // non-BF16 `input_format`, and wrong SM120/SM121 compute/output_dtype fail closed.
+            let mut seg_manifest = valid.clone();
+            seg_manifest["row_addresses"] = json!(true);
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &seg_manifest,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err(),
+                "row_addresses=true claiming option_c_input_major must fail closed"
+            );
+            let mut wire_manifest = valid.clone();
+            wire_manifest["input_format"] = json!("e4m3_k32");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &wire_manifest,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err(),
+                "e4m3_k32 wire input_format must fail closed"
+            );
+            let mut bad_compute = valid.clone();
+            bad_compute["compute"] = json!([9, 0]);
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &bad_compute,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err(),
+                "non-SM120/SM121 compute must fail closed"
+            );
+            let mut mismatched_rtx_out = valid.clone();
+            mismatched_rtx_out["compute"] = json!([12, 0]);
+            mismatched_rtx_out["output_dtype"] = json!("bf16");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &mismatched_rtx_out,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err(),
+                "SM120 compute with bf16 output_dtype must fail closed"
             );
         }
     }
@@ -2143,6 +2511,631 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_routed_residency_manifest_validation_and_single_rank_arena_mount_for_trunk_and_mtp()
+    -> Result<()> {
+        use crate::shared::experts::exl3::{
+            execution::Exl3Execution,
+            fitq2::{mount_fitq2_layers, rank_arena_layout, residency_for_fitq2_layer, spark_slice_for_fitq2},
+        };
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{
+                fitq2::{
+                    fitq2_layout_directory, plan_mtp_routed_staging, plan_trunk_routed_staging,
+                    Fitq2Catalog,
+                },
+                weights::{routed_layers_fitq2, Packed},
+            },
+            placement::families::nemochonk as recipe,
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, tiny_params_json,
+                write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+
+        // 1. Real Nano and Flash geometries: verify `residency_for_fitq2_layer`,
+        //    `Exl3Execution::validate_fitq2_manifest`, `Exl3Execution::validate_planned_residencies`,
+        //    `plan_trunk_fitq2_workspace_bytes` (TP1 & TP2), and `MtpExpertsBackend::plan_fitq2_workspace_bytes`
+        //    across BOTH Option-C layouts (`InputMajor` & `N64Major`), plus fail-closed checks.
+        for (label, params) in [("Nano", nano_params_json()), ("Flash", flash_params_json())] {
+            let ckpt = tempfile::tempdir()?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                ckpt.path(),
+                &params,
+                &Fitq2FixtureOpts::default(),
+                &sha,
+            );
+            let view = CheckpointView::select(ckpt.path(), CoreView::Original)?;
+            let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
+            let geom = recipe::geometry(&cfg);
+            let sublayers: Vec<usize> = cfg
+                .moe_blocks()
+                .iter()
+                .map(|&b| cfg.blocks[b].mixer_sublayer)
+                .collect();
+
+            for (layout_tag, tile_order) in [
+                ("option_c_input_major", ExpertTileOrder::InputMajor),
+                ("option_c_n64_major", ExpertTileOrder::N64Major),
+            ] {
+                let bank = tempfile::tempdir()?;
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bank.path(),
+                    &cfg,
+                    &cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![1, 2],
+                        spark_worlds: vec![2],
+                        include_mtp: true,
+                        routed_layout: Some(layout_tag),
+                        ..Default::default()
+                    },
+                );
+                let tiers = cat.routed_manifest.decoder_tiers();
+                let other_order = match tile_order {
+                    ExpertTileOrder::InputMajor => ExpertTileOrder::N64Major,
+                    ExpertTileOrder::N64Major => ExpertTileOrder::InputMajor,
+                };
+
+                for tp in [1usize, 2usize] {
+                    let pkg = fitq2_layout_directory(
+                        &manifest,
+                        None,
+                        &cfg,
+                        tiers,
+                        &format!("rtx-tp{tp}"),
+                    )?;
+                    let ws = RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                        &pkg,
+                        geom,
+                        tp,
+                        1024,
+                        fitq_prefill::Policy::Exact,
+                        tile_order,
+                    )?;
+                    assert!(ws > 0, "{label} TP{tp} {layout_tag}");
+
+                    // Wrong tile_order, wrong TP, or forced Int8 must fail closed.
+                    assert!(
+                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                            &pkg,
+                            geom,
+                            tp,
+                            1024,
+                            fitq_prefill::Policy::Exact,
+                            other_order,
+                        )
+                        .is_err(),
+                        "{label} TP{tp}: mismatched Option-C order must fail closed"
+                    );
+                    assert!(
+                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                            &pkg,
+                            geom,
+                            3 - tp,
+                            1024,
+                            fitq_prefill::Policy::Exact,
+                            tile_order,
+                        )
+                        .is_err(),
+                        "{label} TP{tp}: mismatched TP must fail closed"
+                    );
+                    assert!(
+                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                            &pkg,
+                            geom,
+                            tp,
+                            1024,
+                            fitq_prefill::Policy::Int8,
+                            tile_order,
+                        )
+                        .is_err(),
+                        "{label} TP{tp}: forced Int8 on ungated NemoChonk must fail closed"
+                    );
+
+                    // Validate ungated trunk residencies (`V41Exl3Layer::Backbone`) against `m80` export.
+                    let trunk_plans =
+                        plan_trunk_routed_staging(&cfg, &cat, &view, tp, 0, false, tile_order)?;
+                    assert!(
+                        trunk_plans.values().all(|p| !p.spark),
+                        "{label} TP{tp}: RTX trunk plans must propagate spark=false"
+                    );
+                    let sample_sub = sublayers[0];
+                    let sample_res = residency_for_fitq2_layer(
+                        V41Exl3Layer::Backbone(sample_sub),
+                        &trunk_plans[&sample_sub],
+                    )?;
+                    assert!(
+                        sample_res.projection_counts.iter().all(|c| c[0] == 0),
+                        "{label} TP{tp}: ungated trunk must have gate_count == 0"
+                    );
+                    assert!(
+                        sample_res.buffers.iter().all(|b| b.name != "gate_suh"),
+                        "{label} TP{tp}: ungated trunk must omit gate_suh"
+                    );
+                    let m80_meta: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(pkg.join("m80/v41_exl3.json"))?)?;
+                    Exl3Execution::validate_fitq2_manifest(
+                        &m80_meta, geom, 80, tp, 1, tile_order, [12, 0],
+                    )?;
+                    assert!(
+                        Exl3Execution::validate_fitq2_manifest(
+                            &m80_meta, geom, 80, tp, 1, tile_order, [12, 1],
+                        )
+                        .is_err(),
+                        "{label} TP{tp}: RTX SM120 manifest must fail SM121 compute check"
+                    );
+                    let mut seg_m80 = m80_meta.clone();
+                    seg_m80["row_addresses"] = serde_json::json!(true);
+                    assert!(
+                        Exl3Execution::validate_fitq2_manifest(
+                            &seg_m80, geom, 80, tp, 1, tile_order, [12, 0],
+                        )
+                        .is_err(),
+                        "{label} TP{tp}: row_addresses=true claiming Option-C must fail validate_fitq2_manifest"
+                    );
+                    Exl3Execution::validate_planned_residencies(
+                        &pkg.join("m80"),
+                        &[&sample_res],
+                        geom,
+                    )?;
+                    // Spark slice succeeds for Backbone(sub).
+                    let slice = spark_slice_for_fitq2(&sample_res)?;
+                    assert_eq!(slice.layer, sample_sub as u32);
+                    assert!(slice.projection_counts.iter().all(|c| c[0] == 0));
+
+                    // Single rank-wide arena byte parity against `routed_layers_fitq2`!
+                    let inv_routed = routed_layers_fitq2(&cfg, &cat, &view, tp, 2)?;
+                    let plan_refs: Vec<&_> = sublayers.iter().map(|s| &trunk_plans[s]).collect();
+                    let arena = rank_arena_layout(0, "fitq2", &plan_refs)?;
+                    let mut packed = Packed::default();
+                    for l in &inv_routed {
+                        packed.extend(if tp == 1 { l.whole } else { l.halves });
+                    }
+                    assert_eq!(
+                        packed.bytes(),
+                        arena.bytes() as u64,
+                        "{label} TP{tp}: routed_layers_fitq2 must match rank_arena_layout byte-for-byte"
+                    );
+                }
+
+                // Validate ungated MTP layer 0 (`V41Exl3Layer::Dspark(0)`) against `rtx-tp1`.
+                let mtp_pkg = fitq2_layout_directory(
+                    &manifest,
+                    None,
+                    &cfg,
+                    cat.routed_manifest.draft_decoder_tiers(),
+                    "rtx-tp1",
+                )?;
+                let mtp_ws = MtpExpertsBackend::plan_fitq2_workspace_bytes(
+                    &mtp_pkg,
+                    geom,
+                    64,
+                    fitq_prefill::Policy::Exact,
+                    tile_order,
+                )?;
+                assert!(mtp_ws > 0, "{label} MTP {layout_tag}");
+                let mtp_plan = plan_mtp_routed_staging(&cat, &view, tile_order)?
+                    .expect("FITQ 2.0 MTP staging plan");
+                assert!(!mtp_plan.spark, "{label}: MTP plan must propagate spark=false");
+                let mtp_res = residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &mtp_plan)?;
+                assert!(mtp_res.projection_counts.iter().all(|c| c[0] == 0));
+                assert!(mtp_res.buffers.iter().all(|b| b.name != "gate_suh"));
+                assert!(
+                    spark_slice_for_fitq2(&mtp_res).is_err(),
+                    "{label}: Dspark(0) MTP layer must not produce a Spark backbone slice"
+                );
+                Exl3Execution::validate_planned_residencies(&mtp_pkg.join("m80"), &[&mtp_res], geom)?;
+
+                // SM121 Spark package validates strictly with [12, 1], rejects [12, 0] and segments,
+                // and fails closed if passed to the RTX planner.
+                let spark_pkg = fitq2_layout_directory(&manifest, None, &cfg, tiers, "tp2-rank0")?;
+                let spark_m80: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(spark_pkg.join("m80/v41_exl3.json"))?)?;
+                Exl3Execution::validate_fitq2_manifest(
+                    &spark_m80, geom, 80, 2, 1, tile_order, [12, 1],
+                )?;
+                assert!(
+                    Exl3Execution::validate_fitq2_manifest(
+                        &spark_m80, geom, 80, 2, 1, tile_order, [12, 0],
+                    )
+                    .is_err(),
+                    "{label}: SM121 Spark manifest must fail SM120 compute check"
+                );
+                let mut spark_seg = spark_m80.clone();
+                spark_seg["row_addresses"] = serde_json::json!(true);
+                assert!(
+                    Exl3Execution::validate_fitq2_manifest(
+                        &spark_seg, geom, 80, 2, 1, tile_order, [12, 1],
+                    )
+                    .is_err(),
+                    "{label}: SM121 Spark row_addresses=true claiming Option-C must fail closed"
+                );
+                assert!(
+                    RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                        &spark_pkg,
+                        geom,
+                        2,
+                        1024,
+                        fitq_prefill::Policy::Exact,
+                        tile_order,
+                    )
+                    .is_err(),
+                    "{label}: SM121 BF16 Spark package must fail RTX planner"
+                );
+            }
+        }
+
+        // 2. Multi-layer single rank-wide `DeviceWeightArena` mount via `mount_fitq2_layers`
+        //    on `tiny_params_json()` (proving EXACTLY ONE CUDA allocation for ALL trunk layers
+        //    and ONE allocation for MTP `V41Exl3Layer::Dspark(0)`, with zero per-layer allocs).
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let mut multi_moe_params = tiny_params_json();
+        multi_moe_params["n_layers"] = serde_json::json!(8);
+        multi_moe_params["hybrid_layer_pattern"] = serde_json::json!("M-M*EMEM");
+        multi_moe_params["dsa"]["sharing"] = serde_json::json!("off,off,off,full,off,off,off,off");
+        let tiny_dir = tempfile::tempdir_in(fixture.directory())?;
+        let tiny_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            tiny_dir.path(),
+            &multi_moe_params,
+            &Fitq2FixtureOpts {
+                include_mtp: true,
+                mtp_routed_fitq2: true,
+                populate_payloads: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let tiny_view = CheckpointView::select(tiny_dir.path(), CoreView::Original)?;
+        let tiny_cat = Fitq2Catalog::open(&tiny_cfg, &tiny_view, 1)?;
+        let trunk_map = plan_trunk_routed_staging(
+            &tiny_cfg,
+            &tiny_cat,
+            &tiny_view,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(trunk_map.len() >= 2, "tiny fixture needs >=2 MoE layers to verify single rank arena");
+        assert!(trunk_map.values().all(|p| !p.spark));
+
+        // #3792 BLOCKER 1 & IMPORTANT 3: `mount_fitq2_layers` rejects spark=true plans AND
+        // swapped layer identity before performing any CUDA allocation.
+        let tiny_spark_map = plan_trunk_routed_staging(
+            &tiny_cfg,
+            &tiny_cat,
+            &tiny_view,
+            1,
+            0,
+            true,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(tiny_spark_map.values().all(|p| p.spark));
+        let (&first_sub, first_spark_plan) = tiny_spark_map.iter().next().unwrap();
+        let first_spark_res =
+            residency_for_fitq2_layer(V41Exl3Layer::Backbone(first_sub), first_spark_plan)?;
+        let guard_allocs = fixture.events()?.matches('D').count();
+        assert!(
+            mount_fitq2_layers(
+                device,
+                &tiny_view,
+                vec![(first_spark_plan.clone(), first_spark_res)],
+                4096,
+                256 << 20,
+            )
+            .is_err(),
+            "mount_fitq2_layers must reject spark=true staging plans"
+        );
+        let mut sub_iter = trunk_map.keys().copied();
+        let sub0 = sub_iter.next().unwrap();
+        let sub1 = sub_iter.next().unwrap();
+        assert!(
+            residency_for_fitq2_layer(V41Exl3Layer::Backbone(sub1), &trunk_map[&sub0]).is_err(),
+            "residency_for_fitq2_layer must reject mismatched Backbone layer prefix"
+        );
+        assert!(
+            residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &trunk_map[&sub0]).is_err(),
+            "residency_for_fitq2_layer must reject Backbone plan passed as Dspark(0)"
+        );
+        assert_eq!(
+            fixture.events()?.matches('D').count(),
+            guard_allocs,
+            "rejected mounts must allocate zero device memory"
+        );
+
+        let trunk_staged: Vec<_> = trunk_map
+            .into_iter()
+            .map(|(sub, p)| {
+                let r = residency_for_fitq2_layer(V41Exl3Layer::Backbone(sub), &p)?;
+                Ok((p, r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let allocs_before = fixture.events()?.matches('D').count();
+        let mounted_trunk =
+            mount_fitq2_layers(device, &tiny_view, trunk_staged, 4096, 256 << 20)?;
+        assert_eq!(
+            fixture.events()?.matches('D').count() - allocs_before,
+            1,
+            "all onboarded FITQ 2.0 trunk layers must share ONE rank-wide DeviceWeightArena"
+        );
+        assert_eq!(mounted_trunk.len(), tiny_cfg.moe_blocks().len());
+        drop(mounted_trunk);
+
+        let mtp_plan = plan_mtp_routed_staging(&tiny_cat, &tiny_view, ExpertTileOrder::N64Major)?
+            .expect("tiny FITQ 2.0 MTP plan");
+        assert!(!mtp_plan.spark);
+        let mtp_res = residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &mtp_plan)?;
+        let mtp_allocs_before = fixture.events()?.matches('D').count();
+        let mounted_mtp = mount_fitq2_layers(
+            device,
+            &tiny_view,
+            vec![(mtp_plan, mtp_res)],
+            4096,
+            256 << 20,
+        )?;
+        assert_eq!(fixture.events()?.matches('D').count() - mtp_allocs_before, 1);
+        assert_eq!(mounted_mtp.len(), 1);
+        assert_eq!(
+            mounted_mtp[0].fitq2_tile_order(),
+            Some(ExpertTileOrder::N64Major)
+        );
+        drop(mounted_mtp);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_exl3_tp2_weights_load_enforces_stage_inventory_layer_identity_and_spark_provenance()
+    -> Result<()> {
+        const CHILD: &str = "CUTEAFD_NEMOCHONK_FITQ2_LOAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "families::nemochonk::experts::tests::fitq2_exl3_tp2_weights_load_enforces_stage_inventory_layer_identity_and_spark_provenance",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "nemochonk FITQ 2.0 load_fitq2 child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::{
+                fitq2_layout_directory, plan_mtp_routed_staging, plan_trunk_routed_staging,
+                Fitq2Catalog,
+            },
+            placement::families::nemochonk as recipe,
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        let ckpt_dir = tempfile::tempdir_in(fixture.directory())?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            ckpt_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                include_mtp: true,
+                mtp_routed_fitq2: true,
+                populate_payloads: false,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let geom = recipe::geometry(&cfg);
+        assert_eq!(geom, ExpertGeometry::NEMOCHONK_NANO);
+        cuteafd_core::set_expert_geometry(geom).map_err(|_| anyhow::anyhow!("geometry set"))?;
+
+        let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
+        let cat = Fitq2Catalog::open(&cfg, &view, 2)?;
+        let bank_dir = tempfile::tempdir_in(fixture.directory())?;
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1, 2],
+                spark_worlds: vec![],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let tiers = cat.routed_manifest.decoder_tiers();
+        let tp1_pkg = fitq2_layout_directory(&manifest, None, &cfg, tiers, "rtx-tp1")?;
+        let tp2_pkg = fitq2_layout_directory(&manifest, None, &cfg, tiers, "rtx-tp2")?;
+        let sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .iter()
+            .map(|&b| cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let (sub0, sub1) = (sublayers[0], sublayers[1]);
+
+        let mtp_plan = plan_mtp_routed_staging(&cat, &view, ExpertTileOrder::InputMajor)?
+            .expect("FITQ 2.0 MTP plan");
+        assert!(!mtp_plan.spark);
+        let trunk_tp2 = plan_trunk_routed_staging(
+            &cfg,
+            &cat,
+            &view,
+            2,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(trunk_tp2.values().all(|p| !p.spark));
+        let spark_tp2 = plan_trunk_routed_staging(
+            &cfg,
+            &cat,
+            &view,
+            2,
+            0,
+            true,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(spark_tp2.values().all(|p| p.spark));
+
+        // 1. Before registering stage inventory, `Dspark(0) -> cfg.n_layers` MUST fail closed
+        //    with zero allocations (`#3792 IMPORTANT 4`).
+        let allocs_before = fixture.events()?.matches('D').count();
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                &tp1_pkg,
+                RtxShard::Whole,
+                vec![(V41Exl3Layer::Dspark(0), mtp_plan.clone())],
+                64,
+                2 << 30,
+                fitq_prefill::Policy::Exact,
+            )
+            .is_err(),
+            "unregistered Dspark(0) must fail closed against rtx/native stage inventory"
+        );
+        // 2. `spark: true` plan MUST fail closed (`#3792 BLOCKER 1`).
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                &tp2_pkg,
+                RtxShard::Tp2 { rank: 0 },
+                vec![(V41Exl3Layer::Backbone(sub0), spark_tp2[&sub0].clone())],
+                128,
+                2 << 30,
+                fitq_prefill::Policy::Exact,
+            )
+            .is_err(),
+            "spark=true plan must fail closed in Exl3Tp2Weights::load_fitq2"
+        );
+        // 3. Mismatched layer identity (`Backbone(sub1)` paired with `layers.{sub0}` plan)
+        //    MUST fail closed (`#3792 IMPORTANT 3`).
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                &tp2_pkg,
+                RtxShard::Tp2 { rank: 0 },
+                vec![(V41Exl3Layer::Backbone(sub1), trunk_tp2[&sub0].clone())],
+                128,
+                2 << 30,
+                fitq_prefill::Policy::Exact,
+            )
+            .is_err(),
+            "mismatched Backbone layer identity must fail closed in Exl3Tp2Weights::load_fitq2"
+        );
+        assert_eq!(
+            fixture.events()?.matches('D').count(),
+            allocs_before,
+            "all rejected load_fitq2 calls must allocate zero device memory"
+        );
+
+        // 4. Backbone(sub0) succeeds before stage inventory registration, mounting ONE arena.
+        let trunk_weights = Exl3Tp2Weights::load_fitq2(
+            device,
+            geom,
+            &view,
+            &tp2_pkg,
+            RtxShard::Tp2 { rank: 0 },
+            vec![(V41Exl3Layer::Backbone(sub0), trunk_tp2[&sub0].clone())],
+            128,
+            2 << 30,
+            fitq_prefill::Policy::Exact,
+        )?;
+        assert_eq!(trunk_weights.layers(), &[sub0]);
+        assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
+        drop(trunk_weights);
+
+        // 5. Register 1 MTP stage cleanly via `register_stage_inventory` (matching `startup.rs`)
+        //    -> `Dspark(0)` (`mtp_layers.0`) passes prefix verification AND `validate_layers`,
+        //    mapping cleanly to `cfg.n_layers` in ONE rank-wide arena!
+        crate::shared::experts::rtx::native::register_stage_inventory(
+            &["nemochonk_nano", "nemochonk_flash"],
+            1,
+        )?;
+        let mtp_allocs_before = fixture.events()?.matches('D').count();
+        let mtp_weights = Exl3Tp2Weights::load_fitq2(
+            device,
+            geom,
+            &view,
+            &tp1_pkg,
+            RtxShard::Whole,
+            vec![(V41Exl3Layer::Dspark(0), mtp_plan)],
+            64,
+            2 << 30,
+            fitq_prefill::Policy::Exact,
+        )?;
+        assert_eq!(mtp_weights.layers(), &[cfg.n_layers]);
+        assert_eq!(
+            fixture.events()?.matches('D').count() - mtp_allocs_before,
+            1
+        );
+        drop(mtp_weights);
+
+        // 6. Passing a Backbone plan as `Dspark(0)` still fails non-positional prefix verification
+        //    even after stage inventory registration (with zero allocations).
+        let final_allocs = fixture.events()?.matches('D').count();
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                &tp1_pkg,
+                RtxShard::Whole,
+                vec![(V41Exl3Layer::Dspark(0), trunk_tp2[&sub0].clone())],
+                64,
+                2 << 30,
+                fitq_prefill::Policy::Exact,
+            )
+            .is_err(),
+            "Backbone plan passed as Dspark(0) must fail layer-prefix verification"
+        );
+        assert_eq!(fixture.events()?.matches('D').count(), final_allocs);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         Ok(())
     }
 }

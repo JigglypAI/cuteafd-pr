@@ -15,8 +15,9 @@ use super::{
     experts::{RoutedExperts, SparkWave},
     graphs::{self, JoinedGraphs},
     layers::{
-        carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16_for,
-        upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch, PendingSpark, StepCtx,
+        carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
+        reduce_f32_to_bf16_for, upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch,
+        PendingSpark, StepCtx,
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
     options::Resolved,
@@ -1495,10 +1496,10 @@ impl<'a> NemoChonkExecution<'a> {
                 let shared_outs =
                     self.run_tp2_shared_all(sublayer, decode, unit_slot, lane, rows, false)?;
 
-                // 2. Balanced 50/50 onboarded MXFP4 routed experts (`Fp8MoeTp2`) -> BF16 latent
-                //    partials exchanged on `attn` -> deterministic `rank0 + rank1` FP32 sum -> single narrow.
+                // 2. Balanced 50/50 onboarded routed experts (`Fp8MoeTp2` BF16 partials or
+                //    `Exl3Tp2` FP32 partials) exchanged on `attn` -> deterministic `rank0 + rank1`
+                //    FP32 sum -> single BF16 narrow.
                 let latent = self.cfg.moe.expert_latent_dim;
-                let latent_bytes = rows * latent * 2;
                 let latent_count = rows * latent;
                 let shared_w =
                     (self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts) / 2;
@@ -1524,7 +1525,7 @@ impl<'a> NemoChonkExecution<'a> {
                         let _ = peer_ref.publish_abort();
                     };
                     // SAFETY: `latent_down`, `ids`, and `weights` are live stage views on rank `r`
-                    // populated above on `stream`; `Fp8MoeTp2::enqueue` switches to rank `r`'s device
+                    // populated above on `stream`; `run_trunk_tp2_rank` switches to rank `r`'s device
                     // and retains its output plane across the peer push below.
                     let out = unsafe {
                         self.experts.run_trunk_tp2_rank(
@@ -1540,26 +1541,47 @@ impl<'a> NemoChonkExecution<'a> {
                         )?
                     };
                     local_outs[r] = out;
-                    peer_ref.push(r, attn, out.ptr, latent_bytes)?;
+                    peer_ref.push(r, attn, out.ptr, out.bytes)?;
                 }
 
                 let peer = self.peer.as_ref().context("TP2 MoE without PeerExchange")?;
+                let tp2_f32 = self.experts.trunk_tp2_is_f32();
                 for r in 0..2 {
                     peer.wait(r, attn)?;
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let st = carve_ffn_stage(ctx.ws, &self.cfg, shared_w, rows)?;
                     let latent_sum = st[3];
-                    let sum_f32 = view(ctx.ws.plane("sum")?, 0, latent_count * 4)?;
-                    let recv_ptr = peer.recv(r, attn)?;
-                    peer.reduce_partial_narrow_on(
-                        r,
-                        local_outs[r],
-                        recv_ptr,
-                        sum_f32,
-                        latent_sum,
-                        latent_count,
-                        ctx.stream,
-                    )?;
+                    if tp2_f32 {
+                        let peer_f32 = view(peer.recv_buffer(r, attn)?, 0, latent_count * 4)?;
+                        self.ranks[r].stream.device.run(|| {
+                            // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `local_outs[r]`,
+                            // `peer_f32`, and `latent_sum` are disjoint bounds-checked buffers on `ctx.stream`.
+                            unsafe {
+                                reduce_f32_to_bf16(
+                                    ctx.phase,
+                                    ctx.ws,
+                                    r,
+                                    local_outs[r],
+                                    peer_f32,
+                                    latent_sum,
+                                    latent_count,
+                                    ctx.stream,
+                                )
+                            }
+                        })?;
+                    } else {
+                        let sum_f32 = view(ctx.ws.plane("sum")?, 0, latent_count * 4)?;
+                        let recv_ptr = peer.recv(r, attn)?;
+                        peer.reduce_partial_narrow_on(
+                            r,
+                            local_outs[r],
+                            recv_ptr,
+                            sum_f32,
+                            latent_sum,
+                            latent_count,
+                            ctx.stream,
+                        )?;
+                    }
                     // Reuse fence immediately after consuming `recv[attn]`, overlapped behind norm+up+write!
                     peer.signal(r, ffn)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
@@ -1950,18 +1972,36 @@ impl<'a> NemoChonkExecution<'a> {
                 let latent_count = rows * latent;
                 let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
                 let latent_sum = st[3];
-                let sum_f32 = view(ws.plane("sum")?, 0, latent_count * 4)?;
                 let local_out = experts.trunk_tp2_output(rank_idx, rows, latent)?;
-                let recv_ptr = peer.recv(rank_idx, attn)?;
-                peer.reduce_partial_narrow_on(
-                    rank_idx,
-                    local_out,
-                    recv_ptr,
-                    sum_f32,
-                    latent_sum,
-                    latent_count,
-                    stream,
-                )
+                if experts.trunk_tp2_is_f32() {
+                    let peer_f32 = view(peer.recv_buffer(rank_idx, attn)?, 0, latent_count * 4)?;
+                    // SAFETY: `device.run` selects `rank_idx`; `PeerWait` fenced `peer_f32`;
+                    // `local_out`, `peer_f32`, and `latent_sum` are disjoint bounds-checked buffers on `stream`.
+                    unsafe {
+                        reduce_f32_to_bf16(
+                            phase,
+                            ws,
+                            rank_idx,
+                            local_out,
+                            peer_f32,
+                            latent_sum,
+                            latent_count,
+                            stream,
+                        )
+                    }
+                } else {
+                    let sum_f32 = view(ws.plane("sum")?, 0, latent_count * 4)?;
+                    let recv_ptr = peer.recv(rank_idx, attn)?;
+                    peer.reduce_partial_narrow_on(
+                        rank_idx,
+                        local_out,
+                        recv_ptr,
+                        sum_f32,
+                        latent_sum,
+                        latent_count,
+                        stream,
+                    )
+                }
             }
             LocalOp::MoePostLatent {
                 block,

@@ -106,19 +106,40 @@ pub fn header_inventory_for(
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let routed = weights::routed_layers_exl3(cfg, &catalog.routed_manifest, gpus, sparks)?;
+        let routed = weights::routed_layers_fitq2(cfg, &catalog, view, gpus, sparks)?;
         let routed_backend = catalog.routed_backend();
         let (mtp_arenas, mtp_expert_backend) = if mtp && catalog.has_mtp {
-            match weights::mtp_arenas_with_compact(
-                cfg,
-                &catalog.exact_tensors,
-                core_mode,
-                &catalog.core_projections,
-                &fp8_core,
-                Some(&catalog.routed_manifest),
-            )? {
-                Some((core_arena, expert_arena, backend)) => (Some((core_arena, expert_arena)), backend),
-                None => (None, catalog.mtp_expert_backend()),
+            if catalog.mtp_routed_is_fitq2 {
+                let core = weights::mtp_core_regions_with_compact(
+                    cfg,
+                    &catalog.exact_tensors,
+                    core_mode,
+                    &catalog.core_projections,
+                    &fp8_core,
+                )?;
+                let core_arena = WeightArenaLayout::new("nemochonk.mtp.weights", core)?;
+                let mtp_plan = fitq2::plan_mtp_routed_staging(
+                    &catalog,
+                    view,
+                    cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                )?
+                .context("NemoChonk FITQ 2.0 MTP routed staging missing")?;
+                let expert_arena = mtp_plan.arena_layout("nemochonk.mtp.experts")?;
+                (Some((core_arena, expert_arena)), catalog.mtp_expert_backend())
+            } else {
+                match weights::mtp_arenas_with_compact(
+                    cfg,
+                    &catalog.exact_tensors,
+                    core_mode,
+                    &catalog.core_projections,
+                    &fp8_core,
+                    None,
+                )? {
+                    Some((core_arena, expert_arena, backend)) => {
+                        (Some((core_arena, expert_arena)), backend)
+                    }
+                    None => (None, catalog.mtp_expert_backend()),
+                }
             }
         } else {
             (None, catalog.mtp_expert_backend())

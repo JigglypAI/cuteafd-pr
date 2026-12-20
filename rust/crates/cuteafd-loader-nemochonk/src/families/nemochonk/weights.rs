@@ -1089,6 +1089,138 @@ pub fn routed_layers_exl3(
     Ok(layers)
 }
 
+/// Exact per-layer FITQ 2.0 routed-expert `Packed` arena extents derived straight from
+/// `#1061` [`super::fitq2::plan_trunk_routed_staging`] (256 B view alignment across one
+/// rank-wide `DeviceWeightArena` with ZERO per-layer 2 MiB rounding), matching both
+/// RTX `mount_fitq2_layers` and Spark `Fitq2RankPlan` / `SparkAdmission::plan_fitq2`
+/// byte-for-byte.
+pub fn routed_layers_fitq2(
+    cfg: &NemoChonkConfig,
+    catalog: &super::fitq2::Fitq2Catalog,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    gpus: usize,
+    world: usize,
+) -> Result<Vec<RoutedLayer>> {
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+
+    let moe_blocks = cfg.moe_blocks();
+    ensure!(
+        !moe_blocks.is_empty(),
+        "NemoChonk config has no routed MoE blocks for FITQ 2.0 inventory"
+    );
+    ensure!(
+        matches!(gpus, 1 | 2),
+        "NemoChonk FITQ 2.0 inventory expects 1 or 2 RTX GPUs (got {gpus})"
+    );
+    if world > 0 {
+        let h128_blocks = cfg.moe.expert_hidden_dim / super::fitq2::FITQ2_ROTATION_WIDTH;
+        ensure!(
+            h128_blocks > 0 && h128_blocks % world == 0,
+            "NemoChonk FITQ 2.0 routed experts require an even H128 Spark world \
+             ({world} Sparks do not divide {h128_blocks} H128 blocks)"
+        );
+    }
+    let pack_plan = |plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging| -> Packed {
+        let mut packed = Packed::default();
+        for &(_, bytes) in &plan.arena_regions {
+            packed.push(bytes as u64);
+        }
+        packed
+    };
+    let whole_plans = if gpus == 1 {
+        Some(super::fitq2::plan_trunk_routed_staging(
+            cfg,
+            catalog,
+            view,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?)
+    } else {
+        None
+    };
+    let halves_plans = if gpus == 2 {
+        let r0 = super::fitq2::plan_trunk_routed_staging(
+            cfg,
+            catalog,
+            view,
+            2,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let r1 = super::fitq2::plan_trunk_routed_staging(
+            cfg,
+            catalog,
+            view,
+            2,
+            1,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        for (&sub, p0) in &r0 {
+            let p1 = r1
+                .get(&sub)
+                .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 1 missing sublayer {sub}"))?;
+            ensure!(
+                p0.arena_regions == p1.arena_regions,
+                "NemoChonk FITQ 2.0 TP2 sublayer {sub} rank 0/1 arena regions disagree"
+            );
+        }
+        Some(r0)
+    } else {
+        None
+    };
+    let spark_plans: Vec<_> = (0..world)
+        .map(|rank| {
+            super::fitq2::plan_trunk_routed_staging(
+                cfg,
+                catalog,
+                view,
+                world,
+                rank,
+                true,
+                ExpertTileOrder::InputMajor,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut layers = Vec::with_capacity(moe_blocks.len());
+    for &block in &moe_blocks {
+        let sublayer = cfg.blocks[block].mixer_sublayer;
+        let whole = match &whole_plans {
+            Some(map) => pack_plan(
+                map.get(&sublayer)
+                    .with_context(|| format!("NemoChonk FITQ 2.0 TP1 missing sublayer {sublayer}"))?,
+            ),
+            None => Packed::default(),
+        };
+        let halves = match &halves_plans {
+            Some(map) => pack_plan(
+                map.get(&sublayer)
+                    .with_context(|| format!("NemoChonk FITQ 2.0 TP2 missing sublayer {sublayer}"))?,
+            ),
+            None => Packed::default(),
+        };
+        let mut spark = Vec::with_capacity(world);
+        for (rank, map) in spark_plans.iter().enumerate() {
+            let plan = map.get(&sublayer).with_context(|| {
+                format!("NemoChonk FITQ 2.0 Spark rank {rank}/{world} missing sublayer {sublayer}")
+            })?;
+            spark.push(pack_plan(plan));
+        }
+        layers.push(RoutedLayer {
+            block,
+            sublayer,
+            whole,
+            halves,
+            spark,
+        });
+    }
+    Ok(layers)
+}
+
 /// Build the MTP core and MTP routed-expert `WeightArenaLayout`s when present.
 pub fn mtp_arenas(
     cfg: &NemoChonkConfig,

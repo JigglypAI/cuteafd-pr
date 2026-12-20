@@ -3007,7 +3007,7 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
             let routed = cap_usize * topk;
             let dir = pkg_root.join(&layout).join(format!("m{cap}"));
             std::fs::create_dir_all(&dir).unwrap();
-            let manifest = json!({
+            let mut manifest = json!({
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "compute": [12, 1],
                 "sms": 48,
@@ -3098,6 +3098,9 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
                     }
                 }
             });
+            if fitq_srow_bytes == 4 {
+                manifest["fitq2_routed_layout"] = json!("option_c_input_major");
+            }
             std::fs::write(
                 dir.join("v41_exl3.json"),
                 serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -4209,6 +4212,9 @@ pub struct Fitq2BankFixtureOpts {
     pub dense_program_srow_bytes: Option<u64>,
     /// `fitq_srow_bytes` on routed `v41_exl3.json` manifests (`Some(4)` for C5/C6 FP32, `Some(2)` or `None` for pre-C5/C6).
     pub routed_srow_bytes: Option<u64>,
+    /// Option-C `fitq2_routed_layout` tag on routed `v41_exl3.json` manifests
+    /// (`Some("option_c_input_major")` or `Some("option_c_n64_major")`, `None` for pre-C6).
+    pub routed_layout: Option<&'static str>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4221,6 +4227,7 @@ impl Default for Fitq2BankFixtureOpts {
             dense_family_srow_bytes: Some(4),
             dense_program_srow_bytes: Some(4),
             routed_srow_bytes: Some(4),
+            routed_layout: Some("option_c_input_major"),
         }
     }
 }
@@ -4453,6 +4460,12 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             std::fs::write(routes_dir.join("v41_exl3_routes.json"), &route_manifest_bytes)
                 .unwrap();
             std::fs::write(routes_dir.join("libv41_exl3_routes.so"), &elf_bytes).unwrap();
+            let is_rtx = compute == [12, 0];
+            let (out_dtype, out_torch_dtype, out_elem_bytes) = if is_rtx {
+                ("fp32", "torch.float32", 4usize)
+            } else {
+                ("bf16", "torch.bfloat16", 2usize)
+            };
             let mut doc = json!({
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "compute": compute,
@@ -4464,7 +4477,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 "intermediate": width,
                 "experts": experts,
                 "top_k": topk,
-                "output_dtype": "bf16",
+                "output_dtype": out_dtype,
                 "input_format": "bf16",
                 "activation": "clamped_relu2",
                 "codebook": "fitq",
@@ -4472,6 +4485,8 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
                 "sparkinfer_revision": "test",
                 "direct": false,
+                "route_block": 8,
+                "warp_specialized": false,
                 "descriptor_rows": 3,
                 "row_addresses": false,
                 "tile": [64, 256, 64, 256],
@@ -4485,6 +4500,18 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                     "manifest": "routes/v41_exl3_routes.json",
                     "sha256": route_sha256,
                 },
+                "objects": [
+                    {
+                        "label": "v41_exl3_core",
+                        "pointer_slots": ["up_suh_ptr"],
+                        "scalar_slots": ["active_m"]
+                    },
+                    {
+                        "label": "v41_exl3_sum",
+                        "pointer_slots": ["fc2_ptr", "output_ptr"],
+                        "scalar_slots": ["active_m"]
+                    }
+                ],
                 "buffers": {
                     "rotation_gate": {
                         "shape": [routed, hidden],
@@ -4523,15 +4550,25 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                     },
                     "output": {
                         "shape": [cap_usize, hidden],
-                        "dtype": "torch.bfloat16",
-                        "bytes": cap_usize * hidden * 2,
+                        "dtype": out_torch_dtype,
+                        "bytes": cap_usize * hidden * out_elem_bytes,
                         "allocation": "output",
+                        "zero_on_create": false
+                    },
+                    "workspace": {
+                        "shape": [194],
+                        "dtype": "torch.int32",
+                        "bytes": 776,
+                        "allocation": "workspace",
                         "zero_on_create": true
                     }
                 }
             });
             if let Some(bytes) = opts.routed_srow_bytes {
                 doc["fitq_srow_bytes"] = json!(bytes);
+            }
+            if let Some(layout) = opts.routed_layout {
+                doc["fitq2_routed_layout"] = json!(layout);
             }
             std::fs::write(
                 dir.join("v41_exl3.json"),
@@ -5400,6 +5437,7 @@ mod fitq2_native_tests {
                     dense_family_srow_bytes: Some(4),
                     dense_program_srow_bytes: Some(4),
                     routed_srow_bytes: Some(4),
+                    ..Default::default()
                 },
             );
             let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
@@ -5639,6 +5677,7 @@ mod fitq2_native_tests {
                     dense_family_srow_bytes: Some(4),
                     dense_program_srow_bytes: Some(4),
                     routed_srow_bytes: Some(4),
+                    ..Default::default()
                 },
             );
             let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
@@ -6895,5 +6934,415 @@ mod fitq2_native_tests {
             verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &mtp_off_req)
                 .expect("hybrid-MTP Flash 2xRTX bank without MTP policies passes when mtp=false");
         }
+    }
+
+    #[test]
+    fn fitq2_program_bank_enforces_option_c_layout_consistency_and_output_dtypes() {
+        use crate::families::nemochonk::fitq2::{
+            fitq2_layout_directory, fitq2_package_tile_order, verify_fitq2_program_bank,
+            Fitq2Catalog, Fitq2ProgramBankRequest,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::ExpertTileOrder,
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill,
+            },
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let ckpt = tempfile::tempdir().unwrap();
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            ckpt.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let view = CheckpointView::select(ckpt.path(), CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        let geom = recipe::geometry(&cfg);
+
+        // Both Option-C layouts (`option_c_input_major` and `option_c_n64_major`) verify cleanly
+        // and report matching tile orders across RTX, MTP, and Spark exports.
+        for (layout_tag, expected_order) in [
+            ("option_c_input_major", ExpertTileOrder::InputMajor),
+            ("option_c_n64_major", ExpertTileOrder::N64Major),
+        ] {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    routed_layout: Some(layout_tag),
+                    ..Default::default()
+                },
+            );
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let report = verify_fitq2_program_bank(&cfg, &cat, &req).unwrap();
+            assert_eq!(report.rtx_tile_order, Some(expected_order));
+            assert_eq!(report.mtp_tile_order, Some(expected_order));
+            assert_eq!(report.spark_tile_order, Some(expected_order));
+
+            let rtx_dir = fitq2_layout_directory(
+                &manifest,
+                None,
+                &cfg,
+                cat.routed_manifest.decoder_tiers(),
+                "rtx-tp1",
+            )
+            .unwrap();
+            assert_eq!(
+                fitq2_package_tile_order(&rtx_dir, geom, 2752, fitq_prefill::Policy::Exact)
+                    .unwrap(),
+                expected_order
+            );
+        }
+
+        // Missing or non-Option-C `fitq2_routed_layout` MUST fail closed.
+        for bad_layout in [None, Some("option_a"), Some("input_major")] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bad_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    routed_layout: bad_layout,
+                    ..Default::default()
+                },
+            );
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bad_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&cfg, &cat, &req)
+                .expect_err("missing/non-Option-C fitq2_routed_layout must fail closed");
+            assert!(
+                format!("{err:#}").contains("fitq2_routed_layout"),
+                "unexpected error for {bad_layout:?}: {err:#}"
+            );
+        }
+
+        // Mixed Option-C layouts across capacities within one RTX layout MUST fail closed.
+        {
+            let mix_dir = tempfile::tempdir().unwrap();
+            let mix_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                mix_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    ..Default::default()
+                },
+            );
+            let pkg = cuteafd_loader_io::Exl3Codebook::FitqF32
+                .package_name("nemochonk_flash", cat.routed_manifest.decoder_tiers());
+            let m80 = mix_dir
+                .path()
+                .join("share/exl3")
+                .join(&pkg)
+                .join("rtx-tp1/m80/v41_exl3.json");
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&m80).unwrap()).unwrap();
+            doc["fitq2_routed_layout"] = json!("option_c_n64_major");
+            std::fs::write(&m80, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &mix_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: false,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&cfg, &cat, &req)
+                .expect_err("mixed Option-C layouts across capacities must fail closed");
+            assert!(
+                format!("{err:#}").contains("disagrees"),
+                "unexpected mixed-layout error: {err:#}"
+            );
+        }
+
+        // Wrong output_dtype (BF16 on RTX [12, 0] or FP32 on Spark [12, 1]) MUST fail closed.
+        for (rel, wrong_dt) in [
+            ("rtx-tp1/m1/v41_exl3.json", "bf16"),
+            ("tp2-rank0/m1/v41_exl3.json", "fp32"),
+        ] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bad_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    ..Default::default()
+                },
+            );
+            let pkg = cuteafd_loader_io::Exl3Codebook::FitqF32
+                .package_name("nemochonk_flash", cat.routed_manifest.decoder_tiers());
+            let target = bad_dir.path().join("share/exl3").join(&pkg).join(rel);
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+            doc["output_dtype"] = json!(wrong_dt);
+            std::fs::write(&target, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bad_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: false,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&cfg, &cat, &req)
+                .expect_err("wrong output_dtype must fail closed");
+            assert!(
+                format!("{err:#}").contains("output_dtype"),
+                "{rel}: unexpected error: {err:#}"
+            );
+        }
+
+        // Strict #1042 / #3792 IMPORTANT 5 checks:
+        // 1. `row_addresses: true` (segments) claiming `option_c_input_major` MUST fail closed
+        //    in `verify_fitq2_program_bank` (RTX/MTP/Spark) and `spark_exl3_workspaces_from_fitq2_if_installed`.
+        // 2. Non-BF16 `input_format` (`e4m3_k32`) MUST fail closed.
+        // 3. Swapped SM120 [12, 0] vs SM121 [12, 1] compute MUST fail closed.
+        // 4. An adjacent `m{SEGMENT_MAX_ROWS}-segments/v41_exl3.json` directory MUST fail closed.
+        let pkg_name = cuteafd_loader_io::Exl3Codebook::FitqF32
+            .package_name("nemochonk_flash", cat.routed_manifest.decoder_tiers());
+        let executions = recipe::spark_executions_for(
+            &cfg,
+            &cat.routed_backend(),
+            64,
+            2752,
+            3,
+        )
+        .unwrap();
+
+        for (tag, rel, field, val, want_substr, check_spark_ws) in [
+            (
+                "RTX row_addresses=true claiming option_c_input_major",
+                "rtx-tp1/m80/v41_exl3.json",
+                "row_addresses",
+                json!(true),
+                "row_addresses",
+                false,
+            ),
+            (
+                "Spark row_addresses=true claiming option_c_input_major",
+                "tp2-rank0/m80/v41_exl3.json",
+                "row_addresses",
+                json!(true),
+                "row_addresses",
+                true,
+            ),
+            (
+                "RTX wire input_format=e4m3_k32",
+                "rtx-tp1/m80/v41_exl3.json",
+                "input_format",
+                json!("e4m3_k32"),
+                "input_format",
+                false,
+            ),
+            (
+                "Spark wire input_format=e4m3_k32",
+                "tp2-rank0/m80/v41_exl3.json",
+                "input_format",
+                json!("e4m3_k32"),
+                "input_format",
+                true,
+            ),
+            (
+                "RTX compute=[12, 1] mismatch",
+                "rtx-tp1/m80/v41_exl3.json",
+                "compute",
+                json!([12, 1]),
+                "compute",
+                false,
+            ),
+            (
+                "Spark compute=[12, 0] mismatch",
+                "tp2-rank0/m80/v41_exl3.json",
+                "compute",
+                json!([12, 0]),
+                "compute",
+                true,
+            ),
+        ] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bad_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    ..Default::default()
+                },
+            );
+            let target = bad_dir.path().join("share/exl3").join(&pkg_name).join(rel);
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+            assert_eq!(doc["fitq2_routed_layout"], json!("option_c_input_major"));
+            doc[field] = val;
+            std::fs::write(&target, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bad_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&cfg, &cat, &req)
+                .expect_err(&format!("{tag}: verify_fitq2_program_bank must fail closed"));
+            assert!(
+                format!("{err:#}").contains(want_substr),
+                "{tag}: expected {want_substr:?} in error, got: {err:#}"
+            );
+            if check_spark_ws {
+                let ws_err = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+                    &cfg,
+                    cuteafd_loader_io::Exl3Codebook::FitqF32,
+                    cat.routed_manifest.decoder_tiers(),
+                    2,
+                    &executions,
+                    fitq_prefill::Request::Auto,
+                    Some(cat.a8_block),
+                    Some(&bad_manifest),
+                )
+                .expect_err(&format!("{tag}: spark_exl3_workspaces_from_fitq2_if_installed must fail closed"));
+                assert!(
+                    format!("{ws_err:#}").contains(want_substr),
+                    "{tag}: expected {want_substr:?} in workspace error, got: {ws_err:#}"
+                );
+            }
+        }
+
+        // Unsupported segments directory (`m{SEGMENT_MAX_ROWS}-segments/v41_exl3.json`) inside
+        // RTX or Spark layout MUST fail closed in both bank verification and Spark workspace sizing.
+        for (layout_rel, check_spark_ws) in [("rtx-tp1", false), ("tp2-rank0", true)] {
+            let seg_dir = tempfile::tempdir().unwrap();
+            let seg_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                seg_dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    ..Default::default()
+                },
+            );
+            let seg_export = seg_dir
+                .path()
+                .join("share/exl3")
+                .join(&pkg_name)
+                .join(layout_rel)
+                .join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
+            std::fs::create_dir_all(&seg_export).unwrap();
+            std::fs::write(
+                seg_export.join("v41_exl3.json"),
+                serde_json::to_vec(&json!({
+                    "row_addresses": true,
+                    "fitq2_routed_layout": "option_c_input_major",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &seg_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: false,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&cfg, &cat, &req)
+                .expect_err("segments directory must fail closed in verify_fitq2_program_bank");
+            assert!(
+                format!("{err:#}").contains("segments"),
+                "{layout_rel}: unexpected segments error: {err:#}"
+            );
+            if check_spark_ws {
+                let ws_err = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+                    &cfg,
+                    cuteafd_loader_io::Exl3Codebook::FitqF32,
+                    cat.routed_manifest.decoder_tiers(),
+                    2,
+                    &executions,
+                    fitq_prefill::Request::Auto,
+                    Some(cat.a8_block),
+                    Some(&seg_manifest),
+                )
+                .expect_err("segments directory must fail closed in spark_exl3_workspaces_from_fitq2_if_installed");
+                assert!(
+                    format!("{ws_err:#}").contains("segments"),
+                    "{layout_rel}: unexpected workspace segments error: {ws_err:#}"
+                );
+            }
+        }
+
+        // BLOCKER 1 provenance: RTX trunk & MTP plans carry `spark: false`, Spark ranks carry `spark: true`.
+        let rtx_plans = crate::families::nemochonk::fitq2::plan_trunk_routed_staging(
+            &cfg,
+            &cat,
+            &view,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap();
+        assert!(rtx_plans.values().all(|p| !p.spark));
+        let spark_plans = crate::families::nemochonk::fitq2::plan_trunk_routed_staging(
+            &cfg,
+            &cat,
+            &view,
+            2,
+            0,
+            true,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap();
+        assert!(spark_plans.values().all(|p| p.spark));
+        let mtp_plan = crate::families::nemochonk::fitq2::plan_mtp_routed_staging(
+            &cat,
+            &view,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap()
+        .expect("FITQ 2.0 MTP plan");
+        assert!(!mtp_plan.spark);
     }
 }

@@ -1260,6 +1260,11 @@ pub fn plan_trunk_routed_staging(
             !layer.gated,
             "NemoChonk routed layer {prefix} must be ungated clamped_relu2"
         );
+        ensure!(
+            layer.spark == spark,
+            "NemoChonk routed layer {prefix} spark provenance ({}) differs from requested {spark}",
+            layer.spark
+        );
         const CUDA_PAGE_BYTES: u64 = 2 << 20;
         let expected_arena = catalog.routed_manifest.resident_arena_bytes(
             V41Exl3Layer::Backbone(sublayer),
@@ -1302,6 +1307,10 @@ pub fn plan_mtp_routed_staging(
         !layer.gated,
         "NemoChonk MTP routed layer must be ungated clamped_relu2"
     );
+    ensure!(
+        !layer.spark,
+        "NemoChonk MTP routed layer must carry spark=false provenance"
+    );
     const CUDA_PAGE_BYTES: u64 = 2 << 20;
     let expected_arena =
         catalog
@@ -1319,12 +1328,44 @@ pub fn plan_mtp_routed_staging(
     Ok(Some(layer))
 }
 
+/// Parse the mandatory Option-C `fitq2_routed_layout` tag from an exported routed
+/// `v41_exl3.json` manifest (`"option_c_input_major"` or `"option_c_n64_major"`).
+pub fn parse_fitq2_routed_layout(manifest: &Value) -> Result<ExpertTileOrder> {
+    match manifest.get("fitq2_routed_layout").and_then(Value::as_str) {
+        Some("option_c_input_major") => Ok(ExpertTileOrder::InputMajor),
+        Some("option_c_n64_major") => Ok(ExpertTileOrder::N64Major),
+        other => bail!(
+            "NemoChonk FITQ 2.0 routed manifest requires Option-C fitq2_routed_layout \
+             (\"option_c_input_major\" or \"option_c_n64_major\"), got {other:?}"
+        ),
+    }
+}
+
+/// Fail-closed check that `layout_dir` contains no row-addressed segments program
+/// (`m{SEGMENT_MAX_ROWS}-segments{,-a8}/v41_exl3.json`), matching `#1042` / `#1076` R2.
+pub(crate) fn reject_fitq2_segments_directory(layout_dir: &Path) -> Result<()> {
+    let rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
+    for suffix in [format!("m{rows}-segments"), format!("m{rows}-segments-a8")] {
+        let candidate = layout_dir.join(&suffix).join("v41_exl3.json");
+        ensure!(
+            !candidate.is_file(),
+            "NemoChonk FITQ 2.0 layout {} contains an unsupported row-addressed segments \
+             program ({}); native Option-C FITQ 2.0 supports non-segment programs only",
+            layout_dir.display(),
+            candidate.display()
+        );
+    }
+    Ok(())
+}
+
 /// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
 /// native FITQ 2.0 ungated `clamped_relu2` routed experts:
-/// - `codebook == "fitq"` and `fitq_srow_bytes == 4` (FP32 `s_row`, refusing pre-C5/C6 FP16)
+/// - `codebook == "fitq"`, `fitq_srow_bytes == 4` (FP32 `s_row`, refusing pre-C5/C6 FP16),
+///   and Option-C `fitq2_routed_layout` (`"option_c_input_major"` or `"option_c_n64_major"`)
+/// - non-segment (`row_addresses` omitted or `false`) and BF16-core `input_format` (omitted or `"bf16"`)
 /// - `activation == "clamped_relu2"` with positive finite `swiglu_limit == cfg.squared_relu_tanh_clamp_scale`
 /// - `hidden == expert_latent_dim`, `experts == num_experts`, `top_k == num_experts_per_tok`
-/// - optional exact `intermediate` and `compute` (`[12, 0]` RTX / `[12, 1]` Spark)
+/// - optional exact `intermediate` and exact `compute` (`[12, 0]` RTX FP32 output / `[12, 1]` Spark BF16 output)
 /// - `bits == tiers` in kernel order
 /// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
 pub fn verify_fitq2_routed_manifest(
@@ -1343,6 +1384,24 @@ pub fn verify_fitq2_routed_manifest(
     let policy =
         crate::placement::families::nemochonk::check_fitq2_prefill(requested, &routed, a8_block)?;
     Exl3Codebook::FitqF32.check_aot_manifest(manifest)?;
+    let _ = parse_fitq2_routed_layout(manifest)?;
+    match manifest.get("row_addresses") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => bail!(
+            "NemoChonk FITQ 2.0 routed manifest refuses row_addresses=true (segments); \
+             native Option-C FITQ 2.0 supports non-segment programs only"
+        ),
+        Some(other) => bail!(
+            "NemoChonk FITQ 2.0 routed manifest has invalid non-boolean row_addresses={other}"
+        ),
+    }
+    match manifest.get("input_format") {
+        None => {}
+        Some(Value::String(s)) if s == "bf16" => {}
+        Some(other) => bail!(
+            "NemoChonk FITQ 2.0 routed manifest requires BF16-core input_format (omitted or \"bf16\"), got {other}"
+        ),
+    }
     fitq_prefill::check_a8_form(manifest)?;
     let is_a8 = fitq_prefill::manifest_a8(manifest)?;
     ensure!(
@@ -1401,6 +1460,10 @@ pub fn verify_fitq2_routed_manifest(
         );
     }
     if let Some([want_maj, want_min]) = expected_compute {
+        ensure!(
+            matches!([want_maj, want_min], [12, 0 | 1]),
+            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] target compute (got [{want_maj}, {want_min}])"
+        );
         let compute = manifest
             .get("compute")
             .and_then(Value::as_array)
@@ -1411,6 +1474,45 @@ pub fn verify_fitq2_routed_manifest(
                 && compute[1].as_u64() == Some(want_min),
             "NemoChonk FITQ 2.0 routed manifest compute={compute:?} differs from expected [{want_maj}, {want_min}]"
         );
+        let expected_output = if [want_maj, want_min] == [12, 0] {
+            "fp32"
+        } else {
+            "bf16"
+        };
+        let actual_output = manifest
+            .get("output_dtype")
+            .and_then(Value::as_str)
+            .context("NemoChonk FITQ 2.0 routed manifest lacks output_dtype")?;
+        ensure!(
+            actual_output == expected_output,
+            "NemoChonk FITQ 2.0 compute [{want_maj}, {want_min}] routed manifest output_dtype={actual_output:?}; expected {expected_output:?}"
+        );
+    } else if let Some(raw_compute) = manifest.get("compute") {
+        let compute = raw_compute
+            .as_array()
+            .context("NemoChonk FITQ 2.0 routed manifest compute must be a 2-element array")?;
+        let pair = [
+            compute.first().and_then(Value::as_u64),
+            compute.get(1).and_then(Value::as_u64),
+        ];
+        ensure!(
+            compute.len() == 2 && matches!(pair, [Some(12), Some(0 | 1)]),
+            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] compute, got {compute:?}"
+        );
+        if let Some(raw_output) = manifest.get("output_dtype") {
+            let expected_output = if pair == [Some(12), Some(0)] {
+                "fp32"
+            } else {
+                "bf16"
+            };
+            let actual_output = raw_output
+                .as_str()
+                .context("NemoChonk FITQ 2.0 routed manifest output_dtype must be a string")?;
+            ensure!(
+                actual_output == expected_output,
+                "NemoChonk FITQ 2.0 compute {compute:?} routed manifest output_dtype={actual_output:?}; expected {expected_output:?}"
+            );
+        }
     }
     let bits: Vec<usize> = manifest
         .get("bits")
@@ -1454,6 +1556,9 @@ pub struct Fitq2ProgramBankReport {
     pub rtx_routed_manifests_verified: usize,
     pub mtp_routed_manifests_verified: usize,
     pub spark_routed_manifests_verified: usize,
+    pub rtx_tile_order: Option<ExpertTileOrder>,
+    pub mtp_tile_order: Option<ExpertTileOrder>,
+    pub spark_tile_order: Option<ExpertTileOrder>,
 }
 
 const EXL3_CORE_LIBRARY: &str = "libcuteafd_exl3.so";
@@ -1502,7 +1607,7 @@ fn elf_machine_name(e_machine: u16) -> &'static str {
     }
 }
 
-fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> PathBuf {
+pub fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> PathBuf {
     let beside = manifest_dir.join("exl3").join(package_name);
     if beside.is_dir() {
         return beside;
@@ -1512,6 +1617,136 @@ fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> PathBuf 
         return sibling_lib;
     }
     beside
+}
+
+/// Resolve an installed NemoChonk native FITQ 2.0 routed-expert package layout directory
+/// (`<exl3_root>/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/<layout>`), searching beside
+/// `manifest_path`, beside `native_lib` (when provided), and `../lib/exl3` consistently.
+pub fn fitq2_layout_directory(
+    manifest_path: &Path,
+    native_lib: Option<&Path>,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    layout: &str,
+) -> Result<PathBuf> {
+    let family = crate::plan::families::nemochonk::exl3_package_family(cfg).with_context(|| {
+        format!(
+            "NemoChonk FITQ 2.0 routed experts require Nano or Flash geometry (dim={}, latent={}, inter={})",
+            cfg.dim, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim
+        )
+    })?;
+    let pkg_name = Exl3Codebook::FitqF32.package_name(family, tiers);
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidates = vec![manifest_dir.join("exl3").join(&pkg_name).join(layout)];
+    if let Some(lib_dir) = native_lib.and_then(Path::parent) {
+        let lib_cand = lib_dir.join("exl3").join(&pkg_name).join(layout);
+        if !candidates.contains(&lib_cand) {
+            candidates.push(lib_cand);
+        }
+    }
+    let sibling_lib = manifest_dir.join("../lib/exl3").join(&pkg_name).join(layout);
+    if !candidates.contains(&sibling_lib) {
+        candidates.push(sibling_lib);
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_dir()) {
+        return Ok(found.clone());
+    }
+    bail!(
+        "NemoChonk native FITQ 2.0 routed-expert package {pkg_name}/{layout} is not installed \
+         (searched {}; refusing fallback; build {pkg_name} with `package_exl3_aot.py build --codebook fitq` \
+         and install it with `package_exl3_aot.py install`)",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+/// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
+/// capacity manifest (`m<cap>/v41_exl3.json`) inside an RTX/MTP FITQ 2.0 package directory.
+pub fn fitq2_package_tile_order(
+    package: &Path,
+    geometry: cuteafd_core::ExpertGeometry,
+    max_rows: usize,
+    policy: fitq_prefill::Policy,
+) -> Result<ExpertTileOrder> {
+    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let mut resolved: Option<ExpertTileOrder> = None;
+    for cap in row_policy.capacities(max_rows)? {
+        let path = package.join(policy.routed_export(cap)).join("v41_exl3.json");
+        let doc: Value = read_json_file(&path).with_context(|| {
+            format!(
+                "reading NemoChonk FITQ 2.0 routed manifest {}",
+                path.display()
+            )
+        })?;
+        let order = parse_fitq2_routed_layout(&doc)
+            .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
+        if let Some(prev) = resolved {
+            ensure!(
+                prev == order,
+                "{}: inconsistent Option-C fitq2_routed_layout {:?} beside {:?}",
+                path.display(),
+                order,
+                prev
+            );
+        } else {
+            resolved = Some(order);
+        }
+    }
+    resolved.with_context(|| {
+        format!(
+            "NemoChonk FITQ 2.0 routed package {} resolved zero capacities",
+            package.display()
+        )
+    })
+}
+
+/// Read and enforce one consistent Option-C [`ExpertTileOrder`] across every required
+/// capacity manifest inside one SM121 Spark rank's FITQ 2.0 package directory.
+pub fn fitq2_spark_package_tile_order(
+    package: &Path,
+    geometry: cuteafd_core::ExpertGeometry,
+    executions: &cuteafd_core::SparkExecutions,
+    policy: fitq_prefill::Policy,
+) -> Result<ExpertTileOrder> {
+    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let mut caps = BTreeSet::new();
+    for extent in executions.owners() {
+        for cap in row_policy.capacities(extent.capacity as usize)? {
+            caps.insert(cap);
+        }
+    }
+    let mut resolved: Option<ExpertTileOrder> = None;
+    for cap in caps {
+        let path = package.join(policy.routed_export(cap)).join("v41_exl3.json");
+        let doc: Value = read_json_file(&path).with_context(|| {
+            format!(
+                "reading NemoChonk FITQ 2.0 Spark routed manifest {}",
+                path.display()
+            )
+        })?;
+        let order = parse_fitq2_routed_layout(&doc)
+            .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
+        if let Some(prev) = resolved {
+            ensure!(
+                prev == order,
+                "{}: inconsistent Spark Option-C fitq2_routed_layout {:?} beside {:?}",
+                path.display(),
+                order,
+                prev
+            );
+        } else {
+            resolved = Some(order);
+        }
+    }
+    resolved.with_context(|| {
+        format!(
+            "NemoChonk FITQ 2.0 Spark routed package {} resolved zero capacities",
+            package.display()
+        )
+    })
 }
 
 fn validate_relative_artifact_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path> {
@@ -2223,6 +2458,7 @@ pub fn verify_fitq2_program_bank(
     let trunk_pkg_dir = resolve_exl3_package_dir(root, &trunk_pkg);
 
     let mut rtx_routed_manifests_verified = 0usize;
+    let mut rtx_tile_order: Option<ExpertTileOrder> = None;
     if req.onboard_layers > 0 {
         let host_machine = host_elf_machine()?;
         ensure!(
@@ -2236,6 +2472,7 @@ pub fn verify_fitq2_program_bank(
             .context("NemoChonk prefill_rows overflow")?
             .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
+        reject_fitq2_segments_directory(&layout_dir)?;
         for cap in row_policy.capacities(max_rows)? {
             let export_dir = layout_dir.join(policy.routed_export(cap));
             let path = export_dir.join("v41_exl3.json");
@@ -2255,6 +2492,19 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
+            let order = parse_fitq2_routed_layout(&doc)
+                .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+            if let Some(prev) = rtx_tile_order {
+                ensure!(
+                    prev == order,
+                    "{}: RTX routed export Option-C layout {:?} disagrees with {:?}",
+                    path.display(),
+                    order,
+                    prev
+                );
+            } else {
+                rtx_tile_order = Some(order);
+            }
             verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
             rtx_routed_manifests_verified += 1;
@@ -2262,11 +2512,13 @@ pub fn verify_fitq2_program_bank(
     }
 
     let mut mtp_routed_manifests_verified = 0usize;
+    let mut mtp_tile_order: Option<ExpertTileOrder> = None;
     if req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
         let host_machine = host_elf_machine()?;
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
+        reject_fitq2_segments_directory(&layout_dir)?;
         for cap in row_policy.capacities(req.decode_rows)? {
             let export_dir = layout_dir.join(policy.routed_export(cap));
             let path = export_dir.join("v41_exl3.json");
@@ -2286,6 +2538,19 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
+            let order = parse_fitq2_routed_layout(&doc)
+                .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+            if let Some(prev) = mtp_tile_order {
+                ensure!(
+                    prev == order,
+                    "{}: MTP routed export Option-C layout {:?} disagrees with {:?}",
+                    path.display(),
+                    order,
+                    prev
+                );
+            } else {
+                mtp_tile_order = Some(order);
+            }
             verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying MTP routed export {}", export_dir.display()))?;
             mtp_routed_manifests_verified += 1;
@@ -2293,6 +2558,7 @@ pub fn verify_fitq2_program_bank(
     }
 
     let mut spark_routed_manifests_verified = 0usize;
+    let mut spark_tile_order: Option<ExpertTileOrder> = None;
     let moe_layers = cfg.moe_blocks().len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
         let h128_blocks = cfg.moe.expert_hidden_dim / FITQ2_ROTATION_WIDTH;
@@ -2322,6 +2588,7 @@ pub fn verify_fitq2_program_bank(
         })?;
         for rank in 0..req.sparks {
             let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
+            reject_fitq2_segments_directory(&layout_dir)?;
             for &cap in &caps {
                 let export_dir = layout_dir.join(policy.routed_export(cap));
                 let path = export_dir.join("v41_exl3.json");
@@ -2341,6 +2608,19 @@ pub fn verify_fitq2_program_bank(
                     req.fitq_prefill,
                 )
                 .with_context(|| format!("verifying {}", path.display()))?;
+                let order = parse_fitq2_routed_layout(&doc)
+                    .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                if let Some(prev) = spark_tile_order {
+                    ensure!(
+                        prev == order,
+                        "{}: Spark routed export Option-C layout {:?} disagrees with {:?}",
+                        path.display(),
+                        order,
+                        prev
+                    );
+                } else {
+                    spark_tile_order = Some(order);
+                }
                 verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
                     .with_context(|| {
                         format!("verifying Spark routed export {}", export_dir.display())
@@ -2356,5 +2636,8 @@ pub fn verify_fitq2_program_bank(
         rtx_routed_manifests_verified,
         mtp_routed_manifests_verified,
         spark_routed_manifests_verified,
+        rtx_tile_order,
+        mtp_tile_order,
+        spark_tile_order,
     })
 }
