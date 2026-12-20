@@ -656,8 +656,7 @@ pub struct BranchBatch {
 /// Per-rank GQA programs. Full layers address the paged pool, sliding layers read
 /// the old ring and the current step. The caller commits only the accepted step.
 pub struct AttentionOps<'a> {
-    full_post: QkvPost<'a>,
-    full: AttentionFull<'a>,
+    paged: Option<(QkvPost<'a>, AttentionFull<'a>)>,
     swa_post: QkvPost<'a>,
     swa: AttentionSwa<'a>,
     pub commit: SwaCommit<'a>,
@@ -670,25 +669,49 @@ impl<'a> AttentionOps<'a> {
         full: KvLayout,
         sliding: KvLayout,
     ) -> Result<Self> {
+        let paged = (
+            QkvPost::load(programs, heads, AttentionKind::Full, full)?,
+            AttentionFull::load(programs, heads, full)?,
+        );
+        Self::load_with_sliding(programs, heads, sliding, Some(paged))
+    }
+
+    /// Private TP1 BMS binds its own exact-row full attention and seals.
+    /// Never bind an ordinary full writer against a header-bearing pool.
+    pub fn load_bms_sliding(programs: &'a Programs<'a>, sliding: KvLayout) -> Result<Self> {
+        Self::load_with_sliding(programs, 64, sliding, None)
+    }
+
+    fn load_with_sliding(
+        programs: &'a Programs<'a>, heads: usize, sliding: KvLayout,
+        paged: Option<(QkvPost<'a>, AttentionFull<'a>)>,
+    ) -> Result<Self> {
         Ok(Self {
-            full_post: QkvPost::load(programs, heads, AttentionKind::Full, full)?,
-            full: AttentionFull::load(programs, heads, full)?,
+            paged,
             swa_post: QkvPost::load(programs, heads, AttentionKind::Swa, sliding)?,
             swa: AttentionSwa::load(programs, heads, sliding)?,
             commit: SwaCommit::load(programs, heads, sliding)?,
         })
     }
 
+    fn ordinary(&self) -> Result<&(QkvPost<'a>, AttentionFull<'a>)> {
+        self.paged.as_ref().context("ordinary full attention unavailable on an Ergo BMS rank")
+    }
+
+    pub fn is_bms(&self) -> bool { self.paged.is_none() }
+
     /// `_live` twins a bucketed decode graph's attention needs and the package lacks.
     pub fn missing_live(&self) -> Vec<String> {
-        [self.full_post.missing_live(), self.full.missing_live(), self.swa_post.missing_live(),
+        let Some((post, full)) = &self.paged else { return Vec::new() };
+        [post.missing_live(), full.missing_live(), self.swa_post.missing_live(),
             self.swa.missing_live(), self.commit.missing_live()].into_iter().flatten().collect()
     }
 
     /// Loads every attention `_live` twin once bucketed decode resolves active.
     pub fn bind_live(&mut self) -> Result<()> {
-        self.full_post.bind_live()?;
-        self.full.bind_live()?;
+        let (post, full) = self.paged.as_mut().context("Ergo BMS requires eager attention")?;
+        post.bind_live()?;
+        full.bind_live()?;
         self.swa_post.bind_live()?;
         self.swa.bind_live()?;
         self.commit.bind_live()
@@ -696,7 +719,7 @@ impl<'a> AttentionOps<'a> {
 
     /// Validate an [`AttentionFullBatch`] against native operand rules without launching.
     pub fn validate_full(&self, batch: &AttentionFullBatch) -> Result<()> {
-        self.full.validate_launch(batch)
+        self.ordinary()?.1.validate_launch(batch)
     }
 
     /// Launch only `full_post` across all packed or single-sequence rows so
@@ -707,7 +730,7 @@ impl<'a> AttentionOps<'a> {
     /// [`Self::full_attention`] launches covering the populated rows.
     pub unsafe fn full_post_only(&self, post: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
         // SAFETY: caller ensures stream and device lifetimes match Self::load.
-        unsafe { self.full_post.launch(post, stream) }
+        unsafe { self.ordinary()?.0.launch(post, stream) }
     }
 
     /// Launch only `ergo_attention_gqa_*_full_*` over one contiguous row span.
@@ -720,7 +743,7 @@ impl<'a> AttentionOps<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         // SAFETY: AttentionFull::launch validates extents, alignments, and disjointness.
-        unsafe { self.full.launch(batch, stream) }
+        unsafe { self.ordinary()?.1.launch(batch, stream) }
     }
 
     /// # Safety
@@ -765,11 +788,12 @@ impl<'a> AttentionOps<'a> {
             out,
         };
         // Validate both launches before mutating the pool.
-        self.full.validate_launch(&batch)?;
+        let (writer, reader) = self.ordinary()?;
+        reader.validate_launch(&batch)?;
         // SAFETY: both kernels run in order on the caller-owned stream and pool.
         unsafe {
-            self.full_post.launch_live(post, live_rows_ptr, stream)?;
-            self.full.launch_live(&batch, live_rows_ptr, stream)
+            writer.launch_live(post, live_rows_ptr, stream)?;
+            reader.launch_live(&batch, live_rows_ptr, stream)
         }
     }
 

@@ -5,6 +5,7 @@ use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillS
 use cuteafd_transport::ExpertV2SourceKind;
 use super::weights::{Layer, Projection as Weight, RankWeights};
 use crate::shared::{
+    bms_kernels::{bind_seals, SealOwner, SealPrograms},
     dense_trellis::{self, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
     memory::{
         Tag,
@@ -18,7 +19,7 @@ use cuteafd_ffi::{
     dense_trellis::{TrellisDType, TrellisRoute},
     draft_projection::{ProjectionOutput as NativeOutput, ProjectionSchedule},
     ergo::{
-        NormBatch, QkvPostBatch,
+        bms_post, bms_reader, NormBatch, QkvPostBatch,
         core_ops::{AttentionOps, BranchBatch, CoreOps, RouteBatch, SharedBatch},
     },
     native_attention::Fp8Projections,
@@ -157,6 +158,30 @@ fn native_dtype(output: ProjectionOutput) -> NativeOutput {
     }
 }
 
+/// Bind every private full-layer module before sampling free memory. Mount
+/// adds cache views only after placement has fixed the physical pool size.
+pub(super) struct BmsPrograms<'a> {
+    pub(super) writer: bms_post::Writer<'a>,
+    pub(super) reader: bms_reader::Reader<'a>,
+    pub(super) seals: SealPrograms<'a>,
+    pub(super) sliding: KvLayout,
+}
+
+impl<'a> BmsPrograms<'a> {
+    pub(super) fn bind(
+        device: Device<'a>, programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout,
+        sliding: KvLayout,
+    ) -> Result<Self> {
+        let owner = SealOwner::Rows { layout, kv_heads: 8, k_dim: 128, v_dim: 128 };
+        Ok(Self {
+            writer: bms_post::Writer::load(programs, layout)?,
+            reader: bms_reader::Reader::load(programs, layout)?,
+            seals: bind_seals(device, programs, "ergo", layout.program_suffix(), owner)?,
+            sliding,
+        })
+    }
+}
+
 /// A rank-local owner. The two projection arenas are the exact E1 charges.
 /// Native BF16 and compact programs bind only the shapes in this rank's plan.
 pub struct RankCore<'a> {
@@ -168,6 +193,7 @@ pub struct RankCore<'a> {
     head_rows: usize,
     cfg: ErgoConfig,
     pub attention: AttentionOps<'a>,
+    pub(super) bms: Option<BmsPrograms<'a>>,
     math: CoreOps<'a>,
     add: F32Add<'a>,
     narrow: F32Bf16Narrow<'a>,
@@ -348,7 +374,15 @@ impl<'a> RankCore<'a> {
                 "Ergo trellis projection workspace differs from exact plan"
             );
         }
-        let attention = AttentionOps::load(programs, cfg.heads / ranks, full, sliding)?;
+        let (attention, bms) = if let Some(layout) = full.bms_layout() {
+            ensure!(ranks == 1 && (cfg.heads, cfg.kv_heads, cfg.head_dim) == (64, 8, 128)
+                && !layout.rotated() && head_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "Ergo BMS requires the exact TP1 full-layer geometry");
+            let bms = BmsPrograms::bind(device, programs, layout, sliding)?;
+            (AttentionOps::load_bms_sliding(programs, sliding)?, Some(bms))
+        } else {
+            (AttentionOps::load(programs, cfg.heads / ranks, full, sliding)?, None)
+        };
         let add = device.library.f32_add()?;
         let narrow = device.library.f32_bf16_narrow()?;
         Ok((
@@ -361,6 +395,7 @@ impl<'a> RankCore<'a> {
                 head_rows,
                 cfg: cfg.clone(),
                 attention,
+                bms,
                 math,
                 add,
                 narrow,
@@ -452,6 +487,9 @@ impl<'a> RankCore<'a> {
     /// (fp8-compact) and static trellis (MC K6/K8) routes take no `live_rows_ptr`.
     pub fn live_ineligible(&self) -> Vec<String> {
         let mut reasons = Vec::new();
+        if self.attention.is_bms() {
+            reasons.push("Ergo BMS requires exact eager attention".into());
+        }
         if self.fp8.program_names().chain(self.fp8_f32.program_names()).next().is_some() {
             reasons.push(format!("rank {}: static FP8 core projections (fp8-compact view) have no *_live route", self.rank));
         }
@@ -472,6 +510,7 @@ impl<'a> RankCore<'a> {
 
     /// Loads this rank's `_live` twins, on its device, once bucketed decode resolves active.
     pub fn bind_live(&mut self) -> Result<()> {
+        ensure!(!self.attention.is_bms(), "Ergo BMS has no live graph route");
         self.math.bind_live()?;
         self.attention.bind_live()
     }

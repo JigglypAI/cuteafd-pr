@@ -2,7 +2,7 @@
 //! persistent lane stream per rank, native projection/attention and shared
 //! expert operations. No layer-level host synchronization.
 use super::{
-    core::{Branch, ProjectionId, RankCore},
+    core::{BmsPrograms, Branch, ProjectionId, RankCore},
     draft::{MountedDraft, TapPlane, tap_before},
     exchange::{Exchange, Origin, Sent},
     graphs::{JoinedGraphs, Key, Section},
@@ -13,7 +13,7 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
-    bms_kernels::{bind_seals, staging_slot_stride, SealOwner, SealPlane, SealPrograms},
+    bms_kernels::{staging_slot_stride, SealOwner, SealPlane, SealPrograms},
     launch_grid::Fp8QuantizeGrid,
     memory::{
         Tag,
@@ -195,15 +195,12 @@ struct BmsAttention<'a> {
 }
 
 impl<'a> BmsAttention<'a> {
-    fn load(device: Device<'a>, programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout,
-        cache: &RankCache<'_>) -> Result<Self> {
+    fn mount(programs: BmsPrograms<'a>, layout: cuteafd_core::GqaBmsKvLayout, cache: &RankCache<'_>) -> Result<Self> {
+        let BmsPrograms { writer, reader, seals, sliding } = programs;
         let owner = SealOwner::Rows { layout, kv_heads: 8, k_dim: 128, v_dim: 128 };
-        Ok(Self {
-            writer: bms_post::Writer::load(programs, layout)?,
-            reader: bms_reader::Reader::load(programs, layout)?,
-            seals: bind_seals(device, programs, "ergo", layout.program_suffix(), owner)?,
-            commit_layers: cache.bms_commit_planes(owner)?,
-        })
+        ensure!(seals.owner == owner && cache.sliding_format() == sliding,
+            "Ergo BMS rank programs differ from admitted cache formats");
+        Ok(Self { writer, reader, seals, commit_layers: cache.bms_commit_planes(owner)? })
     }
 
     /// # Safety
@@ -337,7 +334,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
     pub fn mount(
         programs: &'a [Programs<'a>],
         cfg: &'r ErgoConfig,
-        ranks: Vec<Rank<'a>>,
+        mut ranks: Vec<Rank<'a>>,
         caches: &'r [RankCache<'a>],
         shape: Shape,
         step: StepTables,
@@ -380,9 +377,14 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     && step.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS
                     && step.stride <= physical_pages,
                     "Ergo BMS requires eager exact TP1 attention without speculation");
-                Some(ranks[0].device().run(|| BmsAttention::load(ranks[0].stream.device, &programs[0], layout, &caches[0]))?)
+                let core = &mut ranks[0].core;
+                ensure!(core.attention.is_bms(), "Ergo BMS cache with ordinary full attention");
+                let bound = core.bms.take().context("Ergo BMS rank programs absent")?;
+                Some(BmsAttention::mount(bound, layout, &caches[0])?)
             }
             None => {
+                ensure!(ranks.iter().all(|r| !r.core.attention.is_bms() && r.core.bms.is_none()),
+                    "Ergo ordinary cache with BMS rank programs");
                 if ranks.len() == 2 {
                     caches[1].bms_layout(None, physical_pages)?;
                 }
@@ -2508,6 +2510,9 @@ mod tests {
         fixture.register_programs(&library, &entries)?;
         fixture.accept_program_launches(&library)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs":entries}))?;
+        // These eight exported full-layer entries exercise the private
+        // writer/reader and seals. A rank also needs its ordinary SWA set.
+        assert!(cuteafd_ffi::ergo::core_ops::AttentionOps::load_bms_sliding(&programs, I8).is_err());
         let device = Device { library: &library, id: 0 };
         let stream = Stream::new(device)?;
         let mut cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
@@ -2520,7 +2525,12 @@ mod tests {
             let cache = RankCache::allocate(device, &cfg, &layout, 2, 4)?;
             let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
             let storage = StepStorage::allocate(device, tables, stream.raw)?;
-            let kernels = BmsAttention::load(device, &programs, cache.bms_layout(tables.staging, 4)?.unwrap(), &cache)?;
+            let format = cache.bms_layout(tables.staging, 4)?.unwrap();
+            let bind = |fmt, swa| BmsPrograms::bind(device, &programs, fmt, swa);
+            let other = if full == I4m { I8I4m } else { I4m };
+            assert!(BmsAttention::mount(bind(other.bms_layout().unwrap(), I8)?, format, &cache).is_err());
+            assert!(BmsAttention::mount(bind(format, cuteafd_core::GqaRowServingLayout::Fp8)?, format, &cache).is_err());
+            let kernels = BmsAttention::mount(bind(format, I8)?, format, &cache)?;
             let a = Sequence { slot: 1, start: 0, rows: 2, pages: &[3], call_end: None };
             let b = Sequence { slot: 0, rows: 1, pages: &[1], ..a };
             let build = |seqs: &[Sequence<'_>], prefill| {

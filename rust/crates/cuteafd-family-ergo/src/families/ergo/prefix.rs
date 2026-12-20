@@ -220,6 +220,7 @@ impl<'a> RankCache<'a> {
         batch.validate()?;
         Ok(batch)
     }
+    pub(super) fn sliding_format(&self) -> cuteafd_core::GqaRowServingLayout { self.layout.sliding_format }
     pub(super) fn bms_pages(&self) -> bool { self.layout.staging.is_some() }
     pub fn layout_ring_rows(&self) -> usize { self.layout.ring.rows as usize }
     pub fn layer(&self, index: usize) -> Result<Buffer> {
