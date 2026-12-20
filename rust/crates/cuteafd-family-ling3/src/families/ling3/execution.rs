@@ -1046,7 +1046,11 @@ impl<'a> Core<'a> {
                 let pending = wave.as_ref().context("Ling Spark landing without its wave")?;
                 ensure!(pending.layer == layer && pending.rows == scope.live, "Ling wave lands on another layer or step");
                 // Outside the captured sections, after both shared expert halves and before
-                // rank zero queues the wait. Keep the wave until all launches succeed.
+                // rank zero queues the wait. A launch error is intentionally fatal to
+                // this identity check. CUDA may report an earlier asynchronous failure,
+                // and silently skipping the hint would invalidate the diagnostic.
+                // Leave the wave unlanded on error. Terminal teardown aborts peer waits
+                // and quiesces the Spark link before draining the rank streams.
                 if scope.prefetch() {
                     for r in &self.ranks {
                         if let Some(l2) = &r.l2 {

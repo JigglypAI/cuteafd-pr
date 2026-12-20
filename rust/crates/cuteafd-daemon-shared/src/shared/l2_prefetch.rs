@@ -59,6 +59,7 @@ enum Budget {
 }
 
 impl L2PrefetchArgs {
+    // Accept an optional leading plus on decimal MiB budgets, as usize parsing does.
     fn parse(&self, default: &str) -> Result<Budget> {
         match self.l2_prefetch.as_deref().unwrap_or(default) {
             "off" => Ok(Budget::Off),
