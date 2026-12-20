@@ -250,6 +250,36 @@ def test_private_bms_refuses_shipping_outputs(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == [table]
 
 
+def test_wip_bms_requires_complete_development_union(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(AOT))
+    import export_b12x_dsv4_aot as union
+
+    argv = ["--output-dir", str(tmp_path), "--wip-ergo-bms", "--capability", "120",
+            "--geometry", ",".join((*union.ERGO_AOT_FAMILIES, "dense_trellis_k6", "expert_reply")),
+            "--dense-trellis-families", "ergo"]
+
+    def refused(*extra, minor=0):
+        with pytest.raises(ValueError, match="--wip-ergo-bms"):
+            union.build_worklist(union.parse_args([*argv, *extra]), SimpleNamespace(major=12, minor=minor))
+
+    monkeypatch.setenv("CUTEAFD_WIP_ERGO_BMS", "ON")
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", "release")
+    refused()
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", "development")
+    monkeypatch.delenv("CUTEAFD_WIP_ERGO_BMS")
+    refused()
+    monkeypatch.setenv("CUTEAFD_WIP_ERGO_BMS", "ON")
+    refused(minor=1)
+    refused("--geometry", "ergo_attention")
+    refused("--dense-trellis-families", "glmf")
+    refused("--only", "gqa_h64_full_i4m")
+    refused("--context-split", "on")
+    for hook in ("_placement_mode", "_catalog_only", "_selected_object_labels", "_program_records"):
+        with monkeypatch.context() as patch:
+            patch.setattr(union, hook, True, raising=False)
+            refused()
+
+
 def test_private_bms_exported_abi():
     path = os.environ.get("ERGO_BMS_MANIFEST")
     if not path:

@@ -366,6 +366,16 @@ if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
   wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
 fi
+# Private qualification is an addition to the full coordinator table, never a slot copy.
+case "${CUTEAFD_WIP_ERGO_BMS:-OFF}" in
+  OFF) ;;
+  ON)
+    [[ "$role" == coordinator && -z "$from_slot" && "$wip_program_family" == ergo &&
+       "$RTX_GPUS" == 1 && "${CUTEAFD_WIP_ERGO_AOT:-OFF}" == ON ]] ||
+      release_die "CUTEAFD_WIP_ERGO_BMS requires a TP1 Ergo --role coordinator build without --from-slot"
+    ;;
+  *) release_die "CUTEAFD_WIP_ERGO_BMS must be ON or OFF" ;;
+esac
 # Live-row namespaces (*_live decode programs, #300): forwarded to the coordinator
 # leg only when set, so an unset build's environment, slot key and native key
 # are unchanged (the build then passes CMake its default, glmf).
@@ -511,6 +521,7 @@ wip_print_build_key_inputs() {
   [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
   [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLDS"
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
+  [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_ERGO_BMS=ON\n'
   [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
 }
 
@@ -2205,6 +2216,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_LFM3_AOT=${CUTEAFD_WIP_LFM3_AOT:-OFF}" \
     -e "CUTEAFD_WIP_LING3_AOT=${CUTEAFD_WIP_LING3_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}" \
+    -e "CUTEAFD_WIP_ERGO_BMS=${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     -e "CUTEAFD_WIP_NEMOCHONK_AOT=${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \

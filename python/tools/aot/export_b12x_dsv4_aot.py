@@ -3612,6 +3612,16 @@ def build_worklist(args, props):
         if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
                 or args.only is not None or args.live_rows or args.context_split != "off"):
             raise ValueError("--ergo-bms-only requires unfiltered SM120 ergo_attention without live rows")
+    if getattr(args, "wip_ergo_bms", False):
+        if (os.environ.get("CUTEAFD_BUILD_KIND") != "development"
+                or os.environ.get("CUTEAFD_WIP_ERGO_BMS") != "ON"
+                or (props.major, props.minor) != (12, 0)
+                or set(geometries) != {*ERGO_AOT_FAMILIES, "dense_trellis_k6", "expert_reply"}
+                or args.dense_trellis_families != "ergo" or args.context_split != "off"
+                or args.only is not None or args.ergo_bms_only or args.allow_nondeterministic_dsa_topk
+                or globals().get("_placement_mode") or globals().get("_catalog_only")
+                or globals().get("_selected_object_labels") is not None or globals().get("_program_records") is not None):
+            raise ValueError("--wip-ergo-bms requires the complete SM120 Ergo WIP coordinator")
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
     from export_b12x_p3d_k3 import FAMILIES as p3d_families, require_p3d_k3
@@ -4438,6 +4448,10 @@ def build_worklist(args, props):
         # it lacks, then its own shapes, after every existing object: no index moves.
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [item for item in shared_draft_bf16_work(ergo=True) if item[:2] not in existing]
+    if getattr(args, "wip_ergo_bms", False):
+        # Append after live twin discovery. The private programs are exact-row only.
+        from export_b12x_ergo_aot import private_bms_work
+        work.extend(private_bms_work())
     return manifest, work
 
 
@@ -4633,6 +4647,7 @@ def parse_args(argv=None):
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
     parser.add_argument("--ergo-bms-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--wip-ergo-bms", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",

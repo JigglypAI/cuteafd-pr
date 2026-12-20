@@ -127,6 +127,14 @@ elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--rtx
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
+case "${CUTEAFD_WIP_ERGO_BMS:-OFF}" in
+  OFF) ;;
+  ON)
+    [[ "$role" == coordinator && "$cuda_arch" == 120 && "$ergo_aot" == ON ]] ||
+      { echo "CUTEAFD_WIP_ERGO_BMS requires the SM120 Ergo coordinator" >&2; exit 2; }
+    ;;
+  *) echo "CUTEAFD_WIP_ERGO_BMS must be ON or OFF" >&2; exit 2 ;;
+esac
 case "$ergo_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_ERGO_AOT must be ON or OFF, got: $ergo_aot" >&2; exit 2 ;; esac
 qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
 case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
@@ -347,6 +355,7 @@ wip_native_key() {
       "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
       "$exlr8_aot" "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
     printf 'host-isas %s\n' "${host_isas[*]}"
+    [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
     [[ -z "${CUTEAFD_WIP_FITQ_SROW_BYTES:-}" ]] || printf 'fitq-srow-bytes %s\n' "$CUTEAFD_WIP_FITQ_SROW_BYTES"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
@@ -487,6 +496,7 @@ cmake \
   -DCUTEAFD_ENABLE_LING3_SPARK_AOT="$( [[ -n "$ling3_spark_worlds" ]] && echo ON || echo OFF)" \
   -DCUTEAFD_ENABLE_LING3_AOT="$( [[ "$role" == coordinator ]] && echo "$ling3_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
+  -DCUTEAFD_WIP_ERGO_BMS="${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
   -DCUTEAFD_ENABLE_NEMOCHONK_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_EXLR8_AOT="$exlr8_aot" \

@@ -384,6 +384,13 @@ set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometr
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --p3c-k3-kv)
 endif()
+if(CUTEAFD_WIP_ERGO_BMS)
+  if(NOT CUTEAFD_BUILD_KIND STREQUAL "development" OR NOT "$ENV{CUTEAFD_WIP_ERGO_BMS}" STREQUAL "ON"
+     OR NOT CUTEAFD_ENABLE_ERGO_AOT OR NOT CUTEAFD_DSV4_CAPABILITY EQUAL 120)
+    message(FATAL_ERROR "Ergo BMS requires an explicit SM120 coordinator WIP build")
+  endif()
+  list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --wip-ergo-bms)
+endif()
 file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_LIST_DIR}/../../../python/tools/aot/live_programs/*.py")
 set(_available_live_row_families)
