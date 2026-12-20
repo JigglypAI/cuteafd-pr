@@ -25,7 +25,8 @@ fn archived_panel_and_f32_row_integrity() {
     let engine = tensor(&row, "log_probs", "F32", &[VOCAB]).unwrap();
     let reference = &bytes[..VOCAB * 2];
     let pos = w.score_from;
-    let observed = score_row(w, pos, reference, engine).unwrap().unwrap();
+    let (observed, compact) = score_row(w, pos, reference, engine).unwrap().unwrap();
+    assert!((record["kl"].as_f64().unwrap() - compact.kl).abs() < 1e-12);
     assert_eq!(record["position"], observed.position);
     assert_eq!(record["argmax"], observed.argmax);
     assert_eq!(record["reference_argmax"], observed.reference_argmax);

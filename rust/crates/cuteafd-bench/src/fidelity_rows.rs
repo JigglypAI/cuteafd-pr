@@ -230,19 +230,7 @@ pub(crate) fn score_compact_with_capture(vocab: usize, window: &Window, dump: &P
         let argmax = engine.iter().enumerate().max_by(|(ia,a),(ib,b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
             .context("empty engine row")?.0 as u32;
         ensure!(argmax == record.argmax, "dump argmax differs from in-band row");
-        let mut chosen = vec![false; vocab];
-        let mut kl = 0.0;
-        for t in &reference.top {
-            chosen[t.id as usize] = true;
-            kl += t.lp.exp() * (t.lp - engine[t.id as usize]);
-        }
-        let peak = engine.iter().zip(&chosen).filter(|(_, selected)| !**selected)
-            .map(|(lp,_)| *lp).fold(f64::NEG_INFINITY, f64::max);
-        let tail = peak + engine.iter().zip(&chosen).filter(|(_,selected)| !**selected)
-            .map(|(lp,_)| (lp - peak).exp()).sum::<f64>().ln();
-        if reference.tail_lp.is_finite() { kl += reference.tail_lp.exp() * (reference.tail_lp - tail); }
-        ensure!(kl.is_finite() && kl >= -1e-10, "invalid compact KL");
-        record.kl = kl.max(0.0);
+        record.kl = compact_kl(reference, &engine)?;
         record.nll = -engine[reference.next as usize];
     }
     if let Some(capture) = capture {
@@ -250,6 +238,23 @@ pub(crate) fn score_compact_with_capture(vocab: usize, window: &Window, dump: &P
     }
     *score = Fidelity::from_records(std::mem::take(&mut score.records));
     Ok(())
+}
+
+/// Top-K plus tail on a validated compact reference and normalized engine row.
+pub(crate) fn compact_kl(reference: &crate::reference::CompactPosition, engine: &[f64]) -> Result<f64> {
+    let mut chosen = vec![false; engine.len()];
+    let mut kl = 0.0;
+    for t in &reference.top {
+        chosen[t.id as usize] = true;
+        kl += t.lp.exp() * (t.lp - engine[t.id as usize]);
+    }
+    let peak = engine.iter().zip(&chosen).filter(|(_, selected)| !**selected)
+        .map(|(lp,_)| *lp).fold(f64::NEG_INFINITY, f64::max);
+    let tail = peak + engine.iter().zip(&chosen).filter(|(_,selected)| !**selected)
+        .map(|(lp,_)| (lp - peak).exp()).sum::<f64>().ln();
+    if reference.tail_lp.is_finite() { kl += reference.tail_lp.exp() * (reference.tail_lp - tail); }
+    ensure!(kl.is_finite() && kl >= -1e-10, "invalid compact KL");
+    Ok(kl.max(0.0))
 }
 
 #[cfg(test)]

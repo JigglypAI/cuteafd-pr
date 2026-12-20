@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
+const MAX_ESTIMATOR_DIFFERENCE: f64 = 1e-4;
 pub const REPOSITORY: &str = "wrldsuksgo2mars/cuteafd-fidelity";
 pub const REVISION: &str = "01a0948a62a478a0a9355dd5b57fe4a49bc6cca0";
 pub const CONFIG: &str = "deepseek_v41-v2_20261005";
@@ -2192,7 +2193,7 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             "dataset lacks paired qualification for {shape}");
         for metric in ["delta_difference", "bound_difference"] {
             let difference = qualification["shapes"][shape][metric].as_f64().context("qualification difference")?;
-            ensure!(difference.is_finite() && difference.abs() <= 1e-4,
+            ensure!(difference.is_finite() && difference.abs() <= MAX_ESTIMATOR_DIFFERENCE,
                 "dataset compact qualification exceeds 1e-4 nat for {shape}/{metric}");
         }
     }

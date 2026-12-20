@@ -165,8 +165,12 @@ For the Flash 1214 EXL3 diagnostics, run `bench fidelity diagnose-full-1214`
 with `--captures DIR --source ARCHIVE --exact-job ID --repeat-job ID --int8-job ID`
 and optionally `--dataset-cache DIR`. Use the original recorder directory and
 the local PeerSwarm registry. Each completed job must log both paths' start
-events, manifest hashes and receipt hashes. The command prints full-vocabulary
-A/A and A/B statistics. Exit zero means the diagnostic completed.
+events, manifest hashes and receipt hashes. The command recomputes full-vocabulary
+and published top-1024-plus-tail A/A and A/B statistics from the same generated
+rows. Each path reports compact
+minus full KL delta and upper-bound differences. Agreement requires both within
+0.0001 nat and matching path diagnostics. Exit zero means the diagnostic completed.
+Agreement alone does not qualify a precision change or alter the reference.
 
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise

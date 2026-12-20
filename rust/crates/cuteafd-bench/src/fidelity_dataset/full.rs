@@ -1,8 +1,8 @@
 //! Read-only, full-distribution evidence for the 1214 exact/INT8 experiment.
 //! No score deserialization, estimator relabeling, or qualification decision.
 use super::{
-    cached_manifest, checked, dataset_identity, digest, panel_documents, parse_panel_window, tensor, REPOSITORY,
-    V41_1214_CONFIG, V41_1214_MANIFEST_SHA256, V41_1214_REVISION,
+    cached_manifest, checked, dataset_identity, digest, panel_documents, tensor, REPOSITORY, V41_1214_CONFIG,
+    V41_1214_MANIFEST_SHA256, V41_1214_REVISION,
 };
 use crate::fidelity_rows::{normalize, RowsManifest, RowsWindow};
 use crate::reference::{Expect, Fidelity, Position, Window};
@@ -33,6 +33,7 @@ pub struct Receipt<'a> {
 pub struct VerifiedFull {
     capture: Capture,
     generated: Fidelity,
+    compact: Fidelity,
     expect: Expect,
 }
 
@@ -91,14 +92,11 @@ impl Panel {
     fn load(cache: &Path, source: &Path) -> Result<Self> {
         let (base, _, manifest) = cached_manifest(cache, REPOSITORY, V41_1214_REVISION, V41_1214_CONFIG)?
             .context("missing pinned 1214 publication")?;
-        let (panel, qualification) = panel_documents(&base, &manifest)?;
+        let (_, qualification) = panel_documents(&base, &manifest)?;
         let identity = dataset_identity(&qualification, &manifest, REPOSITORY, V41_1214_REVISION, V41_1214_CONFIG)?;
-        let windows = panel["windows"]
-            .as_array()
-            .context("missing panel")?
-            .iter()
-            .map(|raw| parse_panel_window(raw, &qualification, &manifest))
-            .collect::<Result<Vec<_>>>()?;
+        // Use the publication's checked top-1024 tensors, including its tie order
+        // and rounded tail mass. Reconstructing them from FP16 would test a different estimator.
+        let windows = super::load(&base, &manifest)?.windows;
 
         // The archived validation binds both seals and the rows.json index. The
         // immutable publication independently authenticates each original FP16 file.
@@ -258,13 +256,14 @@ fn reference_bytes(source: &Path, r: &RowsWindow) -> Result<Vec<u8>> {
 }
 
 /// Read the two complete distributions, including context for integrity only.
-/// No network access, compact tensor decoding or serialized run scores.
+/// Both estimators use the same checked bytes. No network access or saved scores.
 pub fn read(cache: &Path, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> Result<VerifiedFull> {
     ensure!(!dump.is_symlink(), "symlinked capture directory");
     let capture: Capture = serde_json::from_slice(&artifact(dump, "capture.json", receipt.manifest_sha256, 32 << 20)?)?;
     let panel = Panel::load(cache, source)?;
     capture.verify(receipt, &panel)?;
     let mut records = Vec::new();
+    let mut compact = Vec::new();
     for (i, ((w, r), saved)) in panel.windows.iter().zip(&panel.rows.windows).zip(&capture.windows).enumerate() {
         let dir = dump.join(format!("window-{i:03}"));
         let index = artifact(&dir, "manifest.jsonl", saved["index_sha256"].as_str().context("index hash")?, 1 << 20)?;
@@ -291,16 +290,22 @@ pub fn read(cache: &Path, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> 
                 "unexpected tensor data"
             );
             let reference = &bytes[j * VOCAB * 2..(j + 1) * VOCAB * 2];
-            if let Some(position) = score_row(w, pos, reference, raw)? {
+            if let Some((position, estimate)) = score_row(w, pos, reference, raw)? {
                 records.push(position);
+                compact.push(estimate);
             }
         }
     }
     ensure!(records.len() == 22110, "generated coverage differs");
-    Ok(VerifiedFull { capture, generated: Fidelity::from_records(records), expect: panel.expect })
+    Ok(VerifiedFull {
+        capture,
+        generated: Fidelity::from_records(records),
+        compact: Fidelity::from_records(compact),
+        expect: panel.expect,
+    })
 }
 
-fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<Option<Position>> {
+fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<Option<(Position, Position)>> {
     ensure!(reference.len() == 2 * VOCAB && engine.len() == 4 * VOCAB, "invalid row size");
     let lut = crate::fidelity_rows::half_table();
     let mut p: Vec<_> = reference.chunks_exact(2).map(|b| lut[u16::from_le_bytes([b[0], b[1]]) as usize]).collect();
@@ -333,7 +338,7 @@ fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<
     }
     ensure!(kl.is_finite() && kl >= -1e-10, "invalid full KL");
     let next = w.tokens[pos] as usize;
-    Ok(Some(Position {
+    let full = Position {
         window: w.id.clone(),
         block: w.block.clone(),
         bucket: w.bucket.clone(),
@@ -349,7 +354,19 @@ fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<
         ref_nll: -p[next],
         argmax: best as u32,
         reference_argmax: top[0] as u32,
-    }))
+    };
+    let reference = &w.positions[pos - w.score_from];
+    ensure!(reference.pos == pos, "compact row order differs");
+    let compact = Position {
+        kl: crate::fidelity_rows::compact_kl(reference, &q)?,
+        reference_argmax: reference.top[0].id,
+        agree: reference.top[0].id == full.argmax,
+        confident: reference.top[0].lp.exp() >= 0.5,
+        top3_contained: reference.top.iter().take(3).any(|t| t.id == full.argmax),
+        ref_nll: -reference.next_lp,
+        ..full.clone()
+    };
+    Ok(Some((full, compact)))
 }
 
 #[cfg(test)]

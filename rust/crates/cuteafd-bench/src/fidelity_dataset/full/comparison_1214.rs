@@ -1,5 +1,6 @@
 //! Diagnostics for the Flash 1214 EXL3 experiment. There is deliberately no
 //! qualification result here: the independent replay gate is outside this layer.
+use super::super::MAX_ESTIMATOR_DIFFERENCE;
 use super::VerifiedFull;
 use crate::fidelity::{self, CalibratedTripwires, PairedPolicy, Run, PAIRED_BOOTSTRAP, PAIRED_MARGIN, PAIRED_SEED};
 use anyhow::{ensure, Context, Result};
@@ -16,7 +17,8 @@ pub struct BothPaths<'a> {
 #[derive(Serialize)]
 pub struct Diagnostics {
     schema: &'static str,
-    estimator: &'static str,
+    compact_estimator: &'static str,
+    max_estimator_difference: f64,
     policy: PairedPolicy,
     bootstrap: usize,
     seed: u64,
@@ -31,8 +33,23 @@ struct PathStats {
     baseline_job: u64,
     repeat_job: u64,
     candidate_job: u64,
-    noise: Paired,
-    candidate: Paired,
+    noise: Estimators,
+    candidate: Estimators,
+}
+
+#[derive(Serialize)]
+struct Estimators {
+    full_vocab_verified: Paired,
+    compact: Paired,
+    // Signed differences are compact minus direct full vocabulary.
+    delta_difference: f64,
+    bound_difference: f64,
+    diagnostic_pass_matches: bool,
+    estimators_agree: bool,
+}
+
+fn agrees(delta: f64, bound: f64, diagnostic_pass_matches: bool) -> bool {
+    diagnostic_pass_matches && delta.abs() <= MAX_ESTIMATOR_DIFFERENCE && bound.abs() <= MAX_ESTIMATOR_DIFFERENCE
 }
 
 #[derive(Serialize)]
@@ -40,6 +57,8 @@ struct Paired {
     kl_delta_by_block: BTreeMap<String, f64>,
     kl_delta: f64,
     kl_upper95: f64,
+    #[serde(skip)]
+    diagnostic_pass: bool,
     top1_loss: f64,
     top1_upper95: f64,
     positions: usize,
@@ -128,9 +147,20 @@ pub(super) fn expert_precision(
     Ok(precision)
 }
 
-/// Adapt only authenticated rows to the existing statistics engine. This
-/// temporary input is never emitted or accepted from a saved run.
-fn statistics_input(measurement: &VerifiedFull) -> Result<Run> {
+const COMPACT: &str = "reference-top1024-plus-tail";
+
+enum Estimator {
+    Direct,
+    Compact,
+}
+
+/// Only authenticated rows enter the statistics engine. This temporary
+/// input is never emitted or accepted from a saved run.
+fn statistics_input(measurement: &VerifiedFull, estimator: Estimator) -> Result<Run> {
+    let (kind, score) = match estimator {
+        Estimator::Direct => ("full-vocabulary", &measurement.generated),
+        Estimator::Compact => (COMPACT, &measurement.compact),
+    };
     let c = &measurement.capture;
     let mut server = c.server.clone();
     server.as_object_mut().context("missing server")?.remove("build");
@@ -145,7 +175,7 @@ fn statistics_input(measurement: &VerifiedFull) -> Result<Run> {
         reference_sha256: c.reference_sha256.clone(),
         tier: c.tier.clone(),
         path_shape: c.path_shape.clone(),
-        kl_kind: "full-vocabulary".into(),
+        kl_kind: kind.into(),
         verify_rows: None,
         dataset: Some(c.dataset.clone()),
         reference_selection: Some(selection),
@@ -153,7 +183,7 @@ fn statistics_input(measurement: &VerifiedFull) -> Result<Run> {
         engine: c.engine.clone(),
         settings: server,
         seconds: 0.,
-        score: measurement.generated.clone(),
+        score: score.clone(),
         floor_top1: measurement.expect.top1_min,
         floor_kl: measurement.expect.kl_max,
         precision: Some(precision),
@@ -163,8 +193,8 @@ fn statistics_input(measurement: &VerifiedFull) -> Result<Run> {
 
 fn paired(a: &Run, b: &Run) -> Result<Paired> {
     ensure!(
-        [a, b].iter().all(|r| r.tier == "full" && r.kl_kind == "full-vocabulary"),
-        "only direct full-vocabulary statistics are supported"
+        [a, b].iter().all(|r| r.tier == "full" && matches!(r.kl_kind.as_str(), "full-vocabulary" | COMPACT)),
+        "unexpected estimator or tier"
     );
     let result = fidelity::compare(a, b, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED)?;
     ensure!(result.paired_policy == Some(PairedPolicy::StrictBothUpper95), "expected strict full statistics");
@@ -178,6 +208,7 @@ fn paired(a: &Run, b: &Run) -> Result<Paired> {
         kl_delta_by_block,
         kl_delta: result.kl_delta,
         kl_upper95: result.kl_upper95,
+        diagnostic_pass: result.diagnostic_pass.context("missing path diagnostic")?,
         top1_loss: result.top1_loss,
         top1_upper95: result.top1_upper95,
         positions: result.positions,
@@ -191,13 +222,29 @@ fn paired(a: &Run, b: &Run) -> Result<Paired> {
 }
 
 fn path(baseline: &VerifiedFull, repeat: &VerifiedFull, candidate: &VerifiedFull) -> Result<PathStats> {
-    let b = statistics_input(baseline)?;
+    let b = statistics_input(baseline, Estimator::Direct)?;
+    let compact_base = statistics_input(baseline, Estimator::Compact)?;
+    let compare = |arm: &VerifiedFull| -> Result<Estimators> {
+        let full = paired(&statistics_input(arm, Estimator::Direct)?, &b)?;
+        let compact = paired(&statistics_input(arm, Estimator::Compact)?, &compact_base)?;
+        let delta_difference = compact.kl_delta - full.kl_delta;
+        let bound_difference = compact.kl_upper95 - full.kl_upper95;
+        let diagnostic_pass_matches = compact.diagnostic_pass == full.diagnostic_pass;
+        Ok(Estimators {
+            full_vocab_verified: full,
+            compact,
+            delta_difference,
+            bound_difference,
+            diagnostic_pass_matches,
+            estimators_agree: agrees(delta_difference, bound_difference, diagnostic_pass_matches),
+        })
+    };
     Ok(PathStats {
         baseline_job: baseline.job_id(),
         repeat_job: repeat.job_id(),
         candidate_job: candidate.job_id(),
-        noise: paired(&statistics_input(repeat)?, &b)?,
-        candidate: paired(&statistics_input(candidate)?, &b)?,
+        noise: compare(repeat)?,
+        candidate: compare(candidate)?,
     })
 }
 
@@ -209,8 +256,9 @@ pub fn measure(exact: BothPaths<'_>, repeat: BothPaths<'_>, int8: BothPaths<'_>)
     repeat.check("exact", exact.decode)?;
     int8.check("int8", exact.decode)?;
     Ok(Diagnostics {
-        schema: "cuteafd.fidelity.full-1214-diagnostics/1",
-        estimator: "full_vocab_verified",
+        schema: "cuteafd.fidelity.full-1214-diagnostics/2",
+        compact_estimator: COMPACT,
+        max_estimator_difference: MAX_ESTIMATOR_DIFFERENCE,
         policy: PairedPolicy::StrictBothUpper95,
         bootstrap: PAIRED_BOOTSTRAP,
         seed: PAIRED_SEED,
@@ -224,6 +272,15 @@ pub fn measure(exact: BothPaths<'_>, repeat: BothPaths<'_>, int8: BothPaths<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agreement_requires_both_inclusive_bounds_and_matching_path_diagnostics() {
+        assert!(agrees(-1e-4, 1e-4, true));
+        assert!(!agrees(0., 0., false));
+        for outside in [-1.00001e-4, 1.00001e-4, f64::NAN] {
+            assert!(!agrees(outside, 0., true));
+            assert!(!agrees(0., outside, true));
+        }
+    }
     #[test]
     fn repeat_cannot_reuse_a_job_even_on_the_other_path() {
         independent([[1, 1], [2, 2], [3, 3]]).unwrap();
