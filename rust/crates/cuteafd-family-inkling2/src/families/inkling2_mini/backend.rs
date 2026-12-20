@@ -1023,8 +1023,13 @@ mod tests {
         assert!(engine.contains("self.requests.decode.finish_bms_launch();"));
         let scheduler = crate::shared::source_paths::read_shared_source("qwen/scheduler.rs");
         let accept = scheduler.split_once("LaneCommit for Accept").unwrap().1.split_once("fn ready(").unwrap().0;
-        assert!(accept.find("self.engine.accept(").unwrap() < accept.find("seal_commits(sealer").unwrap());
-        assert!(accept.contains("let Some((kept, _)) = verified.kept else { continue }"));
+        let (_, appends) = accept.split_once("self.engine.accept(").expect("accept verified rows");
+        let (_, kept) = appends.split_once("seal_appends(").expect("seal after acceptance");
+        assert!(kept.contains("self.verified.iter().filter_map("));
+        assert!(kept.contains("let (kept, _) = v.kept?"));
+        assert!(kept.contains("v.start..v.start + kept"));
+        let helper = scheduler.split_once("pub fn seal_appends").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(helper.contains("seal_commits(sealer, &seals)"));
     }
 
     #[test]
