@@ -1535,6 +1535,7 @@ pub fn load_while_admitting<T>(pending: Option<PendingSparkAdmission>,
     Ok(loaded)
 }
 
+/// Shared with GLM Flash family admission tests through the test-support feature.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod fitq2_fixture {
@@ -1614,7 +1615,6 @@ pub mod fitq2_fixture {
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]

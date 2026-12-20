@@ -318,3 +318,42 @@ fn glmf_fitq2_admit_local_prefix_with_spark_suffix() -> Result<()> {
     let root = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
     spark_split(1, Some(&root.join("rtx-tp2")))
 }
+
+#[test]
+fn glmf_fitq2_split_validates_ownership_before_package_io() -> Result<()> {
+    use cuteafd_loader_placement::placement::Onboard::{Auto, Layers};
+    let dir = tempfile::tempdir()?;
+    checkpoint(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let absent = dir.path().join("absent");
+    for (onboard, supplied, expected) in [
+        (Auto, false, "requires a pinned RTX prefix"),
+        (Auto, true, "requires a pinned RTX prefix"),
+        (Layers(2), true, "missing FITQ Spark suffix"),
+        (Layers(3), false, "missing FITQ Spark suffix"),
+        (Layers(0), true, "unexpected RTX package"),
+        (Layers(1), false, "missing RTX package"),
+    ] {
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.onboard = onboard;
+        input.spark_ranks = 2;
+        let error = admit_split(
+            &view,
+            input,
+            188,
+            &[1, 0],
+            supplied.then_some(absent.as_path()),
+            &[absent.as_path(); 2],
+            Policy::Exact,
+            ProcessOwners::new((512 << 30, 512 << 30), 8 << 30),
+        )
+        .err()
+        .context("accepted invalid FITQ split")?;
+        assert!(
+            error.to_string().contains(expected),
+            "{onboard:?}, package={supplied}: {error:#}"
+        );
+    }
+    Ok(())
+}

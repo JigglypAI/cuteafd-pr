@@ -149,6 +149,28 @@ impl Rank {
     }
 }
 
+/// Validate the split before either package is opened. A fully local target
+/// uses the separate RTX admission path.
+pub fn pinned_prefix(input: &GlmfInputs<'_>) -> Result<usize> {
+    let Onboard::Layers(count) = input.onboard else {
+        anyhow::bail!("FITQ split requires a pinned RTX prefix");
+    };
+    ensure!(
+        (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&input.spark_ranks),
+        "invalid FITQ Spark world"
+    );
+    let dense = input
+        .cfg
+        .dense
+        .get(..input.layers)
+        .context("invalid FITQ layer inventory")?;
+    ensure!(
+        count < dense.iter().filter(|&&d| !d).count(),
+        "missing FITQ Spark suffix"
+    );
+    Ok(count)
+}
+
 /// Bind a pinned split to the worker package planner before solving the combined
 /// physical contract. The caller keeps the same worker selection for startup.
 pub fn admit_pinned<'a, T>(
@@ -164,24 +186,22 @@ pub fn admit_pinned<'a, T>(
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, T)> {
-    let Onboard::Layers(count) = input.onboard else {
-        anyhow::bail!("FITQ split requires a pinned RTX prefix");
-    };
+    let count = pinned_prefix(&input)?;
     let world = input.spark_ranks;
     ensure!(
-        (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world)
-            && process.spark_rank_caps.len() >= world
+        process.spark_rank_caps.len() >= world
             && process.links.is_empty()
             && process.spark_candidates.is_empty(),
         "invalid FITQ Spark owners"
     );
     let working = GlmfWorkingSet::candidate(&input, count)?;
-    ensure!(
-        !working.spark_layers.is_empty(),
-        "missing FITQ Spark suffix"
-    );
     process.spark_link(&input, false)?;
-    let endpoints = process.links[0].geometry().endpoints;
+    let endpoints = process
+        .links
+        .first()
+        .context("missing FITQ Spark link")?
+        .geometry()
+        .endpoints;
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.routed())?;
     let mut ranks = Vec::new();
     for rank in 0..world {
@@ -195,15 +215,21 @@ pub fn admit_pinned<'a, T>(
         )?;
         let layers = routed_layers(input.cfg, &routed, &inventory)?
             .context("missing FITQ Spark inventory")?;
-        let names = layers[count..]
+        let names = layers
+            .get(count..)
+            .context("invalid FITQ Spark suffix")?
             .iter()
             .map(|l| l.layer_prefix.clone())
             .collect::<Vec<_>>();
         ranks.push(
             names
                 .into_iter()
-                .map(|name| routed.remove(&name).unwrap())
-                .collect::<Vec<_>>(),
+                .map(|name| {
+                    routed
+                        .remove(&name)
+                        .with_context(|| format!("missing staged FITQ Spark layer {name}"))
+                })
+                .collect::<Result<Vec<_>>>()?,
         );
     }
     let (selection, assignments, owners) = validate(
@@ -238,7 +264,7 @@ pub fn admit_pinned<'a, T>(
             .iter()
             .map(|layer| layer.transient_expert_staging_bytes)
             .max()
-            .unwrap();
+            .context("empty FITQ Spark plan set")?;
         spark.push(Rank {
             assignment,
             workspace,

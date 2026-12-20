@@ -12,7 +12,7 @@ use cuteafd_loader_placement::{
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
-pub use spark::admit_pinned;
+pub use spark::{admit_pinned, pinned_prefix};
 use std::rc::Rc;
 
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.

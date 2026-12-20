@@ -82,7 +82,8 @@ fn rtx_requests(
     )
 }
 
-/// Validate one explicit RTX prefix plus Spark TP suffix. No handshakes or device allocations.
+/// Validate one explicit RTX prefix plus Spark TP suffix. Supply an RTX package
+/// exactly when the prefix is nonempty. No handshakes or device allocations.
 pub fn admit_split<'a>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
@@ -98,17 +99,25 @@ pub fn admit_split<'a>(
     crate::shared::placement::SparkAdmission,
 )> {
     use crate::shared::placement::{Fitq2SparkRankInput, SparkAdmission};
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_pinned;
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
+        admit_pinned, pinned_prefix,
+    };
     use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
     use cuteafd_transport::worker_selection::ModelAdmission;
     validate_geometry(&input)?;
+    let count = pinned_prefix(&input)?;
     ensure!(
         spark_packages.len() == input.spark_ranks,
         "missing per-rank FITQ Spark package"
     );
-    let requests = match input.onboard {
-        cuteafd_loader_placement::placement::Onboard::Layers(0) => [0; 2],
-        _ => rtx_requests(&input, rtx_package.context("missing RTX package")?, policy)?,
+    let requests = if count == 0 {
+        ensure!(
+            rtx_package.is_none(),
+            "unexpected RTX package without local expert layers"
+        );
+        [0; 2]
+    } else {
+        rtx_requests(&input, rtx_package.context("missing RTX package")?, policy)?
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let backend = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry));
