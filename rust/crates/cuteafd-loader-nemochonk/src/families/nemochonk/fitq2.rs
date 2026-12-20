@@ -1341,6 +1341,83 @@ pub fn parse_fitq2_routed_layout(manifest: &Value) -> Result<ExpertTileOrder> {
     }
 }
 
+/// Record the Option-C [`ExpertTileOrder`] parsed from `path` into `resolved`, failing closed
+/// if a previous capacity manifest in the same `label` package declared a different tile order.
+pub(crate) fn merge_consistent_tile_order(
+    resolved: &mut Option<ExpertTileOrder>,
+    order: ExpertTileOrder,
+    path: &Path,
+    label: &str,
+) -> Result<()> {
+    if let Some(prev) = *resolved {
+        ensure!(
+            prev == order,
+            "{}: inconsistent {label} Option-C fitq2_routed_layout {:?} disagrees with {:?}",
+            path.display(),
+            order,
+            prev
+        );
+    } else {
+        *resolved = Some(order);
+    }
+    Ok(())
+}
+
+/// Validate `compute` (`[12, 0]` SM120 FP32 output or `[12, 1]` SM121 BF16 output) and
+/// `output_dtype` in one shared helper for both strict target (`Some(expected_compute)`) and
+/// optional manifest-presence (`None`) checks.
+fn verify_fitq2_routed_compute_and_output_dtype(
+    manifest: &Value,
+    expected_compute: Option<[u64; 2]>,
+) -> Result<()> {
+    if let Some(want) = expected_compute {
+        ensure!(
+            matches!(want, [12, 0 | 1]),
+            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] target compute (got {want:?})"
+        );
+    }
+    let raw_compute = match (expected_compute, manifest.get("compute")) {
+        (Some(_), None) => bail!("NemoChonk FITQ 2.0 routed manifest lacks compute"),
+        (None, None) => return Ok(()),
+        (_, Some(v)) => v,
+    };
+    let compute = raw_compute
+        .as_array()
+        .context("NemoChonk FITQ 2.0 routed manifest compute must be a 2-element array")?;
+    let pair = [
+        compute.first().and_then(Value::as_u64),
+        compute.get(1).and_then(Value::as_u64),
+    ];
+    let resolved_compute = match (expected_compute, compute.len(), pair) {
+        (Some(want), 2, [Some(maj), Some(min)]) if [maj, min] == want => [maj, min],
+        (Some(want), _, _) => bail!(
+            "NemoChonk FITQ 2.0 routed manifest compute={compute:?} differs from expected {want:?}"
+        ),
+        (None, 2, [Some(12), Some(min @ (0 | 1))]) => [12, min],
+        (None, _, _) => bail!(
+            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] compute, got {compute:?}"
+        ),
+    };
+    let expected_output = if resolved_compute == [12, 0] {
+        "fp32"
+    } else {
+        "bf16"
+    };
+    let raw_output = match (expected_compute.is_some(), manifest.get("output_dtype")) {
+        (true, None) => bail!("NemoChonk FITQ 2.0 routed manifest lacks output_dtype"),
+        (false, None) => return Ok(()),
+        (_, Some(v)) => v,
+    };
+    let actual_output = raw_output
+        .as_str()
+        .context("NemoChonk FITQ 2.0 routed manifest output_dtype must be a string")?;
+    ensure!(
+        actual_output == expected_output,
+        "NemoChonk FITQ 2.0 compute {resolved_compute:?} routed manifest output_dtype={actual_output:?}; expected {expected_output:?}"
+    );
+    Ok(())
+}
+
 /// Fail-closed check that `layout_dir` contains no row-addressed segments program
 /// (`m{SEGMENT_MAX_ROWS}-segments{,-a8}/v41_exl3.json`), matching `#1042` / `#1076` R2.
 pub(crate) fn reject_fitq2_segments_directory(layout_dir: &Path) -> Result<()> {
@@ -1459,61 +1536,7 @@ pub fn verify_fitq2_routed_manifest(
             "NemoChonk FITQ 2.0 routed manifest intermediate={inter} differs from expected {want_inter}"
         );
     }
-    if let Some([want_maj, want_min]) = expected_compute {
-        ensure!(
-            matches!([want_maj, want_min], [12, 0 | 1]),
-            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] target compute (got [{want_maj}, {want_min}])"
-        );
-        let compute = manifest
-            .get("compute")
-            .and_then(Value::as_array)
-            .context("NemoChonk FITQ 2.0 routed manifest lacks compute")?;
-        ensure!(
-            compute.len() == 2
-                && compute[0].as_u64() == Some(want_maj)
-                && compute[1].as_u64() == Some(want_min),
-            "NemoChonk FITQ 2.0 routed manifest compute={compute:?} differs from expected [{want_maj}, {want_min}]"
-        );
-        let expected_output = if [want_maj, want_min] == [12, 0] {
-            "fp32"
-        } else {
-            "bf16"
-        };
-        let actual_output = manifest
-            .get("output_dtype")
-            .and_then(Value::as_str)
-            .context("NemoChonk FITQ 2.0 routed manifest lacks output_dtype")?;
-        ensure!(
-            actual_output == expected_output,
-            "NemoChonk FITQ 2.0 compute [{want_maj}, {want_min}] routed manifest output_dtype={actual_output:?}; expected {expected_output:?}"
-        );
-    } else if let Some(raw_compute) = manifest.get("compute") {
-        let compute = raw_compute
-            .as_array()
-            .context("NemoChonk FITQ 2.0 routed manifest compute must be a 2-element array")?;
-        let pair = [
-            compute.first().and_then(Value::as_u64),
-            compute.get(1).and_then(Value::as_u64),
-        ];
-        ensure!(
-            compute.len() == 2 && matches!(pair, [Some(12), Some(0 | 1)]),
-            "NemoChonk FITQ 2.0 routed manifest requires SM120 [12, 0] or SM121 [12, 1] compute, got {compute:?}"
-        );
-        if let Some(raw_output) = manifest.get("output_dtype") {
-            let expected_output = if pair == [Some(12), Some(0)] {
-                "fp32"
-            } else {
-                "bf16"
-            };
-            let actual_output = raw_output
-                .as_str()
-                .context("NemoChonk FITQ 2.0 routed manifest output_dtype must be a string")?;
-            ensure!(
-                actual_output == expected_output,
-                "NemoChonk FITQ 2.0 compute {compute:?} routed manifest output_dtype={actual_output:?}; expected {expected_output:?}"
-            );
-        }
-    }
+    verify_fitq2_routed_compute_and_output_dtype(manifest, expected_compute)?;
     let bits: Vec<usize> = manifest
         .get("bits")
         .and_then(Value::as_array)
@@ -1683,17 +1706,7 @@ pub fn fitq2_package_tile_order(
         })?;
         let order = parse_fitq2_routed_layout(&doc)
             .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
-        if let Some(prev) = resolved {
-            ensure!(
-                prev == order,
-                "{}: inconsistent Option-C fitq2_routed_layout {:?} beside {:?}",
-                path.display(),
-                order,
-                prev
-            );
-        } else {
-            resolved = Some(order);
-        }
+        merge_consistent_tile_order(&mut resolved, order, &path, "routed")?;
     }
     resolved.with_context(|| {
         format!(
@@ -1729,17 +1742,7 @@ pub fn fitq2_spark_package_tile_order(
         })?;
         let order = parse_fitq2_routed_layout(&doc)
             .with_context(|| format!("verifying Option-C layout in {}", path.display()))?;
-        if let Some(prev) = resolved {
-            ensure!(
-                prev == order,
-                "{}: inconsistent Spark Option-C fitq2_routed_layout {:?} beside {:?}",
-                path.display(),
-                order,
-                prev
-            );
-        } else {
-            resolved = Some(order);
-        }
+        merge_consistent_tile_order(&mut resolved, order, &path, "Spark")?;
     }
     resolved.with_context(|| {
         format!(
@@ -2494,17 +2497,7 @@ pub fn verify_fitq2_program_bank(
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = parse_fitq2_routed_layout(&doc)
                 .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-            if let Some(prev) = rtx_tile_order {
-                ensure!(
-                    prev == order,
-                    "{}: RTX routed export Option-C layout {:?} disagrees with {:?}",
-                    path.display(),
-                    order,
-                    prev
-                );
-            } else {
-                rtx_tile_order = Some(order);
-            }
+            merge_consistent_tile_order(&mut rtx_tile_order, order, &path, "RTX routed export")?;
             verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
             rtx_routed_manifests_verified += 1;
@@ -2540,17 +2533,7 @@ pub fn verify_fitq2_program_bank(
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = parse_fitq2_routed_layout(&doc)
                 .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-            if let Some(prev) = mtp_tile_order {
-                ensure!(
-                    prev == order,
-                    "{}: MTP routed export Option-C layout {:?} disagrees with {:?}",
-                    path.display(),
-                    order,
-                    prev
-                );
-            } else {
-                mtp_tile_order = Some(order);
-            }
+            merge_consistent_tile_order(&mut mtp_tile_order, order, &path, "MTP routed export")?;
             verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying MTP routed export {}", export_dir.display()))?;
             mtp_routed_manifests_verified += 1;
@@ -2610,17 +2593,12 @@ pub fn verify_fitq2_program_bank(
                 .with_context(|| format!("verifying {}", path.display()))?;
                 let order = parse_fitq2_routed_layout(&doc)
                     .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-                if let Some(prev) = spark_tile_order {
-                    ensure!(
-                        prev == order,
-                        "{}: Spark routed export Option-C layout {:?} disagrees with {:?}",
-                        path.display(),
-                        order,
-                        prev
-                    );
-                } else {
-                    spark_tile_order = Some(order);
-                }
+                merge_consistent_tile_order(
+                    &mut spark_tile_order,
+                    order,
+                    &path,
+                    "Spark routed export",
+                )?;
                 verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
                     .with_context(|| {
                         format!("verifying Spark routed export {}", export_dir.display())

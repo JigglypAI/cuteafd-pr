@@ -3590,6 +3590,145 @@ fn fitq2_item_bytes(dtype: &str) -> u64 {
     }
 }
 
+/// Map a logical NemoChonk tensor name to its FITQ 2.0 `record.layer` using the exact rule of
+/// `quantization/mcq/adapters/nemochonk.py` (`NemoChonkAdapter.record_layer`):
+/// - Every backbone decoder block tensor (`layers.{sub}.*`, including dense FFN sublayers)
+///   carries its owning block's consolidated `mixer_sublayer`.
+/// - Every MTP unit tensor (`mtp_layers.0.*` and `mtp_norm.weight`) carries `cfg.n_layers`.
+/// - Outer tensors (`embed`, `head`, `output.weight`, `mtp_linear.weight`, vision) carry `-1`.
+#[cfg(any(test, feature = "test-support"))]
+fn fitq2_record_layer(cfg: &NemoChonkConfig, name: &str) -> i64 {
+    if name == "mtp_norm.weight" || name.starts_with("mtp_layers.0.") {
+        return cfg.n_layers as i64;
+    }
+    if let Some(rest) = name.strip_prefix("layers.") {
+        let sub: usize = rest
+            .split('.')
+            .next()
+            .expect("layers.<sublayer> prefix")
+            .parse()
+            .expect("numeric sublayer index");
+        if let Some(block) = cfg.blocks.iter().find(|b| {
+            b.mixer_sublayer == sub
+                || matches!(
+                    b.ffn,
+                    crate::families::nemochonk::config::BlockFfn::Dense { sublayer }
+                        | crate::families::nemochonk::config::BlockFfn::Moe { sublayer }
+                        if sublayer == sub
+                )
+        }) {
+            return block.mixer_sublayer as i64;
+        }
+    }
+    -1
+}
+
+/// Materialize the checked-in tiny mixed `fq2p5+fq3p5` + `fq6` NemoChonk FITQ 2.0 snapshot
+/// produced by the REAL `quantization/mcq/fitq2.py` + `NemoChonkAdapter` writer (kept in
+/// byte-for-byte sync by `quantization/tests/test_mcq_nemochonk.py::test_fitq2_writer_tiny_rust_fixture_is_in_sync`).
+///
+/// Copies `config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, and `cuteafd.json`
+/// verbatim and builds each shard file with the real writer's exact safetensors header bytes and
+/// 16 KiB-aligned size. When `populate_payloads` is true, populates every non-pad tensor extent
+/// with deterministic finite/normal values so live loaders (`mount_fitq2_layers`,
+/// `SparkAdmission::plan_fitq2`) can stream real bytes without checking in binary blobs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn materialize_real_writer_fitq2_tiny(dir: &Path, populate_payloads: bool) -> NemoChonkConfig {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const CONFIG_JSON: &[u8] =
+        include_bytes!("../../../../tests/fixtures/fitq2_writer_tiny/config.json");
+    const MANIFEST_JSON: &[u8] =
+        include_bytes!("../../../../tests/fixtures/fitq2_writer_tiny/fitq_manifest.json");
+    const INDEX_JSON: &[u8] =
+        include_bytes!("../../../../tests/fixtures/fitq2_writer_tiny/model.safetensors.index.json");
+    const CUTEAFD_JSON: &[u8] =
+        include_bytes!("../../../../tests/fixtures/fitq2_writer_tiny/cuteafd.json");
+    const SHARD_HEADERS_JSON: &[u8] =
+        include_bytes!("../../../../tests/fixtures/fitq2_writer_tiny/shard_headers.json");
+
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("config.json"), CONFIG_JSON).unwrap();
+    std::fs::write(dir.join("fitq_manifest.json"), MANIFEST_JSON).unwrap();
+    std::fs::write(dir.join("model.safetensors.index.json"), INDEX_JSON).unwrap();
+    std::fs::write(dir.join("cuteafd.json"), CUTEAFD_JSON).unwrap();
+
+    let shard_headers: Value = serde_json::from_slice(SHARD_HEADERS_JSON).unwrap();
+    for (file_name, spec) in shard_headers.as_object().unwrap() {
+        let total_bytes = spec["bytes"].as_u64().unwrap();
+        let data_offset = spec["data_offset"].as_u64().unwrap();
+        let header_str = spec["header"].as_str().unwrap();
+        let header_bytes = header_str.as_bytes();
+        assert_eq!(8 + header_bytes.len() as u64, data_offset);
+
+        let mut f = std::fs::File::create(dir.join(file_name)).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header_bytes).unwrap();
+        f.set_len(total_bytes).unwrap();
+
+        if populate_payloads {
+            let parsed_hdr: Value = serde_json::from_str(header_str.trim()).unwrap();
+            for (idx, (tensor_name, entry)) in parsed_hdr.as_object().unwrap().iter().enumerate() {
+                if tensor_name == "__metadata__" || tensor_name.starts_with("__fitq_") {
+                    continue;
+                }
+                let offsets = entry["data_offsets"].as_array().unwrap();
+                let start = offsets[0].as_u64().unwrap();
+                let end = offsets[1].as_u64().unwrap();
+                let len = (end - start) as usize;
+                let dtype = entry["dtype"].as_str().unwrap();
+                let mut buf = vec![0u8; len];
+                let tag = (idx as u32).wrapping_add(1);
+                if tensor_name.ends_with(".s_row") {
+                    for i in 0..(len / 4) {
+                        let mag = ((i + idx) % 29 + 1) as f32 * 0.0625;
+                        buf[i * 4..i * 4 + 4].copy_from_slice(&mag.to_le_bytes());
+                    }
+                } else if tensor_name.ends_with(".signs") || tensor_name.ends_with(".out_signs") {
+                    for w in 0..(len / 4) {
+                        let v = 0xA55A_3C3Cu32
+                            ^ tag.wrapping_mul(0x9E37_79B9)
+                            ^ (w as u32).wrapping_mul(0x0101_0101);
+                        buf[w * 4..w * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                } else if tensor_name.ends_with(".streams") {
+                    for w in 0..(len / 4) {
+                        let v = 0x1357_9BDFu32
+                            .wrapping_add(tag.wrapping_mul(17))
+                            .wrapping_add((w as u32).wrapping_mul(31));
+                        buf[w * 4..w * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                } else {
+                    match dtype {
+                        "F32" => {
+                            for i in 0..(len / 4) {
+                                let val = ((i % 19) as f32 + 1.0) * 0.125;
+                                buf[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+                            }
+                        }
+                        "BF16" => {
+                            for i in 0..(len / 2) {
+                                let bits = 0x3F80u16 | (((i + idx) as u16 & 0x0F) << 3);
+                                buf[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                            }
+                        }
+                        _ => {
+                            for (i, b) in buf.iter_mut().enumerate() {
+                                *b = 1 + ((i + idx) % 251) as u8;
+                            }
+                        }
+                    }
+                }
+                f.seek(SeekFrom::Start(data_offset + start)).unwrap();
+                f.write_all(&buf).unwrap();
+            }
+        }
+    }
+
+    let cfg_json: Value = serde_json::from_slice(CONFIG_JSON).unwrap();
+    NemoChonkConfig::from_params(&cfg_json).expect("valid real-writer NemoChonk FITQ 2.0 config")
+}
+
 /// Write a complete synthetic native FITQ 2.0 NemoChonk checkpoint (`config.json`,
 /// `fitq_manifest.json`, `model.safetensors.index.json`, 16 KiB-aligned sparse/populated
 /// safetensors shards, `cuteafd.json`, and optional `reply-ref` sidecar).
@@ -3783,20 +3922,16 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
             if !routed_seen.insert(name.clone()) {
                 continue;
             }
-            let (layer_id, expert_idx, proj) = if is_mtp_routed {
+            let layer_id = fitq2_record_layer(&cfg, name);
+            let (expert_idx, proj) = if is_mtp_routed {
                 let tail = name.strip_prefix("mtp_layers.0.experts.").unwrap();
                 let (e_str, rest) = tail.split_once('.').unwrap();
-                let e: usize = e_str.parse().unwrap();
-                let p = rest.strip_suffix(".weight").unwrap();
-                (cfg.n_layers as i64, e, p)
+                (e_str.parse::<usize>().unwrap(), rest.strip_suffix(".weight").unwrap())
             } else {
                 let tail = name.strip_prefix("layers.").unwrap();
-                let (l_str, rest) = tail.split_once(".experts.").unwrap();
+                let (_, rest) = tail.split_once(".experts.").unwrap();
                 let (e_str, tail2) = rest.split_once('.').unwrap();
-                let l: i64 = l_str.parse().unwrap();
-                let e: usize = e_str.parse().unwrap();
-                let p = tail2.strip_suffix(".weight").unwrap();
-                (l, e, p)
+                (e_str.parse::<usize>().unwrap(), tail2.strip_suffix(".weight").unwrap())
             };
             let moe = &cfg.moe;
             let [n, k] = if proj == "w1" {
@@ -3829,7 +3964,7 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 &mut next_part,
                 name.clone(),
                 layer_id,
-                if proj == "w1" { "expert_w1" } else { "expert_w2" },
+                "expert",
                 code,
                 [n, k],
                 sign_in,
@@ -3840,14 +3975,8 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
 
         if keep_names.contains(name.as_str()) {
             let stem = name.strip_suffix(".weight").unwrap();
-            let layer_id = if name == "output.weight" {
-                -1
-            } else if name.starts_with("mtp_layers.0.") {
-                cfg.n_layers as i64
-            } else {
-                let tail = name.strip_prefix("layers.").unwrap();
-                tail.split('.').next().unwrap().parse::<i64>().unwrap()
-            };
+            let layer_id = fitq2_record_layer(&cfg, name);
+            let role = if name == "output.weight" { "head" } else { "core" };
             if opts.exact_core_stem.as_deref() == Some(stem) {
                 let data = next_part("data", "BF16", shape.clone());
                 let json_base = json!({
@@ -3855,7 +3984,7 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                     "dtype": "BF16",
                     "shape": shape,
                     "layer": layer_id,
-                    "role": "core",
+                    "role": role,
                     "parts": { "data": data.key },
                 });
                 recs.push(PlannedRec {
@@ -3884,7 +4013,7 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 &mut next_part,
                 name.clone(),
                 layer_id,
-                "core",
+                role,
                 code,
                 [shape[0], shape[1]],
                 sign_in,
@@ -3903,13 +4032,7 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
             "U32" => "U32",
             other => panic!("unexpected fixture exact dtype {other}"),
         };
-        let layer_id = if let Some(rest) = name.strip_prefix("layers.") {
-            rest.split('.').next().unwrap().parse::<i64>().unwrap()
-        } else if name.starts_with("mtp_layers.0.") {
-            cfg.n_layers as i64
-        } else {
-            -1
-        };
+        let layer_id = fitq2_record_layer(&cfg, name);
         let data = next_part("data", dtype_static, shape.clone());
         let json_base = json!({
             "kind": "exact",
@@ -4113,10 +4236,10 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
         "snapshot": "2.0-dev",
         "partial": null,
         "names": {
-            "embedding": "tok_embeddings",
+            "embedding": "tok_embeddings.weight",
             "experts": "experts",
-            "head": "output",
-            "layers": "layers",
+            "head": "output.weight",
+            "layers": "layers.",
         },
         "shards": shards_meta,
         "weights_sha256": weights_sha256,
@@ -7344,5 +7467,124 @@ mod fitq2_native_tests {
         .unwrap()
         .expect("FITQ 2.0 MTP plan");
         assert!(!mtp_plan.spark);
+    }
+
+    #[test]
+    fn real_writer_fitq2_tiny_manifest_parses_stages_and_locks_synthetic_layer_map() {
+        use crate::families::nemochonk::fitq2::{
+            plan_core_dense_staging, plan_core_exact_staging, plan_mtp_routed_staging,
+            plan_trunk_routed_staging, Fitq2Catalog,
+        };
+        use cuteafd_loader_placement::formats::fitq2::{layers, ExpertTileOrder};
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+
+        // 1. Open and exhaustively validate the exact package emitted by the REAL
+        //    `quantization/mcq/fitq2.py` + `NemoChonkAdapter` writer (zero hand-edited layers!).
+        let real_dir = tempfile::tempdir().unwrap();
+        let cfg = materialize_real_writer_fitq2_tiny(real_dir.path(), false);
+        assert_eq!(cfg.n_layers, 9);
+        assert_eq!(cfg.blocks.len(), 5);
+        let view = CheckpointView::select(real_dir.path(), CoreView::Original).unwrap();
+        assert_eq!(layers(&view).unwrap(), 9);
+        let manifest = view.fitq2().expect("real-writer FITQ 2.0 manifest");
+
+        // Verify the real writer emitted runtime consolidated sublayer indices for MoE blocks
+        // (sublayers 3 and 5, NOT block indices 2 and 3) and `cfg.n_layers == 9` for MTP (NOT 5).
+        for sub in [3usize, 5usize] {
+            for e in 0..cfg.moe.num_experts {
+                for leaf in ["w1", "w2"] {
+                    let key = format!("layers.{sub}.experts.{e}.{leaf}.weight");
+                    assert_eq!(
+                        manifest.records[&key].layer, sub as i64,
+                        "real writer {key} must carry consolidated sublayer {sub}"
+                    );
+                }
+            }
+        }
+        for e in 0..cfg.moe.num_experts {
+            for leaf in ["w1", "w2"] {
+                let key = format!("mtp_layers.0.experts.{e}.{leaf}.weight");
+                assert_eq!(
+                    manifest.records[&key].layer, 9,
+                    "real writer {key} must carry cfg.n_layers=9"
+                );
+            }
+        }
+        assert_eq!(manifest.records["tok_embeddings.weight"].layer, -1);
+        assert_eq!(manifest.records["output.weight"].layer, -1);
+        assert_eq!(manifest.records["mtp_norm.weight"].layer, 9);
+        assert_eq!(manifest.records["layers.1.ffn.ffn.w1.weight"].layer, 0);
+
+        for tp in [1usize, 2usize] {
+            let cat = Fitq2Catalog::open(&cfg, &view, tp).unwrap();
+            assert!(cat.has_mtp && cat.mtp_routed_is_fitq2);
+            for rank in 0..tp {
+                let dense = plan_core_dense_staging(&cfg, &cat, manifest, rank, tp, false).unwrap();
+                let exact = plan_core_exact_staging(&cfg, &cat, manifest, rank, tp, false).unwrap();
+                assert!(!dense.is_empty() && !exact.verbatim.is_empty());
+                let rtx_routed = plan_trunk_routed_staging(
+                    &cfg,
+                    &cat,
+                    &view,
+                    tp,
+                    rank,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                )
+                .unwrap();
+                assert_eq!(rtx_routed.keys().copied().collect::<Vec<_>>(), vec![3, 5]);
+                let spark_routed = plan_trunk_routed_staging(
+                    &cfg,
+                    &cat,
+                    &view,
+                    tp,
+                    rank,
+                    true,
+                    ExpertTileOrder::N64Major,
+                )
+                .unwrap();
+                assert_eq!(spark_routed.keys().copied().collect::<Vec<_>>(), vec![3, 5]);
+            }
+            let mtp_routed =
+                plan_mtp_routed_staging(&cat, &view, ExpertTileOrder::InputMajor)
+                    .unwrap()
+                    .expect("real-writer FITQ 2.0 MTP plan");
+            assert_eq!(mtp_routed.layer_prefix, "mtp_layers.0");
+            assert!(!mtp_routed.spark);
+        }
+
+        // 2. Prove `write_fitq2_nemochonk_snapshot_with_sha` (used for full-scale Nano/Flash
+        //    sizing tests) matches the real writer's `record -> layer` map on EVERY non-sign
+        //    record, so synthetic fixtures can never drift from the real writer again.
+        let real_cfg_json: Value =
+            serde_json::from_slice(&std::fs::read(real_dir.path().join("config.json")).unwrap())
+                .unwrap();
+        let synth_dir = tempfile::tempdir().unwrap();
+        write_fitq2_nemochonk_snapshot_with_sha(
+            synth_dir.path(),
+            &real_cfg_json,
+            &Fitq2FixtureOpts {
+                include_mtp: true,
+                include_vision: false,
+                mtp_routed_fitq2: true,
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                ..Default::default()
+            },
+            &|bytes: &[u8]| format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)),
+        );
+        let synth_view = CheckpointView::select(synth_dir.path(), CoreView::Original).unwrap();
+        let synth_manifest = synth_view.fitq2().unwrap();
+        let non_sign_layers = |m: &cuteafd_loader_io::formats::fitq2::Manifest| -> std::collections::BTreeMap<String, i64> {
+            m.records
+                .iter()
+                .filter(|(_, r)| r.kind != cuteafd_loader_io::formats::fitq2::Kind::Signs)
+                .map(|(k, r)| (k.clone(), r.layer))
+                .collect()
+        };
+        assert_eq!(
+            non_sign_layers(synth_manifest),
+            non_sign_layers(manifest),
+            "synthetic NemoChonk FITQ 2.0 fixture layer map drifted from real mcq/fitq2.py writer"
+        );
     }
 }

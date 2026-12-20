@@ -2519,7 +2519,10 @@ mod tests {
     -> Result<()> {
         use crate::shared::experts::exl3::{
             execution::Exl3Execution,
-            fitq2::{mount_fitq2_layers, rank_arena_layout, residency_for_fitq2_layer, spark_slice_for_fitq2},
+            fitq2::{
+                mount_fitq2_layers, rank_arena_layout, residency_for_fitq2_layer,
+                spark_slice_for_fitq2, verify_fitq2_layer_identity,
+            },
         };
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_nemochonk::{
@@ -2532,7 +2535,7 @@ mod tests {
             },
             placement::families::nemochonk as recipe,
             plan::families::nemochonk::tests::{
-                flash_params_json, nano_params_json, tiny_params_json,
+                flash_params_json, materialize_real_writer_fitq2_tiny, nano_params_json,
                 write_fitq2_nemochonk_snapshot_with_sha,
                 write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
                 Fitq2FixtureOpts,
@@ -2694,7 +2697,11 @@ mod tests {
                     assert_eq!(slice.layer, sample_sub as u32);
                     assert!(slice.projection_counts.iter().all(|c| c[0] == 0));
 
-                    // Single rank-wide arena byte parity against `routed_layers_fitq2`!
+                    // Single rank-wide arena byte parity against `routed_layers_fitq2` AND
+                    // non-circular hand-computed literal byte assertions for Nano TP1 / TP2
+                    // (Review #3812 IMPORTANT: derived directly from codes, bits per expert,
+                    // FP32 row scales + 16 B Q-tier headers, F16 signs, descriptors, and 256 B
+                    // region-start alignment — NEVER circularly from `arena_regions`).
                     let inv_routed = routed_layers_fitq2(&cfg, &cat, &view, tp, 2)?;
                     let plan_refs: Vec<&_> = sublayers.iter().map(|s| &trunk_plans[s]).collect();
                     let arena = rank_arena_layout(0, "fitq2", &plan_refs)?;
@@ -2707,6 +2714,100 @@ mod tests {
                         arena.bytes() as u64,
                         "{label} TP{tp}: routed_layers_fitq2 must match rank_arena_layout byte-for-byte"
                     );
+                    if label == "Nano" {
+                        // Nano geometry: E=512 (256 experts fq2p5 @ 80 B/tile + 256 experts fq3p5 @ 112 B/tile,
+                        // 2 tiers -> stride=1024), hidden=768 (48 tiles), global_inter=4096 (256 tiles),
+                        // ungated (2 projections: w1/up + w2/down; no gate_suh), 28 MoE layers.
+                        // Descriptors: descriptor_map (3*1024*4=12_288) + global_to_combined (512*4=2_048)
+                        //            + dummy_scales (4 -> +252 B pad) + unit_scales (512*4=2_048) = 16_388 B.
+                        // Row-scale headers: 4 tables (tier{0,1}_{w13,w2}_srow) * 16 B = 64 B.
+                        // 256-byte region-start alignment padding inside 1 layer:
+                        //   +252 B after dummy_scales (4 B) + 3 * 240 B after the first three srow tables
+                        //   (each is 16 mod 256) = 972 B; inter-layer pad after final srow = 240 B.
+                        const NANO_MOE_LAYERS: u64 = 28;
+                        const NANO_DESCRIPTORS: u64 = 16_388;
+                        const NANO_SROW_HEADERS: u64 = 64;
+                        const NANO_LAYER_ALIGN_PAD: u64 = 972;
+                        const NANO_INTER_LAYER_PAD: u64 = 240;
+
+                        // TP1 (local_inter=4096 -> 48*256=12_288 tiles/proj):
+                        //   tiles: 256*12_288*80*2 (fq2p5 w13+w2 = 503_316_480)
+                        //        + 256*12_288*112*2 (fq3p5 w13+w2 = 704_643_072) = 1_207_959_552 B
+                        //   srow:  2 * (256*4096*4 + 256*768*4) = 9_961_472 B
+                        //   signs: up_suh (1024*768*2=1_572_864) + down_svh (1_572_864)
+                        //        + inter_rot (1024*4096*2*2=16_777_216) = 19_922_944 B
+                        //   payload = 1_237_860_420 B; unrounded 1-layer arena = 1_237_861_392 B
+                        //   unrounded 28-layer arena = 28 * 1_237_861_392 + 27 * 240 = 34_660_125_456 B
+                        const NANO_TP1_TILES: u64 = 1_207_959_552;
+                        const NANO_TP1_SROW: u64 = 9_961_472;
+                        const NANO_TP1_SIGNS: u64 = 19_922_944;
+                        const NANO_TP1_LAYER_UNROUNDED: u64 = 1_237_861_392;
+                        const NANO_TP1_RANK_UNROUNDED: u64 = 34_660_125_456;
+
+                        // TP2 half (local_inter=2048 -> 48*128=6_144 tiles/proj):
+                        //   tiles: 256*6_144*80*2 (251_658_240)
+                        //        + 256*6_144*112*2 (352_321_536) = 603_979_776 B
+                        //   srow:  2 * (256*2048*4 + 256*768*4) = 5_767_168 B
+                        //   signs: up_suh (1_572_864) + down_svh (1_572_864)
+                        //        + inter_rot (1024*2048*2*2=8_388_608) = 11_534_336 B
+                        //   payload = 621_297_732 B; unrounded 1-layer arena = 621_298_704 B
+                        //   unrounded 28-layer arena = 28 * 621_298_704 + 27 * 240 = 17_396_370_192 B
+                        const NANO_TP2_TILES: u64 = 603_979_776;
+                        const NANO_TP2_SROW: u64 = 5_767_168;
+                        const NANO_TP2_SIGNS: u64 = 11_534_336;
+                        const NANO_TP2_LAYER_UNROUNDED: u64 = 621_298_704;
+                        const NANO_TP2_RANK_UNROUNDED: u64 = 17_396_370_192;
+
+                        assert_eq!(sublayers.len() as u64, NANO_MOE_LAYERS);
+                        let sample_plan = &trunk_plans[&sample_sub];
+                        let signs_total = sample_plan.matrix_bytes.input_signs
+                            + sample_plan.matrix_bytes.output_signs
+                            + sample_plan.replicated_rotation_bytes;
+                        let (exp_tiles, exp_srow, exp_signs, exp_layer, exp_rank) = if tp == 1 {
+                            (
+                                NANO_TP1_TILES,
+                                NANO_TP1_SROW,
+                                NANO_TP1_SIGNS,
+                                NANO_TP1_LAYER_UNROUNDED,
+                                NANO_TP1_RANK_UNROUNDED,
+                            )
+                        } else {
+                            (
+                                NANO_TP2_TILES,
+                                NANO_TP2_SROW,
+                                NANO_TP2_SIGNS,
+                                NANO_TP2_LAYER_UNROUNDED,
+                                NANO_TP2_RANK_UNROUNDED,
+                            )
+                        };
+                        assert_eq!(
+                            exp_layer,
+                            exp_tiles
+                                + exp_srow
+                                + NANO_SROW_HEADERS
+                                + exp_signs
+                                + NANO_DESCRIPTORS
+                                + NANO_LAYER_ALIGN_PAD
+                        );
+                        assert_eq!(
+                            exp_rank,
+                            NANO_MOE_LAYERS * exp_layer
+                                + (NANO_MOE_LAYERS - 1) * NANO_INTER_LAYER_PAD
+                        );
+                        assert_eq!(sample_plan.matrix_bytes.tiles, exp_tiles);
+                        assert_eq!(sample_plan.matrix_bytes.row_scales, exp_srow);
+                        assert_eq!(sample_plan.srow_header_bytes, NANO_SROW_HEADERS);
+                        assert_eq!(signs_total, exp_signs);
+                        assert_eq!(sample_plan.descriptor_bytes, NANO_DESCRIPTORS);
+                        assert_eq!(sample_plan.arena_alignment_bytes, NANO_LAYER_ALIGN_PAD);
+                        assert_eq!(sample_plan.arena_bytes, exp_layer);
+                        assert_eq!(
+                            if tp == 1 { inv_routed[0].whole.bytes() } else { inv_routed[0].halves.bytes() },
+                            exp_layer
+                        );
+                        assert_eq!(packed.bytes(), exp_rank);
+                        assert_eq!(arena.bytes() as u64, exp_rank);
+                    }
                 }
 
                 // Validate ungated MTP layer 0 (`V41Exl3Layer::Dspark(0)`) against `rtx-tp1`.
@@ -2777,8 +2878,10 @@ mod tests {
         }
 
         // 2. Multi-layer single rank-wide `DeviceWeightArena` mount via `mount_fitq2_layers`
-        //    on `tiny_params_json()` (proving EXACTLY ONE CUDA allocation for ALL trunk layers
-        //    and ONE allocation for MTP `V41Exl3Layer::Dspark(0)`, with zero per-layer allocs).
+        //    directly on the REAL `quantization/mcq/fitq2.py` + `NemoChonkAdapter` writer fixture
+        //    (`fitq2_writer_tiny`, `n_layers=9`, MoE sublayers 3 & 5, MTP layer 9 — zero hand-edited
+        //    layer numbers), proving `verify_fitq2_layer_identity` + EXACTLY ONE CUDA allocation for
+        //    ALL trunk layers and ONE allocation for MTP `V41Exl3Layer::Dspark(0)`.
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -2788,22 +2891,8 @@ mod tests {
             library: &library,
             id: 0,
         };
-        let mut multi_moe_params = tiny_params_json();
-        multi_moe_params["n_layers"] = serde_json::json!(8);
-        multi_moe_params["hybrid_layer_pattern"] = serde_json::json!("M-M*EMEM");
-        multi_moe_params["dsa"]["sharing"] = serde_json::json!("off,off,off,full,off,off,off,off");
         let tiny_dir = tempfile::tempdir_in(fixture.directory())?;
-        let tiny_cfg = write_fitq2_nemochonk_snapshot_with_sha(
-            tiny_dir.path(),
-            &multi_moe_params,
-            &Fitq2FixtureOpts {
-                include_mtp: true,
-                mtp_routed_fitq2: true,
-                populate_payloads: true,
-                ..Default::default()
-            },
-            &sha,
-        );
+        let tiny_cfg = materialize_real_writer_fitq2_tiny(tiny_dir.path(), true);
         let tiny_view = CheckpointView::select(tiny_dir.path(), CoreView::Original)?;
         let tiny_cat = Fitq2Catalog::open(&tiny_cfg, &tiny_view, 1)?;
         let trunk_map = plan_trunk_routed_staging(
@@ -2815,8 +2904,15 @@ mod tests {
             false,
             ExpertTileOrder::InputMajor,
         )?;
-        assert!(trunk_map.len() >= 2, "tiny fixture needs >=2 MoE layers to verify single rank arena");
+        assert_eq!(
+            trunk_map.keys().copied().collect::<Vec<_>>(),
+            vec![3, 5],
+            "real-writer tiny fixture must stage consolidated MoE sublayers 3 and 5"
+        );
         assert!(trunk_map.values().all(|p| !p.spark));
+        for (&sub, plan) in &trunk_map {
+            verify_fitq2_layer_identity(V41Exl3Layer::Backbone(sub), plan, Some(&tiny_view))?;
+        }
 
         // #3792 BLOCKER 1 & IMPORTANT 3: `mount_fitq2_layers` rejects spark=true plans AND
         // swapped layer identity before performing any CUDA allocation.
@@ -2883,6 +2979,7 @@ mod tests {
         let mtp_plan = plan_mtp_routed_staging(&tiny_cat, &tiny_view, ExpertTileOrder::N64Major)?
             .expect("tiny FITQ 2.0 MTP plan");
         assert!(!mtp_plan.spark);
+        verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp_plan, Some(&tiny_view))?;
         let mtp_res = residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &mtp_plan)?;
         let mtp_allocs_before = fixture.events()?.matches('D').count();
         let mounted_mtp = mount_fitq2_layers(

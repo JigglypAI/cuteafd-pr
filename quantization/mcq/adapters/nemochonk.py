@@ -219,6 +219,7 @@ class Adapter:
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
     whole_documents = True
+    fitq_names = dict(embedding="tok_embeddings.weight", experts="experts", head="output.weight", layers="layers.")
     # rotation = "wide" rotates every input over its largest power of two (512 for the hidden 5,632 and the latent
     # 1,536, 4,096 for the DSA heads). The inputs the engine's tensor-parallel layouts split keep 128 per shard
     # (cuteafd-loader-nemochonk weights.rs ``share``): the GDP heads into ``wo``, the inner axis of the dense FFN and
@@ -308,6 +309,16 @@ class Adapter:
     def _expert_prefix(self, unit):
         index = self._index(unit)
         return MTP_UNIT_PREFIX if index == self.layers else f"layers.{self._spec(index).mixer_sublayer_idx}."
+
+    def record_layer(self, unit):
+        """A FITQ 2.0 record's ``layer``: each decoder block's consolidated mixer sublayer index (the sublayer its
+        routed experts live under), ``config.n_sublayers`` (``params.json``'s ``n_layers``) for MTP, else -1."""
+        index = self._index(unit)
+        if index is None:
+            return -1
+        if index == self.layers:
+            return self.config.n_sublayers
+        return self._spec(index).mixer_sublayer_idx
 
     def _meta(self, index):
         """A fresh reference module of one block (``layers`` is the MTP block), on the meta device."""

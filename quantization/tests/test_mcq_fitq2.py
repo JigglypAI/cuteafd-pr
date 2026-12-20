@@ -660,6 +660,29 @@ def test_plan_from_an_adapter(tmp_path):
         fitq2.Plan.from_adapter(stub, core_code="fq4")
 
 
+def test_unit_layer_delegates_to_adapter_record_layer_hook(tmp_path):
+    """Adapters whose units are logical blocks (e.g. NemoChonk) override ``record_layer(unit)`` so FITQ 2.0 records
+    carry the runtime's consolidated sublayer index and ``n_layers`` for MTP; other adapters keep the default rule."""
+    stub = StubAdapter(tmp_path)
+    assert fitq2.unit_layer(stub, "embed", ["mtp"]) == -1
+    assert fitq2.unit_layer(stub, "layer-00", ["mtp"]) == 0
+    assert fitq2.unit_layer(stub, "layer-01", ["mtp"]) == 1
+    assert fitq2.unit_layer(stub, "head", ["mtp"]) == -1
+    assert fitq2.unit_layer(stub, "mtp", ["mtp"]) == 2
+
+    remapped = {"embed": -1, "layer-00": 3, "layer-01": 7, "head": -1, "mtp": 12}
+    stub.record_layer = remapped.__getitem__
+    for unit, expected in remapped.items():
+        assert fitq2.unit_layer(stub, unit, ["mtp"]) == expected
+    plan = fitq2.Plan.from_adapter(stub)
+    assert plan.records["model.layers.0.mlp.experts.0.down_proj.weight"]["layer"] == 3
+    assert plan.records["model.layers.1.mlp.experts.1.gate_proj.weight"]["layer"] == 7
+    assert plan.records["mtp.layers.0.mlp.experts.0.down_proj.weight"]["layer"] == 12
+    assert plan.records["L3.in.experts.k256"]["layer"] == 3
+    assert plan.records["L12.in.mtp.k256"]["layer"] == 12
+    assert plan.records["lm_head.weight"]["layer"] == -1
+
+
 RECIPE = """adapter = "qwen4_moe"
 source = "{source}"
 codebooks = {codebooks}

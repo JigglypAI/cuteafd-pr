@@ -118,6 +118,8 @@ pub fn header_inventory_for(
                     &fp8_core,
                 )?;
                 let core_arena = WeightArenaLayout::new("nemochonk.mtp.weights", core)?;
+                // Sizing-only: both Option-C tile orders (`InputMajor` / `N64Major`) have
+                // identical byte sizes; runtime loading resolves the package's actual order.
                 let mtp_plan = fitq2::plan_mtp_routed_staging(
                     &catalog,
                     view,

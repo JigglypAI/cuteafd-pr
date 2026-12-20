@@ -231,7 +231,8 @@ def test_adapter_keeps_the_template_contract_and_pins_the_reference_it_executes(
     import inspect
     public = lambda cls: {name: member for name, member in vars(cls).items() if not name.startswith("_")}
     ours, template = public(nemochonk.Adapter), public(_template.Adapter)
-    assert ours.keys() - template.keys() == {"tokenizer_assets", "tokenizer", "standard_encoder"}
+    assert ours.keys() - template.keys() == {"tokenizer_assets", "tokenizer", "standard_encoder",
+                                             "fitq_names", "record_layer"}
     assert template.keys() <= ours.keys()
     for name, member in template.items():
         if inspect.isfunction(member):
@@ -592,3 +593,176 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     assert not any(name.startswith("mtp_layers.0.experts.") for name in original_storage)
     report = cli.verify(recipe, root, device="cpu")
     assert report["status"] == "loader-pending"
+
+
+def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter):
+    """Review #3812 BLOCKER: ``record_layer(unit)`` emits the runtime consolidated sublayer index for every decoder
+    block (matching every routed expert's ``layers.{sub}.experts.*`` key) and ``config.n_sublayers`` (``n_layers``)
+    for MTP, across tiny (5 blocks / 9 sublayers), Nano (40 / 72), and Flash (52 / 92) block schedules."""
+    from types import SimpleNamespace
+    from mcq import fitq2
+
+    assert [adapter.record_layer(u) for u in UNITS] == [-1, 0, 2, 3, 5, 7, -1, 9]
+    assert [fitq2.unit_layer(adapter, u, [UNITS[-1]]) for u in UNITS] == [-1, 0, 2, 3, 5, 7, -1, 9]
+    for unit in UNITS:
+        if adapter._moe(unit) and not adapter._mtp(unit):
+            prefix = adapter._expert_prefix(unit)
+            sublayer = int(prefix.removeprefix("layers.").removesuffix("."))
+            assert adapter.record_layer(unit) == sublayer
+            assert adapter.record_layer(unit) != adapter._index(unit)
+    assert adapter.record_layer(UNITS[-1]) == adapter.config.n_sublayers == 9 != adapter.layers
+
+    # Verify the exact Nano (40 blocks / 72 sublayers) and Flash (52 blocks / 92 sublayers) schedules.
+    r = nemochonk._reference()
+    nano_pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    flash_pattern = (
+        "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+    )
+    for pattern, expected_blocks, expected_n_layers in (
+        (nano_pattern, 40, 72),
+        (flash_pattern, 52, 92),
+    ):
+        raw = tiny.params()
+        raw["hybrid_layer_pattern"] = pattern
+        raw["n_layers"] = len(pattern)
+        raw["dsa"]["sharing"] = ",".join("full" if m == "*" else "off" for m in pattern)
+        cfg = r.config.NemoChonkConfig.from_dict(raw)
+        assert cfg.num_blocks == expected_blocks and cfg.n_sublayers == expected_n_layers
+        stub = SimpleNamespace(
+            config=cfg,
+            layers=cfg.num_blocks,
+            _index=nemochonk.Adapter._index.__get__(SimpleNamespace()),
+            _spec=lambda i, cfg=cfg: cfg.blocks[i],
+        )
+        record_layer = nemochonk.Adapter.record_layer.__get__(stub)
+        assert record_layer("embed") == -1 and record_layer("head") == -1
+        for spec in cfg.blocks:
+            unit = nemochonk.Adapter._unit(spec.block_idx)
+            assert record_layer(unit) == spec.mixer_sublayer_idx
+            if spec.is_moe:
+                assert spec.ffn_sublayer_idx == spec.mixer_sublayer_idx
+                assert record_layer(unit) < expected_n_layers
+        assert record_layer(nemochonk.Adapter._unit(cfg.num_blocks)) == expected_n_layers
+
+
+def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
+    """Regenerate the tiny mixed ``fq2p5+fq3p5`` + ``fq6`` NemoChonk FITQ 2.0 package through the real
+    ``NemoChonkAdapter`` + ``fitq2.Plan.from_adapter`` + ``fitq2.Writer`` pipeline, verify it with ``fitq2_verify``,
+    and assert byte-for-byte agreement with the checked-in Rust test fixture so writer and runtime cannot drift."""
+    import struct
+    import numpy as np
+    from safetensors.torch import save_file
+    from mcq import allocate, fitq2, fitq2_verify, journal as journaling
+
+    pattern = "M-M*EMEM-"
+    sharing = ",".join("full" if m == "*" else "off" for m in pattern)
+    dsa_trunk = dict(topk=4, n_heads=4, head_dim=128, rope_head_dim=0, match_nope=True, ssmax_scaling=False,
+                     norm_eps=1e-6, sharing=sharing, fp8_indexer=True, fp8_kv_cache=True)
+    dsa_mtp = dict(dsa_trunk, sharing=None, fp8_kv_cache=False)
+    doc = dict(
+        dim=256, n_layers=len(pattern), head_dim=256, hidden_dim=256, n_heads=2, n_kv_heads=1, rope_theta=10000.0,
+        norm_eps=1e-5, vocab_size=128, tied_embeddings=False, max_position_embeddings=4096, nope="nope",
+        dsa=dsa_trunk,
+        moe=dict(expert_parallel=1, expert_model_parallel=1, route_every_n=1, first_k_dense_replace=0,
+                 num_experts=4, num_experts_per_tok=2, num_expert_groups=1, num_expert_groups_per_tok=1,
+                 routed_scale=3.16, expert_hidden_dim=256, num_shared_experts=1, expert_latent_dim=128,
+                 expert_latent_rms_norm=True, shortcut_moe_pos1=True, experts_fake_quant="mxfp4",
+                 renorm_strategy="NORMALIZED_SIGMOID", use_load_balancing_bias=True, router_bias_space="logit"),
+        mtp=dict(n_layers=1, depth=3, ragged_attention=None, target_activation_layers="-1", norm_strategy="megatron",
+                 dspark=None, is_moe=True, nope="nope", dsa=dsa_mtp),
+        hybrid_layer_pattern=pattern, layer_naming_convention="megatron", ffn_type="squared_relu",
+        squared_relu_tanh_clamp_scale=16.0, unemb_logits_in_fp32=True,
+        gdp=dict(n_qk_heads=2, n_v_heads=2, qk_head_dim=128, v_head_dim=128, conv_kernel_size=4, output_gate="mamba2",
+                 decay=dict(activation="softplus", lower_bound=-20.0), num_householder=3),
+        residual=dict(residual_discount=None, wide_residual=dict(num_residuals=3, wide_embedding=False,
+                                                                 write_init_scale=0.01,
+                                                                 retention=dict(init=0.999, max_forget=0.1))),
+        converted=dict(PackMxfp4RoutedExperts=True),
+    )
+
+    snap = tiny.snapshot_path(tmp_path / "src")
+    snap.mkdir(parents=True)
+    (snap / "params.json").write_text(json.dumps(doc, sort_keys=True, separators=(",", ":")))
+    for asset in ("LICENSE.md", "tekken.json"):
+        (snap / asset).write_text(json.dumps(dict(asset=asset), sort_keys=True))
+    r = nemochonk._reference()
+    config = r.config.NemoChonkConfig.from_dict(doc)
+    model = r.model.NemoChonkForConditionalGeneration(config, include_mtp=True, include_vision=False)
+    tiny._fill(model, torch.Generator().manual_seed(11))
+    tensors = {k: v.detach().clone().contiguous() for k, v in model.checkpoint_tensor_bindings().items()}
+    save_file(tensors, str(snap / "consolidated-00001-of-00001.safetensors"))
+    (snap / "consolidated.safetensors.index.json").write_text(json.dumps(dict(
+        metadata=dict(total_size=sum(t.numel() * t.element_size() for t in tensors.values())),
+        weight_map={k: "consolidated-00001-of-00001.safetensors" for k in sorted(tensors)},
+    ), sort_keys=True))
+
+    ad = nemochonk.Adapter(sourcing.SnapshotSource(snap), tiny.prompts(), core_widths=(6,), expert_bits=3.5)
+    mix = allocate.Split((2.5, 3.5), 3, allocate.matrices(ad), encode.Fitq2Codec())
+    plan = fitq2.Plan.from_adapter(ad, core_code="fq6", mix=mix)
+
+    rng = np.random.default_rng(7)
+    signs = {}
+
+    def get_sign(k):
+        if k not in signs:
+            signs[k] = rng.integers(0, 2 ** 32, k // 32, dtype=np.uint32)
+        return signs[k]
+
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test="nemochonk-fitq2-rust-fixture"),
+                                 [f"pkg/{f}" for f in plan.files])
+    try:
+        sink = fitq2.Writer(journal, plan, ad, directory="pkg", provenance=dict(schema="fixture"))
+        for unit in plan.units:
+            open_mods = [n.removesuffix(".weight") for n in plan.order
+                         if plan.records[n]["unit"] == unit and plan.records[n].get("open")]
+            if open_mods:
+                widths = {m: (2.5 if int(m.split(".experts.")[1].split(".")[0]) % 2 == 0 else 3.5)
+                          for m in open_mods}
+                sink.decide(widths)
+            for name in plan.order:
+                rec = plan.records[name]
+                if rec["unit"] != unit or rec["kind"] == "signs":
+                    continue
+                if rec["kind"] == "exact":
+                    sink.exact(unit, name, rng.integers(0, 256, fitq2._nbytes(rec["dtype"], rec["shape"]),
+                                                        dtype=np.uint8))
+                else:
+                    n, k = rec["shape"]
+                    s_row = (rng.random(n, dtype=np.float32) + np.float32(0.5)) * np.float32(1e-2)
+                    out_signs = rng.integers(0, 2 ** 32, n // 32, dtype=np.uint32)
+                    streams = rng.integers(0, 2 ** 32, (k // 16, n // 16, fitq2.CODES[rec["code"]]["words"]),
+                                           dtype=np.uint32)
+                    sink.linear(unit, name, fitq2.LinearRecord(rec["code"], (n, k), s_row, get_sign(k), out_signs,
+                                                               streams=streams))
+            sink.seal(unit)
+            journal.seal(unit)
+        sink.finalize(None)
+    finally:
+        journal.close()
+
+    out = tmp_path / "out/pkg"
+    report = fitq2_verify.verify(out)
+    assert report["status"] == "passed" and report["codes"] == ["fq2p5", "fq3p5", "fq6"]
+
+    manifest = json.loads((out / fitq2.MANIFEST).read_text())
+    assert manifest["meta"]["names"] == nemochonk.Adapter.fitq_names
+    for name, rec in manifest["tensors"].items():
+        if name.startswith("layers.") and ".experts." in name:
+            assert rec["layer"] == int(name.split(".")[1]), name
+        elif name.startswith("mtp_layers.0."):
+            assert rec["layer"] == len(pattern), name
+        elif name in ("tok_embeddings.weight", "output.weight", "norm.weight", "mtp_linear.weight"):
+            assert rec["layer"] == -1, name
+
+    fixture_dir = Path(__file__).resolve().parents[2] / "rust/crates/cuteafd-loader-nemochonk/tests/fixtures/fitq2_writer_tiny"
+    for fname in ("config.json", "fitq_manifest.json", "model.safetensors.index.json", "cuteafd.json"):
+        assert (out / fname).read_bytes() == (fixture_dir / fname).read_bytes(), (
+            f"{fname} drifted from real mcq/fitq2.py + NemoChonkAdapter output"
+        )
+    shard_headers = {}
+    for fname in plan.files:
+        raw = (out / fname).read_bytes()
+        hlen = struct.unpack("<Q", raw[:8])[0]
+        shard_headers[fname] = dict(bytes=len(raw), data_offset=8 + hlen, header=raw[8:8 + hlen].decode("ascii"))
+    expected_sh = (json.dumps(shard_headers, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    assert expected_sh == (fixture_dir / "shard_headers.json").read_bytes(), "shard_headers.json drifted"

@@ -496,12 +496,17 @@ class Plan:
         if stray := sorted(n for n in sources if adapter.role(n) == "core" and n not in core_sources):
             raise ValueError(f"core tensors that no quantized module stores: {stray[:4]}")
         document = adapter.document
-        model_type = document.get("model_type") or document.get("text_config", {}).get("model_type")
+        model_type = (document.get("model_type") or document.get("text_config", {}).get("model_type")
+                      or getattr(adapter, "name", None))
         return cls(items, names=names_for(adapter, items), model_type=model_type, **bounds)
 
 
 def unit_layer(adapter, unit, drafter_units=()):
-    """A record's ``layer``: the decoder layer of ``layer-N``, past the decoder for a drafter unit, else -1."""
+    """A record's ``layer``: the adapter's ``record_layer(unit)`` hook when present, else the decoder layer of
+    ``layer-N``, past the decoder for a drafter unit, else -1."""
+    hook = getattr(adapter, "record_layer", None)
+    if hook is not None:
+        return hook(unit)
     match = re.fullmatch(r"layer-(\d+)", unit)
     if match:
         return int(match[1])
@@ -519,7 +524,8 @@ def names_for(adapter, items):
     exact = [i for i in items if isinstance(i, Exact)]
     linears = [i for i in items if isinstance(i, Linear)]
     embed = [i.name for i in exact if i.unit == "embed"]
-    names["embedding"] = next((n for n in embed if n.endswith("embed_tokens.weight")), embed[0] if embed else "")
+    names["embedding"] = next((n for n in embed if n.endswith(("embed_tokens.weight", "tok_embeddings.weight"))),
+                              embed[0] if embed else "")
     head = [i.name for i in items if i.unit == "head" and ("lm_head" in i.name or i.name.endswith("output.weight"))]
     names["head"] = head[0] if head else ""
     decoder = [i.name for i in items if i.layer >= 0 and file_layout.layer_unit(i.name) is not None
@@ -907,7 +913,10 @@ class Writer:
         tensors = plan.manifest_records()
         if set(sha) != set(tensors):
             raise ValueError("tensor digests must cover every record exactly once")
-        config_bytes = (adapter.source.snapshot / "config.json").read_bytes()
+        source_config = adapter.source.snapshot / "config.json"
+        if not source_config.is_file():
+            source_config = adapter.source.snapshot / "params.json"
+        config_bytes = source_config.read_bytes()
         shards = []
         for filename in plan.files:
             # Each shard's hash is progress: the run's stall watchdog holds the finish to it, not to the last seal.

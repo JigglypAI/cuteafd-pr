@@ -1161,17 +1161,12 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
                 .with_context(|| format!("verifying {}", path.display()))?;
                 let order = super::fitq2::parse_fitq2_routed_layout(&doc)
                     .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
-                if let Some(prev) = rank_tile_order {
-                    ensure!(
-                        prev == order,
-                        "{}: Spark Option-C layout {:?} disagrees with {:?}",
-                        path.display(),
-                        order,
-                        prev
-                    );
-                } else {
-                    rank_tile_order = Some(order);
-                }
+                super::fitq2::merge_consistent_tile_order(
+                    &mut rank_tile_order,
+                    order,
+                    &path,
+                    "Spark",
+                )?;
             } else {
                 codebook.check_aot_manifest(&doc)?;
                 cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;

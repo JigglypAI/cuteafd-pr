@@ -1127,6 +1127,10 @@ pub fn routed_layers_fitq2(
         }
         packed
     };
+    // Option-C tile orders (`InputMajor` `[K/16, N/16, W]` and `N64Major` `[N/64, K/16, 4, W]`)
+    // are pure tile-order permutations with identical per-region and arena byte sizes (zero
+    // resident growth), so offline/inventory sizing always passes `InputMajor`; actual runtime
+    // mounts resolve the installed package's tile order from its `v41_exl3.json` manifests.
     let whole_plans = if gpus == 1 {
         Some(super::fitq2::plan_trunk_routed_staging(
             cfg,
@@ -1181,6 +1185,7 @@ pub fn routed_layers_fitq2(
                 world,
                 rank,
                 true,
+                // Sizing-only: byte counts are invariant across `InputMajor` and `N64Major`.
                 ExpertTileOrder::InputMajor,
             )
         })

@@ -472,8 +472,6 @@ pub(super) fn plan_fitq2_spark_admission(
 #[derive(Debug, Clone, Copy)]
 struct Fitq2RoutedPlacementCheck {
     has_legacy_expert_catalog: bool,
-    rtx_routed_layers: usize,
-    spark_routed_layers: usize,
     drafting: bool,
     mtp_is_exl3: bool,
 }
@@ -486,9 +484,10 @@ struct Fitq2RoutedPlacementCheck {
 ///    `RoutedExperts::load_trunk_fitq2`), MTP FITQ 2.0 (`MtpExpertsBackend::load_fitq2`),
 ///    and Spark FITQ 2.0 (`SparkAdmission::plan_fitq2`).
 /// 3. Keeps hybrid MXFP4 MTP (`!has_legacy_expert_catalog && drafting && !mtp_is_exl3`)
-///    explicitly fail-closed pre-mount because FITQ 2.0 `Kind::Exact` MXFP4 MTP tensors
-///    use opaque physical part keys in `fitq_manifest.json` that `Fp8ExpertTensors` does
-///    not index yet.
+///    explicitly fail-closed pre-mount — the SINGLE refusal for this case, firing strictly
+///    after bank verification and before any admission or mount — because FITQ 2.0
+///    `Kind::Exact` MXFP4 MTP tensors live under opaque physical part keys in
+///    `fitq_manifest.json` that `Fp8ExpertTensors` does not index yet.
 fn gate_fitq2_native_before_mount(
     cfg: &NemoChonkConfig,
     fitq2_cat: &fitq2::Fitq2Catalog,
@@ -496,7 +495,6 @@ fn gate_fitq2_native_before_mount(
     placement: Fitq2RoutedPlacementCheck,
 ) -> Result<fitq2::Fitq2ProgramBankReport> {
     let report = fitq2::verify_fitq2_program_bank(cfg, fitq2_cat, req)?;
-    let _ = (placement.rtx_routed_layers, placement.spark_routed_layers);
     if !placement.has_legacy_expert_catalog && placement.drafting && !placement.mtp_is_exl3 {
         bail!(
             "NemoChonk native FITQ 2.0 C5/C6 program bank verified, but startup refused \
@@ -507,6 +505,20 @@ fn gate_fitq2_native_before_mount(
         );
     }
     Ok(report)
+}
+
+/// Resolve the installed RTX TP1 EXL3/FITQ package directory for legacy MC MTP layer 0,
+/// honoring the catalog's `draft_decoder_tiers()` (rather than trunk `decoder_tiers()`) when
+/// the drafter uses distinct expert tiers.
+fn resolve_legacy_mtp_exl3_package_dir(
+    native_lib: &std::path::Path,
+    cfg: &NemoChonkConfig,
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    trunk_tiers: &[usize],
+    exl3: Option<&cuteafd_loader_placement::families::deepseek_v41::v41_exl3::V41Exl3Manifest>,
+) -> Result<std::path::PathBuf> {
+    let draft_tiers = exl3.map_or(trunk_tiers, |e| e.draft_decoder_tiers());
+    experts::exl3_package_directory(native_lib, cfg, codebook, draft_tiers, 1)
 }
 
 /// Outputs produced by the ordered post-gate startup mount sequence.
@@ -736,38 +748,37 @@ pub(super) fn with_runtime<T>(
     let max_expert_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
     let onboard_may_run =
         peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
-    let hybrid_mtp_fp8 = if drafting && routed_backend.is_exl3() && !mtp_is_exl3 {
-        ensure!(
-            fitq2_catalog.is_none(),
-            "NemoChonk native FITQ 2.0 hybrid MXFP4 MTP routed execution is not supported yet \
-             (FITQ 2.0 Kind::Exact MXFP4 MTP tensors live under opaque physical part keys in \
-             fitq_manifest.json that Fp8ExpertTensors does not index; use native FITQ 2.0 MTP \
-             routed experts or disable --mtp)"
-        );
-        let first_sub = trunk_sublayers
-            .first()
-            .copied()
-            .context("NemoChonk config has no routed MoE blocks")?;
-        let mtp_shape = cuteafd_loader_io::RoutedExpertShape {
-            layers: cfg.n_layers,
-            first_layer: first_sub,
-            experts: cfg.moe.num_experts,
-            topk: cfg.moe.num_experts_per_tok,
-            hidden: cfg.moe.expert_latent_dim,
-            intermediate: cfg.moe.expert_hidden_dim,
-            draft_stages: 1,
-            draft_experts: cfg.moe.num_experts,
-            activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+    // Legacy MC hybrid (EXL3 trunk, MXFP4 MTP) reads MTP MXFP4 tensors up front; native
+    // FITQ 2.0 hybrid MXFP4 MTP skips `Fp8ExpertTensors` so startup reaches
+    // `gate_fitq2_native_before_mount`, verifies the C5/C6 bank first, and fires the single
+    // pre-mount refusal before any Spark admission or weight mount.
+    let hybrid_mtp_fp8 =
+        if drafting && routed_backend.is_exl3() && !mtp_is_exl3 && fitq2_catalog.is_none() {
+            let first_sub = trunk_sublayers
+                .first()
+                .copied()
+                .context("NemoChonk config has no routed MoE blocks")?;
+            let mtp_shape = cuteafd_loader_io::RoutedExpertShape {
+                layers: cfg.n_layers,
+                first_layer: first_sub,
+                experts: cfg.moe.num_experts,
+                topk: cfg.moe.num_experts_per_tok,
+                hidden: cfg.moe.expert_latent_dim,
+                intermediate: cfg.moe.expert_hidden_dim,
+                draft_stages: 1,
+                draft_experts: cfg.moe.num_experts,
+                activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+            };
+            let tensors =
+                Fp8ExpertTensors::read_layer_with_checkpoint(checkpoint, mtp_shape, cfg.n_layers)?;
+            ensure!(
+                tensors.format() == ExpertFormat::Mxfp4 && !tensors.is_gated(),
+                "NemoChonk hybrid MC MTP experts must be ungated OCP MXFP4"
+            );
+            Some(tensors)
+        } else {
+            None
         };
-        let tensors = Fp8ExpertTensors::read_layer_with_checkpoint(checkpoint, mtp_shape, cfg.n_layers)?;
-        ensure!(
-            tensors.format() == ExpertFormat::Mxfp4 && !tensors.is_gated(),
-            "NemoChonk hybrid MC MTP experts must be ungated OCP MXFP4"
-        );
-        Some(tensors)
-    } else {
-        None
-    };
 
     let trunk_exl3_pkg = match &routed_backend {
         RoutedBackend::Exl3 { codebook, tiers, .. } if onboard_may_run => {
@@ -805,15 +816,12 @@ pub(super) fn with_runtime<T>(
                 "rtx-tp1",
             )?)
         } else if let RoutedBackend::Exl3 { codebook, tiers, .. } = &routed_backend {
-            let draft_tiers = catalog
-                .and_then(|c| c.exl3())
-                .map_or(tiers.as_slice(), |e| e.draft_decoder_tiers());
-            Some(experts::exl3_package_directory(
+            Some(resolve_legacy_mtp_exl3_package_dir(
                 &args.native_lib,
                 cfg,
                 *codebook,
-                draft_tiers,
-                1,
+                tiers,
+                catalog.and_then(|c| c.exl3()),
             )?)
         } else {
             None
@@ -878,7 +886,7 @@ pub(super) fn with_runtime<T>(
     };
     let mut mtp_fitq2_tile_order = None;
     let mtp_expert_ws = if drafting {
-        Some(if mtp_is_exl3 {
+        if mtp_is_exl3 {
             let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
             if fitq2_catalog.is_some() {
                 let tile_order = fitq2::fitq2_package_tile_order(
@@ -888,7 +896,7 @@ pub(super) fn with_runtime<T>(
                     resolved.routed_prefill,
                 )?;
                 mtp_fitq2_tile_order = Some(tile_order);
-                workspace::RtxExpertWorkspace {
+                Some(workspace::RtxExpertWorkspace {
                     scratch: MtpExpertsBackend::plan_fitq2_workspace_bytes(
                         pkg,
                         geom,
@@ -897,29 +905,33 @@ pub(super) fn with_runtime<T>(
                         tile_order,
                     )?,
                     output: 0,
-                }
+                })
             } else {
-                workspace::RtxExpertWorkspace {
+                Some(workspace::RtxExpertWorkspace {
                     scratch: MtpExpertsBackend::plan_exl3_workspace_bytes(
                         pkg,
                         geom,
                         resolved.decode_rows,
                     )?,
                     output: 0,
-                }
+                })
             }
+        } else if fitq2_catalog.is_some() {
+            // Defer native FITQ 2.0 hybrid MXFP4 MTP refusal to `gate_fitq2_native_before_mount`
+            // so `verify_fitq2_program_bank` runs first and emits the single pre-mount refusal.
+            None
         } else {
             let mtp_fp8 = hybrid_mtp_fp8
                 .as_ref()
                 .or_else(|| catalog.and_then(|c| c.fp8()))
                 .context("NemoChonk MTP MXFP4 expert catalog missing")?;
-            MtpExperts::plan_workspace(
+            Some(MtpExperts::plan_workspace(
                 mtp_fp8,
                 &args.native_lib,
                 cfg.n_layers,
                 resolved.decode_rows,
-            )?
-        })
+            )?)
+        }
     } else {
         None
     };
@@ -1054,7 +1066,7 @@ pub(super) fn with_runtime<T>(
                     )?);
                 }
             }
-            if rank == head && preload_plan.mtp_fp8 {
+            if rank == head && preload_plan.mtp_fp8 && fitq2_catalog.is_none() {
                 let mtp_fp8 = hybrid_mtp_fp8
                     .as_ref()
                     .or_else(|| catalog.and_then(|c| c.fp8()))
@@ -1203,8 +1215,6 @@ pub(super) fn with_runtime<T>(
             },
             Fitq2RoutedPlacementCheck {
                 has_legacy_expert_catalog: catalog.is_some(),
-                rtx_routed_layers: rtx_sublayers.len(),
-                spark_routed_layers: spark_sublayers.len(),
                 drafting,
                 mtp_is_exl3,
             },
@@ -3166,8 +3176,6 @@ mod tests {
                 &pre_req,
                 Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
-                    rtx_routed_layers: nano_moe,
-                    spark_routed_layers: 0,
                     drafting: true,
                     mtp_is_exl3: true,
                 },
@@ -3196,7 +3204,6 @@ mod tests {
             &sha,
         );
         let flash_view = CheckpointView::select(flash_ckpt.path(), CoreView::Original)?;
-        let flash_moe = flash_cfg.moe_blocks().len();
 
         for (layout_tag, expected_order_tile) in [
             ("option_c_input_major", ExpertTileOrder::InputMajor),
@@ -3239,8 +3246,6 @@ mod tests {
                 };
                 let placement = Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
-                    rtx_routed_layers: onboard,
-                    spark_routed_layers: cfg.moe_blocks().len() - onboard,
                     drafting,
                     mtp_is_exl3: cat.mtp_routed_is_fitq2,
                 };
@@ -3340,8 +3345,6 @@ mod tests {
                 &hybrid_req,
                 Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
-                    rtx_routed_layers: hybrid_moe,
-                    spark_routed_layers: 0,
                     drafting: true,
                     mtp_is_exl3: hybrid_cat.mtp_routed_is_fitq2,
                 },
@@ -3370,8 +3373,6 @@ mod tests {
                 &no_mtp_req,
                 Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
-                    rtx_routed_layers: hybrid_moe,
-                    spark_routed_layers: 0,
                     drafting: false,
                     mtp_is_exl3: hybrid_cat.mtp_routed_is_fitq2,
                 },
@@ -3427,8 +3428,6 @@ mod tests {
                 &incomplete_req,
                 Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
-                    rtx_routed_layers: flash_hybrid_moe,
-                    spark_routed_layers: 0,
                     drafting: true,
                     mtp_is_exl3: flash_hybrid_cat.mtp_routed_is_fitq2,
                 },
@@ -3444,11 +3443,37 @@ mod tests {
             assert!(incomplete_events.is_empty());
         }
 
+        // NIT (1): Verify there is ONLY ONE hybrid MXFP4 MTP refusal in `startup.rs` and
+        // it lives inside `gate_fitq2_native_before_mount` AFTER `verify_fitq2_program_bank`
+        // (never firing earlier inside `with_runtime` before `run_gated_startup_mounts`).
+        let gate_body = src
+            .split("fn gate_fitq2_native_before_mount(")
+            .nth(1)
+            .expect("gate_fitq2_native_before_mount body")
+            .split("fn resolve_legacy_mtp_exl3_package_dir(")
+            .next()
+            .expect("gate_fitq2_native_before_mount end");
+        let with_runtime_body = src
+            .split("pub(super) fn with_runtime<T>(")
+            .nth(1)
+            .expect("with_runtime body")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("with_runtime end");
+        assert!(
+            gate_body.find("verify_fitq2_program_bank").unwrap()
+                < gate_body.find("MTP hybrid MXFP4 routed execution").unwrap(),
+            "hybrid MXFP4 MTP refusal must fire strictly after verify_fitq2_program_bank"
+        );
+        assert!(
+            !with_runtime_body.contains("hybrid MXFP4 MTP routed execution"),
+            "with_runtime must not short-circuit hybrid MXFP4 MTP before run_gated_startup_mounts"
+        );
+
         // Non-FITQ2 (`gate: None`) runs all admission/mount hooks in exact order.
         let (non_fitq2_res, non_fitq2_events) = run_with_hooks(None);
         non_fitq2_res?;
         assert_eq!(non_fitq2_events, expected_order);
-        let _ = flash_moe;
         Ok(())
     }
 
@@ -3666,14 +3691,63 @@ mod tests {
                 }
             }
 
-            // Over-budget Spark rank (1 byte below exact planned total) MUST fail closed!
-            let planned = admission.planned_rank_bytes();
-            let mut tight_budgets: Vec<usize> = planned
-                .iter()
-                .map(|&bytes| usize::try_from(bytes).unwrap())
-                .collect();
-            tight_budgets[0] = tight_budgets[0].saturating_sub(1);
-            assert!(
+            // Non-circular hand-computed literal Spark rank weight bytes + exact independent
+            // 1-byte budget cliff for Nano 1xRTX+2Sparks (Review #3812 IMPORTANT: built directly
+            // from codes, bits per expert, FP32 row scales + 16 B Q-tier headers, F16 signs,
+            // descriptors, and 256-byte region alignment — NEVER derived from
+            // `admission.planned_rank_bytes()`!).
+            if label.starts_with("Nano 1xRTX+2Sparks") {
+                // Nano TP2 Spark rank (`hidden=768`, `local_inter=2048`, E=512: 256 fq2p5 @ 80 B/tile
+                // + 256 fq3p5 @ 112 B/tile, ungated w1+w2, 2 tiers -> stride=1024):
+                //   tiles:       603_979_776 B  (256*48*128*(80+112)*2)
+                //   srow+hdr:      5_767_232 B  (2*(256*2048*4 + 256*768*4) + 4*16)
+                //   signs:        11_534_336 B  (1024*(768*2 + 768*2 + 2048*2*2))
+                //   descriptors:      16_388 B  (3*1024*4 + 512*4 + 4 + 512*4)
+                //   align pad:           972 B  (252 + 240 + 240 + 240)
+                //   1-layer unrounded = 621_298_704 B; inter-layer pad = 240 B.
+                //   22 Spark layers (onboard=6): 22 * 621_298_704 + 21 * 240 = 13_668_576_528 B
+                //   28 Spark layers (onboard=0): 28 * 621_298_704 + 27 * 240 = 17_396_370_192 B
+                const NANO_SPARK_TP2_LAYER_UNROUNDED: u64 = 621_298_704;
+                const NANO_SPARK_22L_UNROUNDED: u64 = 13_668_576_528;
+                const NANO_SPARK_28L_UNROUNDED: u64 = 17_396_370_192;
+                let hand_rank_resident = match onboard {
+                    6 => NANO_SPARK_22L_UNROUNDED,
+                    0 => NANO_SPARK_28L_UNROUNDED,
+                    other => panic!("unexpected Nano Spark onboard={other}"),
+                };
+                for layer_inv in &inv.routed {
+                    for rank in 0..sparks {
+                        assert_eq!(
+                            layer_inv.spark[rank].bytes(),
+                            NANO_SPARK_TP2_LAYER_UNROUNDED,
+                            "{label}: inv.routed Spark layer must equal hand-computed unrounded literal"
+                        );
+                    }
+                }
+                for (rank, assignment) in admission.assignments_for_test().iter().enumerate() {
+                    assert_eq!(
+                        assignment.resident_bytes, hand_rank_resident,
+                        "{label}: Spark rank {rank} resident_bytes must equal hand-computed unrounded literal"
+                    );
+                }
+
+                // Independent tight budget from `hand_rank_resident` + `spark_worker_future_bytes`
+                // + endpoint I/O + manifest-priced execution workspace: passes at `exact_peak`,
+                // fails closed at `exact_peak - 1`!
+                let headroom = cuteafd_core::memory_layout::spark_worker_future_bytes(
+                    Some((geom, sparks, model.executions.compiled_capacity())),
+                    hand_rank_resident,
+                )
+                .expect("Spark headroom");
+                let rank0_io = working.rank_endpoints_io(0, geom, &model.endpoints, model.rings)?;
+                let io_total = rank0_io.host_exchange
+                    + rank0_io.row_indices
+                    + rank0_io.mapped_rings
+                    + rank0_io.endpoint_staging;
+                let ws_total = solved_owners[0].device_bytes + solved_owners[0].pinned_bytes;
+                let exact_peak =
+                    usize::try_from(hand_rank_resident + headroom + io_total + ws_total)?;
+
                 plan_fitq2_spark_admission(
                     &cfg,
                     &cat,
@@ -3681,15 +3755,71 @@ mod tests {
                     geom,
                     &working,
                     sparks,
-                    model,
+                    model.clone(),
                     fitq_prefill::Policy::Exact,
                     &manifest,
                     None,
-                    &tight_budgets,
+                    &vec![exact_peak; sparks],
                 )
-                .is_err(),
-                "{label}: over-budget Spark rank must fail closed in SparkAdmission::plan_fitq2"
-            );
+                .with_context(|| {
+                    format!("{label}: exact hand-computed budget {exact_peak} B must admit cleanly")
+                })?;
+
+                let mut tight_budgets = vec![exact_peak; sparks];
+                tight_budgets[0] = exact_peak - 1;
+                assert!(
+                    plan_fitq2_spark_admission(
+                        &cfg,
+                        &cat,
+                        &view,
+                        geom,
+                        &working,
+                        sparks,
+                        model,
+                        fitq_prefill::Policy::Exact,
+                        &manifest,
+                        None,
+                        &tight_budgets,
+                    )
+                    .is_err(),
+                    "{label}: 1 byte below hand-computed peak ({}) must fail closed in SparkAdmission::plan_fitq2",
+                    exact_peak - 1
+                );
+            } else {
+                // Non-Nano Spark cases still verify fail-closed rejection below exact serve peak.
+                let rank0_res = admission.assignments_for_test()[0].resident_bytes;
+                let headroom = cuteafd_core::memory_layout::spark_worker_future_bytes(
+                    Some((geom, sparks, model.executions.compiled_capacity())),
+                    rank0_res,
+                )
+                .expect("Spark headroom");
+                let rank0_io = working.rank_endpoints_io(0, geom, &model.endpoints, model.rings)?;
+                let io_total = rank0_io.host_exchange
+                    + rank0_io.row_indices
+                    + rank0_io.mapped_rings
+                    + rank0_io.endpoint_staging;
+                let ws_total = solved_owners[0].device_bytes + solved_owners[0].pinned_bytes;
+                let exact_peak = usize::try_from(rank0_res + headroom + io_total + ws_total)?;
+                let mut tight_budgets = vec![exact_peak; sparks];
+                tight_budgets[0] = exact_peak - 1;
+                assert!(
+                    plan_fitq2_spark_admission(
+                        &cfg,
+                        &cat,
+                        &view,
+                        geom,
+                        &working,
+                        sparks,
+                        model,
+                        fitq_prefill::Policy::Exact,
+                        &manifest,
+                        None,
+                        &tight_budgets,
+                    )
+                    .is_err(),
+                    "{label}: over-budget Spark rank must fail closed in SparkAdmission::plan_fitq2"
+                );
+            }
         }
 
         // 2. Fail-closed checks on pre-C6 (missing Option-C layout or srow=2) and SM120 package
@@ -4051,6 +4181,321 @@ mod tests {
                 "swapped layer plans must fail closed in SparkAdmission::plan_fitq2"
             );
         }
+
+        // 3. Review #3812 BLOCKER: prove `SparkAdmission::plan_fitq2` (including shared
+        //    `verify_fitq2_layer_identity` against `view.fitq2()`) admits the REAL
+        //    `quantization/mcq/fitq2.py` + `NemoChonkAdapter` writer output (`fitq2_writer_tiny`,
+        //    `n_layers=9`, consolidated MoE sublayers 3 & 5) with zero hand-edited layer numbers!
+        {
+            use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::materialize_real_writer_fitq2_tiny;
+            let real_dir = tempfile::tempdir()?;
+            let real_cfg = materialize_real_writer_fitq2_tiny(real_dir.path(), false);
+            let real_view = CheckpointView::select(real_dir.path(), CoreView::Original)?;
+            let real_cat = Fitq2Catalog::open(&real_cfg, &real_view, 1)?;
+            let real_geom = recipe::geometry(&real_cfg);
+            let real_exec = recipe::spark_executions_for(
+                &real_cfg,
+                &real_cat.routed_backend(),
+                64,
+                256,
+                1,
+            )?;
+            let real_working = SparkWorkingSet {
+                rtx_layers: vec![],
+                spark_layers: vec![3, 5],
+                spark_ranks: 2,
+                prefill_lanes: 1,
+            };
+            let real_settings = recipe::Settings {
+                context: p::Context::resolve(4096, Some(4096)),
+                pool: Some(4096),
+                target: None,
+                slots: 4,
+                marks: 1,
+                decode_rows: 64,
+                device_sampling: true,
+                prefill: p::PrefillShape { rows: 256, waves: 1 },
+                kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+                onboard: p::Pin::Exact(0),
+                mtp: false,
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                vision_peer_ranks: None,
+                media_cache_bytes: 0,
+                graphs: false,
+                host_prefix: None,
+                replies: Default::default(),
+                weight_limit: None,
+                peer_diagnostics: false,
+                rtx_expert_workspace: None,
+                mtp_expert_workspace: None,
+                fitq_prefill: fitq_prefill::Request::Auto,
+                trellis_scratch: None,
+                head_trellis_scratch: None,
+                mtp_trellis_scratch: None,
+                spark_exl3_workspaces: None,
+            };
+            let real_link =
+                recipe::spark_link_for(&real_cfg, 2, &real_settings, cuteafd_core::SparkIngress::Bf16)
+                    .map_err(|r| anyhow::anyhow!("real tiny spark_link_for: {r}"))?
+                    .into_iter()
+                    .next()
+                    .expect("tiny Spark link");
+            let real_model = ModelAdmission::for_clients(
+                real_geom,
+                real_link.geometry().endpoints.endpoint,
+                real_link.geometry().endpoints.rings,
+                1,
+                real_exec.clone(),
+            )?;
+            // Write minimal valid SM121 Option-C `v41_exl3.json` manifests for the tiny geometry.
+            let tiny_pkg_root = tempfile::tempdir()?;
+            let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(real_geom);
+            let mut caps = std::collections::BTreeSet::new();
+            for extent in real_exec.owners() {
+                for cap in row_policy.capacities(extent.capacity as usize)? {
+                    caps.insert(cap);
+                }
+            }
+            let tiers = real_cat.routed_manifest.decoder_tiers();
+            let mut rank_pkgs = Vec::new();
+            let mut rank_plans = Vec::new();
+            for rank in 0..2usize {
+                let pkg = tiny_pkg_root.path().join(format!("tp2-rank{rank}"));
+                let width = real_geom.intermediate as usize / 2;
+                let hidden = real_geom.hidden as usize;
+                let topk = real_geom.topk as usize;
+                for &cap in &caps {
+                    let cap_usize = cap as usize;
+                    let routed = cap_usize * topk;
+                    let cap_dir = pkg.join(format!("m{cap}"));
+                    std::fs::create_dir_all(&cap_dir)?;
+                    let lut_bytes = vec![0xA5u8; 4096];
+                    let lut_sha = sha(&lut_bytes);
+                    std::fs::write(cap_dir.join("trellis_lut.bin"), &lut_bytes)?;
+                    let buffers = serde_json::json!({
+                        "rotation_gate": {
+                            "shape": [routed, hidden],
+                            "dtype": "torch.float16",
+                            "bytes": routed * hidden * 2,
+                            "allocation": "rotation_gate",
+                            "zero_on_create": false
+                        },
+                        "rotation_up": {
+                            "shape": [routed, hidden],
+                            "dtype": "torch.float16",
+                            "bytes": routed * hidden * 2,
+                            "allocation": "rotation_gate",
+                            "zero_on_create": false
+                        },
+                        "fc1": {
+                            "shape": [routed, width],
+                            "dtype": "torch.float16",
+                            "bytes": routed * width * 2,
+                            "allocation": "fc1",
+                            "zero_on_create": false
+                        },
+                        "activated": {
+                            "shape": [routed, width],
+                            "dtype": "torch.float16",
+                            "bytes": routed * width * 2,
+                            "allocation": "activated",
+                            "zero_on_create": false
+                        },
+                        "fc2": {
+                            "shape": [routed, hidden],
+                            "dtype": "torch.float16",
+                            "bytes": routed * hidden * 2,
+                            "allocation": "rotation_gate",
+                            "zero_on_create": false
+                        },
+                        "output": {
+                            "shape": [cap_usize, hidden],
+                            "dtype": "torch.bfloat16",
+                            "bytes": cap_usize * hidden * 2,
+                            "allocation": "output",
+                            "zero_on_create": false
+                        },
+                        "workspace": {
+                            "shape": [194],
+                            "dtype": "torch.int32",
+                            "bytes": 776,
+                            "allocation": "workspace",
+                            "zero_on_create": true
+                        }
+                    });
+                    let meta = serde_json::json!({
+                        "schema": "cuteafd.v41-exl3-aot.v1",
+                        "compute": [12, 1],
+                        "sms": 48,
+                        "physical_sms": 48,
+                        "capacity": cap,
+                        "decode_capacity": cap <= 128,
+                        "hidden": hidden,
+                        "intermediate": width,
+                        "experts": real_geom.experts,
+                        "top_k": topk,
+                        "output_dtype": "bf16",
+                        "input_format": "bf16",
+                        "activation": "clamped_relu2",
+                        "codebook": "fitq",
+                        "fitq_srow_bytes": 4,
+                        "fitq2_routed_layout": "option_c_input_major",
+                        "bits": tiers,
+                        "swiglu_limit": real_cfg.squared_relu_tanh_clamp_scale,
+                        "sparkinfer_revision": "test",
+                        "direct": true,
+                        "route_block": 8,
+                        "warp_specialized": false,
+                        "descriptor_rows": 3,
+                        "row_addresses": false,
+                        "tile": [64, 256, 64, 256],
+                        "blocks_per_sm": 1,
+                        "trellis_lut": {
+                            "file": "trellis_lut.bin",
+                            "bytes": lut_bytes.len(),
+                            "sha256": lut_sha,
+                        },
+                        "objects": [
+                            {
+                                "label": "v41_exl3_core",
+                                "pointer_slots": ["up_suh_ptr"],
+                                "scalar_slots": ["active_m"]
+                            },
+                            {
+                                "label": "v41_exl3_sum",
+                                "pointer_slots": ["fc2_ptr", "output_ptr"],
+                                "scalar_slots": ["active_m"]
+                            }
+                        ],
+                        "buffers": buffers,
+                    });
+                    std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+                }
+                let plans_map = fitq2::plan_trunk_routed_staging(
+                    &real_cfg,
+                    &real_cat,
+                    &real_view,
+                    2,
+                    rank,
+                    true,
+                    cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                )?;
+                rank_plans.push(vec![plans_map[&3].clone(), plans_map[&5].clone()]);
+                rank_pkgs.push(pkg);
+            }
+            let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..2)
+                .map(|rank| Fitq2SparkRankInput {
+                    plans: &rank_plans[rank],
+                    package: rank_pkgs[rank].as_path(),
+                    device_budget: 64 << 30,
+                })
+                .collect();
+            let admitted = SparkAdmission::plan_fitq2(
+                &real_view,
+                real_geom,
+                &real_working,
+                2,
+                real_model,
+                fitq_prefill::Policy::Exact,
+                &inputs,
+            )?;
+            assert_eq!(admitted.assignments_for_test().len(), 2);
+            for a in admitted.assignments_for_test() {
+                assert_eq!(a.slices.len(), 2);
+                assert_eq!(a.slices[0].legacy().unwrap().layer, 3);
+                assert_eq!(a.slices[1].legacy().unwrap().layer, 5);
+            }
+        }
+        Ok(())
+    }
+
+    /// Review #3812 NIT (5): legacy MC MTP packages resolve `draft_decoder_tiers()` (not trunk
+    /// `decoder_tiers()`) when the drafter uses distinct expert tiers, and fall back to trunk
+    /// tiers when `draft_decoder_tiers` is `None`.
+    #[test]
+    fn legacy_mc_mtp_resolves_draft_decoder_tiers_independently_of_trunk_tiers() -> Result<()> {
+        use cuteafd_loader_io::{Exl3Codebook, RoutedExpertShape};
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::nano_params_json;
+        use cuteafd_loader_placement::families::deepseek_v41::v41_exl3::{
+            V41Exl3Manifest, V41Exl3Naming,
+        };
+        use std::collections::BTreeMap;
+
+        let cfg = NemoChonkConfig::from_params(&nano_params_json())?;
+        let tmp = tempfile::tempdir()?;
+        let native_lib = tmp.path().join("lib/libcuteafd_native.so");
+        std::fs::create_dir_all(native_lib.parent().unwrap())?;
+        let exl3_root = tmp.path().join("lib/exl3");
+
+        let make_manifest = |trunk: Vec<usize>, draft: Option<Vec<usize>>| -> V41Exl3Manifest {
+            V41Exl3Manifest {
+                experts: RoutedExpertShape {
+                    layers: cfg.n_layers,
+                    first_layer: cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer,
+                    experts: cfg.moe.num_experts,
+                    topk: cfg.moe.num_experts_per_tok,
+                    hidden: cfg.moe.expert_latent_dim,
+                    intermediate: cfg.moe.expert_hidden_dim,
+                    draft_stages: 1,
+                    draft_experts: cfg.moe.num_experts,
+                    activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+                },
+                naming: V41Exl3Naming::NemoChonk,
+                codebook: Exl3Codebook::Fitq,
+                projections: BTreeMap::new(),
+                decoder_tiers: trunk,
+                draft_decoder_tiers: draft,
+                storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::Headers,
+                ling3: None,
+                resident_bytes: Default::default(),
+            }
+        };
+
+        // Case 1: distinct draft tier `[4]` beside trunk `[2020, 2030]`.
+        let trunk_pkg = exl3_root.join(format!(
+            "{}/rtx-tp1",
+            Exl3Codebook::Fitq.package_name("nemochonk_nano", &[2020, 2030])
+        ));
+        let draft_pkg = exl3_root.join(format!(
+            "{}/rtx-tp1",
+            Exl3Codebook::Fitq.package_name("nemochonk_nano", &[4])
+        ));
+        assert_ne!(trunk_pkg, draft_pkg);
+        std::fs::create_dir_all(&trunk_pkg)?;
+        let distinct_manifest = make_manifest(vec![2020, 2030], Some(vec![4]));
+        // With only trunk package installed, resolving draft tier `[4]` MUST fail closed!
+        assert!(
+            resolve_legacy_mtp_exl3_package_dir(
+                &native_lib,
+                &cfg,
+                Exl3Codebook::Fitq,
+                &[2020, 2030],
+                Some(&distinct_manifest),
+            )
+            .is_err(),
+            "legacy MC MTP with draft_decoder_tiers=[4] must not fall back to trunk [2020, 2030]"
+        );
+        std::fs::create_dir_all(&draft_pkg)?;
+        let resolved_distinct = resolve_legacy_mtp_exl3_package_dir(
+            &native_lib,
+            &cfg,
+            Exl3Codebook::Fitq,
+            &[2020, 2030],
+            Some(&distinct_manifest),
+        )?;
+        assert_eq!(resolved_distinct, draft_pkg);
+
+        // Case 2: `draft_decoder_tiers == None` resolves trunk tiers `[2020, 2030]`.
+        let matching_manifest = make_manifest(vec![2020, 2030], None);
+        let resolved_matching = resolve_legacy_mtp_exl3_package_dir(
+            &native_lib,
+            &cfg,
+            Exl3Codebook::Fitq,
+            &[2020, 2030],
+            Some(&matching_manifest),
+        )?;
+        assert_eq!(resolved_matching, trunk_pkg);
         Ok(())
     }
 }
