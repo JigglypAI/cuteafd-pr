@@ -158,7 +158,8 @@ For a published text panel, run `bench fidelity run --tier full --capture-manife
 in a PeerSwarm job with a fresh `--dump-dir` per arm and scoring path.
 Use `--api-key-file` for authentication. The private `capture.json` records the command,
 job ID, resolved server settings, teacher token digests and full row hashes after
-all windows succeed. It does not change the estimator or qualify precision.
+all windows succeed. Use a real directory for the dump. The job logs the SHA-256
+of the completed manifest on stderr. Capture leaves the estimator and precision verdict unchanged.
 
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise

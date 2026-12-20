@@ -89,6 +89,9 @@ impl RowDump {
             let mut line = serde_json::to_vec(&entry)?;
             line.push(b'\n');
             file.flush()?;
+            if self.hashes {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&temporary, &destination)?;
             files.manifest.write_all(&line)?;

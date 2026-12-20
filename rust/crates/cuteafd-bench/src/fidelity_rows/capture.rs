@@ -5,6 +5,7 @@ use crate::reference::Window;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::Path;
 
 pub(crate) struct Capture {
@@ -26,6 +27,7 @@ impl Capture {
             .dump_dir
             .as_ref()
             .context("capture requires --dump-dir")?;
+        ensure!(!dir.is_symlink(), "capture dump directory cannot be a symlink");
         ensure!(
             dir.read_dir()?.next().is_none(),
             "capture requires an empty dump directory"
@@ -101,9 +103,12 @@ impl Capture {
             "format":"safetensors/log_probs/f32le/1", "vocab":vocab, "windows":self.windows,
         });
         let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut file, &manifest)?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        let digest = Sha256::digest(&bytes);
+        file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.persist_noclobber(root.join("capture.json"))?;
+        eprintln!("fidelity capture job={} capture.json sha256={digest:x}", self.job);
         Ok(())
     }
 }

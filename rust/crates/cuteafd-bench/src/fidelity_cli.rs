@@ -1216,6 +1216,15 @@ mod tests {
         let mut args = parse(&["--capture-manifest", "--dump-dir", path]);
         assert!(Capture::begin(&args).is_err());
         args.tier = "full".into();
+        #[cfg(unix)]
+        {
+            let parent = tempfile::tempdir().unwrap();
+            let link = parent.path().join("link");
+            std::os::unix::fs::symlink(root.path(), &link).unwrap();
+            args.dump_dir = Some(link);
+            assert!(Capture::begin(&args).err().unwrap().to_string().contains("symlink"));
+            args.dump_dir = Some(root.path().to_owned());
+        }
         std::fs::write(root.path().join("old"), b"").unwrap();
         assert!(Capture::begin(&args).err().unwrap().to_string().contains("empty dump"));
         for flag in ["--reference", "--rows", "--api-key"] {
