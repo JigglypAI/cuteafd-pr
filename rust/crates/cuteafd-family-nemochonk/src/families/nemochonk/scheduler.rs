@@ -718,10 +718,28 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             "NemoChonk prefill waves {waves} outside 1..={}",
             self.shape.waves
         );
-        let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
+        let mut units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
         if self.shape.kv.dsa.bms_layout().is_some() {
             ensure!(units.len() == 1, "NemoChonk BMS prefill requires one unit");
-            cuteafd_core::prefill_seals(p.len..end, end)?;
+            // Finish a resumed page as its own seal scope. Its BF16 prefix
+            // lives in staging, so it must attend before end_unit seals it.
+            // The barrier orders that commit before the aligned suffix can
+            // reuse the same workspace and open-page slot on each stream.
+            let cut = cuteafd_core::prefill_unit_end(p.len, end, self.shape.unit_rows)?;
+            if cut < end {
+                let offset = cut - p.len;
+                units[0].rows.end = offset;
+                units.push(Unit {
+                    index: 1,
+                    rows: offset..tokens.len(),
+                    barrier: true,
+                    ..units[0].clone()
+                });
+            }
+            for unit in &units {
+                let stop = p.len + unit.rows.end;
+                cuteafd_core::prefill_seals(p.len + unit.rows.start..stop, stop)?;
+            }
         }
         let slot_media = self.slot_media.borrow();
         let logits = self.submit(|execution| {
@@ -1807,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn bms_prefill_admits_whole_interior_pages_but_rejects_split_units_and_open_wraps() -> Result<()> {
+    fn bms_prefill_serializes_resumed_page_before_aligned_suffix() -> Result<()> {
         let mut shape = test_shape(256, 2, PackingMode::Exact, 0);
         shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I4m;
         with_adapter(shape, 4, 2, |adapter| {
@@ -1817,12 +1835,42 @@ mod tests {
             assert!(adapter.execution.borrow().calls.is_empty());
             assert!(adapter.prefill_last(&mut p, &[7; 129], &pool)?.is_some());
             assert_eq!(p.len, 129);
-            let calls = adapter.execution.borrow().calls.len();
-            assert!(adapter.prefill_last(&mut p, &[7; 64], &pool).is_err());
-            assert_eq!(p.len, 129);
-            assert_eq!(adapter.execution.borrow().calls.len(), calls);
+            adapter.execution.borrow_mut().calls.clear();
+            assert!(adapter.prefill_last(&mut p, &[7; 128], &pool)?.is_some());
+            assert_eq!(p.len, 257);
+            let calls: Vec<_> = adapter.execution.borrow().calls.iter()
+                .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
+                    | Call::Head(..) | Call::Complete | Call::Accept(_)))
+                .cloned().collect();
+            assert_eq!(calls, [
+                Call::BeginSingle { unit: 0, slot: 0, rows: 0..63 },
+                Call::End(0),
+                Call::Commit(0),
+                Call::BeginSingle { unit: 1, slot: 0, rows: 63..128 },
+                Call::End(1),
+                Call::Head(1, 64..65),
+                Call::Commit(1),
+                Call::Complete,
+            ]);
             assert!(adapter.prefill_last(&mut p, &[7; 63], &pool)?.is_some());
-            assert_eq!(p.len, 192);
+            assert_eq!(p.len, 320);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bms_suffix_failure_does_not_publish_a_partial_frontier() -> Result<()> {
+        let mut shape = test_shape(64, 1, PackingMode::Exact, 0);
+        shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I4m;
+        with_adapter(shape, 4, 2, |adapter| {
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p = alloc_placement(&mut pool, 0, 2)?;
+            adapter.prefill_last(&mut p, &[7; 63], &pool)?;
+            adapter.execution.borrow_mut().fail_on_attention = Some((0, 1));
+            let error = adapter.prefill_last(&mut p, &[7; 2], &pool).err().unwrap();
+            assert!(crate::shared::experts::rtx::pair::StepFailure::is_terminal(&error));
+            assert!(format!("{error:#}").contains("injected attention error"));
+            assert_eq!(p.len, 63);
             Ok(())
         })
     }

@@ -2989,7 +2989,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let start = p.len.checked_add(unit.rows.start).context("prefill start overflow")?;
         let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
             self.require_bms_idle()?;
-            ensure!(unit.index == 0 && unit.rows.start == 0, "BMS prefill requires a single unit");
+            ensure!(
+                (unit.index == 0 && unit.rows.start == 0)
+                    || (unit.index == 1 && unit.barrier && p.len % PAGE != 0
+                        && unit.rows.start == PAGE - p.len % PAGE),
+                "BMS prefill requires an isolated unit or a serialized page-aligned suffix"
+            );
             Some(bms::Batch::prefill(&[(p.slot, start, &p.pages, rows)],
                 self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
         } else {

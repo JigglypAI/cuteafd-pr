@@ -42,6 +42,8 @@ pub enum WorkspaceError {
 
 /// Host-written planes reserved for ordered H2D uploads in a trunk step.
 const UPLOADS: [&str; 11] = [
+    // BMS interior sealing repurposes this plane as a staging mask after
+    // embedding. Do not reread token IDs until the next token upload.
     "tokens",
     "gdp.slots",
     "gdp.first",
