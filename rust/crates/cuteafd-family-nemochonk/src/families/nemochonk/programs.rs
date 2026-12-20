@@ -111,6 +111,61 @@ pub fn recurrent_geometry(cfg: &NemoChonkConfig, ranks: usize) -> RecurrentGeome
     )
 }
 
+/// MTP owns one full-width head-rank layer even on TP2. Its catch-up writes
+/// records directly and its proposals always use the decode reader.
+struct MtpKv {
+    format: NemoChonkKvFormat,
+    reader: NemoChonkMqaDescriptor,
+    rows: usize,
+}
+
+impl MtpKv {
+    fn new(geom: NemoChonkGeometry, resolved: &Resolved) -> Result<Self> {
+        let format = kv_format_draft(resolved.kv.draft)?;
+        let reader = NemoChonkMqaDescriptor::new(
+            geom.variant().full_dsa_q_heads(), format, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK,
+        )?;
+        Ok(Self { format, reader, rows: resolved.decode_rows })
+    }
+
+    fn names(&self) -> Result<[String; 2]> {
+        Ok([
+            NemoChonkMqaDescriptor::kv_write_program_name(
+                self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+            )?,
+            self.reader.attention_program_name(
+                NemoChonkMqaMode::Decode, NemoChonkSelectionMode::Sparse, self.rows, false,
+            )?,
+        ])
+    }
+}
+
+/// Reject a stale draft ABI before loading modules or weights. Inspect the
+/// head rank's linked program records without launching a kernel.
+pub(super) fn check_mtp_kv(
+    programs: &Programs<'_>,
+    cfg: &NemoChonkConfig,
+    resolved: &Resolved,
+) -> Result<()> {
+    let plan = MtpKv::new(geometry(cfg, resolved.ranks())?, resolved)?;
+    let [write, read] = plan.names()?;
+    let writer = NemoChonkKvCacheWrite::validate_spec(
+        programs.spec(&write)?, plan.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+    )?;
+    let reader = NemoChonkSparseMqa::validate_spec(
+        programs.spec(&read)?, plan.reader, NemoChonkMqaMode::Decode,
+        NemoChonkSelectionMode::Sparse, plan.rows, false,
+    )?;
+    let pages = cache::MtpPages::new(cfg, resolved.kv.draft)?.context("missing MTP layer")?;
+    let stride = usize::try_from(pages.kv_page_bytes())?;
+    ensure!(
+        writer.page_bytes == stride && reader.page_bytes == stride && writer.capacity >= plan.rows,
+        "MTP KV {} expects {stride} B pages and {} rows, writer has {} B / {} rows, reader has {} B",
+        plan.format.as_str(), plan.rows, writer.page_bytes, writer.capacity, reader.page_bytes
+    );
+    Ok(())
+}
+
 /// All program names required for a given NemoChonk launch (used for pre-weight module preloading).
 pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Result<BTreeSet<String>> {
     let geom = geometry(cfg, resolved.ranks())?;
@@ -189,21 +244,7 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
         false,
     )?);
     if resolved.mtp > 0 {
-        let draft_kv = kv_format_draft(resolved.kv.draft)?;
-        let mtp_mqa =
-            NemoChonkMqaDescriptor::new(q_heads, draft_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
-        names.insert(NemoChonkMqaDescriptor::kv_write_program_name(
-            draft_kv,
-            nemochonk::PAGE_SIZE,
-            NemoChonkSlotDtype::Int64,
-            false,
-        )?);
-        names.insert(mtp_mqa.attention_program_name(
-            NemoChonkMqaMode::Decode,
-            NemoChonkSelectionMode::Sparse,
-            decode_cap,
-            false,
-        )?);
+        names.extend(MtpKv::new(geom, resolved)?.names()?);
     }
 
     // Router, RMSNorms, FP8 K32 wire quantizer (Spark ingress), clamped_relu2.
@@ -1095,11 +1136,8 @@ impl<'a> MtpPrograms<'a> {
         resolved: &Resolved,
         weights: &RankWeights<'a>,
     ) -> Result<Self> {
-        let q_heads = geom.variant().full_dsa_q_heads();
-        let draft_kv = kv_format_draft(resolved.kv.draft)?;
+        let kv = MtpKv::new(geom, resolved)?;
         let wr_desc = NemoChonkWideResidualDescriptor::from_geometry(geom);
-        let mqa_desc =
-            NemoChonkMqaDescriptor::new(q_heads, draft_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
         let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
             .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved))
             .transpose()?;
@@ -1113,17 +1151,17 @@ impl<'a> MtpPrograms<'a> {
             add_rmsnorm_extra: NemoChonkAddRmsNorm::bind(programs, wr_desc, true, false)?,
             kv_write: NemoChonkKvCacheWrite::bind(
                 programs,
-                draft_kv,
+                kv.format,
                 nemochonk::PAGE_SIZE,
                 NemoChonkSlotDtype::Int64,
                 false,
             )?,
             sparse_mqa: NemoChonkSparseMqa::bind(
                 programs,
-                mqa_desc,
+                kv.reader,
                 NemoChonkMqaMode::Decode,
                 NemoChonkSelectionMode::Sparse,
-                resolved.decode_rows,
+                kv.rows,
                 false,
             )?,
             clamped_relu2_shared: NemoChonkClampedRelu2::bind(
@@ -1172,6 +1210,28 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: options::Args,
+    }
+
+    #[test]
+    #[ignore = "requires trusted CUTEAFD_NATIVE_LIB, NEMOCHONK_PARAMS and NEMOCHONK_MANIFEST"]
+    fn k1_native_mtp_package() -> Result<()> {
+        use cuteafd_loader_nemochonk::placement::families::nemochonk as recipe;
+        let params = std::fs::read(std::env::var("NEMOCHONK_PARAMS")?)?;
+        let cfg = NemoChonkConfig::from_params(&serde_json::from_slice(&params)?)?;
+        let path = std::env::var("CUTEAFD_NATIVE_LIB")?;
+        // SAFETY: this isolated test requires the trusted family package matching params.json.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(path, recipe::geometry(&cfg))? };
+        let manifest = std::path::PathBuf::from(std::env::var("NEMOCHONK_MANIFEST")?);
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
+        ensure!(resolved.mtp > 0);
+        resolved.kv.draft = GqaPlaneKvLayout::I8;
+        check_mtp_kv(&programs, &cfg, &resolved)?;
+        let names = required_program_names(&cfg, &resolved)?;
+        let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
+        ensure!(missing.is_empty(), "missing MTP package exports: {missing:?}");
+        Ok(())
     }
 
     #[test]

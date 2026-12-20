@@ -655,6 +655,10 @@ pub(super) fn with_runtime<T>(
         );
     }
 
+    if drafting {
+        devices[head].run(|| programs::check_mtp_kv(&progs[head], cfg, &resolved))?;
+    }
+
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let spark_bytes = if peers.is_empty() {
         Vec::new()
