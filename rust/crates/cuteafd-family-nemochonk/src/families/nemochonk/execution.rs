@@ -2976,6 +2976,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         &mut self,
         unit: &Unit,
         p: &Placement,
+        call_end: usize,
         tokens: &[u32],
         media: &MediaChunk,
     ) -> Result<()> {
@@ -2990,13 +2991,15 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
             self.require_bms_idle()?;
             ensure!(
-                (unit.index == 0 && unit.rows.start == 0)
-                    || (unit.index == 1 && unit.barrier && p.len % PAGE != 0
-                        && unit.rows.start == PAGE - p.len % PAGE),
-                "BMS prefill requires an isolated unit or a serialized page-aligned suffix"
+                unit.slot == 0 && unit.segments.is_empty()
+                    && ((unit.index == 0 && unit.rows.start == 0)
+                        || (unit.index > 0 && unit.barrier && unit.rows.start > 0 && start % PAGE == 0)),
+                "BMS prefill requires a serialized singleton"
             );
-            Some(bms::Batch::prefill(&[(p.slot, start, &p.pages, rows)],
-                self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
+            Some(bms::Batch::singleton(
+                (p.slot, start, &p.pages, rows), call_end,
+                self.resolved.concurrency, self.ranks[0].dsa.layout().pages(),
+            )?)
         } else {
             None
         };

@@ -14,8 +14,15 @@ struct Member {
     first: usize,
     start: usize,
     rows: usize,
+    seal_end: usize,
     // The last page seals only when every input row survives acceptance.
     completion: Option<BmsSeal>,
+}
+
+enum Scope {
+    Decode,
+    Packed,
+    Singleton { call_end: usize },
 }
 
 pub(super) struct Batch {
@@ -78,7 +85,7 @@ impl Batch {
         slots: usize,
         pool: usize,
     ) -> Result<Self> {
-        Self::plan(sequences, slots, pool, false)
+        Self::plan(sequences, slots, pool, Scope::Decode)
     }
 
     pub(super) fn prefill(
@@ -86,14 +93,23 @@ impl Batch {
         slots: usize,
         pool: usize,
     ) -> Result<Self> {
-        Self::plan(sequences, slots, pool, true)
+        Self::plan(sequences, slots, pool, Scope::Packed)
+    }
+
+    pub(super) fn singleton(
+        sequence: (usize, usize, &[u32], usize),
+        call_end: usize,
+        slots: usize,
+        pool: usize,
+    ) -> Result<Self> {
+        Self::plan(&[sequence], slots, pool, Scope::Singleton { call_end })
     }
 
     fn plan(
         sequences: &[(usize, usize, &[u32], usize)],
         slots: usize,
         pool: usize,
-        prefill: bool,
+        scope: Scope,
     ) -> Result<Self> {
         let mut interior = PrefillSealer::default();
         let mut writers = HashSet::new();
@@ -117,40 +133,47 @@ impl Batch {
                     .all(|&p| (p as usize) < pool && writers.insert(p)),
                 "invalid or shared BMS write page"
             );
-            if prefill {
-                // A resumed page cannot share its staging slot with a later
-                // page. The shared planner rejects that straddling unit.
-                cuteafd_core::prefill_seals(start..end, end)?;
-                if last * PAGE > start {
-                    // Only interior pages here. end_unit handles a full tail.
+            let seal_end = match scope {
+                Scope::Decode => {
+                    ensure!(rows <= 1 + max_verify_drafts(start), "BMS target crosses page");
+                    end
+                }
+                Scope::Packed => end,
+                Scope::Singleton { call_end } if start % PAGE != 0 => {
+                    // A resumed page retains its own seal scope: its staged
+                    // BF16 prefix must survive attention until end_unit.
+                    cuteafd_core::prefill_seals(start..end, call_end)?;
+                    end
+                }
+                Scope::Singleton { call_end } => call_end,
+            };
+            if !matches!(scope, Scope::Decode) {
+                // Every aligned nonterminal unit seals *all* of its pages
+                // from launch rows before attention. Only the call's tail
+                // can need the open-page slot and a post-attention commit.
+                let before = cuteafd_core::prefill_seals(start..end, seal_end)?.before;
+                if !before.is_empty() {
                     interior.member(
                         i32::try_from(slot)?,
                         pages,
                         PAGE,
-                        start..last * PAGE,
-                        end,
+                        start..before.end * PAGE,
+                        seal_end,
                         first,
                     )?;
                 }
-            } else {
-                ensure!(
-                    rows <= 1 + max_verify_drafts(start),
-                    "BMS target crosses page"
-                );
             }
             members.push(Member {
                 slot,
                 first,
                 start,
                 rows,
-                completion: commit_seals(
-                    i32::try_from(slot)?,
-                    pages,
-                    PAGE,
-                    start.max(last * PAGE),
-                    end,
-                )?
-                .pop(),
+                seal_end,
+                completion: if end == seal_end {
+                    commit_seals(i32::try_from(slot)?, pages, PAGE, start.max(last * PAGE), end)?.pop()
+                } else {
+                    None
+                },
             });
             first = first
                 .checked_add(rows)
@@ -175,7 +198,7 @@ impl Batch {
             let unit = m.start..m.start + m.rows;
             let slot = i32::try_from(m.slot)?;
             slots.extend(unit.clone().map(|pos| {
-                if prefill_stages(pos, &unit, unit.end) {
+                if prefill_stages(pos, &unit, m.seal_end) {
                     slot
                 } else {
                     -1
@@ -194,8 +217,9 @@ impl Batch {
         let slots = self.staging_slots()?;
         for rank in ranks {
             let target = rank.bms_decode.as_ref().context("missing BMS target")?;
-            // SAFETY: embedding has issued and the single unit exclusively
-            // owns both workspaces on this rank stream through drain.
+            // SAFETY: embedding and all prior consumers have issued.
+            // Reuse is ordered on this rank stream and both workspaces
+            // remain live through drain, including on terminal failure.
             unsafe {
                 target.prepare_interior(
                     &rank.units[unit],
@@ -364,6 +388,35 @@ mod tests {
         kept[0].kept = Some(2);
         kept.swap(0, 1);
         assert!(batch()?.completions(Some(&kept)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_singleton_intermediate_units_seal_all_launch_rows_once() -> Result<()> {
+        let pages = [4, 3, 2, 1, 0];
+        let unit = |start, rows| Batch::singleton((0, start, &pages, rows), 320, 1, 5);
+        let resumed = unit(63, 1)?;
+        assert!(resumed.interior.is_empty());
+        assert_eq!(resumed.completions(None)?, [seal(0, 4)]);
+        for (start, rows) in [(64, 128), (192, 64)] {
+            let batch = unit(start, rows)?;
+            let [before, after] = batch.interior.lists();
+            assert!(after.is_empty());
+            assert_eq!(before.len(), rows / PAGE);
+            for (i, &entry) in before.iter().enumerate() {
+                assert_eq!(entry, BmsSeal {
+                    start: i32::try_from(i * PAGE)?,
+                    ..seal(0, pages[start / PAGE + i])
+                });
+            }
+            assert_eq!(batch.staging_slots()?, vec![-1; rows]);
+            assert!(batch.completions(None)?.is_empty());
+        }
+        let tail = unit(256, 64)?;
+        assert_eq!(tail.staging_slots()?, vec![0; PAGE]);
+        assert_eq!(tail.completions(None)?, [seal(0, 0)]);
+        assert!(unit(64, 127).is_err());
+        assert!(unit(63, 65).is_err());
         Ok(())
     }
 

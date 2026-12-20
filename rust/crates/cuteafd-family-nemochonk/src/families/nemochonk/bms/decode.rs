@@ -320,8 +320,12 @@ impl<'a> TargetDecode<'a> {
         let physical = ws.rows("dsa.slots", 0, rows, 1, 8)?;
         let interior = ws.interior.borrow();
         let widest = segments.iter().map(|s| s.rows).max().unwrap_or(rows);
+        // A full one-page singleton has a launch-row seal only when
+        // nonterminal. Packed members always end their own seal scope.
+        let page = cuteafd_core::KV_BMS_SEAL_ROWS;
+        let one_page_unit = !decode && segments.is_empty() && widest == page;
         ensure!(
-            interior.is_some() == (!decode && widest > cuteafd_core::KV_BMS_SEAL_ROWS),
+            one_page_unit || interior.is_some() == (!decode && widest > page),
             "missing or misplaced BMS interior seals"
         );
         let slot_plane = if interior.is_some() {

@@ -59,6 +59,7 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
         &mut self,
         unit: &Unit,
         p: &Placement,
+        call_end: usize,
         tokens: &[u32],
         media: &MediaChunk,
     ) -> Result<()>;
@@ -159,24 +160,6 @@ impl Shape {
             "NemoChonk DSA page bank format or capacity differs from launch"
         );
         Ok(())
-    }
-
-    fn units(self, rows: usize, blocks: usize) -> Result<Vec<Unit>> {
-        Ok(
-            prefill_pipeline::prefill_units(rows, self.unit_rows, self.waves, PAGE_ROWS)?
-                .into_iter()
-                .enumerate()
-                .map(|(index, rows)| Unit {
-                    index,
-                    sequence: 0,
-                    segments: Vec::new(),
-                    rows,
-                    layers: 0..blocks,
-                    slot: index % self.waves,
-                    barrier: false,
-                })
-                .collect(),
-        )
     }
 }
 
@@ -494,6 +477,7 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
                 self.execution.begin_prefill_unit(
                     unit,
                     placement,
+                    placement.len + tokens.len(),
                     &tokens[unit.rows.clone()],
                     &chunk,
                 )
@@ -718,27 +702,18 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             "NemoChonk prefill waves {waves} outside 1..={}",
             self.shape.waves
         );
-        let mut units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
-        if self.shape.kv.dsa.bms_layout().is_some() {
-            ensure!(units.len() == 1, "NemoChonk BMS prefill requires one unit");
-            // Finish a resumed page as its own seal scope. Its BF16 prefix
-            // lives in staging, so it must attend before end_unit seals it.
-            // The barrier orders that commit before the aligned suffix can
-            // reuse the same workspace and open-page slot on each stream.
-            let cut = cuteafd_core::prefill_unit_end(p.len, end, self.shape.unit_rows)?;
-            if cut < end {
-                let offset = cut - p.len;
-                units[0].rows.end = offset;
-                units.push(Unit {
-                    index: 1,
-                    rows: offset..tokens.len(),
-                    barrier: true,
-                    ..units[0].clone()
-                });
-            }
-            for unit in &units {
-                let stop = p.len + unit.rows.end;
-                cuteafd_core::prefill_seals(p.len + unit.rows.start..stop, stop)?;
+        // BMS shares one seal table per rank and one open page per request.
+        // Keep a single slot through the call. Each barrier orders end/commit
+        // before the next unit can overwrite either on the same rank stream.
+        let bms = self.shape.kv.dsa.bms_layout().is_some();
+        let waves = if bms { 1 } else { waves };
+        let mut units = crate::shared::bms_seal::call_units(
+            bms, p.len, tokens.len(), self.shape.unit_rows, waves, self.cfg.blocks.len(),
+        )?;
+        if bms {
+            for unit in &mut units {
+                unit.barrier = unit.index != 0;
+                cuteafd_core::prefill_seals(p.len + unit.rows.start..p.len + unit.rows.end, end)?;
             }
         }
         let slot_media = self.slot_media.borrow();
@@ -1640,9 +1615,11 @@ mod tests {
             &mut self,
             unit: &Unit,
             p: &Placement,
+            call_end: usize,
             tokens: &[u32],
             _: &MediaChunk,
         ) -> Result<()> {
+            assert!(p.len + unit.rows.end <= call_end);
             self.calls.push(Call::BeginSingle {
                 unit: unit.index,
                 slot: unit.slot,
@@ -1831,8 +1808,6 @@ mod tests {
         with_adapter(shape, 4, 2, |adapter| {
             let mut pool = RefPagePool::new(64, PAGE_ROWS);
             let mut p = alloc_placement(&mut pool, 0, 5)?;
-            assert!(adapter.prefill_last(&mut p, &[7; 257], &pool).is_err());
-            assert!(adapter.execution.borrow().calls.is_empty());
             assert!(adapter.prefill_last(&mut p, &[7; 129], &pool)?.is_some());
             assert_eq!(p.len, 129);
             adapter.execution.borrow_mut().calls.clear();
@@ -1859,15 +1834,51 @@ mod tests {
     }
 
     #[test]
+    fn bms_long_prefill_reuses_one_slot_and_heads_only_the_last_row() -> Result<()> {
+        let mut shape = test_shape(256, 2, PackingMode::Exact, 0);
+        shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I8I4m;
+        with_adapter(shape, 4, 2, |adapter| {
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p = alloc_placement(&mut pool, 0, 15)?;
+            for (rows, ranges) in [
+                (321, vec![0..256, 256..321]),
+                (639, vec![0..63, 63..319, 319..575, 575..639]),
+            ] {
+                adapter.execution.borrow_mut().calls.clear();
+                assert!(adapter.prefill_last(&mut p, &vec![7; rows], &pool)?.is_some());
+                let calls: Vec<_> = adapter.execution.borrow().calls.iter()
+                    .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
+                        | Call::Head(..) | Call::Complete | Call::Accept(_)))
+                    .cloned().collect();
+                let mut expected = Vec::new();
+                let last = ranges.len() - 1;
+                for (unit, rows) in ranges.into_iter().enumerate() {
+                    let len = rows.len();
+                    expected.push(Call::BeginSingle { unit, slot: 0, rows });
+                    expected.push(Call::End(unit));
+                    if unit == last {
+                        expected.push(Call::Head(unit, len - 1..len));
+                    }
+                    expected.push(Call::Commit(unit));
+                }
+                expected.push(Call::Complete);
+                assert_eq!(calls, expected);
+            }
+            assert_eq!(p.len, 960);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn bms_suffix_failure_does_not_publish_a_partial_frontier() -> Result<()> {
         let mut shape = test_shape(64, 1, PackingMode::Exact, 0);
         shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I4m;
         with_adapter(shape, 4, 2, |adapter| {
             let mut pool = RefPagePool::new(64, PAGE_ROWS);
-            let mut p = alloc_placement(&mut pool, 0, 2)?;
+            let mut p = alloc_placement(&mut pool, 0, 4)?;
             adapter.prefill_last(&mut p, &[7; 63], &pool)?;
-            adapter.execution.borrow_mut().fail_on_attention = Some((0, 1));
-            let error = adapter.prefill_last(&mut p, &[7; 2], &pool).err().unwrap();
+            adapter.execution.borrow_mut().fail_on_attention = Some((0, 3));
+            let error = adapter.prefill_last(&mut p, &[7; 130], &pool).err().unwrap();
             assert!(crate::shared::experts::rtx::pair::StepFailure::is_terminal(&error));
             assert!(format!("{error:#}").contains("injected attention error"));
             assert_eq!(p.len, 63);
