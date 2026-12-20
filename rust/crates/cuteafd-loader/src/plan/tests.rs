@@ -6523,6 +6523,31 @@ fn direct_launch_spark_ring_overrides() -> anyhow::Result<()> {
         }
         return Ok(());
     };
+    use cuteafd_loader_ergo::{families::ergo::{ErgoConfig, replies::{ErgoPhases, PartialFormat}}, placement::families::ergo};
+    use cuteafd_loader_muse_spark::{families::muse_spark::{MuseSparkConfig, replies::Cutoff}, placement::families::muse_spark};
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
+    let prefill = PrefillPlan { unit_rows: 2752, waves: 3, span_rows: 8256 };
+    let muse = MuseSparkConfig::from_hf(&muse_spark_config())?;
+    let cutoff = Cutoff::new(64, 1)?;
+    let ergo = ErgoConfig::from_hf(&ergo_config())?;
+    let policy = ErgoPhases::plain(PartialFormat::I8, PartialFormat::Bf16);
+    assert_eq!(muse_spark::host_transport(&muse, prefill, cutoff, 16, 0)?.rings, 0);
+    assert_eq!(ergo::host_transport(&ergo, prefill, policy, 64, 0)?.rings, 0);
+    for (family, result) in [
+        ("Muse", muse_spark::host_transport(&muse, prefill, cutoff, 16, 2).map(|host| host.rings)),
+        ("Ergo", ergo::host_transport(&ergo, prefill, policy, 64, 2).map(|host| host.rings)),
+        ("Ergo", ergo::prepared_spark_link(&ergo, prefill, policy, 64, 2, 0)
+            .map(|link| link.geometry().endpoints.endpoint.ring_depth.unwrap() as u64)),
+    ] {
+        if case == "default" {
+            assert!(result? > 0);
+        } else {
+            let key = if case == "custom" { DEPTH } else { &case };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(key) && error.contains(&format!("unsupported for {family}")), "{error}");
+        }
+    }
+
     let shape = PrefillShape { rows: 256, waves: 1 };
     let ingress = cuteafd_core::SparkIngress::Fp8K32;
     for ranks in [0, 2] {

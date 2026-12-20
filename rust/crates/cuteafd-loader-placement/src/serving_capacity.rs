@@ -461,6 +461,20 @@ pub const DEFAULT_SPARK_RINGS: cuteafd_core::SparkRings = cuteafd_core::SparkRin
     max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096,
 };
 
+/// Fixed-depth links allocate both roles from the sealed endpoint contract.
+/// Refuse generic verbs overrides that would otherwise be silently ignored.
+pub fn check_fixed_spark_rings(family: &str, ranks: usize) -> Result<(), crate::placement::planner::Refusal> {
+    if ranks == 0 { return Ok(()); }
+    for key in ["CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES"] {
+        if std::env::var_os(key).is_some_and(|value| !value.to_string_lossy().trim().is_empty()) {
+            return Err(crate::placement::planner::Refusal::InvalidFact(format!(
+                "{key} is unsupported for {family} Spark links. Unset it to use the admitted ring geometry."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verbs host ring overrides shared by offline placement and worker admission.
 /// Callers with a different frame budget or transport alignment supply those separately.
 pub fn configured_spark_rings() -> anyhow::Result<cuteafd_core::SparkRings> {

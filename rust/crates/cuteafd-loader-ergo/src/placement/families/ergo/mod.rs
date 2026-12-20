@@ -460,6 +460,7 @@ pub fn prepared_spark_link(
     decode_rows: usize, spark_ranks: usize, gpu: u8,
 ) -> Result<cuteafd_loader_placement::placement::PreparedSparkLink> {
     use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::SparkIntakeCandidates, placement::SparkIntakeMode, placement::SparkIntakeOwners, placement::SparkLinkOwners, placement::SparkWaveOwners, placement::SparkWaveStaging};
+    cuteafd_loader_placement::serving_capacity::check_fixed_spark_rings("Ergo", spark_ranks)?;
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let (endpoint, rings) = spark_endpoint(cfg, prefill, policy, decode_rows)?;
     let rings = cuteafd_core::SparkRings { max_frame_bytes: endpoint.frame_bytes(geometry,rings)
@@ -501,6 +502,7 @@ pub fn host_transport(
     decode_rows: usize,
     spark_ranks: usize,
 ) -> Result<HostTransport> {
+    cuteafd_loader_placement::serving_capacity::check_fixed_spark_rings("Ergo", spark_ranks)?;
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let (endpoint, rings) = spark_endpoint(cfg, prefill, policy, decode_rows)?;
     let per_rank = endpoint

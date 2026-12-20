@@ -32,6 +32,7 @@ pub fn spark_plan(placement: &Placement, prefill: PrefillPlan, cutoff: Cutoff, s
     ensure!(rtx_layers.len() == placement.onboard_layers, "Muse onboarded layers differ from the placement count");
     // Current RTX capacities refuse an all-local Muse plan before this runtime path.
     ensure!(!spark_layers.is_empty(), "Muse serves with at least one Spark layer");
+    cuteafd_loader_placement::serving_capacity::check_fixed_spark_rings("Muse", spark_ranks)?;
     let (endpoint, rings) = shared::spark_endpoint(prefill, cutoff, sequences)?;
     let max_frame_bytes = endpoint.frame_bytes(geometry, rings).context("Muse Spark endpoint frame")?;
     let rings = cuteafd_core::SparkRings { max_frame_bytes, ..rings };

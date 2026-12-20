@@ -424,6 +424,7 @@ pub struct HostTransport { pub rings: u64, pub egress: u64, pub intake: u64 }
 
 pub fn host_transport(cfg: &MuseSparkConfig, prefill: PrefillPlan, cutoff: crate::families::muse_spark::replies::Cutoff,
     sequences: usize, spark_ranks: usize) -> Result<HostTransport> {
+    cuteafd_loader_placement::serving_capacity::check_fixed_spark_rings("Muse", spark_ranks)?;
     let geometry = cuteafd_core::ExpertGeometry::MUSE_SPARK;
     let (endpoint, rings) = spark_endpoint(prefill, cutoff, sequences)?;
     let per_rank = endpoint.ring_bytes(geometry, rings).context("Muse host ring geometry")?;
