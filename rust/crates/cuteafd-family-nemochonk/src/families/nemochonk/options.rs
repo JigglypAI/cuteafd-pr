@@ -684,7 +684,10 @@ pub(super) mod tests {
     #[test]
     fn k1_public_cli_refuses_unqualified_target_and_active_draft() {
         for (cfg, sparks) in [(nano_config(), 0), (flash_config(), 2)] {
-            for (target, draft) in [("i8", "bf16"), ("i8:i4", "bf16"), ("i4", "bf16"), ("fp8", "i8")] {
+            for (target, draft) in [
+                ("i8", "bf16"), ("i8:i4", "bf16"), ("i4", "bf16"),
+                ("i4m", "bf16"), ("i8:i4m", "bf16"), ("fp8", "i8"),
+            ] {
                 let args = parse(&[
                     "--host-cache-bytes", "0", "--mtp", "3",
                     "--gqa-kv-cache", target, "--draft-kv-cache", draft,

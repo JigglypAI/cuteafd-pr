@@ -2783,6 +2783,39 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA, Nano snapshot, native BMS union package and golden prompts"]
     fn device_bms_cache_exact() -> Result<()> {
+        with_nano_target(|harness, prompts| {
+            let report = run_cache_exact(harness, prompts)?;
+            ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_bms_sparse_cross_seal"));
+            Ok(())
+        })
+    }
+
+    /// Use the same M0 teacher history for the BF16, FP8 and private BMS runs.
+    #[test]
+    #[ignore = "requires CUDA, Nano package and M0 generated rows"]
+    fn device_bms_generated_rows() -> Result<()> {
+        let teacher: BTreeMap<String, Vec<u32>> = serde_json::from_slice(
+            &fs::read(std::env::var("NEMOCHONK_BMS_TEACHER")?)?,
+        )?;
+        let dump = std::path::PathBuf::from(std::env::var("NEMOCHONK_BMS_DUMP")?);
+        with_nano_target(|harness, prompts| {
+            let ids: std::collections::BTreeSet<_> = prompts.iter().map(|p| &p.id).collect();
+            ensure!(
+                ids.len() == 4 && prompts.len() == 4 && teacher.keys().eq(ids)
+                    && teacher.values().all(|tokens| tokens.len() == 64),
+                "expected all four M0 prompts with 64 teacher tokens each"
+            );
+            fs::create_dir(&dump)?;
+            let rows = run_prompts(harness, prompts, 64, Some(&dump), Some(&teacher), false)?;
+            ensure!(rows.iter().all(|r| r.tf_logits_file.is_some()));
+            fs::write(dump.join("results.json"), serde_json::to_vec_pretty(&rows)?)?;
+            Ok(())
+        })
+    }
+
+    fn with_nano_target(
+        run: impl FnOnce(&mut Harness<'_, '_, '_>, &[PromptEntry]) -> Result<()>,
+    ) -> Result<()> {
         use clap::Parser;
         use cuteafd_core::GqaRowServingLayout;
         #[derive(Parser)]
@@ -2793,6 +2826,8 @@ mod tests {
         let flags: Vec<String> = serde_json::from_str(&std::env::var("NEMOCHONK_BMS_ARGS")?)?;
         let args = Cli::try_parse_from(std::iter::once("nano".to_owned()).chain(flags))?.serve;
         let layout = match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
+            "bf16" => GqaRowServingLayout::Bf16,
+            "fp8" => GqaRowServingLayout::Fp8,
             "i4m" => GqaRowServingLayout::I4m,
             "i8:i4m" => GqaRowServingLayout::I8I4m,
             other => anyhow::bail!("unsupported target {other}"),
@@ -2805,12 +2840,16 @@ mod tests {
         let (mut resolved, prefix) = serve::checked(&args, &input, &cfg)?;
         ensure!(
             cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
-                && resolved.concurrency >= 2 && resolved.context >= 2200,
+                && resolved.decode_rows == 64 && !resolved.decode_graphs && resolved.mtp == 0
+                && !resolved.host_prefix_enabled && resolved.concurrency >= 2 && resolved.context >= 2200,
             "expected text-only Nano with two cache slots and a 2200-token window"
         );
-        // Only this ignored test changes the target after normal option resolution.
-        // All placement, memory admission and execution below use the actual BMS layout.
-        resolved.kv.dsa = layout;
+        // Only the ignored tests override public resolution for private BMS targets.
+        if matches!(layout, GqaRowServingLayout::I4m | GqaRowServingLayout::I8I4m) {
+            resolved.kv.dsa = layout;
+        } else {
+            ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
+        }
         let prompts = load_prompts(Path::new(&std::env::var("NEMOCHONK_BMS_PROMPTS")?), None)?;
         ensure!(prompts.iter().any(|p| p.input_ids.len() >= 2200), "missing sparse golden prompt");
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&args.manifest)?)?;
@@ -2823,9 +2862,7 @@ mod tests {
         startup::with_runtime(request, |runtime| {
             let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
             (runtime.check_usage)()?;
-            let report = run_cache_exact(&mut harness, &prompts)?;
-            ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_bms_sparse_cross_seal"));
-            Ok(())
+            run(&mut harness, &prompts)
         })
     }
 
