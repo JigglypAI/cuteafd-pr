@@ -1,4 +1,6 @@
 //! Bounded-memory full-vocabulary scoring against sealed f16 reference rows.
+mod capture;
+pub(crate) use capture::Capture;
 use crate::reference::{Fidelity, Window};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -34,6 +36,8 @@ struct DumpRow {
     tensor: String,
     dtype: String,
     byte_order: String,
+    bytes: Option<u64>,
+    sha256: Option<String>,
 }
 
 fn beneath(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -103,20 +107,27 @@ pub(crate) fn half(bits: u16) -> f64 {
     half_table()[bits as usize]
 }
 
-fn safetensors(path: &Path, tensor: &str, vocab: usize) -> Result<Vec<f64>> {
+fn safetensors(path: &Path, tensor: &str, vocab: usize, seal: Option<&mut Sha256>) -> Result<Vec<f64>> {
     let mut file = File::open(path)?;
     let mut prefix = [0u8; 8]; file.read_exact(&mut prefix)?;
     let size = u64::from_le_bytes(prefix);
     ensure!(size <= 1 << 20, "oversized row header");
     let mut header = vec![0u8; size as usize]; file.read_exact(&mut header)?;
-    let header: serde_json::Value = serde_json::from_slice(&header)?;
-    let t = &header[tensor];
+    let parsed: serde_json::Value = serde_json::from_slice(&header)?;
+    let t = &parsed[tensor];
     ensure!(t["dtype"] == "F32" && t["shape"] == serde_json::json!([vocab]), "row tensor shape/dtype mismatch");
     let start = t["data_offsets"][0].as_u64().context("row offset")?;
     let end = t["data_offsets"][1].as_u64().context("row end")?;
     ensure!(end.checked_sub(start) == Some(vocab as u64 * 4), "row tensor length mismatch");
     file.seek(SeekFrom::Start(8 + size + start))?;
     let mut bytes = vec![0u8; vocab * 4]; file.read_exact(&mut bytes)?;
+    if let Some(hash) = seal {
+        ensure!(start == 0 && file.metadata()?.len() == 8 + size + end && !path.is_symlink()
+            && parsed.as_object().is_some_and(|o| o.len() == 1), "unexpected captured row layout");
+        hash.update(prefix);
+        hash.update(header);
+        hash.update(&bytes);
+    }
     Ok(bytes.chunks_exact(4).map(|v| f64::from(f32::from_le_bytes(v.try_into().unwrap()))).collect())
 }
 
@@ -166,7 +177,7 @@ pub fn score(root: &Path, rows: &RowsManifest, window: &Window, dump: &Path, sco
         reference.seek(SeekFrom::Start((i * rows.vocab * 2) as u64))?;
         reference.read_exact(&mut bytes)?;
         let mut reference: Vec<_> = bytes.chunks_exact(2).map(|b| half(u16::from_le_bytes(b.try_into().unwrap()))).collect();
-        let mut engine = safetensors(&beneath(dump, &row.file)?, &row.tensor, rows.vocab)?;
+        let mut engine = safetensors(&beneath(dump, &row.file)?, &row.tensor, rows.vocab, None)?;
         normalize(&mut reference)?; normalize(&mut engine)?;
         let kl = reference.iter().zip(&engine).filter(|(p, _)| p.is_finite())
             .map(|(p, q)| p.exp() * (p - q)).sum::<f64>();
@@ -183,8 +194,15 @@ pub fn score(root: &Path, rows: &RowsManifest, window: &Window, dump: &Path, sco
 
 /// Compute the engine tail directly from its full row, avoiding rounded top-mass cancellation.
 pub fn score_compact(vocab: usize, window: &Window, dump: &Path, score: &mut Fidelity) -> Result<()> {
+    score_compact_with_capture(vocab, window, dump, score, None)
+}
+
+pub(crate) fn score_compact_with_capture(vocab: usize, window: &Window, dump: &Path,
+    score: &mut Fidelity, capture: Option<&mut Capture>) -> Result<()> {
     let mut dumps = BTreeMap::new();
-    for line in BufReader::new(File::open(dump.join("manifest.jsonl"))?).lines() {
+    let mut inventory = Vec::new();
+    let index = std::fs::read(dump.join("manifest.jsonl"))?;
+    for line in index.as_slice().lines() {
         let row: DumpRow = serde_json::from_str(&line?)?;
         ensure!(row.vocab_size == vocab && row.dtype == "F32" && row.byte_order == "little", "engine row format mismatch");
         ensure!(dumps.insert(row.position, row).is_none(), "duplicate dump position");
@@ -195,7 +213,19 @@ pub fn score_compact(vocab: usize, window: &Window, dump: &Path, score: &mut Fid
     for (record, reference) in score.records.iter_mut().zip(&window.positions) {
         ensure!(record.position == reference.pos, "compact record order differs");
         let row = &dumps[&record.position];
-        let mut engine = safetensors(&beneath(dump, &row.file)?, &row.tensor, vocab)?;
+        let path = beneath(dump, &row.file)?;
+        let mut hash = capture.as_ref().map(|_| Sha256::new());
+        let mut engine = safetensors(&path, &row.tensor, vocab, hash.as_mut())?;
+        if let Some(hash) = hash {
+            ensure!(row.file == PathBuf::from(format!("row-{:08}.safetensors", inventory.len()))
+                && row.tensor == "log_probs" && engine.iter().all(|x| x.is_finite()),
+                "invalid capture row");
+            let digest = format!("{:x}", hash.finalize());
+            ensure!(row.sha256.as_ref() == Some(&digest) && row.bytes == Some(path.metadata()?.len()),
+                "missing or mismatched producer digest at position {}", record.position);
+            inventory.push(serde_json::json!({"position":record.position, "role":record.role,
+                "next":reference.next, "file":row.file, "bytes":row.bytes, "sha256":digest}));
+        }
         normalize(&mut engine)?;
         let argmax = engine.iter().enumerate().max_by(|(ia,a),(ib,b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
             .context("empty engine row")?.0 as u32;
@@ -214,6 +244,9 @@ pub fn score_compact(vocab: usize, window: &Window, dump: &Path, score: &mut Fid
         ensure!(kl.is_finite() && kl >= -1e-10, "invalid compact KL");
         record.kl = kl.max(0.0);
         record.nll = -engine[reference.next as usize];
+    }
+    if let Some(capture) = capture {
+        capture.windows.push(capture::inventory(window, &index, inventory)?);
     }
     *score = Fidelity::from_records(std::mem::take(&mut score.records));
     Ok(())
@@ -278,6 +311,59 @@ mod tests {
         score_compact(2, &compact, &dump, &mut compact_score).unwrap();
         assert_eq!(compact_score.kl, 0.0);
         assert!((compact_score.nll - 2.0f64.ln()).abs() < 1e-12);
+        // A legacy write cannot be upgraded to a capture after the fact.
+        let mut capture = Capture { job: 12, command: vec!["bench".into()], windows: vec![] };
+        assert!(score_compact_with_capture(2, &compact, &dump, &mut compact_score, Some(&mut capture))
+            .unwrap_err().to_string().contains("producer digest"));
+        let dump = root.join("capture");
+        let live = Probe::new(ProbeSpec { dump_rows: Some(dump.clone()), dump_hashes: true,
+            want: compact.want(), top_k: 2, ..ProbeSpec::default() });
+        live.row(1, &[0.0, 0.0]);
+        let mut compact_score = compact.score(&live.record().rows);
+        score_compact_with_capture(2, &compact, &dump, &mut compact_score, Some(&mut capture)).unwrap();
+        let row_path = dump.join("row-00000000.safetensors");
+        let saved = &capture.windows[0];
+        assert_eq!(saved["index_sha256"], sha256(&dump.join("manifest.jsonl")).unwrap());
+        assert_eq!(saved["teacher_u32le_sha256"], format!("{:x}", Sha256::digest([0; 8])));
+        assert_eq!(saved["rows"][0]["sha256"], sha256(&row_path).unwrap());
+        assert_eq!(saved["rows"][0]["bytes"], row_path.metadata().unwrap().len());
+        assert_eq!(saved["rows"][0]["role"], "gen");
+        let report = crate::sample::full_report();
+        let panel = report.panel("fidelity").unwrap().latest().unwrap();
+        let mut run: crate::fidelity::Run = serde_json::from_value(panel["decode"].clone()).unwrap();
+        run.tier = "full".into();
+        run.checkpoint = crate::report::hub_repo(report.server.configuration.snapshot.as_deref().unwrap()).unwrap();
+        let snapshot = format!("/hf/models--{}/snapshots/{}", run.checkpoint.replace('/', "--"), "a".repeat(40));
+        run.settings = serde_json::json!({"model":run.checkpoint, "snapshot":snapshot,
+            "settings":report.server.configuration.settings});
+        let finish = |run: &crate::fidelity::Run, count| Capture {
+            job: capture.job, command: capture.command.clone(), windows: capture.windows.clone()
+        }.finish(&dump, run, 2, count);
+        assert!(finish(&run, 2).is_err());
+        let mut invalid = run.clone();
+        invalid.settings["settings"][0]["source"] = "unresolved".into();
+        assert!(finish(&invalid, 1).is_err());
+        invalid.settings["snapshot"] = "missing".into();
+        assert!(finish(&invalid, 1).is_err());
+        assert!(!dump.join("capture.json").exists());
+        finish(&run, 1).unwrap();
+        assert!(finish(&run, 1).is_err());
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dump.join("capture.json")).unwrap()).unwrap();
+        assert_eq!(manifest["server"], run.settings);
+        assert_eq!(manifest["snapshot_revision"], "a".repeat(40));
+        assert_eq!(manifest["windows"][0], *saved);
+        let mut bytes = std::fs::read(&row_path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&row_path, &bytes).unwrap();
+        assert_ne!(saved["rows"][0]["sha256"], sha256(&row_path).unwrap());
+        assert!(score_compact_with_capture(2, &compact, &dump, &mut compact_score, Some(&mut capture))
+            .unwrap_err().to_string().contains("producer digest"));
+        bytes.pop();
+        std::fs::write(&row_path, &bytes).unwrap();
+        assert!(score_compact_with_capture(2, &compact, &dump, &mut compact_score, Some(&mut capture)).is_err());
+        std::fs::remove_file(&row_path).unwrap();
+        assert!(score_compact_with_capture(2, &compact, &dump, &mut compact_score, Some(&mut capture)).is_err());
+        assert_eq!(capture.windows.len(), 1);
         let extra_dump = root.join("extra-dump");
         let extra = Probe::new(ProbeSpec { dump_rows: Some(extra_dump.clone()), want: window.want(), top_k: 2,
             ..ProbeSpec::default() });

@@ -791,7 +791,7 @@ fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Re
 }
 
 /// The snapshot revision a run's server reports: the hub `snapshots/<revision>` leaf.
-fn snapshot_revision(run: &Run) -> Result<String> {
+pub(crate) fn snapshot_revision(run: &Run) -> Result<String> {
     let snapshot = run.settings["snapshot"].as_str()
         .with_context(|| format!("{} records no served snapshot", run.checkpoint))?;
     let path = Path::new(snapshot);

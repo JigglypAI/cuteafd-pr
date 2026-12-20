@@ -141,6 +141,9 @@ pub struct RunArgs {
     /// New directory on server-local NVMe, also visible to this client for scoring.
     #[arg(long)]
     pub dump_dir: Option<PathBuf>,
+    /// Record live full-panel dump provenance in capture.json (durable jobs only).
+    #[arg(long, requires = "dump_dir", conflicts_with_all = ["reference", "rows", "api_key"])]
+    pub capture_manifest: bool,
     /// Kernel shape to score; Quick uses decode, Standard automatically scores both admitted paths.
     #[arg(long, value_parser = ["decode", "prefill"], default_value = "decode")]
     pub score_path: String,
@@ -392,6 +395,7 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
     validate_widths(args)?;
     ensure!(args.verify_rows.len() <= 1, "run_with scores one width; use run for a width sweep");
     prepare_dump_dir(args)?;
+    let mut capture = crate::fidelity_rows::Capture::begin(args)?;
     ensure!(matches!(args.tier.as_str(), "quick" | "standard" | "full"), "unknown tier");
     ensure!(args.tier != "quick" || args.score_path == "decode", "Quick must be decode-shaped");
     let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(120)).build();
@@ -516,6 +520,7 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             "score_path": args.score_path});
         if !media_payloads[i].is_empty() { spec["media"] = json!(media_payloads[i]); }
         if args.tier != "quick" || dataset_identity.is_some() { spec["dump_rows"] = json!(dump); }
+        if capture.is_some() { spec["dump_hashes"] = json!(true); }
         if let Some(width) = args.verify_rows.first() { spec["verify_rows"] = json!(width); }
         let response = probe_request(json!({"body": {"messages": [{"role": "user", "content": "fidelity probe"}], "max_tokens": 1,
                 "temperature": 0}, "spec": spec}))?;
@@ -550,14 +555,19 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             crate::fidelity_rows::score(args.rows.as_ref().unwrap(), rows, window, dump.as_ref().unwrap(), &mut f)?;
         }
         if dataset_identity.is_some() {
-            crate::fidelity_rows::score_compact(reference.vocab, window, dump.as_ref().unwrap(), &mut f)?;
+            crate::fidelity_rows::score_compact_with_capture(reference.vocab, window, dump.as_ref().unwrap(),
+                &mut f, capture.as_mut())?;
         }
         missing += f.missing;
         eprintln!("{}", format_window_progress_line(&window.id, &f));
         records.extend(f.records);
         progress(i + 1, windows.len(), &make_run(records.clone(), missing, engine.clone(), settings.clone(), shape.clone()));
     }
-    Ok(make_run(records, missing, engine, settings, shape))
+    let run = make_run(records, missing, engine, settings, shape);
+    if let Some(capture) = capture {
+        capture.finish(args.dump_dir.as_ref().unwrap(), &run, reference.vocab, windows.len())?;
+    }
+    Ok(run)
 }
 
 /// Format per-window stderr progress so generated rows (gated by `verdict()`) lead
@@ -1195,6 +1205,23 @@ mod tests {
         argv.extend_from_slice(extra);
         let Action::Run(args) = Cli::try_parse_from(argv).unwrap().args.action else { panic!("run action") };
         args
+    }
+
+    #[test]
+    fn capture_manifest_requires_a_fresh_full_published_run() {
+        use crate::fidelity_rows::Capture;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        assert!(Capture::begin(&parse(&[])).unwrap().is_none());
+        let mut args = parse(&["--capture-manifest", "--dump-dir", path]);
+        assert!(Capture::begin(&args).is_err());
+        args.tier = "full".into();
+        std::fs::write(root.path().join("old"), b"").unwrap();
+        assert!(Capture::begin(&args).err().unwrap().to_string().contains("empty dump"));
+        for flag in ["--reference", "--rows", "--api-key"] {
+            assert!(Cli::try_parse_from(["fidelity", "run", "--arm", "base", "--out", "run.json",
+                "--capture-manifest", "--dump-dir", path, flag, "value"]).is_err());
+        }
     }
 
     #[test]

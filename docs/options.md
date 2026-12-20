@@ -154,6 +154,12 @@ The in-server run API accepts this same `panel_config` map. The `fidelity`, `dec
 `spec_lossless_set` panels accept configuration; unknown panels and fields fail before
 running. This does not change the baseline or goldens.
 
+For a published text panel, run `bench fidelity run --tier full --capture-manifest`
+in a PeerSwarm job with a fresh `--dump-dir` per arm and scoring path.
+Use `--api-key-file` for authentication. The private `capture.json` records the command,
+job ID, resolved server settings, teacher token digests and full row hashes after
+all windows succeed. It does not change the estimator or qualify precision.
+
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
 three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.

@@ -1,5 +1,6 @@
 //! Row-at-a-time safetensors output; memory is bounded by one vocabulary row.
 use super::LogSoftmax;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ pub(super) struct RowDump {
     path: PathBuf,
     files: Option<DumpFiles>,
     failed: bool,
+    hashes: bool,
 }
 
 #[derive(Debug)]
@@ -19,8 +21,8 @@ struct DumpFiles {
 }
 
 impl RowDump {
-    pub(super) fn new(path: PathBuf) -> Self {
-        Self { path, files: None, failed: false }
+    pub(super) fn new(path: PathBuf, hashes: bool) -> Self {
+        Self { path, files: None, failed: false, hashes }
     }
 
     pub(super) fn write(&mut self, position: usize, logits: &[f32], softmax: &LogSoftmax) -> io::Result<()> {
@@ -64,21 +66,28 @@ impl RowDump {
             "log_probs": { "dtype": "F32", "shape": [logits.len()], "data_offsets": [0, extent] }
         }))?;
         header.resize(header.len().next_multiple_of(8), b' ');
-        let mut line = serde_json::to_vec(&serde_json::json!({
+        let mut entry = serde_json::json!({
             "position": position, "vocab_size": logits.len(), "file": name,
             "tensor": "log_probs", "dtype": "F32", "byte_order": "little"
-        }))?;
-        line.push(b'\n');
+        });
         let manifest_end = files.manifest.stream_position()?;
         let result = (|| {
             let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-            file.write_all(&(header.len() as u64).to_le_bytes())?;
+            let prefix = (header.len() as u64).to_le_bytes();
+            file.write_all(&prefix)?;
             file.write_all(&header)?;
             let mut bytes = Vec::with_capacity(extent);
             for &value in logits {
                 bytes.extend_from_slice(&softmax.at(value).to_le_bytes());
             }
             file.write_all(&bytes)?;
+            if self.hashes {
+                let digest = Sha256::new().chain_update(prefix).chain_update(&header).chain_update(&bytes);
+                entry["bytes"] = (prefix.len() + header.len() + bytes.len()).into();
+                entry["sha256"] = format!("{:x}", digest.finalize()).into();
+            }
+            let mut line = serde_json::to_vec(&entry)?;
+            line.push(b'\n');
             file.flush()?;
             drop(file);
             fs::rename(&temporary, &destination)?;
@@ -115,7 +124,7 @@ mod tests {
     fn failed_manifest_write_removes_the_unindexed_tensor() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("rows");
-        let mut dump = RowDump::new(path.clone());
+        let mut dump = RowDump::new(path.clone(), false);
         let logits = [1.0, 2.0];
         let softmax = LogSoftmax::new(&logits);
         dump.write(1, &logits, &softmax).unwrap();
@@ -134,10 +143,10 @@ mod tests {
         let path = temporary.path().join("arm/decode/window-000");
         let logits = [1.0, 2.0];
         let softmax = LogSoftmax::new(&logits);
-        let mut dump = RowDump::new(path.clone());
+        let mut dump = RowDump::new(path.clone(), false);
         dump.write(1, &logits, &softmax).unwrap();
         let original = fs::read(path.join("manifest.jsonl")).unwrap();
-        let mut duplicate = RowDump::new(path.clone());
+        let mut duplicate = RowDump::new(path.clone(), false);
         assert_eq!(duplicate.write(2, &logits, &softmax).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(path.join("manifest.jsonl")).unwrap(), original);
         assert!(!path.join("row-00000001.safetensors").exists());
@@ -148,7 +157,7 @@ mod tests {
         for logits in [vec![], vec![f32::NAN], vec![f32::INFINITY, 0.0], vec![f32::NEG_INFINITY]] {
             let temporary = tempfile::tempdir().unwrap();
             let path = temporary.path().join("rows");
-            let mut dump = RowDump::new(path.clone());
+            let mut dump = RowDump::new(path.clone(), false);
             assert!(dump.write(1, &logits, &LogSoftmax::new(&logits)).is_err());
             assert!(!path.exists());
         }

@@ -79,6 +79,9 @@ pub struct ProbeSpec {
     /// are rejected rather than overwritten. No dump is written when absent.
     #[serde(default)]
     pub dump_rows: Option<PathBuf>,
+    /// Bind the row file bytes to their producer at write time for full-panel captures.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dump_hashes: bool,
     /// With `dump_rows`: dump only the rows predicting generated tokens `[start, end]`
     /// (inclusive offsets from the prompt end). Every row is still recorded and hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,7 +391,7 @@ pub struct Probe {
 
 impl Probe {
     pub fn new(spec: ProbeSpec) -> Arc<Self> {
-        let dump = spec.dump_rows.as_ref().map(|path| rows::RowDump::new(path.clone()));
+        let dump = spec.dump_rows.as_ref().map(|path| rows::RowDump::new(path.clone(), spec.dump_hashes));
         let positions = spec.score_positions.as_ref().map(|positions| positions.iter().copied().collect());
         Arc::new(Self { spec, record: Mutex::new(ProbeRecord::default()), dump: Mutex::new(dump), positions,
             state_complete: (Mutex::new(false), std::sync::Condvar::new()) })
