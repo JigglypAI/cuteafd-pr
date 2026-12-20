@@ -273,6 +273,28 @@ impl<'a> DeviceWeightArenaSink<'a> {
         })
     }
 
+    /// Run a synchronous transform directly into two complete arena views.
+    /// Publish coverage only after both writes succeed.
+    pub fn transform_pair(
+        &mut self,
+        first: &(String, usize),
+        second: &(String, usize),
+        write: impl FnOnce(CuteafdDeviceBuffer, CuteafdDeviceBuffer) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(first.0 != second.0, "FITQ transform destinations alias");
+        let destination = |(name, bytes): &(String, usize)| -> Result<_> {
+            let view = self.views.get(name).with_context(|| format!("missing {name}"))?;
+            ensure!(view.buffer.bytes == *bytes && !self.coverage.contains_key(name),
+                "{name}: FITQ transform requires a fresh whole view");
+            Ok(view.buffer)
+        };
+        write(destination(first)?, destination(second)?)?;
+        for (name, bytes) in [first, second] {
+            self.coverage.entry(name.clone()).or_default().record(0, *bytes);
+        }
+        Ok(())
+    }
+
     /// Verify every view has complete non-overlapping `[0..view.bytes())` coverage
     /// and return the owned immutable views.
     pub fn into_allocations(self) -> Result<BTreeMap<String, Allocation<'a>>> {

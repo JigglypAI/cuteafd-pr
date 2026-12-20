@@ -64,8 +64,8 @@ fn dense_slices(
     })
 }
 
-/// Only whole-row pieces occur in native KDA exact operands.
-pub struct KdaPart {
+/// Only whole-row pieces occur in packed exact operands.
+pub struct PackedPart {
     pub source: ExactTensorStaging,
     pub offset: usize,
     pub bytes: usize,
@@ -73,7 +73,7 @@ pub struct KdaPart {
     pub heads: Option<usize>,
 }
 
-impl KdaPart {
+impl PackedPart {
     pub fn scratch(&self) -> usize {
         if self.heads.is_some() {
             self.source.part.byte_length as usize
@@ -85,18 +85,131 @@ impl KdaPart {
     }
 }
 
-pub struct KdaView {
+pub struct PackedView {
     pub name: String,
-    pub parts: Vec<KdaPart>,
+    pub parts: Vec<PackedPart>,
     pub bytes: usize,
 }
 
-fn prepare_kda(
+pub struct Absorption {
+    pub source: ExactTensorStaging,
+    pub rows: std::ops::Range<usize>,
+    pub heads: usize,
+    pub nope: usize,
+    pub value: usize,
+    pub latent: usize,
+    pub uk: (String, usize),
+    pub uv: (String, usize),
+    pub pinned: usize,
+}
+
+fn prepare_mla(
+    cfg: &GlmNextConfig,
+    config: &serde_json::Value,
+    prefix: &str,
+    rank: usize,
+    ranks: usize,
+    remaining: &mut BTreeMap<String, ExactTensorStaging>,
+    views: &mut Vec<PackedView>,
+) -> Result<Absorption> {
+    use cuteafd_loader_placement::{
+        plan::checkpoint::usize_field,
+        shared::dense_read::{PINNED_FLOOR_BYTES, STEP_BYTES},
+    };
+    use cuteafd_loader_plan::draft_physical::absorb_geometry;
+    let text = config.get("text_config").unwrap_or(config);
+    let dim = usize_field(text, "index_head_dim")?;
+    let count = usize_field(text, "index_n_heads")?;
+    ensure!(
+        dim > 0 && count > 0 && cfg.heads % ranks == 0,
+        "{prefix}: invalid MLA geometry"
+    );
+    let mut take = |leaf: &str, shape: &[usize]| -> Result<ExactTensorStaging> {
+        let key = format!("{prefix}.self_attn.{leaf}");
+        let t = remaining
+            .remove(&key)
+            .with_context(|| format!("missing {key}"))?;
+        ensure!(
+            t.dtype == DType::Bf16 && t.shape == shape,
+            "{key}: expected BF16 {shape:?}"
+        );
+        Ok(t)
+    };
+    let (nope, value, latent) = (cfg.qk_nope_dim, cfg.v_head_dim, cfg.kv_lora_rank);
+    let (rows, bytes, uk, uv) = absorb_geometry(cfg.heads, nope, value, latent)?;
+    let source = take("kv_b_proj.weight", &[cfg.heads * rows, latent])?;
+    for (name, leaf, shape) in [
+        ("q_a_norm", "q_a_layernorm.weight", vec![cfg.q_lora_rank]),
+        ("kv_a_norm", "kv_a_layernorm.weight", vec![latent]),
+        (
+            "w_iq",
+            "indexer.wq_b.weight",
+            vec![
+                count.checked_mul(dim).context("indexer width overflow")?,
+                cfg.q_lora_rank,
+            ],
+        ),
+        ("k_norm_w", "indexer.k_norm.weight", vec![dim]),
+        ("k_norm_b", "indexer.k_norm.bias", vec![dim]),
+        (
+            "ape",
+            "indexer.index_kpool_compress_ape",
+            vec![cfg.index_kpool, dim],
+        ),
+        ("w_ik", "indexer.wk.weight", vec![dim, cfg.hidden]),
+    ] {
+        let mut sources = vec![take(leaf, &shape)?];
+        if name == "w_ik" {
+            sources.push(take("indexer.weights_proj.weight", &[count, cfg.hidden])?);
+            sources.push(take(
+                "indexer.index_kpool_compress_gate",
+                &[dim, cfg.hidden],
+            )?);
+        }
+        let mut parts = Vec::new();
+        let mut total = 0usize;
+        for source in sources {
+            let bytes = usize::try_from(source.part.byte_length)?;
+            total = total
+                .checked_add(bytes)
+                .context("MLA operand size overflow")?;
+            parts.push(PackedPart {
+                source,
+                offset: 0,
+                bytes,
+                widen: false,
+                heads: None,
+            });
+        }
+        views.push(PackedView {
+            name: format!("{prefix}.{name}"),
+            parts,
+            bytes: total,
+        });
+    }
+    let heads = cfg.heads / ranks;
+    let first = rank * heads * rows;
+    Ok(Absorption {
+        source,
+        rows: first..first + heads * rows,
+        heads,
+        nope,
+        value,
+        latent,
+        uk: (format!("{prefix}.w_uk"), heads * uk),
+        uv: (format!("{prefix}.w_uv"), heads * uv),
+        pinned: (heads.min(STEP_BYTES / bytes) * bytes).max(PINNED_FLOOR_BYTES),
+    })
+}
+
+fn prepare_attention(
+    config: &serde_json::Value,
+    owners: Option<&[u8]>,
     cfg: &GlmNextConfig,
     rank: usize,
     ranks: usize,
     exact: &mut Vec<ExactTensorStaging>,
-) -> Result<Vec<KdaView>> {
+) -> Result<(Vec<PackedView>, Vec<Absorption>)> {
     use KdaOperand as Op;
     let mut remaining: BTreeMap<_, _> = exact
         .drain(..)
@@ -104,11 +217,28 @@ fn prepare_kda(
         .collect();
     let geometry = core::kda_geometry(cfg);
     let mut views = Vec::new();
+    let mut absorptions = Vec::new();
     for (layer, kind) in cfg.attention.iter().enumerate() {
-        if *kind != GlmNextAttention::Kda {
+        let prefix = format!("model.language_model.layers.{layer}");
+        if *kind == GlmNextAttention::Mla {
+            if owners.is_none_or(|o| usize::from(o[layer]) == rank) {
+                let (rank, ranks) = if owners.is_some() {
+                    (0, 1)
+                } else {
+                    (rank, ranks)
+                };
+                absorptions.push(prepare_mla(
+                    cfg,
+                    config,
+                    &prefix,
+                    rank,
+                    ranks,
+                    &mut remaining,
+                    &mut views,
+                )?);
+            }
             continue;
         }
-        let prefix = format!("model.language_model.layers.{layer}");
         for op in [
             Op::WAux,
             Op::WFg,
@@ -138,7 +268,7 @@ fn prepare_kda(
                 );
                 let input = if source.dtype == DType::F32 { 4 } else { 2 };
                 let size = piece.elements() * width;
-                parts.push(KdaPart {
+                parts.push(PackedPart {
                     source,
                     offset: piece.rows.start * piece.cols * input,
                     bytes: size,
@@ -147,11 +277,11 @@ fn prepare_kda(
                 });
                 bytes += size;
             }
-            views.push(KdaView { name, parts, bytes });
+            views.push(PackedView { name, parts, bytes });
         }
     }
     exact.extend(remaining.into_values());
-    Ok(views)
+    Ok((views, absorptions))
 }
 
 /// Native dense owners after placement. Only ranks with local tensors need an arena.
@@ -159,7 +289,8 @@ pub struct DenseRank<'a> {
     snapshot: &'a std::path::Path,
     projections: Vec<DenseProjectionStaging>,
     exact: Vec<ExactTensorStaging>,
-    kda: Vec<KdaView>,
+    packed: Vec<PackedView>,
+    absorptions: Vec<Absorption>,
     layout: WeightArenaLayout,
     peak: u64,
 }
@@ -188,8 +319,8 @@ impl<'a> DenseRank<'a> {
         Self::placed(view, rank, ranks, mla_owners, embedding_rank, false)
     }
 
-    /// Substitute the native recurrent operands for their raw exact sources.
-    pub fn with_kda(
+    /// Replace raw attention sources with native KDA and MLA operands.
+    pub fn prepared(
         view: &'a CheckpointView,
         rank: usize,
         ranks: usize,
@@ -205,13 +336,14 @@ impl<'a> DenseRank<'a> {
         ranks: usize,
         mla_owners: Option<&[u8]>,
         embedding_rank: usize,
-        pack_kda: bool,
+        prepare: bool,
     ) -> Result<Option<Self>> {
         ensure!(
             rank < ranks && embedding_rank < ranks,
             "invalid GLM Flash FITQ rank"
         );
-        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let config = view.config()?;
+        let cfg = GlmNextConfig::from_hf(&config)?;
         let attention = if let Some(owners) = mla_owners {
             ensure!(
                 ranks == 2
@@ -258,18 +390,23 @@ impl<'a> DenseRank<'a> {
         if projections.is_empty() && exact.is_empty() {
             return Ok(None);
         }
-        let kda = if pack_kda {
-            prepare_kda(&cfg, rank, ranks, &mut exact)?
+        let (packed, absorptions) = if prepare {
+            prepare_attention(&config, mla_owners, &cfg, rank, ranks, &mut exact)?
         } else {
-            Vec::new()
+            Default::default()
         };
-        let kda_peak = kda
+        let pinned = absorptions.iter().map(|a| a.pinned).max().unwrap_or(0);
+        let absorbed_bytes = absorptions
+            .iter()
+            .map(|a| (a.uk.1 + a.uv.1) as u64)
+            .sum::<u64>();
+        let packed_peak = packed
             .iter()
             .flat_map(|v| &v.parts)
-            .map(KdaPart::scratch)
+            .map(PackedPart::scratch)
             .max()
             .unwrap_or(0);
-        let kda_bytes = kda.iter().map(|v| v.bytes as u64).sum::<u64>();
+        let packed_bytes = packed.iter().map(|v| v.bytes as u64).sum::<u64>();
         let exact_views = exact
             .iter()
             .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
@@ -280,21 +417,32 @@ impl<'a> DenseRank<'a> {
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
                 .chain(exact_views)
-                .chain(kda.iter().map(|v| (v.name.clone(), v.bytes))),
+                .chain(
+                    absorptions
+                        .iter()
+                        .flat_map(|a| [a.uk.clone(), a.uv.clone()]),
+                )
+                .chain(packed.iter().map(|v| (v.name.clone(), v.bytes))),
         )?;
         let accounting = resident_accounting(&exact, &projections, &[])?;
         ensure!(
             layout.payload_bytes() as u64
-                == accounting.dense_matrix_bytes.total()? + accounting.exact_bytes + kda_bytes,
+                == accounting.dense_matrix_bytes.total()?
+                    + accounting.exact_bytes
+                    + packed_bytes
+                    + absorbed_bytes,
             "GLM Flash FITQ mount payload disagrees with inventory"
         );
         Ok(Some(Self {
             snapshot: view.snapshot(),
             projections,
             exact,
-            kda,
+            packed,
+            absorptions,
             layout,
-            peak: accounting.peak_transient_staging_bytes.max(kda_peak as u64),
+            peak: accounting
+                .peak_transient_staging_bytes
+                .max(packed_peak.max(pinned) as u64),
         }))
     }
 
@@ -325,8 +473,11 @@ impl<'a> DenseRank<'a> {
         Ok(projections)
     }
 
-    pub fn kda(&self) -> &[KdaView] {
-        &self.kda
+    pub fn absorptions(&self) -> &[Absorption] {
+        &self.absorptions
+    }
+    pub fn packed(&self) -> &[PackedView] {
+        &self.packed
     }
 
     pub fn exact(&self) -> &[ExactTensorStaging] {
@@ -640,6 +791,78 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
                 0,
             ),
             (
+                "model.language_model.layers.1.self_attn.kv_a_layernorm.weight",
+                "BF16",
+                vec![256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.kv_b_proj.weight",
+                "BF16",
+                vec![512, 256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.wq_b.weight",
+                "BF16",
+                vec![256, 256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.wk.weight",
+                "BF16",
+                vec![128, 256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.weights_proj.weight",
+                "BF16",
+                vec![2, 256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.index_kpool_compress_gate",
+                "BF16",
+                vec![128, 256],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.k_norm.weight",
+                "BF16",
+                vec![128],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.k_norm.bias",
+                "BF16",
+                vec![128],
+                1,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.1.self_attn.indexer.index_kpool_compress_ape",
+                "BF16",
+                vec![4, 128],
+                1,
+                "native",
+                0,
+            ),
+            (
                 "model.language_model.layers.1.input_layernorm.weight",
                 "BF16",
                 vec![256],
@@ -658,6 +881,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
         "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
         "kv_lora_rank": 256, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
+        "index_head_dim": 128, "index_n_heads": 2, "index_kpool": 4,
         "linear_attn_config": {"num_heads": 16, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
     });
     std::fs::write(path, serde_json::to_vec(&config)?)?;
@@ -668,6 +892,29 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
 mod tests {
     use super::*;
     use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
+
+    #[test]
+    fn glmf_fitq2_rejects_wrong_mla_shapes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().unwrap();
+        let config = view.config()?;
+        let cfg = GlmNextConfig::from_hf(&config)?;
+        for leaf in ["kv_b_proj.weight", "indexer.weights_proj.weight"] {
+            let mut exact = plan_exact_staging(view)?;
+            let tensor = exact
+                .iter_mut()
+                .find(|t| t.record_name.ends_with(leaf))
+                .unwrap();
+            tensor.shape.reverse();
+            let err = prepare_attention(&config, None, &cfg, 1, 2, &mut exact)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains(leaf), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn glmf_fitq2_staging_before_placement() -> Result<()> {
@@ -721,6 +968,8 @@ mod tests {
                     + 256 * 256 * 2
                     + 2 * (2 * 128 * 256 + 16 * 256 + 2 * 2048 * 128 + 3 * 2048 * 4 + 128)
                     + 4 * (2048 + 16)
+                    // MLA kv norm, KV-B, IQ, IK, K norms and pool position embedding.
+                    + 2 * (256 + 512 * 256 + 256 * 256 + 258 * 256 + 2 * 128 + 4 * 128)
             );
             let first = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
                 input.checkpoint().view.as_ref().unwrap(),

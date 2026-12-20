@@ -16,7 +16,7 @@ use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{DenseRank, la
 use std::collections::BTreeMap;
 
 /// Keys inside each layer match GlmfLayer::core. The exact map holds raw
-/// checkpoint views and any prepared KDA views under their native arena keys.
+/// checkpoint views and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
     pub head: Option<GlmfHead<'a>>,
     pub layers: BTreeMap<usize, BTreeMap<String, CoreWeights<'a>>>,
@@ -34,16 +34,46 @@ pub fn load_dense<'a>(
         "GLM Flash FITQ dense arena differs from admission"
     );
     let mut sink = DeviceWeightArenaSink::new(device, arena)?;
-    let stats = stage(plan, &mut sink)?;
+    let mut stats = stage(plan, &mut sink)?;
+    let dense = crate::shared::experts::rtx::dense::DenseLoad::mount(device.library);
+    for a in plan.absorptions() {
+        let part = &a.source.part;
+        let source = crate::shared::experts::rtx::dense::Rect {
+            name: a.source.record_name.clone(),
+            path: plan.snapshot().join(&part.shard),
+            base: part.byte_offset,
+            rows: a.rows.clone(),
+            row_bytes: a.latent * 2,
+            cols: 0..a.latent * 2,
+        };
+        sink.transform_pair(&a.uk, &a.uv, |uk, uv| {
+            crate::shared::speculation::weights::absorb_into(
+                &dense,
+                source,
+                a.heads,
+                a.nope,
+                a.value,
+                a.latent,
+                uk,
+                uv,
+                std::ptr::null_mut(),
+            )
+        })?;
+        stats.peak_transient_bytes = stats.peak_transient_bytes.max(a.pinned);
+    }
     let mut exact = sink.into_allocations()?;
     let weights = take_dense_weights(plan.projections(), &mut exact)?;
     ensure!(
-        exact.len() == plan.exact().len() + plan.kda().len()
+        exact.len() == plan.exact().len() + plan.packed().len() + 2 * plan.absorptions().len()
+            && plan
+                .absorptions()
+                .iter()
+                .all(|a| exact.contains_key(&a.uk.0) && exact.contains_key(&a.uv.0))
             && plan
                 .exact()
                 .iter()
                 .all(|t| exact.contains_key(&t.record_name))
-            && plan.kda().iter().all(|v| exact.contains_key(&v.name)),
+            && plan.packed().iter().all(|v| exact.contains_key(&v.name)),
         "GLM Flash FITQ exact views differ from plan"
     );
     let (head, layers) = bind(plan, weights, stats)?;
@@ -58,7 +88,7 @@ pub fn load_dense<'a>(
 fn stage(plan: &DenseRank<'_>, sink: &mut dyn Fitq2ArenaSink) -> Result<StagingStats> {
     let mut peak = stage_exact_tensors(plan.snapshot(), plan.exact(), sink)?;
     let mut reader = Fitq2SourceReader::new(plan.snapshot());
-    for view in plan.kda() {
+    for view in plan.packed() {
         let mut dst = 0;
         for part in &view.parts {
             let mut scratch = vec![0; part.scratch()];
@@ -125,7 +155,15 @@ mod tests {
 
     #[test]
     fn glmf_fitq2_dense_mount() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
         generate_dense_checkpoint(dir.path())?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         assert!(DenseRank::new(&view, 1, 2, Some(&[0, 2])).is_err());
@@ -171,7 +209,7 @@ mod tests {
             sink.verify_complete()?;
             assert_eq!(stats.unique_sign_unpacks, 2);
             assert_eq!(stats.sign_cache_hits + 2, plan.projections().len());
-            let prepared = DenseRank::with_kda(
+            let prepared = DenseRank::prepared(
                 &view,
                 rank,
                 ranks,
@@ -179,15 +217,77 @@ mod tests {
                 ranks - 1,
             )?
             .unwrap();
-            let mut packed = HostArenaSink::new(prepared.layout().clone());
-            let stats_kda = stage(&prepared, &mut packed)?;
-            packed.verify_complete()?;
+            let arena = DeviceWeightArena::new(
+                device,
+                prepared.layout().clone(),
+                crate::shared::memory::TEST_ARENA,
+            )?;
+            let mounted = load_dense(&prepared, device, &arena)?;
+            let get = |name: &str| -> Result<Vec<u8>> {
+                let buf = mounted.exact[name].buffer;
+                let mut got = vec![0; buf.bytes];
+                library.copy_d2h_quiescent(&mut got, buf)?;
+                Ok(got)
+            };
             assert_eq!(
-                stats_kda.peak_transient_bytes as u64,
+                mounted.stats.peak_transient_bytes as u64,
                 prepared.peak_transient_bytes()
             );
-            assert_eq!(prepared.exact().len() + 11, plan.exact().len());
-            assert_eq!(prepared.kda().len(), 6);
+            let local = owners.is_none() || rank == 1;
+            assert_eq!(
+                prepared.exact().len() + 11 + if local { 10 } else { 0 },
+                plan.exact().len()
+            );
+            assert_eq!(prepared.packed().len(), 6 + if local { 7 } else { 0 });
+            assert_eq!(prepared.absorptions().len(), usize::from(local));
+            let mla = "model.language_model.layers.1";
+            if local {
+                let raw = |leaf: &str| sink.view_bytes(&format!("{mla}.self_attn.{leaf}"));
+                for (key, leaf) in [
+                    ("q_a_norm", "q_a_layernorm.weight"),
+                    ("kv_a_norm", "kv_a_layernorm.weight"),
+                    ("w_iq", "indexer.wq_b.weight"),
+                    ("k_norm_w", "indexer.k_norm.weight"),
+                    ("k_norm_b", "indexer.k_norm.bias"),
+                    ("ape", "indexer.index_kpool_compress_ape"),
+                ] {
+                    assert_eq!(get(&format!("{mla}.{key}"))?, raw(leaf)?);
+                }
+                assert_eq!(
+                    get(&format!("{mla}.w_ik"))?,
+                    [
+                        raw("indexer.wk.weight")?,
+                        raw("indexer.weights_proj.weight")?,
+                        raw("indexer.index_kpool_compress_gate")?
+                    ]
+                    .concat()
+                );
+                let kv = raw("kv_b_proj.weight")?;
+                let (start, heads) = if owners.is_some() || ranks == 1 {
+                    (0, 2)
+                } else {
+                    (rank, 1)
+                };
+                let mut uk = Vec::new();
+                let mut uv = Vec::new();
+                for head in kv.chunks_exact(256 * 256 * 2).skip(start).take(heads) {
+                    for col in 0..256 {
+                        for row in 0..128 {
+                            let at = (row * 256 + col) * 2;
+                            uk.extend_from_slice(&head[at..at + 2]);
+                        }
+                    }
+                    uv.extend_from_slice(&head[128 * 256 * 2..]);
+                }
+                assert_eq!(get(&format!("{mla}.w_uk"))?, uk);
+                assert_eq!(get(&format!("{mla}.w_uv"))?, uv);
+            }
+            assert!(
+                !mounted
+                    .exact
+                    .keys()
+                    .any(|k| k.starts_with(&format!("{mla}.self_attn.")))
+            );
             let prefix = "model.language_model.layers.0";
             for (name, leaves) in [
                 (
@@ -224,7 +324,7 @@ mod tests {
                         expected.extend_from_slice(local);
                     }
                 }
-                assert_eq!(packed.view_bytes(&format!("{prefix}.{name}"))?, expected);
+                assert_eq!(get(&format!("{prefix}.{name}"))?, expected);
             }
             let mut views = BTreeMap::new();
             for p in plan.projections() {
