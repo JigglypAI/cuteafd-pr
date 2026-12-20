@@ -97,3 +97,42 @@ fn original_teacher_inventory_checks_order_and_labels() {
     inventory[0]["rows"].as_array_mut().unwrap().pop();
     assert!(check(&inventory).is_err());
 }
+
+#[test]
+#[ignore = "dev-tier: requires the original 1214 exact and INT8 launch reports and local quant metadata"]
+fn matched_server_requires_both_prefill_settings_and_rejects_other_differences() {
+    use super::comparison_1214::{expert_precision, fixed_server};
+    let diagnostic = PathBuf::from(std::env::var_os("CUTEAFD_FIDELITY_ARMS_DIR").unwrap());
+    // Historical Standard-v2 reports exercise settings and tier resolution only.
+    let read_server = |arm: &str| {
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(diagnostic.join(arm).join("fidelity.json")).unwrap()).unwrap();
+        let run: crate::fidelity::Run = serde_json::from_value(report["decode"].clone()).unwrap();
+        let server = run.settings;
+        assert_eq!(server, report["prefill"]["settings"]);
+        assert_eq!(Some(expert_precision(&server, run.reference_selection.as_ref().unwrap()).unwrap()), run.precision);
+        server
+    };
+    let exact = read_server("exact");
+    let int8 = read_server("int8");
+    let fixed = fixed_server(&exact, "exact").unwrap();
+    assert_eq!(fixed, fixed_server(&int8, "int8").unwrap());
+    assert!(fixed_server(&exact, "int8").is_err());
+    let mut changed = int8.clone();
+    changed["build"] = Value::Null;
+    assert_eq!(fixed, fixed_server(&changed, "int8").unwrap());
+    for name in ["exl3-prefill", "CUTEAFD_EXL3_PREFILL"] {
+        let i = int8["settings"].as_array().unwrap().iter().position(|s| s["name"] == name).unwrap();
+        changed = int8.clone();
+        changed["settings"][i]["value"] = json!("exact");
+        assert!(fixed_server(&changed, "int8").is_err());
+        changed["settings"].as_array_mut().unwrap().remove(i);
+        assert!(fixed_server(&changed, "int8").is_err());
+    }
+    let mut changed = exact.clone();
+    changed["settings"][0]["value"] = Value::Null;
+    assert_ne!(fixed, fixed_server(&changed, "exact").unwrap());
+    changed = exact.clone();
+    changed["settings"][0]["source"] = json!("cli");
+    assert_ne!(fixed, fixed_server(&changed, "exact").unwrap());
+}

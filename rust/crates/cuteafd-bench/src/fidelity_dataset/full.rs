@@ -5,11 +5,13 @@ use super::{
     V41_1214_CONFIG, V41_1214_MANIFEST_SHA256, V41_1214_REVISION,
 };
 use crate::fidelity_rows::{normalize, RowsManifest, RowsWindow};
-use crate::reference::{Fidelity, Position, Window};
+use crate::reference::{Expect, Fidelity, Position, Window};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+pub mod comparison_1214;
 
 const VALIDATION: &str = "8ed923d77c6e9c9aa96ee61b19c9aafcde927d147609b78a2083fdb108e00a51";
 const MODEL: &str = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw";
@@ -31,6 +33,7 @@ pub struct Receipt<'a> {
 pub struct VerifiedFull {
     capture: Capture,
     generated: Fidelity,
+    expect: Expect,
 }
 
 impl VerifiedFull {
@@ -78,6 +81,7 @@ struct Capture {
 }
 
 struct Panel {
+    expect: Expect,
     identity: Value,
     windows: Vec<Window>,
     rows: RowsManifest,
@@ -146,7 +150,7 @@ impl Panel {
                 w.id
             );
         }
-        Ok(Self { identity, windows, rows })
+        Ok(Self { identity, windows, rows, expect: serde_json::from_value(manifest["expect"].clone())? })
     }
 }
 
@@ -293,7 +297,7 @@ pub fn read(cache: &Path, source: &Path, dump: &Path, receipt: &Receipt<'_>) -> 
         }
     }
     ensure!(records.len() == 22110, "generated coverage differs");
-    Ok(VerifiedFull { capture, generated: Fidelity::from_records(records) })
+    Ok(VerifiedFull { capture, generated: Fidelity::from_records(records), expect: panel.expect })
 }
 
 fn score_row(w: &Window, pos: usize, reference: &[u8], engine: &[u8]) -> Result<Option<Position>> {
