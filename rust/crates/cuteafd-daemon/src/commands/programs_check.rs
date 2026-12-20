@@ -422,8 +422,8 @@ mod tests {
         let (fused_stems, fused_entries) = build_v41_fused_decode_entries();
         stems.extend(fused_stems);
         programs.extend(fused_entries);
-        // 19 V4.1 Duel C and 63 generic MUL1 prefill (#1025) core programs, and 25 fused decode ones.
-        assert_eq!(stems.len(), 107);
+        // 21 V4.1 Duel C (incl. #966 INT8 wo_a) and 63 generic MUL1 prefill (#1025) core programs, and 25 fused decode ones.
+        assert_eq!(stems.len(), 109);
         Ok(serde_json::json!({
             "families": {
                 "dense_trellis_k6": {
