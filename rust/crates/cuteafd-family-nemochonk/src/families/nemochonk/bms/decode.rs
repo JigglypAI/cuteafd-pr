@@ -6,7 +6,12 @@ use super::super::{
     workspace::Workspace,
 };
 use super::{bind_target_reader, WriterPackage};
-use crate::shared::{bms_kernels::staging_slot_stride, memory::device::Stream, prefix::view};
+use crate::shared::{
+    bms_kernels::{staging_slot_stride, CommitSeals, SealPlane},
+    bms_seal::BmsSeal,
+    memory::device::Stream,
+    prefix::view,
+};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     nemochonk::{
@@ -17,6 +22,7 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{
+    cache::dsa_owner,
     config::{BlockMixer, NemoChonkConfig},
     workspace::Phase,
 };
@@ -28,6 +34,7 @@ pub struct TargetDecode<'a> {
     cfg: NemoChonkConfig,
     writer: WriterPackage<'a>,
     reader: NemoChonkSparseMqa<'a>,
+    layers: Vec<Vec<SealPlane>>,
 }
 
 impl<'a> TargetDecode<'a> {
@@ -36,6 +43,8 @@ impl<'a> TargetDecode<'a> {
         stream: Rc<Stream<'a>>,
         cfg: &NemoChonkConfig,
         programs: &'a Programs<'a>,
+        rank: usize,
+        ranks: usize,
     ) -> Result<Self> {
         let pages = bank.layout();
         let device = stream.device;
@@ -55,13 +64,101 @@ impl<'a> TargetDecode<'a> {
                 && !open.failed.get(),
             "unavailable BMS staging"
         );
+        // Use the same owner map as the eager plan. No row-KV fallback is
+        // possible, even for shared-indexer blocks.
+        ensure!(rank < ranks && matches!(ranks, 1 | 2), "unknown BMS rank");
+        let mut layers = Vec::with_capacity(open.layout.layers);
+        for (block, spec) in cfg.blocks.iter().enumerate() {
+            let owned = dsa_owner(cfg, block, ranks) == Some(rank);
+            ensure!(
+                pages.owns_kv(block) == owned
+                    && pages.owns_indexer(block) == (owned && spec.has_indexer()),
+                "BMS block {block} ownership mismatch on rank {rank}"
+            );
+            if owned {
+                let (pool, staging) = bank.bms_layer(block)?;
+                ensure!(
+                    [pool, staging]
+                        .iter()
+                        .all(|b| b.device_id == device.id && b.flags == 0 && !b.ptr.is_null()),
+                    "BMS commit layer on wrong device"
+                );
+                // CommitSeals can only read staging, never prefill launch rows.
+                layers.push(writer.seals.owner.layer_planes(
+                    staging.ptr,
+                    std::ptr::null_mut(),
+                    &[pool],
+                )?);
+            }
+        }
+        ensure!(
+            !layers.is_empty() && layers.len() == open.layout.layers,
+            "incomplete BMS commit layers"
+        );
         Ok(Self {
+            layers,
             bank,
             stream,
             cfg: cfg.clone(),
             writer,
             reader,
         })
+    }
+
+    /// One ordered upload per rank after the last attention reader. The
+    /// decode slot map is dead until the next table upload. Each completed
+    /// page uses two i32s, and at most one page completes per input row.
+    ///
+    /// # Safety
+    /// Each workspace belongs to its target and has reserved its uploads on
+    /// that stream. All producers have issued, and all owners live through
+    /// drain, including terminal retirement on any error.
+    pub(in crate::families::nemochonk) unsafe fn commit(
+        ranks: &[(&Self, &Workspace<'_>)],
+        seals: &[BmsSeal],
+    ) -> Result<()> {
+        ensure!(!ranks.is_empty(), "no BMS commit owners");
+        let mut plans = Vec::with_capacity(ranks.len());
+        for &(target, ws) in ranks {
+            let open = target.bank.open.as_ref().context("missing BMS staging")?;
+            let table = ws.plane("dsa.slots")?;
+            ensure!(
+                !open.failed.get()
+                    && ws.phase == Phase::Decode
+                    && table.device_id == target.stream.device.id
+                    && table.flags == 0,
+                "invalid BMS commit owner"
+            );
+            let (plan, bytes) =
+                CommitSeals::prepare(seals, table, open.layout.slots, target.pages())?;
+            plans.push((plan, bytes, staging_slot_stride(open.layout)?, &open.failed));
+        }
+        // A partial issue retires the entire TP group, including ranks that
+        // already succeeded and ranks that did not launch yet.
+        for (_, _, _, failed) in &plans {
+            failed.set(true);
+        }
+        for (&(target, ws), (plan, bytes, stride, _)) in ranks.iter().zip(plans) {
+            let stream = &target.stream;
+            stream.device.run(|| {
+                // SAFETY: prepared on this exact ordered plane. The rank owns
+                // all bound staging and pool allocations through terminal drain.
+                unsafe {
+                    ws.upload(stream.device.library, "dsa.slots", &bytes, stream.raw)?;
+                    plan.launch(&target.writer.seals, &target.layers, stride, stream.raw)
+                }
+            })?;
+        }
+        for &(target, _) in ranks {
+            target
+                .bank
+                .open
+                .as_ref()
+                .expect("checked BMS staging")
+                .failed
+                .set(false);
+        }
+        Ok(())
     }
 
     pub fn retire(&self) {
@@ -97,6 +194,12 @@ impl<'a> TargetDecode<'a> {
         ensure!(
             self.stream.raw == stream && ws.phase == Phase::Decode,
             "BMS requires rank decode stream"
+        );
+        let table = ws.plane("dsa.slots")?;
+        ensure!(
+            table.device_id == self.stream.device.id
+                && table.bytes >= DECODE_ROWS * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES,
+            "BMS commit table is not admitted on the rank"
         );
         ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)
     }

@@ -1,10 +1,8 @@
 //! Host side of the native open-page decode protocol. The target's GDP slots
 //! identify the BF16 staging rows. MTP is a separate row cache and never seals.
-use super::{Kept, PAGE};
-use crate::shared::{
-    bms_kernels::PreparedProgramSealer,
-    bms_seal::{commit_seals, BmsSeal},
-};
+use super::super::bms::TargetDecode;
+use super::{Kept, Rank, PAGE};
+use crate::shared::bms_seal::{commit_seals, BmsSeal};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{max_verify_drafts, KV_BMS_SEAL_ROWS};
 use std::collections::HashSet;
@@ -103,16 +101,22 @@ impl Batch {
     /// Inside the terminal submission guard, after target writes and before
     /// the next producer, graph completion or prefix publication. One ordered
     /// commit upload per rank covers all accepted members on its stream.
-    pub(super) fn commit(
-        self,
-        owner: &PreparedProgramSealer<'_>,
-        kept: Option<&[Kept]>,
-    ) -> Result<()> {
+    pub(super) fn commit(self, ranks: &[Rank<'_>], kept: Option<&[Kept]>) -> Result<()> {
         let seals = self.completions(kept)?;
         if !seals.is_empty() {
-            let scope = owner.issue(owner.plan_commit(&seals)?)?;
-            scope.seal_commit()?;
-            scope.finish()?;
+            let owners = ranks
+                .iter()
+                .map(|rank| {
+                    Ok((
+                        rank.bms_decode.as_ref().context("missing BMS target")?,
+                        &rank.decode_ws,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // SAFETY: acceptance runs after all eager DSA readers and before
+            // the next step on these rank streams. Execution retains the
+            // reserved workspaces and banks through terminal shutdown.
+            unsafe { TargetDecode::commit(&owners, &seals)? };
         }
         Ok(())
     }

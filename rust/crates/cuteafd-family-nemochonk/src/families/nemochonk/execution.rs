@@ -63,8 +63,6 @@ use std::{ops::Range, rc::Rc};
 
 mod bms;
 
-use crate::shared::bms_kernels::PreparedProgramSealer;
-
 const PAGE: usize = PAGE_ROWS as usize;
 
 /// Everything startup mounts for one coordinator rank.
@@ -403,7 +401,6 @@ pub struct NemoChonkExecution<'a> {
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     mtp: Option<NemoChonkMtp<'a>>,
     unit_state: Vec<Option<UnitState>>,
-    bms_seals: Option<PreparedProgramSealer<'a>>,
     verified: Option<PendingAcceptance>,
     graph_active: bool,
     terminal: Terminal,
@@ -496,21 +493,17 @@ impl<'a> NemoChonkExecution<'a> {
         cfg: &NemoChonkConfig,
         resolved: &Resolved,
         mounts: Vec<Mount<'a>>,
-        bms_seals: Option<PreparedProgramSealer<'a>>,
         mut experts: RoutedExperts<'a>,
         selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     ) -> Result<Self> {
-        ensure!(
-            resolved.kv.dsa.bms_layout().is_some() == bms_seals.is_some(),
-            "NemoChonk BMS target and prepared rank sealers must be mounted together"
-        );
+        let bms = resolved.kv.dsa.bms_layout().is_some();
         let num_ranks = resolved.ranks();
         ensure!(
             matches!(num_ranks, 1 | 2) && mounts.len() == num_ranks,
             "NemoChonk execution expects 1 or 2 coordinator ranks (got {} mounts for {num_ranks} ranks)",
             mounts.len()
         );
-        if bms_seals.is_some() {
+        if bms {
             ensure!(!resolved.decode_graphs, "BMS target requires eager execution");
             ensure!(
                 resolved.decode_rows == cuteafd_ffi::nemochonk::DECODE_ROWS,
@@ -646,13 +639,20 @@ impl<'a> NemoChonkExecution<'a> {
             })?;
 
             ensure!(dsa.layout().kv_layout() == resolved.kv.dsa, "target KV layout mismatch");
-            let bms_decode = if bms_seals.is_some() {
-                let target = super::bms::TargetDecode::bind(dsa.clone(), stream.clone(), cfg, programs)?;
+            let bms_decode = if bms {
+                let target = super::bms::TargetDecode::bind(
+                    dsa.clone(), stream.clone(), cfg, programs, rank_idx, num_ranks,
+                )?;
                 target.check_workspace(&decode_ws, stream.raw)?;
                 Some(target)
             } else {
                 None
             };
+            ensure!(
+                decode.row_attention.is_none() == bms_decode.is_some()
+                    && prefill.row_attention.is_none() == bms_decode.is_some(),
+                "NemoChonk target requires exactly one DSA mode per rank"
+            );
             ranks.push(Rank {
                 bms_decode,
                 stream,
@@ -773,7 +773,6 @@ impl<'a> NemoChonkExecution<'a> {
             selector_owners,
             mtp: None,
             unit_state: vec![None; waves],
-            bms_seals,
             verified: None,
             graph_active: false,
             terminal: Terminal::Live,
@@ -857,7 +856,7 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     fn upload_tables(&self, decode: bool, unit_slot: usize, tables: &Tables) -> Result<()> {
-        ensure!(decode || self.bms_seals.is_none(), "BMS prefill unavailable");
+        ensure!(decode || self.resolved.kv.dsa.bms_layout().is_none(), "BMS prefill unavailable");
         let lib = self.library;
         for rank in &self.ranks {
             let ws = rank.ws(decode, unit_slot);
@@ -2739,7 +2738,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let commit = |batch: bms::Batch| {
-            batch.commit(self.bms_seals.as_ref().context("missing BMS sealer")?, Some(kept))
+            batch.commit(&self.ranks, Some(kept))
         };
         let verified_rows = match self.verified.take().context("NemoChonk accept without active step")? {
             PendingAcceptance::Decode(batch) => return commit(batch),
@@ -2918,7 +2917,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
-        ensure!(self.bms_seals.is_none(), "BMS prefill unavailable");
+        ensure!(self.resolved.kv.dsa.bms_layout().is_none(), "BMS prefill unavailable");
         let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
         let specs: Vec<(&[u32], usize)> = placements
             .iter()
@@ -3031,7 +3030,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .map(|(p, toks)| (p.slot, p.len, p.pages.as_slice(), toks.len()))
             .collect();
         let pool = self.ranks[0].dsa.layout().pages();
-        let staged = self.bms_seals.as_ref()
+        let staged = self.resolved.kv.dsa.bms_layout()
             .map(|_| bms::Batch::prepare(&seq_args, self.resolved.concurrency, pool))
             .transpose()?;
         let tables = Tables::decode(
@@ -3083,7 +3082,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             self.verified = Some(PendingAcceptance::Verify { rows: step.rows, staged });
         } else if let Some(batch) = staged {
             if step.mode == VerifyMode::Score {
-                batch.commit(self.bms_seals.as_ref().context("missing BMS sealer")?, None)?;
+                batch.commit(&self.ranks, None)?;
             } else {
                 self.verified = Some(PendingAcceptance::Decode(batch));
             }

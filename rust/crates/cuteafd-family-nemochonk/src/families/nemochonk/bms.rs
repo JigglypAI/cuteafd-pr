@@ -205,7 +205,7 @@ mod tests {
             state::GdpStateLayout, workspace::Workspace,
         };
         use std::rc::Rc;
-        use crate::shared::memory::device::Stream;
+        use crate::shared::{bms_seal::commit_seals, memory::device::Stream, prefix::view};
         use cuteafd_loader_nemochonk::families::nemochonk::{
             cache::GdpLayout, config::BlockMixer, workspace::{Phase, RankStep},
         };
@@ -225,6 +225,7 @@ mod tests {
         let programs = attach(entries)?;
         fixture.configure_device_flags(&library, 0)?;
         let stream = Rc::new(Stream::new(device)?);
+        let peer_stream = Rc::new(Stream::new(device)?);
         let mut check_failed_dispatch = true;
         for cfg in [nano_config(), flash_config()] {
             let gdp = GdpStateLayout::new(&cfg, 2, 2, 1, DECODE_ROWS, true)?;
@@ -233,18 +234,16 @@ mod tests {
                 context: 192, drafter: false,
             };
             let ws = Workspace::allocate(device, 1, "decode", &step, Phase::Decode, DECODE_ROWS)?;
+            let peer_ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, DECODE_ROWS)?;
             // Two independent GDP slots, reversed and mapped to distinct KV pages.
-            let tables = Tables::decode(&[(1, 65, &[1, 2], 1), (0, 7, &[0], 1)], 3, 3)?;
-            assert_eq!(tables.dsa_slots, [129, 7]);
+            let tables = Tables::decode(&[(1, 127, &[1, 2], 1), (0, 63, &[0], 1)], 3, 3)?;
+            assert_eq!(tables.dsa_slots, [191, 63]);
             assert_eq!(tables.table_width, 3);
             // SAFETY: this fixture device owns the workspace and stream through drain.
             unsafe {
                 ws.reserve_uploads(&library, stream.raw)?;
-                for (plane, data) in tables.encoded() {
-                    ws.upload(&library, plane, &data, stream.raw)?;
-                }
+                peer_ws.reserve_uploads(&library, peer_stream.raw)?;
             }
-            stream.drain()?;
             for format in [I4m, I8I4m] {
                 let pages = DsaPageLayout::new(&cfg, 1, 2, format, 3)?;
                 let writers = WriterPackage::bind(device, &programs, &pages)?;
@@ -257,7 +256,13 @@ mod tests {
                 assert!(bind_target_reader(device, &programs, &pages, Prefill, true).is_err());
 
                 let bank = Rc::new(pages.allocate(1, device, &gdp)?);
-                let decode = TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs)?;
+                let decode = TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 1, 2)?;
+                assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 0, 2).is_err());
+                let peer_pages = DsaPageLayout::new(&cfg, 0, 2, format, 3)?;
+                let peer_bank = Rc::new(peer_pages.allocate(0, device, &gdp)?);
+                let peer = TargetDecode::bind(peer_bank.clone(), peer_stream.clone(), &cfg, &programs, 0, 2)?;
+                let mut seals = commit_seals(1, &[1, 2], PAGE_SIZE, 127, 128)?;
+                seals.extend(commit_seals(0, &[0], PAGE_SIZE, 63, 64)?);
                 let open = bank.open.as_ref().unwrap();
                 let (ord, block) = pages.owned_kv_blocks().enumerate().last().unwrap();
                 let BlockMixer::Dsa { indexer_source_block, .. } = cfg.blocks[block].mixer
@@ -270,7 +275,7 @@ mod tests {
                     fixture.fill_on_launch(&library, writer, 2, 1)?;
                     fixture.record_program_launches(&library)?;
                     let damaged = Rc::new(pages.allocate(1, device, &gdp)?);
-                    let failed = TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs)?;
+                    let failed = TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs, 1, 2)?;
                     ws.set_last_indexer_block(indexer_source_block);
                     // SAFETY: only the writer stores one float into an owned fixture
                     // allocation. All buffers remain live through both drains.
@@ -278,6 +283,16 @@ mod tests {
                         assert!(failed.launch(&ws, block, 2, 3).is_err());
                         stream.drain()?;
                         assert!(damaged.open.as_ref().unwrap().failed.get());
+                        // A failed seal on the first stream must also retire
+                        // the yet-unsubmitted peer. Only the writer is enabled.
+                        let first = Rc::new(peer_pages.allocate(0, device, &gdp)?);
+                        let second = Rc::new(pages.allocate(1, device, &gdp)?);
+                        let a = TargetDecode::bind(first.clone(), peer_stream.clone(), &cfg, &programs, 0, 2)?;
+                        let b = TargetDecode::bind(second.clone(), stream.clone(), &cfg, &programs, 1, 2)?;
+                        assert!(TargetDecode::commit(&[(&a, &peer_ws), (&b, &ws)], &seals).is_err());
+                        peer_stream.drain()?;
+                        assert!(first.open.as_ref().unwrap().failed.get());
+                        assert!(second.open.as_ref().unwrap().failed.get());
                         fixture.accept_program_launches(&library)?;
                         assert!(failed.launch(&ws, block, 2, 3).is_err());
                         stream.drain()?;
@@ -285,7 +300,7 @@ mod tests {
                     let calls = fixture.program_launches(&library)?;
                     assert_eq!(calls.len(), 1);
                     assert_eq!(calls[0].index as usize, writer);
-                    assert!(TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs).is_err());
+                    assert!(TargetDecode::bind(damaged.clone(), stream.clone(), &cfg, &programs, 1, 2).is_err());
                     check_failed_dispatch = false;
                 }
                 let owner = decode.batch(indexer_source_block, tables.rows(), tables.table_width)?;
@@ -300,6 +315,14 @@ mod tests {
                 let base = tail[ord * 2].ptr as usize - 2 * pages.kv_page_bytes();
                 fixture.record_program_launches(&library)?;
                 ws.reset_step_state();
+                // SAFETY: the same rank streams order each new table after
+                // the previous commit, including the injected failure above.
+                unsafe {
+                    for (plane, data) in tables.encoded() {
+                        ws.upload(&library, plane, &data, stream.raw)?;
+                        peer_ws.upload(&library, plane, &data, peer_stream.raw)?;
+                    }
+                }
                 // SAFETY: the recording fixture only retains launch arguments.
                 // Bank, workspace and stream remain live through drain.
                 unsafe {
@@ -308,9 +331,13 @@ mod tests {
                     ws.set_last_indexer_block(owner.unwrap());
                     target.launch(&ws, block, tables.rows(), batch.table_width)?;
                 }
+                // Two rank-local banks and streams on one CPU fixture device.
+                // SAFETY: both maps are reserved on the issuing streams and
+                // live through drain. No fence separates attention and commit.
+                unsafe { TargetDecode::commit(&[(&peer, &peer_ws), (target, &ws)], &seals)? };
+                peer_stream.drain()?;
                 stream.drain()?;
                 let calls = fixture.program_launches(&library)?;
-                assert_eq!(calls.len(), 2);
                 assert_eq!(entries[calls[0].index as usize]["name"], writers.open.spec().name);
                 assert_eq!(calls[0].ptrs[2], base);
                 assert_eq!(calls[0].ptrs[3], open.slot(0)?.ptr as usize + ord * open.layout.layer_bytes()?);
@@ -321,9 +348,33 @@ mod tests {
                 assert_eq!(calls[1].scalars[..4], [2, 3, 2, 3]);
                 assert_eq!(calls[1].ptrs[2], ws.plane("page_table")?.ptr as usize);
                 assert_eq!(calls[1].ptrs[4], ws.plane("topk_indices")?.ptr as usize);
+                let mut calls = calls[2..].iter();
+                for (owner, workspace) in [(&peer_bank, &peer_ws), (&bank, &ws)] {
+                    let list = workspace.plane("dsa.slots")?;
+                    let mut bytes = [0u8; 16];
+                    library.copy_d2h_quiescent(&mut bytes, view(list, 0, 16)?)?;
+                    assert_eq!(bytes, [1i32, 0, 2, 0].map(i32::to_le_bytes).concat().as_slice());
+                    for layer in owner.layout().owned_kv_blocks() {
+                        let call = calls.next().context("missing staging seal")?;
+                        let (kv, staging) = owner.bms_layer(layer)?;
+                        let stride = owner.open.as_ref().unwrap().layout.slot_bytes()? / 2;
+                        assert_eq!(entries[call.index as usize]["name"], writers.seals.staging.spec().name);
+                        assert_eq!(call.ptrs, [staging.ptr as usize, kv.ptr as usize,
+                            list.ptr as usize, list.ptr as usize + 8]);
+                        assert_eq!(call.scalars, [stride as u64, 3, 2]);
+                    }
+                }
+                assert!(calls.next().is_none());
+                let slots = tables.dsa_slots.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>();
+                // SAFETY: the next step reuses the same reservation on this stream.
+                unsafe { ws.upload(&library, "dsa.slots", &slots, stream.raw)? };
+                stream.drain()?;
+                let mut restored = [0u8; 16];
+                library.copy_d2h_quiescent(&mut restored, view(ws.plane("dsa.slots")?, 0, 16)?)?;
+                assert_eq!(restored, [191i64, 63].map(i64::to_le_bytes).concat().as_slice());
                 target.retire();
                 assert!(decode.batch(block, 2, 3).is_err());
-                assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs).is_err());
+                assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 1, 2).is_err());
             }
         }
         let pages = DsaPageLayout::new(&nano_config(), 0, 1, I4m, 3)?;
