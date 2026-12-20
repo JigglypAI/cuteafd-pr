@@ -430,8 +430,11 @@ mod tests {
     fn sections_prewarm_replay_and_roll_back() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        fixture.configure_memory(&library, 0, 1 << 30)?;
-        let device = Device { library: &library, id: 0 };
+        // Other Ling fixtures allocate on 0 and 1. The physical-floor check reads
+        // the process-wide ledger by ordinal even when the fixture DSOs differ.
+        let device = Device { library: &library, id: 7 };
+        fixture.configure_memory(&library, device.id, 1 << 30)?;
+        let _current = device.enter()?;
         let stream = crate::shared::memory::device::Stream::new(device)?;
         let reserve = cuteafd_loader_placement::placement::graph_reserve::resolve_envelope(None, None, None, 0, 64 << 20)?;
         let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
@@ -458,8 +461,9 @@ mod tests {
         }
         stream.drain()?;
         graphs.poll()?;
-        let launches = || decode_graph::device::snapshots().iter()
-            .flat_map(|snapshot| snapshot.cycles.values()).map(|cycle| cycle.segments_launched).sum::<u64>();
+        let snapshot = || decode_graph::device::snapshots().into_iter()
+            .find(|snapshot| snapshot.device == device.id).expect("Ling graph fixture device");
+        let launches = || snapshot().cycles.values().map(|cycle| cycle.segments_launched).sum::<u64>();
         assert_eq!((runs, graphs.progress(), launches()), (0, 1, 0));
         step(&mut graphs, &mut runs)?;
         assert_eq!((graphs.progress(), launches()), (1, 1));
@@ -503,7 +507,6 @@ mod tests {
         }
         assert_eq!((runs, graphs.progress(), launches()), (1, 2, 2));
         // An idle poll must neither synchronize the queued copy nor invent a completion.
-        let snapshot = || decode_graph::device::snapshots().pop().unwrap();
         let before = snapshot();
         assert_eq!(before.epochs.event_pending_cycles, 1);
         graphs.poll()?;
