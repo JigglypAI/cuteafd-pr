@@ -83,6 +83,7 @@ pub struct Workspace<'a> {
     // A BMS seal list reuses dsa.slots once the last attention reader has issued.
     // Only a new physical slot upload can restore its mapping.
     dsa_mapping_rows: Cell<Option<usize>>,
+    pub(super) interior: std::cell::RefCell<Option<crate::shared::bms_kernels::WaveSeals>>,
 }
 
 impl<'a> Workspace<'a> {
@@ -119,6 +120,7 @@ impl<'a> Workspace<'a> {
             planes,
             last_indexer_block: Cell::new(None),
             dsa_mapping_rows: Cell::new(None),
+            interior: Default::default(),
         })
     }
 
@@ -152,6 +154,7 @@ impl<'a> Workspace<'a> {
             planes,
             last_indexer_block: Cell::new(None),
             dsa_mapping_rows: Cell::new(None),
+            interior: Default::default(),
         })
     }
 
@@ -165,6 +168,7 @@ impl<'a> Workspace<'a> {
     /// Clear per-step transient invariants (such as the active DSA indexer owner) at step start.
     pub fn reset_step_state(&self) {
         self.last_indexer_block.set(None);
+        self.interior.borrow_mut().take();
         self.dsa_mapping_rows.set(None);
     }
 

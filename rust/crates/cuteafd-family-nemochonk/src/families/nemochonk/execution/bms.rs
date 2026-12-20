@@ -2,9 +2,9 @@
 //! identify the BF16 staging rows. MTP is a separate row cache and never seals.
 use super::super::bms::TargetDecode;
 use super::{Kept, PackedSegmentRef, Rank, PAGE};
-use crate::shared::bms_seal::{commit_seals, BmsSeal};
+use crate::shared::bms_seal::{commit_seals, BmsSeal, PrefillSealer};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{max_verify_drafts, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{max_verify_drafts, prefill_stages, KV_BMS_SEAL_ROWS};
 use std::collections::HashSet;
 
 const _: () = assert!(PAGE == KV_BMS_SEAL_ROWS);
@@ -14,12 +14,14 @@ struct Member {
     first: usize,
     start: usize,
     rows: usize,
-    // With the anchor included the window can only finish its current
-    // page, and only if every input row survives acceptance.
+    // The last page seals only when every input row survives acceptance.
     completion: Option<BmsSeal>,
 }
 
-pub(super) struct Batch(Vec<Member>);
+pub(super) struct Batch {
+    members: Vec<Member>,
+    interior: PrefillSealer,
+}
 
 /// The packed reader and indexer use the decode workspace's table, while
 /// the writer uses the unit's physical slots. Prove both came from exactly
@@ -41,10 +43,10 @@ impl Packed {
 
     pub(super) fn consume(self, segments: &[PackedSegmentRef<'_>]) -> Result<Batch> {
         ensure!(
-            segments.len() == self.batch.0.len(),
+            segments.len() == self.batch.members.len(),
             "BMS packed prefill requires a single unit"
         );
-        for (i, (seg, member)) in segments.iter().zip(&self.batch.0).enumerate() {
+        for (i, (seg, member)) in segments.iter().zip(&self.batch.members).enumerate() {
             let offset = *self.offsets.get(i).context("missing BMS packed offset")?;
             let end = self.offsets.get(i + 1).copied().unwrap_or(self.table.len());
             let pages = self
@@ -76,6 +78,24 @@ impl Batch {
         slots: usize,
         pool: usize,
     ) -> Result<Self> {
+        Self::plan(sequences, slots, pool, false)
+    }
+
+    pub(super) fn prefill(
+        sequences: &[(usize, usize, &[u32], usize)],
+        slots: usize,
+        pool: usize,
+    ) -> Result<Self> {
+        Self::plan(sequences, slots, pool, true)
+    }
+
+    fn plan(
+        sequences: &[(usize, usize, &[u32], usize)],
+        slots: usize,
+        pool: usize,
+        prefill: bool,
+    ) -> Result<Self> {
+        let mut interior = PrefillSealer::default();
         let mut writers = HashSet::new();
         let mut staging = HashSet::new();
         let mut members = Vec::with_capacity(sequences.len());
@@ -85,25 +105,52 @@ impl Batch {
                 slot < slots && staging.insert(slot),
                 "invalid or repeated BMS staging slot"
             );
+            ensure!(rows > 0, "empty BMS member");
+            let end = start.checked_add(rows).context("BMS frontier overflow")?;
+            let last = (end - 1) / PAGE;
+            let writable = pages
+                .get(start / PAGE..=last)
+                .context("missing BMS write page")?;
             ensure!(
-                (1..=1 + max_verify_drafts(start)).contains(&rows),
-                "BMS target crosses page"
-            );
-            let end = start
-                .checked_add(rows)
-                .context("BMS verify frontier overflow")?;
-            let page = start / PAGE;
-            let unit = *pages.get(page).context("missing BMS write page")?;
-            ensure!(
-                (unit as usize) < pool && writers.insert(unit),
+                writable
+                    .iter()
+                    .all(|&p| (p as usize) < pool && writers.insert(p)),
                 "invalid or shared BMS write page"
             );
+            if prefill {
+                // A resumed page cannot share its staging slot with a later
+                // page. The shared planner rejects that straddling unit.
+                cuteafd_core::prefill_seals(start..end, end)?;
+                if last * PAGE > start {
+                    // Only interior pages here. end_unit handles a full tail.
+                    interior.member(
+                        i32::try_from(slot)?,
+                        pages,
+                        PAGE,
+                        start..last * PAGE,
+                        end,
+                        first,
+                    )?;
+                }
+            } else {
+                ensure!(
+                    rows <= 1 + max_verify_drafts(start),
+                    "BMS target crosses page"
+                );
+            }
             members.push(Member {
                 slot,
                 first,
                 start,
                 rows,
-                completion: commit_seals(i32::try_from(slot)?, pages, PAGE, start, end)?.pop(),
+                completion: commit_seals(
+                    i32::try_from(slot)?,
+                    pages,
+                    PAGE,
+                    start.max(last * PAGE),
+                    end,
+                )?
+                .pop(),
             });
             first = first
                 .checked_add(rows)
@@ -119,18 +166,57 @@ impl Batch {
                 "invalid or writable BMS prefix page"
             );
         }
-        Ok(Self(members))
+        Ok(Self { members, interior })
+    }
+
+    fn staging_slots(&self) -> Result<Vec<i32>> {
+        let mut slots = Vec::new();
+        for m in &self.members {
+            let unit = m.start..m.start + m.rows;
+            let slot = i32::try_from(m.slot)?;
+            slots.extend(unit.clone().map(|pos| {
+                if prefill_stages(pos, &unit, unit.end) {
+                    slot
+                } else {
+                    -1
+                }
+            }));
+        }
+        Ok(slots)
+    }
+
+    /// Token ids are dead after embedding. The idle decode map is disjoint
+    /// from the packed page table and can hold 4096 / 64 compact entries.
+    pub(super) fn upload_interior(&self, ranks: &[Rank<'_>], unit: usize) -> Result<()> {
+        if self.interior.is_empty() {
+            return Ok(());
+        }
+        let slots = self.staging_slots()?;
+        for rank in ranks {
+            let target = rank.bms_decode.as_ref().context("missing BMS target")?;
+            // SAFETY: embedding has issued and the single unit exclusively
+            // owns both workspaces on this rank stream through drain.
+            unsafe {
+                target.prepare_interior(
+                    &rank.units[unit],
+                    &rank.decode_ws,
+                    &self.interior,
+                    &slots,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Eager scoring commits every input. Scheduled decode and verify use
     /// the exact GDP replay decision, excluding any newly sampled token.
     fn completions(self, kept: Option<&[Kept]>) -> Result<Vec<BmsSeal>> {
         ensure!(
-            kept.is_none_or(|k| k.len() == self.0.len()),
+            kept.is_none_or(|k| k.len() == self.members.len()),
             "BMS accept batch mismatch"
         );
         let mut seals = Vec::new();
-        for (i, member) in self.0.into_iter().enumerate() {
+        for (i, member) in self.members.into_iter().enumerate() {
             if let Some(kept) = kept {
                 let k = kept[i];
                 ensure!(
@@ -278,6 +364,46 @@ mod tests {
         kept[0].kept = Some(2);
         kept.swap(0, 1);
         assert!(batch()?.completions(Some(&kept)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_prefill_seals_interior_from_packed_offsets_and_only_stages_tails() -> Result<()> {
+        let batch = Batch::prefill(
+            &[
+                (0, 61, &[7], 3),
+                (2, 64, &[6, 3, 5], 128),
+                (1, 0, &[1, 0], 65),
+            ],
+            3,
+            8,
+        )?;
+        let [before, after] = batch.interior.lists();
+        assert_eq!(
+            before,
+            [
+                BmsSeal {
+                    start: 3,
+                    ..seal(2, 3)
+                },
+                BmsSeal {
+                    start: 131,
+                    ..seal(1, 1)
+                },
+            ]
+        );
+        assert!(after.is_empty());
+        assert_eq!(
+            batch.staging_slots()?,
+            [vec![0; 3], vec![-1; 64], vec![2; 64], vec![-1; 64], vec![1]].concat()
+        );
+        assert_eq!(batch.completions(None)?, [seal(0, 7), seal(2, 5)]);
+        // Reject crossing a restored open page, aliases between interior and
+        // final pages, and interiors aliasing another member's prefix.
+        assert!(Batch::prefill(&[(0, 63, &[1, 2], 2)], 1, 3).is_err());
+        assert!(Batch::prefill(&[(0, 0, &[1, 1], 65)], 1, 3).is_err());
+        assert!(Batch::prefill(&[(0, 0, &[1, 2], 65), (1, 64, &[1, 0], 1)], 2, 3).is_err());
+        assert!(Batch::prefill(&[(0, 0, &[1, 3], 65)], 1, 3).is_err());
         Ok(())
     }
 

@@ -718,11 +718,11 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             "NemoChonk prefill waves {waves} outside 1..={}",
             self.shape.waves
         );
-        if self.shape.kv.dsa.bms_layout().is_some() {
-            ensure!(tokens.len() <= PAGE_ROWS - p.len % PAGE_ROWS,
-                "NemoChonk BMS prefill cannot cross an open page");
-        }
         let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
+        if self.shape.kv.dsa.bms_layout().is_some() {
+            ensure!(units.len() == 1, "NemoChonk BMS prefill requires one unit");
+            cuteafd_core::prefill_seals(p.len..end, end)?;
+        }
         let slot_media = self.slot_media.borrow();
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
@@ -1073,8 +1073,11 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             self.cfg.blocks.len(),
         )?;
         if self.shape.kv.dsa.bms_layout().is_some() {
-            ensure!(units.len() == 1 && sequences.iter().all(|s| s.tokens.len() <= PAGE_ROWS - s.start % PAGE_ROWS),
-                "NemoChonk BMS packed prefill needs one unit and one open page per member");
+            ensure!(units.len() == 1, "NemoChonk BMS packed prefill requires one unit");
+            for s in sequences.iter() {
+                let end = s.start + s.tokens.len();
+                cuteafd_core::prefill_seals(s.start..end, end)?;
+            }
         }
         let total_rows = segments.last().context("empty packed plan")?.end_row();
         let mut tokens = Vec::with_capacity(total_rows);
@@ -1800,6 +1803,27 @@ mod tests {
             pages: pool.alloc(pages)?,
             len: 0,
             media_spans: vec![],
+        })
+    }
+
+    #[test]
+    fn bms_prefill_admits_whole_interior_pages_but_rejects_split_units_and_open_wraps() -> Result<()> {
+        let mut shape = test_shape(256, 2, PackingMode::Exact, 0);
+        shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I4m;
+        with_adapter(shape, 4, 2, |adapter| {
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p = alloc_placement(&mut pool, 0, 5)?;
+            assert!(adapter.prefill_last(&mut p, &[7; 257], &pool).is_err());
+            assert!(adapter.execution.borrow().calls.is_empty());
+            assert!(adapter.prefill_last(&mut p, &[7; 129], &pool)?.is_some());
+            assert_eq!(p.len, 129);
+            let calls = adapter.execution.borrow().calls.len();
+            assert!(adapter.prefill_last(&mut p, &[7; 64], &pool).is_err());
+            assert_eq!(p.len, 129);
+            assert_eq!(adapter.execution.borrow().calls.len(), calls);
+            assert!(adapter.prefill_last(&mut p, &[7; 63], &pool)?.is_some());
+            assert_eq!(p.len, 192);
+            Ok(())
         })
     }
 

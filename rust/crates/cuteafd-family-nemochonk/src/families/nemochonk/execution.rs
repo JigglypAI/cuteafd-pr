@@ -2705,8 +2705,8 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         let rows = self.unit_info(unit)?.rows;
-        // Every member stays in one page and this is the whole call. All
-        // attention readers must see the open page before a final seal.
+        // All prefill rows are kept, so the last open page can seal after
+        // attention, before logits. Decode must wait for acceptance.
         if let Some(batch) = self.unit_state[unit.slot].as_mut().and_then(|st| st.staged.take()) {
             batch.commit(&self.ranks, None, Some(unit.slot))?;
         }
@@ -2949,7 +2949,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             let members = placements.iter().map(|(p, end)| {
                 Ok((p.slot, p.len, p.pages.as_slice(), end.checked_sub(p.len).context("BMS packed frontier")?))
             }).collect::<Result<Vec<_>>>()?;
-            Some(bms::Batch::prepare(&members, self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
+            Some(bms::Batch::prefill(&members, self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
         } else {
             None
         };
@@ -2990,7 +2990,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
             self.require_bms_idle()?;
             ensure!(unit.index == 0 && unit.rows.start == 0, "BMS prefill requires a single unit");
-            Some(bms::Batch::prepare(&[(p.slot, start, &p.pages, rows)],
+            Some(bms::Batch::prefill(&[(p.slot, start, &p.pages, rows)],
                 self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
         } else {
             None
@@ -2998,6 +2998,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
         self.upload_tables(false, unit.slot, &tables)?;
         self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
+        if let Some(batch) = &staged {
+            batch.upload_interior(&self.ranks, unit.slot)?;
+        }
         self.unit_state[unit.slot] = Some(UnitState {
             staged,
             rows,
@@ -3041,6 +3044,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         }
         self.upload_tables(false, unit.slot, &tables)?;
         self.embed_wide(false, unit.slot, unit.slot, tokens, &MediaChunk::default())?;
+        if let Some(batch) = &staged {
+            batch.upload_interior(&self.ranks, unit.slot)?;
+        }
         self.unit_state[unit.slot] = Some(UnitState {
             staged,
             rows,

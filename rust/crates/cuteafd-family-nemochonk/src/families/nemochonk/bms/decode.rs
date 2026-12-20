@@ -1,4 +1,4 @@
-//! Eager target attention. Each member writes at most one open page.
+//! Eager target attention. Interior prefill pages seal before attention.
 //! Commit after prefill attention or after decode/verify acceptance.
 use super::super::{
     layers::{carve_dsa_stage, validate_dsa_segments, DsaBatch, DsaKv, DsaSegment},
@@ -7,8 +7,8 @@ use super::super::{
 };
 use super::{bind_target_reader, WriterPackage};
 use crate::shared::{
-    bms_kernels::{staging_slot_stride, CommitSeals, SealPlane},
-    bms_seal::BmsSeal,
+    bms_kernels::{staging_slot_stride, CommitSeals, SealPlane, WaveSeals},
+    bms_seal::{BmsSeal, PrefillSealer},
     memory::device::Stream,
     prefix::view,
 };
@@ -211,13 +211,60 @@ impl<'a> TargetDecode<'a> {
         ws.require_scratch("sparse_mqa", self.reader(ws.phase).layout.scratch_bytes)
     }
 
+    /// # Safety
+    /// Embedding on this stream has consumed the token ids. The idle decode
+    /// map and unit workspace are reserved on this stream and remain live
+    /// and exclusive through the last prefill layer, including on error.
+    pub(in crate::families::nemochonk) unsafe fn prepare_interior(
+        &self,
+        unit: &Workspace<'_>,
+        decode: &Workspace<'_>,
+        plan: &PrefillSealer,
+        slots: &[i32],
+    ) -> Result<()> {
+        let open = self.bank.open.as_ref().context("missing BMS staging")?;
+        let stream = &self.stream;
+        let bank = decode.plane("dsa.slots")?;
+        ensure!(
+            unit.phase == Phase::Prefill
+                && decode.phase == Phase::Decode
+                && bank.device_id == stream.device.id
+                && unit.plane("tokens")?.device_id == stream.device.id
+                && unit.interior.borrow().is_none()
+                && !open.failed.get(),
+            "invalid BMS prefill workspaces"
+        );
+        unit.require_dsa_mapping(slots.len())?;
+        let [before, after] = plan.lists();
+        ensure!(
+            !before.is_empty() && after.is_empty() && !plan.resumes_page(),
+            "expected only complete BMS launch pages"
+        );
+        let (wave, bytes) =
+            WaveSeals::prepare(plan, bank, open.layout.slots, self.pages(), slots.len())?;
+        let mask = slots
+            .iter()
+            .flat_map(|slot| slot.to_le_bytes())
+            .collect::<Vec<_>>();
+        stream.device.run(|| {
+            // SAFETY: both prior readers have issued on this stream. Invalidate
+            // the decode map until a new decode table upload restores it.
+            unsafe {
+                unit.upload(stream.device.library, "tokens", &mask, stream.raw)?;
+                decode.upload_seals(stream.device.library, &bytes, stream.raw)
+            }
+        })?;
+        unit.interior.replace(Some(wave));
+        Ok(())
+    }
+
     /// Run after this step's Q/K/V projections and FP8 index selection.
     ///
     /// # Safety
     /// Retain bank, programs, stream and workspace through drain, including errors.
     /// The workspace must contain this step's projections, indices and uploaded
     /// target tables on this stream. Physical pages, segment tables and GDP
-    /// slots must match a validated one-page-per-member batch. Retire on error.
+    /// slots must match a validated batch and any prepared interior seals. Retire on error.
     /// Only synchronous dispatch failures are detected here. If drain reports
     /// an asynchronous error, retire the step and discard the failed bank too.
     pub unsafe fn launch(
@@ -271,7 +318,18 @@ impl<'a> TargetDecode<'a> {
         ws.require_scratch("sparse_mqa", self.reader(ws.phase).layout.scratch_bytes)?;
         let stage = carve_dsa_stage(ws, &self.cfg, self.cfg.dsa.n_heads, rows)?;
         let physical = ws.rows("dsa.slots", 0, rows, 1, 8)?;
-        let slots = ws.rows("gdp.slots", 0, rows, 1, 4)?;
+        let interior = ws.interior.borrow();
+        let widest = segments.iter().map(|s| s.rows).max().unwrap_or(rows);
+        ensure!(
+            interior.is_some() == (!decode && widest > cuteafd_core::KV_BMS_SEAL_ROWS),
+            "missing or misplaced BMS interior seals"
+        );
+        let slot_plane = if interior.is_some() {
+            "tokens"
+        } else {
+            "gdp.slots"
+        };
+        let slots = ws.rows(slot_plane, 0, rows, 1, 4)?;
         let device = self.stream.device;
         ensure!(
             [pool, staging, physical, slots, stage[1], stage[2]]
@@ -323,18 +381,69 @@ impl<'a> TargetDecode<'a> {
                     &args,
                     self.stream.raw,
                 )?;
-                let reader = self.reader(ws.phase);
-                if segments.is_empty() {
-                    let tables = if decode { rows } else { 1 };
-                    let table = view(ws.plane("page_table")?, 0, tables * table_width * 4)?;
-                    reader.launch(batch(0, rows, table_width, table)?, self.stream.raw)?;
-                } else {
-                    for seg in segments {
-                        reader.launch(
-                            batch(seg.first, seg.rows, seg.table_width, seg.page_table)?,
+                let attention = || -> Result<()> {
+                    let reader = self.reader(ws.phase);
+                    if segments.is_empty() {
+                        let tables = if decode { rows } else { 1 };
+                        let table = view(ws.plane("page_table")?, 0, tables * table_width * 4)?;
+                        reader.launch(batch(0, rows, table_width, table)?, self.stream.raw)?;
+                    } else {
+                        for seg in segments {
+                            reader.launch(
+                                batch(seg.first, seg.rows, seg.table_width, seg.page_table)?,
+                                self.stream.raw,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                };
+                if let Some(wave) = interior.as_ref() {
+                    // The output plane is untouched until sparse MQA. Its
+                    // first bytes can hold [K | V] or just [V] until the
+                    // launch-row seal consumes them on this same stream.
+                    let width = MQA_KV_HEADS * MQA_HEAD_DIM * 2;
+                    let pitch = open.layout.channels * 2;
+                    ensure!(
+                        pitch == width || pitch == 2 * width,
+                        "invalid BMS launch pitch"
+                    );
+                    let dst = view(stage[3], 0, rows * pitch)?;
+                    let offset = pitch - width;
+                    let v = view(dst, offset, dst.bytes - offset)?;
+                    if offset != 0 {
+                        device.library.copy_d2d_2d_async(
+                            dst,
+                            pitch,
+                            stage[1],
+                            width,
+                            width,
+                            rows,
                             self.stream.raw,
                         )?;
                     }
+                    device.library.copy_d2d_2d_async(
+                        v,
+                        pitch,
+                        stage[2],
+                        width,
+                        width,
+                        rows,
+                        self.stream.raw,
+                    )?;
+                    let planes =
+                        self.writer
+                            .seals
+                            .owner
+                            .layer_planes(staging.ptr, dst.ptr, &[pool])?;
+                    wave.around_attention(
+                        &self.writer.seals,
+                        planes,
+                        staging_slot_stride(open.layout)?,
+                        self.stream.raw,
+                        attention,
+                    )?;
+                } else {
+                    attention()?;
                 }
             }
             Ok(())

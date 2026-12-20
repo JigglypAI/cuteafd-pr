@@ -235,7 +235,7 @@ mod tests {
                 context: 192, drafter: false,
             };
             let ws = Workspace::allocate(device, 1, "decode", &step, Phase::Decode, DECODE_ROWS)?;
-            let unit = Workspace::allocate(device, 1, "unit.0", &step, Phase::Prefill, 64)?;
+            let unit = Workspace::allocate(device, 1, "unit.0", &step, Phase::Prefill, 192)?;
             let peer_ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, DECODE_ROWS)?;
             // Two independent GDP slots, reversed and mapped to distinct KV pages.
             let tables = Tables::decode(&[(1, 127, &[1, 2], 1), (0, 63, &[0], 1)], 3, 3)?;
@@ -425,6 +425,48 @@ mod tests {
                 assert_eq!(calls[2].ptrs[6], calls[1].ptrs[6] + 2 * cfg.head_dim * cfg.n_heads * 2);
                 assert_eq!(entries[calls[3].index as usize]["name"], writers.seals.staging.spec().name);
                 assert!(unit.require_dsa_mapping(5).is_err());
+
+                // Two complete interior pages in non-contiguous physical
+                // order, followed by an open row. Record native dispatch
+                // and inspect the actual ordered tables after drain.
+                let pages = [2, 0, 1];
+                let long = Tables::prefill(1, 0, &pages, 129)?;
+                let mut interior = crate::shared::bms_seal::PrefillSealer::default();
+                interior.member(1, &pages, PAGE_SIZE, 0..128, 129, 0)?;
+                let mut mask = vec![-1; 129];
+                mask[128] = 1;
+                unit.reset_step_state();
+                fixture.record_program_launches(&library)?;
+                // SAFETY: the fixture retains both workspaces on the same
+                // stream. No decode work or embedding overlaps this unit.
+                unsafe {
+                    for (name, data) in long.encoded() {
+                        unit.upload(&library, name, &data, stream.raw)?;
+                    }
+                    unit.set_last_indexer_block(indexer_source_block);
+                    assert!(target.launch(&unit, block, 129, 3, &[]).is_err());
+                    target.prepare_interior(&unit, &ws, &interior, &mask)?;
+                    assert!(ws.require_dsa_mapping(2).is_err());
+                    target.launch(&unit, block, 129, 3, &[])?;
+                }
+                stream.drain()?;
+                let calls = fixture.program_launches(&library)?;
+                assert_eq!(calls.len(), 3);
+                assert_eq!(entries[calls[0].index as usize]["name"], writers.open.spec().name);
+                assert_eq!(calls[0].ptrs[5], unit.plane("tokens")?.ptr as usize);
+                assert_eq!(entries[calls[1].index as usize]["name"], writers.seals.from_rows.spec().name);
+                let list = ws.plane("dsa.slots")?;
+                assert_eq!(calls[1].ptrs, [calls[2].ptrs[6], base, list.ptr as usize, list.ptr as usize + 8]);
+                assert_eq!(calls[1].scalars, [3, 2]);
+                assert_eq!(calls[2].scalars[..4], [129, 3, 1, 3]);
+                let mut bytes = [0u8; 16];
+                library.copy_d2h_quiescent(&mut bytes, view(list, 0, 16)?)?;
+                assert_eq!(bytes, [0i32, 64, 2, 0].map(i32::to_le_bytes).concat().as_slice());
+                let mut actual = vec![0u8; mask.len() * 4];
+                library.copy_d2h_quiescent(&mut actual, view(unit.plane("tokens")?, 0, mask.len() * 4)?)?;
+                assert_eq!(actual, mask.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+                unit.reset_step_state();
+                assert!(unit.interior.borrow().is_none());
                 target.retire();
                 assert!(decode.batch(block, 2, 3).is_err());
                 assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 1, 2).is_err());
