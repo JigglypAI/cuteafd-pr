@@ -3654,6 +3654,13 @@ def build_worklist(args, props):
         "capability": [props.major, props.minor],
         "programs": [],
     }
+    if getattr(args, "ergo_bms_only", False):
+        if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
+                or args.only is not None or args.live_rows or args.context_split != "off"):
+            raise ValueError("--ergo-bms-only requires unfiltered SM120 ergo_attention without live rows")
+        from export_b12x_ergo_aot import private_bms_work
+        manifest["non_shipping_diagnostic"] = True
+        return manifest, private_bms_work()
     work = []
     nemo = [name for name in geometries if name in NEMOCHONK_GEOMETRIES]
     for name in geometries:
@@ -4623,6 +4630,7 @@ def parse_args(argv=None):
     parser.add_argument("--prefill-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
+    parser.add_argument("--ergo-bms-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",

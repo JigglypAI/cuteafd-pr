@@ -59,6 +59,25 @@ def append_fp8_core_projections(work, factory):
                      partial(factory, n, k, rows, output, static=True)))
 
 
+def private_bms_work():
+    """Exact-row TP1 NoPE qualification only. Keep the serving list independent of these imports."""
+    from b12x.integration.cuteafd.ergo_bms_attention import compile_ergo_bms_attention_aot
+    from b12x.integration.cuteafd.ergo_bms_post import compile_ergo_bms_post_aot
+    from b12x.integration.cuteafd.ergo_bms_seal import ergo_bms_seal_programs
+
+    seals = ergo_bms_seal_programs()
+    work = []
+    for fmt in ("i4m", "i8:i4m"):
+        tag = fmt.replace(":", "_")
+        for op, factory in (("qkv_post", compile_ergo_bms_post_aot), ("gqa", compile_ergo_bms_attention_aot)):
+            work.append(("ergo_attention", f"{op}_h64_full_{tag}", f"ergo_{op}", {"kv_cache": fmt},
+                         partial(factory, kv_cache=fmt)))
+        for op in ("bms_seal", "bms_seal_from"):
+            suffix = f"{op}_kv_{tag}"
+            work.append(("ergo", suffix, op, {"kv_cache": fmt}, seals[f"ergo_{suffix}"]))
+    return work
+
+
 def _attention(max_rows):
     from b12x.integration.cuteafd.ergo_attention import (
         compile_ergo_attention_aot, compile_ergo_qkv_post_aot, compile_ergo_swa_commit_aot,
