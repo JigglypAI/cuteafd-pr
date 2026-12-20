@@ -4,6 +4,38 @@
 #include <array>
 
 int main() {
+  // Walk BailingMM2ImageProcessor._preprocess's transpose order directly,
+  // checking both temporal slices, RGB channels and rectangular merge blocks.
+  constexpr int gh=4,gw=6;
+  size_t i=0;
+  for(int by=0;by<gh;by+=2)for(int bx=0;bx<gw;bx+=2)
+    for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx)
+      for(int c=0;c<3;++c)for(int t=0;t<2;++t)
+        for(int y=0;y<16;++y)for(int x=0;x<16;++x,++i) {
+          size_t hwc=(((by+dy)*16+y)*gw*16+(bx+dx)*16+x)*3+c;
+          if(rgb_patch_offset<false>(i,gh,gw)!=hwc)return 16;
+          if(rgb_patch_offset<true>(i,gh,gw)!=hwc+t*gh*gw*16*16*3)return 17;
+        }
+  {
+    Owner owner;
+    owner.spec.abi_version=2;
+    owner.spec.reserved=LING_STILL;
+    owner.spec.output_width=4096;
+    owner.spec.max_tokens=gh*gw/4;
+    owner.uploaded=true;
+    std::array<uint8_t,2*gh*gw*16*16*3> rgb{};
+    std::array<float,768> lut{};
+    std::array<uint16_t,gh*gw/4*4096> out{};
+    auto encode=[&](size_t bytes) {
+      return cuteafd_vision_encode_ling_pair(&owner,rgb.data(),bytes,lut.data(),gh,gw,
+        out.data(),sizeof(out),nullptr,nullptr);
+    };
+    if(encode(rgb.size()/2)!=cudaErrorInvalidValue)return 18;
+    if(cuteafd_vision_encode(&owner,rgb.data(),rgb.size(),lut.data(),gh,gw,
+        out.data(),sizeof(out),nullptr,nullptr)!=cudaErrorInvalidValue)return 19;
+    owner.spec.reserved=2;
+    if(encode(rgb.size())!=cudaErrorInvalidValue)return 20;
+  }
   cuteafd_vision_spec s{};
   cuteafd_vision_tower t{};
   cuteafd_vision_block b{};

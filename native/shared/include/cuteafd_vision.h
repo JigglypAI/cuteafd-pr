@@ -108,6 +108,13 @@ int32_t cuteafd_vision_encode(void* owner, const uint8_t* rgb, uint64_t rgb_byte
                              const float* lut, int32_t grid_h, int32_t grid_w,
                              uint16_t* output, uint64_t output_bytes,
                              cuteafd_vision_observer observer, void* observer_context);
+/* Private Ling qualification. One temporal patch per call, two consecutive
+ * resized RGB8 HWC canvases in time order. Repeat the last frame for odd
+ * lengths. Output is one merged grid, through the external projector. */
+int32_t cuteafd_vision_encode_ling_pair(void* owner, const uint8_t* rgb, uint64_t rgb_bytes,
+                             const float* lut, int32_t grid_h, int32_t grid_w,
+                             uint16_t* output, uint64_t output_bytes,
+                             cuteafd_vision_observer observer, void* observer_context);
 /* PE source pixels are not necessarily the final patch canvas (Step tensor
  * resize); content rectangle preserves Inkling's raw -1 padding. Parameters
  * use mean[3], processor_std[3], encoder_std[3] at the start of a 768-float view. */

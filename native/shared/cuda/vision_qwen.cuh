@@ -119,19 +119,28 @@ __global__ void qwen_cast_float(const uint16_t* x,float* y,size_t count) {
     y[i]=from_bf16(x[i]);
 }
 int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,int gh,int gw,
-  uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
+  uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx,bool paired=false) {
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   const int width=s.output_width,mid=projector_hidden(s);
   if(!o->uploaded || gh<2 || gw<2 || gh%2 || gw%2 || count>int64_t(s.max_tokens)*4 ||
-     rgb_bytes!=uint64_t(count)*16*16*3 || output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
+     rgb_bytes!=uint64_t(count)*16*16*3*(paired?2:1) || output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;
 #define Q_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
 #define Q_LAUNCH(expr) do { expr;Q_RUN(cudaGetLastError()); } while(0)
-  Q_RUN(cudaMemcpyAsync(o->rgb,rgb,rgb_bytes,cudaMemcpyHostToDevice,stream));
+  // xt is only live for the post-merger observer, later on this same stream.
+  // Reuse it for the two source frames without changing still admission.
+  static_assert(2*16*16*3<=1152*sizeof(float));
+  auto* input=paired?reinterpret_cast<uint8_t*>(o->xt):o->rgb;
+  Q_RUN(cudaMemcpyAsync(input,rgb,rgb_bytes,cudaMemcpyHostToDevice,stream));
   Q_RUN(cudaMemcpyAsync(o->lut,lut,768*4,cudaMemcpyHostToDevice,stream));
   Q_LAUNCH((qwen_grid<<<(n+255)/256,256,0,stream>>>(o->hw_row,o->pos_indices,o->pos_weights,gh,gw)));
-  Q_LAUNCH((rgb_patches<<<(size_t(n)*1536+255)/256,256,0,stream>>>(o->rgb,o->lut,o->patches,gh,gw)));
+  const int blocks=(n*PATCH+255)/256;
+  if(paired) {
+    Q_LAUNCH((rgb_patches<true><<<blocks,256,0,stream>>>(input,o->lut,o->patches,gh,gw)));
+  } else {
+    Q_LAUNCH((rgb_patches<<<blocks,256,0,stream>>>(input,o->lut,o->patches,gh,gw)));
+  }
   for(int r=0;r<n;r+=CHUNK)Q_RUN(gemm(o,o->patches+size_t(r)*1536,s.patch,std::min(CHUNK,n-r),1152,1536,o->x+size_t(r)*1152));
   auto w=[&](uint64_t off){return reinterpret_cast<const float*>(o->weights+off);};
   Q_LAUNCH((qwen_patch_position<<<grid_for(long(n)*1152),256,0,stream>>>(o->x,w(s.patch_bias),

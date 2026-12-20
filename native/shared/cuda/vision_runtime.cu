@@ -149,14 +149,23 @@ __global__ void prepare_grid(int32_t* row, int32_t* column, int32_t* col, int32_
     column[2*(u*4+r)+1] = (src%uw)*2 + r%2;
   }
 }
+// BailingMM2 flattens merge blocks as (patch_y,patch_x,C,T,Y,X).
+// Stills repeat the same HWC canvas for both temporal slots.
+template<bool paired>
+__host__ __device__ inline size_t rgb_patch_offset(size_t i,int gh,int gw) {
+  int patch=i/PATCH,d=i%PATCH,pixel=d%256;
+  int unit=patch/4,r=patch%4;
+  int y=(unit/(gw/2))*32+(r/2)*16+pixel/16;
+  int x=(unit%(gw/2))*32+(r%2)*16+pixel%16;
+  if constexpr(paired)y+=((d/256)%2)*gh*16;
+  return (size_t(y)*gw*16+x)*3+d/(2*256);
+}
+template<bool paired=false>
 __global__ void rgb_patches(const uint8_t* rgb, const float* lut, uint16_t* patches, int gh, int gw) {
   size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x, total = size_t(gh)*gw*PATCH;
   if(i >= total) return;
-  int patch = i/PATCH, d = i%PATCH, c=d/(2*256), pixel=d%256;
-  int unit = patch/4, r=patch%4;
-  int y=(unit/(gw/2))*32+(r/2)*16+pixel/16;
-  int x=(unit%(gw/2))*32+(r%2)*16+pixel%16;
-  patches[i] = bf16_bits(lut[c*256+rgb[(size_t(y)*gw*16+x)*3+c]]);
+  int c=(i%PATCH)/(2*256);
+  patches[i]=bf16_bits(lut[c*256+rgb[rgb_patch_offset<paired>(i,gh,gw)]]);
 }
 __global__ void cast_bf16(const float* x, uint16_t* y, size_t n) {
   size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -394,6 +403,14 @@ extern "C" int32_t cuteafd_vision_commit_weights(void* owner) {
 }
 extern "C" int32_t cuteafd_vision_get_ledger(void* owner, cuteafd_vision_ledger* out) {
   if(!owner || !out)return cudaErrorInvalidValue; *out=static_cast<Owner*>(owner)->ledger;return 0;
+}
+extern "C" int32_t cuteafd_vision_encode_ling_pair(void* owner,const uint8_t* rgb,uint64_t rgb_bytes,
+  const float* lut,int32_t gh,int32_t gw,uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
+  if(!owner || !rgb || !lut || !output)return cudaErrorInvalidValue;
+  auto* o=static_cast<Owner*>(owner);
+  if(!qwen_style(o->spec) || o->spec.reserved!=LING_STILL || o->spec.tower || o->spec.perception)
+    return cudaErrorInvalidValue;
+  return encode_qwen(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx,true);
 }
 extern "C" int32_t cuteafd_vision_encode(void* owner, const uint8_t* rgb, uint64_t rgb_bytes, const float* lut,
   int32_t gh, int32_t gw, uint16_t* output, uint64_t output_bytes, cuteafd_vision_observer cb, void* ctx) {
