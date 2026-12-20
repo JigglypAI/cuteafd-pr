@@ -1254,6 +1254,15 @@ def test_plain_k1_inventory(geometry, heads):
         } | {(h, "prefill", 4096, 1, False) for h in heads}
 
 
+def test_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
+    serving = set(exporter.required_builder_symbols(exporter.plan_programs(geometries="all")))
+    private = set(exporter.required_builder_symbols(exporter.plan_programs(k1_only=True)))
+    private.update(exporter.required_builder_symbols(exporter.plan_programs(bms_only=True)))
+    assert len(private) == 5
+    assert serving.isdisjoint(private)
+    assert serving | private <= set(exporter.required_builder_symbols())
+
+
 def test_k1_export_cli_is_separate_from_serving(tmp_path):
     path = tmp_path / "k1.json"
     args = ["--k1-only", "--dry-run", "--manifest", str(path)]
