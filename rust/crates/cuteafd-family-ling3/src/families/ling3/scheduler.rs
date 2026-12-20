@@ -94,6 +94,8 @@ pub struct Shape {
     pub decode_rows: usize,
     pub host_prefix_bytes: u64,
     pub record: cuteafd_core::MlaKvLayout,
+    #[cfg(test)]
+    pub(super) bms_restore: Option<super::golden::BmsRestore>,
     pub mtp: usize,
     pub kda_state: cache::KdaState,
     /// [`super::rope::Rope::identity`] of the launch, named in every snapshot identity.
@@ -102,7 +104,10 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(resolved: &Resolved, host_prefix_bytes: u64) -> Result<Self> {
-        let shape = Self { unit_rows: usize::try_from(resolved.prefill.unit_rows)?,
+        let shape = Self {
+            #[cfg(test)]
+            bms_restore: resolved.bms_restore,
+            unit_rows: usize::try_from(resolved.prefill.unit_rows)?,
             waves: usize::try_from(resolved.prefill.waves)?, context: resolved.context,
             slots: resolved.concurrency, decode_rows: resolved.decode_rows, host_prefix_bytes,
             record: resolved.record, mtp: resolved.mtp, kda_state: resolved.kda_state, rope: resolved.rope.identity()? };
@@ -112,7 +117,11 @@ impl Shape {
 
     fn validate(self) -> Result<()> {
         ensure!(!self.record.is_bms() || self.mtp == 0, "Ling BMS does not support NextN");
-        ensure!(!self.record.is_bms(), "Ling BMS needs end-to-end qualification");
+        #[cfg(test)]
+        let qualifying = self.bms_restore.is_some() && self.decode_rows == PAGE_ROWS;
+        #[cfg(not(test))]
+        let qualifying = false;
+        ensure!(!self.record.is_bms() || qualifying, "Ling BMS needs end-to-end qualification");
         ensure!(self.unit_rows > 0 && self.unit_rows <= cuteafd_ffi::ling3::MAX_PREFILL_ROWS
             && self.unit_rows % PAGE_ROWS == 0 && (1..=super::options::MAX_WAVES as usize).contains(&self.waves)
             && self.context > 0 && (1..=64).contains(&self.slots)
@@ -834,7 +843,7 @@ mod tests {
         }
     }
 
-    const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
+    const SHAPE: Shape = Shape { bms_restore: None, unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
         host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
 
     #[test]

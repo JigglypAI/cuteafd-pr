@@ -33,6 +33,11 @@ const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 const BATCH: usize = 4;
 const SCORE_ROWS: usize = 8;
 
+/// Only the ignored restore tests can construct this launch permission.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BmsRestore(());
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
     #[command(flatten)]
@@ -119,7 +124,8 @@ fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefix
     };
     let (rows, count) = (shapes.max(resumed), if args.identity { BATCH } else { 1 });
     ensure!(rows <= resolved.context, "the checks read {rows} rows, over the served context");
-    let prompts = reference.windows.iter().filter(|w| w.tokens.len() >= rows).take(count)
+    let prompts = reference.windows.iter().filter(|w| w.tokens.len() >= rows &&
+        (!resolved.record.is_bms() || w.media.is_empty())).take(count)
         .map(|w| w.tokens[..rows].to_vec()).collect::<Vec<_>>();
     ensure!(prompts.len() == count, "the Ling reference has {} windows of {rows} tokens, the checks read {count}",
         prompts.len());
@@ -224,6 +230,15 @@ impl Runner for Mounted<'_, '_, '_> {
             Route::Graph => adapter.verify_device(s, false, pool)?,
             Route::Eager => adapter.score_device(s, pool)?,
         }.context("a Ling decode step returned no logits")?;
+        // Golden steps bypass the shared scheduler's post-commit hook.
+        if let Some(sealer) = adapter.bms_sealer() {
+            use crate::shared::bms_seal::{commit_seals, seal_commits};
+            let mut seals = Vec::new();
+            for (p, tokens) in s {
+                seals.extend(commit_seals(i32::try_from(p.slot)?, &p.pages, PAGE_ROWS, p.len - tokens.len(), p.len)?);
+            }
+            seal_commits(sealer, &seals)?;
+        }
         Ok(logits.to_host(adapter.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
     }
 
@@ -245,7 +260,24 @@ impl Runner for Mounted<'_, '_, '_> {
             for layer in mla.layout().owned_layers() {
                 let mut hash = Sha256::new();
                 for (index, &page) in p.pages[..p.len.div_ceil(PAGE_ROWS)].iter().enumerate() {
-                    self.read(rank, mla.page(layer, page as usize, page_rows(p.len, index))?, &mut hash)?;
+                    let rows = page_rows(p.len, index);
+                    let record = mla.layout().record();
+                    if rows < PAGE_ROWS && record.is_bms() {
+                        // A fork owns the committed records and the discontiguous header.
+                        // Unwritten rows in either backing may belong to an earlier slot.
+                        use crate::shared::prefix::view;
+                        let layout = record.bms_page(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS).context("Ling BMS page")?;
+                        let whole = mla.page(layer, page as usize, PAGE_ROWS)?;
+                        let header = layout.header_offset(0);
+                        self.read(rank, view(whole, 0, rows * layout.record)?, &mut hash)?;
+                        self.read(rank, view(whole, header, layout.stride() - header)?, &mut hash)?;
+                        let mut staging = Sha256::new();
+                        self.read(rank, mla.bms_binding(layer, None)?.staged_rows(p.slot, 0, rows)?, &mut staging)?;
+                        parts.push(Part { name: format!("rank {rank} layer {layer} BMS open rows"),
+                            sha256: identity::hex(staging) });
+                    } else {
+                        self.read(rank, mla.page(layer, page as usize, rows)?, &mut hash)?;
+                    }
                 }
                 parts.push(Part { name: format!("rank {rank} layer {layer} MLA records"), sha256: identity::hex(hash) });
             }
@@ -379,7 +411,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
         if let Some(cases) = &selected.cases {
             if args.identity { identity::shapes(&mut mounted, cases, &mut report)?; }
             if let Some(baseline) = &selected.baseline { report.compare(baseline); }
-            if !args.resume_at.is_empty() { identity::restores(&mut mounted, cases, &mut report)?; }
+            if !args.resume_at.is_empty() { identity::restores(&mut mounted, cases, runtime.resolved.record, &mut report)?; }
         }
         if args.nll {
             let waves = usize::try_from(runtime.resolved.prefill.waves)?;

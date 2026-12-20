@@ -146,7 +146,7 @@ fn cases() -> Cases {
 fn run(fault: Fault) -> Result<(Report, usize)> {
     let (mut host, mut report) = (Host::new(fault), Report::default());
     shapes(&mut host, &cases(), &mut report)?;
-    restores(&mut host, &cases(), &mut report)?;
+    restores(&mut host, &cases(), cuteafd_core::MlaKvLayout::Fp8, &mut report)?;
     Ok((report, host.open))
 }
 

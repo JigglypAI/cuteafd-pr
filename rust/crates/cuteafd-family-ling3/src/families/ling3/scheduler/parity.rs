@@ -21,7 +21,7 @@ const PAGES: usize = 2048;
 const SLOTS: usize = 16;
 const MARKS: usize = 256;
 const NEW: usize = 90;
-const SHAPE: Shape = Shape { unit_rows: 64, waves: 3, context: 4096, slots: SLOTS, decode_rows: 64,
+const SHAPE: Shape = Shape { bms_restore: None, unit_rows: 64, waves: 3, context: 4096, slots: SLOTS, decode_rows: 64,
     host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
 
 fn mix(a: u64, b: u64) -> u64 {

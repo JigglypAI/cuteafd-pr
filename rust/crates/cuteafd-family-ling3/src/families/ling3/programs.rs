@@ -297,7 +297,7 @@ mod tests {
         "ling32_bf16_projection_k4096_n512_f32_comp"];
 
     fn resolved(ranks: usize, decode_rows: usize, record: MlaKvLayout, state: KdaState) -> Resolved {
-        Resolved { devices: (0..ranks as i32).collect(), decode_rows, concurrency: 16, record, kda_state: state,
+        Resolved { bms_restore: None, devices: (0..ranks as i32).collect(), decode_rows, concurrency: 16, record, kda_state: state,
             rope: Default::default(),
             prefill_members: Default::default(),
             context: 262_144, prefill: PrefillPlan { unit_rows: 4096, waves: 1, span_rows: 4096 },

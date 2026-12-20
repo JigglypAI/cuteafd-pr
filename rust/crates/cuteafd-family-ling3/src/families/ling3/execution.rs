@@ -104,7 +104,11 @@ pub enum ExecutionError {
 /// Refuse, before any owner is built, a launch this execution does not run yet.
 pub fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
     if resolved.mtp > 0 { mtp::check_launch(resolved.ranks(), resolved.record)?; }
-    if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
+    if resolved.record.is_bms() {
+        #[cfg(test)]
+        if resolved.bms_restore.is_some() && resolved.decode_rows == PAGE && resolved.mtp == 0 { return Ok(()); }
+        return Err(ExecutionError::BmsWriters(resolved.record));
+    }
     Ok(())
 }
 
@@ -1348,7 +1352,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         for rank in &self.core.ranks {
             rank.stream.device.run(|| {
                 for layer in rank.mla.layout().owned_layers() {
-                    let tail = rank.mla.bms_binding(layer, None)?.rejected(slot, start, rows)?;
+                    let tail = rank.mla.bms_binding(layer, None)?.staged_rows(slot, start, rows)?;
                     // SAFETY: only this slot's rejected rows, ordered after verify on its stream.
                     unsafe { self.core.library.cuda_zero_bytes_async(tail, tail.bytes, rank.stream.raw)? };
                 }

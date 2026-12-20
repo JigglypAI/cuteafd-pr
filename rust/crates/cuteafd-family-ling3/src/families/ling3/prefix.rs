@@ -436,7 +436,7 @@ mod tests {
         let state = StateLayout::new(&cfg, 1, KdaState::F32, 2, 2, 64, false)?;
         let kda = Rc::new(state.allocate(0, device, vec![stream.clone()])?);
         for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
-            let shape = Shape { record, unit_rows: 64, waves: 1, slots: 2, context: 192,
+            let shape = Shape { bms_restore: None, record, unit_rows: 64, waves: 1, slots: 2, context: 192,
                 decode_rows: 64, mtp: 0, host_prefix_bytes: 0, kda_state: KdaState::F32, rope: None };
             let plan = PageLayout::new(&cfg, 0, 1, record, 3)?;
             let (layout, identity) = family_layout(&cfg, KdaState::F32, None, &[(&state, &plan)])?;

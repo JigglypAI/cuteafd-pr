@@ -37,6 +37,9 @@ pub struct Args {
     /// `MLA_KV_CACHE`: MLA latent records (`bf16`, `fp8`, `i8[:i8]`, `i4[:i8]`).
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = parse_kv_cache)]
     pub kv_cache: MlaKvLayout,
+    #[cfg(test)]
+    #[arg(skip)]
+    pub(super) bms_restore: Option<super::golden::BmsRestore>,
     /// KDA recurrent-state precision (`fp32` or `bf16`).
     #[arg(long, default_value = "fp32", value_parser = parse_kda_state)]
     pub kda_state: KdaState,
@@ -117,6 +120,8 @@ pub struct Resolved {
     /// `CONCURRENCY`: live KDA state slots.
     pub concurrency: usize,
     pub record: MlaKvLayout,
+    #[cfg(test)]
+    pub(super) bms_restore: Option<super::golden::BmsRestore>,
     pub kda_state: KdaState,
     pub rope: Rope,
     /// Per-request context cap.
@@ -204,6 +209,8 @@ pub fn resolve_for(args: &Args, cfg: &Ling3Config, spark_ranks: usize, fp8_spark
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
         record: args.kv_cache,
+        #[cfg(test)]
+        bms_restore: args.bms_restore,
         kda_state: args.kda_state,
         rope,
         context,

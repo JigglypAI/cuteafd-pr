@@ -267,3 +267,62 @@ fn native_packed_text_matches_singleton_heads_and_cache() -> Result<()> {
         Ok(())
     })
 }
+
+fn bms_restore(mut args: GoldenArgs, record: cuteafd_core::MlaKvLayout) -> Result<GoldenArgs> {
+    let engine = &mut args.serve.engine;
+    ensure!(record.is_bms() && engine.mtp == 0 && engine.prefix.host_cache_bytes.enabled(),
+        "Ling BMS restore requires BMS, NextN off and the host tier");
+    ensure!(!args.check_headers && !args.identity && !args.nll && args.resume_at.is_empty(),
+        "Ling BMS restore runs only its fixed restore cases");
+    engine.kv_cache = record;
+    engine.bms_restore = Some(BmsRestore(()));
+    // Both sides of a seal, plus a mixed snapshot whose 100-row prefill
+    // continuation reaches row 184 and seals again during single-row decode.
+    args.resume_at = vec![63, 64, 65, 84];
+    Ok(args)
+}
+
+#[test]
+fn bms_restore_permission_is_private_and_page_bounded() -> Result<()> {
+    use super::super::{execution, options};
+    let cfg = options::tests::config();
+    for mode in ["i4m", "i4m:i8"] {
+        assert!(parse(&["--mla-kv-cache", mode]).is_err());
+        let record = cuteafd_ffi::ling3::parse_kv_mode(mode)?;
+        let args = bms_restore(parse(&[])?, record)?;
+        let mut resolved = options::resolve(&args.serve.engine, &cfg, 4)?;
+        execution::check_launch(&resolved)?;
+        scheduler::Shape::new(&resolved, 0)?;
+        resolved.bms_restore = None;
+        assert!(execution::check_launch(&resolved).is_err());
+        assert!(scheduler::Shape::new(&resolved, 0).is_err());
+        let wide = bms_restore(parse(&["--decode-rows", "128"])?, record)?;
+        assert!(options::resolve(&wide.serve.engine, &cfg, 4).is_err());
+        for flags in [&["--check-headers"][..], &["--host-cache-bytes", "0"], &["--mtp", "1"],
+            &["--identity"], &["--nll"], &["--resume-at", "42"]] {
+            assert!(bms_restore(parse(flags)?, record).is_err());
+        }
+    }
+    Ok(())
+}
+
+// Run one mode per isolated process. CUTEAFD_LING_BMS_ARGS is a JSON
+// array of ling3-golden launch arguments, including --golden (the pinned
+// text manifest), --snapshot and --native-lib. The test owns the mode and cuts.
+fn installed_bms_restore(record: cuteafd_core::MlaKvLayout) -> Result<()> {
+    let flags: Vec<String> = serde_json::from_str(&std::env::var("CUTEAFD_LING_BMS_ARGS")?)?;
+    let cmd = Cmd::try_parse_from(std::iter::once("ling3-golden".to_owned()).chain(flags))?;
+    run(&bms_restore(cmd.args, record)?)
+}
+
+#[test]
+#[ignore = "needs CUDA, Ling programs, checkpoint and CUTEAFD_LING_BMS_ARGS"]
+fn installed_i4m_restore() -> Result<()> {
+    installed_bms_restore(cuteafd_core::MlaKvLayout::I4m)
+}
+
+#[test]
+#[ignore = "needs CUDA, Ling programs, checkpoint and CUTEAFD_LING_BMS_ARGS"]
+fn installed_i4m_i8_restore() -> Result<()> {
+    installed_bms_restore(cuteafd_core::MlaKvLayout::I4mRopeI8)
+}

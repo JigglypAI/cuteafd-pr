@@ -144,12 +144,11 @@ impl PrefillLaunch<'_, '_> {
 }
 
 impl Binding {
-    /// Only the rejected suffix of this verify. The next proposal starts
-    /// writing at this same row and a seal reads only a full committed page.
-    pub(super) fn rejected(&self, slot: usize, start: usize, rows: usize) -> Result<Buffer> {
+    /// A contiguous slice of one slot's open page, for rollback or identity readback.
+    pub(super) fn staged_rows(&self, slot: usize, start: usize, rows: usize) -> Result<Buffer> {
         let first = start % KV_BMS_SEAL_ROWS;
         ensure!(slot < self.slots && rows > 0 && rows <= KV_BMS_SEAL_ROWS - first,
-            "Ling rejected rows outside their staged page");
+            "Ling rows outside their staged page");
         let stride = usize::try_from(self.slot_stride)? * 2;
         let row = stride / KV_BMS_SEAL_ROWS;
         view(self.staging, slot * stride + first * row, rows * row)
@@ -328,7 +327,7 @@ mod tests {
         for rank in 0..2 { fixture.configure_memory(&library, rank, 95 << 30)?; }
         for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8, MlaKvLayout::Fp8] {
             for unit_rows in [64, 2752] {
-                let shape = Shape { unit_rows, waves: 3, slots: 16, context: 4096, decode_rows: 64,
+                let shape = Shape { bms_restore: None, unit_rows, waves: 3, slots: 16, context: 4096, decode_rows: 64,
                     record, mtp: 0, host_prefix_bytes: 0, kda_state: KdaState::F32, rope: None };
                 for rank in 0..2 {
                     let device = Device { library: &library, id: rank as i32 };
@@ -341,11 +340,11 @@ mod tests {
                     let last = pages.owned_layers().last().unwrap();
                     let decode = target.bms_binding(first, None)?;
                     assert_eq!((decode.staging_slots.bytes, decode.launch_stride), (64 * 4, 0));
-                    let tail = decode.rejected(15, 126, 2)?;
+                    let tail = decode.staged_rows(15, 126, 2)?;
                     assert_eq!(tail.bytes, 2 * 512 * 2);
                     assert_eq!(tail.ptr as usize + tail.bytes, decode.staging.ptr as usize + decode.staging.bytes);
-                    assert!(decode.rejected(15, 126, 3).is_err());
-                    assert!(decode.rejected(16, 0, 1).is_err());
+                    assert!(decode.staged_rows(15, 126, 3).is_err());
+                    assert!(decode.staged_rows(16, 0, 1).is_err());
                     let base = target.bms_binding(last, Some(0))?;
                     assert_eq!(base.staging.ptr as usize - decode.staging.ptr as usize,
                         (layers as usize - 1) * 16 * 64 * 512 * 2);

@@ -318,8 +318,11 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
 
 /// Retain and restore each `resume_at` prefix from each tier. The host tier keeps every
 /// snapshot, so each case reads its own tokens: no earlier prefix matches them.
-pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
+pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::MlaKvLayout,
+    report: &mut Report) -> Result<()> {
     cases.validate_restores()?;
+    // Compare the rows on both sides of every BMS seal in the continuation.
+    let prefill_rows = if record.is_bms() { RESUME_PREFILL } else { 1 };
     let mut shift = 0;
     for &tier in &cases.tiers {
         runner.retain_on(tier)?;
@@ -327,6 +330,7 @@ pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Re
             let prompt = &cases.prompts[0][shift..];
             shift += 1;
             let name = format!("restore at row {at} from the {} tier", if tier == Tier::Device { "device" } else { "host" });
+            let name = if record.is_bms() { format!("{} {name}", record.label()) } else { name };
             let capacity = at + RESUME_PREFILL + RESUME_DECODE;
             let (mut source, retained) = prefill(runner, &prompt[..at], 0, cases.waves, 1, capacity)?;
             runner.retain(&source, &prompt[..at], retained.rows.first().context("retained prefix has no last row")?)?;
@@ -346,7 +350,7 @@ pub(super) fn restores<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Re
             // The source and the restored copy continue on their own pages.
             let mut runs = Vec::with_capacity(2);
             for s in [&mut source, &mut restored] {
-                let mut rows = runner.prefill(s, &prompt[at..at + RESUME_PREFILL], cases.waves, 1)?;
+                let mut rows = runner.prefill(s, &prompt[at..at + RESUME_PREFILL], cases.waves, prefill_rows)?;
                 rows.extend(decode(runner, s, &prompt[at + RESUME_PREFILL..capacity], 1, Route::Graph)?);
                 runs.push(Outcome { rows, state: runner.state(s)? });
             }
