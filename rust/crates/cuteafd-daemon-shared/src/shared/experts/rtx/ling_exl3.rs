@@ -411,6 +411,9 @@ impl RtxExpertLayer for LingExl3<'_> {
 }
 
 #[cfg(test)]
+mod hw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::experts::ling_banks::tests::{all_layers, official};

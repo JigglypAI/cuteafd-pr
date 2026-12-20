@@ -17,6 +17,19 @@ const STRIPE: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
     CUTEAFD_LING_PROGRAMS (PROGRAMS.json with ling3_spark banks), CUTEAFD_LING_ORACLE \
     (scripts/dev/ling505_owner_oracle.py), CUTEAFD_LING_WORLD and CUTEAFD_LING_RANK; CUTEAFD_LING_REPORT collects JSON"]
 fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> Result<()> {
+    run_banks(false)
+}
+
+#[test]
+#[ignore = "SM121 Ling K4 owner gate with m80 and m2752 banks, same inputs as the decode sweep"]
+fn ling_exl3_spark_linked_bank_boundaries() -> Result<()> {
+    run_banks(true)
+}
+
+fn run_banks(boundaries: bool) -> Result<()> {
+    use cuteafd_loader_ling3::families::ling3::kit::SPARK_PREFILL_CAPACITY;
+    let limit = if boundaries { STRIPE + 1 } else { STRIPE };
+    let compiled = if boundaries { SPARK_PREFILL_CAPACITY } else { STRIPE as u32 };
     let snapshot = ling_hw::env_path("CUTEAFD_LING_K4_SNAPSHOT")?;
     let programs = ling_hw::env_path("CUTEAFD_LING_PROGRAMS")?;
     let oracle = ling_hw::Oracle::open(&ling_hw::env_path("CUTEAFD_LING_ORACLE")?)?;
@@ -44,14 +57,14 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
         let budget = library.cuda_allocatable_memory_info()?.0;
         let prefill = Exl3Worker::with_banks(&library, weights.clone(), banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, STRIPE as u32, budget, &modules)?;
+        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, limit, compiled, budget, &modules)?;
         assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 3));
         drop(prefill);
         assert!(modules.iter().all(|m| Rc::strong_count(&m[&80]) == 2));
         drop(modules); // The remaining worker must keep both banks live through the oracle run.
-        ensure!(worker.capacity == STRIPE, "Ling bank worker capacity {}", worker.capacity);
-        let mut exchange = HostExpertExchange::new(STRIPE as u32)?;
-        let poison = vec![0xffu8; STRIPE * ROW_BYTES];
+        ensure!(worker.capacity == limit, "Ling bank worker capacity {}", worker.capacity);
+        let mut exchange = HostExpertExchange::new(limit as u32)?;
+        let poison = vec![0xffu8; limit * ROW_BYTES];
         let mut sequence = 0u64;
         for (index, layer) in ling_hw::LAYERS.into_iter().enumerate() {
             let rows = oracle.rows(layer)?;
@@ -63,7 +76,7 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
                 let request = ExpertProtocolV2Request::new(sequence, 1, layer as u32, ling_hw::HIDDEN as u32,
                     ExpertV2Dtype::Bf16,
                     (0..n as u32).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row),
-                        source_kind: ExpertV2SourceKind::Decode, source_request_id: sequence,
+                        source_kind: if boundaries && n > 64 { ExpertV2SourceKind::Prefill } else { ExpertV2SourceKind::Decode }, source_request_id: sequence,
                         token_position: (first + row as usize) as u64, route_offset: row * TOPK as u32,
                         route_count: TOPK as u32 }).collect(),
                     (0..n * TOPK).map(|route| ExpertProtocolV2RouteEntry { row_index: (route / TOPK) as u32,
@@ -73,7 +86,7 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
                 let mut request = request?;
                 request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
                 let frame = request.encode()?;
-                let parsed = BackboneRequest::parse(&frame, STRIPE as u32)?;
+                let parsed = BackboneRequest::parse(&frame, limit as u32)?;
                 exchange.partials[..n * ROW_BYTES].fill(0xff);
                 let executor = worker.executor_id;
                 worker.execute(&parsed, executor, &mut exchange, None, None)?;
@@ -84,6 +97,8 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
                 // call left in the worker's inputs, captured and replayed.
                 let (selected, local) = worker.selection.select(worker.layer, n,
                     worker.executions.iter().map(|e| e.capacity()))?;
+                ensure!(worker.executions[selected].capacity() == if n > STRIPE { compiled as usize } else { STRIPE },
+                    "unexpected program for {n} rows");
                 let inputs = [worker.inputs[0].buffer, worker.inputs[1].buffer, worker.inputs[2].buffer];
                 let stream = worker.stream.raw;
                 // SAFETY: the worker's inputs, weights and workspace outlive the replay drained below.
@@ -102,8 +117,13 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
                     Ok(out)
                 }
             };
-            let (output, invariance) = ling_hw::sweep(STRIPE, &mut run)?;
             let reference = format!("exl3/{layer}/w{}r{}", slice.width, slice.first / slice.width);
+            if boundaries {
+                ling_hw::bank_boundaries(&oracle, &reference, &kit, world, rank, layer, STRIPE,
+                    Some(SPARK_PREFILL_CAPACITY as usize), &mut run)?;
+                continue;
+            }
+            let (output, invariance) = ling_hw::sweep(STRIPE, &mut run)?;
             let numerics = ling_hw::metrics(&ling_hw::bf16_values(&output), &oracle.reference(&reference)?)?;
             records.push(serde_json::json!({"gate": "ling505-c3-exl3-banks", "layer": layer, "world": world,
                 "rank": rank, "class": binding.key.class().tag(), "slice": [slice.first, slice.width],

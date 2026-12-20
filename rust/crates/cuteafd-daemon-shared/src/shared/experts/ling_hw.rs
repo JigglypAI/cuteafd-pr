@@ -164,6 +164,28 @@ pub fn sweep(stripe: usize, mut run: impl FnMut(usize, usize, Mode) -> Result<Ve
     Ok((reference, serde_json::Value::Object(result)))
 }
 
+/// Compare each installed program against the same authentic F64 prefix.
+/// Only the decode cases share a byte-invariance requirement across sizes.
+pub fn bank_boundaries(oracle: &Oracle, reference: &str, kit: &str, world: usize, rank: usize,
+    layer: usize, stripe: usize, wide: Option<usize>, mut run: impl FnMut(usize, usize, Mode) -> Result<Vec<u8>>) -> Result<()> {
+    let expected = oracle.reference(reference)?;
+    let mut first = Vec::new();
+    for n in [1, 64, stripe].into_iter().chain(wide.map(|_| stripe + 1)) {
+        let eager = run(0, n, Mode::Eager)?;
+        let graph = run(0, n, Mode::Graph)?;
+        let metrics = metrics(&bf16_values(&eager), &expected[..n * HIDDEN])?;
+        if n == 1 { first = eager.clone(); }
+        let invariant = n > 64 || eager.starts_with(&first);
+        let record = serde_json::json!({"gate": "ling912-linked-bank", "kit": kit, "oracle": oracle.sha256,
+            "world": world, "rank": rank, "layer": layer, "rows": n, "oracle_tensor": reference,
+            "capacity": if n > stripe { wide.context("missing wide program")? } else { stripe },
+            "bar2": metrics, "graph_equal": eager == graph, "decode_first_equal": (n <= 64).then_some(invariant)});
+        report(&record)?;
+        ensure!(metrics["pass"] == true && graph == eager && invariant, "linked bank mismatch: {record}");
+    }
+    Ok(())
+}
+
 /// Ledger and driver free bytes before any owner exists on this device.
 pub struct Baseline { device: i32, integrated: bool, ledger: [usize; 2], free: usize, rss: usize,
     live: std::cell::Cell<[usize; 2]> }
