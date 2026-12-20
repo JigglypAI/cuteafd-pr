@@ -378,7 +378,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     start(request, prefetch, Startup::Runtime(Box::new(run)))
 }
 
-/// Private pre-weight qualification only. No remote admission, readiness or serving.
+/// For the private qualification test binary only. No remote admission, readiness or serving.
 /// The coordinator native query cannot attest the Spark library or post-load usage.
 pub struct StillQualification {
     pub plan: p::ResolvedPlan,
@@ -392,7 +392,8 @@ enum Startup<'s, T> {
     Still { revision: &'s str, finish: fn(StillQualification) -> T },
 }
 
-/// Run in an isolated qualification process with the same devices and peers as serve.
+/// For the private qualification test binary only. Run in isolation with the same
+/// devices and peers as serve. Public serve and golden startup must stay text-only.
 pub fn qualify_still(args: &ServeArgs, revision: &str) -> Result<StillQualification> {
     let input = PlanInput::open_with_families(&args.snapshot, cuteafd_loader_ling3::FAMILIES)?;
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
