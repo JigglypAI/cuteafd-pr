@@ -575,25 +575,47 @@ mod tests {
 
     #[test]
     fn bms_prefix_carries_committed_rows_across_slots_and_clears_uncommitted_rows() -> Result<()> {
-        use crate::shared::memory::device::{Device, Stream};
-        let cfg = nano_config();
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
-        let device = Device { library: &library, id: 0 };
+        check_bms_restore(&library, nano_config())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, CUTEAFD_NATIVE_LIB and NEMOCHONK_NANO_PARAMS (official params.json)"]
+    fn device_bms_exact_restore() -> Result<()> {
+        let params = std::fs::read(std::env::var("NEMOCHONK_NANO_PARAMS")?)?;
+        let cfg = NemoChonkConfig::from_params(&serde_json::from_slice(&params)?)?;
+        // SAFETY: this opt-in device test requires a trusted local native build.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        check_bms_restore(&library, cfg)
+    }
+
+    fn check_bms_restore(library: &cuteafd_ffi::NativeLibrary, cfg: NemoChonkConfig) -> Result<()> {
+        use crate::shared::memory::device::Device;
+        let device = Device { library, id: 0 };
+        device.run(|| check_bms_restore_on_device(device, &cfg))
+    }
+
+    fn check_bms_restore_on_device(
+        device: crate::shared::memory::device::Device<'_>,
+        cfg: &NemoChonkConfig,
+    ) -> Result<()> {
+        use crate::shared::memory::device::Stream;
+        let library = device.library;
         let stream = Rc::new(Stream::new(device)?);
-        let state = GdpStateLayout::new(&cfg, 1, 2, 1, 64, false)?;
+        let state = GdpStateLayout::new(cfg, 1, 2, 1, 64, false)?;
         let gdp = Rc::new(state.allocate(0, device, vec![stream.clone()])?);
         for (format, record, channels) in [
             (GqaRowServingLayout::I8I4m, 416, 256),
             (GqaRowServingLayout::I4m, 288, 512),
         ] {
             let kv = NemoChonkKvFormats { dsa: format, draft: GqaPlaneKvLayout::Bf16 };
-            let plan = DsaPageLayout::new(&cfg, 0, 1, format, 3)?;
-            let (layout, identity) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &[(&state, &plan)])?;
+            let plan = DsaPageLayout::new(cfg, 0, 1, format, 3)?;
+            let (layout, identity) = family_layout(cfg, CoreNumericsMode::Bf16, kv, &[(&state, &plan)])?;
             assert_eq!(layout.open_page, OpenPageRows::CarriedByMark);
             assert_eq!(layout.mark_bytes, state.mark_bytes()? + 8 * 64 * channels * 2);
-            assert!(cache::rank_geometry(&cfg, 0, 1, kv, true, 128).is_err());
+            assert!(cache::rank_geometry(cfg, 0, 1, kv, true, 128).is_err());
             let pool = Rc::new(plan.allocate(0, device, &state)?);
             assert!(pool.layer(plan.owned_kv_blocks().next().unwrap()).is_err());
             let tail = pool.page_copy_views(1, 13)?;
@@ -604,7 +626,7 @@ mod tests {
             let family = NemoChonkPrefix {
                 gdp_blocks: cfg.gdp_blocks(), mtp: None, gdp: vec![gdp.clone()], dsa: vec![pool.clone()],
                 context: 192, layout, identity,
-                copies: PrefixCopies::new(&library, vec![vec![Reader { device: 0, stream: stream.raw }]])?,
+                copies: PrefixCopies::new(library, vec![vec![Reader { device: 0, stream: stream.raw }]])?,
             };
             assert_eq!(family.page_segments(1).iter().map(|v| v.bytes).sum::<usize>(), layout.page_bytes);
             assert_eq!(family.mark_segments(MarkSlot(0)).iter().map(|v| v.bytes).sum::<usize>(), layout.mark_bytes);
@@ -614,19 +636,60 @@ mod tests {
             let src = open.slot(0)?;
             let dst = open.slot(1)?;
             let data: Vec<u8> = (0..src.bytes).map(|i| (i % 251 + 1) as u8).collect();
-            // SAFETY: fixture copies immediately. Both views stay live through the drain.
-            unsafe { library.copy_h2d_async(src, &data, stream.raw)? };
+            let upload = |buf: CuteafdDeviceBuffer, bytes: &[u8]| -> Result<()> {
+                ensure!(buf.bytes == bytes.len());
+                // SAFETY: both operands remain live through the stream drain.
+                unsafe { library.copy_h2d_async(buf, bytes, stream.raw)? };
+                stream.drain_or_abort("NemoChonk BMS restore test upload");
+                Ok(())
+            };
+            let read = |buf: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+                let mut got = vec![0; buf.bytes];
+                stream.copy_d2h(&mut got, buf)?;
+                Ok(got)
+            };
+            let from = pool.page_copy_views(1, PAGE_ROWS)?;
+            let to = pool.page_copy_views(2, PAGE_ROWS)?;
+            let kv_layers = plan.owned_kv_blocks().count();
+            assert!(from.len() > kv_layers);
+            assert_eq!(from.len(), to.len());
+            upload(src, &data)?;
             for len in [77, 127, 128] {
+                let rows = len % PAGE_ROWS;
+                // Poison the destination anew so a previous restore cannot mask a missed copy.
+                upload(dst, &vec![0xff; dst.bytes])?;
+                for (i, (&s, &d)) in from.iter().zip(&to).enumerate() {
+                    upload(s, &data[i..i + s.bytes])?;
+                    upload(d, &vec![0xff; d.bytes])?;
+                }
                 let source = Placement { slot: 0, pages: vec![0, 1], len, ..Default::default() };
                 let mut resumed = Placement { slot: 1, pages: vec![0, 2], ..Default::default() };
                 family.capture(MarkSlot(0), &source, len).unwrap();
+                if rows > 0 {
+                    family.copy_rows(TailCopy { from: 1, to: 2, rows, owner: None }).unwrap();
+                } else {
+                    resumed.pages[1] = 1; // Full pages stay shared.
+                }
                 family.restore(Some(MarkSlot(0)), &mut resumed, len).unwrap();
                 assert_eq!(resumed.len, len);
                 family.copies.drain()?;
-                let mut got = vec![0; dst.bytes];
-                // SAFETY: the rank reader is fenced and the full slot is allocated.
-                unsafe { library.copy_d2h(&mut got, dst, stream.raw)? };
-                let live = (len % 64) * channels * 2;
+                for (i, &d) in to.iter().enumerate() {
+                    let got = read(d)?;
+                    // Inspect whole pages independently of the partial-view helper used by copy_rows.
+                    let (prefix, metadata) = if i < kv_layers {
+                        (rows * record, PAGE_ROWS * record..d.bytes)
+                    } else {
+                        let scales = PAGE_ROWS * 128;
+                        (rows * 128, scales..scales + rows * 4)
+                    };
+                    for (offset, &byte) in got.iter().enumerate() {
+                        let copied = rows > 0 && (offset < prefix || metadata.contains(&offset));
+                        let expected = if copied { data[i + offset] } else { 0xff };
+                        assert_eq!(byte, expected, "{format:?} len={len} backing={i} offset={offset}");
+                    }
+                }
+                let got = read(dst)?;
+                let live = rows * channels * 2;
                 for (row, source) in got.chunks_exact(64 * channels * 2).zip(data.chunks_exact(64 * channels * 2)) {
                     assert_eq!(&row[..live], &source[..live]);
                     assert!(row[live..].iter().all(|&v| v == 0));
