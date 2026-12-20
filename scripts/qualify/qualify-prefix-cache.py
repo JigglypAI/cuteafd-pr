@@ -15,7 +15,8 @@
              a random delay, so the server parks the prefilled chunks) or during decode (after
              the first output), interleaved with probe requests compared with the reference. Afterwards, idle, /v1/stats must show no
              leaked pages (pages - pages_free == pages_retained) and one mark per entry (none for a
-             pages-only family).
+             pages-only family). Check for lost marks and failed cache transfers since the start
+             of the run, even if a retry or fresh prefill recovered.
 
   scripts/qualify/qualify-prefix-cache.py reference --base-url URL --output runs/prefix/ref.json
   scripts/qualify/qualify-prefix-cache.py check --base-url URL --reference runs/prefix/ref.json \\
@@ -190,7 +191,25 @@ def stats(base: str) -> dict:
         return json.load(response)
 
 
-def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=stats) -> dict:
+def cache_failures(before: dict, idle: dict) -> list[str]:
+    """A retry or eviction can hide a failed restore from final page and mark accounting."""
+    problems = []
+    for path, start, end, counters in (
+        ("prefix_cache", before, idle, ("dead_marks", "restore_failures", "quarantined")),
+        ("prefix_cache.host", before.get("host") or {}, idle.get("host") or {},
+         ("stores_failed", "store_drain_timeouts", "restore_failures", "restore_timeouts")),
+    ):
+        for name in counters:
+            old, new = start.get(name, 0), end.get(name, 0)
+            if new != old:
+                problems.append(f"{path}.{name} changed from {old} to {new}")
+    # Unlike the monotonic counters, this gauge must be zero at idle.
+    if idle.get("marks_lost"):
+        problems.append(f"idle prefix_cache.marks_lost = {idle['marks_lost']}")
+    return problems
+
+
+def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=stats, *, before=None) -> dict:
     """Random cancellations and evictions under concurrency, with exactness probes."""
     rng = random.Random(args.seed)
     plan = []
@@ -249,6 +268,7 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
     if len(results) != args.torture_requests:
         problems.append(f"completed {len(results)} of {args.torture_requests} pressure requests")
     if idle:
+        problems.extend(cache_failures(before or {}, idle))
         if idle.get("pages", 0) - idle.get("pages_free", 0) != idle.get("pages_retained"):
             problems.append(f"idle pages leaked: {idle}")
         # Every retained snapshot of a mark family holds exactly one mark, on the device or, once
@@ -288,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report: dict = dict(mode=args.mode, base_url=args.base_url, problems=[], notes=[])
     reference = json.loads(args.reference.read_text())["conversations"] if args.reference else None
+    if args.mode in ("check", "torture"):
+        report["prefix_cache_before"] = stats(args.base_url).get("prefix_cache") or {}
     if args.mode in ("reference", "check"):
         report["conversations"] = [conversation(args, c) for c in range(args.conversations)]
     if args.mode == "check":
@@ -297,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         report["problems"] += problems
         report["notes"] += notes
     if args.mode in ("check", "torture") and not report["problems"]:
-        report["torture"] = torture(args, reference)
+        report["torture"] = torture(args, reference, before=report["prefix_cache_before"])
         report["problems"] += report["torture"]["problems"]
         report["notes"] += report["torture"]["notes"]
     report["passed"] = not report["problems"]
