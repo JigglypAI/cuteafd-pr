@@ -67,10 +67,12 @@ pub fn defers(spans_devices: bool) -> bool { !spans_devices && deferring() }
 /// # Safety
 /// `stream` is the live capturing stream (or null for stream 0) on the current device.
 pub unsafe fn settle_startup_upload(library: &cuteafd_ffi::NativeLibrary,
-    stream: *mut std::ffi::c_void) -> anyhow::Result<()> {
+    stream: *mut std::ffi::c_void, exec: *mut std::ffi::c_void) -> anyhow::Result<()> {
     if STARTUP.with(|depth| depth.get() == 0) { return Ok(()) }
     // SAFETY: forwarded live-stream contract.
-    unsafe { library.cuda_stream_synchronize(stream) }
+    unsafe { library.cuda_stream_synchronize(stream) }?;
+    super::census::startup_upload(library, exec);
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]

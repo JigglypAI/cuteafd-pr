@@ -193,7 +193,7 @@ impl CaptureTicket {
                 // is the caller's launch stream.
                 // SAFETY: as above; startup then waits for this upload on `stream`.
                 if let Err(error) = unsafe { library.cuda_graph_upload(exec as *mut _, stream)
-                    .and_then(|()| super::sites::settle_startup_upload(library, stream)) } {
+                    .and_then(|()| super::sites::settle_startup_upload(library, stream, exec as *mut _)) } {
                     // SAFETY: `exec` has never been committed or launched; destroy
                     // it so the transferred executable does not leak while
                     // capture_result/Drop removes this ticket's cache metadata.
@@ -222,7 +222,7 @@ impl CaptureTicket {
             .record_graph_instantiate(instantiate_started.elapsed().as_nanos() as u64);
         let exec = exec?;
         // SAFETY: `stream` is the caller's capturing stream on this device.
-        if let Err(error) = unsafe { super::sites::settle_startup_upload(library, stream) } {
+        if let Err(error) = unsafe { super::sites::settle_startup_upload(library, stream, exec) } {
             // SAFETY: never committed or launched.
             let _ = unsafe { library.cuda_graph_exec_destroy(exec) };
             return Err(error);

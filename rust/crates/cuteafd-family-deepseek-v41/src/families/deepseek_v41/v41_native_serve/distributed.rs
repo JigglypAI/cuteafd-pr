@@ -654,7 +654,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         // rest of the warmed set uncaptured.
         macro_rules! prewarm_step {
             ($site:literal, $capture:expr) => {
-                if let Err(error) = $capture {
+                if let Err(error) = crate::shared::decode_graph::census::startup_step(
+                    &lib, $site, devices.len() as i32, || $capture) {
                     tracing::warn!(%error, site = $site,
                         "V4.1 startup graph prewarm step failed; those geometries run eagerly");
                 }

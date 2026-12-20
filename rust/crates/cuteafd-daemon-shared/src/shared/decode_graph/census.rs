@@ -9,6 +9,32 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("CUTEAFD_GRAPH_CENSUS").is_some_and(|v| v == "1"))
 }
 
+thread_local! {
+    static STARTUP_STEP: std::cell::Cell<Option<(&'static str, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bracket startup captures on the engine thread. Sample both devices even for
+/// rank-local graphs so peer-side growth and gaps between uploads stay visible.
+pub fn startup_step<T>(library: &cuteafd_ffi::NativeLibrary, site: &'static str, devices: i32,
+    capture: impl FnOnce() -> T) -> T {
+    if !enabled() { return capture(); }
+    struct Restore(Option<(&'static str, i32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { STARTUP_STEP.set(self.0); }
+    }
+    let _restore = Restore(STARTUP_STEP.replace(Some((site, devices))));
+    super::device::startup_sample(library, site, devices, "begin", std::ptr::null_mut());
+    let result = capture();
+    super::device::startup_sample(library, site, devices, "end", std::ptr::null_mut());
+    result
+}
+
+pub(super) fn startup_upload(library: &cuteafd_ffi::NativeLibrary, exec: *mut std::ffi::c_void) {
+    if let Some((site, devices)) = STARTUP_STEP.get() {
+        super::device::startup_sample(library, site, devices, "uploaded", exec);
+    }
+}
+
 /// Capture identity is emitted only when explicitly collecting a census. A null
 /// lane means the bank has no logical lane. Instance addresses are diagnostic
 /// hints, not lifetime ids: join the nearest preceding native capture_ref for

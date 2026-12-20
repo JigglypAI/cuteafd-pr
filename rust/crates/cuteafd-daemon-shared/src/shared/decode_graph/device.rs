@@ -673,6 +673,32 @@ fn memory_sample(library: &cuteafd_ffi::NativeLibrary, device: i32) -> anyhow::R
     Ok((free as u64, total as u64, tracked, rounding, unclaimed))
 }
 
+/// Read only. Between uploads the controller may still have unsettled captures.
+/// Keep the raw residual separate from the charge and never refresh admission.
+pub(super) fn startup_sample(library: &cuteafd_ffi::NativeLibrary, site: &str, devices: i32, phase: &str,
+    exec: *mut std::ffi::c_void) {
+    let (process_live_streams, process_peak_streams) = cuteafd_ffi::stream_census();
+    for device in 0..devices {
+        let (free, total, tracked, rounding, unclaimed) = match memory_sample(library, device) {
+            Ok(sample) => sample,
+            Err(error) => {
+                tracing::warn!(target: "cuteafd::graph_capture", site, phase, ?exec, device,
+                    %error, "graph census startup memory unavailable");
+                continue;
+            }
+        };
+        let arena = existing_cache(device).map(|cache| {
+            let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+            (cache.observer.current(free, total, tracked, rounding, unclaimed), cache.charged)
+        });
+        tracing::info!(target: "cuteafd::graph_capture", site, phase, ?exec, device,
+            physical_used_bytes = total - free, tracked_bytes = tracked, backing_tail_bytes = rounding,
+            unclaimed_bytes = unclaimed, process_live_streams, process_peak_streams,
+            graph_residual_bytes = arena.map(|a| a.0), graph_charged_bytes = arena.map(|a| a.1),
+            "graph census startup memory");
+    }
+}
+
 pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
     sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>) -> anyhow::Result<SharedCache> {
     let mut devices = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
