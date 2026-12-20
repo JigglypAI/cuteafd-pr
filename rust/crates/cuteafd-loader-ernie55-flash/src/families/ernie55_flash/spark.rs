@@ -6,6 +6,15 @@ use cuteafd_core::spark_reply::SparkReplyFormat;
 /// The target uses BF16 ingress at every row count (E2's native EXL3 input).
 /// Admission must use the largest decode or unit capacity, not the span.
 pub fn link(ranks: usize, capacity: u32, waves: usize) -> Result<PreparedSparkLink, Refusal> {
+    // The coordinator and worker use this admitted geometry instead of
+    // consulting the generic verbs settings when they allocate the rings.
+    for key in ["CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES"] {
+        if std::env::var_os(key).is_some_and(|value| !value.to_string_lossy().trim().is_empty()) {
+            return Err(Refusal::InvalidFact(format!(
+                "{key} is unsupported for ERNIE 5.5 Flash Spark links. Unset it to use the admitted ring geometry."
+            )));
+        }
+    }
     link_with_formats(ranks, capacity, waves, cuteafd_core::spark_reply::requested())
 }
 

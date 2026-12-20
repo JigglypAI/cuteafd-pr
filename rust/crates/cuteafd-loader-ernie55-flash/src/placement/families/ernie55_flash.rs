@@ -53,6 +53,39 @@ fn link_cost(spark: Option<&TargetSpark>) -> Result<(u64, u64)> {
     Ok((logical, physical.checked_sub(logical).context("ERNIE physical link envelope")?))
 }
 
+#[test]
+fn ernie_spark_link_refuses_ring_overrides() -> Result<()> {
+    const CHILD: &str = "CUTEAFD_ERNIE_RING_TEST_CASE";
+    const DEPTH: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+    const SLOT: &str = "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES";
+    let Ok(case) = std::env::var(CHILD) else {
+        for (case, depth, slot) in [("blank", " ", ""), (DEPTH, "3", ""), (SLOT, "", "12582913")] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("ernie_spark_link_refuses_ring_overrides")
+                .env(CHILD, case).env(DEPTH, depth).env(SLOT, slot).status()?;
+            assert!(status.success(), "{case}");
+        }
+        return Ok(());
+    };
+    assert_eq!(link_cost(None)?, (0, 0));
+    let spark = TargetSpark {
+        working: cuteafd_loader_placement::placement::SparkWorkingSet {
+            spark_ranks: 2, prefill_lanes: 2, ..Default::default()
+        },
+        executions: cuteafd_loader_plan::plan::spark_executions::admit_family(
+            "ernie55_flash", &[1, 16, 80, 4096], Some(64), 4096, 2)?,
+    };
+    if case == "blank" {
+        assert!(link_cost(Some(&spark))?.0 > 0);
+        assert_eq!(spark.link()?.geometry().endpoints.rings,
+            cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS);
+    } else {
+        let error = link_cost(Some(&spark)).unwrap_err().to_string();
+        assert!(error.contains(&case) && error.contains("unsupported for ERNIE"), "{error}");
+    }
+    Ok(())
+}
+
 /// The retained host quota grows in whole chunks and stops at its host ceiling.
 fn mapping_curve(
     rank: usize,
