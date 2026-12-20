@@ -15,6 +15,7 @@ base64 = "=0.22.1"
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+flate2 = "=1.1.10"
 libc.workspace = true
 nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
 rayon.workspace = true

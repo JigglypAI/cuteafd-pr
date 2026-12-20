@@ -4,8 +4,42 @@ from __future__ import annotations
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 import json
 from os.path import commonprefix
+import zlib
 
-from .identity import canonical, hexdigest, key, relative, xxh128
+from .identity import canonical, hexdigest, key, parse, relative, xxh128
+
+# Envelope schema 4 contains exactly one zlib stream of the canonical schema 3
+# index. Bound decoded memory independently of the aggregate wire budget.
+MAX_INDEX_BYTES = 5 * 1024**2
+
+
+def envelope(index):
+    if len(index) > MAX_INDEX_BYTES:
+        raise ValueError("oversized placement record index")
+    data = urlsafe_b64encode(zlib.compress(index, level=6)).decode().rstrip("=")
+    return canonical(dict(schema=4, zlib=data))
+
+
+def unpack(raw):
+    doc = parse(raw)
+    if (not isinstance(doc, dict) or set(doc) != {"schema", "zlib"}
+            or doc["schema"] != 4 or canonical(doc) != raw or type(doc["zlib"]) is not str):
+        raise ValueError("invalid placement record envelope")
+    data = doc["zlib"]
+    compressed = urlsafe_b64decode(data + "=" * (-len(data) % 4))
+    if urlsafe_b64encode(compressed).decode().rstrip("=") != data:
+        raise ValueError("noncanonical placement record encoding")
+    stream = zlib.decompressobj()
+    try:
+        body = stream.decompress(compressed, MAX_INDEX_BYTES + 1)
+    except zlib.error as exc:
+        raise ValueError("invalid placement record stream") from exc
+    if len(body) > MAX_INDEX_BYTES or not stream.eof or stream.unused_data:
+        raise ValueError("oversized, truncated or trailing placement record stream")
+    index = parse(body)
+    if canonical(index) != body:
+        raise ValueError("noncanonical placement record index")
+    return index
 
 
 def _encode(digest):

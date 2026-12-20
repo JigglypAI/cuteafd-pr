@@ -832,7 +832,10 @@ def test_short_wait_does_not_steal_builder_lock(tmp_path, pair, monkeypatch):
 def test_compact_record_hashes_roundtrip(pair):
     _, workers = pair
     _, raw, _ = next(iter(workers.values()))
-    index = identity.parse(records.pack(raw))
+    packed = records.pack(raw)
+    wire = records.envelope(packed)
+    index = records.unpack(wire)
+    assert identity.canonical(index) == packed
     assert index["schema"] == 3
     assert records.source_results(index) == next(iter(raw.values()))["source_reads_sha256"]
     assert list(records.labels(index)) == list(raw)
@@ -844,6 +847,30 @@ def test_compact_record_hashes_roundtrip(pair):
         assert [records._decode(index["images"][i][0]) for i in images] == record["cubin_sha256"]
     with pytest.raises(ValueError):
         records._decode("A" * 42 + "B")
+
+
+def test_record_envelope_is_canonical_bounded_and_single_stream(monkeypatch):
+    from base64 import urlsafe_b64encode
+    import zlib
+
+    def wire(data):
+        return identity.canonical(dict(schema=4, zlib=urlsafe_b64encode(data).decode().rstrip("=")))
+
+    stream = zlib.compress(b"{}")
+    valid = wire(stream)
+    assert records.unpack(valid) == {}
+    for invalid in (valid + b" ", wire(stream[:-1]), wire(stream * 2), wire(stream + b"x"),
+                    wire(b""), wire(zlib.compress(b"{ }")), wire(zlib.compress(b'{"a":1,"a":1}')),
+                    identity.canonical(dict(schema=4, zlib="=")),
+                    identity.canonical(dict(schema=4, zlib="A", extra=1))):
+        with pytest.raises(ValueError):
+            records.unpack(invalid)
+    monkeypatch.setattr(records, "MAX_INDEX_BYTES", 2)
+    assert records.unpack(valid) == {}
+    with pytest.raises(ValueError, match="oversized"):
+        records.unpack(wire(zlib.compress(b"[0]")))
+    with pytest.raises(ValueError, match="oversized"):
+        records.envelope(b"[0]")
 
 
 def test_label_prefixes_preserve_order_and_reject_noncanonical_encodings():

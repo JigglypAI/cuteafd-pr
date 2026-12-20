@@ -1970,6 +1970,7 @@ dependencies = [
  "cuteafd-core",
  "cuteafd-ffi",
  "cuteafd-loader-io",
+ "flate2",
  "libc",
  "nest-push",
  "rayon",

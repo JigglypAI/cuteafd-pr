@@ -18,7 +18,7 @@ import warnings
 
 from . import assembly, catalog, normalizer
 from .identity import canonical, hexdigest, key, parse, relative, xxh128
-from .records import labels, labels_xxh128, pack, source_results
+from .records import envelope, labels, labels_xxh128, pack, source_results, unpack
 
 CHECKOUT = Path(__file__).resolve().parents[3]
 MODULES = Path("scripts/lib/placement_groups")
@@ -312,10 +312,9 @@ def _group(root, job, digest):
     records = files.pop("RECORDS.json", None)
     if not records or not files or not all(n.startswith("fragments/") and n.endswith(".json") for n in files):
         raise ValueError("missing records or invalid group fragment")
-    index = parse(records)
+    index = unpack(records)
     source_results(index)
     if (index["sources_xxh128"] != job.reads_xxh128 or canonical(index.get("schema")) != b"3"
-            or canonical(index) != records
             or not job.accepts_labels(labels(index))
             or any(len(row) != 9 or type(row[8]) is not int or row[8] != 1 for row in index["rows"])):
         raise ValueError("invalid recorded labels or SM parity")
@@ -404,6 +403,8 @@ def produce(root, job, worker, *, verify=False, expected_receipt=None):
             normalizer._no_pin(path.encode() + b"\0" + data, context["sparkinfer_revision"], context["source_tree_sha256"])
         if parse(files["RECORDS.json"])["sources_xxh128"] != job.reads_xxh128:
             raise ValueError("worker source reads differ from the declared inputs")
+        # Inspect plaintext for leaked pin bytes before sealing the compressed index.
+        files["RECORDS.json"] = envelope(files["RECORDS.json"])
         return _install(parent / identity, "GROUP.json", _group_header(job), files, [],
                         expected_receipt=expected_receipt)
     def check(digest):

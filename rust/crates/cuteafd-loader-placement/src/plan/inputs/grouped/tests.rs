@@ -433,7 +433,7 @@ fn check_record_mutations(root: &Path, set: &str) {
     let job: Job = serde_json::from_value(header["job"].clone()).unwrap();
     let raw = fs::read(group.join("RECORDS.json")).unwrap();
     records::verify(&raw, &job).unwrap();
-    let index = decode(&raw).unwrap();
+    let index = records::unpack(&raw).unwrap();
     for (pointer, change) in [
         ("/rows/0/8", json!(0)),
         ("/rows/0/8", json!(true)),
@@ -453,7 +453,7 @@ fn check_record_mutations(root: &Path, set: &str) {
         let mut changed = index.clone();
         *changed.pointer_mut(pointer).unwrap() = change;
         assert!(
-            records::verify(&canonical(changed).unwrap(), &job).is_err(),
+            records::verify_index(changed, &job).is_err(),
             "{pointer}"
         );
     }
