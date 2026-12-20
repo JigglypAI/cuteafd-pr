@@ -3215,18 +3215,16 @@ impl Opened {
                 .with_context(|| format!("Qwen4 FITQ 2.0 RTX rank {rank} routed budget overflow"))?;
             rtx_routed_budgets.push(budget);
         }
-        if live_fitq2.topology.onboard_layers > 0 {
-            fitq2_startup::preflight_fitq2_rtx_routed(
-                &live_fitq2.view,
-                &live_fitq2.catalog,
-                &live_fitq2.topology,
-                &live_fitq2.bank,
-                &live_fitq2.staging,
-                &args.manifest,
-                &device_ids,
-                &rtx_routed_budgets,
-            )?;
-        }
+        let rtx_preflight = fitq2_startup::preflight_fitq2_rtx_routed(
+            &live_fitq2.view,
+            &live_fitq2.catalog,
+            &live_fitq2.topology,
+            &live_fitq2.bank,
+            &live_fitq2.staging,
+            &args.manifest,
+            &device_ids,
+            &rtx_routed_budgets,
+        )?;
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
             let admission = fitq2_startup::plan_fitq2_spark_admissions(
                 &live_fitq2.view,
@@ -3374,7 +3372,7 @@ impl Opened {
             &live_fitq2,
             &devices,
             &raw_streams,
-            &rtx_routed_budgets,
+            &rtx_preflight,
             spark_admission,
         )?;
         let ple = match self

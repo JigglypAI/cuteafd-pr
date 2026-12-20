@@ -735,7 +735,7 @@ impl Opened {
         fitq2: &super::fitq2_startup::OpenedFitq2,
         devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void],
-        rtx_routed_budgets: &[usize],
+        rtx_preflight: &[super::fitq2_startup::Fitq2RtxRoutedPreflight],
         spark_admission: Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>,
     ) -> Result<engine::HybridExperts<'a>> {
         fitq2
@@ -746,7 +746,7 @@ impl Opened {
             gpus == fitq2.topology.rtx_ranks
                 && (1..=2).contains(&gpus)
                 && streams.len() == gpus
-                && rtx_routed_budgets.len() == gpus,
+                && rtx_preflight.len() == if fitq2.topology.onboard_layers == 0 { 0 } else { gpus },
             "Qwen4 FITQ 2.0 hybrid device/stream/budget owners differ from topology"
         );
         let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
@@ -758,10 +758,6 @@ impl Opened {
         let local = if local_layers.is_empty() {
             None
         } else {
-            let pkg_root = cuteafd_loader_qwen4::families::qwen4::fitq2::package_root_beside(
-                &args.manifest,
-                &fitq2.catalog.package_name(),
-            )?;
             let rank_plans = |rank: usize| -> Vec<(
                 cuteafd_loader_placement::V41Exl3Layer,
                 cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
@@ -777,8 +773,7 @@ impl Opened {
                     .collect()
             };
             if gpus == 1 {
-                let part = fitq2.topology.rtx_partition(&fitq2.catalog.geometry, 0)?;
-                let package = pkg_root.join(&part.layout_name);
+                let package = &rtx_preflight[0].package;
                 tracing::info!(
                     requested = %args.fitq_prefill,
                     resolved = ?rtx_policy,
@@ -790,12 +785,11 @@ impl Opened {
                     devices[0],
                     geometry,
                     &fitq2.view,
-                    &package,
+                    package,
                     rtx::RtxShard::Whole,
                     rank_plans(0),
-                    rows,
-                    rtx_routed_budgets[0],
-                    rtx_policy,
+                    rtx_preflight[0].workspace,
+                    rtx_preflight[0].required_budget_bytes,
                 )?;
                 let backend: Box<dyn RtxExpertLayer + 'a> = Box::new(weights.execution()?);
                 use cuteafd_loader_plan::plan::family::Family;
@@ -812,8 +806,7 @@ impl Opened {
             } else {
                 let mut owners: Vec<Box<dyn RtxExpertLayer + 'a>> = Vec::with_capacity(2);
                 for rank in 0..2 {
-                    let part = fitq2.topology.rtx_partition(&fitq2.catalog.geometry, rank)?;
-                    let package = pkg_root.join(&part.layout_name);
+                    let package = &rtx_preflight[rank].package;
                     if rank == 0 {
                         tracing::info!(
                             requested = %args.fitq_prefill,
@@ -827,12 +820,11 @@ impl Opened {
                         devices[rank],
                         geometry,
                         &fitq2.view,
-                        &package,
+                        package,
                         rtx::RtxShard::Tp2 { rank: rank as u8 },
                         rank_plans(rank),
-                        rows,
-                        rtx_routed_budgets[rank],
-                        rtx_policy,
+                        rtx_preflight[rank].workspace,
+                        rtx_preflight[rank].required_budget_bytes,
                     )?;
                     owners.push(Box::new(weights.execution()?));
                 }

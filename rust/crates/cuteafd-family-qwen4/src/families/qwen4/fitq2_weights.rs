@@ -3898,6 +3898,10 @@ mod tests {
             id: 0,
         };
         let rtx_tp1_pkg = pkg_root.join("rtx-tp1");
+        let preflight1 = crate::families::qwen4::fitq2_startup::preflight_fitq2_rtx_routed(
+            &view, &catalog, &topo1, &bank1, &plan1, &manifest,
+            &[0], &[usize::MAX; 1],
+        )?;
         assert!(!plan1.rtx_routed[0][0].1.spark && !plan1.rtx_routed[0][1].1.spark);
         assert!(plan1.spark_routed[0][0].1.spark);
         let l0_whole = vec![(V41Exl3Layer::Backbone(0), plan1.rtx_routed[0][0].1.clone())];
@@ -3915,9 +3919,8 @@ mod tests {
                 &rtx_tp1_pkg,
                 RtxShard::Whole,
                 vec![(V41Exl3Layer::Backbone(0), spark_tagged)],
-                2048,
+                preflight1[0].workspace,
                 2 << 30,
-                bank1.resolved_prefill.rtx_routed,
             )
             .is_err(),
             "Exl3Tp2Weights::load_fitq2 must reject spark=true plan before allocation"
@@ -3933,9 +3936,8 @@ mod tests {
                     (V41Exl3Layer::Backbone(0), plan1.rtx_routed[0][1].1.clone()),
                     (V41Exl3Layer::Backbone(1), plan1.rtx_routed[0][0].1.clone()),
                 ],
-                2048,
+                preflight1[0].workspace,
                 2 << 30,
-                bank1.resolved_prefill.rtx_routed,
             )
             .is_err(),
             "Exl3Tp2Weights::load_fitq2 must reject swapped layer prefixes before allocation"
@@ -3950,9 +3952,8 @@ mod tests {
             &rtx_tp1_pkg,
             RtxShard::Whole,
             l0_whole.clone(),
-            2048,
+            preflight1[0].workspace,
             1 << 20,
-            bank1.resolved_prefill.rtx_routed,
         )
         .err()
         .context("1 MiB budget must reject Qwen4 MoE Whole layer 0 before allocation")?
@@ -3968,9 +3969,8 @@ mod tests {
             &rtx_tp1_pkg,
             RtxShard::Whole,
             l0_whole,
-            2048,
+            preflight1[0].workspace,
             2 << 30,
-            bank1.resolved_prefill.rtx_routed,
         )?;
         assert_eq!(whole.layers(), &[0]);
         assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
@@ -3996,6 +3996,10 @@ mod tests {
             bank2.tile_order,
         )?;
         let rtx_tp2_pkg = pkg_root.join("rtx-tp2");
+        let preflight2 = crate::families::qwen4::fitq2_startup::preflight_fitq2_rtx_routed(
+            &view, &catalog, &topo2, &bank2, &plan2, &manifest,
+            &[0, 1], &[usize::MAX; 2],
+        )?;
         let mut tp2_weights = Vec::with_capacity(2);
         for rank in 0..2 {
             let dev = Device {
@@ -4010,9 +4014,8 @@ mod tests {
                 &rtx_tp2_pkg,
                 RtxShard::Tp2 { rank: rank as u8 },
                 vec![(V41Exl3Layer::Backbone(0), plan2.rtx_routed[rank][0].1.clone())],
-                2048,
+                preflight2[rank].workspace,
                 2 << 30,
-                bank2.resolved_prefill.rtx_routed,
             )?;
             assert_eq!(w.layers(), &[0]);
             assert_eq!(fixture.events()?.matches('D').count() - before, 1);

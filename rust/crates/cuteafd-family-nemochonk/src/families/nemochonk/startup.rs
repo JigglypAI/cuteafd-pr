@@ -830,7 +830,13 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    let mut trunk_fitq2_tile_order = None;
+    let charge_fitq2 = |[scratch, output]: [usize; 2]| -> Result<workspace::RtxExpertWorkspace> {
+        Ok(workspace::RtxExpertWorkspace {
+            scratch: u64::try_from(scratch)?,
+            output: u64::try_from(output)?,
+        })
+    };
+    let mut trunk_fitq2_plan = None;
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
             RoutedBackend::Mxfp4 => {
@@ -852,18 +858,11 @@ pub(super) fn with_runtime<T>(
                         max_expert_rows,
                         resolved.routed_prefill,
                     )?;
-                    trunk_fitq2_tile_order = Some(tile_order);
-                    workspace::RtxExpertWorkspace {
-                        scratch: RoutedExperts::plan_trunk_fitq2_workspace_bytes(
-                            pkg,
-                            geom,
-                            ranks,
-                            max_expert_rows,
-                            resolved.routed_prefill,
-                            tile_order,
-                        )?,
-                        output: 0,
-                    }
+                    let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+                        pkg, geom, ranks, max_expert_rows, resolved.routed_prefill, tile_order,
+                    )?;
+                    trunk_fitq2_plan = Some((tile_order, workspace));
+                    charge_fitq2(workspace.requests)?
                 } else {
                     ensure!(
                         ranks == 1,
@@ -884,7 +883,7 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
-    let mut mtp_fitq2_tile_order = None;
+    let mut mtp_fitq2_plan = None;
     let mtp_expert_ws = if drafting {
         if mtp_is_exl3 {
             let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
@@ -895,17 +894,11 @@ pub(super) fn with_runtime<T>(
                     resolved.decode_rows,
                     resolved.routed_prefill,
                 )?;
-                mtp_fitq2_tile_order = Some(tile_order);
-                Some(workspace::RtxExpertWorkspace {
-                    scratch: MtpExpertsBackend::plan_fitq2_workspace_bytes(
-                        pkg,
-                        geom,
-                        resolved.decode_rows,
-                        resolved.routed_prefill,
-                        tile_order,
-                    )?,
-                    output: 0,
-                })
+                let workspace = MtpExpertsBackend::plan_fitq2_workspace(
+                    pkg, geom, resolved.decode_rows, resolved.routed_prefill, tile_order,
+                )?;
+                mtp_fitq2_plan = Some((tile_order, workspace));
+                Some(charge_fitq2(workspace.requests)?)
             } else {
                 Some(workspace::RtxExpertWorkspace {
                     scratch: MtpExpertsBackend::plan_exl3_workspace_bytes(
@@ -1406,7 +1399,7 @@ pub(super) fn with_runtime<T>(
                                 .view
                                 .as_ref()
                                 .context("NemoChonk FITQ 2.0 trunk experts require CheckpointView")?;
-                            let tile_order = trunk_fitq2_tile_order
+                            let (tile_order, workspace) = trunk_fitq2_plan
                                 .context("NemoChonk FITQ 2.0 trunk Option-C tile order missing")?;
                             RoutedExperts::load_trunk_fitq2(
                                 &devices,
@@ -1416,9 +1409,8 @@ pub(super) fn with_runtime<T>(
                                 geom,
                                 pkg,
                                 rtx_sublayers,
-                                max_expert_rows,
+                                workspace,
                                 &trunk_budgets,
-                                resolved.routed_prefill,
                                 tile_order,
                                 preloaded_trunk_exl3,
                             )?
@@ -1469,7 +1461,7 @@ pub(super) fn with_runtime<T>(
                             .view
                             .as_ref()
                             .context("NemoChonk FITQ 2.0 MTP experts require CheckpointView")?;
-                        let tile_order = mtp_fitq2_tile_order
+                        let (tile_order, workspace) = mtp_fitq2_plan
                             .context("NemoChonk FITQ 2.0 MTP Option-C tile order missing")?;
                         MtpExpertsBackend::load_fitq2(
                             head_device,
@@ -1478,9 +1470,8 @@ pub(super) fn with_runtime<T>(
                             view,
                             geom,
                             pkg,
-                            resolved.decode_rows,
+                            workspace,
                             mtp_budget,
-                            resolved.routed_prefill,
                             tile_order,
                             preloaded_mtp_exl3.take(),
                         )?

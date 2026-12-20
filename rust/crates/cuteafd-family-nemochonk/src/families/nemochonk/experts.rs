@@ -20,7 +20,7 @@ use crate::shared::{
         },
         fp8::{self, Fp8Experts, Fp8Modules, Fp8Weights},
         rtx::{
-            exl3::{fitq2::fitq2_rtx_workspace_bytes, Exl3Tp2, Exl3Tp2Weights},
+            exl3::{fitq2::fitq2_rtx_workspace_requests, Exl3Tp2, Exl3Tp2Weights},
             fp8moe::Fp8MoeTp2,
             whole::Whole,
             ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy, RtxShard,
@@ -56,7 +56,7 @@ use cuteafd_loader_nemochonk::{
 };
 use cuteafd_loader_placement::{
     formats::{
-        fitq2::ExpertTileOrder,
+        fitq2::{ExpertTileOrder, RtxWorkspace},
         fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     },
     plan::{checkpoint::CheckpointView, fitq_prefill},
@@ -930,19 +930,19 @@ impl<'a> MtpExpertsBackend<'a> {
         Ok(u64::try_from(bytes)?)
     }
 
-    pub fn plan_fitq2_workspace_bytes(
+    pub fn plan_fitq2_workspace(
         package: &Path,
         geometry: ExpertGeometry,
         max_rows: usize,
         policy: fitq_prefill::Policy,
         tile_order: ExpertTileOrder,
-    ) -> Result<u64> {
+    ) -> Result<RtxWorkspace> {
         ensure!(
             policy == fitq_prefill::Policy::Exact,
             "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
         );
-        let bytes = fitq2_rtx_workspace_bytes(geometry, package, 1, max_rows, policy, tile_order)?;
-        Ok(u64::try_from(bytes)?)
+        let requests = fitq2_rtx_workspace_requests(geometry, package, 1, max_rows, policy, tile_order)?;
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -984,9 +984,8 @@ impl<'a> MtpExpertsBackend<'a> {
         view: &CheckpointView,
         geometry: ExpertGeometry,
         package: &Path,
-        max_rows: usize,
+        workspace: RtxWorkspace,
         budget: usize,
-        policy: fitq_prefill::Policy,
         tile_order: ExpertTileOrder,
         preloaded: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
@@ -994,6 +993,7 @@ impl<'a> MtpExpertsBackend<'a> {
             catalog.has_mtp && catalog.mtp_routed_is_fitq2,
             "NemoChonk MTP FITQ 2.0 routed loader requires native FITQ 2.0 MTP routed experts"
         );
+        let policy = workspace.policy;
         ensure!(
             policy == fitq_prefill::Policy::Exact,
             "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
@@ -1009,9 +1009,8 @@ impl<'a> MtpExpertsBackend<'a> {
             package,
             RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(0), mtp_plan)],
-            max_rows,
+            workspace,
             budget,
-            policy,
         )?;
         let exec = weights.execution_with_modules(preloaded)?;
         ensure!(
@@ -1253,16 +1252,16 @@ impl<'a> RoutedExperts<'a> {
 
     /// Static package metadata query returning exact `scratch_bytes + output_bytes`
     /// for onboarded native FITQ 2.0 trunk routed layers on 1 or 2 RTX GPUs
-    /// (`fitq2_rtx_workspace_bytes`: enforces SM120, FP32 output, `fitq_srow_bytes == 4`,
+    /// (`fitq2_rtx_workspace_requests`: enforces SM120, FP32 output, `fitq_srow_bytes == 4`,
     /// Option-C `fitq2_routed_layout`, `clamped_relu2`, and `Exl3ReductionPlan`).
-    pub fn plan_trunk_fitq2_workspace_bytes(
+    pub fn plan_trunk_fitq2_workspace(
         package: &Path,
         geometry: ExpertGeometry,
         tp: usize,
         max_rows: usize,
         policy: fitq_prefill::Policy,
         tile_order: ExpertTileOrder,
-    ) -> Result<u64> {
+    ) -> Result<RtxWorkspace> {
         ensure!(
             matches!(tp, 1 | 2),
             "NemoChonk native FITQ 2.0 RTX trunk onboarding supports 1 or 2 GPUs, not {tp}"
@@ -1271,8 +1270,8 @@ impl<'a> RoutedExperts<'a> {
             policy == fitq_prefill::Policy::Exact,
             "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
         );
-        let bytes = fitq2_rtx_workspace_bytes(geometry, package, tp, max_rows, policy, tile_order)?;
-        Ok(u64::try_from(bytes)?)
+        let requests = fitq2_rtx_workspace_requests(geometry, package, tp, max_rows, policy, tile_order)?;
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
     /// Load onboarded native FITQ 2.0 trunk routed experts onto 1 (`RtxShard::Whole`) or
@@ -1289,9 +1288,8 @@ impl<'a> RoutedExperts<'a> {
         geometry: ExpertGeometry,
         package: &Path,
         sublayers: Vec<usize>,
-        max_rows: usize,
+        workspace: RtxWorkspace,
         budgets: &[usize],
-        policy: fitq_prefill::Policy,
         tile_order: ExpertTileOrder,
         mut preloaded: Vec<Option<Vec<Exl3Modules<'a>>>>,
     ) -> Result<TrunkExperts<'a>> {
@@ -1308,6 +1306,7 @@ impl<'a> RoutedExperts<'a> {
             !sublayers.is_empty(),
             "NemoChonk FITQ 2.0 trunk expert load requires at least one sublayer"
         );
+        let policy = workspace.policy;
         ensure!(
             policy == fitq_prefill::Policy::Exact,
             "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
@@ -1342,9 +1341,8 @@ impl<'a> RoutedExperts<'a> {
                 package,
                 shard,
                 selected,
-                max_rows,
+                workspace,
                 budgets[rank],
-                policy,
             )?;
             let exec = weights.execution_with_modules(preloaded[rank].take())?;
             ensure!(
@@ -2548,7 +2546,7 @@ mod tests {
 
         // 1. Real Nano and Flash geometries: verify `residency_for_fitq2_layer`,
         //    `Exl3Execution::validate_fitq2_manifest`, `Exl3Execution::validate_planned_residencies`,
-        //    `plan_trunk_fitq2_workspace_bytes` (TP1 & TP2), and `MtpExpertsBackend::plan_fitq2_workspace_bytes`
+        //    `plan_trunk_fitq2_workspace` (TP1 & TP2), and `MtpExpertsBackend::plan_fitq2_workspace`
         //    across BOTH Option-C layouts (`InputMajor` & `N64Major`), plus fail-closed checks.
         for (label, params) in [("Nano", nano_params_json()), ("Flash", flash_params_json())] {
             let ckpt = tempfile::tempdir()?;
@@ -2598,7 +2596,7 @@ mod tests {
                         tiers,
                         &format!("rtx-tp{tp}"),
                     )?;
-                    let ws = RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                    let ws = RoutedExperts::plan_trunk_fitq2_workspace(
                         &pkg,
                         geom,
                         tp,
@@ -2606,11 +2604,11 @@ mod tests {
                         fitq_prefill::Policy::Exact,
                         tile_order,
                     )?;
-                    assert!(ws > 0, "{label} TP{tp} {layout_tag}");
+                    assert!(ws.requests.iter().all(|&bytes| bytes > 0), "{label} TP{tp} {layout_tag}");
 
                     // Wrong tile_order, wrong TP, or forced Int8 must fail closed.
                     assert!(
-                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                        RoutedExperts::plan_trunk_fitq2_workspace(
                             &pkg,
                             geom,
                             tp,
@@ -2622,7 +2620,7 @@ mod tests {
                         "{label} TP{tp}: mismatched Option-C order must fail closed"
                     );
                     assert!(
-                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                        RoutedExperts::plan_trunk_fitq2_workspace(
                             &pkg,
                             geom,
                             3 - tp,
@@ -2634,7 +2632,7 @@ mod tests {
                         "{label} TP{tp}: mismatched TP must fail closed"
                     );
                     assert!(
-                        RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                        RoutedExperts::plan_trunk_fitq2_workspace(
                             &pkg,
                             geom,
                             tp,
@@ -2818,14 +2816,14 @@ mod tests {
                     cat.routed_manifest.draft_decoder_tiers(),
                     "rtx-tp1",
                 )?;
-                let mtp_ws = MtpExpertsBackend::plan_fitq2_workspace_bytes(
+                let mtp_ws = MtpExpertsBackend::plan_fitq2_workspace(
                     &mtp_pkg,
                     geom,
                     64,
                     fitq_prefill::Policy::Exact,
                     tile_order,
                 )?;
-                assert!(mtp_ws > 0, "{label} MTP {layout_tag}");
+                assert!(mtp_ws.requests.iter().all(|&bytes| bytes > 0), "{label} MTP {layout_tag}");
                 let mtp_plan = plan_mtp_routed_staging(&cat, &view, tile_order)?
                     .expect("FITQ 2.0 MTP staging plan");
                 assert!(!mtp_plan.spark, "{label}: MTP plan must propagate spark=false");
@@ -2863,7 +2861,7 @@ mod tests {
                     "{label}: SM121 Spark row_addresses=true claiming Option-C must fail closed"
                 );
                 assert!(
-                    RoutedExperts::plan_trunk_fitq2_workspace_bytes(
+                    RoutedExperts::plan_trunk_fitq2_workspace(
                         &spark_pkg,
                         geom,
                         2,
@@ -3114,6 +3112,13 @@ mod tests {
         )?;
         assert!(spark_tp2.values().all(|p| p.spark));
 
+        let mtp_workspace = MtpExpertsBackend::plan_fitq2_workspace(
+            &tp1_pkg, geom, 64, fitq_prefill::Policy::Exact, ExpertTileOrder::InputMajor,
+        )?;
+        let trunk_workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+            &tp2_pkg, geom, 2, 128, fitq_prefill::Policy::Exact, ExpertTileOrder::InputMajor,
+        )?;
+
         // 1. Before registering stage inventory, `Dspark(0) -> cfg.n_layers` MUST fail closed
         //    with zero allocations (`#3792 IMPORTANT 4`).
         let allocs_before = fixture.events()?.matches('D').count();
@@ -3125,9 +3130,8 @@ mod tests {
                 &tp1_pkg,
                 RtxShard::Whole,
                 vec![(V41Exl3Layer::Dspark(0), mtp_plan.clone())],
-                64,
+                mtp_workspace,
                 2 << 30,
-                fitq_prefill::Policy::Exact,
             )
             .is_err(),
             "unregistered Dspark(0) must fail closed against rtx/native stage inventory"
@@ -3141,9 +3145,8 @@ mod tests {
                 &tp2_pkg,
                 RtxShard::Tp2 { rank: 0 },
                 vec![(V41Exl3Layer::Backbone(sub0), spark_tp2[&sub0].clone())],
-                128,
+                trunk_workspace,
                 2 << 30,
-                fitq_prefill::Policy::Exact,
             )
             .is_err(),
             "spark=true plan must fail closed in Exl3Tp2Weights::load_fitq2"
@@ -3158,9 +3161,8 @@ mod tests {
                 &tp2_pkg,
                 RtxShard::Tp2 { rank: 0 },
                 vec![(V41Exl3Layer::Backbone(sub1), trunk_tp2[&sub0].clone())],
-                128,
+                trunk_workspace,
                 2 << 30,
-                fitq_prefill::Policy::Exact,
             )
             .is_err(),
             "mismatched Backbone layer identity must fail closed in Exl3Tp2Weights::load_fitq2"
@@ -3179,9 +3181,8 @@ mod tests {
             &tp2_pkg,
             RtxShard::Tp2 { rank: 0 },
             vec![(V41Exl3Layer::Backbone(sub0), trunk_tp2[&sub0].clone())],
-            128,
+            trunk_workspace,
             2 << 30,
-            fitq_prefill::Policy::Exact,
         )?;
         assert_eq!(trunk_weights.layers(), &[sub0]);
         assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
@@ -3202,9 +3203,8 @@ mod tests {
             &tp1_pkg,
             RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(0), mtp_plan)],
-            64,
+            mtp_workspace,
             2 << 30,
-            fitq_prefill::Policy::Exact,
         )?;
         assert_eq!(mtp_weights.layers(), &[cfg.n_layers]);
         assert_eq!(
@@ -3224,9 +3224,8 @@ mod tests {
                 &tp1_pkg,
                 RtxShard::Whole,
                 vec![(V41Exl3Layer::Dspark(0), trunk_tp2[&sub0].clone())],
-                64,
+                mtp_workspace,
                 2 << 30,
-                fitq_prefill::Policy::Exact,
             )
             .is_err(),
             "Backbone plan passed as Dspark(0) must fail layer-prefix verification"

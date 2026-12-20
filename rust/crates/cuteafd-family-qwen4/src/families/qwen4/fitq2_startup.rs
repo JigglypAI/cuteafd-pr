@@ -22,7 +22,7 @@ use crate::shared::{
             execution::{Exl3Execution, Exl3Prefill},
             fitq2 as shared_exl3_fitq2,
         },
-        rtx::exl3::fitq2::fitq2_rtx_workspace_bytes,
+        rtx::exl3::fitq2::fitq2_rtx_workspace_requests,
     },
     placement::{Fitq2SparkRankInput, SparkAdmission},
     prefix::HostBudget,
@@ -274,14 +274,14 @@ pub struct OpenedFitq2 {
 }
 
 /// Preflighted Option-C RTX routed-expert plan for one coordinator rank (`Whole` or `Tp2`),
-/// verified via [`fitq2_rtx_workspace_bytes`], single rank-wide [`rank_arena_layout`], and
+/// verified via [`fitq2_rtx_workspace_requests`], single rank-wide [`rank_arena_layout`], and
 /// [`Exl3Execution::validate_planned_residencies`] BEFORE any GPU allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fitq2RtxRoutedPreflight {
     pub rank: usize,
     pub package: PathBuf,
     pub arena_bytes: usize,
-    pub workspace_bytes: usize,
+    pub workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
     pub required_budget_bytes: usize,
     pub layer_ids: Vec<usize>,
 }
@@ -324,7 +324,7 @@ pub fn preflight_fitq2_rtx_routed(
     for rank in 0..topology.rtx_ranks {
         let part = topology.rtx_partition(&catalog.geometry, rank)?;
         let package = pkg_root.join(&part.layout_name);
-        let workspace_bytes = fitq2_rtx_workspace_bytes(
+        let requests = fitq2_rtx_workspace_requests(
             geometry,
             &package,
             topology.rtx_ranks,
@@ -332,6 +332,8 @@ pub fn preflight_fitq2_rtx_routed(
             policy,
             bank.tile_order,
         )?;
+        let workspace_bytes = requests[0].checked_add(requests[1])
+            .context("Qwen4 FITQ 2.0 RTX workspace overflow")?;
         let rank_layers = &staging.rtx_routed[rank];
         ensure!(
             rank_layers.len() == topology.onboard_layers,
@@ -384,7 +386,9 @@ pub fn preflight_fitq2_rtx_routed(
             rank,
             package,
             arena_bytes: arena.bytes(),
-            workspace_bytes,
+            workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
+                rows: max_rows, policy, requests,
+            },
             required_budget_bytes,
             layer_ids,
         });
@@ -1749,7 +1753,7 @@ mod tests {
             assert_eq!(pre_1rtx.len(), 1);
             assert_eq!(pre_1rtx[0].layer_ids, (0..40).collect::<Vec<_>>());
             assert!(pre_1rtx[0].package.ends_with("rtx-tp1"));
-            assert!(pre_1rtx[0].arena_bytes > 0 && pre_1rtx[0].workspace_bytes > 0);
+            assert!(pre_1rtx[0].arena_bytes > 0 && pre_1rtx[0].workspace.requests.iter().all(|&bytes| bytes > 0));
             // Undersized RTX routed budget fails closed BEFORE any allocation.
             assert!(preflight_fitq2_rtx_routed(
                 &gate_1rtx.view,
