@@ -1,7 +1,7 @@
-//! Host side of the native open-page decode protocol. The target's GDP slots
+//! Host side of the native open-page target protocol. The target's GDP slots
 //! identify the BF16 staging rows. MTP is a separate row cache and never seals.
 use super::super::bms::TargetDecode;
-use super::{Kept, Rank, PAGE};
+use super::{Kept, PackedSegmentRef, Rank, PAGE};
 use crate::shared::bms_seal::{commit_seals, BmsSeal};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{max_verify_drafts, KV_BMS_SEAL_ROWS};
@@ -12,6 +12,7 @@ const _: () = assert!(PAGE == KV_BMS_SEAL_ROWS);
 struct Member {
     slot: usize,
     first: usize,
+    start: usize,
     rows: usize,
     // With the anchor included the window can only finish its current
     // page, and only if every input row survives acceptance.
@@ -19,6 +20,53 @@ struct Member {
 }
 
 pub(super) struct Batch(Vec<Member>);
+
+/// The packed reader and indexer use the decode workspace's table, while
+/// the writer uses the unit's physical slots. Prove both came from exactly
+/// the same members before uploading any unit data.
+pub(super) struct Packed {
+    batch: Batch,
+    table: Vec<i32>,
+    offsets: Vec<usize>,
+}
+
+impl Packed {
+    pub(super) fn new(batch: Batch, table: Vec<i32>, offsets: Vec<usize>) -> Self {
+        Self {
+            batch,
+            table,
+            offsets,
+        }
+    }
+
+    pub(super) fn consume(self, segments: &[PackedSegmentRef<'_>]) -> Result<Batch> {
+        ensure!(
+            segments.len() == self.batch.0.len(),
+            "BMS packed prefill requires a single unit"
+        );
+        for (i, (seg, member)) in segments.iter().zip(&self.batch.0).enumerate() {
+            let offset = *self.offsets.get(i).context("missing BMS packed offset")?;
+            let end = self.offsets.get(i + 1).copied().unwrap_or(self.table.len());
+            let pages = self
+                .table
+                .get(offset..end)
+                .context("invalid BMS packed offset")?;
+            ensure!(
+                (seg.slot, seg.start, seg.rows, seg.page_table_offset)
+                    == (member.slot, member.start, member.rows, offset)
+                    && seg
+                        .pages
+                        .iter()
+                        .take(end - offset)
+                        .copied()
+                        .map(i64::from)
+                        .eq(pages.iter().copied().map(i64::from)),
+                "BMS packed member differs from uploaded page table"
+            );
+        }
+        Ok(self.batch)
+    }
+}
 
 impl Batch {
     /// Run before any table upload. Keep only the completion descriptors,
@@ -39,7 +87,7 @@ impl Batch {
             );
             ensure!(
                 (1..=1 + max_verify_drafts(start)).contains(&rows),
-                "BMS verify crosses page"
+                "BMS target crosses page"
             );
             let end = start
                 .checked_add(rows)
@@ -53,6 +101,7 @@ impl Batch {
             members.push(Member {
                 slot,
                 first,
+                start,
                 rows,
                 completion: commit_seals(i32::try_from(slot)?, pages, PAGE, start, end)?.pop(),
             });
@@ -101,7 +150,12 @@ impl Batch {
     /// Inside the terminal submission guard, after target writes and before
     /// the next producer, graph completion or prefix publication. One ordered
     /// commit upload per rank covers all accepted members on its stream.
-    pub(super) fn commit(self, ranks: &[Rank<'_>], kept: Option<&[Kept]>) -> Result<()> {
+    pub(super) fn commit(
+        self,
+        ranks: &[Rank<'_>],
+        kept: Option<&[Kept]>,
+        unit: Option<usize>,
+    ) -> Result<()> {
         let seals = self.completions(kept)?;
         if !seals.is_empty() {
             let owners = ranks
@@ -109,7 +163,7 @@ impl Batch {
                 .map(|rank| {
                     Ok((
                         rank.bms_decode.as_ref().context("missing BMS target")?,
-                        &rank.decode_ws,
+                        rank.ws(unit.is_none(), unit.unwrap_or_default()),
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -144,6 +198,50 @@ mod tests {
             row: 0,
             start: FROM_STAGING,
         }
+    }
+
+    #[test]
+    fn bms_packed_tables_match_the_writer_and_seal_only_completed_members() -> Result<()> {
+        let (table, offsets) = super::super::encode_packed_page_tables(
+            &[(&[7, 4], 128), (&[2], 64), (&[7, 5], 127)],
+            5,
+        )?;
+        let prepared =
+            || -> Result<Packed> { Ok(Packed::new(batch()?, table.clone(), offsets.clone())) };
+        let mut segments = [
+            PackedSegmentRef {
+                slot: 3,
+                start: 126,
+                pages: &[7, 4],
+                rows: 2,
+                page_table_offset: offsets[0],
+            },
+            PackedSegmentRef {
+                slot: 0,
+                start: 63,
+                pages: &[2],
+                rows: 1,
+                page_table_offset: offsets[1],
+            },
+            PackedSegmentRef {
+                slot: 1,
+                start: 125,
+                pages: &[7, 5],
+                rows: 2,
+                page_table_offset: offsets[2],
+            },
+        ];
+        assert_eq!(
+            prepared()?.consume(&segments)?.completions(None)?,
+            [seal(3, 4), seal(0, 2)]
+        );
+        assert!(prepared()?.consume(&segments[..2]).is_err());
+        segments[1].page_table_offset = offsets[2];
+        assert!(prepared()?.consume(&segments).is_err());
+        segments[1].page_table_offset = offsets[1];
+        segments[2].pages = &[7, 4];
+        assert!(prepared()?.consume(&segments).is_err());
+        Ok(())
     }
 
     #[test]

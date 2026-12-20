@@ -667,7 +667,8 @@ pub unsafe fn run_dsa_attention(
         DsaKv::Bms(target) => {
             target.check_workspace(ws, stream)?;
             validate_dsa_mode(phase.mode, dsa_batch, rows)?;
-            ensure!(phase.mode == NemoChonkMqaMode::Decode && dsa_batch.table_stride == dsa_batch.table_width,
+            ws.require_dsa_mapping(rows)?;
+            ensure!(phase.mode != NemoChonkMqaMode::Decode || dsa_batch.table_stride == dsa_batch.table_width,
                 "BMS requires dense decode tables");
             target.pages()
         }
@@ -823,7 +824,7 @@ pub unsafe fn run_dsa_attention(
         // Its reader writes stage[3], consumed by the common output projection.
         match dsa_batch.kv {
             DsaKv::Bms(target) => {
-                target.launch(ws, block_idx, rows, dsa_batch.table_width)?;
+                target.launch(ws, block_idx, rows, dsa_batch.table_width, dsa_batch.segments)?;
             }
             DsaKv::Rows(RowAttention { pool: kv_cache, reader: sparse_mqa, .. }) if dsa_batch.segments.is_empty() => {
                 sparse_mqa.launch(

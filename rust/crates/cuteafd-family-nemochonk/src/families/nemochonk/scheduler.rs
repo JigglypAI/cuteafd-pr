@@ -718,6 +718,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             "NemoChonk prefill waves {waves} outside 1..={}",
             self.shape.waves
         );
+        if self.shape.kv.dsa.bms_layout().is_some() {
+            ensure!(tokens.len() <= PAGE_ROWS - p.len % PAGE_ROWS,
+                "NemoChonk BMS prefill cannot cross an open page");
+        }
         let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
         let slot_media = self.slot_media.borrow();
         let logits = self.submit(|execution| {
@@ -1068,6 +1072,10 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             self.shape.waves,
             self.cfg.blocks.len(),
         )?;
+        if self.shape.kv.dsa.bms_layout().is_some() {
+            ensure!(units.len() == 1 && sequences.iter().all(|s| s.tokens.len() <= PAGE_ROWS - s.start % PAGE_ROWS),
+                "NemoChonk BMS packed prefill needs one unit and one open page per member");
+        }
         let total_rows = segments.last().context("empty packed plan")?.end_row();
         let mut tokens = Vec::with_capacity(total_rows);
         for s in sequences.iter() {

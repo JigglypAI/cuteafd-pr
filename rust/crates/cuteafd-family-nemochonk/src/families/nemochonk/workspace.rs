@@ -80,6 +80,9 @@ pub struct Workspace<'a> {
     planes: BTreeMap<&'static str, Buffer>,
     /// Block index whose DSA FP8 indexer last populated `topk_indices` in this step.
     last_indexer_block: Cell<Option<usize>>,
+    // A BMS seal list reuses dsa.slots once the last attention reader has issued.
+    // Only a new physical slot upload can restore its mapping.
+    dsa_mapping_rows: Cell<Option<usize>>,
 }
 
 impl<'a> Workspace<'a> {
@@ -115,6 +118,7 @@ impl<'a> Workspace<'a> {
             _allocation: allocation,
             planes,
             last_indexer_block: Cell::new(None),
+            dsa_mapping_rows: Cell::new(None),
         })
     }
 
@@ -147,6 +151,7 @@ impl<'a> Workspace<'a> {
             _allocation: allocation,
             planes,
             last_indexer_block: Cell::new(None),
+            dsa_mapping_rows: Cell::new(None),
         })
     }
 
@@ -160,6 +165,7 @@ impl<'a> Workspace<'a> {
     /// Clear per-step transient invariants (such as the active DSA indexer owner) at step start.
     pub fn reset_step_state(&self) {
         self.last_indexer_block.set(None);
+        self.dsa_mapping_rows.set(None);
     }
 
     pub fn last_indexer_block(&self) -> Option<usize> {
@@ -211,7 +217,30 @@ impl<'a> Workspace<'a> {
         // SAFETY: `self.plane(plane)` is an owned, aligned sub-view of `self._allocation`;
         // `copy_h2d_reserved` bounds-checks `data.len()` against the plane and stages onto `stream`.
         unsafe { library.copy_h2d_reserved(self.plane(plane)?, data, stream) }
-            .with_context(|| format!("NemoChonk {} upload of {plane}", self.owner))
+            .with_context(|| format!("NemoChonk {} upload of {plane}", self.owner))?;
+        if plane == "dsa.slots" {
+            self.dsa_mapping_rows.set(Some(data.len() / 8));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_dsa_mapping(&self, rows: usize) -> Result<()> {
+        ensure!(self.dsa_mapping_rows.get() == Some(rows), "BMS physical slots require a fresh upload");
+        Ok(())
+    }
+
+    /// # Safety
+    /// The final attention reader has issued and the reserved map remains
+    /// live on its owning stream through the last seal.
+    pub(super) unsafe fn upload_seals(
+        &self,
+        library: &NativeLibrary,
+        data: &[u8],
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        self.dsa_mapping_rows.set(None);
+        // SAFETY: the caller orders this write after the final map reader.
+        unsafe { library.copy_h2d_reserved(self.plane("dsa.slots")?, data, stream) }
     }
 
     pub fn rows(

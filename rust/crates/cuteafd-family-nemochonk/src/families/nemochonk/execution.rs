@@ -84,8 +84,8 @@ struct UnitSegmentLayout {
     table_width: usize,
 }
 
-#[derive(Debug, Clone)]
 struct UnitState {
+    staged: Option<bms::Batch>,
     rows: usize,
     pages: usize,
     /// Empty for singleton prefill units (uses `ws.plane("page_table")`);
@@ -401,6 +401,7 @@ pub struct NemoChonkExecution<'a> {
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     mtp: Option<NemoChonkMtp<'a>>,
     unit_state: Vec<Option<UnitState>>,
+    packed_bms: Option<bms::Packed>,
     verified: Option<PendingAcceptance>,
     graph_active: bool,
     terminal: Terminal,
@@ -644,6 +645,9 @@ impl<'a> NemoChonkExecution<'a> {
                     dsa.clone(), stream.clone(), cfg, programs, rank_idx, num_ranks,
                 )?;
                 target.check_workspace(&decode_ws, stream.raw)?;
+                for unit in &units {
+                    target.check_workspace(unit, stream.raw)?;
+                }
                 Some(target)
             } else {
                 None
@@ -772,7 +776,8 @@ impl<'a> NemoChonkExecution<'a> {
             logits,
             selector_owners,
             mtp: None,
-            unit_state: vec![None; waves],
+            unit_state: (0..waves).map(|_| None).collect(),
+            packed_bms: None,
             verified: None,
             graph_active: false,
             terminal: Terminal::Live,
@@ -855,8 +860,18 @@ impl<'a> NemoChonkExecution<'a> {
         }
     }
 
+    fn require_bms_idle(&self) -> Result<()> {
+        if self.resolved.kv.dsa.bms_layout().is_some() {
+            ensure!(
+                self.packed_bms.is_none() && self.verified.is_none()
+                    && self.unit_state.iter().all(Option::is_none),
+                "NemoChonk BMS target tables are still in use"
+            );
+        }
+        Ok(())
+    }
+
     fn upload_tables(&self, decode: bool, unit_slot: usize, tables: &Tables) -> Result<()> {
-        ensure!(decode || self.resolved.kv.dsa.bms_layout().is_none(), "BMS prefill unavailable");
         let lib = self.library;
         for rank in &self.ranks {
             let ws = rank.ws(decode, unit_slot);
@@ -1008,7 +1023,13 @@ impl<'a> NemoChonkExecution<'a> {
         segments: &'s [DsaSegment],
     ) -> Result<DsaBatch<'s>> {
         let rank = &self.ranks[rank_idx];
-        let (writer, reader) = rank.prefill.row_attention.as_ref().context("BMS prefill unavailable")?;
+        if let Some(target) = &rank.bms_decode {
+            let mut batch = target.batch(block_idx, table_batch, table_width)?;
+            batch.table_stride = table_stride;
+            batch.segments = segments;
+            return Ok(batch);
+        }
+        let (writer, reader) = rank.prefill.row_attention.as_ref().context("missing row prefill programs")?;
         let layer = rank.dsa.layer(block_idx)?;
         Ok(DsaBatch {
             kv: super::layers::DsaKv::rows(layer.kv, writer, reader)?,
@@ -2308,6 +2329,7 @@ impl<'a> NemoChonkExecution<'a> {
         mut on_block: Option<BlockDumpHook<'_>>,
     ) -> Result<Vec<f32>> {
         self.require_live()?;
+        ensure!(self.resolved.kv.dsa.bms_layout().is_none(), "BMS block dumps unavailable");
         let rows = tokens.len();
         ensure!(
             rows > 0 && rows <= self.ranks[0].units[0].rows,
@@ -2683,6 +2705,11 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         let rows = self.unit_info(unit)?.rows;
+        // Every member stays in one page and this is the whole call. All
+        // attention readers must see the open page before a final seal.
+        if let Some(batch) = self.unit_state[unit.slot].as_mut().and_then(|st| st.staged.take()) {
+            batch.commit(&self.ranks, None, Some(unit.slot))?;
+        }
         let head = self.head_rank();
         let ctx = self.step_ctx(head, false, unit.slot, rows);
         self.ranks[head].stream.device.run(|| {
@@ -2738,7 +2765,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
         let commit = |batch: bms::Batch| {
-            batch.commit(&self.ranks, Some(kept))
+            batch.commit(&self.ranks, Some(kept), None)
         };
         let verified_rows = match self.verified.take().context("NemoChonk accept without active step")? {
             PendingAcceptance::Decode(batch) => return commit(batch),
@@ -2823,7 +2850,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
 
     fn complete(&mut self) -> Result<()> {
         ensure!(
-            self.unit_state.iter().all(Option::is_none),
+            self.packed_bms.is_none() && self.unit_state.iter().all(Option::is_none),
             "NemoChonk step completes with an open prefill unit"
         );
         if !self.graph_active {
@@ -2917,7 +2944,15 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
-        ensure!(self.resolved.kv.dsa.bms_layout().is_none(), "BMS prefill unavailable");
+        let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
+            self.require_bms_idle()?;
+            let members = placements.iter().map(|(p, end)| {
+                Ok((p.slot, p.len, p.pages.as_slice(), end.checked_sub(p.len).context("BMS packed frontier")?))
+            }).collect::<Result<Vec<_>>>()?;
+            Some(bms::Batch::prepare(&members, self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
+        } else {
+            None
+        };
         let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
         let specs: Vec<(&[u32], usize)> = placements
             .iter()
@@ -2933,6 +2968,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) }
             })?;
         }
+        self.packed_bms = staged.map(|batch| bms::Packed::new(batch, table, offsets.clone()));
         Ok(offsets)
     }
 
@@ -2950,11 +2986,20 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         );
         let rows = tokens.len();
         ensure!(rows == unit.rows.len(), "NemoChonk unit token count mismatch");
-        let start = p.len + unit.rows.start;
+        let start = p.len.checked_add(unit.rows.start).context("prefill start overflow")?;
+        let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
+            self.require_bms_idle()?;
+            ensure!(unit.index == 0 && unit.rows.start == 0, "BMS prefill requires a single unit");
+            Some(bms::Batch::prepare(&[(p.slot, start, &p.pages, rows)],
+                self.resolved.concurrency, self.ranks[0].dsa.layout().pages())?)
+        } else {
+            None
+        };
         let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
         self.upload_tables(false, unit.slot, &tables)?;
         self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
         self.unit_state[unit.slot] = Some(UnitState {
+            staged,
             rows,
             pages: tables.table_width,
             segments: Vec::new(),
@@ -2975,6 +3020,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         );
         let rows = tokens.len();
         ensure!(rows == unit.rows.len(), "NemoChonk packed unit token count mismatch");
+        let staged = if self.resolved.kv.dsa.bms_layout().is_some() {
+            Some(self.packed_bms.take().context("missing packed BMS table")?.consume(segments)?)
+        } else {
+            None
+        };
         let tables = Tables::prefill_packed(segments)?;
         ensure!(tables.rows() == rows, "NemoChonk packed unit row count mismatch");
         let mut layouts = Vec::with_capacity(segments.len());
@@ -2992,6 +3042,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.upload_tables(false, unit.slot, &tables)?;
         self.embed_wide(false, unit.slot, unit.slot, tokens, &MediaChunk::default())?;
         self.unit_state[unit.slot] = Some(UnitState {
+            staged,
             rows,
             pages: 0,
             segments: layouts,
@@ -3009,6 +3060,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         step: Step,
         media: &MediaChunk,
     ) -> Result<DeviceLogits> {
+        self.require_bms_idle()?;
         ensure!(
             self.verified.is_none(),
             "NemoChonk step started before previous acceptance"
@@ -3082,7 +3134,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             self.verified = Some(PendingAcceptance::Verify { rows: step.rows, staged });
         } else if let Some(batch) = staged {
             if step.mode == VerifyMode::Score {
-                batch.commit(&self.ranks, None)?;
+                batch.commit(&self.ranks, None, None)?;
             } else {
                 self.verified = Some(PendingAcceptance::Decode(batch));
             }

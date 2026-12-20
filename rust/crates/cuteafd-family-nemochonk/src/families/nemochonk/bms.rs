@@ -200,8 +200,9 @@ mod tests {
         use crate::families::nemochonk::options::tests::{flash_config, nano_config};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use super::super::{
-            execution::Tables,
-            layers::{check_dsa_indexer_reuse, validate_dsa_mode, DsaKv},
+            execution::{encode_packed_page_tables, Tables},
+            scheduler::PackedSegmentRef,
+            layers::{check_dsa_indexer_reuse, validate_dsa_mode, DsaKv, DsaSegment},
             state::GdpStateLayout, workspace::Workspace,
         };
         use std::rc::Rc;
@@ -234,6 +235,7 @@ mod tests {
                 context: 192, drafter: false,
             };
             let ws = Workspace::allocate(device, 1, "decode", &step, Phase::Decode, DECODE_ROWS)?;
+            let unit = Workspace::allocate(device, 1, "unit.0", &step, Phase::Prefill, 64)?;
             let peer_ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, DECODE_ROWS)?;
             // Two independent GDP slots, reversed and mapped to distinct KV pages.
             let tables = Tables::decode(&[(1, 127, &[1, 2], 1), (0, 63, &[0], 1)], 3, 3)?;
@@ -242,6 +244,10 @@ mod tests {
             // SAFETY: this fixture device owns the workspace and stream through drain.
             unsafe {
                 ws.reserve_uploads(&library, stream.raw)?;
+                unit.reserve_uploads(&library, stream.raw)?;
+                for (name, data) in tables.encoded() {
+                    ws.upload(&library, name, &data, stream.raw)?;
+                }
                 peer_ws.reserve_uploads(&library, peer_stream.raw)?;
             }
             for format in [I4m, I8I4m] {
@@ -280,7 +286,7 @@ mod tests {
                     // SAFETY: only the writer stores one float into an owned fixture
                     // allocation. All buffers remain live through both drains.
                     unsafe {
-                        assert!(failed.launch(&ws, block, 2, 3).is_err());
+                        assert!(failed.launch(&ws, block, 2, 3, &[]).is_err());
                         stream.drain()?;
                         assert!(damaged.open.as_ref().unwrap().failed.get());
                         // A failed seal on the first stream must also retire
@@ -294,7 +300,7 @@ mod tests {
                         assert!(first.open.as_ref().unwrap().failed.get());
                         assert!(second.open.as_ref().unwrap().failed.get());
                         fixture.accept_program_launches(&library)?;
-                        assert!(failed.launch(&ws, block, 2, 3).is_err());
+                        assert!(failed.launch(&ws, block, 2, 3, &[]).is_err());
                         stream.drain()?;
                     }
                     let calls = fixture.program_launches(&library)?;
@@ -326,10 +332,10 @@ mod tests {
                 // SAFETY: the recording fixture only retains launch arguments.
                 // Bank, workspace and stream remain live through drain.
                 unsafe {
-                    assert!(target.launch(&ws, block, tables.rows(), batch.table_width).is_err());
+                    assert!(target.launch(&ws, block, tables.rows(), batch.table_width, &[]).is_err());
                     let owner = check_dsa_indexer_reuse(None, indexer_source_block, true, indexer_source_block)?;
                     ws.set_last_indexer_block(owner.unwrap());
-                    target.launch(&ws, block, tables.rows(), batch.table_width)?;
+                    target.launch(&ws, block, tables.rows(), batch.table_width, &[])?;
                 }
                 // Two rank-local banks and streams on one CPU fixture device.
                 // SAFETY: both maps are reserved on the issuing streams and
@@ -365,6 +371,7 @@ mod tests {
                     }
                 }
                 assert!(calls.next().is_none());
+                assert!(ws.require_dsa_mapping(2).is_err());
                 let slots = tables.dsa_slots.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>();
                 // SAFETY: the next step reuses the same reservation on this stream.
                 unsafe { ws.upload(&library, "dsa.slots", &slots, stream.raw)? };
@@ -372,6 +379,52 @@ mod tests {
                 let mut restored = [0u8; 16];
                 library.copy_d2h_quiescent(&mut restored, view(ws.plane("dsa.slots")?, 0, 16)?)?;
                 assert_eq!(restored, [191i64, 63].map(i64::to_le_bytes).concat().as_slice());
+                ws.require_dsa_mapping(2)?;
+
+                // The writer sees concatenated physical slots. Each reader
+                // sees its own 1D table and only its contiguous rows.
+                let (table, offsets) = encode_packed_page_tables(&[(&[1, 2], 128), (&[0], 3)], 3)?;
+                let members = [
+                    PackedSegmentRef { slot: 1, start: 126, pages: &[1, 2], rows: 2, page_table_offset: offsets[0] },
+                    PackedSegmentRef { slot: 0, start: 0, pages: &[0], rows: 3, page_table_offset: offsets[1] },
+                ];
+                let packed = Tables::prefill_packed(&members)?;
+                assert_eq!(packed.dsa_slots, [190, 191, 0, 1, 2]);
+                let plane = ws.plane("page_table")?;
+                let segments = [
+                    DsaSegment { first: 0, rows: 2, page_table: view(plane, 0, 8)?, table_width: 2 },
+                    DsaSegment { first: 2, rows: 3, page_table: view(plane, 8, 4)?, table_width: 1 },
+                ];
+                fixture.record_program_launches(&library)?;
+                unit.reset_step_state();
+                target.check_workspace(&unit, stream.raw)?;
+                // SAFETY: retained reserved workspaces on one fixture stream.
+                // The native recorder captures operands without reading weights.
+                unsafe {
+                    let bytes = table.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>();
+                    ws.upload(&library, "page_table", &bytes, stream.raw)?;
+                    for (name, data) in packed.encoded() {
+                        if !data.is_empty() {
+                            unit.upload(&library, name, &data, stream.raw)?;
+                        }
+                    }
+                    unit.set_last_indexer_block(indexer_source_block);
+                    target.launch(&unit, block, 5, 0, &segments)?;
+                    TargetDecode::commit(&[(target, &unit)], &seals[..1])?;
+                }
+                stream.drain()?;
+                let calls = fixture.program_launches(&library)?;
+                assert_eq!(calls.len(), 3 + pages.owned_kv_blocks().count());
+                assert_eq!(calls[0].ptrs[4], unit.plane("dsa.slots")?.ptr as usize);
+                assert_eq!(calls[0].scalars[2], 5);
+                assert_eq!(calls[1].scalars[..4], [2, 3, 1, 2]);
+                assert_eq!(calls[2].scalars[..4], [3, 3, 1, 1]);
+                assert_eq!(calls[1].ptrs[2], plane.ptr as usize);
+                assert_eq!(calls[2].ptrs[2], plane.ptr as usize + 8);
+                assert_eq!(calls[2].ptrs[4], unit.plane("topk_indices")?.ptr as usize + 2 * INDEX_TOPK * 4);
+                assert_eq!(calls[2].ptrs[6], calls[1].ptrs[6] + 2 * cfg.head_dim * cfg.n_heads * 2);
+                assert_eq!(entries[calls[3].index as usize]["name"], writers.seals.staging.spec().name);
+                assert!(unit.require_dsa_mapping(5).is_err());
                 target.retire();
                 assert!(decode.batch(block, 2, 3).is_err());
                 assert!(TargetDecode::bind(bank.clone(), stream.clone(), &cfg, &programs, 1, 2).is_err());

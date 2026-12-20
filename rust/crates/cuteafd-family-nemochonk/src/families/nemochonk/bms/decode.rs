@@ -1,7 +1,7 @@
-//! Eager target decode/verify only. Open pages remain tentative until the
-//! existing acceptance path commits the kept rows.
+//! Eager target attention. Each member writes at most one open page.
+//! Commit after prefill attention or after decode/verify acceptance.
 use super::super::{
-    layers::{carve_dsa_stage, DsaBatch, DsaKv},
+    layers::{carve_dsa_stage, validate_dsa_segments, DsaBatch, DsaKv, DsaSegment},
     state::DsaBank,
     workspace::Workspace,
 };
@@ -16,7 +16,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     nemochonk::{
         NemoChonkMqaMode, NemoChonkSparseMqa, SparseMqaBatch, DECODE_ROWS, INDEX_TOPK,
-        MQA_HEAD_DIM, MQA_KV_HEADS,
+        MQA_HEAD_DIM, MQA_KV_HEADS, PREFILL_ROWS,
     },
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer as Buffer,
@@ -34,6 +34,7 @@ pub struct TargetDecode<'a> {
     cfg: NemoChonkConfig,
     writer: WriterPackage<'a>,
     reader: NemoChonkSparseMqa<'a>,
+    prefill: NemoChonkSparseMqa<'a>,
     layers: Vec<Vec<SealPlane>>,
 }
 
@@ -57,6 +58,8 @@ impl<'a> TargetDecode<'a> {
             "BMS target geometry mismatch"
         );
         let writer = WriterPackage::bind(device, programs, pages)?;
+        let prefill =
+            bind_target_reader(device, programs, pages, NemoChonkMqaMode::Prefill, false)?;
         let reader = bind_target_reader(device, programs, pages, NemoChonkMqaMode::Decode, false)?;
         ensure!(
             open.layout.channels == writer.seals.owner.channels()
@@ -102,6 +105,7 @@ impl<'a> TargetDecode<'a> {
             cfg: cfg.clone(),
             writer,
             reader,
+            prefill,
         })
     }
 
@@ -124,7 +128,6 @@ impl<'a> TargetDecode<'a> {
             let table = ws.plane("dsa.slots")?;
             ensure!(
                 !open.failed.get()
-                    && ws.phase == Phase::Decode
                     && table.device_id == target.stream.device.id
                     && table.flags == 0,
                 "invalid BMS commit owner"
@@ -144,7 +147,7 @@ impl<'a> TargetDecode<'a> {
                 // SAFETY: prepared on this exact ordered plane. The rank owns
                 // all bound staging and pool allocations through terminal drain.
                 unsafe {
-                    ws.upload(stream.device.library, "dsa.slots", &bytes, stream.raw)?;
+                    ws.upload_seals(stream.device.library, &bytes, stream.raw)?;
                     plan.launch(&target.writer.seals, &target.layers, stride, stream.raw)
                 }
             })?;
@@ -190,18 +193,22 @@ impl<'a> TargetDecode<'a> {
         })
     }
 
+    fn reader(&self, phase: Phase) -> &NemoChonkSparseMqa<'a> {
+        match phase {
+            Phase::Decode => &self.reader,
+            Phase::Prefill => &self.prefill,
+        }
+    }
+
     pub fn check_workspace(&self, ws: &Workspace<'_>, stream: *mut std::ffi::c_void) -> Result<()> {
-        ensure!(
-            self.stream.raw == stream && ws.phase == Phase::Decode,
-            "BMS requires rank decode stream"
-        );
+        ensure!(self.stream.raw == stream, "BMS requires rank stream");
         let table = ws.plane("dsa.slots")?;
         ensure!(
             table.device_id == self.stream.device.id
-                && table.bytes >= DECODE_ROWS * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES,
+                && table.bytes >= ws.rows * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES,
             "BMS commit table is not admitted on the rank"
         );
-        ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)
+        ws.require_scratch("sparse_mqa", self.reader(ws.phase).layout.scratch_bytes)
     }
 
     /// Run after this step's Q/K/V projections and FP8 index selection.
@@ -209,8 +216,8 @@ impl<'a> TargetDecode<'a> {
     /// # Safety
     /// Retain bank, programs, stream and workspace through drain, including errors.
     /// The workspace must contain this step's projections, indices and uploaded
-    /// decode tables on this stream. Physical pages and GDP slot IDs must have
-    /// passed the decode batch checks for this bank. Retire the step on error.
+    /// target tables on this stream. Physical pages, segment tables and GDP
+    /// slots must match a validated one-page-per-member batch. Retire on error.
     /// Only synchronous dispatch failures are detected here. If drain reports
     /// an asynchronous error, retire the step and discard the failed bank too.
     pub unsafe fn launch(
@@ -219,16 +226,21 @@ impl<'a> TargetDecode<'a> {
         block: usize,
         rows: usize,
         table_width: usize,
+        segments: &[DsaSegment],
     ) -> Result<Buffer> {
         let open = self.bank.open.as_ref().context("missing BMS staging")?;
         ensure!(!open.failed.get(), "BMS bank failed during prior dispatch");
+        let decode = ws.phase == Phase::Decode;
+        let capacity = if decode { DECODE_ROWS } else { PREFILL_ROWS };
         ensure!(
-            ws.phase == Phase::Decode
-                && (1..=DECODE_ROWS).contains(&rows)
-                && rows <= ws.rows
-                && (1..=i32::MAX as usize).contains(&table_width),
-            "invalid BMS decode shape"
+            (1..=capacity).contains(&rows) && rows <= ws.rows,
+            "invalid BMS target rows"
         );
+        ws.require_dsa_mapping(rows)?;
+        if !segments.is_empty() {
+            ensure!(!decode, "packed BMS requires prefill");
+            validate_dsa_segments(segments, rows)?;
+        }
         let Some(BlockMixer::Dsa {
             indexer_source_block,
             ..
@@ -242,8 +254,21 @@ impl<'a> TargetDecode<'a> {
         );
         let (pool, staging) = self.bank.bms_layer(block)?;
         let pages = self.bank.layout().pages();
-        ensure!(table_width <= pages, "BMS table width exceeds the KV pool");
-        ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)?;
+        if segments.is_empty() {
+            ensure!(
+                (1..=pages).contains(&table_width),
+                "invalid BMS table width"
+            );
+        } else {
+            ensure!(
+                segments
+                    .iter()
+                    .all(|s| s.table_width <= pages
+                        && s.page_table.device_id == self.stream.device.id),
+                "invalid packed BMS table"
+            );
+        }
+        ws.require_scratch("sparse_mqa", self.reader(ws.phase).layout.scratch_bytes)?;
         let stage = carve_dsa_stage(ws, &self.cfg, self.cfg.dsa.n_heads, rows)?;
         let physical = ws.rows("dsa.slots", 0, rows, 1, 8)?;
         let slots = ws.rows("gdp.slots", 0, rows, 1, 4)?;
@@ -252,24 +277,27 @@ impl<'a> TargetDecode<'a> {
             [pool, staging, physical, slots, stage[1], stage[2]]
                 .iter()
                 .all(|b| b.device_id == device.id && b.flags == 0 && !b.ptr.is_null()),
-            "invalid BMS decode device buffer"
+            "invalid BMS target device buffer"
         );
-        let batch = SparseMqaBatch {
-            rows,
-            num_cache_pages: pages,
-            table_batch: rows,
-            table_width,
-            topk_width: INDEX_TOPK,
-            sm_scale: NemoChonkSparseMqa::default_sm_scale(),
-            query: stage[0],
-            kv_cache: pool,
-            block_table: view(ws.plane("page_table")?, 0, rows * table_width * 4)?,
-            request_ids: ws.rows("request_ids", 0, rows, 1, 4)?,
-            topk_indices: Some(ws.rows("topk_indices", 0, rows, INDEX_TOPK, 4)?),
-            cache_seqlens: ws.rows("seqlens", 0, rows, 1, 4)?,
-            output: stage[3],
-            lse_out: None,
-            scratch: ws.plane("scratch")?,
+        let row_bytes = self.cfg.n_heads * self.cfg.head_dim * 2;
+        let batch = |first: usize, count: usize, width, table| -> Result<SparseMqaBatch> {
+            Ok(SparseMqaBatch {
+                rows: count,
+                num_cache_pages: pages,
+                table_batch: if decode { count } else { 1 },
+                table_width: width,
+                topk_width: INDEX_TOPK,
+                sm_scale: NemoChonkSparseMqa::default_sm_scale(),
+                query: view(stage[0], first * row_bytes, count * row_bytes)?,
+                kv_cache: pool,
+                block_table: table,
+                request_ids: ws.rows("request_ids", first, count, 1, 4)?,
+                topk_indices: Some(ws.rows("topk_indices", first, count, INDEX_TOPK, 4)?),
+                cache_seqlens: ws.rows("seqlens", first, count, 1, 4)?,
+                output: view(stage[3], first * row_bytes, count * row_bytes)?,
+                lse_out: None,
+                scratch: ws.plane("scratch")?,
+            })
         };
         let args = [
             Scalar::I64(staging_slot_stride(open.layout)?),
@@ -295,11 +323,23 @@ impl<'a> TargetDecode<'a> {
                     &args,
                     self.stream.raw,
                 )?;
-                self.reader.launch(batch, self.stream.raw)?;
+                let reader = self.reader(ws.phase);
+                if segments.is_empty() {
+                    let tables = if decode { rows } else { 1 };
+                    let table = view(ws.plane("page_table")?, 0, tables * table_width * 4)?;
+                    reader.launch(batch(0, rows, table_width, table)?, self.stream.raw)?;
+                } else {
+                    for seg in segments {
+                        reader.launch(
+                            batch(seg.first, seg.rows, seg.table_width, seg.page_table)?,
+                            self.stream.raw,
+                        )?;
+                    }
+                }
             }
             Ok(())
         })?;
         open.failed.set(false);
-        Ok(batch.output)
+        Ok(stage[3])
     }
 }
