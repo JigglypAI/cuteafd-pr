@@ -389,6 +389,7 @@ Build-time pilots require a native rebuild. Configure these options with CMake.
 | CMake option | Family | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `CUTEAFD_ENABLE_V41_PREFILL_REG_Q` | V4.1 | `-DCUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON` (default `OFF`) | Keeps queries and FP32 accumulators in registers and stages packed FP4 tiles for unsplit 64-head FP4-source prefill above the V4.1 draft-vocabulary row ceiling (`V41_VOCAB_ROWS`, 256). Preserves 64-key softmax order. | 96 KiB of dynamic shared memory per CTA and 246 registers per thread on SM120 with CUDA 13.2. Full-model routes and SM121 remain unqualified. |
+| `CUTEAFD_ENABLE_V41_PREFILL_TMA` | V4.1 | `-DCUTEAFD_ENABLE_V41_PREFILL_TMA=ON` (default `OFF`, requires `CUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON`) | Uses two bulk TMA transfers per valid aligned FP4 key for value and scale staging. Mixed window tiles and unaligned inputs retain direct loads. | Adds an 8-byte shared barrier per CTA. Experimental, pending GPU correctness and timing checks. |
 
 Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
 qualification with the `qwen4` live AOT exports. The selected weights and KV layout

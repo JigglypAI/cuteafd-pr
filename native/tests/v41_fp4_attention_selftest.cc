@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 static void Check(cudaError_t status) {
@@ -34,7 +35,7 @@ static uint16_t BFloat16(float value) {
 
 // Nonuniform KV/query/sink catches arithmetic differences hidden by equal weights.
 static void WidthInvariantChecks(cudaStream_t stream, int heads) {
-  constexpr int rows=256, dim=512;
+  constexpr int rows=257, dim=512;
   Buffer query(size_t(rows)*heads*dim*2), output(query.bytes), serial(query.bytes), sink(heads*4);
   Buffer window(128*512), ws(128*16), proposal(rows*512), ps(rows*16);
   Buffer source(768*256), ss(768*32), priv(3*256), pss(3*32);
@@ -66,6 +67,13 @@ static void WidthInvariantChecks(cudaStream_t stream, int heads) {
     metadata.insert(metadata.end(),fields,fields+10);
     for(int k=0;k<512;++k)selected[r*512+k]=(k%19==0)?-1:(k*37+r*11)%514;
   }
+  // Cross the register-Q threshold with empty stages before and between
+  // live tiles. The final tile has only one private key and seven idle warps.
+  auto tail=selected.end()-512;
+  std::fill(tail,selected.end(),-1);
+  tail[64]=256;
+  tail[127]=0;
+  tail[511]=513;
   meta.Copy(metadata);ids.Copy(selected);bounds.Copy(std::vector<uint64_t>(rows,0));
   cuteafd_v41_sparse_kv_t v{};
   v.values[0]=window.data;v.values[1]=proposal.data;v.values[2]=source.data;v.values[3]=priv.data;
@@ -89,13 +97,13 @@ static void WidthInvariantChecks(cudaStream_t stream, int heads) {
     Check(cudaStreamSynchronize(stream));
     std::vector<uint16_t> expected(serial.bytes/2),actual(output.bytes/2);
     Check(cudaMemcpy(expected.data(),serial.data,serial.bytes,cudaMemcpyDeviceToHost));
-    for(int width : {64,128,256}) {
+    for(int width : {64,128,256,rows}) {
       Check(static_cast<cudaError_t>(bounded(qp,sp,mp,format?ip:nullptr,
           op,width,0,&v,stream,bp,nullptr,0,1)));
       Check(cudaStreamSynchronize(stream));
       Check(cudaMemcpy(actual.data(),output.data,size_t(width)*heads*dim*2,cudaMemcpyDeviceToHost));
       if(!std::equal(expected.begin(),expected.begin()+size_t(width)*heads*dim,actual.begin()))
-        throw std::runtime_error("nonuniform head-group 1/2/4 output is not byte invariant");
+        throw std::runtime_error("nonuniform attention differs from serial rows at width "+std::to_string(width));
     }
     const int parts=format?10:2;
     Buffer scratch(size_t(64)*parts*heads*514*4),descriptors(64*sizeof(v));

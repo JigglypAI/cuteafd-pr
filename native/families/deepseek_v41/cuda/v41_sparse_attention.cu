@@ -7,6 +7,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <mma.h>
+#ifdef CUTEAFD_V41_PREFILL_TMA
+#include <cuda/ptx>
+#endif
 #include <stdint.h>
 #include <math_constants.h>
 namespace {
@@ -206,7 +209,35 @@ struct PrefillWarp {
 
 // 96 KiB per CTA: decoded KV, warp-local P, up to 128+512 references,
 // and the next compressed tile (16 value vectors + 2 scale vectors/key).
-constexpr int kPrefillBytes=kKvBytes+64*64*2+640*8+64*(256+32);
+constexpr int kPackedEnd=kKvBytes+64*64*2+640*8+64*(256+32);
+#ifdef CUTEAFD_V41_PREFILL_TMA
+constexpr int kPrefillBytes=kPackedEnd+sizeof(uint64_t);
+
+// One warp leader per eight keys. Every leader arrives once, including
+// those covering only holes. Transaction counts include only issued bytes.
+__device__ __forceinline__ void stage_fp4(const cuteafd_v41_sparse_kv_t& v,
+    const uint64_t* refs,uint8_t* packed,uint64_t* ready) {
+  namespace ptx=::cuda::ptx;
+  if(threadIdx.x%32!=0)return;
+  uint32_t bytes=0;
+#pragma unroll 1
+  for(int key=threadIdx.x/32;key<64;key+=8) {
+    const auto ref=refs[key];
+    if(ref==UINT64_MAX)continue;
+    const int tag=ref>>62;
+    const uint64_t physical=ref&((1ull<<62)-1);
+    auto* dst=packed+key*288;
+    ptx::cp_async_bulk(ptx::space_shared,ptx::space_global,dst,
+        v.values[tag]+physical*256,256u,ready);
+    ptx::cp_async_bulk(ptx::space_shared,ptx::space_global,dst+256,
+        v.scales[tag]+physical*32,32u,ready);
+    bytes+=288;
+  }
+  if(bytes)ptx::mbarrier_arrive_expect_tx(ptx::sem_release,ptx::scope_cta,ptx::space_shared,ready,bytes);
+  else ptx::mbarrier_arrive(ready);
+}
+#else
+constexpr int kPrefillBytes=kPackedEnd;
 
 __device__ __forceinline__ void stage_fp4(const cuteafd_v41_sparse_kv_t& v,
     const uint64_t* refs,uint8_t* packed) {
@@ -225,6 +256,8 @@ __device__ __forceinline__ void stage_fp4(const cuteafd_v41_sparse_kv_t& v,
   }
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
+
+#endif
 
 __device__ __forceinline__ void unpack_fp4(const uint64_t* refs,const uint8_t* packed,
     __nv_bfloat16* kv) {
@@ -311,6 +344,10 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
   auto* prefill_p=kv+64*kKvStride;
   uint8_t* packed_tile=nullptr;
   bool pipeline=false;
+#ifdef CUTEAFD_V41_PREFILL_TMA
+  auto* ready=reinterpret_cast<uint64_t*>(memory+kPackedEnd);
+  uint32_t phase=0;
+#endif
   if constexpr(RegQ) {
     refs=reinterpret_cast<uint64_t*>(prefill_p+64*64);
     packed_tile=reinterpret_cast<uint8_t*>(refs+640);
@@ -318,6 +355,12 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
         uintptr_t(v.scales[2])|uintptr_t(v.scales[3]))&15)==0;
     for(int key=global_tid;key<640;key+=256)refs[key]=key<count?
         locate(v,m,selected+uint64_t(row)*512,key,width,window_begin):UINT64_MAX;
+#ifdef CUTEAFD_V41_PREFILL_TMA
+    if(pipeline && global_tid==0) {
+      ::cuda::ptx::mbarrier_init(ready,8u);
+      ::cuda::ptx::fence_proxy_async(::cuda::ptx::space_shared);
+    }
+#endif
     prefill.init(query+uint64_t(row)*64*512);
     __syncthreads();
   }
@@ -325,9 +368,24 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     bool active=true,staged=false;
     if constexpr(RegQ) {
       staged=pipeline && start>=width;
+#ifdef CUTEAFD_V41_PREFILL_TMA
+      // Publish completion to the CTA through the vote below. Even an
+      // entirely masked staged tile advances the barrier phase.
+      if(staged && global_tid==0) {
+        while(!::cuda::ptx::mbarrier_try_wait_parity(ready,phase)) {}
+        phase^=1;
+      }
+#else
       if(staged)asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
       active=__syncthreads_or(global_tid<64 && refs[global_tid]!=UINT64_MAX);
-      if(active && staged)unpack_fp4(refs,packed_tile,kv);
+      if(active && staged) {
+        unpack_fp4(refs,packed_tile,kv);
+#ifdef CUTEAFD_V41_PREFILL_TMA
+        // Order generic reads before the next async overwrite after CTA sync.
+        ::cuda::ptx::fence_proxy_async(::cuda::ptx::space_shared);
+#endif
+      }
     } else {
       if(global_tid<64)refs[global_tid]=start+global_tid<count?locate(v,m,
         v.compressed?selected+uint64_t(row)*512:nullptr,start+global_tid,width,window_begin):UINT64_MAX;
@@ -382,8 +440,13 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     if constexpr(RegQ) {
       // Issue the next compressed tile only after every warp has consumed
       // the previous packed buffer. Mixed SWA/FP4 tiles use the normal load.
-      if(pipeline && start+64>=width && start+64<count)
+      if(pipeline && start+64>=width && start+64<count) {
+#ifdef CUTEAFD_V41_PREFILL_TMA
+        stage_fp4(v,refs+64,packed_tile,ready);
+#else
         stage_fp4(v,refs+64,packed_tile);
+#endif
+      }
       if(active)prefill.tile(kv,refs,prefill_p);
       refs+=64;
       __syncthreads();
