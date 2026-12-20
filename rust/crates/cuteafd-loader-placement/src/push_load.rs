@@ -278,8 +278,21 @@ impl PushClient {
         let mut opened = Vec::with_capacity(parts.len());
         for setup::Part { ranks, specs, plan } in parts {
             let coordinator = self.open(specs, plan.files)?;
-            if !plan.patterns.is_empty() { coordinator.patterns(plan.patterns)?; }
-            if !plan.entries.is_empty() { coordinator.entries(plan.entries)?; }
+            // nest-push batches internally. Report the part's item count, never
+            // infer a failed frame size or replace the socket error (including errno).
+            let upload_failure = |operation: &str, items: usize, error: &io::Error| {
+                tracing::warn!(operation, group = coordinator.group, ranks = ?ranks, items,
+                    message_limit_bytes = proto::MAX_MSG, errno = error.raw_os_error(), %error,
+                    "SparkNest push plan upload failed");
+            };
+            let patterns = plan.patterns.len();
+            if patterns > 0 {
+                coordinator.patterns(plan.patterns).inspect_err(|e| upload_failure("Patterns", patterns, e))?;
+            }
+            let entries = plan.entries.len();
+            if entries > 0 {
+                coordinator.entries(plan.entries).inspect_err(|e| upload_failure("Entries", entries, e))?;
+            }
             opened.push(Part { coordinator, ranks });
         }
         if opened.len() > 1 {
@@ -292,7 +305,12 @@ impl PushClient {
     /// One hub group. EMSGSIZE names the request size it refused.
     fn open(&self, specs: Vec<RankSpec>, files: Vec<String>) -> io::Result<Coordinator> {
         let (bytes, count) = (setup::create_bytes(&specs, &files), files.len());
+        let ranks = specs.len();
         Coordinator::create(&self.socket, specs, files, Some(self.timeout)).map_err(|error| {
+            // This call includes connecting, receiving Created and any Files batches.
+            tracing::warn!(operation = "Create", ranks, files = count, unsplit_create_bytes = bytes,
+                batched_files = bytes > proto::MAX_MSG, message_limit_bytes = proto::MAX_MSG,
+                errno = error.raw_os_error(), %error, "SparkNest push group setup failed");
             if error.raw_os_error() != Some(rustix::io::Errno::MSGSIZE.raw_os_error()) { return error; }
             io::Error::new(error.kind(), format!("SparkNest push socket refused the {bytes}-byte Create \
                 request ({count} files; push message limit {} bytes) with EMSGSIZE: {error}", proto::MAX_MSG))
