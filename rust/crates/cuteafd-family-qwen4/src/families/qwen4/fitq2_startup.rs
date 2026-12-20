@@ -16,22 +16,40 @@
 //!   `#1061` and coordinator KV-pool admission).
 
 use super::{engine, EngineArgs};
-use anyhow::{ensure, Result};
-use cuteafd_core::SparkReplyFormat;
-use cuteafd_loader_placement::{
-    placement::{attention, AttentionPlacement, Onboard},
-    plan::checkpoint::{CheckpointView, CoreView},
+use crate::shared::{
+    experts::{
+        exl3::{
+            execution::{Exl3Execution, Exl3Prefill},
+            fitq2 as shared_exl3_fitq2,
+        },
+        rtx::exl3::fitq2::fitq2_rtx_workspace_bytes,
+    },
+    placement::{Fitq2SparkRankInput, SparkAdmission},
 };
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{Exl3RowPolicy, ExpertGeometry, SparkReplyFormat};
+use cuteafd_loader_io::formats::{exl3_contract::mtp, fitq2::Kind};
+use cuteafd_loader_placement::{
+    formats::fitq2::RoutedLayerStaging,
+    placement::{attention, AttentionPlacement, Onboard, SparkWorkingSet},
+    plan::checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView},
+    V41Exl3Layer,
+};
+use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
 use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog,
-            Qwen4Fitq2MemoryTable, Qwen4Fitq2Topology,
+            package_root_beside, verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog,
+            Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         Qwen4Config,
     },
     placement::families::qwen4::moe_plan::MountMode,
+};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
 };
 
 /// Pure-CPU preflight validation and arena/weight-and-workspace lower-bound estimate inputs
@@ -211,6 +229,421 @@ pub fn validate_qwen4_fitq2_preflight_estimate(
         bank,
         memory,
     })
+}
+
+/// Validated native FITQ 2.0 checkpoint state held on [`super::Opened`], with ZERO
+/// legacy `Exl3Catalog` dependency and verified Option-C / `fitq_srow_bytes == 4` bank.
+#[derive(Debug, Clone)]
+pub struct OpenedFitq2 {
+    pub view: CheckpointView,
+    pub catalog: Qwen4Fitq2Catalog,
+    pub topology: Qwen4Fitq2Topology,
+    pub bank: ProgramBankVerification,
+    pub staging: Qwen4Fitq2StagingPlan,
+    pub spark_reply: SparkReplyFormat,
+}
+
+/// Preflighted Option-C RTX routed-expert plan for one coordinator rank (`Whole` or `Tp2`),
+/// verified via [`fitq2_rtx_workspace_bytes`], single rank-wide [`rank_arena_layout`], and
+/// [`Exl3Execution::validate_planned_residencies`] BEFORE any GPU allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fitq2RtxRoutedPreflight {
+    pub rank: usize,
+    pub package: PathBuf,
+    pub arena_bytes: usize,
+    pub workspace_bytes: usize,
+    pub required_budget_bytes: usize,
+    pub layer_ids: Vec<usize>,
+}
+
+/// Preflight RTX routed-expert packages, single rank-wide arena layouts, and Option-C
+/// residencies for `1x` (`rtx-tp1`, `Whole`) or `2x` (`rtx-tp2`, `Tp2`) coordinator ranks
+/// strictly BEFORE any GPU allocation or upload.
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_fitq2_rtx_routed(
+    view: &CheckpointView,
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    bank: &ProgramBankVerification,
+    staging: &Qwen4Fitq2StagingPlan,
+    manifest_path: &Path,
+    device_ids: &[i32],
+    rtx_routed_budgets: &[usize],
+) -> Result<Vec<Fitq2RtxRoutedPreflight>> {
+    staging.verify_binding(view, catalog, topology, bank)?;
+    ensure!(
+        device_ids.len() == topology.rtx_ranks && rtx_routed_budgets.len() == topology.rtx_ranks,
+        "Qwen4 FITQ 2.0 RTX routed preflight device/budget counts ({}/{}) differ from rtx_ranks ({})",
+        device_ids.len(),
+        rtx_routed_budgets.len(),
+        topology.rtx_ranks
+    );
+    if topology.onboard_layers == 0 {
+        return Ok(Vec::new());
+    }
+
+    let geometry = ExpertGeometry::QWEN4_MOE;
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    let max_rows = topology.bound_rows();
+    let policy = bank.resolved_prefill.rtx_routed;
+    let exl3_prefill = Exl3Prefill::from(policy);
+    let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
+    let capacities = row_policy.capacities(max_rows)?;
+
+    let mut out = Vec::with_capacity(topology.rtx_ranks);
+    for rank in 0..topology.rtx_ranks {
+        let part = topology.rtx_partition(&catalog.geometry, rank)?;
+        let package = pkg_root.join(&part.layout_name);
+        let workspace_bytes = fitq2_rtx_workspace_bytes(
+            geometry,
+            &package,
+            topology.rtx_ranks,
+            max_rows,
+            policy,
+            bank.tile_order,
+        )?;
+        let rank_layers = &staging.rtx_routed[rank];
+        ensure!(
+            rank_layers.len() == topology.onboard_layers,
+            "Qwen4 FITQ 2.0 RTX rank {rank} routed layer count ({}) != onboard_layers ({})",
+            rank_layers.len(),
+            topology.onboard_layers
+        );
+        let mut residencies = Vec::with_capacity(rank_layers.len());
+        let mut plan_refs = Vec::with_capacity(rank_layers.len());
+        let mut layer_ids = Vec::with_capacity(rank_layers.len());
+        for (layer, layer_plan) in rank_layers {
+            ensure!(
+                !layer_plan.spark,
+                "Qwen4 FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires spark=false staging plan",
+                layer_plan.layer_prefix
+            );
+            shared_exl3_fitq2::verify_fitq2_layer_identity(
+                V41Exl3Layer::Backbone(*layer),
+                layer_plan,
+                Some(view),
+            )?;
+            residencies.push(shared_exl3_fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(*layer),
+                layer_plan,
+            )?);
+            plan_refs.push(layer_plan);
+            layer_ids.push(*layer);
+        }
+        let arena = shared_exl3_fitq2::rank_arena_layout(device_ids[rank], "fitq2", &plan_refs)?;
+        let residency_refs: Vec<&_> = residencies.iter().collect();
+        for &cap in &capacities {
+            Exl3Execution::validate_planned_residencies(
+                &exl3_prefill.directory(&package, cap),
+                &residency_refs,
+                geometry,
+            )?;
+        }
+        let required_budget_bytes = arena
+            .bytes()
+            .checked_add(workspace_bytes)
+            .context("Qwen4 FITQ 2.0 RTX routed budget overflow")?;
+        ensure!(
+            required_budget_bytes <= rtx_routed_budgets[rank],
+            "Qwen4 FITQ 2.0 RTX rank {rank} routed arena ({}) + workspace ({workspace_bytes}) = \
+             {required_budget_bytes} bytes exceeds admitted budget {} bytes",
+            arena.bytes(),
+            rtx_routed_budgets[rank]
+        );
+        out.push(Fitq2RtxRoutedPreflight {
+            rank,
+            package,
+            arena_bytes: arena.bytes(),
+            workspace_bytes,
+            required_budget_bytes,
+            layer_ids,
+        });
+    }
+    Ok(out)
+}
+
+/// Catalog-free native FITQ 2.0 Spark admission plan built directly from ONE unified
+/// [`SparkAdmission::plan_fitq2`] call across `1/2/4` pure-TP Sparks (`ep_world == 1`) AND
+/// `8` EP2 x TP4 Sparks (`world == 8, ep_world == 2, tp_world == 4`, contiguous `0..128` /
+/// `128..256` global experts per rank).
+pub struct Fitq2SparkAdmissionPlan {
+    pub ep_world: usize,
+    pub tp_world: usize,
+    pub layers: Vec<usize>,
+    pub admission: SparkAdmission,
+}
+
+impl Fitq2SparkAdmissionPlan {
+    /// Total Spark rank count (`ep_world * tp_world`).
+    pub fn total_ranks(&self) -> usize {
+        self.ep_world * self.tp_world
+    }
+
+    /// Header-derived per-rank Spark bytes across all `0..total_ranks()` Spark ranks
+    /// (resident expert arena, driver page tables, transport I/O, and SM121 execution owners).
+    pub fn planned_rank_bytes(&self) -> Vec<u64> {
+        self.admission.planned_rank_bytes()
+    }
+
+    /// Bind probed worker session IDs (`0..total_ranks()`) to the unified
+    /// [`SparkAdmission`] so restarted/swapped Spark workers fail closed.
+    pub fn with_expected_worker_sessions(mut self, sessions: &[u64]) -> Result<Self> {
+        ensure!(
+            sessions.len() == self.total_ranks(),
+            "Qwen4 FITQ 2.0 probed Spark session count ({}) differs from admitted Spark ranks ({})",
+            sessions.len(),
+            self.total_ranks()
+        );
+        self.admission = self.admission.with_expected_worker_sessions(sessions.to_vec())?;
+        Ok(self)
+    }
+
+    /// Start and reconcile the unified [`SparkAdmission`] against `peers` (`0..total_ranks()`).
+    pub fn start_and_wait(self, peers: &[SocketAddr]) -> Result<()> {
+        ensure!(
+            peers.len() == self.total_ranks(),
+            "Qwen4 FITQ 2.0 Spark peer count ({}) differs from admitted Spark ranks ({})",
+            peers.len(),
+            self.total_ranks()
+        );
+        let pending = self.admission.start(peers)?;
+        let completed = pending.wait_with_engram_admission()?;
+        super::engram::ensure_inactive_spark_engram_admission(peers, completed)?;
+        Ok(())
+    }
+}
+
+/// Build catalog-free native FITQ 2.0 Spark admission via ONE unified
+/// [`SparkAdmission::plan_fitq2`] call across `1/2/4` pure-TP Sparks AND `8` EP2 x TP4
+/// Sparks (`world = 8, routed_tp = 4, ep_groups = 2`, contiguous `0..128` / `128..256`
+/// global experts at width 128), enforcing `spark == true`, non-positional layer identity,
+/// disjoint global expert coverage, `other_bytes == 0`, strict SM121 non-segment Option-C
+/// `fitq2_routed_layout`, `fitq_srow_bytes == 4`, and exact SM121 `execution_owners`.
+pub fn plan_fitq2_spark_admissions(
+    view: &CheckpointView,
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    bank: &ProgramBankVerification,
+    staging: &Qwen4Fitq2StagingPlan,
+    manifest_path: &Path,
+    spark_budgets: &[usize],
+) -> Result<Fitq2SparkAdmissionPlan> {
+    staging.verify_binding(view, catalog, topology, bank)?;
+    ensure!(
+        topology.has_spark_layers(),
+        "plan_fitq2_spark_admissions requires a topology with remote Spark layers"
+    );
+    ensure!(
+        spark_budgets.len() == topology.spark_ranks,
+        "Qwen4 FITQ 2.0 Spark budget count ({}) differs from spark_ranks ({})",
+        spark_budgets.len(),
+        topology.spark_ranks
+    );
+
+    let spark_prefill = bank
+        .resolved_prefill
+        .spark_routed
+        .context("Qwen4 FITQ 2.0 Spark topology missing resolved prefill policy")?;
+    let part0 = topology.spark_partition(&catalog.geometry, 0)?;
+    let ep_world = part0.ep_world;
+    let tp_world = part0.tp_world;
+    let world = topology.spark_ranks;
+    ensure!(
+        ep_world * tp_world == world,
+        "Qwen4 FITQ 2.0 Spark partition ep={ep_world} x tp={tp_world} != {world}"
+    );
+
+    let geometry = ExpertGeometry::QWEN4_MOE;
+    let backend = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(geometry));
+    let model = super::admission::moe_exl3_spark_model(
+        backend,
+        topology.bound_rows(),
+        topology.prefill_waves as u64,
+        topology.decode_rows,
+    )?;
+
+    let rtx_layers: Vec<usize> = (0..topology.onboard_layers).collect();
+    let spark_layers: Vec<usize> = (topology.onboard_layers..topology.total_layers).collect();
+    let working = SparkWorkingSet {
+        rtx_layers,
+        spark_layers: spark_layers.clone(),
+        spark_ranks: world,
+        prefill_lanes: 1,
+    };
+    let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
+
+    let mut owned_plans: Vec<Vec<RoutedLayerStaging>> = Vec::with_capacity(world);
+    let mut owned_pkgs: Vec<PathBuf> = Vec::with_capacity(world);
+    for global_rank in 0..world {
+        let expected_ep = global_rank / tp_world;
+        let expected_tp = global_rank % tp_world;
+        let part = topology.spark_partition(&catalog.geometry, global_rank)?;
+        ensure!(
+            part.ep_world == ep_world
+                && part.tp_world == tp_world
+                && part.ep_rank == expected_ep
+                && part.tp_rank == expected_tp
+                && part.expert_count == part0.expert_count
+                && part.expert_start == expected_ep * part0.expert_count
+                && part.width == part0.width,
+            "Qwen4 FITQ 2.0 Spark rank {global_rank} partition disagrees with EP{ep_world}xTP{tp_world}"
+        );
+        let rank_layers = &staging.spark_routed[global_rank];
+        ensure!(
+            rank_layers.len() == spark_layers.len(),
+            "Qwen4 FITQ 2.0 Spark rank {global_rank} layer count ({}) != assigned layers ({})",
+            rank_layers.len(),
+            spark_layers.len()
+        );
+        let mut plans = Vec::with_capacity(rank_layers.len());
+        for (&expected_layer, (layer, plan)) in spark_layers.iter().zip(rank_layers.iter()) {
+            ensure!(
+                *layer == expected_layer,
+                "Qwen4 FITQ 2.0 Spark rank {global_rank} layer {layer} != expected {expected_layer}"
+            );
+            ensure!(
+                plan.spark,
+                "Qwen4 FITQ 2.0 Spark rank {global_rank} layer {layer} ({}) requires spark=true staging plan",
+                plan.layer_prefix
+            );
+            plans.push(plan.clone());
+        }
+        owned_plans.push(plans);
+        owned_pkgs.push(pkg_root.join(&part.layout_name));
+    }
+
+    let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+        .map(|rank| Fitq2SparkRankInput {
+            plans: &owned_plans[rank],
+            package: &owned_pkgs[rank],
+            device_budget: spark_budgets[rank],
+        })
+        .collect();
+    let admission = SparkAdmission::plan_fitq2(
+        view,
+        geometry,
+        &working,
+        world,
+        model,
+        spark_prefill,
+        &inputs,
+    )
+    .with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2 failed (world={world}, EP{ep_world}xTP{tp_world})"
+        )
+    })?;
+
+    Ok(Fitq2SparkAdmissionPlan {
+        ep_world,
+        tp_world,
+        layers: spark_layers,
+        admission,
+    })
+}
+
+/// Verified bank + staging-plan + Option-C RTX/Spark execution gate run strictly BEFORE
+/// `NativeLibrary::load` or any GPU allocation during Qwen4 MoE native FITQ 2.0 startup.
+pub fn prepare_fitq2_execution_gate(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    view: CheckpointView,
+    mount_mode: MountMode,
+    rank_sms: &[usize],
+) -> Result<OpenedFitq2> {
+    let (catalog, topology) =
+        validate_qwen4_fitq2_cli_and_catalog(args, cfg, &view, mount_mode)?;
+    let spark_reply = SparkReplyFormat::resolve(
+        cuteafd_core::spark_reply::requested().prefill,
+        false,
+    );
+    let bank = verify_program_bank(
+        &catalog,
+        &topology,
+        &args.manifest,
+        args.fitq_prefill,
+        spark_reply,
+        rank_sms,
+    )?;
+    let staging = Qwen4Fitq2StagingPlan::build(
+        &view,
+        &catalog,
+        &topology,
+        None,
+        bank.resolved_prefill,
+        bank.tile_order,
+    )?;
+    staging.verify_binding(&view, &catalog, &topology, &bank)?;
+
+    let mut device_ids = vec![args.device];
+    if let Some(peer) = args.split_device {
+        device_ids.push(peer);
+    }
+    if topology.onboard_layers > 0 {
+        let rtx_ceilings = vec![usize::MAX; topology.rtx_ranks];
+        preflight_fitq2_rtx_routed(
+            &view,
+            &catalog,
+            &topology,
+            &bank,
+            &staging,
+            &args.manifest,
+            &device_ids,
+            &rtx_ceilings,
+        )?;
+    }
+    if topology.has_spark_layers() {
+        let spark_ceilings = vec![usize::MAX; topology.spark_ranks];
+        plan_fitq2_spark_admissions(
+            &view,
+            &catalog,
+            &topology,
+            &bank,
+            &staging,
+            &args.manifest,
+            &spark_ceilings,
+        )?;
+    }
+
+    Ok(OpenedFitq2 {
+        view,
+        catalog,
+        topology,
+        bank,
+        staging,
+        spark_reply,
+    })
+}
+
+/// Build a logical [`Checkpoint`] indexing every active `Kind::Exact` record of a native
+/// FITQ 2.0 checkpoint under its logical record name (pointing to its opaque physical
+/// shard/offset/length from `fitq_manifest.json`), with ZERO legacy `Family::open` or
+/// `Exl3Catalog`. Enables `Opened::embed_source()` and `PleTable::load_with_options`
+/// directly on native FITQ 2.0 snapshots.
+pub fn fitq2_exact_checkpoint(view: &CheckpointView, num_layers: usize) -> Result<Checkpoint> {
+    let manifest = view
+        .fitq2()
+        .context("fitq2_exact_checkpoint requires a native FITQ 2.0 CheckpointView")?;
+    let mut checkpoint = Checkpoint::open_view(view)?;
+    let mut tensors = Vec::new();
+    for (record_name, record) in &manifest.records {
+        if record.kind != Kind::Exact || mtp(record_name, num_layers) {
+            continue;
+        }
+        let part = record
+            .parts
+            .get("data")
+            .with_context(|| format!("{record_name}: FITQ 2.0 exact record missing data part"))?;
+        let mut logical_meta = part.clone();
+        logical_meta.name = record_name.clone();
+        tensors.push(CheckpointTensor {
+            shard: record.shard.clone(),
+            meta: logical_meta,
+        });
+    }
+    tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+    checkpoint.tensors = tensors;
+    Ok(checkpoint)
 }
 
 #[cfg(test)]
@@ -662,17 +1095,40 @@ mod tests {
         Ok(())
     }
 
-    /// Review #3727 Finding 2: `qwen4::open` on a native FITQ 2.0 checkpoint runs CLI/catalog
-    /// and program-bank verification without entering HF/MC `Family::open`, and reports ONLY
-    /// the checks that actually ran (narrowed diagnostic; no misleading "startup checks passed").
+    /// `#930` Part 3: `qwen4::open` on a native FITQ 2.0 checkpoint verifies CLI, catalog,
+    /// Option-C (`fitq2_routed_layout`) + `fitq_srow_bytes == 4` program bank, `#1061` staging
+    /// plan, RTX routed preflight, and `SparkAdmission::plan_fitq2` strictly BEFORE loading
+    /// `NativeLibrary`, returning `Opened { experts: None, moe: None, fitq2: Some(_) }` with
+    /// ZERO legacy `Exl3Catalog` and a working `embed_source()` backed by `fitq2_exact_checkpoint`.
     #[test]
-    fn qwen4_open_fitq2_reports_only_cli_catalog_and_program_bank_checks() -> Result<()> {
-        let snap_dir = tempfile::tempdir()?;
+    fn qwen4_open_fitq2_opens_verified_bank_without_exl3_catalog_via_cpu_fixture() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_OPEN_FITQ2_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "families::qwen4::fitq2_startup::tests::qwen4_open_fitq2_opens_verified_bank_without_exl3_catalog_via_cpu_fixture",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "qwen4::open FITQ 2.0 child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let snap_dir = tempfile::tempdir_in(fixture.directory())?;
         write_qwen4_fitq2_snapshot(
             snap_dir.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
         )?;
-        let bank_dir = tempfile::tempdir()?;
+        let bank_dir = tempfile::tempdir_in(fixture.directory())?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
             QWEN4_FITQ2_3BPW_PAIR,
@@ -681,24 +1137,602 @@ mod tests {
             4,
             true,
         )?;
-        let peers2 = spark_peers(2);
-        let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers2])?;
-        let err = match crate::families::qwen4::open(&args) {
-            Ok(_) => anyhow::bail!("expected qwen4::open to remain gated on #1061 for native FITQ 2.0"),
-            Err(e) => e.to_string(),
+        let peers8 = spark_peers(8);
+        let mut args = make_args(
+            snap_dir.path(),
+            &manifest,
+            &["--split-device", "1", "--peers", &peers8],
+        )?;
+        args.native_lib = fixture.module_path().to_path_buf();
+
+        let opened = crate::families::qwen4::open(&args)?;
+        assert!(opened.experts.is_none(), "FITQ 2.0 must never construct legacy Exl3Catalog");
+        assert!(opened.moe.is_none(), "FITQ 2.0 must never construct FP8 ExpertSources");
+        let fitq2 = opened.fitq2.as_ref().context("expected Opened::fitq2")?;
+        assert_eq!(fitq2.topology.rtx_ranks, 2);
+        assert_eq!(fitq2.topology.spark_ranks, 8);
+        assert_eq!(fitq2.staging.accounting.other_bytes, 0);
+        assert_eq!(
+            fitq2.bank.tile_order,
+            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor
+        );
+        // Logical exact checkpoint supplies `embed_tokens.weight` cleanly with ZERO legacy loader.
+        let embed = opened.embed_source()?;
+        assert_eq!(embed.vocab, opened.cfg.vocab_size);
+        assert_eq!(embed.hidden, opened.cfg.hidden);
+        Ok(())
+    }
+
+    /// `#930` Part 3: exercise the full Qwen4 FITQ 2.0 execution gate
+    /// (`verify_program_bank` -> `Qwen4Fitq2StagingPlan::build`/`verify_binding` ->
+    /// `preflight_fitq2_rtx_routed` -> `plan_fitq2_spark_admissions` via
+    /// `SparkAdmission::plan_fitq2`) across `1x RTX`, `2x RTX`, `1x RTX + 2 Sparks`
+    /// (both all-Spark and partial onboarding), and `2x RTX + 8 Sparks (EP2 x TP4)`,
+    /// including exact half-expert EP2 per-rank charging vs 4-Spark TP4 and N64Major tile order.
+    #[test]
+    fn qwen4_fitq2_execution_gate_covers_1x_2x_rtx_and_2_8_sparks_ep2_tp4() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank_with_tile_order;
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+
+        for tile_order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
+            let bank_dir = tempfile::tempdir()?;
+            let manifest = install_fitq2_program_bank_with_tile_order(
+                bank_dir.path(),
+                QWEN4_FITQ2_3BPW_PAIR,
+                "fq6",
+                true,
+                false,
+                4,
+                true,
+                tile_order,
+            )?;
+
+            // 1. 1x RTX all-local (`RtxShard::Whole`, `rtx-tp1`).
+            let args_1rtx = make_args(snap_dir.path(), &manifest, &["--local-experts"])?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate_1rtx =
+                prepare_fitq2_execution_gate(&args_1rtx, &cfg, view, MountMode::DirectMount, &[188])?;
+            assert_eq!(gate_1rtx.bank.tile_order, tile_order);
+            assert_eq!(gate_1rtx.staging.accounting.other_bytes, 0);
+            let pre_1rtx = preflight_fitq2_rtx_routed(
+                &gate_1rtx.view,
+                &gate_1rtx.catalog,
+                &gate_1rtx.topology,
+                &gate_1rtx.bank,
+                &gate_1rtx.staging,
+                &manifest,
+                &[0],
+                &[usize::MAX],
+            )?;
+            assert_eq!(pre_1rtx.len(), 1);
+            assert_eq!(pre_1rtx[0].layer_ids, (0..40).collect::<Vec<_>>());
+            assert!(pre_1rtx[0].package.ends_with("rtx-tp1"));
+            assert!(pre_1rtx[0].arena_bytes > 0 && pre_1rtx[0].workspace_bytes > 0);
+            // Undersized RTX routed budget fails closed BEFORE any allocation.
+            assert!(preflight_fitq2_rtx_routed(
+                &gate_1rtx.view,
+                &gate_1rtx.catalog,
+                &gate_1rtx.topology,
+                &gate_1rtx.bank,
+                &gate_1rtx.staging,
+                &manifest,
+                &[0],
+                &[pre_1rtx[0].required_budget_bytes - 1],
+            )
+            .is_err());
+
+            // 2. 2x RTX all-local (`RtxShard::Tp2`, `rtx-tp2`).
+            let args_2rtx = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--local-experts", "--split-device", "1"],
+            )?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate_2rtx = prepare_fitq2_execution_gate(
+                &args_2rtx,
+                &cfg,
+                view,
+                MountMode::DirectMount,
+                &[188, 188],
+            )?;
+            let pre_2rtx = preflight_fitq2_rtx_routed(
+                &gate_2rtx.view,
+                &gate_2rtx.catalog,
+                &gate_2rtx.topology,
+                &gate_2rtx.bank,
+                &gate_2rtx.staging,
+                &manifest,
+                &[0, 1],
+                &[usize::MAX, usize::MAX],
+            )?;
+            assert_eq!(pre_2rtx.len(), 2);
+            assert_eq!(pre_2rtx[0].arena_bytes, pre_2rtx[1].arena_bytes);
+            assert!(pre_2rtx[0].package.ends_with("rtx-tp2"));
+            assert!(
+                pre_2rtx[0].arena_bytes * 100 < pre_1rtx[0].arena_bytes * 55,
+                "2x RTX TP2 routed arena ({}) should be ~half of 1x RTX Whole ({})",
+                pre_2rtx[0].arena_bytes,
+                pre_1rtx[0].arena_bytes
+            );
+
+            // 3. 1x RTX + 2 Sparks (all-Spark AND partial 8-layer RTX onboarding).
+            let peers2 = spark_peers(2);
+            let args_1rtx_2sp = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--peers", &peers2, "--rtx-expert-layers", "8"],
+            )?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate_hybrid = prepare_fitq2_execution_gate(
+                &args_1rtx_2sp,
+                &cfg,
+                view,
+                MountMode::DirectMount,
+                &[188],
+            )?;
+            let pre_hybrid_rtx = preflight_fitq2_rtx_routed(
+                &gate_hybrid.view,
+                &gate_hybrid.catalog,
+                &gate_hybrid.topology,
+                &gate_hybrid.bank,
+                &gate_hybrid.staging,
+                &manifest,
+                &[0],
+                &[usize::MAX],
+            )?;
+            assert_eq!(pre_hybrid_rtx[0].layer_ids, (0..8).collect::<Vec<_>>());
+            let sp_hybrid = plan_fitq2_spark_admissions(
+                &gate_hybrid.view,
+                &gate_hybrid.catalog,
+                &gate_hybrid.topology,
+                &gate_hybrid.bank,
+                &gate_hybrid.staging,
+                &manifest,
+                &[128usize << 30; 2],
+            )?;
+            assert_eq!((sp_hybrid.ep_world, sp_hybrid.tp_world, sp_hybrid.total_ranks()), (1, 2, 2));
+            assert_eq!(sp_hybrid.layers, (8..40).collect::<Vec<_>>());
+            assert_eq!(sp_hybrid.planned_rank_bytes().len(), 2);
+            assert!(sp_hybrid.with_expected_worker_sessions(&[101, 102]).is_ok());
+            // Session count mismatch fails closed.
+            let sp_hybrid_2 = plan_fitq2_spark_admissions(
+                &gate_hybrid.view,
+                &gate_hybrid.catalog,
+                &gate_hybrid.topology,
+                &gate_hybrid.bank,
+                &gate_hybrid.staging,
+                &manifest,
+                &[128usize << 30; 2],
+            )?;
+            assert!(sp_hybrid_2.with_expected_worker_sessions(&[101]).is_err());
+
+            // 4. 2x RTX + 4 Sparks (TP4) vs 2x RTX + 8 Sparks (EP2 x TP4):
+            //    verify exact 2-EP-group `SparkAdmission::plan_fitq2` AND ~half-expert charging!
+            let peers4 = spark_peers(4);
+            let args_2rtx_4sp = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--split-device", "1", "--peers", &peers4],
+            )?;
+            let view4 = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate_4sp = prepare_fitq2_execution_gate(
+                &args_2rtx_4sp,
+                &cfg,
+                view4,
+                MountMode::DirectMount,
+                &[188, 188],
+            )?;
+            let sp4 = plan_fitq2_spark_admissions(
+                &gate_4sp.view,
+                &gate_4sp.catalog,
+                &gate_4sp.topology,
+                &gate_4sp.bank,
+                &gate_4sp.staging,
+                &manifest,
+                &[128usize << 30; 4],
+            )?;
+            assert_eq!((sp4.ep_world, sp4.tp_world, sp4.total_ranks()), (1, 4, 4));
+            let sp4_bytes = sp4.planned_rank_bytes();
+
+            let peers8 = spark_peers(8);
+            let args_2rtx_8sp = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--split-device", "1", "--peers", &peers8],
+            )?;
+            let view8 = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate_8sp = prepare_fitq2_execution_gate(
+                &args_2rtx_8sp,
+                &cfg,
+                view8,
+                MountMode::DirectMount,
+                &[188, 188],
+            )?;
+            assert_eq!(gate_8sp.staging.accounting.other_bytes, 0);
+            let sp8 = plan_fitq2_spark_admissions(
+                &gate_8sp.view,
+                &gate_8sp.catalog,
+                &gate_8sp.topology,
+                &gate_8sp.bank,
+                &gate_8sp.staging,
+                &manifest,
+                &[128usize << 30; 8],
+            )?;
+            assert_eq!((sp8.ep_world, sp8.tp_world, sp8.total_ranks()), (2, 4, 8));
+            assert_eq!(sp8.admission.assignments_for_test().len(), 8);
+            assert_eq!(
+                sp8.admission
+                    .execution_owners()
+                    .context("unified EP2xTP4 SparkAdmission must carry 8 SM121 execution owners")?
+                    .len(),
+                8
+            );
+            assert_eq!(sp8.layers, (0..40).collect::<Vec<_>>());
+            let sp8_bytes = sp8.planned_rank_bytes();
+            assert_eq!(sp8_bytes.len(), 8);
+            assert!(
+                sp8_bytes.iter().all(|&b| b == sp8_bytes[0]),
+                "all 8 EP2xTP4 Spark ranks should have symmetric admitted bytes: {sp8_bytes:?}"
+            );
+            let sp4_res = sp4.admission.assignments_for_test()[0].resident_bytes;
+            let sp8_res = sp8.admission.assignments_for_test()[0].resident_bytes;
+            assert!(
+                sp8_res * 2 <= sp4_res + 4096 * 40 && sp8_res * 2 + 4096 * 40 >= sp4_res,
+                "8-Spark EP2xTP4 resident ({sp8_res}) must be ~half of 4-Spark TP4 resident ({sp4_res})"
+            );
+            assert!(
+                sp8_bytes[0] < sp4_bytes[0] * 60 / 100,
+                "8-Spark EP2xTP4 rank bytes ({}) must be ~half of 4-Spark TP4 ({}) (tile_order={tile_order:?})",
+                sp8_bytes[0],
+                sp4_bytes[0]
+            );
+            // Verify contiguous EP0 (`0..128`) vs EP1 (`128..256`) global expert sets match
+            // `plan_routed_layer_staging_ep` and `spark == true` across all 8 ranks.
+            for rank in 0..8usize {
+                let p0 = &gate_8sp.staging.spark_routed[rank][0].1;
+                assert!(p0.spark);
+                let globals = shared_exl3_fitq2::fitq2_plan_global_experts(p0)?;
+                let expected: std::collections::BTreeSet<usize> = if rank < 4 {
+                    (0..128).collect()
+                } else {
+                    (128..256).collect()
+                };
+                assert_eq!(globals, expected, "8-Spark rank {rank} global expert partition");
+            }
+            // Session binding across the single unified 8-rank `SparkAdmission` succeeds for 8
+            // sessions and fails for 4.
+            assert!(sp8
+                .with_expected_worker_sessions(&[10, 11, 12, 13, 14, 15, 16, 17])
+                .is_ok());
+            let sp8_bad_sess = plan_fitq2_spark_admissions(
+                &gate_8sp.view,
+                &gate_8sp.catalog,
+                &gate_8sp.topology,
+                &gate_8sp.bank,
+                &gate_8sp.staging,
+                &manifest,
+                &[128usize << 30; 8],
+            )?;
+            assert!(sp8_bad_sess.with_expected_worker_sessions(&[10, 11, 12, 13]).is_err());
+
+            // Undersized Spark budget fails closed inside `SparkAdmission::plan_fitq2`.
+            assert!(plan_fitq2_spark_admissions(
+                &gate_8sp.view,
+                &gate_8sp.catalog,
+                &gate_8sp.topology,
+                &gate_8sp.bank,
+                &gate_8sp.staging,
+                &manifest,
+                &[1usize << 20; 8],
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
+    /// `#930` Part 3 fail-closed regressions: pre-C5/C6 (`fitq_srow_bytes == 2` / omitted),
+    /// missing Option-C `fitq2_routed_layout`, and mixed tile order fail closed strictly
+    /// BEFORE `NativeLibrary::load` or any GPU allocation.
+    #[test]
+    fn qwen4_fitq2_execution_gate_fails_closed_on_missing_option_c_and_tile_mismatch() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(QWEN4_FITQ2_3BPW_PAIR);
+
+        // 1. Missing Option-C `fitq2_routed_layout` on RTX `rtx-tp1/m80` fails closed in `qwen4::open`.
+        let no_opt_c_rtx = tempfile::tempdir()?;
+        let manifest_rtx = install_fitq2_program_bank(
+            no_opt_c_rtx.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let rtx_m80 = no_opt_c_rtx
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("rtx-tp1/m80/v41_exl3.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&rtx_m80)?)?;
+        doc.as_object_mut().unwrap().remove("fitq2_routed_layout");
+        fs::write(&rtx_m80, serde_json::to_vec(&doc)?)?;
+        let args_rtx = make_args(snap_dir.path(), &manifest_rtx, &["--local-experts"])?;
+        let err = match crate::families::qwen4::open(&args_rtx) {
+            Ok(_) => anyhow::bail!("missing Option-C fitq2_routed_layout on RTX must fail closed"),
+            Err(e) => format!("{e:#}"),
         };
-        assert!(
-            err.contains("CLI/catalog")
-                && err.contains("program-bank checks passed")
-                && err.contains("memory-table admission")
-                && err.contains("physical device budgets")
-                && err.contains("#1061"),
-            "expected narrowed CLI/catalog + program-bank diagnostic, got: {err}"
-        );
-        assert!(
-            !err.contains("startup checks"),
-            "diagnostic must not falsely claim full startup checks passed: {err}"
-        );
+        assert!(err.contains("fitq2_routed_layout"), "unexpected error: {err}");
+
+        // 2. Missing Option-C `fitq2_routed_layout` on Spark `tp8-rank7/m128` fails closed in `qwen4::open`.
+        let no_opt_c_sp = tempfile::tempdir()?;
+        let manifest_sp = install_fitq2_program_bank(
+            no_opt_c_sp.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let sp_m128 = no_opt_c_sp
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("tp8-rank7/m128/v41_exl3.json");
+        let mut sp_doc: serde_json::Value = serde_json::from_slice(&fs::read(&sp_m128)?)?;
+        sp_doc.as_object_mut().unwrap().remove("fitq2_routed_layout");
+        fs::write(&sp_m128, serde_json::to_vec(&sp_doc)?)?;
+        let peers8 = spark_peers(8);
+        let args_sp = make_args(snap_dir.path(), &manifest_sp, &["--peers", &peers8])?;
+        let err = match crate::families::qwen4::open(&args_sp) {
+            Ok(_) => anyhow::bail!("missing Option-C fitq2_routed_layout on Spark must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("fitq2_routed_layout"), "unexpected error: {err}");
+
+        // 3. Omitted `fitq_srow_bytes` (pre-C5/C6 routed manifest) fails closed.
+        let omitted_srow = tempfile::tempdir()?;
+        let manifest_srow = install_fitq2_program_bank(
+            omitted_srow.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let rtx_m128 = omitted_srow
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("rtx-tp1/m128/v41_exl3.json");
+        let mut srow_doc: serde_json::Value = serde_json::from_slice(&fs::read(&rtx_m128)?)?;
+        srow_doc.as_object_mut().unwrap().remove("fitq_srow_bytes");
+        fs::write(&rtx_m128, serde_json::to_vec(&srow_doc)?)?;
+        let args_srow = make_args(snap_dir.path(), &manifest_srow, &["--local-experts"])?;
+        let err = match crate::families::qwen4::open(&args_srow) {
+            Ok(_) => anyhow::bail!("omitted fitq_srow_bytes must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("FitqF32") || err.contains("fitq_srow_bytes"), "unexpected error: {err}");
+
+        // 4. Mixed tile orders across manifests (`option_c_n64_major` vs `option_c_input_major`) fail closed.
+        let mixed_bank = tempfile::tempdir()?;
+        let manifest_mixed = install_fitq2_program_bank(
+            mixed_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let rtx_m80_mix = mixed_bank
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("rtx-tp1/m80/v41_exl3.json");
+        let mut mix_doc: serde_json::Value = serde_json::from_slice(&fs::read(&rtx_m80_mix)?)?;
+        mix_doc["fitq2_routed_layout"] = serde_json::json!("option_c_n64_major");
+        fs::write(&rtx_m80_mix, serde_json::to_vec(&mix_doc)?)?;
+        let args_mix = make_args(snap_dir.path(), &manifest_mixed, &["--local-experts"])?;
+        let err = match crate::families::qwen4::open(&args_mix) {
+            Ok(_) => anyhow::bail!("mixed tile orders across bank manifests must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("tile order"), "unexpected error: {err}");
+
+        // 5. Strict #1042 / #3792 non-segment contract: installing a row-addressed segments
+        //    program beside a Spark package (`m{SEGMENT_MAX_ROWS}-segments`) fails closed!
+        let seg_bank = tempfile::tempdir()?;
+        let manifest_seg = install_fitq2_program_bank(
+            seg_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let seg_rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
+        let tp8_r0 = seg_bank.path().join("exl3").join(&pkg).join("tp8-rank0");
+        let seg_dir = tp8_r0.join(format!("m{seg_rows}-segments"));
+        fs::create_dir_all(&seg_dir)?;
+        let mut seg_doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(tp8_r0.join("m2752/v41_exl3.json"))?)?;
+        seg_doc["capacity"] = serde_json::json!(seg_rows);
+        seg_doc["decode_capacity"] = serde_json::json!(false);
+        seg_doc["row_addresses"] = serde_json::json!(true);
+        fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&seg_doc)?)?;
+        let args_seg = make_args(snap_dir.path(), &manifest_seg, &["--peers", &peers8])?;
+        let err = match crate::families::qwen4::open(&args_seg) {
+            Ok(_) => anyhow::bail!("row-addressed segments program must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("segments"), "unexpected error: {err}");
+
+        // 6. Strict #1042 / #3792 compute & row_addresses checks:
+        //    (a) `row_addresses: true` on an RTX manifest fails closed.
+        let ra_bank = tempfile::tempdir()?;
+        let manifest_ra = install_fitq2_program_bank(
+            ra_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let rtx_m80_ra = ra_bank
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("rtx-tp1/m80/v41_exl3.json");
+        let mut ra_doc: serde_json::Value = serde_json::from_slice(&fs::read(&rtx_m80_ra)?)?;
+        ra_doc["row_addresses"] = serde_json::json!(true);
+        fs::write(&rtx_m80_ra, serde_json::to_vec(&ra_doc)?)?;
+        let args_ra = make_args(snap_dir.path(), &manifest_ra, &["--local-experts"])?;
+        let err = match crate::families::qwen4::open(&args_ra) {
+            Ok(_) => anyhow::bail!("row_addresses=true manifest must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("row_addresses"), "unexpected error: {err}");
+
+        //    (b) Omitted `compute` on RTX manifest (or SM121 `[12, 1]` on RTX / SM120 `[12, 0]` on Spark) fails closed.
+        for (label, rel_path, extra, new_compute) in [
+            (
+                "omitted RTX compute",
+                "rtx-tp1/m80/v41_exl3.json",
+                vec!["--local-experts"],
+                None,
+            ),
+            (
+                "SM121 on RTX",
+                "rtx-tp1/m80/v41_exl3.json",
+                vec!["--local-experts"],
+                Some(serde_json::json!([12, 1])),
+            ),
+            (
+                "SM120 on Spark",
+                "tp8-rank0/m128/v41_exl3.json",
+                vec!["--peers", peers8.as_str()],
+                Some(serde_json::json!([12, 0])),
+            ),
+        ] {
+            let cc_bank = tempfile::tempdir()?;
+            let manifest_cc = install_fitq2_program_bank(
+                cc_bank.path(),
+                QWEN4_FITQ2_3BPW_PAIR,
+                true,
+                false,
+                4,
+                true,
+            )?;
+            let target = cc_bank.path().join("exl3").join(&pkg).join(rel_path);
+            let mut cc_doc: serde_json::Value = serde_json::from_slice(&fs::read(&target)?)?;
+            match new_compute {
+                Some(val) => {
+                    cc_doc["compute"] = val;
+                }
+                None => {
+                    cc_doc.as_object_mut().unwrap().remove("compute");
+                }
+            }
+            fs::write(&target, serde_json::to_vec(&cc_doc)?)?;
+            let args_cc = make_args(snap_dir.path(), &manifest_cc, &extra)?;
+            let err = match crate::families::qwen4::open(&args_cc) {
+                Ok(_) => anyhow::bail!("{label}: compute mismatch must fail closed"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains("compute") || err.contains("SM120") || err.contains("SM121"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+
+        // 7. BLOCKER 1 (`spark` provenance) + IMPORTANT 3 (non-positional layer identity):
+        //    tampered `spark` flag or swapped layer plans fail closed in BOTH RTX preflight and Spark admission.
+        let clean_bank = tempfile::tempdir()?;
+        let manifest_clean = install_fitq2_program_bank(
+            clean_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        let args_1rtx = make_args(snap_dir.path(), &manifest_clean, &["--local-experts"])?;
+        let view_rtx = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let gate_rtx =
+            prepare_fitq2_execution_gate(&args_1rtx, &cfg, view_rtx, MountMode::DirectMount, &[188])?;
+        let mut bad_rtx_spark = gate_rtx.staging.clone();
+        bad_rtx_spark.rtx_routed[0][0].1.spark = true;
+        assert!(preflight_fitq2_rtx_routed(
+            &gate_rtx.view,
+            &gate_rtx.catalog,
+            &gate_rtx.topology,
+            &gate_rtx.bank,
+            &bad_rtx_spark,
+            &manifest_clean,
+            &[0],
+            &[usize::MAX],
+        )
+        .is_err());
+        let mut swapped_rtx = gate_rtx.staging.clone();
+        let l0_p = swapped_rtx.rtx_routed[0][0].1.clone();
+        let l1_p = swapped_rtx.rtx_routed[0][1].1.clone();
+        swapped_rtx.rtx_routed[0][0].1 = l1_p;
+        swapped_rtx.rtx_routed[0][1].1 = l0_p;
+        assert!(preflight_fitq2_rtx_routed(
+            &gate_rtx.view,
+            &gate_rtx.catalog,
+            &gate_rtx.topology,
+            &gate_rtx.bank,
+            &swapped_rtx,
+            &manifest_clean,
+            &[0],
+            &[usize::MAX],
+        )
+        .is_err());
+
+        let args_8sp = make_args(snap_dir.path(), &manifest_clean, &["--peers", &peers8])?;
+        let view_sp = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let gate_sp =
+            prepare_fitq2_execution_gate(&args_8sp, &cfg, view_sp, MountMode::DirectMount, &[188])?;
+        let mut bad_sp_flag = gate_sp.staging.clone();
+        bad_sp_flag.spark_routed[0][0].1.spark = false;
+        assert!(plan_fitq2_spark_admissions(
+            &gate_sp.view,
+            &gate_sp.catalog,
+            &gate_sp.topology,
+            &gate_sp.bank,
+            &bad_sp_flag,
+            &manifest_clean,
+            &[128usize << 30; 8],
+        )
+        .is_err());
+        let mut swapped_sp = gate_sp.staging.clone();
+        let s0_p = swapped_sp.spark_routed[0][0].1.clone();
+        let s1_p = swapped_sp.spark_routed[0][1].1.clone();
+        swapped_sp.spark_routed[0][0].1 = s1_p;
+        swapped_sp.spark_routed[0][1].1 = s0_p;
+        assert!(plan_fitq2_spark_admissions(
+            &gate_sp.view,
+            &gate_sp.catalog,
+            &gate_sp.topology,
+            &gate_sp.bank,
+            &swapped_sp,
+            &manifest_clean,
+            &[128usize << 30; 8],
+        )
+        .is_err());
         Ok(())
     }
 

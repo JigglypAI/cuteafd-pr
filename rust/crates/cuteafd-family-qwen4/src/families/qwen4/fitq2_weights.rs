@@ -8,6 +8,9 @@
 //! views using bounded transient scratch (`peak_transient_bytes <= planned`), zero
 //! whole-projection host `Vec`s, zero resident overhead, and zero double-staging.
 
+use super::weights::{
+    Qwen4Head, Qwen4Layer, Qwen4Weights, SplitWeights, COMPACT_PROJECTIONS, PREFIX,
+};
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
@@ -19,14 +22,20 @@ use crate::shared::{
         device::{Allocation, Device},
         weight_arena::DeviceWeightArena,
     },
+    token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{memory_layout::ArenaTag, SparkReplyFormat};
+use cuteafd_core::{memory_layout::ArenaTag, DType, SparkReplyFormat};
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader_io::formats::{
+    exl3_contract::mtp,
+    fitq2::{Kind, Record},
+};
 use cuteafd_loader_placement::{
     formats::fitq2::{
         dense_batch_peak_transient_bytes, dense_staging_arena_layout, resident_accounting,
-        DenseProjectionStaging, ExactTensorStaging, ResidentAccounting, RoutedLayerStaging,
-        EXACT_STREAM_CHUNK_BYTES,
+        DenseProjectionStaging, ExactTensorStaging, PhysicalPart, ResidentAccounting,
+        RoutedLayerStaging, EXACT_STREAM_CHUNK_BYTES,
     },
     plan::{
         checkpoint::{CheckpointView, CoreView},
@@ -34,11 +43,19 @@ use cuteafd_loader_placement::{
     },
     serving_capacity::WeightArenaLayout,
 };
-use cuteafd_loader_qwen4::families::qwen4::fitq2::{
-    verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2StagingPlan,
-    Qwen4Fitq2Topology,
+use cuteafd_loader_qwen4::families::qwen4::{
+    fitq2::{
+        verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2StagingPlan,
+        Qwen4Fitq2Topology,
+    },
+    resident, Qwen4Attention, Qwen4Config,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 /// Build the preplanned [`WeightArenaLayout`] for an RTX rank's `Kind::Exact` tensors.
 /// Returns `Ok(None)` if the rank owns zero exact tensors.
@@ -806,6 +823,823 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
         .context("refusing to stage FITQ 2.0 weights: staging plan does not match verified catalog/topology/program bank")?;
     let staged = stage_rtx_rank_to_device_arenas(device, snapshot, arenas, plan, rank)?;
     Ok((bank, staged))
+}
+
+struct ExactIndex<'a> {
+    records: HashMap<&'a str, (&'a Record, DType, PhysicalPart)>,
+}
+
+impl<'a> ExactIndex<'a> {
+    fn from_view(view: &'a CheckpointView, num_layers: usize) -> Result<Self> {
+        let manifest = view
+            .fitq2()
+            .context("Qwen4 FITQ 2.0 core mount requires a native FITQ 2.0 CheckpointView")?;
+        let mut records = HashMap::new();
+        for (name, record) in &manifest.records {
+            if record.kind != Kind::Exact || mtp(name, num_layers) {
+                continue;
+            }
+            let meta = record
+                .parts
+                .get("data")
+                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
+            let part = PhysicalPart::from_record(record, "data")
+                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
+            records.insert(name.as_str(), (record, meta.dtype.clone(), part));
+        }
+        Ok(Self { records })
+    }
+
+    fn get(&self, name: &str) -> Result<(&'a Record, &DType, &PhysicalPart)> {
+        self.records
+            .get(name)
+            .map(|(r, dt, p)| (*r, dt, p))
+            .with_context(|| format!("Qwen4 FITQ 2.0 exact coordinator tensor missing: {name}"))
+    }
+
+    fn get_opt(&self, name: &str) -> Option<(&'a Record, &DType, &PhysicalPart)> {
+        self.records.get(name).map(|(r, dt, p)| (*r, dt, p))
+    }
+
+    fn bf16_bytes(&self, name: &str) -> Result<usize> {
+        let (_, dtype, part) = self.get(name)?;
+        ensure!(
+            *dtype == DType::Bf16,
+            "{name}: expected BF16 exact operand, found {dtype:?}"
+        );
+        usize::try_from(part.byte_length).with_context(|| format!("{name}: byte length overflow"))
+    }
+
+    fn rows_bf16_bytes(&self, names: &[String]) -> Result<usize> {
+        let mut total = 0usize;
+        let mut cols = None;
+        for name in names {
+            let (rec, dtype, part) = self.get(name)?;
+            ensure!(
+                *dtype == DType::Bf16
+                    && rec.shape.len() == 2
+                    && rec.shape[0] > 0
+                    && cols.is_none_or(|c| c == rec.shape[1]),
+                "{name}: expected 2D BF16 matrix with matching columns for packed row operand"
+            );
+            cols = Some(rec.shape[1]);
+            let len = usize::try_from(part.byte_length)
+                .with_context(|| format!("{name}: byte length overflow"))?;
+            total = total
+                .checked_add(len)
+                .with_context(|| format!("{name}: packed row byte length overflow"))?;
+        }
+        ensure!(cols.is_some(), "empty FITQ 2.0 packed exact row list");
+        Ok(total)
+    }
+
+    fn f32_operand_bytes(&self, name: &str) -> Result<usize> {
+        let (_, dtype, part) = self.get(name)?;
+        let raw = usize::try_from(part.byte_length)
+            .with_context(|| format!("{name}: byte length overflow"))?;
+        let f32_len = match dtype {
+            DType::F32 => raw,
+            DType::Bf16 => raw
+                .checked_mul(2)
+                .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
+            other => bail!("{name}: expected BF16 or F32 exact operand, found {other:?}"),
+        };
+        Ok(resident::native_operand_bytes(f32_len))
+    }
+}
+
+fn fitq2_exact_view_key(names: &[String]) -> String {
+    names.join("+")
+}
+
+/// Plan the preplanned exact-coordinator [`WeightArenaLayout`] for each RTX rank
+/// (`0..rtx_ranks`), holding all engine-consumed exact coordinator operands
+/// (`embed_tokens` on rank 0 when `include_gpu_embedding`, final `hyper_connection_mixer`
+/// on rank 0, per-layer hyper-connection sites, GDN `w_ba` / F32-widened `conv_w` / `a_log`
+/// / `dt_bias` / `norm_w`, Full attention norms, router `gate`, `shared.w_gate`, and
+/// optional PLE exact operands) while keeping host-mapped PLE n-gram table shards and CPU
+/// `NgramHasher` tables off GPU VRAM.
+pub fn plan_fitq2_exact_coordinator_arenas(
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    rtx_ranks: usize,
+    include_gpu_embedding: bool,
+) -> Result<(Vec<WeightArenaLayout>, usize)> {
+    ensure!(
+        rtx_ranks > 0 && owners.len() == cfg.layers && owners.iter().all(|&o| o < rtx_ranks),
+        "Qwen4 FITQ 2.0 exact coordinator arena planning received invalid rank/owner map"
+    );
+    let exact = ExactIndex::from_view(view, cfg.layers)?;
+    let mut regions: Vec<Vec<(String, usize)>> = vec![Vec::new(); rtx_ranks];
+
+    let embedding_bytes = if include_gpu_embedding {
+        let emb_name = format!("{PREFIX}embed_tokens.weight");
+        let (rec, dtype, part) = exact.get(&emb_name)?;
+        ensure!(
+            *dtype == DType::Bf16 && rec.shape == [cfg.vocab_size, cfg.hidden],
+            "{emb_name}: expected BF16 [{}, {}], found {dtype:?} {:?}",
+            cfg.vocab_size,
+            cfg.hidden,
+            rec.shape
+        );
+        let bytes = usize::try_from(part.byte_length)
+            .with_context(|| format!("{emb_name}: embedding byte length overflow"))?;
+        regions[0].push(("embedding.table".into(), bytes));
+        bytes
+    } else {
+        0
+    };
+
+    // Rank 0 owns the final hyper-connection mixer (`norm`, `w_down`, `w_up`).
+    let mixer_prefix = format!("{PREFIX}hyper_connection_mixer");
+    for suffix in [
+        "hc_norm.weight",
+        "input_mix_weight_down.weight",
+        "input_mix_weight_up.weight",
+    ] {
+        let name = format!("{mixer_prefix}.{suffix}");
+        let bytes = resident::native_operand_bytes(exact.bf16_bytes(&name)?);
+        regions[0].push((name, bytes));
+    }
+
+    for (layer, &owner) in owners.iter().enumerate() {
+        let p = format!("{PREFIX}layers.{layer}");
+        let rank_regions = &mut regions[owner];
+
+        for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let sp = format!("{p}.{site}");
+            let norm = format!("{sp}.hc_norm.weight");
+            let down = format!("{sp}.input_mix_weight_down.weight");
+            let inject = format!("{sp}.block_inject_weight.weight");
+            let up = format!("{sp}.input_mix_weight_up.weight");
+            rank_regions.push((norm.clone(), resident::native_operand_bytes(exact.bf16_bytes(&norm)?)));
+            let di = [down, inject];
+            rank_regions.push((
+                fitq2_exact_view_key(&di),
+                resident::native_operand_bytes(exact.rows_bf16_bytes(&di)?),
+            ));
+            rank_regions.push((up.clone(), resident::native_operand_bytes(exact.bf16_bytes(&up)?)));
+        }
+
+        match cfg.attention[layer] {
+            Qwen4Attention::Gdn => {
+                let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
+                let ba = [a("in_proj_b.weight"), a("in_proj_a.weight")];
+                rank_regions.push((
+                    fitq2_exact_view_key(&ba),
+                    resident::native_operand_bytes(exact.rows_bf16_bytes(&ba)?),
+                ));
+                for leaf in ["conv1d.weight", "A_log", "dt_bias"] {
+                    let name = a(leaf);
+                    rank_regions.push((name.clone(), exact.f32_operand_bytes(&name)?));
+                }
+                let norm = a("norm.weight");
+                rank_regions.push((
+                    norm.clone(),
+                    resident::native_operand_bytes(exact.bf16_bytes(&norm)?),
+                ));
+            }
+            Qwen4Attention::Full => {
+                let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
+                for leaf in [
+                    "q_norm.weight",
+                    "k_norm.weight",
+                    "indexer.q_layernorm.weight",
+                    "indexer.k_layernorm.weight",
+                ] {
+                    let name = a(leaf);
+                    rank_regions.push((
+                        name.clone(),
+                        resident::native_operand_bytes(exact.bf16_bytes(&name)?),
+                    ));
+                }
+            }
+        }
+
+        for leaf in ["mlp.gate.weight", "mlp.shared_expert_gate.weight"] {
+            let name = format!("{p}.{leaf}");
+            rank_regions.push((
+                name.clone(),
+                resident::native_operand_bytes(exact.bf16_bytes(&name)?),
+            ));
+        }
+
+        if cfg.ple_layers.contains(&layer) {
+            let e = |leaf: &str| format!("{p}.ple.{leaf}");
+            let kv = [e("key_proj.weight"), e("value_proj.weight")];
+            rank_regions.push((
+                fitq2_exact_view_key(&kv),
+                resident::native_operand_bytes(exact.rows_bf16_bytes(&kv)?),
+            ));
+            for leaf in ["norm_key.weight", "norm_query.weight", "norm_conv.weight"] {
+                let name = e(leaf);
+                rank_regions.push((
+                    name.clone(),
+                    resident::native_operand_bytes(exact.bf16_bytes(&name)?),
+                ));
+            }
+            let conv = e("conv1d.weight");
+            rank_regions.push((conv.clone(), exact.f32_operand_bytes(&conv)?));
+            if let Some((_, scale_dtype, _)) =
+                exact.get_opt(&e("ple_embedding.ngram_embedding.weight_scale"))
+            {
+                ensure!(
+                    matches!(scale_dtype, DType::F32 | DType::Bf16),
+                    "{p}.ple weight_scale must be F32 or BF16, found {scale_dtype:?}"
+                );
+            }
+            rank_regions.push((format!("{p}.ple.scale"), 256));
+        }
+    }
+
+    let layouts = regions
+        .into_iter()
+        .enumerate()
+        .map(|(rank, rank_regions)| {
+            WeightArenaLayout::new(
+                format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator"),
+                rank_regions,
+            )
+            .map_err(anyhow::Error::from)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((layouts, embedding_bytes))
+}
+
+/// Preplanned per-RTX-rank dense (`fq6` / `plain8`) and exact coordinator [`DeviceWeightArena`]s
+/// allocated once BEFORE any FITQ 2.0 H2D weight streaming begins.
+pub struct Qwen4Fitq2CoreArenas<'a> {
+    pub dense: Vec<DeviceWeightArena<'a>>,
+    pub exact: Vec<DeviceWeightArena<'a>>,
+    pub embedding_bytes: usize,
+}
+
+impl<'a> Qwen4Fitq2CoreArenas<'a> {
+    pub fn allocate(
+        devices: &[Device<'a>],
+        view: &CheckpointView,
+        cfg: &Qwen4Config,
+        plan: &Qwen4Fitq2StagingPlan,
+        owners: &[usize],
+        include_gpu_embedding: bool,
+    ) -> Result<Self> {
+        plan.validate_rank_vectors()?;
+        ensure!(
+            devices.len() == plan.topology.rtx_ranks,
+            "Qwen4 FITQ 2.0 core arena device count ({}) != topology.rtx_ranks ({})",
+            devices.len(),
+            plan.topology.rtx_ranks
+        );
+        let (exact_layouts, embedding_bytes) = plan_fitq2_exact_coordinator_arenas(
+            view,
+            cfg,
+            owners,
+            devices.len(),
+            include_gpu_embedding,
+        )?;
+        let mut dense = Vec::with_capacity(devices.len());
+        let mut exact = Vec::with_capacity(devices.len());
+        for (rank, &device) in devices.iter().enumerate() {
+            let dense_layout = dense_staging_arena_layout(
+                format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
+                &plan.rtx_dense[rank],
+            )?;
+            dense.push(DeviceWeightArena::new(
+                device,
+                dense_layout,
+                ArenaTag::weights("qwen4/fitq2/dense"),
+            )?);
+            exact.push(DeviceWeightArena::new(
+                device,
+                exact_layouts[rank].clone(),
+                ArenaTag::weights("qwen4/fitq2/exact"),
+            )?);
+        }
+        Ok(Self {
+            dense,
+            exact,
+            embedding_bytes,
+        })
+    }
+}
+
+/// Completed live native FITQ 2.0 coordinator core mount (dense `fq6`/`plain8` keep-list +
+/// exact coordinator operands + GPU `TokenEmbedding`), with ZERO legacy `Exl3Catalog` and
+/// single-representation compact residency verified.
+pub struct MountedFitq2Core<'a> {
+    pub embedding: TokenEmbedding<'a>,
+    pub model_weights: Qwen4Weights<'a>,
+    pub dense_peak_transient_bytes: usize,
+    pub exact_peak_transient_bytes: usize,
+}
+
+struct ExactStreamUploader<'a> {
+    snapshot: &'a Path,
+    files: HashMap<String, File>,
+    raw_buf: Vec<u8>,
+    f32_buf: Vec<u8>,
+    peak_transient_bytes: usize,
+}
+
+impl<'a> ExactStreamUploader<'a> {
+    fn new(snapshot: &'a Path) -> Self {
+        Self {
+            snapshot,
+            files: HashMap::new(),
+            raw_buf: Vec::new(),
+            f32_buf: Vec::new(),
+            peak_transient_bytes: 0,
+        }
+    }
+
+    fn read_chunk(&mut self, part: &PhysicalPart, rel_offset: u64, len: usize) -> Result<()> {
+        if self.raw_buf.len() < len {
+            self.raw_buf.resize(len, 0);
+        }
+        if !self.files.contains_key(&part.shard) {
+            let path = self.snapshot.join(&part.shard);
+            let file = File::open(&path)
+                .with_context(|| format!("opening FITQ 2.0 exact shard {}", path.display()))?;
+            self.files.insert(part.shard.clone(), file);
+        }
+        let file = self.files.get_mut(&part.shard).expect("opened exact shard");
+        file.seek(SeekFrom::Start(part.byte_offset + rel_offset))
+            .with_context(|| format!("seeking {} in {}", part.tensor_name, part.shard))?;
+        file.read_exact(&mut self.raw_buf[..len])
+            .with_context(|| format!("reading {} from {}", part.tensor_name, part.shard))?;
+        self.peak_transient_bytes = self
+            .peak_transient_bytes
+            .max(self.raw_buf.len().saturating_add(self.f32_buf.len()));
+        Ok(())
+    }
+
+    fn copy_part_into(
+        &mut self,
+        device: Device<'_>,
+        part: &PhysicalPart,
+        dst: &Allocation<'_>,
+        dst_offset: usize,
+    ) -> Result<usize> {
+        let total = usize::try_from(part.byte_length)
+            .with_context(|| format!("{}: exact part size overflow", part.tensor_name))?;
+        let mut copied = 0usize;
+        while copied < total {
+            let step = (total - copied).min(EXACT_STREAM_CHUNK_BYTES);
+            self.read_chunk(part, copied as u64, step)?;
+            let slice = CuteafdDeviceBuffer {
+                // SAFETY: `dst_offset + copied + step <= dst.buffer.bytes` is checked by arena layout.
+                ptr: unsafe { dst.buffer.ptr.cast::<u8>().add(dst_offset + copied) }.cast(),
+                bytes: step,
+                ..dst.buffer
+            };
+            device.library.copy_h2d(slice, &self.raw_buf[..step])?;
+            copied += step;
+        }
+        Ok(total)
+    }
+
+    fn load_bf16<'b>(
+        &mut self,
+        device: Device<'b>,
+        arena: &DeviceWeightArena<'b>,
+        exact: &ExactIndex<'_>,
+        name: &str,
+    ) -> Result<Allocation<'b>> {
+        let (_, dtype, part) = exact.get(name)?;
+        ensure!(
+            *dtype == DType::Bf16,
+            "{name}: expected BF16 exact operand, found {dtype:?}"
+        );
+        let raw_len = usize::try_from(part.byte_length)?;
+        let extent = resident::native_operand_bytes(raw_len);
+        let alloc = arena.view(name, extent)?;
+        if extent > raw_len {
+            device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+        }
+        self.copy_part_into(device, part, &alloc, 0)?;
+        Ok(alloc)
+    }
+
+    fn load_rows_bf16<'b>(
+        &mut self,
+        device: Device<'b>,
+        arena: &DeviceWeightArena<'b>,
+        exact: &ExactIndex<'_>,
+        names: &[String],
+    ) -> Result<Allocation<'b>> {
+        let raw_len = exact.rows_bf16_bytes(names)?;
+        let extent = resident::native_operand_bytes(raw_len);
+        let view_name = fitq2_exact_view_key(names);
+        let alloc = arena.view(&view_name, extent)?;
+        if extent > raw_len {
+            device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+        }
+        let mut at = 0usize;
+        for name in names {
+            let (_, _, part) = exact.get(name)?;
+            at += self.copy_part_into(device, part, &alloc, at)?;
+        }
+        ensure!(at == raw_len, "{view_name}: row concat byte count mismatch");
+        Ok(alloc)
+    }
+
+    fn load_f32<'b>(
+        &mut self,
+        device: Device<'b>,
+        arena: &DeviceWeightArena<'b>,
+        exact: &ExactIndex<'_>,
+        name: &str,
+    ) -> Result<Allocation<'b>> {
+        let (_, dtype, part) = exact.get(name)?;
+        let raw_len = usize::try_from(part.byte_length)?;
+        let f32_len = match dtype {
+            DType::F32 => raw_len,
+            DType::Bf16 => raw_len
+                .checked_mul(2)
+                .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
+            other => bail!("{name}: expected BF16 or F32 exact operand, found {other:?}"),
+        };
+        let extent = resident::native_operand_bytes(f32_len);
+        let alloc = arena.view(name, extent)?;
+        if extent > f32_len {
+            device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+        }
+        match dtype {
+            DType::F32 => {
+                self.copy_part_into(device, part, &alloc, 0)?;
+            }
+            DType::Bf16 => {
+                ensure!(raw_len % 2 == 0, "{name}: odd BF16 byte length {raw_len}");
+                let max_raw_chunk = (EXACT_STREAM_CHUNK_BYTES / 3).max(2) & !1;
+                let mut done = 0usize;
+                while done < raw_len {
+                    let step = (raw_len - done).min(max_raw_chunk);
+                    self.read_chunk(part, done as u64, step)?;
+                    let out_bytes = step * 2;
+                    if self.f32_buf.len() < out_bytes {
+                        self.f32_buf.resize(out_bytes, 0);
+                    }
+                    for (idx, chunk) in self.raw_buf[..step].chunks_exact(2).enumerate() {
+                        let bits = u32::from(u16::from_le_bytes([chunk[0], chunk[1]])) << 16;
+                        self.f32_buf[idx * 4..idx * 4 + 4].copy_from_slice(&bits.to_le_bytes());
+                    }
+                    self.peak_transient_bytes = self
+                        .peak_transient_bytes
+                        .max(self.raw_buf.len().saturating_add(self.f32_buf.len()));
+                    let slice = CuteafdDeviceBuffer {
+                        // SAFETY: `done * 2 + out_bytes <= f32_len <= alloc.buffer.bytes`.
+                        ptr: unsafe { alloc.buffer.ptr.cast::<u8>().add(done * 2) }.cast(),
+                        bytes: out_bytes,
+                        ..alloc.buffer
+                    };
+                    device.library.copy_h2d(slice, &self.f32_buf[..out_bytes])?;
+                    done += step;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(alloc)
+    }
+
+    fn load_ple_scale<'b>(
+        &mut self,
+        device: Device<'b>,
+        arena: &DeviceWeightArena<'b>,
+        exact: &ExactIndex<'_>,
+        p: &str,
+    ) -> Result<Allocation<'b>> {
+        let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
+        let mut initial = [0u8; 256];
+        let scale_name = format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale");
+        let scalar = match exact.get_opt(&scale_name) {
+            None => 1.0f32,
+            Some((_, dtype, part)) => match dtype {
+                DType::F32 => {
+                    ensure!(part.byte_length == 4, "{scale_name}: expected 4-byte F32 scalar");
+                    self.read_chunk(part, 0, 4)?;
+                    f32::from_le_bytes(self.raw_buf[..4].try_into().unwrap())
+                }
+                DType::Bf16 => {
+                    ensure!(part.byte_length == 2, "{scale_name}: expected 2-byte BF16 scalar");
+                    self.read_chunk(part, 0, 2)?;
+                    f32::from_bits(u32::from(u16::from_le_bytes([self.raw_buf[0], self.raw_buf[1]])) << 16)
+                }
+                other => bail!("{scale_name}: expected F32 or BF16 scalar, found {other:?}"),
+            },
+        };
+        initial[..4].copy_from_slice(&scalar.to_le_bytes());
+        device.library.copy_h2d(alloc.buffer, &initial)?;
+        Ok(alloc)
+    }
+}
+
+/// Mount all Qwen4 MoE native FITQ 2.0 dense keep-list (`fq6`/`plain8`, FP32 `s_row`,
+/// single-owner `#1061` streaming), exact coordinator operands (norms, HC mixers, GDN `w_ba`
+/// and F32-widened `conv_w`/`a_log`/`dt_bias`, router `gate`, `shared.w_gate`, optional PLE
+/// exact operands), and GPU `TokenEmbedding` into preplanned [`Qwen4Fitq2CoreArenas`] with
+/// ZERO legacy `Exl3Catalog` and ZERO retained dense/planar copies.
+#[allow(clippy::too_many_arguments)]
+pub fn mount_fitq2_core_and_exact<'a>(
+    library: &'a NativeLibrary,
+    devices: &[Device<'a>],
+    arenas: &'a Qwen4Fitq2CoreArenas<'a>,
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+    plan: &Qwen4Fitq2StagingPlan,
+    owners: &[usize],
+    embed_source: EmbedSource,
+) -> Result<MountedFitq2Core<'a>> {
+    plan.validate_rank_vectors()?;
+    ensure!(
+        devices.len() == plan.topology.rtx_ranks
+            && arenas.dense.len() == devices.len()
+            && arenas.exact.len() == devices.len()
+            && owners.len() == cfg.layers,
+        "Qwen4 FITQ 2.0 core mount rank/owner mismatch"
+    );
+    let exact = ExactIndex::from_view(view, cfg.layers)?;
+    let _entry = devices[0].enter()?;
+
+    let (embedding, (model_weights, dense_peak_transient_bytes, exact_peak_transient_bytes)) =
+        TokenEmbedding::load_with(
+            library,
+            embed_source,
+            EmbedPlacement::Gpu,
+            || {
+                let _scope = cuteafd_ffi::memory_ledger::scope("weights");
+                let mut dense_by_rank: Vec<BTreeMap<String, CoreWeights<'a>>> =
+                    Vec::with_capacity(devices.len());
+                let mut dense_peak = 0usize;
+                for (rank, &device) in devices.iter().enumerate() {
+                    let (staged, stats) = device.run(|| {
+                        stage_dense_projections_to_device_arena(
+                            device,
+                            view.snapshot(),
+                            &arenas.dense[rank],
+                            &plan.rtx_dense[rank],
+                        )
+                    })?;
+                    let bound = dense_batch_peak_transient_bytes(&plan.rtx_dense[rank])?;
+                    ensure!(
+                        stats.peak_transient_bytes as u64 <= bound,
+                        "Qwen4 FITQ 2.0 RTX rank {rank} dense staging peak ({}) exceeded bound ({bound})",
+                        stats.peak_transient_bytes
+                    );
+                    dense_peak = dense_peak.max(stats.peak_transient_bytes);
+                    dense_by_rank.push(staged);
+                }
+
+                let mut uploader = ExactStreamUploader::new(view.snapshot());
+                let mixer = devices[0].run(|| -> Result<[Allocation<'a>; 3]> {
+                    let mp = format!("{PREFIX}hyper_connection_mixer");
+                    Ok([
+                        uploader.load_bf16(
+                            devices[0],
+                            &arenas.exact[0],
+                            &exact,
+                            &format!("{mp}.hc_norm.weight"),
+                        )?,
+                        uploader.load_bf16(
+                            devices[0],
+                            &arenas.exact[0],
+                            &exact,
+                            &format!("{mp}.input_mix_weight_down.weight"),
+                        )?,
+                        uploader.load_bf16(
+                            devices[0],
+                            &arenas.exact[0],
+                            &exact,
+                            &format!("{mp}.input_mix_weight_up.weight"),
+                        )?,
+                    ])
+                })?;
+
+                let lm_head = dense_by_rank[0]
+                    .remove("lm_head")
+                    .context("Qwen4 FITQ 2.0 rank 0 dense arena missing lm_head")?;
+                let head = Qwen4Head::Trellis(lm_head);
+
+                let mut layers = Vec::with_capacity(cfg.layers);
+                for (layer, &owner) in owners.iter().enumerate() {
+                    let device = devices[owner];
+                    let exact_arena = &arenas.exact[owner];
+                    let p = format!("{PREFIX}layers.{layer}");
+                    let attention = cfg.attention[layer];
+
+                    let ops = device.run(|| -> Result<HashMap<&'static str, Allocation<'a>>> {
+                        let mut ops = HashMap::new();
+                        for (site, names) in [
+                            ("attn_hyper_connection", ["attn.norm", "attn.w_di", "attn.w_up"]),
+                            ("mlp_hyper_connection", ["mlp.norm", "mlp.w_di", "mlp.w_up"]),
+                        ] {
+                            let sp = format!("{p}.{site}");
+                            ops.insert(
+                                names[0],
+                                uploader.load_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &format!("{sp}.hc_norm.weight"),
+                                )?,
+                            );
+                            ops.insert(
+                                names[1],
+                                uploader.load_rows_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &[
+                                        format!("{sp}.input_mix_weight_down.weight"),
+                                        format!("{sp}.block_inject_weight.weight"),
+                                    ],
+                                )?,
+                            );
+                            ops.insert(
+                                names[2],
+                                uploader.load_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &format!("{sp}.input_mix_weight_up.weight"),
+                                )?,
+                            );
+                        }
+
+                        match attention {
+                            Qwen4Attention::Gdn => {
+                                let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
+                                ops.insert(
+                                    "w_ba",
+                                    uploader.load_rows_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &[a("in_proj_b.weight"), a("in_proj_a.weight")],
+                                    )?,
+                                );
+                                ops.insert(
+                                    "conv_w",
+                                    uploader.load_f32(device, exact_arena, &exact, &a("conv1d.weight"))?,
+                                );
+                                ops.insert(
+                                    "a_log",
+                                    uploader.load_f32(device, exact_arena, &exact, &a("A_log"))?,
+                                );
+                                ops.insert(
+                                    "dt_bias",
+                                    uploader.load_f32(device, exact_arena, &exact, &a("dt_bias"))?,
+                                );
+                                ops.insert(
+                                    "norm_w",
+                                    uploader.load_bf16(device, exact_arena, &exact, &a("norm.weight"))?,
+                                );
+                            }
+                            Qwen4Attention::Full => {
+                                let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
+                                ops.insert(
+                                    "q_norm",
+                                    uploader.load_bf16(device, exact_arena, &exact, &a("q_norm.weight"))?,
+                                );
+                                ops.insert(
+                                    "k_norm",
+                                    uploader.load_bf16(device, exact_arena, &exact, &a("k_norm.weight"))?,
+                                );
+                                ops.insert(
+                                    "iq_norm",
+                                    uploader.load_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("indexer.q_layernorm.weight"),
+                                    )?,
+                                );
+                                ops.insert(
+                                    "ik_norm",
+                                    uploader.load_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("indexer.k_layernorm.weight"),
+                                    )?,
+                                );
+                            }
+                        }
+
+                        ops.insert(
+                            "gate",
+                            uploader.load_bf16(
+                                device,
+                                exact_arena,
+                                &exact,
+                                &format!("{p}.mlp.gate.weight"),
+                            )?,
+                        );
+                        ops.insert(
+                            "shared.w_gate",
+                            uploader.load_bf16(
+                                device,
+                                exact_arena,
+                                &exact,
+                                &format!("{p}.mlp.shared_expert_gate.weight"),
+                            )?,
+                        );
+
+                        if cfg.ple_layers.contains(&layer) {
+                            let e = |leaf: &str| format!("{p}.ple.{leaf}");
+                            ops.insert(
+                                "ple.w_kv",
+                                uploader.load_rows_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &[e("key_proj.weight"), e("value_proj.weight")],
+                                )?,
+                            );
+                            ops.insert(
+                                "ple.norm_key",
+                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_key.weight"))?,
+                            );
+                            ops.insert(
+                                "ple.norm_query",
+                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_query.weight"))?,
+                            );
+                            ops.insert(
+                                "ple.norm_conv",
+                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_conv.weight"))?,
+                            );
+                            ops.insert(
+                                "ple.conv_w",
+                                uploader.load_f32(device, exact_arena, &exact, &e("conv1d.weight"))?,
+                            );
+                            ops.insert(
+                                "ple.scale",
+                                uploader.load_ple_scale(device, exact_arena, &exact, &p)?,
+                            );
+                        }
+                        Ok(ops)
+                    })?;
+
+                    let mut split = BTreeMap::new();
+                    let short_names: &[&str] = match attention {
+                        Qwen4Attention::Gdn => {
+                            &["qkv", "z", "out", "shared.gate", "shared.up", "shared.down"]
+                        }
+                        Qwen4Attention::Full => &[
+                            "q",
+                            "k",
+                            "v",
+                            "index_qk",
+                            "o",
+                            "shared.gate",
+                            "shared.up",
+                            "shared.down",
+                        ],
+                    };
+                    for &short in short_names {
+                        let (_, leaf) = COMPACT_PROJECTIONS
+                            .iter()
+                            .find(|(name, _)| *name == short)
+                            .expect("Qwen4 compact projection name");
+                        let stem = format!("{p}.{leaf}");
+                        let weights = dense_by_rank[owner].remove(&stem).with_context(|| {
+                            format!("Qwen4 FITQ 2.0 rank {owner} dense arena missing {stem}")
+                        })?;
+                        split.insert(short, SplitWeights::Trellis(weights));
+                    }
+
+                    layers.push(Qwen4Layer::from_fitq2_parts(attention, ops, split)?);
+                }
+
+                for (rank, remaining) in dense_by_rank.iter().enumerate() {
+                    ensure!(
+                        remaining.is_empty(),
+                        "Qwen4 FITQ 2.0 rank {rank} left unconsumed dense projections: {:?}",
+                        remaining.keys().collect::<Vec<_>>()
+                    );
+                }
+
+                let model_weights = Qwen4Weights {
+                    layers,
+                    peer_layers: Vec::new(),
+                    mixer,
+                    head,
+                    mtp: None,
+                };
+                model_weights.check_compact_residency()?;
+                let exact_peak = uploader.peak_transient_bytes;
+                Ok((model_weights, dense_peak, exact_peak))
+            },
+            |name, bytes| arenas.exact[0].view(name, bytes),
+        )?;
+
+    embedding.validate_residency(devices[0].id, u64::try_from(arenas.embedding_bytes)?)?;
+    Ok(MountedFitq2Core {
+        embedding,
+        model_weights,
+        dense_peak_transient_bytes,
+        exact_peak_transient_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -2242,6 +3076,711 @@ mod tests {
             "{err:#}"
         );
         assert_layer0_untouched(&spark_arenas, "wrong-sized spark layer 1")?;
+        Ok(())
+    }
+
+    /// Write a self-contained 2-layer (GDN layer 0 + Full layer 1) Qwen4 MoE native FITQ 2.0
+    /// snapshot containing EVERY coordinator exact operand (`embed_tokens`, `hyper_connection_mixer`,
+    /// per-layer HC sites, GDN `in_proj_b`/`in_proj_a`/BF16 `conv1d`/`A_log`/F32 `dt_bias`/`norm`,
+    /// Full norms, router `gate`, `shared_expert_gate`, plus an extra host-mapped PLE shard),
+    /// EVERY dense keep-list `fq6` projection (`lm_head` + layer 0/1 keep-list), and routed experts.
+    fn write_full_coordinator_fitq2_snapshot(
+        dir: &Path,
+    ) -> Result<(Qwen4Config, BTreeMap<String, Vec<u8>>)> {
+        use std::io::Write;
+
+        let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        let (cfg, mut raw_parts) =
+            write_compact_qwen4_fitq2_patterned_snapshot(dir, 2, 4, 1, &spec)?;
+
+        // Append every missing exact coordinator operand required by `mount_fitq2_core_and_exact`
+        // into shard 2 (`model-00002-of-00002.safetensors`, renaming shard 1 to
+        // `model-00001-of-00002.safetensors` per FITQ 2.0 canonical shard naming) and register
+        // them cleanly in `fitq_manifest.json` + `model.safetensors.index.json`.
+        let shard0_name = "model-00001-of-00002.safetensors";
+        let shard1_name = "model-00002-of-00002.safetensors";
+        std::fs::rename(dir.join("model.safetensors"), dir.join(shard0_name))?;
+
+        let mut st_header = serde_json::Map::new();
+        let mut payload = Vec::<u8>::new();
+        let mut exact_records = serde_json::Map::new();
+        let mut extra_weight_map = serde_json::Map::new();
+        let mut pad_idx = 0usize;
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_byte = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u8
+        };
+
+        let mut add_exact = |record_name: String, dtype: &str, shape: Vec<usize>, layer: i64, role: &str| {
+            let elem_bytes: usize = match dtype {
+                "BF16" => 2,
+                "F32" => 4,
+                _ => unreachable!(),
+            };
+            let elems: usize = shape.iter().product();
+            let byte_len = elems * elem_bytes;
+            let bytes: Vec<u8> = match dtype {
+                "BF16" => (0..elems)
+                    .flat_map(|i| {
+                        let val = 0.0625 * ((i % 13) as f32 - 6.0) + (next_byte() as f32) * 1e-4;
+                        ((val.to_bits() >> 16) as u16).to_le_bytes()
+                    })
+                    .collect(),
+                "F32" => (0..elems)
+                    .flat_map(|i| {
+                        let val = -0.25 + 0.03125 * (i % 17) as f32 + (next_byte() as f32) * 1e-5;
+                        val.to_le_bytes()
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            };
+            assert_eq!(bytes.len(), byte_len);
+            if byte_len >= 256 && payload.len() % 256 != 0 {
+                let pad_start = payload.len() as u64;
+                let pad = 256 - (payload.len() % 256);
+                payload.resize(payload.len() + pad, 0);
+                st_header.insert(
+                    format!("__fitq_pad_{pad_idx}"),
+                    serde_json::json!({
+                        "dtype": "U8",
+                        "shape": [pad],
+                        "data_offsets": [pad_start, payload.len() as u64],
+                    }),
+                );
+                pad_idx += 1;
+            }
+            let start = payload.len() as u64;
+            payload.extend_from_slice(&bytes);
+            let end = payload.len() as u64;
+            let part_key = format!("exact_{}", exact_records.len());
+            st_header.insert(
+                part_key.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+            extra_weight_map.insert(part_key.clone(), serde_json::json!(shard1_name));
+            exact_records.insert(
+                record_name.clone(),
+                serde_json::json!({
+                    "kind": "exact",
+                    "dtype": dtype,
+                    "shape": shape,
+                    "layer": layer,
+                    "role": role,
+                    "shard": 1,
+                    "parts": { "data": part_key },
+                }),
+            );
+            raw_parts.insert(record_name, bytes);
+        };
+
+        let h = cfg.hidden;
+        let mp = format!("{PREFIX}hyper_connection_mixer");
+        add_exact(format!("{mp}.hc_norm.weight"), "BF16", vec![4 * h], -1, "norm");
+        add_exact(format!("{mp}.input_mix_weight_down.weight"), "BF16", vec![4, h], -1, "hc");
+        add_exact(format!("{mp}.input_mix_weight_up.weight"), "BF16", vec![h, 4], -1, "hc");
+
+        for layer in 0..cfg.layers {
+            let p = format!("{PREFIX}layers.{layer}");
+            for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let sp = format!("{p}.{site}");
+                add_exact(format!("{sp}.hc_norm.weight"), "BF16", vec![4 * h], layer as i64, "norm");
+                add_exact(
+                    format!("{sp}.input_mix_weight_down.weight"),
+                    "BF16",
+                    vec![4, h],
+                    layer as i64,
+                    "hc",
+                );
+                add_exact(
+                    format!("{sp}.block_inject_weight.weight"),
+                    "BF16",
+                    vec![4, h],
+                    layer as i64,
+                    "hc",
+                );
+                add_exact(
+                    format!("{sp}.input_mix_weight_up.weight"),
+                    "BF16",
+                    vec![h, 4],
+                    layer as i64,
+                    "hc",
+                );
+            }
+            match cfg.attention[layer] {
+                Qwen4Attention::Gdn => {
+                    let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
+                    add_exact(a("in_proj_b.weight"), "BF16", vec![cfg.gdn_value_heads, h], layer as i64, "gdn");
+                    add_exact(a("in_proj_a.weight"), "BF16", vec![cfg.gdn_value_heads, h], layer as i64, "gdn");
+                    // Exercise BOTH BF16->F32 widening (`conv1d`, `A_log`) AND native F32 (`dt_bias`).
+                    add_exact(a("conv1d.weight"), "BF16", vec![cfg.gdn_conv_width(), 1, 4], layer as i64, "gdn");
+                    add_exact(a("A_log"), "BF16", vec![cfg.gdn_value_heads], layer as i64, "gdn");
+                    add_exact(a("dt_bias"), "F32", vec![cfg.gdn_value_heads], layer as i64, "gdn");
+                    add_exact(a("norm.weight"), "BF16", vec![cfg.gdn_head_dim], layer as i64, "gdn");
+                }
+                Qwen4Attention::Full => {
+                    let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
+                    add_exact(a("q_norm.weight"), "BF16", vec![cfg.head_dim], layer as i64, "attn");
+                    add_exact(a("k_norm.weight"), "BF16", vec![cfg.head_dim], layer as i64, "attn");
+                    add_exact(
+                        a("indexer.q_layernorm.weight"),
+                        "BF16",
+                        vec![cfg.index_head_dim],
+                        layer as i64,
+                        "attn",
+                    );
+                    add_exact(
+                        a("indexer.k_layernorm.weight"),
+                        "BF16",
+                        vec![cfg.index_head_dim],
+                        layer as i64,
+                        "attn",
+                    );
+                }
+            }
+            // Note: `mlp.gate.weight` is already written into shard 0 by
+            // `write_compact_qwen4_fitq2_patterned_snapshot`.
+            add_exact(format!("{p}.mlp.shared_expert_gate.weight"), "BF16", vec![1, h], layer as i64, "shared");
+            if cfg.ple_layers.contains(&layer) {
+                let e = |leaf: &str| format!("{p}.ple.{leaf}");
+                add_exact(e("key_proj.weight"), "BF16", vec![h, cfg.ple_dim], layer as i64, "ple");
+                add_exact(e("value_proj.weight"), "BF16", vec![h, cfg.ple_dim], layer as i64, "ple");
+                add_exact(e("norm_key.weight"), "BF16", vec![h], layer as i64, "ple");
+                add_exact(e("norm_query.weight"), "BF16", vec![h], layer as i64, "ple");
+                add_exact(e("norm_conv.weight"), "BF16", vec![h], layer as i64, "ple");
+                add_exact(e("conv1d.weight"), "BF16", vec![cfg.hc_count * h, 1, cfg.ple_conv], layer as i64, "ple");
+                add_exact(
+                    e("ple_embedding.ngram_embedding.weight_scale"),
+                    "BF16",
+                    vec![1],
+                    layer as i64,
+                    "ple",
+                );
+            }
+        }
+        // Extra host-mapped PLE table shard: must stay off GPU coordinator exact arenas!
+        add_exact(
+            format!("{PREFIX}layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+            "BF16",
+            vec![16, 160],
+            0,
+            "ple_host_table",
+        );
+
+        st_header.insert(
+            "__metadata__".into(),
+            serde_json::json!({
+                "format": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            }),
+        );
+        let base_hdr = serde_json::to_vec(&st_header)?;
+        let data_offset = ((8 + base_hdr.len() + 128) as u64).next_multiple_of(256);
+        let total_bytes = (data_offset + payload.len() as u64).next_multiple_of(16384);
+        let final_pad = total_bytes - data_offset - payload.len() as u64;
+        if final_pad > 0 {
+            let pad_start = payload.len() as u64;
+            st_header.insert(
+                "__fitq_shard_pad".into(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": [final_pad],
+                    "data_offsets": [pad_start, pad_start + final_pad],
+                }),
+            );
+        }
+        let mut hdr = serde_json::to_vec(&st_header)?;
+        hdr.resize(data_offset as usize - 8, b' ');
+        let mut f = File::create(dir.join(shard1_name))?;
+        f.write_all(&(hdr.len() as u64).to_le_bytes())?;
+        f.write_all(&hdr)?;
+        f.write_all(&payload)?;
+        f.set_len(total_bytes)?;
+
+        // Update `fitq_manifest.json` and `model.safetensors.index.json`.
+        let manifest_path = dir.join("fitq_manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let shards_arr = manifest["meta"]["shards"].as_array_mut().unwrap();
+        shards_arr[0]["file"] = serde_json::json!(shard0_name);
+        shards_arr.push(serde_json::json!({
+            "file": shard1_name,
+            "bytes": total_bytes,
+            "data_offset": data_offset,
+        }));
+        let tensors = manifest["tensors"].as_object_mut().unwrap();
+        for (k, v) in exact_records {
+            tensors.insert(k, v);
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+        let wm = index["weight_map"].as_object_mut().unwrap();
+        for v in wm.values_mut() {
+            *v = serde_json::json!(shard0_name);
+        }
+        for (k, v) in extra_weight_map {
+            wm.insert(k, v);
+        }
+        std::fs::write(&index_path, serde_json::to_vec_pretty(&index)?)?;
+
+        // Also stash `embed_tokens.weight` raw bytes from shard 0 for D2H verification.
+        let view = CheckpointView::select(dir, CoreView::Original)?;
+        let emb_rec = view
+            .fitq2()
+            .unwrap()
+            .records
+            .get(&format!("{PREFIX}embed_tokens.weight"))
+            .unwrap();
+        let emb_part = PhysicalPart::from_record(emb_rec, "data")?;
+        let mut emb_bytes = vec![0u8; emb_part.byte_length as usize];
+        let mut sf = File::open(dir.join(&emb_part.shard))?;
+        sf.seek(SeekFrom::Start(emb_part.byte_offset))?;
+        sf.read_exact(&mut emb_bytes)?;
+        raw_parts.insert(format!("{PREFIX}embed_tokens.weight"), emb_bytes);
+
+        Ok((cfg, raw_parts))
+    }
+
+    /// `#930` Part 3: verify `Qwen4Fitq2CoreArenas::allocate` + `mount_fitq2_core_and_exact`
+    /// end-to-end on real CPU `Fixture::build_for_tests()` across `1x RTX` and `2x RTX`:
+    /// - `Qwen4Weights::check_compact_residency()` passes (all keep-list projections `fq6`
+    ///   `Exl3Codebook::FitqF32` with FP32 `s_row`, ZERO BF16/E4M3 duplicate copies).
+    /// - `TokenEmbedding` lands verbatim in rank 0's exact arena (`embedding.table`).
+    /// - Packed BF16 pairs (`w_ba`, `attn.w_di`), BF16->F32 widened tensors (`conv_w`, `a_log`),
+    ///   and native F32 tensors (`dt_bias`) match D2H byte-for-byte.
+    /// - Host-mapped PLE table shards are excluded from GPU coordinator exact arenas.
+    #[test]
+    fn mount_fitq2_core_and_exact_mounts_dense_and_exact_operands_across_1x_and_2x_rtx() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        for gpu in [0, 1] {
+            fixture.configure_memory(&library, gpu, 1 << 30)?;
+        }
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let (cfg, raw_parts) = write_full_coordinator_fitq2_snapshot(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open_with_config(&view, cfg.clone())?;
+        let exact_ckpt = super::super::fitq2_startup::fitq2_exact_checkpoint(&view, cfg.layers)?;
+        let emb_name = format!("{PREFIX}embed_tokens.weight");
+        let emb_idx = exact_ckpt
+            .tensors
+            .binary_search_by(|t| t.meta.name.as_str().cmp(&emb_name))
+            .map_err(|_| anyhow::anyhow!("missing embed_tokens in fitq2_exact_checkpoint"))?;
+        let emb_tensor = &exact_ckpt.tensors[emb_idx];
+        let embed_source = EmbedSource::new(
+            &exact_ckpt.snapshot,
+            &emb_tensor.shard,
+            &emb_tensor.meta,
+            cfg.hidden,
+        )?;
+
+        let read_d2h = |device: Device<'_>, alloc: &Allocation<'_>, len: usize| -> Result<Vec<u8>> {
+            let mut out = vec![0u8; len];
+            device.run(|| {
+                library.copy_d2h_quiescent(
+                    &mut out,
+                    CuteafdDeviceBuffer {
+                        bytes: len,
+                        ..alloc.buffer
+                    },
+                )
+            })?;
+            Ok(out)
+        };
+
+        for rtx in [1usize, 2] {
+            let devices: Vec<Device<'_>> = (0..rtx)
+                .map(|id| Device {
+                    library: &library,
+                    id: id as i32,
+                })
+                .collect();
+            let topo = Qwen4Fitq2Topology::new(rtx, 0, 2, 2, 2048, 1, 64, MountMode::DirectMount)?;
+            let owners = topo.layer_owners(None)?;
+            let prefill = ResolvedFitq2Prefill {
+                core: Policy::Exact,
+                rtx_routed: Policy::Exact,
+                spark_routed: None,
+            };
+            let plan = Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topo,
+                None,
+                prefill,
+                ExpertTileOrder::InputMajor,
+            )?;
+
+            let arenas =
+                Qwen4Fitq2CoreArenas::allocate(&devices, &view, &cfg, &plan, &owners, true)?;
+            // Host-mapped PLE shard must NEVER be placed in GPU coordinator exact arenas.
+            for arena in &arenas.exact {
+                assert!(
+                    arena
+                        .layout()
+                        .views()
+                        .keys()
+                        .all(|k| !k.contains("ngram_embedding.shard_")),
+                    "host-mapped PLE shard leaked into GPU exact arena: {:?}",
+                    arena.layout().views().keys().collect::<Vec<_>>()
+                );
+            }
+
+            let mounted = mount_fitq2_core_and_exact(
+                &library,
+                &devices,
+                &arenas,
+                &view,
+                &cfg,
+                &plan,
+                &owners,
+                embed_source.clone(),
+            )?;
+            mounted.model_weights.check_compact_residency()?;
+            assert_eq!(mounted.model_weights.layers.len(), 2);
+            assert_eq!(mounted.model_weights.layers[0].device()?, 0);
+            assert_eq!(mounted.model_weights.layers[1].device()?, if rtx == 2 { 1 } else { 0 });
+
+            // 1. Embedding table landed verbatim in rank 0's exact arena (`embedding.table`).
+            assert_eq!(mounted.embedding.verify_resident()?, raw_parts[&emb_name].len());
+            let emb_alloc = arenas.exact[0].view("embedding.table", raw_parts[&emb_name].len())?;
+            let got_emb = read_d2h(devices[0], &emb_alloc, raw_parts[&emb_name].len())?;
+            assert_eq!(got_emb, raw_parts[&emb_name], "rtx={rtx} embed_tokens mismatch");
+
+            // 2. GDN layer 0 exact packed pairs (`w_ba`, `attn.w_di`), widened BF16->F32
+            //    (`conv_w`, `a_log`), and native F32 (`dt_bias`).
+            let l0 = &mounted.model_weights.layers[0];
+            let p0 = format!("{PREFIX}layers.0");
+            let want_w_ba: Vec<u8> = raw_parts[&format!("{p0}.linear_attn.in_proj_b.weight")]
+                .iter()
+                .chain(&raw_parts[&format!("{p0}.linear_attn.in_proj_a.weight")])
+                .copied()
+                .collect();
+            let got_w_ba = read_d2h(
+                devices[0],
+                l0.operands().find(|(n, _)| *n == "w_ba").unwrap().1,
+                want_w_ba.len(),
+            )?;
+            assert_eq!(got_w_ba, want_w_ba, "rtx={rtx} w_ba concat mismatch");
+
+            let want_w_di: Vec<u8> = raw_parts
+                [&format!("{p0}.attn_hyper_connection.input_mix_weight_down.weight")]
+                .iter()
+                .chain(&raw_parts[&format!("{p0}.attn_hyper_connection.block_inject_weight.weight")])
+                .copied()
+                .collect();
+            let got_w_di = read_d2h(
+                devices[0],
+                l0.operands().find(|(n, _)| *n == "attn.w_di").unwrap().1,
+                want_w_di.len(),
+            )?;
+            assert_eq!(got_w_di, want_w_di, "rtx={rtx} attn.w_di concat mismatch");
+
+            let widen_bf16 = |src: &[u8]| -> Vec<u8> {
+                src.chunks_exact(2)
+                    .flat_map(|c| {
+                        let bits = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
+                        bits.to_le_bytes()
+                    })
+                    .collect()
+            };
+            let want_conv = widen_bf16(&raw_parts[&format!("{p0}.linear_attn.conv1d.weight")]);
+            let got_conv = read_d2h(
+                devices[0],
+                l0.operands().find(|(n, _)| *n == "conv_w").unwrap().1,
+                want_conv.len(),
+            )?;
+            assert_eq!(got_conv, want_conv, "rtx={rtx} conv_w BF16->F32 widening mismatch");
+
+            let want_alog = widen_bf16(&raw_parts[&format!("{p0}.linear_attn.A_log")]);
+            let got_alog = read_d2h(
+                devices[0],
+                l0.operands().find(|(n, _)| *n == "a_log").unwrap().1,
+                want_alog.len(),
+            )?;
+            assert_eq!(got_alog, want_alog, "rtx={rtx} a_log BF16->F32 widening mismatch");
+
+            let want_dt = &raw_parts[&format!("{p0}.linear_attn.dt_bias")];
+            let got_dt = read_d2h(
+                devices[0],
+                l0.operands().find(|(n, _)| *n == "dt_bias").unwrap().1,
+                want_dt.len(),
+            )?;
+            assert_eq!(got_dt.as_slice(), want_dt.as_slice(), "rtx={rtx} dt_bias F32 mismatch");
+
+            // 2b. Full/PLE layer 1 exact operands (`ple.w_kv` concat, `ple.conv_w` widened,
+            //     and 256-byte `ple.scale` with BF16->F32 scalar) on its owning rank.
+            if let Some(&ple_layer) = cfg.ple_layers.first() {
+                let ple_dev = devices[owners[ple_layer]];
+                let lp = &mounted.model_weights.layers[ple_layer];
+                let pp = format!("{PREFIX}layers.{ple_layer}");
+                let want_ple_kv: Vec<u8> = raw_parts[&format!("{pp}.ple.key_proj.weight")]
+                    .iter()
+                    .chain(&raw_parts[&format!("{pp}.ple.value_proj.weight")])
+                    .copied()
+                    .collect();
+                let got_ple_kv = read_d2h(
+                    ple_dev,
+                    lp.operands().find(|(n, _)| *n == "ple.w_kv").unwrap().1,
+                    want_ple_kv.len(),
+                )?;
+                assert_eq!(got_ple_kv, want_ple_kv, "rtx={rtx} ple.w_kv concat mismatch");
+                let want_ple_conv = widen_bf16(&raw_parts[&format!("{pp}.ple.conv1d.weight")]);
+                let got_ple_conv = read_d2h(
+                    ple_dev,
+                    lp.operands().find(|(n, _)| *n == "ple.conv_w").unwrap().1,
+                    want_ple_conv.len(),
+                )?;
+                assert_eq!(got_ple_conv, want_ple_conv, "rtx={rtx} ple.conv_w widening mismatch");
+                let mut want_scale = vec![0u8; 256];
+                let scale_bf16 = &raw_parts[&format!("{pp}.ple.ple_embedding.ngram_embedding.weight_scale")];
+                let scale_f32 = f32::from_bits(
+                    u32::from(u16::from_le_bytes([scale_bf16[0], scale_bf16[1]])) << 16,
+                );
+                want_scale[..4].copy_from_slice(&scale_f32.to_le_bytes());
+                let got_scale = read_d2h(
+                    ple_dev,
+                    lp.operands().find(|(n, _)| *n == "ple.scale").unwrap().1,
+                    256,
+                )?;
+                assert_eq!(got_scale, want_scale, "rtx={rtx} ple.scale mismatch");
+            }
+
+            // 3. `lm_head` staged as `Qwen4Head::Trellis(CoreWeights)` (`Exl3Codebook::FitqF32`,
+            //    bits == FITQ_Q4K6) matching `#1061` host oracle byte-for-byte!
+            let Qwen4Head::Trellis(head) = &mounted.model_weights.head else {
+                bail!("expected Qwen4Head::Trellis on native FITQ 2.0");
+            };
+            assert_eq!(head.codebook, cuteafd_loader_io::Exl3Codebook::FitqF32);
+            assert_eq!(head.bits, FITQ_Q4K6);
+            let host_r0 = stage_rtx_rank_to_host(dir.path(), &plan, 0)?;
+            let want_head_trellis = host_r0.dense_sink.view_bytes("lm_head.trellis")?;
+            let got_head_trellis = read_d2h(devices[0], &head.payload, want_head_trellis.len())?;
+            assert_eq!(got_head_trellis.as_slice(), want_head_trellis, "rtx={rtx} lm_head trellis mismatch");
+        }
+        Ok(())
+    }
+
+    /// `#930` Part 3: real CPU `Fixture::build_for_tests()` mount of Qwen4 MoE native FITQ 2.0
+    /// RTX routed experts through shared `Exl3Tp2Weights::load_fitq2` for BOTH `1x RTX`
+    /// (`RtxShard::Whole`, `rtx-tp1`) and `2x RTX` (`RtxShard::Tp2`, `rtx-tp2`), verifying:
+    /// - ZERO legacy `Exl3Catalog`,
+    /// - fail-closed refusal BEFORE any CUDA allocation on undersized budget,
+    /// - single rank-wide `DeviceWeightArena` allocation per rank on admitted budget,
+    /// - zero device-free mismatches on teardown.
+    #[test]
+    fn qwen4_fitq2_rtx_routed_load_fitq2_mounts_whole_and_tp2_without_exl3_catalog() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_LOAD_FITQ2_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "families::qwen4::fitq2_weights::tests::qwen4_fitq2_rtx_routed_load_fitq2_mounts_whole_and_tp2_without_exl3_catalog",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "qwen4 load_fitq2 child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use crate::shared::experts::rtx::{exl3::Exl3Tp2Weights, RtxShard};
+        use cuteafd_core::ExpertGeometry;
+        use cuteafd_loader_placement::V41Exl3Layer;
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::package_root_beside;
+
+        let geom = ExpertGeometry::QWEN4_MOE;
+        cuteafd_core::set_expert_geometry(geom).map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        for gpu in [0, 1] {
+            fixture.configure_memory(&library, gpu, 4 << 30)?;
+        }
+
+        let snap_dir = tempfile::tempdir_in(fixture.directory())?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir_in(fixture.directory())?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let pkg_root = package_root_beside(&manifest, &catalog.package_name())?;
+
+        // 1. 1x RTX (`RtxShard::Whole`, `rtx-tp1`), onboard 2 layers (`layers 0..2`) to verify
+        //    both `spark == false` provenance and non-positional layer-prefix checks.
+        let topo1 = Qwen4Fitq2Topology::new(1, 2, 2, 40, 2048, 1, 64, MountMode::DirectMount)?;
+        let bank1 = verify_program_bank(
+            &catalog,
+            &topo1,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let plan1 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo1,
+            None,
+            bank1.resolved_prefill,
+            bank1.tile_order,
+        )?;
+        let dev0 = Device {
+            library: &library,
+            id: 0,
+        };
+        let rtx_tp1_pkg = pkg_root.join("rtx-tp1");
+        assert!(!plan1.rtx_routed[0][0].1.spark && !plan1.rtx_routed[0][1].1.spark);
+        assert!(plan1.spark_routed[0][0].1.spark);
+        let l0_whole = vec![(V41Exl3Layer::Backbone(0), plan1.rtx_routed[0][0].1.clone())];
+
+        // 1a. BLOCKER 1 (`spark=true` plan) and IMPORTANT 3 (swapped layer-prefix plan) fail
+        //     closed inside `Exl3Tp2Weights::load_fitq2` BEFORE any CUDA allocation.
+        let allocs_before = fixture.events()?.matches('D').count();
+        let mut spark_tagged = plan1.rtx_routed[0][0].1.clone();
+        spark_tagged.spark = true;
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                dev0,
+                geom,
+                &view,
+                &rtx_tp1_pkg,
+                RtxShard::Whole,
+                vec![(V41Exl3Layer::Backbone(0), spark_tagged)],
+                2048,
+                2 << 30,
+                bank1.resolved_prefill.rtx_routed,
+            )
+            .is_err(),
+            "Exl3Tp2Weights::load_fitq2 must reject spark=true plan before allocation"
+        );
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                dev0,
+                geom,
+                &view,
+                &rtx_tp1_pkg,
+                RtxShard::Whole,
+                vec![
+                    (V41Exl3Layer::Backbone(0), plan1.rtx_routed[0][1].1.clone()),
+                    (V41Exl3Layer::Backbone(1), plan1.rtx_routed[0][0].1.clone()),
+                ],
+                2048,
+                2 << 30,
+                bank1.resolved_prefill.rtx_routed,
+            )
+            .is_err(),
+            "Exl3Tp2Weights::load_fitq2 must reject swapped layer prefixes before allocation"
+        );
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // 1b. Undersized budget fails closed BEFORE any CUDA allocation.
+        let err = Exl3Tp2Weights::load_fitq2(
+            dev0,
+            geom,
+            &view,
+            &rtx_tp1_pkg,
+            RtxShard::Whole,
+            l0_whole.clone(),
+            2048,
+            1 << 20,
+            bank1.resolved_prefill.rtx_routed,
+        )
+        .err()
+        .context("1 MiB budget must reject Qwen4 MoE Whole layer 0 before allocation")?
+        .to_string();
+        assert!(err.contains("resident") || err.contains("budget"), "{err}");
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // 1c. Full budget mounts cleanly into exactly ONE rank-wide `DeviceWeightArena`.
+        let whole = Exl3Tp2Weights::load_fitq2(
+            dev0,
+            geom,
+            &view,
+            &rtx_tp1_pkg,
+            RtxShard::Whole,
+            l0_whole,
+            2048,
+            2 << 30,
+            bank1.resolved_prefill.rtx_routed,
+        )?;
+        assert_eq!(whole.layers(), &[0]);
+        assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
+        drop(whole);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+
+        // 2. 2x RTX (`RtxShard::Tp2`, `rtx-tp2`), onboard 1 layer (`layer 0`) across GPUs 0 & 1.
+        let topo2 = Qwen4Fitq2Topology::new(2, 2, 1, 40, 2048, 1, 64, MountMode::DirectMount)?;
+        let bank2 = verify_program_bank(
+            &catalog,
+            &topo2,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+        )?;
+        let plan2 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo2,
+            None,
+            bank2.resolved_prefill,
+            bank2.tile_order,
+        )?;
+        let rtx_tp2_pkg = pkg_root.join("rtx-tp2");
+        let mut tp2_weights = Vec::with_capacity(2);
+        for rank in 0..2 {
+            let dev = Device {
+                library: &library,
+                id: rank as i32,
+            };
+            let before = fixture.events()?.matches('D').count();
+            let w = Exl3Tp2Weights::load_fitq2(
+                dev,
+                geom,
+                &view,
+                &rtx_tp2_pkg,
+                RtxShard::Tp2 { rank: rank as u8 },
+                vec![(V41Exl3Layer::Backbone(0), plan2.rtx_routed[rank][0].1.clone())],
+                2048,
+                2 << 30,
+                bank2.resolved_prefill.rtx_routed,
+            )?;
+            assert_eq!(w.layers(), &[0]);
+            assert_eq!(fixture.events()?.matches('D').count() - before, 1);
+            tp2_weights.push(w);
+        }
+        drop(tp2_weights);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         Ok(())
     }
 }

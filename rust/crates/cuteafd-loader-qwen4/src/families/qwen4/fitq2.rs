@@ -1552,7 +1552,8 @@ fn load_installed_manifests(
         .collect()
 }
 
-fn package_root_beside(manifest_path: &Path, pkg: &str) -> Result<PathBuf> {
+/// Resolve the installed EXL3 routed package directory (`exl3/<pkg>`) beside `PROGRAMS.json`.
+pub fn package_root_beside(manifest_path: &Path, pkg: &str) -> Result<PathBuf> {
     let parent = manifest_path
         .parent()
         .context("PROGRAMS.json path has no parent directory")?;
@@ -1982,10 +1983,29 @@ pub struct ProgramBankVerification {
     pub dense_core_programs: Vec<String>,
     pub compact_stage_programs: Vec<String>,
     pub resolved_prefill: ResolvedFitq2Prefill,
+    /// Option-C routed expert tile storage order declared by every verified RTX/Spark manifest.
+    pub tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     /// Verified dense-core projection/head scratch and stage charges from `PROGRAMS.json`.
     pub core_charges: CoreCharges,
 }
 
+fn parse_fitq2_routed_layout(
+    manifest: &Value,
+    path: &Path,
+) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    match manifest.get("fitq2_routed_layout").and_then(Value::as_str) {
+        Some("option_c_input_major") => Ok(ExpertTileOrder::InputMajor),
+        Some("option_c_n64_major") => Ok(ExpertTileOrder::N64Major),
+        other => bail!(
+            "{}: native FITQ 2.0 routed export requires explicit Option-C fitq2_routed_layout \
+             (\"option_c_input_major\" or \"option_c_n64_major\"), got {other:?}",
+            path.display()
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_exl3_manifest_entry(
     manifest: &Value,
     path: &Path,
@@ -1998,7 +2018,7 @@ fn validate_exl3_manifest_entry(
     expected_capacity: u32,
     expected_a8: bool,
     is_spark: bool,
-) -> Result<()> {
+) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
     ensure!(
         manifest["capacity"].as_u64() == Some(u64::from(expected_capacity)),
         "{}: capacity mismatch (expected {expected_capacity})",
@@ -2012,15 +2032,13 @@ fn validate_exl3_manifest_entry(
         "{}: Qwen4 MoE geometry mismatch (expected H=2048, I={expected_intermediate}, E={expected_experts}, K=8)",
         path.display()
     );
-    if let Some(compute) = manifest.get("compute") {
-        ensure!(
-            *compute == serde_json::json!(expected_compute),
-            "{}: compute target {compute} != {expected_compute:?}",
-            path.display()
-        );
-    } else if is_spark {
-        bail!("{}: Spark EXL3 manifest missing compute target [12, 1]", path.display());
-    }
+    ensure!(
+        manifest.get("compute") == Some(&serde_json::json!(expected_compute)),
+        "{}: compute target {:?} != {expected_compute:?} (requires exact SM{} manifest)",
+        path.display(),
+        manifest.get("compute"),
+        if is_spark { "121" } else { "120" }
+    );
     if let Some(sms) = expected_sms {
         ensure!(
             manifest["sms"].as_u64() == Some(sms)
@@ -2056,9 +2074,12 @@ fn validate_exl3_manifest_entry(
         path.display()
     );
     ensure!(
-        !manifest["row_addresses"].as_bool().unwrap_or(false),
-        "{}: FITQ 2.0 routed exports forbid row_addresses merged-wave forms",
-        path.display()
+        manifest
+            .get("row_addresses")
+            .is_none_or(|v| v.as_bool() == Some(false)),
+        "{}: FITQ 2.0 routed exports forbid row_addresses merged-wave forms (got {:?})",
+        path.display(),
+        manifest.get("row_addresses")
     );
     let actual_a8 = manifest.get("activations").and_then(Value::as_str) == Some("a8");
     if expected_capacity <= ROUTED_DECODE_ROWS {
@@ -2073,6 +2094,7 @@ fn validate_exl3_manifest_entry(
         "{}: activations mismatch (expected a8={expected_a8}, found a8={actual_a8})",
         path.display()
     );
+    let tile_order = parse_fitq2_routed_layout(manifest, path)?;
     if expected_a8 && is_spark {
         ensure!(
             manifest
@@ -2081,6 +2103,19 @@ fn validate_exl3_manifest_entry(
                 == Some(true),
             "{}: Spark FITQ A8 prefill requires fitq_ws_a8.shared_fc1_rotation=true",
             path.display()
+        );
+    }
+    Ok(tile_order)
+}
+
+fn ensure_no_segments_program(dir: &Path) -> Result<()> {
+    let rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
+    for suffix in [format!("m{rows}-segments"), format!("m{rows}-segments-a8")] {
+        let seg_manifest = dir.join(&suffix).join("v41_exl3.json");
+        ensure!(
+            !seg_manifest.exists(),
+            "{}: native Option-C FITQ 2.0 forbids row-addressed segments program ({suffix})",
+            dir.display()
         );
     }
     Ok(())
@@ -2190,6 +2225,22 @@ pub fn verify_program_bank(
     let dense_core_programs = core_charges.programs.clone();
 
     // 4. Verify RTX routed program bank when any layers are onboarded.
+    let mut resolved_tile_order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
+    let mut record_tile_order = |order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+                                 path: &Path|
+     -> Result<()> {
+        if let Some(prev) = resolved_tile_order {
+            ensure!(
+                prev == order,
+                "{}: FITQ 2.0 routed Option-C tile order {order:?} disagrees with previously \
+                 verified {prev:?}",
+                path.display()
+            );
+        } else {
+            resolved_tile_order = Some(order);
+        }
+        Ok(())
+    };
     let mut rtx_layouts = Vec::new();
     if topology.onboard_layers > 0 {
         ensure!(
@@ -2197,12 +2248,13 @@ pub fn verify_program_bank(
             "missing Qwen4 MoE FITQ 2.0 RTX layout directory {}",
             rtx_dir.display()
         );
+        ensure_no_segments_program(&rtx_dir)?;
         for &cap in &capacities {
             let a16_path = rtx_dir.join(format!("m{cap}/v41_exl3.json"));
             let a16_val: Value = serde_json::from_slice(
                 &fs::read(&a16_path).with_context(|| format!("missing RTX program key {}", a16_path.display()))?,
             )?;
-            validate_exl3_manifest_entry(
+            let order = validate_exl3_manifest_entry(
                 &a16_val,
                 &a16_path,
                 [12, 0],
@@ -2215,13 +2267,14 @@ pub fn verify_program_bank(
                 false,
                 false,
             )?;
+            record_tile_order(order, &a16_path)?;
             if resolved_prefill.rtx_routed.routed_a8(cap) {
                 let a8_path = rtx_dir.join(format!("m{cap}-a8/v41_exl3.json"));
                 let a8_val: Value = serde_json::from_slice(
                     &fs::read(&a8_path)
                         .with_context(|| format!("missing RTX A8 program key {}", a8_path.display()))?,
                 )?;
-                validate_exl3_manifest_entry(
+                let order = validate_exl3_manifest_entry(
                     &a8_val,
                     &a8_path,
                     [12, 0],
@@ -2234,6 +2287,7 @@ pub fn verify_program_bank(
                     true,
                     false,
                 )?;
+                record_tile_order(order, &a8_path)?;
             }
         }
         rtx_layouts.push(rtx_part0.layout_name);
@@ -2253,13 +2307,14 @@ pub fn verify_program_bank(
                 "missing Qwen4 MoE FITQ 2.0 Spark program bank layout {}",
                 dir.display()
             );
+            ensure_no_segments_program(&dir)?;
             for &cap in &capacities {
                 let a16_path = dir.join(format!("m{cap}/v41_exl3.json"));
                 let a16_val: Value = serde_json::from_slice(
                     &fs::read(&a16_path)
                         .with_context(|| format!("missing Spark program key {}", a16_path.display()))?,
                 )?;
-                validate_exl3_manifest_entry(
+                let order = validate_exl3_manifest_entry(
                     &a16_val,
                     &a16_path,
                     [12, 1],
@@ -2272,13 +2327,14 @@ pub fn verify_program_bank(
                     false,
                     true,
                 )?;
+                record_tile_order(order, &a16_path)?;
                 if spark_prefill.routed_a8(cap) {
                     let a8_path = dir.join(format!("m{cap}-a8/v41_exl3.json"));
                     let a8_val: Value = serde_json::from_slice(
                         &fs::read(&a8_path)
                             .with_context(|| format!("missing Spark A8 program key {}", a8_path.display()))?,
                     )?;
-                    validate_exl3_manifest_entry(
+                    let order = validate_exl3_manifest_entry(
                         &a8_val,
                         &a8_path,
                         [12, 1],
@@ -2291,11 +2347,16 @@ pub fn verify_program_bank(
                         true,
                         true,
                     )?;
+                    record_tile_order(order, &a8_path)?;
                 }
             }
             spark_layouts.push(part.layout_name);
         }
     }
+
+    let tile_order = resolved_tile_order.context(
+        "Qwen4 MoE FITQ 2.0 program bank verified zero RTX/Spark routed manifests",
+    )?;
 
     Ok(ProgramBankVerification {
         package_name: pkg_name,
@@ -2304,6 +2365,7 @@ pub fn verify_program_bank(
         dense_core_programs,
         compact_stage_programs,
         resolved_prefill,
+        tile_order,
         core_charges,
     })
 }
@@ -2333,6 +2395,10 @@ pub mod test_fixture {
         pub fused_gate_up: bool,
         /// Include an inactive `mtp.layers.0.mlp.experts.0.down_proj.weight` record.
         pub include_mtp: bool,
+        /// When true and `routed_codes.len() == 2`, assign `routed_codes[0]` to contiguous
+        /// lower half `0..E/2` (EP group 0) and `routed_codes[1]` to `E/2..E` (EP group 1)
+        /// instead of alternating `expert % 2` (for testing asymmetric EP group pricing).
+        pub routed_codes_by_contiguous_ep_half: bool,
     }
 
     impl Qwen4Fitq2FixtureSpec {
@@ -2343,6 +2409,7 @@ pub mod test_fixture {
                 a8_block_size: None,
                 fused_gate_up: false,
                 include_mtp: true,
+                routed_codes_by_contiguous_ep_half: false,
             }
         }
 
@@ -2353,6 +2420,7 @@ pub mod test_fixture {
                 a8_block_size: None,
                 fused_gate_up: false,
                 include_mtp: true,
+                routed_codes_by_contiguous_ep_half: false,
             }
         }
     }
@@ -2780,7 +2848,12 @@ pub mod test_fixture {
         for layer in 0..cfg.layers {
             let shard_idx = (layer / 10).min(total_shards - 1);
             for expert in 0..cfg.experts {
-                let (cname, words, unit) = routed_specs[expert % routed_specs.len()];
+                let code_idx = if spec.routed_codes_by_contiguous_ep_half && routed_specs.len() == 2 {
+                    usize::from(expert >= cfg.experts / 2)
+                } else {
+                    expert % routed_specs.len()
+                };
+                let (cname, words, unit) = routed_specs[code_idx];
                 let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
                     add_packed(
@@ -2948,7 +3021,7 @@ pub mod test_fixture {
 
     /// Install a complete synthetic `PROGRAMS.json` for either `"fq6"` (`fitq_q4k6`, bits 6)
     /// or `"plain8"` (`fitq_plain8`, bits 8) dense core, plus `exl3/exl3-qwen4moe-k<tag>-fitq/`
-    /// across `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8` Sparks.
+    /// across `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8` Sparks (`option_c_input_major`).
     pub fn install_fitq2_program_bank_for_core(
         root: &Path,
         pair: [usize; 2],
@@ -2957,6 +3030,31 @@ pub mod test_fixture {
         spark_ship_a8: bool,
         dense_srow_bytes: u64,
         dense_ship_a8: bool,
+    ) -> Result<PathBuf> {
+        install_fitq2_program_bank_with_tile_order(
+            root,
+            pair,
+            core_code,
+            rtx_ship_a8,
+            spark_ship_a8,
+            dense_srow_bytes,
+            dense_ship_a8,
+            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+        )
+    }
+
+    /// Install a complete synthetic Option-C `PROGRAMS.json` + `exl3/exl3-qwen4moe-k<tag>-fitq/`
+    /// program bank for an explicit [`ExpertTileOrder`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_fitq2_program_bank_with_tile_order(
+        root: &Path,
+        pair: [usize; 2],
+        core_code: &str,
+        rtx_ship_a8: bool,
+        spark_ship_a8: bool,
+        dense_srow_bytes: u64,
+        dense_ship_a8: bool,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
         let manifest_path = root.join("PROGRAMS.json");
@@ -3112,6 +3210,7 @@ pub mod test_fixture {
                 "fp32",
                 rtx_ship_a8,
                 false,
+                tile_order,
             )?;
         }
 
@@ -3145,6 +3244,7 @@ pub mod test_fixture {
                 "bf16",
                 spark_ship_a8,
                 true,
+                tile_order,
             )?;
         }
 
@@ -3163,7 +3263,14 @@ pub mod test_fixture {
         output_dtype: &str,
         ship_a8: bool,
         is_spark: bool,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        let layout_tag = match tile_order {
+            ExpertTileOrder::InputMajor => "option_c_input_major",
+            ExpertTileOrder::N64Major => "option_c_n64_major",
+        };
+        let sms_val = sms.unwrap_or(188);
         for &cap in caps {
             let mut variants = vec![(format!("m{cap}"), false)];
             if ship_a8 && cap > ROUTED_DECODE_ROWS {
@@ -3172,41 +3279,103 @@ pub mod test_fixture {
             for (subdir, is_a8) in variants {
                 let path = dir.join(subdir);
                 fs::create_dir_all(&path)?;
-                let scratch = u64::from(cap) * (width as u64) * if is_a8 { 3 } else { 2 };
+                let routed = cap as usize * 8;
+                let ws_words = if is_a8 { 4_195_712usize } else { 194usize };
+                let out_elem_bytes = if output_dtype == "fp32" { 4usize } else { 2usize };
+                let out_torch_dtype = if output_dtype == "fp32" {
+                    "torch.float32"
+                } else {
+                    "torch.bfloat16"
+                };
                 let mut doc = json!({
+                    "schema": "cuteafd.v41-exl3-aot.v1",
+                    "sparkinfer_revision": "fitq2-test-rev",
                     "compute": compute,
+                    "sms": sms_val,
                     "capacity": cap,
+                    "decode_capacity": cap <= ROUTED_DECODE_ROWS,
                     "hidden": 2048,
                     "intermediate": width,
                     "experts": experts,
                     "top_k": 8,
+                    "activation": "silu",
+                    "swiglu_limit": Value::Null,
                     "codebook": "fitq",
                     "fitq_srow_bytes": 4,
+                    "fitq2_routed_layout": layout_tag,
                     "bits": pair,
                     "output_dtype": output_dtype,
                     "input_format": "bf16",
+                    "direct": false,
+                    "route_block": if is_a8 { 64 } else { 8 },
+                    "warp_specialized": is_a8,
+                    "tile": [64, 256, 64, 256],
+                    "blocks_per_sm": 1,
                     "descriptor_rows": 3,
-                    "trellis_lut": {"bytes": 32},
-                    "buffers": {
-                        "scratch": {
-                            "allocation": "scratch",
-                            "dtype": "torch.float32",
-                            "bytes": scratch,
-                            "zero_on_create": false,
+                    "trellis_lut": {"file": "trellis_lut.bin", "bytes": 4096, "sha256": "00"},
+                    "objects": [
+                        {
+                            "label": "v41_exl3_core",
+                            "pointer_slots": if is_a8 {
+                                vec!["up_suh_ptr", "down_svh_ptr", "output_ptr"]
+                            } else {
+                                vec!["up_suh_ptr"]
+                            },
+                            "scalar_slots": if is_a8 {
+                                vec!["active_m", "accum_shift"]
+                            } else {
+                                vec!["active_m"]
+                            },
+                        },
+                        {
+                            "label": "v41_exl3_sum",
+                            "pointer_slots": ["fc2_ptr", "output_ptr"],
+                            "scalar_slots": ["active_m"],
                         }
+                    ],
+                    "buffers": {
+                        "fc2": {
+                            "bytes": routed * 2048 * 2,
+                            "dtype": "torch.float16",
+                            "allocation": "fc2",
+                            "zero_on_create": false,
+                        },
+                        "output": {
+                            "bytes": cap as usize * 2048 * out_elem_bytes,
+                            "dtype": out_torch_dtype,
+                            "allocation": "output",
+                            "zero_on_create": false,
+                        },
+                        "workspace": {
+                            "bytes": ws_words * 4,
+                            "dtype": "torch.int32",
+                            "allocation": "workspace",
+                            "zero_on_create": true,
+                        },
                     },
                 });
                 if let Some(s) = sms {
-                    doc["sms"] = json!(s);
                     doc["physical_sms"] = json!(s);
                 }
                 if is_a8 {
+                    let act_stride = (width + width / 16 + 15) & !15;
                     doc["activations"] = json!("a8");
-                    doc["fitq_ws_a8"] = if is_spark {
-                        json!({"shared_fc1_rotation": true, "zero_initialized": true, "exclusive_owner": true})
-                    } else {
-                        json!({"broadcast_suh": true, "zero_initialized": true, "exclusive_owner": true})
-                    };
+                    doc["fitq_ws_a8"] = json!({
+                        "abi_version": 315,
+                        "schedule": "fused",
+                        "accum_bits": 32,
+                        "workspace_words": ws_words,
+                        "tok_exp_off": 16_778_752,
+                        "in_kernel_finalize": false,
+                        "activated_stride_bytes": act_stride,
+                        "sum_input": { "buffer": "workspace", "offset_bytes": 1536 },
+                        "zero_initialized": true,
+                        "exclusive_owner": true,
+                        "prefill_only": true,
+                        "prerotate": true,
+                        "broadcast_suh": !is_spark,
+                        "shared_fc1_rotation": is_spark,
+                    });
                 }
                 fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
             }
@@ -3538,7 +3707,12 @@ pub mod test_fixture {
         for layer in 0..cfg.layers {
             for expert in 0..cfg.experts {
                 let shard_idx = (layer + expert) % total_shards;
-                let (cname, words, unit) = routed_specs[expert % routed_specs.len()];
+                let code_idx = if spec.routed_codes_by_contiguous_ep_half && routed_specs.len() == 2 {
+                    usize::from(expert >= cfg.experts / 2)
+                } else {
+                    expert % routed_specs.len()
+                };
+                let (cname, words, unit) = routed_specs[code_idx];
                 let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
                     add_packed(

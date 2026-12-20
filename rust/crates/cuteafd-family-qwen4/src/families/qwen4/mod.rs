@@ -766,6 +766,8 @@ pub struct Opened {
     pub experts: Option<cuteafd_loader_placement::OfficialV41Catalog>,
     /// Qwen4 MoE routed sources: the validated publication inventory and its tensor offsets.
     pub moe: Option<std::sync::Arc<cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources>>,
+    /// Native FITQ 2.0 Qwen4 MoE validated execution state (zero legacy `Exl3Catalog`).
+    pub fitq2: Option<Box<fitq2_startup::OpenedFitq2>>,
 }
 
 /// Full loader owners, retained until the caller drains all streams.
@@ -1602,43 +1604,43 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         {
             cuteafd_bench::context::set_family(cfg.family_id());
             crate::cli::publish_core_view(&view);
-            let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
-                args,
-                &cfg,
-                &view,
-                cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount,
-            )?;
-            let spark_reply = cuteafd_core::SparkReplyFormat::resolve(
-                cuteafd_core::spark_reply::requested().prefill,
-                false,
+            let mount_mode =
+                match crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&args.snapshot)? {
+                    crate::shared::experts::rtx::push::PushPolicy::Required => {
+                        cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::PushGroup
+                    }
+                    crate::shared::experts::rtx::push::PushPolicy::Mount => {
+                        cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount
+                    }
+                };
+            // Verify CLI, catalog, Option-C + fitq_srow_bytes == 4 program bank, #1061
+            // staging plan, RTX routed preflight, and SparkAdmission::plan_fitq2 strictly
+            // BEFORE loading NativeLibrary or touching any GPU (zero legacy Exl3Catalog).
+            let opened_fitq2 =
+                fitq2_startup::prepare_fitq2_execution_gate(args, &cfg, view, mount_mode, &[])?;
+            let checkpoint = fitq2_startup::fitq2_exact_checkpoint(&opened_fitq2.view, cfg.layers)?;
+            let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+            ensure!(
+                geometry.hidden as usize == cfg.hidden
+                    && geometry.experts as usize == cfg.experts
+                    && geometry.topk as usize == cfg.topk
+                    && geometry.intermediate as usize == cfg.moe_intermediate,
+                "checkpoint experts do not match the {} geometry",
+                cfg.family_id()
             );
-            let bank = cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
-                &catalog,
-                &topology,
-                &args.manifest,
-                args.fitq_prefill,
-                spark_reply,
-                &[],
-            )?;
-            let staging = cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2StagingPlan::build(
-                &view,
-                &catalog,
-                &topology,
-                None,
-                bank.resolved_prefill,
-                cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
-            )?;
-            staging.accounting.validate()?;
-            anyhow::bail!(
-                "Qwen4 MoE native FITQ 2.0 CLI/catalog and {} Spark/RTX program-bank checks passed \
-                 (fitq_srow_bytes=4; #1061 streaming staging plan verified: {} resident, {} other, \
-                 {} transient peak; no MC fallback); memory-table admission, physical device budgets, \
-                 and live C5/C6/#1056 CUDA executor remain gated on pinning SparkInfer C5/C6/#1056 AOT kernels",
-                catalog.package_name(),
-                staging.accounting.total_resident_bytes,
-                staging.accounting.other_bytes,
-                staging.accounting.peak_transient_staging_bytes,
-            );
+            cuteafd_core::set_expert_geometry(geometry)
+                .map_err(|g| anyhow::anyhow!("expert geometry already {g:?}"))?;
+            // SAFETY: the library is the cuteafd native shim built for this engine.
+            let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
+            library.cuda_set_device(args.device)?;
+            return Ok(Opened {
+                checkpoint,
+                cfg,
+                library,
+                experts: None,
+                moe: None,
+                fitq2: Some(Box::new(opened_fitq2)),
+            });
         }
     }
     let (view, checkpoint) = open_coordinator(args, &cfg)?;
@@ -1695,7 +1697,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
-    Ok(Opened { checkpoint, cfg, library, experts, moe })
+    Ok(Opened { checkpoint, cfg, library, experts, moe, fitq2: None })
 }
 
 impl Opened {
@@ -2044,6 +2046,9 @@ impl Opened {
         graph_census_trial_cap: Option<u64>,
         mode: MoeStartupMode,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        if let Some(fitq2) = self.fitq2.as_deref() {
+            return self.with_fitq2_moe_engine_media(args, fitq2, media, graph_census_trial_cap, body);
+        }
         use crate::shared::{
             experts::rtx::push::PushPolicy,
             memory::device::Device,
@@ -2882,6 +2887,628 @@ impl Opened {
             None => None,
         };
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
+    }
+
+    /// Live native FITQ 2.0 execution path for `Qwen4Architecture::Moe` (`#930` Part 3):
+    /// ZERO legacy `Exl3Catalog`, verified C5/C6 (`fitq_srow_bytes == 4`) Option-C bank &
+    /// `#1061` staging plan, live RTX/Spark memory admission (`solve_fitq2_memory_layout`),
+    /// `#1061` dense core + exact coordinator mounting, `Exl3Tp2Weights::load_fitq2` for
+    /// `1x`/`2x` RTX routed experts, and `SparkAdmission::plan_fitq2` for `1/2/4/8` Sparks
+    /// (including EP2 x TP4 on 8 Sparks).
+    fn with_fitq2_moe_engine_media<T>(
+        &self,
+        args: &EngineArgs,
+        fitq2: &fitq2_startup::OpenedFitq2,
+        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        graph_census_trial_cap: Option<u64>,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
+    ) -> Result<T> {
+        use crate::shared::{
+            experts::rtx::push::PushPolicy,
+            memory::device::{Device, Stream},
+            token_io::EmbedPlacement,
+        };
+        use cuteafd_loader_placement::{
+            placement::{
+                plan_hops, AttentionPlacement, ExpertHome as ExecExpertHome, FfnMode, HopSpec,
+                HopStorage, LayerAssignment, LayerMode, Placement, PoolLimits, TerminalHome,
+            },
+            plan::fitq_prefill::{CorePrefill, Policy},
+        };
+        use cuteafd_loader_qwen4::{
+            families::qwen4::fitq2::{
+                solve_fitq2_memory_layout, verify_program_bank, Qwen4Fitq2MemoryTable,
+                Qwen4Fitq2StagingPlan,
+            },
+            placement::families::qwen4::moe_plan::MountMode,
+        };
+
+        ensure!(
+            self.experts.is_none() && self.moe.is_none(),
+            "Qwen4 MoE native FITQ 2.0 path must run without legacy Exl3Catalog or FP8 ExpertSources"
+        );
+        ensure!(
+            graph_census_trial_cap.is_none(),
+            "Qwen4 MoE native FITQ 2.0 does not support --graph-census-trial-cap"
+        );
+        ensure!(
+            args.mtp == 0,
+            "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive"
+        );
+        ensure!(
+            args.draft.is_none(),
+            "Qwen4 MoE native FITQ 2.0 does not enable external DFlash2 drafting"
+        );
+        ensure!(
+            args.serving_encoder.is_none()
+                && args.planner_media_weights.is_none()
+                && args.planner_media_cache_bytes == 0,
+            "Qwen4 MoE native FITQ 2.0 does not enable bundled vision serving"
+        );
+        ensure!(
+            args.token_io.embed_placement == EmbedPlacement::Gpu,
+            "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
+        );
+        ensure!(
+            args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
+            "Qwen4 MoE native FITQ 2.0 trellis core requires exact-row decode graphs"
+        );
+
+        let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
+        let mount_mode = match push_policy {
+            PushPolicy::Required => MountMode::PushGroup,
+            PushPolicy::Mount => MountMode::DirectMount,
+        };
+        let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
+            args,
+            &self.cfg,
+            &fitq2.view,
+            mount_mode,
+        )?;
+        let mut device_ids = vec![args.device];
+        if let Some(peer) = args.split_device {
+            device_ids.push(peer);
+        }
+        ensure!(
+            device_ids.len() == topology.rtx_ranks,
+            "Qwen4 MoE FITQ 2.0 device count ({}) != topology.rtx_ranks ({})",
+            device_ids.len(),
+            topology.rtx_ranks
+        );
+        let devices: Vec<Device<'_>> = device_ids
+            .iter()
+            .map(|&id| Device {
+                library: &self.library,
+                id,
+            })
+            .collect();
+        let _entry = devices[0].enter()?;
+        if devices.len() == 2 {
+            for rank in 0..2 {
+                devices[rank].run(|| self.library.cuda_enable_peer(devices[1 - rank].id))?;
+            }
+        }
+
+        // 1. Verify SM120, query real SM counts, and re-verify bank + #1061 staging + memory table
+        //    strictly BEFORE any GPU weight mount or Spark admission.
+        let mut rank_sms = Vec::with_capacity(devices.len());
+        for (rank, &device) in devices.iter().enumerate() {
+            let info = self.library.cuda_device_info(device.id)?;
+            ensure!(
+                info.compute_capability_major == 12 && info.compute_capability_minor == 0,
+                "Qwen4 MoE native FITQ 2.0 RTX rank {rank} requires SM120"
+            );
+            rank_sms.push(device.run(|| self.library.sm_count())?);
+        }
+        let bank = verify_program_bank(
+            &catalog,
+            &topology,
+            &args.manifest,
+            args.fitq_prefill,
+            fitq2.spark_reply,
+            &rank_sms,
+        )?;
+        let staging = Qwen4Fitq2StagingPlan::build(
+            &fitq2.view,
+            &catalog,
+            &topology,
+            None,
+            bank.resolved_prefill,
+            bank.tile_order,
+        )?;
+        staging.verify_binding(&fitq2.view, &catalog, &topology, &bank)?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topology,
+            None,
+            args.fitq_prefill,
+            Some(&args.manifest),
+            fitq2.spark_reply,
+        )?;
+        staging.verify_memory_table_parity(&catalog, &table)?;
+        let live_fitq2 = fitq2_startup::OpenedFitq2 {
+            view: fitq2.view.clone(),
+            catalog,
+            topology,
+            bank,
+            staging,
+            spark_reply: fitq2.spark_reply,
+        };
+
+        // 2. Resolve context/prefill shape and load verified `qwen4moe_*` coordinator programs.
+        let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
+        let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe)?;
+        let mut context_args = args.clone();
+        context_args.prefill_rows = usize::try_from(prefill.span_rows)?;
+        context_args.prefill_waves = u8::try_from(prefill.waves)?;
+        if args.prefill_units.is_some() || prefill.waves > 1 {
+            context_args.prefill_units = Some(usize::try_from(prefill.unit_rows)?);
+        }
+        context_args.max_context = crate::shared::context::checkpoint_context(
+            &args.snapshot,
+            &args.manifest,
+            "qwen4_moe",
+            args.max_context,
+        )?;
+        let args = &context_args;
+        let context = cuteafd_loader_placement::placement::planner::Context::resolve(
+            args.max_context as u64,
+            requested_context,
+        );
+        if args.pool_tokens > 0 && (args.pool_tokens as u64) < context.required() {
+            return Err(
+                cuteafd_loader_placement::placement::PlacementError::RequestedBelowContext {
+                    requested: args.pool_tokens as u64,
+                    floor: context.required(),
+                }
+                .into(),
+            );
+        }
+        cuteafd_bench::context::set_resolved(
+            "decode-rows",
+            &live_fitq2.topology.decode_rows.to_string(),
+        );
+        cuteafd_bench::context::set_resolved("mtp", "0");
+
+        let attn_plan = attention_plan(args, false)?;
+        let selected = |name: &str| {
+            !name.ends_with("_live") && programs::selected(Qwen4Architecture::Moe, name, args.kv_format)
+        };
+        let mut programs = Vec::with_capacity(devices.len());
+        for &device in &devices {
+            programs.push(device.run(|| {
+                self.library
+                    .programs()?
+                    .with_manifest(&args.manifest)?
+                    .with_attention_plan(attn_plan, selected)
+            })?);
+        }
+        for (rank, program) in programs.iter().enumerate() {
+            program
+                .capacities()
+                .require_context(self.cfg.family_id(), args.max_context)?;
+            programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, selected)?;
+            for stage_name in &live_fitq2.bank.compact_stage_programs {
+                ensure!(
+                    program.contains(stage_name),
+                    "Qwen4 MoE native FITQ 2.0 rank {rank} missing compact-core stage program {stage_name}"
+                );
+            }
+        }
+        let peer_id = device_ids.get(1).copied();
+        let inventory = crate::shared::inventory::RuntimeInventory::measure(
+            &self.library,
+            &device_ids,
+            crate::shared::inventory::InventoryPhase::PreWeight,
+            |id| {
+                let rank = usize::from(peer_id == Some(id));
+                let (loaded, skipped) = programs[rank].load_matching(selected)?;
+                tracing::info!(rank, loaded, skipped, "Qwen4 MoE native FITQ 2.0 programs loaded");
+                if devices.len() == 2 {
+                    self.library.peer_exchange_initialize()?;
+                    self.library.peer_abort_initialize()?;
+                    if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+                        self.library.peer_diagnostic_initialize()?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        // 3. Sample live RTX VRAM & Spark workers, solve full FITQ 2.0 memory admission,
+        //    and preflight RTX routed + SparkAdmission::plan_fitq2 BEFORE any GPU weight mount.
+        let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+        let mut rtx_bytes = Vec::with_capacity(devices.len());
+        for &device in &devices {
+            let (_free, total) = device.run(|| self.library.cuda_allocatable_memory_info())?;
+            rtx_bytes.push(total as u64);
+        }
+        let (spark_rank_bytes, spark_avail_budgets, spark_sessions) =
+            if live_fitq2.topology.has_spark_layers() {
+                let peer_list: Vec<String> = args
+                    .peers
+                    .as_deref()
+                    .map(|peers| {
+                        peers
+                            .split(',')
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ensure!(
+                    peer_list.len() == live_fitq2.topology.spark_ranks,
+                    "Qwen4 MoE FITQ 2.0 Spark peer count ({}) != topology.spark_ranks ({})",
+                    peer_list.len(),
+                    live_fitq2.topology.spark_ranks
+                );
+                let preweight = crate::shared::placement::preweight::SparkPreweight::probe(
+                    &peer_list,
+                    std::time::Duration::from_secs(30),
+                )?;
+                let (spark_budgets, _witnesses) = preweight.budgets_with_witness(
+                    live_fitq2.topology.spark_ranks,
+                    &[],
+                    policy.spark_cap,
+                    cuteafd_loader_placement::placement::reserve::spark(),
+                )?;
+                let rank_bytes: Vec<u64> = spark_budgets.iter().map(|b| b.physical_bytes).collect();
+                let avail: Vec<usize> = spark_budgets
+                    .iter()
+                    .map(|b| {
+                        usize::try_from(b.available()?)
+                            .context("Qwen4 MoE FITQ 2.0 Spark budget overflow")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (rank_bytes, avail, Some(preweight.sessions()))
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+
+        let host_cache_bytes = match &args.planner_host_prefix {
+            Some((prefix, _))
+                if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() =>
+            {
+                Some(0)
+            }
+            Some((prefix, _)) => match prefix.host_cache_bytes {
+                crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+                crate::shared::prefix::HostBudget::Auto => None,
+            },
+            None => Some(0),
+        };
+        let layout_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
+            rtx_bytes,
+            spark_rank_bytes,
+            prefill_rows: live_fitq2.topology.prefill_rows as u64,
+            prefill_unit_rows: Some(live_fitq2.topology.prefill_rows as u64),
+            prefill_waves: live_fitq2.topology.prefill_waves as u64,
+            decode_rows: u32::try_from(live_fitq2.topology.decode_rows)?,
+            fitq_prefill: args.fitq_prefill,
+            pool_tokens: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
+            context_tokens: args.max_context as u64,
+            concurrency: args.slots.max(1) as u64,
+            state_slots: Some(args.slots.max(1) as u64),
+            decode_graphs: args.decode_graphs,
+            qwen_kv: args.kv_format,
+            host_cache_bytes,
+            workspace_manifest: Some(args.manifest.clone()),
+            ..Default::default()
+        };
+        let (memory_layout, fits, hints) = solve_fitq2_memory_layout(
+            &live_fitq2.catalog,
+            &live_fitq2.topology,
+            &live_fitq2.bank,
+            &table,
+            &live_fitq2.staging,
+            &layout_opts,
+            &args.manifest,
+            None,
+        )?;
+        if !fits {
+            let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
+            anyhow::bail!(
+                "Qwen4 MoE native FITQ 2.0 admission refused launch: {}",
+                reasons.join("; ")
+            );
+        }
+        let pool = usize::try_from(
+            memory_layout
+                .devices
+                .first()
+                .context("FITQ 2.0 solved memory layout missing RTX rank 0")?
+                .kv_tokens,
+        )?;
+        let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+
+        // Derive exact RTX routed budgets from verified table and preflight BEFORE allocation.
+        let mut rtx_routed_budgets = Vec::with_capacity(devices.len());
+        for (rank, rtx_mem) in table.rtx_ranks.iter().enumerate() {
+            let arena_bytes = rtx_mem.routed_arena.as_ref().map_or(0usize, |a| a.bytes());
+            let ws_bytes = usize::try_from(rtx_mem.routed_workspace_bytes)?;
+            let budget = arena_bytes
+                .checked_add(ws_bytes)
+                .with_context(|| format!("Qwen4 FITQ 2.0 RTX rank {rank} routed budget overflow"))?;
+            rtx_routed_budgets.push(budget);
+        }
+        if live_fitq2.topology.onboard_layers > 0 {
+            fitq2_startup::preflight_fitq2_rtx_routed(
+                &live_fitq2.view,
+                &live_fitq2.catalog,
+                &live_fitq2.topology,
+                &live_fitq2.bank,
+                &live_fitq2.staging,
+                &args.manifest,
+                &device_ids,
+                &rtx_routed_budgets,
+            )?;
+        }
+        let spark_admission = if live_fitq2.topology.has_spark_layers() {
+            let admission = fitq2_startup::plan_fitq2_spark_admissions(
+                &live_fitq2.view,
+                &live_fitq2.catalog,
+                &live_fitq2.topology,
+                &live_fitq2.bank,
+                &live_fitq2.staging,
+                &args.manifest,
+                &spark_avail_budgets,
+            )?;
+            let sessions = spark_sessions
+                .as_deref()
+                .context("Qwen4 MoE FITQ 2.0 Spark admission missing probed worker sessions")?;
+            Some(admission.with_expected_worker_sessions(sessions)?)
+        } else {
+            None
+        };
+
+        let mut reported_parts = vec![("core", live_fitq2.bank.resolved_prefill.core)];
+        if live_fitq2.topology.onboard_layers > 0 {
+            reported_parts.push(("rtx", live_fitq2.bank.resolved_prefill.rtx_routed));
+        }
+        if let Some(spark_pol) = live_fitq2.bank.resolved_prefill.spark_routed {
+            reported_parts.push(("sparks", spark_pol));
+        }
+        let reported_value = reported_parts
+            .iter()
+            .map(|(role, pol)| format!("{role}={pol}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        cuteafd_bench::context::set_resolved_with_default(
+            "exl3-prefill",
+            &reported_value,
+            &reported_value,
+        );
+        cuteafd_bench::context::set_rtx_expert_layers(live_fitq2.topology.onboard_layers);
+        inventory.record(
+            self.cfg.family_id(),
+            &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>(),
+        );
+
+        let media_records = media()?;
+        ensure!(
+            media_records.operands.is_empty() && media_records.steps.is_empty(),
+            "Qwen4 MoE native FITQ 2.0 received unexpected media records"
+        );
+
+        // 4. Post-admission allocation: streams, preplanned dense/exact arenas, #1061 core mount,
+        //    RTX Exl3Tp2Weights::load_fitq2, SparkAdmission::plan_fitq2, and Qwen4Engine setup.
+        let owners = live_fitq2.topology.layer_owners(None)?;
+        let hop_rows = live_fitq2.topology.bound_rows() as u64;
+        let hop_spec = HopSpec {
+            storage: HopStorage::ReceiveSlots,
+            row_bytes: self.cfg.hc_width() as u64 * 2,
+            rows: hop_rows,
+            lanes: 1,
+            entry_gpu: 0,
+            head_gpu: 0,
+            terminal: TerminalHome::AttentionOwner,
+        };
+        let layer_modes: Vec<LayerMode> = owners
+            .iter()
+            .map(|&gpu| LayerMode::Whole {
+                gpu: gpu as u8,
+                ffn: FfnMode::Owner,
+            })
+            .collect();
+        let hops = if devices.len() == 2 {
+            plan_hops(&layer_modes, &hop_spec)?
+        } else {
+            Vec::new()
+        };
+        let placement = Placement {
+            pool_tokens: pool as u64,
+            pool_limits: PoolLimits(Vec::new()),
+            attention_placement: AttentionPlacement::Layers,
+            attention_by_kind: Vec::new(),
+            peer_row_bytes: 0,
+            onboard_layers: live_fitq2.topology.onboard_layers,
+            max_pool_tokens_no_onboard: None,
+            layers: (0..self.cfg.layers)
+                .map(|layer| LayerAssignment {
+                    mode: layer_modes[layer],
+                    experts: if layer < live_fitq2.topology.onboard_layers {
+                        if devices.len() == 2 {
+                            ExecExpertHome::RtxTp2
+                        } else {
+                            ExecExpertHome::RtxWhole { gpu: 0 }
+                        }
+                    } else {
+                        ExecExpertHome::Spark
+                    },
+                })
+                .collect(),
+            movables: Vec::new(),
+            expert_ranges: Vec::new(),
+            residual: Vec::new(),
+            hops,
+            tp2: None,
+            draft_experts: None,
+            items: Vec::new(),
+        };
+        cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
+
+        let streams = devices
+            .iter()
+            .map(|&device| Ok(std::rc::Rc::new(Stream::new(device)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let core_arenas = fitq2_weights::Qwen4Fitq2CoreArenas::allocate(
+            &devices,
+            &live_fitq2.view,
+            &self.cfg,
+            &live_fitq2.staging,
+            &owners,
+            true,
+        )?;
+        let started = Instant::now();
+        let mounted = fitq2_weights::mount_fitq2_core_and_exact(
+            &self.library,
+            &devices,
+            &core_arenas,
+            &live_fitq2.view,
+            &self.cfg,
+            &live_fitq2.staging,
+            &owners,
+            self.embed_source()?,
+        )?;
+        tracing::info!(
+            layers = self.cfg.layers,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            dense_peak_bytes = mounted.dense_peak_transient_bytes,
+            exact_peak_bytes = mounted.exact_peak_transient_bytes,
+            "Qwen4 MoE native FITQ 2.0 dense core and exact weights resident"
+        );
+        weights::arena::probe(
+            &self.library,
+            &device_ids,
+            &mounted.model_weights,
+            &mounted.embedding,
+        )?;
+
+        let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
+        let hybrid = self.load_fitq2_hybrid(
+            args,
+            &live_fitq2,
+            &devices,
+            &raw_streams,
+            &rtx_routed_budgets,
+            spark_admission,
+        )?;
+        let ple = match self
+            .cfg
+            .ple_layers
+            .first()
+            .copied()
+            .filter(|&layer| layer < self.cfg.layers)
+        {
+            Some(layer) => Some(devices[owners[layer]].run(|| {
+                ple::PleTable::load_with_options(
+                    &self.library,
+                    &self.checkpoint,
+                    &self.cfg,
+                    layer,
+                    live_fitq2.topology.prefill_rows,
+                    live_fitq2.topology.prefill_waves,
+                    live_fitq2.topology.decode_rows,
+                    None,
+                    None,
+                    args.engram_warm,
+                )
+            })?),
+            None => None,
+        };
+
+        let graph_key = cuteafd_loader_qwen4::serving_capacity::QwenGraphShapeKey::resolve(
+            devices.len(),
+            live_fitq2.topology.has_spark_layers(),
+        );
+        let split_cut = (devices.len() == 2).then_some(self.cfg.layers / 2);
+        let graph_reserves = (0..devices.len())
+            .map(|rank| {
+                if args.decode_graphs {
+                    cuteafd_loader_qwen4::serving_capacity::qwen4_moe_resolve_reserve_for_cut(
+                        graph_key,
+                        rank,
+                        split_cut,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 graph reserve: {e}"))
+                } else {
+                    Ok(cuteafd_loader_placement::placement::graph_reserve::disabled(rank))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut engine = {
+            let engine_ranks: Vec<_> = devices
+                .iter()
+                .copied()
+                .zip(programs.iter())
+                .zip(streams.iter())
+                .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
+                .collect();
+            let prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
+            engine::Qwen4Engine::new_placed_with_decode_rows(
+                &self.library,
+                self.cfg.clone(),
+                mounted.model_weights,
+                ple,
+                &owners,
+                &engine_ranks,
+                max_context,
+                args.prefill_rows,
+                prefill_shape,
+                pool.div_ceil(engine::PAGE_ROWS),
+                args.slots,
+                live_fitq2.topology.decode_rows,
+                args.kv_format,
+                mounted.embedding,
+            )?
+        };
+        engine.use_graphs = args.decode_graphs;
+        engine.moe_graph_reserves = Some(graph_reserves);
+        engine.configure_buckets(args.decode_graph_buckets, false, None)?;
+        ensure!(
+            !engine.bucketed,
+            "Qwen4 MoE native FITQ 2.0 trellis core requires exact-row decode graphs"
+        );
+        engine.attention_plan = attn_plan;
+        engine.spark_bf16 = true;
+        engine.w8a8_prefill = false;
+        engine.install_hybrid(hybrid, &placement, hop_spec)?;
+        if let Some(budget) = args
+            .l2
+            .budget(&self.library, crate::shared::l2_prefetch::OTHER_DEFAULT)?
+        {
+            engine.l2 = Some(crate::shared::l2_prefetch::L2Prefetch::new(
+                &self.library,
+                budget,
+                &engine.decode_read_order(),
+            )?);
+        }
+        engine.configure_packing(args.prefill_packing)?;
+        engine.bind_compact_core(
+            Some(live_fitq2.bank.core_charges.clone()),
+            &live_fitq2.bank.dense_core_programs,
+            CorePrefill {
+                fitq: live_fitq2.bank.resolved_prefill.core,
+                mul1: Policy::Exact,
+            },
+        )?;
+        engine.log_input_rotations();
+        engine.admit_host_memory(args)?;
+        engine.prepare_prefill_units()?;
+        crate::shared::memory_report::release_load_staging(&self.library)?;
+        let result = body(&engine);
+        if devices.len() == 2 {
+            engine.drain_state()?;
+        }
+        drop(engine);
+        for stream in streams {
+            stream.drain()?;
+            std::rc::Rc::into_inner(stream)
+                .context("qwen4_moe fitq2 stream still referenced")?
+                .destroy()?;
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3947,7 +4574,7 @@ mod resolved_settings_tests {
         let [snapshot, manifest] = [fixture.directory(), &manifest].map(|path| path.to_str().unwrap().to_owned());
         for (launch, extra) in [("two RTX", &["--split-device", "1"][..]), ("one RTX", &[])] {
             let opened = Opened { checkpoint: Checkpoint::open(fixture.directory())?, cfg: Qwen4Config::from_hf(&config)?,
-                library: std::sync::Arc::new(fixture.load()?), experts: None, moe: None };
+                library: std::sync::Arc::new(fixture.load()?), experts: None, moe: None, fitq2: None };
             let args = Command::try_parse_from(["fixture", "--snapshot", &snapshot, "--native-lib", "unused", "--manifest", &manifest,
                 "--max-context-tokens", "4096"].iter().chain(extra))?.engine;
             let (result, settings) = cuteafd_bench::context::capture_resolved(|| opened.with_engine(&args, |_| Ok(())));

@@ -718,6 +718,177 @@ impl Opened {
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }
 
+    /// Mount Qwen4 MoE native FITQ 2.0 routed experts with ZERO legacy `Exl3Catalog`:
+    /// - Re-verifies `fitq2.staging` against `(view, catalog, topology, bank)` strictly
+    ///   BEFORE any GPU upload or Spark admission.
+    /// - Mounts `1x` (`RtxShard::Whole`, `rtx-tp1`) or `2x` (`RtxShard::Tp2`, `rtx-tp2`)
+    ///   onboarded RTX routed layers (`spark == false`) through shared
+    ///   [`rtx::exl3::Exl3Tp2Weights::load_fitq2`] into one admitted rank-wide
+    ///   `DeviceWeightArena` (SM120 Option-C + `fitq_srow_bytes == 4`).
+    /// - Admits `1/2/4` pure-TP or `8` EP2 x TP4 Spark ranks (`spark == true`) through ONE
+    ///   unified [`SparkAdmission::plan_fitq2`] via
+    ///   [`super::fitq2_startup::Fitq2SparkAdmissionPlan`] and connects `SparkLink`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_fitq2_hybrid<'a>(
+        &'a self,
+        args: &EngineArgs,
+        fitq2: &super::fitq2_startup::OpenedFitq2,
+        devices: &[Device<'a>],
+        streams: &[*mut std::ffi::c_void],
+        rtx_routed_budgets: &[usize],
+        spark_admission: Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>,
+    ) -> Result<engine::HybridExperts<'a>> {
+        fitq2
+            .staging
+            .verify_binding(&fitq2.view, &fitq2.catalog, &fitq2.topology, &fitq2.bank)?;
+        let gpus = devices.len();
+        ensure!(
+            gpus == fitq2.topology.rtx_ranks
+                && (1..=2).contains(&gpus)
+                && streams.len() == gpus
+                && rtx_routed_budgets.len() == gpus,
+            "Qwen4 FITQ 2.0 hybrid device/stream/budget owners differ from topology"
+        );
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let rows = fitq2.topology.bound_rows();
+        let decode_rows = fitq2.topology.decode_rows;
+        let local_layers: Vec<usize> = (0..fitq2.topology.onboard_layers).collect();
+        let rtx_policy = fitq2.bank.resolved_prefill.rtx_routed;
+
+        let local = if local_layers.is_empty() {
+            None
+        } else {
+            let pkg_root = cuteafd_loader_qwen4::families::qwen4::fitq2::package_root_beside(
+                &args.manifest,
+                &fitq2.catalog.package_name(),
+            )?;
+            let rank_plans = |rank: usize| -> Vec<(
+                cuteafd_loader_placement::V41Exl3Layer,
+                cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+            )> {
+                fitq2.staging.rtx_routed[rank]
+                    .iter()
+                    .map(|(layer, staged)| {
+                        (
+                            cuteafd_loader_placement::V41Exl3Layer::Backbone(*layer),
+                            staged.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            if gpus == 1 {
+                let part = fitq2.topology.rtx_partition(&fitq2.catalog.geometry, 0)?;
+                let package = pkg_root.join(&part.layout_name);
+                tracing::info!(
+                    requested = %args.fitq_prefill,
+                    resolved = ?rtx_policy,
+                    package = %package.display(),
+                    layers = local_layers.len(),
+                    "Qwen4 MoE native FITQ 2.0 RTX routed mount (Whole)"
+                );
+                let weights = rtx::exl3::Exl3Tp2Weights::load_fitq2(
+                    devices[0],
+                    geometry,
+                    &fitq2.view,
+                    &package,
+                    rtx::RtxShard::Whole,
+                    rank_plans(0),
+                    rows,
+                    rtx_routed_budgets[0],
+                    rtx_policy,
+                )?;
+                let backend: Box<dyn RtxExpertLayer + 'a> = Box::new(weights.execution()?);
+                use cuteafd_loader_plan::plan::family::Family;
+                let combine =
+                    cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
+                Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(
+                    &self.library,
+                    devices[0].id,
+                    backend,
+                    self.cfg.hidden,
+                    rows,
+                    combine,
+                )?))
+            } else {
+                let mut owners: Vec<Box<dyn RtxExpertLayer + 'a>> = Vec::with_capacity(2);
+                for rank in 0..2 {
+                    let part = fitq2.topology.rtx_partition(&fitq2.catalog.geometry, rank)?;
+                    let package = pkg_root.join(&part.layout_name);
+                    if rank == 0 {
+                        tracing::info!(
+                            requested = %args.fitq_prefill,
+                            resolved = ?rtx_policy,
+                            package = %package.display(),
+                            layers = local_layers.len(),
+                            "Qwen4 MoE native FITQ 2.0 RTX routed mount (TP2)"
+                        );
+                    }
+                    let weights = rtx::exl3::Exl3Tp2Weights::load_fitq2(
+                        devices[rank],
+                        geometry,
+                        &fitq2.view,
+                        &package,
+                        rtx::RtxShard::Tp2 { rank: rank as u8 },
+                        rank_plans(rank),
+                        rows,
+                        rtx_routed_budgets[rank],
+                        rtx_policy,
+                    )?;
+                    owners.push(Box::new(weights.execution()?));
+                }
+                let [r0, r1]: [Box<dyn RtxExpertLayer + 'a>; 2] = owners
+                    .try_into()
+                    .ok()
+                    .context("Qwen4 FITQ 2.0 TP2 routed ranks missing")?;
+                let rank_devices = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
+                    device: devices[rank].id,
+                    stream: streams[rank],
+                });
+                Some(engine::LocalRouted::Tp2(RefCell::new(
+                    rtx::owner_tp2::OwnerTp2::new(
+                        &self.library,
+                        rank_devices,
+                        [r0, r1],
+                        self.cfg.hidden,
+                        self.cfg.topk,
+                        rows,
+                        decode_rows,
+                        false,
+                        "qwen4moe",
+                    )?,
+                )))
+            }
+        };
+
+        let mut transport = Vec::new();
+        if fitq2.topology.has_spark_layers() {
+            let peers = parse_peers(args)?;
+            ensure!(
+                peers.len() == fitq2.topology.spark_ranks,
+                "Qwen4 FITQ 2.0 Spark peer count ({}) differs from topology.spark_ranks ({})",
+                peers.len(),
+                fitq2.topology.spark_ranks
+            );
+            let admission = spark_admission
+                .context("Qwen4 FITQ 2.0 Spark topology requires planned Fitq2SparkAdmissionPlan")?;
+            admission.start_and_wait(&peers)?;
+            transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
+        } else {
+            ensure!(
+                spark_admission.is_none(),
+                "Qwen4 FITQ 2.0 all-local RTX topology received unexpected SparkAdmission"
+            );
+        }
+
+        Ok(engine::HybridExperts {
+            local,
+            local_layers,
+            transport,
+            mtp: None,
+            terminal: None,
+        })
+    }
+
     fn spark_link<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr])
         -> Result<crate::shared::spark_intake::SparkLink<'a>> {
         let shape = args.prefill_shape_for(self.cfg.architecture)?;
