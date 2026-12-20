@@ -894,7 +894,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     for (home, layouts) in target_arenas.iter().enumerate() {
         let activation = p::Activation::choice(embedding_variable, home);
         if let Some(profile) = fitq {
-            contract.components.push(profile.staging(home, maximum, &activation));
+            contract.components.extend(profile.staging(home, maximum, &activation));
         }
         for (rank, layout) in layouts.iter().enumerate() {
             add_arena(&mut contract, layout, rank, p::Lifetime::RESIDENT, &activation, cuteafd_core::memory_layout::MemoryKind::Weights)?;

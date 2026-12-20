@@ -66,12 +66,12 @@ impl<'a> Profile<'a> {
 
     // The serial mount reuses host RAM across ranks and between ordinary
     // transform scratch and the pinned MLA reader. Charge only the highest use.
-    pub(super) fn staging(
+    pub(super) fn staging<'b>(
         &self,
         home: usize,
         maximum: u64,
-        activation: &p::Activation,
-    ) -> p::Component {
+        activation: &'b p::Activation,
+    ) -> impl Iterator<Item = p::Component> + 'b {
         let plans = &self.homes[home];
         let bytes = plans
             .iter()
@@ -81,27 +81,35 @@ impl<'a> Profile<'a> {
         let pinned = plans
             .iter()
             .flat_map(|plan| plan.absorptions())
-            .any(|a| a.pinned as u64 == bytes);
-        let location = if pinned {
-            p::Location::PINNED
-        } else {
-            p::Location::HOST
-        };
-        let owner = p::Allocation::buffer(
-            "glmf.fitq2.dense.load",
-            location,
-            bytes,
-            p::Lifetime {
-                first: p::Phase::Load,
-                last: p::Phase::Load,
-            },
-            Category::Staging,
-            "FITQ dense reader",
-        );
-        let mut component =
-            p::Component::allocation(owner, p::ByteCurve::fixed(bytes, maximum), false, maximum);
-        component.activation = activation.clone();
-        component
+            .map(|a| a.pinned as u64)
+            .max()
+            .unwrap_or(0);
+        // The shared host budget counts both pieces. Only the pinned extent
+        // creates portable mappings on every GPU. The pageable portion is
+        // the excess of the serial peak, never a second full scratch request.
+        [
+            ("glmf.fitq2.dense.mla", p::Location::PINNED, pinned),
+            ("glmf.fitq2.dense.load", p::Location::HOST, bytes - pinned),
+        ]
+        .into_iter()
+        .filter(|(_, _, size)| *size != 0)
+        .map(move |(id, location, size)| {
+            let owner = p::Allocation::buffer(
+                id,
+                location,
+                size,
+                p::Lifetime {
+                    first: p::Phase::Load,
+                    last: p::Phase::Load,
+                },
+                Category::Staging,
+                "FITQ dense reader",
+            );
+            let mut component =
+                p::Component::allocation(owner, p::ByteCurve::fixed(size, maximum), false, maximum);
+            component.activation = activation.clone();
+            component
+        })
     }
 }
 
@@ -139,6 +147,9 @@ pub fn admit_dense<'a>(
             && !input.blas_head.bf16(),
         "GLM Flash FITQ dense admission requires the native core and vocabulary head"
     );
+    // Apply the same two-GPU contract as the launch planner before building
+    // either whole-MLA profile. TP1 uses Heads with whole tensors.
+    resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
     let primary = Profile::new(view, &input)?;
     input.resident = primary.resident();
     process.target_arenas = primary.layouts();
@@ -186,6 +197,29 @@ mod tests {
         plan::families::glm5_flash::fitq2::generate_with_geometry,
     };
     use cuteafd_loader_plan::plan::PlanInput;
+
+    #[test]
+    fn glmf_fitq2_tp1_layers_requires_two_coordinators() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 512, 256)?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+        input.attention.mode = AttentionPlacement::Layers;
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+        let err = admit_dense(view, input, 188, true, process)
+            .err()
+            .context("accepted TP1 Layers")?;
+        assert!(matches!(
+            err.downcast_ref::<PlacementError>(),
+            Some(PlacementError::AttentionPlacement {
+                mode: AttentionPlacement::Layers,
+                ..
+            })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn glmf_fitq2_dense_admission() -> Result<()> {
@@ -240,22 +274,45 @@ mod tests {
                 .iter()
                 .filter(|a| a.group == "FITQ dense reader")
                 .collect::<Vec<_>>();
-            assert_eq!(staging.len(), 1);
-            assert_eq!(
-                staging[0].bytes,
-                plans
-                    .iter()
-                    .map(DenseRank::peak_transient_bytes)
-                    .max()
-                    .unwrap()
-            );
-            assert_eq!(
-                staging[0].lifetime,
-                p::Lifetime {
-                    first: p::Phase::Load,
-                    last: p::Phase::Load
-                }
-            );
+            let peak = plans
+                .iter()
+                .map(DenseRank::peak_transient_bytes)
+                .max()
+                .unwrap();
+            let pinned = plans
+                .iter()
+                .flat_map(|plan| plan.absorptions())
+                .map(|a| a.pinned as u64)
+                .max()
+                .unwrap();
+            assert!(pinned > 0 && pinned < peak);
+            assert_eq!(staging.len(), 2);
+            assert_eq!(staging.iter().map(|a| a.bytes).sum::<u64>(), peak);
+            let load = p::Lifetime {
+                first: p::Phase::Load,
+                last: p::Phase::Load,
+            };
+            assert!(staging.iter().all(|a| a.lifetime == load));
+            let reader = staging
+                .iter()
+                .find(|a| a.location == p::Location::PINNED)
+                .unwrap();
+            assert_eq!(reader.bytes, pinned);
+            let mappings = facts
+                .driver_page_tables
+                .iter()
+                .filter(|m| m.backing == reader.id)
+                .collect::<Vec<_>>();
+            assert_eq!(mappings.len(), ranks);
+            for rank in 0..ranks {
+                assert!(
+                    mappings
+                        .iter()
+                        .any(|m| m.location == p::Location::coordinator(rank as u8)
+                            && m.mapped_bytes == pinned
+                            && m.lifetime == load)
+                );
+            }
             assert!(
                 !facts.allocations.iter().any(|a| a.group == "target weights"
                     || a.group
