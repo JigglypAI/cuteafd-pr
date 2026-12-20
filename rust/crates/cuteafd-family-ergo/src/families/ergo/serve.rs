@@ -520,6 +520,7 @@ pub(super) fn link_spark_for_backend<'a>(
 
 pub(super) struct RuntimeRequest<'a> {
     /// Internal qualification only, independent of the public serving policy.
+    pub bms_golden: Option<super::golden::BmsGolden>,
     pub target_prefill: Option<cuteafd_loader_placement::formats::mul1_prefill::Precision>,
     pub snapshot: &'a Path,
     pub native_lib: &'a Path,
@@ -571,6 +572,7 @@ fn start(
     prefix.resolve_entries(args.max_sequences);
     let graphs = args.decode_graphs();
     let req = RuntimeRequest {
+        bms_golden: None,
         target_prefill: None,
         snapshot: &args.snapshot,
         native_lib: &args.native_lib,
@@ -810,7 +812,10 @@ pub(super) fn with_runtime<T>(
     )?;
     let programs: Vec<Programs<'_>> = devices
         .iter()
-        .map(|device| device.run(|| library.programs()?.with_manifest(req.manifest)))
+        .map(|device| device.run(|| match &req.bms_golden {
+            Some(package) => library.programs()?.with_manifest_value(package.manifest()),
+            None => library.programs()?.with_manifest(req.manifest),
+        }))
         .collect::<Result<_>>()?;
     let inventory =
         RuntimeInventory::measure(&library, physical, InventoryPhase::PreWeight, |id| {
@@ -898,7 +903,11 @@ pub(super) fn with_runtime<T>(
             .enumerate()
             .map(|(rank, &bytes)| fit::spark_budget(rank as u8, bytes)),
     );
-    let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
+    let cache = if req.bms_golden.is_some() {
+        ErgoCacheLayout::for_bms_writer(&cfg, kv.full, kv.sliding, req.max_sequences, decode as usize)?
+    } else {
+        ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?
+    };
     let ctx = fit::serving_context(cfg.max_position as u64, req.max_context.map(|n| n as u64));
     // The drafter's exact owners, charged once on the head rank before any allocation.
     let draft_owners = req
@@ -957,7 +966,7 @@ pub(super) fn with_runtime<T>(
     .map_err(anyhow::Error::msg)?;
     let graphs = req.decode_graphs;
     let graph_physical_sms = [inventory.gpus[0].sms, inventory.gpus.get(1).map_or(0, |gpu| gpu.sms)];
-    let prepared = fit::ProductionInput {
+    let production = fit::ProductionInput {
         full_format: kv.full,
         sliding_format: kv.sliding,
         cfg: &cfg,
@@ -979,8 +988,12 @@ pub(super) fn with_runtime<T>(
         decode_graphs: graphs,
         target_mount,
         draft: draft_owners.clone(),
-    }
-    .prepare()?;
+    };
+    let prepared = if req.bms_golden.is_some() {
+        production.prepare_bms_golden(&programs[0], req.prefix.mark_rule(req.max_sequences).budget_bytes)?
+    } else {
+        production.prepare()?
+    };
     let admitted = prepared.admit(fit::production_request(
         ctx,
         req.pool_tokens,

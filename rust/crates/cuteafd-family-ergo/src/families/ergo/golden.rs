@@ -174,12 +174,72 @@ impl GoldenArgs {
         Ok(())
     }
 
+    fn runtime_formats(&self, wip: bool, mul1: bool) -> Result<ErgoKvFormats> {
+        if wip {
+            let full = cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms(self.gqa_kv_cache)?;
+            if full.bms_layout().is_some() {
+                ensure!(
+                    self.split_device.is_none() && !self.decode_graphs()
+                        && self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On
+                        && !self.check_headers && self.draft.is_none() && !mul1,
+                    "Ergo BMS qualification requires an eager TP1 golden without a drafter or MUL1"
+                );
+                let ordinary = ErgoKvFormats::resolve(
+                    ErgoKvFormats::DEFAULT, None, Some(self.swa_kv_cache),
+                )?;
+                return Ok(ErgoKvFormats { full, ..ordinary });
+            }
+        }
+        self.kv_formats()
+    }
+
     fn kv_formats(&self) -> Result<ErgoKvFormats> {
         Ok(ErgoKvFormats::resolve(
             ErgoKvFormats::DEFAULT,
             Some(self.gqa_kv_cache),
             Some(self.swa_kv_cache),
         )?)
+    }
+}
+
+/// Only the hidden golden runner can supply a private writer package.
+/// The runtime attaches this same manifest to the native table for ABI checks.
+pub(super) struct BmsGolden(std::sync::Arc<serde_json::Value>);
+
+impl BmsGolden {
+    fn new(package: std::sync::Arc<serde_json::Value>) -> Result<Self> {
+        use cuteafd_core::GqaBmsKvLayout::{I4m, I8I4m};
+        use cuteafd_ffi::ergo::{AttentionFull, AttentionKind, QkvPost};
+        ensure!(
+            package["schema"] == 1 && package["capability"] == serde_json::json!([12, 0])
+                && ["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp", "expert_reply", "dense_trellis_k6"]
+                    .iter().all(|name| package["families"][name].is_object()),
+            "Ergo BMS golden requires the complete SM120 WIP coordinator package"
+        );
+        let names: BTreeSet<_> = package["programs"].as_array().context("missing Ergo inventory")?
+            .iter().filter_map(|entry| entry["name"].as_str()).collect();
+        let full = ErgoKvFormats::DEFAULT.full;
+        let mut required = vec![
+            QkvPost::program_name(64, AttentionKind::Full, full),
+            AttentionFull::program_name(64, full),
+        ];
+        for layout in [I4m, I8I4m] {
+            let tag = layout.program_tag();
+            let [staged, packed] = cuteafd_core::bms_seal_names("ergo", layout.program_suffix());
+            required.extend([
+                format!("ergo_attention_qkv_post_h64_full_{tag}"),
+                format!("ergo_attention_gqa_h64_full_{tag}"),
+                staged, packed,
+            ]);
+        }
+        for name in required {
+            ensure!(names.contains(name.as_str()), "incomplete Ergo BMS WIP inventory: missing {name}");
+        }
+        Ok(Self(package))
+    }
+
+    pub(super) fn manifest(&self) -> serde_json::Value {
+        self.0.as_ref().clone()
     }
 }
 
@@ -996,7 +1056,10 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     if args.check_headers {
         return check_headers_only(&args);
     }
-    let kv = args.kv_formats()?;
+    let kv = args.runtime_formats(
+        std::env::var("CUTEAFD_WIP_ERGO_BMS").as_deref() == Ok("ON"),
+        target_prefill.is_some(),
+    )?;
     let physical = args.devices();
     let gpus = physical.len();
     ensure!(
@@ -1047,7 +1110,10 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         }
         eprintln!("ergo-golden: qualifying TP1 MUL1 {precision:?} prefill");
     }
+    let bms_golden = kv.full.bms_layout()
+        .map(|_| BmsGolden::new(input.manifest(&args.manifest)?)).transpose()?;
     let req = RuntimeRequest {
+        bms_golden,
         target_prefill,
         snapshot: &args.snapshot,
         native_lib: &native_lib,
@@ -1156,6 +1222,47 @@ mod tests {
     struct Cmd {
         #[command(flatten)]
         args: GoldenArgs,
+    }
+
+    #[test]
+    fn bms_golden_requires_an_explicit_eager_wip() -> Result<()> {
+        let parse = |format, extra: &[&str]| {
+            let mut argv = vec!["ergo-golden", "--snapshot", "/s", "--golden", "/g", "--gqa-kv-cache", format];
+            argv.extend_from_slice(extra);
+            Cmd::try_parse_from(argv).map(|cmd| cmd.args)
+        };
+        for format in ["i4m", "i8:i4m"] {
+            let args = parse(format, &[
+                "--decode", "--decode-graphs", "false", "--decode-graph-buckets", "off",
+                "--peers", "127.0.0.1:1234", "--swa-kv-cache", "i8", "--decode-rows", "64",
+                "--max-context-tokens", "16384", "--pool-tokens", "32768", "--prefill-units", "2048",
+                "--nll", "--window", "all-quick", "--core-view", "k6-compact",
+            ])?;
+            assert!(parse(format, &["--swa-kv-cache", "i4m"]).is_err());
+            assert!(args.runtime_formats(false, false).is_err());
+            assert!(args.runtime_formats(true, true).is_err());
+            let kv = args.runtime_formats(true, false)?;
+            assert_eq!(kv.full.label(), format);
+            assert_eq!(kv.sliding, ErgoKvFormats::DEFAULT.sliding);
+            for extra in [
+                &["--split-device", "1"][..],
+                &["--decode-graphs", "true"], &["--decode-graph-buckets", "on"],
+                &["--swa-kv-cache", "i4"], &["--draft", "/d", "--dump-taps", "/t"],
+                &["--check-headers"],
+            ] {
+                assert!(parse(format, extra)?.runtime_formats(true, false).is_err(), "{extra:?}");
+            }
+        }
+        for format in ["i4mr", "i8:i4mr", "i4"] {
+            assert!(parse(format, &[])?.runtime_formats(true, false).is_err());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = cuteafd_loader_placement::plan::testing::write_ergo_installed_inventory(dir.path());
+        let inventory = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert!(BmsGolden::new(std::sync::Arc::new(inventory)).is_err());
+        let ordinary = parse("i8", &[])?;
+        assert_eq!(ordinary.runtime_formats(true, false)?, ordinary.kv_formats()?);
+        Ok(())
     }
 
     #[test]
