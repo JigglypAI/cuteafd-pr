@@ -37,6 +37,9 @@ struct PathStats {
     candidate: Estimators,
 }
 
+/// The two estimates share window, position, role, block, bucket and engine
+/// predictions. KL, reference argmax and NLL, agreement, confidence and top-3
+/// containment use each estimator's own reference probabilities and tie order.
 #[derive(Serialize)]
 struct Estimators {
     full_vocab_verified: Paired,
@@ -191,9 +194,13 @@ fn statistics_input(measurement: &VerifiedFull, estimator: Estimator) -> Result<
     })
 }
 
+fn matching_estimators(a: &str, b: &str) -> bool {
+    a == b && matches!(a, "full-vocabulary" | COMPACT)
+}
+
 fn paired(a: &Run, b: &Run) -> Result<Paired> {
     ensure!(
-        [a, b].iter().all(|r| r.tier == "full" && matches!(r.kl_kind.as_str(), "full-vocabulary" | COMPACT)),
+        a.tier == "full" && b.tier == "full" && matching_estimators(&a.kl_kind, &b.kl_kind),
         "unexpected estimator or tier"
     );
     let result = fidelity::compare(a, b, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED)?;
@@ -272,6 +279,16 @@ pub fn measure(exact: BothPaths<'_>, repeat: BothPaths<'_>, int8: BothPaths<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_runs_require_the_same_supported_estimator() {
+        for kind in [COMPACT, "full-vocabulary"] {
+            assert!(matching_estimators(kind, kind));
+        }
+        assert!(!matching_estimators(COMPACT, "full-vocabulary"));
+        assert!(!matching_estimators("full-vocabulary", COMPACT));
+        assert!(!matching_estimators("qualified-top1024-plus-tail", "qualified-top1024-plus-tail"));
+    }
+
     #[test]
     fn agreement_requires_both_inclusive_bounds_and_matching_path_diagnostics() {
         assert!(agrees(-1e-4, 1e-4, true));
