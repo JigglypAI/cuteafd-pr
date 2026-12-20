@@ -826,7 +826,7 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
 }
 
 struct ExactIndex<'a> {
-    records: HashMap<&'a str, (&'a Record, DType, PhysicalPart)>,
+    records: HashMap<&'a str, (&'a Record, &'a DType, &'a [usize], PhysicalPart)>,
 }
 
 impl<'a> ExactIndex<'a> {
@@ -845,71 +845,178 @@ impl<'a> ExactIndex<'a> {
                 .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
             let part = PhysicalPart::from_record(record, "data")
                 .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
-            records.insert(name.as_str(), (record, meta.dtype.clone(), part));
+            records.insert(
+                name.as_str(),
+                (record, &meta.dtype, meta.shape.as_slice(), part),
+            );
         }
         Ok(Self { records })
     }
 
-    fn get(&self, name: &str) -> Result<(&'a Record, &DType, &PhysicalPart)> {
+    fn get(&self, name: &str) -> Result<(&'a Record, &'a DType, &'a [usize], &PhysicalPart)> {
         self.records
             .get(name)
-            .map(|(r, dt, p)| (*r, dt, p))
+            .map(|(r, dt, shape, p)| (*r, *dt, *shape, p))
             .with_context(|| format!("Qwen4 FITQ 2.0 exact coordinator tensor missing: {name}"))
     }
 
-    fn get_opt(&self, name: &str) -> Option<(&'a Record, &DType, &PhysicalPart)> {
-        self.records.get(name).map(|(r, dt, p)| (*r, dt, p))
+    fn get_opt(&self, name: &str) -> Option<(&'a Record, &'a DType, &'a [usize], &PhysicalPart)> {
+        self.records
+            .get(name)
+            .map(|(r, dt, shape, p)| (*r, *dt, *shape, p))
     }
 
-    fn bf16_bytes(&self, name: &str) -> Result<usize> {
-        let (_, dtype, part) = self.get(name)?;
+    fn expected_byte_len(name: &str, expected_shape: &[usize], elem_bytes: usize) -> Result<usize> {
+        let elems = expected_shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .with_context(|| format!("{name}: expected shape {expected_shape:?} element count overflow"))?;
+        ensure!(
+            elems > 0,
+            "{name}: expected non-empty shape, got {expected_shape:?}"
+        );
+        elems
+            .checked_mul(elem_bytes)
+            .with_context(|| format!("{name}: expected byte length overflow for {expected_shape:?}"))
+    }
+
+    fn check_shape_and_bytes(
+        name: &str,
+        rec: &Record,
+        meta_shape: &[usize],
+        part: &PhysicalPart,
+        expected_shape: &[usize],
+        elem_bytes: usize,
+        dtype_label: &str,
+    ) -> Result<usize> {
+        ensure!(
+            rec.shape.as_slice() == expected_shape && meta_shape == expected_shape,
+            "{name}: expected {dtype_label} shape {expected_shape:?}, found record {:?} / part {meta_shape:?}",
+            rec.shape
+        );
+        let expected_bytes = Self::expected_byte_len(name, expected_shape, elem_bytes)?;
+        let expected_u64 = u64::try_from(expected_bytes)
+            .with_context(|| format!("{name}: expected byte length overflow"))?;
+        ensure!(
+            part.byte_length == expected_u64,
+            "{name}: expected {expected_bytes} bytes for {dtype_label} {expected_shape:?}, found {} bytes",
+            part.byte_length
+        );
+        Ok(expected_bytes)
+    }
+
+    fn bf16_exact(&self, name: &str, expected_shape: &[usize]) -> Result<(&PhysicalPart, usize)> {
+        let (rec, dtype, meta_shape, part) = self.get(name)?;
         ensure!(
             *dtype == DType::Bf16,
-            "{name}: expected BF16 exact operand, found {dtype:?}"
+            "{name}: expected BF16 exact operand {expected_shape:?}, found {dtype:?} {:?}",
+            rec.shape
         );
-        usize::try_from(part.byte_length).with_context(|| format!("{name}: byte length overflow"))
+        let bytes =
+            Self::check_shape_and_bytes(name, rec, meta_shape, part, expected_shape, 2, "BF16")?;
+        Ok((part, bytes))
     }
 
-    fn rows_bf16_bytes(&self, names: &[String]) -> Result<usize> {
+    fn bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
+        Ok(self.bf16_exact(name, expected_shape)?.1)
+    }
+
+    fn rows_bf16_bytes(&self, specs: &[(String, [usize; 2])]) -> Result<usize> {
+        ensure!(!specs.is_empty(), "empty FITQ 2.0 packed exact row list");
         let mut total = 0usize;
         let mut cols = None;
-        for name in names {
-            let (rec, dtype, part) = self.get(name)?;
+        for (name, expected_shape) in specs {
             ensure!(
-                *dtype == DType::Bf16
-                    && rec.shape.len() == 2
-                    && rec.shape[0] > 0
-                    && cols.is_none_or(|c| c == rec.shape[1]),
-                "{name}: expected 2D BF16 matrix with matching columns for packed row operand"
+                cols.is_none_or(|c| c == expected_shape[1]),
+                "{name}: inconsistent expected packed row columns ({:?} vs {:?})",
+                expected_shape[1],
+                cols
             );
-            cols = Some(rec.shape[1]);
-            let len = usize::try_from(part.byte_length)
-                .with_context(|| format!("{name}: byte length overflow"))?;
+            cols = Some(expected_shape[1]);
+            let len = self.bf16_bytes(name, expected_shape)?;
             total = total
                 .checked_add(len)
                 .with_context(|| format!("{name}: packed row byte length overflow"))?;
         }
-        ensure!(cols.is_some(), "empty FITQ 2.0 packed exact row list");
         Ok(total)
     }
 
-    fn f32_operand_bytes(&self, name: &str) -> Result<usize> {
-        let (_, dtype, part) = self.get(name)?;
-        let raw = usize::try_from(part.byte_length)
-            .with_context(|| format!("{name}: byte length overflow"))?;
+    fn f32_exact(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<(&'a DType, &PhysicalPart, usize, usize)> {
+        let (rec, dtype, meta_shape, part) = self.get(name)?;
+        let (elem_bytes, dtype_label) = match dtype {
+            DType::F32 => (4usize, "F32"),
+            DType::Bf16 => (2usize, "BF16"),
+            other => bail!(
+                "{name}: expected BF16 or F32 exact operand {expected_shape:?}, found {other:?} {:?}",
+                rec.shape
+            ),
+        };
+        let raw_len = Self::check_shape_and_bytes(
+            name,
+            rec,
+            meta_shape,
+            part,
+            expected_shape,
+            elem_bytes,
+            dtype_label,
+        )?;
         let f32_len = match dtype {
-            DType::F32 => raw,
-            DType::Bf16 => raw
+            DType::F32 => raw_len,
+            DType::Bf16 => raw_len
                 .checked_mul(2)
                 .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
-            other => bail!("{name}: expected BF16 or F32 exact operand, found {other:?}"),
+            _ => unreachable!(),
         };
+        Ok((dtype, part, raw_len, f32_len))
+    }
+
+    fn f32_operand_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
+        let (_, _, _, f32_len) = self.f32_exact(name, expected_shape)?;
         Ok(resident::native_operand_bytes(f32_len))
+    }
+
+    fn ple_scale_exact(&self, p: &str) -> Result<Option<(&'a DType, &PhysicalPart)>> {
+        let scale_name = format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale");
+        if let Some((rec, dtype, meta_shape, part)) = self.get_opt(&scale_name) {
+            let expected_bytes: u64 = match dtype {
+                DType::F32 => 4,
+                DType::Bf16 => 2,
+                other => bail!("{scale_name}: expected F32 or BF16 scalar, found {other:?}"),
+            };
+            let elems = rec
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim));
+            ensure!(
+                elems == Some(1) && meta_shape == rec.shape.as_slice() && part.byte_length == expected_bytes,
+                "{scale_name}: expected scalar {dtype:?} ({expected_bytes} bytes), found record {:?} / \
+                 part {meta_shape:?} ({} bytes)",
+                rec.shape,
+                part.byte_length
+            );
+            return Ok(Some((dtype, part)));
+        }
+        let shard0 = format!("{p}.ple.ple_embedding.ngram_embedding.shard_0.weight");
+        if let Some((_, shard_dtype, _, _)) = self.get_opt(&shard0) {
+            ensure!(
+                *shard_dtype != DType::F8E4M3,
+                "{scale_name}: missing PLE weight_scale for E4M3 n-gram table"
+            );
+        }
+        Ok(None)
     }
 }
 
-fn fitq2_exact_view_key(names: &[String]) -> String {
-    names.join("+")
+fn fitq2_exact_view_key(specs: &[(String, [usize; 2])]) -> String {
+    specs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// Plan the preplanned exact-coordinator [`WeightArenaLayout`] for each RTX rank
@@ -919,6 +1026,10 @@ fn fitq2_exact_view_key(names: &[String]) -> String {
 /// / `dt_bias` / `norm_w`, Full attention norms, router `gate`, `shared.w_gate`, and
 /// optional PLE exact operands) while keeping host-mapped PLE n-gram table shards and CPU
 /// `NgramHasher` tables off GPU VRAM.
+///
+/// Validates the exact dtype, shape, and byte length of every consumed exact operand
+/// (including every component of packed row operands) against `cfg` strictly before sizing
+/// any arena view.
 pub fn plan_fitq2_exact_coordinator_arenas(
     view: &CheckpointView,
     cfg: &Qwen4Config,
@@ -933,18 +1044,13 @@ pub fn plan_fitq2_exact_coordinator_arenas(
     let exact = ExactIndex::from_view(view, cfg.layers)?;
     let mut regions: Vec<Vec<(String, usize)>> = vec![Vec::new(); rtx_ranks];
 
+    let h = cfg.hidden;
+    let hc = cfg.hc_width();
+    let hc_lowrank = cfg.hc_lowrank;
+
     let embedding_bytes = if include_gpu_embedding {
         let emb_name = format!("{PREFIX}embed_tokens.weight");
-        let (rec, dtype, part) = exact.get(&emb_name)?;
-        ensure!(
-            *dtype == DType::Bf16 && rec.shape == [cfg.vocab_size, cfg.hidden],
-            "{emb_name}: expected BF16 [{}, {}], found {dtype:?} {:?}",
-            cfg.vocab_size,
-            cfg.hidden,
-            rec.shape
-        );
-        let bytes = usize::try_from(part.byte_length)
-            .with_context(|| format!("{emb_name}: embedding byte length overflow"))?;
+        let bytes = exact.bf16_bytes(&emb_name, &[cfg.vocab_size, h])?;
         regions[0].push(("embedding.table".into(), bytes));
         bytes
     } else {
@@ -953,13 +1059,13 @@ pub fn plan_fitq2_exact_coordinator_arenas(
 
     // Rank 0 owns the final hyper-connection mixer (`norm`, `w_down`, `w_up`).
     let mixer_prefix = format!("{PREFIX}hyper_connection_mixer");
-    for suffix in [
-        "hc_norm.weight",
-        "input_mix_weight_down.weight",
-        "input_mix_weight_up.weight",
+    for (suffix, shape) in [
+        ("hc_norm.weight", vec![hc]),
+        ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+        ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
     ] {
         let name = format!("{mixer_prefix}.{suffix}");
-        let bytes = resident::native_operand_bytes(exact.bf16_bytes(&name)?);
+        let bytes = resident::native_operand_bytes(exact.bf16_bytes(&name, &shape)?);
         regions[0].push((name, bytes));
     }
 
@@ -973,61 +1079,87 @@ pub fn plan_fitq2_exact_coordinator_arenas(
             let down = format!("{sp}.input_mix_weight_down.weight");
             let inject = format!("{sp}.block_inject_weight.weight");
             let up = format!("{sp}.input_mix_weight_up.weight");
-            rank_regions.push((norm.clone(), resident::native_operand_bytes(exact.bf16_bytes(&norm)?)));
-            let di = [down, inject];
+            rank_regions.push((
+                norm.clone(),
+                resident::native_operand_bytes(exact.bf16_bytes(&norm, &[hc])?),
+            ));
+            let di = [
+                (down, [hc_lowrank, hc]),
+                (inject, [cfg.hc_count, hc]),
+            ];
             rank_regions.push((
                 fitq2_exact_view_key(&di),
                 resident::native_operand_bytes(exact.rows_bf16_bytes(&di)?),
             ));
-            rank_regions.push((up.clone(), resident::native_operand_bytes(exact.bf16_bytes(&up)?)));
+            rank_regions.push((
+                up.clone(),
+                resident::native_operand_bytes(exact.bf16_bytes(&up, &[hc, hc_lowrank])?),
+            ));
         }
 
         match cfg.attention[layer] {
             Qwen4Attention::Gdn => {
                 let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
-                let ba = [a("in_proj_b.weight"), a("in_proj_a.weight")];
+                let ba = [
+                    (a("in_proj_b.weight"), [cfg.gdn_value_heads, h]),
+                    (a("in_proj_a.weight"), [cfg.gdn_value_heads, h]),
+                ];
                 rank_regions.push((
                     fitq2_exact_view_key(&ba),
                     resident::native_operand_bytes(exact.rows_bf16_bytes(&ba)?),
                 ));
-                for leaf in ["conv1d.weight", "A_log", "dt_bias"] {
+                let conv = a("conv1d.weight");
+                rank_regions.push((
+                    conv.clone(),
+                    exact.f32_operand_bytes(&conv, &[cfg.gdn_conv_width(), 1, cfg.conv_kernel])?,
+                ));
+                for leaf in ["A_log", "dt_bias"] {
                     let name = a(leaf);
-                    rank_regions.push((name.clone(), exact.f32_operand_bytes(&name)?));
+                    rank_regions.push((
+                        name.clone(),
+                        exact.f32_operand_bytes(&name, &[cfg.gdn_value_heads])?,
+                    ));
                 }
                 let norm = a("norm.weight");
                 rank_regions.push((
                     norm.clone(),
-                    resident::native_operand_bytes(exact.bf16_bytes(&norm)?),
+                    resident::native_operand_bytes(exact.bf16_bytes(&norm, &[cfg.gdn_head_dim])?),
                 ));
             }
             Qwen4Attention::Full => {
                 let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
-                for leaf in [
-                    "q_norm.weight",
-                    "k_norm.weight",
-                    "indexer.q_layernorm.weight",
-                    "indexer.k_layernorm.weight",
+                for (leaf, dim) in [
+                    ("q_norm.weight", cfg.head_dim),
+                    ("k_norm.weight", cfg.head_dim),
+                    ("indexer.q_layernorm.weight", cfg.index_head_dim),
+                    ("indexer.k_layernorm.weight", cfg.index_head_dim),
                 ] {
                     let name = a(leaf);
                     rank_regions.push((
                         name.clone(),
-                        resident::native_operand_bytes(exact.bf16_bytes(&name)?),
+                        resident::native_operand_bytes(exact.bf16_bytes(&name, &[dim])?),
                     ));
                 }
             }
         }
 
-        for leaf in ["mlp.gate.weight", "mlp.shared_expert_gate.weight"] {
-            let name = format!("{p}.{leaf}");
-            rank_regions.push((
-                name.clone(),
-                resident::native_operand_bytes(exact.bf16_bytes(&name)?),
-            ));
-        }
+        let gate = format!("{p}.mlp.gate.weight");
+        rank_regions.push((
+            gate.clone(),
+            resident::native_operand_bytes(exact.bf16_bytes(&gate, &[cfg.experts, h])?),
+        ));
+        let shared_gate = format!("{p}.mlp.shared_expert_gate.weight");
+        rank_regions.push((
+            shared_gate.clone(),
+            resident::native_operand_bytes(exact.bf16_bytes(&shared_gate, &[1, h])?),
+        ));
 
         if cfg.ple_layers.contains(&layer) {
             let e = |leaf: &str| format!("{p}.ple.{leaf}");
-            let kv = [e("key_proj.weight"), e("value_proj.weight")];
+            let kv = [
+                (e("key_proj.weight"), [hc, cfg.ple_dim]),
+                (e("value_proj.weight"), [h, cfg.ple_dim]),
+            ];
             rank_regions.push((
                 fitq2_exact_view_key(&kv),
                 resident::native_operand_bytes(exact.rows_bf16_bytes(&kv)?),
@@ -1036,19 +1168,15 @@ pub fn plan_fitq2_exact_coordinator_arenas(
                 let name = e(leaf);
                 rank_regions.push((
                     name.clone(),
-                    resident::native_operand_bytes(exact.bf16_bytes(&name)?),
+                    resident::native_operand_bytes(exact.bf16_bytes(&name, &[hc])?),
                 ));
             }
             let conv = e("conv1d.weight");
-            rank_regions.push((conv.clone(), exact.f32_operand_bytes(&conv)?));
-            if let Some((_, scale_dtype, _)) =
-                exact.get_opt(&e("ple_embedding.ngram_embedding.weight_scale"))
-            {
-                ensure!(
-                    matches!(scale_dtype, DType::F32 | DType::Bf16),
-                    "{p}.ple weight_scale must be F32 or BF16, found {scale_dtype:?}"
-                );
-            }
+            rank_regions.push((
+                conv.clone(),
+                exact.f32_operand_bytes(&conv, &[hc, 1, cfg.ple_conv])?,
+            ));
+            exact.ple_scale_exact(&p)?;
             rank_regions.push((format!("{p}.ple.scale"), 256));
         }
     }
@@ -1205,13 +1333,9 @@ impl<'a> ExactStreamUploader<'a> {
         arena: &DeviceWeightArena<'b>,
         exact: &ExactIndex<'_>,
         name: &str,
+        expected_shape: &[usize],
     ) -> Result<Allocation<'b>> {
-        let (_, dtype, part) = exact.get(name)?;
-        ensure!(
-            *dtype == DType::Bf16,
-            "{name}: expected BF16 exact operand, found {dtype:?}"
-        );
-        let raw_len = usize::try_from(part.byte_length)?;
+        let (part, raw_len) = exact.bf16_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(raw_len);
         let alloc = arena.view(name, extent)?;
         if extent > raw_len {
@@ -1226,18 +1350,18 @@ impl<'a> ExactStreamUploader<'a> {
         device: Device<'b>,
         arena: &DeviceWeightArena<'b>,
         exact: &ExactIndex<'_>,
-        names: &[String],
+        specs: &[(String, [usize; 2])],
     ) -> Result<Allocation<'b>> {
-        let raw_len = exact.rows_bf16_bytes(names)?;
+        let raw_len = exact.rows_bf16_bytes(specs)?;
         let extent = resident::native_operand_bytes(raw_len);
-        let view_name = fitq2_exact_view_key(names);
+        let view_name = fitq2_exact_view_key(specs);
         let alloc = arena.view(&view_name, extent)?;
         if extent > raw_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
         let mut at = 0usize;
-        for name in names {
-            let (_, _, part) = exact.get(name)?;
+        for (name, expected_shape) in specs {
+            let (part, _) = exact.bf16_exact(name, expected_shape)?;
             at += self.copy_part_into(device, part, &alloc, at)?;
         }
         ensure!(at == raw_len, "{view_name}: row concat byte count mismatch");
@@ -1250,16 +1374,9 @@ impl<'a> ExactStreamUploader<'a> {
         arena: &DeviceWeightArena<'b>,
         exact: &ExactIndex<'_>,
         name: &str,
+        expected_shape: &[usize],
     ) -> Result<Allocation<'b>> {
-        let (_, dtype, part) = exact.get(name)?;
-        let raw_len = usize::try_from(part.byte_length)?;
-        let f32_len = match dtype {
-            DType::F32 => raw_len,
-            DType::Bf16 => raw_len
-                .checked_mul(2)
-                .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
-            other => bail!("{name}: expected BF16 or F32 exact operand, found {other:?}"),
-        };
+        let (dtype, part, raw_len, f32_len) = exact.f32_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(f32_len);
         let alloc = arena.view(name, extent)?;
         if extent > f32_len {
@@ -1311,21 +1428,20 @@ impl<'a> ExactStreamUploader<'a> {
     ) -> Result<Allocation<'b>> {
         let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
         let mut initial = [0u8; 256];
-        let scale_name = format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale");
-        let scalar = match exact.get_opt(&scale_name) {
+        let scalar = match exact.ple_scale_exact(p)? {
             None => 1.0f32,
-            Some((_, dtype, part)) => match dtype {
+            Some((dtype, part)) => match dtype {
                 DType::F32 => {
-                    ensure!(part.byte_length == 4, "{scale_name}: expected 4-byte F32 scalar");
                     self.read_chunk(part, 0, 4)?;
                     f32::from_le_bytes(self.raw_buf[..4].try_into().unwrap())
                 }
                 DType::Bf16 => {
-                    ensure!(part.byte_length == 2, "{scale_name}: expected 2-byte BF16 scalar");
                     self.read_chunk(part, 0, 2)?;
-                    f32::from_bits(u32::from(u16::from_le_bytes([self.raw_buf[0], self.raw_buf[1]])) << 16)
+                    f32::from_bits(
+                        u32::from(u16::from_le_bytes([self.raw_buf[0], self.raw_buf[1]])) << 16,
+                    )
                 }
-                other => bail!("{scale_name}: expected F32 or BF16 scalar, found {other:?}"),
+                _ => unreachable!(),
             },
         };
         initial[..4].copy_from_slice(&scalar.to_le_bytes());
@@ -1359,6 +1475,9 @@ pub fn mount_fitq2_core_and_exact<'a>(
         "Qwen4 FITQ 2.0 core mount rank/owner mismatch"
     );
     let exact = ExactIndex::from_view(view, cfg.layers)?;
+    let h = cfg.hidden;
+    let hc = cfg.hc_width();
+    let hc_lowrank = cfg.hc_lowrank;
     let _entry = devices[0].enter()?;
 
     let (embedding, (model_weights, dense_peak_transient_bytes, exact_peak_transient_bytes)) =
@@ -1399,18 +1518,21 @@ pub fn mount_fitq2_core_and_exact<'a>(
                             &arenas.exact[0],
                             &exact,
                             &format!("{mp}.hc_norm.weight"),
+                            &[hc],
                         )?,
                         uploader.load_bf16(
                             devices[0],
                             &arenas.exact[0],
                             &exact,
                             &format!("{mp}.input_mix_weight_down.weight"),
+                            &[hc_lowrank, hc],
                         )?,
                         uploader.load_bf16(
                             devices[0],
                             &arenas.exact[0],
                             &exact,
                             &format!("{mp}.input_mix_weight_up.weight"),
+                            &[hc, hc_lowrank],
                         )?,
                     ])
                 })?;
@@ -1441,6 +1563,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                     exact_arena,
                                     &exact,
                                     &format!("{sp}.hc_norm.weight"),
+                                    &[hc],
                                 )?,
                             );
                             ops.insert(
@@ -1450,8 +1573,14 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                     exact_arena,
                                     &exact,
                                     &[
-                                        format!("{sp}.input_mix_weight_down.weight"),
-                                        format!("{sp}.block_inject_weight.weight"),
+                                        (
+                                            format!("{sp}.input_mix_weight_down.weight"),
+                                            [hc_lowrank, hc],
+                                        ),
+                                        (
+                                            format!("{sp}.block_inject_weight.weight"),
+                                            [cfg.hc_count, hc],
+                                        ),
                                     ],
                                 )?,
                             );
@@ -1462,6 +1591,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                     exact_arena,
                                     &exact,
                                     &format!("{sp}.input_mix_weight_up.weight"),
+                                    &[hc, hc_lowrank],
                                 )?,
                             );
                         }
@@ -1475,35 +1605,74 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                         device,
                                         exact_arena,
                                         &exact,
-                                        &[a("in_proj_b.weight"), a("in_proj_a.weight")],
+                                        &[
+                                            (a("in_proj_b.weight"), [cfg.gdn_value_heads, h]),
+                                            (a("in_proj_a.weight"), [cfg.gdn_value_heads, h]),
+                                        ],
                                     )?,
                                 );
                                 ops.insert(
                                     "conv_w",
-                                    uploader.load_f32(device, exact_arena, &exact, &a("conv1d.weight"))?,
+                                    uploader.load_f32(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("conv1d.weight"),
+                                        &[cfg.gdn_conv_width(), 1, cfg.conv_kernel],
+                                    )?,
                                 );
                                 ops.insert(
                                     "a_log",
-                                    uploader.load_f32(device, exact_arena, &exact, &a("A_log"))?,
+                                    uploader.load_f32(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("A_log"),
+                                        &[cfg.gdn_value_heads],
+                                    )?,
                                 );
                                 ops.insert(
                                     "dt_bias",
-                                    uploader.load_f32(device, exact_arena, &exact, &a("dt_bias"))?,
+                                    uploader.load_f32(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("dt_bias"),
+                                        &[cfg.gdn_value_heads],
+                                    )?,
                                 );
                                 ops.insert(
                                     "norm_w",
-                                    uploader.load_bf16(device, exact_arena, &exact, &a("norm.weight"))?,
+                                    uploader.load_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("norm.weight"),
+                                        &[cfg.gdn_head_dim],
+                                    )?,
                                 );
                             }
                             Qwen4Attention::Full => {
                                 let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
                                 ops.insert(
                                     "q_norm",
-                                    uploader.load_bf16(device, exact_arena, &exact, &a("q_norm.weight"))?,
+                                    uploader.load_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("q_norm.weight"),
+                                        &[cfg.head_dim],
+                                    )?,
                                 );
                                 ops.insert(
                                     "k_norm",
-                                    uploader.load_bf16(device, exact_arena, &exact, &a("k_norm.weight"))?,
+                                    uploader.load_bf16(
+                                        device,
+                                        exact_arena,
+                                        &exact,
+                                        &a("k_norm.weight"),
+                                        &[cfg.head_dim],
+                                    )?,
                                 );
                                 ops.insert(
                                     "iq_norm",
@@ -1512,6 +1681,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                         exact_arena,
                                         &exact,
                                         &a("indexer.q_layernorm.weight"),
+                                        &[cfg.index_head_dim],
                                     )?,
                                 );
                                 ops.insert(
@@ -1521,6 +1691,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                         exact_arena,
                                         &exact,
                                         &a("indexer.k_layernorm.weight"),
+                                        &[cfg.index_head_dim],
                                     )?,
                                 );
                             }
@@ -1533,6 +1704,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                 exact_arena,
                                 &exact,
                                 &format!("{p}.mlp.gate.weight"),
+                                &[cfg.experts, h],
                             )?,
                         );
                         ops.insert(
@@ -1542,6 +1714,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                 exact_arena,
                                 &exact,
                                 &format!("{p}.mlp.shared_expert_gate.weight"),
+                                &[1, h],
                             )?,
                         );
 
@@ -1553,24 +1726,51 @@ pub fn mount_fitq2_core_and_exact<'a>(
                                     device,
                                     exact_arena,
                                     &exact,
-                                    &[e("key_proj.weight"), e("value_proj.weight")],
+                                    &[
+                                        (e("key_proj.weight"), [hc, cfg.ple_dim]),
+                                        (e("value_proj.weight"), [h, cfg.ple_dim]),
+                                    ],
                                 )?,
                             );
                             ops.insert(
                                 "ple.norm_key",
-                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_key.weight"))?,
+                                uploader.load_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &e("norm_key.weight"),
+                                    &[hc],
+                                )?,
                             );
                             ops.insert(
                                 "ple.norm_query",
-                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_query.weight"))?,
+                                uploader.load_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &e("norm_query.weight"),
+                                    &[hc],
+                                )?,
                             );
                             ops.insert(
                                 "ple.norm_conv",
-                                uploader.load_bf16(device, exact_arena, &exact, &e("norm_conv.weight"))?,
+                                uploader.load_bf16(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &e("norm_conv.weight"),
+                                    &[hc],
+                                )?,
                             );
                             ops.insert(
                                 "ple.conv_w",
-                                uploader.load_f32(device, exact_arena, &exact, &e("conv1d.weight"))?,
+                                uploader.load_f32(
+                                    device,
+                                    exact_arena,
+                                    &exact,
+                                    &e("conv1d.weight"),
+                                    &[hc, 1, cfg.ple_conv],
+                                )?,
                             );
                             ops.insert(
                                 "ple.scale",
@@ -3087,6 +3287,13 @@ mod tests {
     fn write_full_coordinator_fitq2_snapshot(
         dir: &Path,
     ) -> Result<(Qwen4Config, BTreeMap<String, Vec<u8>>)> {
+        write_full_coordinator_fitq2_snapshot_with_overrides(dir, &HashMap::new())
+    }
+
+    fn write_full_coordinator_fitq2_snapshot_with_overrides(
+        dir: &Path,
+        overrides: &HashMap<String, (&str, Vec<usize>)>,
+    ) -> Result<(Qwen4Config, BTreeMap<String, Vec<u8>>)> {
         use std::io::Write;
 
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
@@ -3114,7 +3321,11 @@ mod tests {
             (seed >> 24) as u8
         };
 
-        let mut add_exact = |record_name: String, dtype: &str, shape: Vec<usize>, layer: i64, role: &str| {
+        let mut add_exact = |record_name: String, default_dtype: &str, default_shape: Vec<usize>, layer: i64, role: &str| {
+            let (dtype, shape) = match overrides.get(&record_name) {
+                Some((ov_dtype, ov_shape)) => (*ov_dtype, ov_shape.clone()),
+                None => (default_dtype, default_shape),
+            };
             let elem_bytes: usize = match dtype {
                 "BF16" => 2,
                 "F32" => 4,
@@ -3181,34 +3392,48 @@ mod tests {
         };
 
         let h = cfg.hidden;
+        let hc = cfg.hc_width();
+        let hc_lowrank = cfg.hc_lowrank;
         let mp = format!("{PREFIX}hyper_connection_mixer");
-        add_exact(format!("{mp}.hc_norm.weight"), "BF16", vec![4 * h], -1, "norm");
-        add_exact(format!("{mp}.input_mix_weight_down.weight"), "BF16", vec![4, h], -1, "hc");
-        add_exact(format!("{mp}.input_mix_weight_up.weight"), "BF16", vec![h, 4], -1, "hc");
+        add_exact(format!("{mp}.hc_norm.weight"), "BF16", vec![hc], -1, "norm");
+        add_exact(
+            format!("{mp}.input_mix_weight_down.weight"),
+            "BF16",
+            vec![hc_lowrank, hc],
+            -1,
+            "hc",
+        );
+        add_exact(
+            format!("{mp}.input_mix_weight_up.weight"),
+            "BF16",
+            vec![hc, hc_lowrank],
+            -1,
+            "hc",
+        );
 
         for layer in 0..cfg.layers {
             let p = format!("{PREFIX}layers.{layer}");
             for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
                 let sp = format!("{p}.{site}");
-                add_exact(format!("{sp}.hc_norm.weight"), "BF16", vec![4 * h], layer as i64, "norm");
+                add_exact(format!("{sp}.hc_norm.weight"), "BF16", vec![hc], layer as i64, "norm");
                 add_exact(
                     format!("{sp}.input_mix_weight_down.weight"),
                     "BF16",
-                    vec![4, h],
+                    vec![hc_lowrank, hc],
                     layer as i64,
                     "hc",
                 );
                 add_exact(
                     format!("{sp}.block_inject_weight.weight"),
                     "BF16",
-                    vec![4, h],
+                    vec![cfg.hc_count, hc],
                     layer as i64,
                     "hc",
                 );
                 add_exact(
                     format!("{sp}.input_mix_weight_up.weight"),
                     "BF16",
-                    vec![h, 4],
+                    vec![hc, hc_lowrank],
                     layer as i64,
                     "hc",
                 );
@@ -3219,7 +3444,13 @@ mod tests {
                     add_exact(a("in_proj_b.weight"), "BF16", vec![cfg.gdn_value_heads, h], layer as i64, "gdn");
                     add_exact(a("in_proj_a.weight"), "BF16", vec![cfg.gdn_value_heads, h], layer as i64, "gdn");
                     // Exercise BOTH BF16->F32 widening (`conv1d`, `A_log`) AND native F32 (`dt_bias`).
-                    add_exact(a("conv1d.weight"), "BF16", vec![cfg.gdn_conv_width(), 1, 4], layer as i64, "gdn");
+                    add_exact(
+                        a("conv1d.weight"),
+                        "BF16",
+                        vec![cfg.gdn_conv_width(), 1, cfg.conv_kernel],
+                        layer as i64,
+                        "gdn",
+                    );
                     add_exact(a("A_log"), "BF16", vec![cfg.gdn_value_heads], layer as i64, "gdn");
                     add_exact(a("dt_bias"), "F32", vec![cfg.gdn_value_heads], layer as i64, "gdn");
                     add_exact(a("norm.weight"), "BF16", vec![cfg.gdn_head_dim], layer as i64, "gdn");
@@ -3245,16 +3476,22 @@ mod tests {
                 }
             }
             // Note: `mlp.gate.weight` is already written into shard 0 by
-            // `write_compact_qwen4_fitq2_patterned_snapshot`.
+            // `write_compact_qwen4_fitq2_patterned_snapshot`; if an override targets it,
+            // emit the overridden replacement in shard 1 and keep shard 0's part referenced
+            // under an unconsumed exact record name so the snapshot stays self-consistent.
+            let gate_name = format!("{p}.mlp.gate.weight");
+            if overrides.contains_key(&gate_name) {
+                add_exact(gate_name, "BF16", vec![cfg.experts, h], layer as i64, "router");
+            }
             add_exact(format!("{p}.mlp.shared_expert_gate.weight"), "BF16", vec![1, h], layer as i64, "shared");
             if cfg.ple_layers.contains(&layer) {
                 let e = |leaf: &str| format!("{p}.ple.{leaf}");
-                add_exact(e("key_proj.weight"), "BF16", vec![h, cfg.ple_dim], layer as i64, "ple");
+                add_exact(e("key_proj.weight"), "BF16", vec![hc, cfg.ple_dim], layer as i64, "ple");
                 add_exact(e("value_proj.weight"), "BF16", vec![h, cfg.ple_dim], layer as i64, "ple");
-                add_exact(e("norm_key.weight"), "BF16", vec![h], layer as i64, "ple");
-                add_exact(e("norm_query.weight"), "BF16", vec![h], layer as i64, "ple");
-                add_exact(e("norm_conv.weight"), "BF16", vec![h], layer as i64, "ple");
-                add_exact(e("conv1d.weight"), "BF16", vec![cfg.hc_count * h, 1, cfg.ple_conv], layer as i64, "ple");
+                add_exact(e("norm_key.weight"), "BF16", vec![hc], layer as i64, "ple");
+                add_exact(e("norm_query.weight"), "BF16", vec![hc], layer as i64, "ple");
+                add_exact(e("norm_conv.weight"), "BF16", vec![hc], layer as i64, "ple");
+                add_exact(e("conv1d.weight"), "BF16", vec![hc, 1, cfg.ple_conv], layer as i64, "ple");
                 add_exact(
                     e("ple_embedding.ngram_embedding.weight_scale"),
                     "BF16",
@@ -3317,7 +3554,9 @@ mod tests {
         }));
         let tensors = manifest["tensors"].as_object_mut().unwrap();
         for (k, v) in exact_records {
-            tensors.insert(k, v);
+            if let Some(prev) = tensors.insert(k.clone(), v) {
+                tensors.insert(format!("{k}.__orig_shard0"), prev);
+            }
         }
         std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
 
@@ -3781,6 +4020,201 @@ mod tests {
         }
         drop(tp2_weights);
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    /// Review #3813 Finding 1: every consumed exact coordinator operand — including each
+    /// component of packed row operands (`w_di`, `w_ba`, `ple.w_kv`) and PLE scale — must have
+    /// its exact shape validated against `cfg` strictly BEFORE arena sizing or any GPU
+    /// allocation. A self-consistent, correctly typed, undersized tensor (e.g. F32
+    /// `linear_attn.conv1d.weight` with shape `[1]`) passes `CheckpointView` and catalog load
+    /// and MUST be rejected by `Qwen4Fitq2CoreArenas::allocate` with zero CUDA allocations.
+    #[test]
+    fn fitq2_exact_coordinator_arenas_reject_undersized_exact_and_packed_operands_before_allocation(
+    ) -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for gpu in [0, 1] {
+            fixture.configure_memory(&library, gpu, 1 << 30)?;
+        }
+        let devices = [Device {
+            library: &library,
+            id: 0,
+        }];
+
+        // Read compact fixture geometry once to construct exact undersized shape mutations.
+        let base_dir = tempfile::tempdir_in(fixture.directory())?;
+        let (base_cfg, _) = write_full_coordinator_fitq2_snapshot(base_dir.path())?;
+        let h = base_cfg.hidden;
+        let hc = base_cfg.hc_width();
+        let ple_dim = base_cfg.ple_dim;
+        let l0 = format!("{PREFIX}layers.0");
+        let l1 = format!("{PREFIX}layers.1");
+        let mp = format!("{PREFIX}hyper_connection_mixer");
+
+        let cases: Vec<(&str, String, &str, Vec<usize>)> = vec![
+            // Exact repro from Review #3813 Finding 1: self-consistent F32 conv1d with shape [1].
+            (
+                "GDN conv1d F32 [1]",
+                format!("{l0}.linear_attn.conv1d.weight"),
+                "F32",
+                vec![1],
+            ),
+            // Packed row operand components (`w_ba`, `w_di`, `ple.w_kv`) with matching columns!
+            (
+                "GDN packed w_ba in_proj_b undersized rows",
+                format!("{l0}.linear_attn.in_proj_b.weight"),
+                "BF16",
+                vec![1, h],
+            ),
+            (
+                "GDN packed w_ba in_proj_a undersized rows",
+                format!("{l0}.linear_attn.in_proj_a.weight"),
+                "BF16",
+                vec![1, h],
+            ),
+            (
+                "HC packed w_di block_inject undersized rows",
+                format!("{l0}.attn_hyper_connection.block_inject_weight.weight"),
+                "BF16",
+                vec![1, hc],
+            ),
+            (
+                "HC packed w_di input_mix_weight_down undersized rows",
+                format!("{l0}.mlp_hyper_connection.input_mix_weight_down.weight"),
+                "BF16",
+                vec![1, hc],
+            ),
+            (
+                "PLE packed w_kv key_proj undersized rows",
+                format!("{l1}.ple.key_proj.weight"),
+                "BF16",
+                vec![h, ple_dim],
+            ),
+            (
+                "PLE packed w_kv value_proj undersized rows",
+                format!("{l1}.ple.value_proj.weight"),
+                "BF16",
+                vec![1, ple_dim],
+            ),
+            // Representative single exact operands across mixer, GDN, Full, router, shared gate, PLE.
+            (
+                "final mixer hc_norm undersized",
+                format!("{mp}.hc_norm.weight"),
+                "BF16",
+                vec![h],
+            ),
+            (
+                "final mixer input_mix_weight_up undersized",
+                format!("{mp}.input_mix_weight_up.weight"),
+                "BF16",
+                vec![hc, 1],
+            ),
+            (
+                "GDN A_log F32 [1]",
+                format!("{l0}.linear_attn.A_log"),
+                "F32",
+                vec![1],
+            ),
+            (
+                "GDN dt_bias F32 [1]",
+                format!("{l0}.linear_attn.dt_bias"),
+                "F32",
+                vec![1],
+            ),
+            (
+                "GDN norm.weight BF16 [1]",
+                format!("{l0}.linear_attn.norm.weight"),
+                "BF16",
+                vec![1],
+            ),
+            (
+                "Full q_norm BF16 [1]",
+                format!("{l1}.self_attn.q_norm.weight"),
+                "BF16",
+                vec![1],
+            ),
+            (
+                "Full indexer.q_layernorm BF16 [1]",
+                format!("{l1}.self_attn.indexer.q_layernorm.weight"),
+                "BF16",
+                vec![1],
+            ),
+            (
+                "router mlp.gate undersized rows",
+                format!("{l0}.mlp.gate.weight"),
+                "BF16",
+                vec![1, h],
+            ),
+            (
+                "shared_expert_gate wrong rows",
+                format!("{l0}.mlp.shared_expert_gate.weight"),
+                "BF16",
+                vec![2, h],
+            ),
+            (
+                "PLE norm_key undersized",
+                format!("{l1}.ple.norm_key.weight"),
+                "BF16",
+                vec![h],
+            ),
+            (
+                "PLE conv1d F32 [1]",
+                format!("{l1}.ple.conv1d.weight"),
+                "F32",
+                vec![1],
+            ),
+            (
+                "PLE weight_scale non-scalar BF16 [2]",
+                format!("{l1}.ple.ple_embedding.ngram_embedding.weight_scale"),
+                "BF16",
+                vec![2],
+            ),
+        ];
+
+        let topo = Qwen4Fitq2Topology::new(1, 0, 2, 2, 2048, 1, 64, MountMode::DirectMount)?;
+        let owners = topo.layer_owners(None)?;
+        let prefill = ResolvedFitq2Prefill {
+            core: Policy::Exact,
+            rtx_routed: Policy::Exact,
+            spark_routed: None,
+        };
+
+        for (label, record_name, dtype, bad_shape) in cases {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let mut overrides = HashMap::new();
+            overrides.insert(record_name.clone(), (dtype, bad_shape));
+            let (cfg, _) =
+                write_full_coordinator_fitq2_snapshot_with_overrides(dir.path(), &overrides)?;
+
+            // Snapshot is self-consistent and passes CheckpointView, catalog, and staging plan.
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open_with_config(&view, cfg.clone())?;
+            let plan = Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topo,
+                None,
+                prefill,
+                ExpertTileOrder::InputMajor,
+            )?;
+
+            let allocs_before = fixture.events()?.matches('D').count();
+            let err = Qwen4Fitq2CoreArenas::allocate(&devices, &view, &cfg, &plan, &owners, true)
+                .err()
+                .with_context(|| format!("{label}: expected shape validation refusal"))?;
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&record_name),
+                "{label}: error must name offending tensor {record_name}, got: {msg}"
+            );
+            assert_eq!(
+                fixture.events()?.matches('D').count(),
+                allocs_before,
+                "{label}: rejected exact operand must not allocate any GPU arena"
+            );
+        }
         Ok(())
     }
 }

@@ -2917,7 +2917,7 @@ impl Opened {
         };
         use cuteafd_loader_qwen4::{
             families::qwen4::fitq2::{
-                solve_fitq2_memory_layout, verify_program_bank, Qwen4Fitq2MemoryTable,
+                verify_program_bank, Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable,
                 Qwen4Fitq2StagingPlan,
             },
             placement::families::qwen4::moe_plan::MountMode,
@@ -3115,15 +3115,12 @@ impl Opened {
             },
         )?;
 
-        // 3. Sample live RTX VRAM & Spark workers, solve full FITQ 2.0 memory admission,
+        // 3. Sample live post-program-load RTX VRAM & Spark workers, solve full FITQ 2.0 memory
+        //    admission (accounting for already-resident startup bytes without double-charging),
         //    and preflight RTX routed + SparkAdmission::plan_fitq2 BEFORE any GPU weight mount.
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-        let mut rtx_bytes = Vec::with_capacity(devices.len());
-        for &device in &devices {
-            let (_free, total) = device.run(|| self.library.cuda_allocatable_memory_info())?;
-            rtx_bytes.push(total as u64);
-        }
-        let (spark_rank_bytes, spark_avail_budgets, spark_sessions) =
+        let rtx_live_samples = fitq2_startup::sample_fitq2_rtx_live_memory(&devices, &inventory)?;
+        let (spark_live_samples, spark_avail_budgets, spark_sessions) =
             if live_fitq2.topology.has_spark_layers() {
                 let peer_list: Vec<String> = args
                     .peers
@@ -3152,7 +3149,22 @@ impl Opened {
                     policy.spark_cap,
                     cuteafd_loader_placement::placement::reserve::spark(),
                 )?;
-                let rank_bytes: Vec<u64> = spark_budgets.iter().map(|b| b.physical_bytes).collect();
+                let live_samples: Vec<Fitq2LiveSparkSample> = spark_budgets
+                    .iter()
+                    .map(|b| match b.baseline {
+                        cuteafd_loader_placement::placement::planner::Baseline::Sampled {
+                            free,
+                            ..
+                        } => Ok(Fitq2LiveSparkSample {
+                            free_bytes: free,
+                            total_bytes: b.physical_bytes,
+                        }),
+                        _ => anyhow::bail!(
+                            "Qwen4 MoE FITQ 2.0 Spark rank budget {} lacks a live Sampled baseline",
+                            b.id
+                        ),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let avail: Vec<usize> = spark_budgets
                     .iter()
                     .map(|b| {
@@ -3160,58 +3172,18 @@ impl Opened {
                             .context("Qwen4 MoE FITQ 2.0 Spark budget overflow")
                     })
                     .collect::<Result<Vec<_>>>()?;
-                (rank_bytes, avail, Some(preweight.sessions()))
+                (Some(live_samples), avail, Some(preweight.sessions()))
             } else {
-                (Vec::new(), Vec::new(), None)
+                (None, Vec::new(), None)
             };
 
-        let host_cache_bytes = match &args.planner_host_prefix {
-            Some((prefix, _))
-                if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() =>
-            {
-                Some(0)
-            }
-            Some((prefix, _)) => match prefix.host_cache_bytes {
-                crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
-                crate::shared::prefix::HostBudget::Auto => None,
-            },
-            None => Some(0),
-        };
-        let layout_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
-            rtx_bytes,
-            spark_rank_bytes,
-            prefill_rows: live_fitq2.topology.prefill_rows as u64,
-            prefill_unit_rows: Some(live_fitq2.topology.prefill_rows as u64),
-            prefill_waves: live_fitq2.topology.prefill_waves as u64,
-            decode_rows: u32::try_from(live_fitq2.topology.decode_rows)?,
-            fitq_prefill: args.fitq_prefill,
-            pool_tokens: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
-            context_tokens: args.max_context as u64,
-            concurrency: args.slots.max(1) as u64,
-            state_slots: Some(args.slots.max(1) as u64),
-            decode_graphs: args.decode_graphs,
-            qwen_kv: args.kv_format,
-            host_cache_bytes,
-            workspace_manifest: Some(args.manifest.clone()),
-            ..Default::default()
-        };
-        let (memory_layout, fits, hints) = solve_fitq2_memory_layout(
-            &live_fitq2.catalog,
-            &live_fitq2.topology,
-            &live_fitq2.bank,
+        let memory_layout = fitq2_startup::admit_fitq2_live_memory(
+            args,
+            &live_fitq2,
             &table,
-            &live_fitq2.staging,
-            &layout_opts,
-            &args.manifest,
-            None,
+            &rtx_live_samples,
+            spark_live_samples.as_deref(),
         )?;
-        if !fits {
-            let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
-            anyhow::bail!(
-                "Qwen4 MoE native FITQ 2.0 admission refused launch: {}",
-                reasons.join("; ")
-            );
-        }
         let pool = usize::try_from(
             memory_layout
                 .devices

@@ -30,7 +30,10 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
-    memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item as MemoryItem, MemoryLayout},
+    memory_layout::{
+        Basis, Category, DeviceKind, DeviceLayout, Item as MemoryItem, ItemLifetime, MemoryLayout,
+        SPARK_WORKER_PROCESS_RESIDENT_GROUP,
+    },
     memory_policy::MemoryPolicy,
     Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
 };
@@ -1723,6 +1726,83 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
     }))
 }
 
+/// Live post-program-load, pre-weight memory sample for one RTX coordinator rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fitq2LiveRtxSample {
+    /// Live allocatable free VRAM sampled after CUDA context creation and coordinator
+    /// program module load, before any weight arena or KV allocation (`free_bytes <= total_bytes`).
+    pub free_bytes: u64,
+    /// Total physical allocatable VRAM on this rank (must match `layout.rtx_bytes[rank]`).
+    pub total_bytes: u64,
+    /// Already-tracked device allocations owned by this process at sample time
+    /// (`memory_ledger::Space::Device`), excluded from untracked startup residency.
+    pub tracked_bytes: u64,
+    /// Optional measured bytes consumed by this process's `PreWeight` program module loads
+    /// (`RuntimeInventory::measure`'s `module_bytes`). When `Some`, pending unloaded native
+    /// code is computed from `code_allowance` minus `loaded_module_bytes.saturating_sub(tracked_bytes)`
+    /// so external CUDA processes cannot mask unloaded code; when `None`, falls back to
+    /// `code_allowance.pending(occupied.saturating_sub(tracked_bytes), arch.context_bytes)`.
+    pub loaded_module_bytes: Option<u64>,
+}
+
+impl Fitq2LiveRtxSample {
+    /// Construct a live RTX sample from raw post-program-load `(free_bytes, total_bytes)`.
+    pub const fn from_free_total(free_bytes: u64, total_bytes: u64) -> Self {
+        Self {
+            free_bytes,
+            total_bytes,
+            tracked_bytes: 0,
+            loaded_module_bytes: None,
+        }
+    }
+
+    /// Construct a live RTX sample carrying measured pre-weight loaded module bytes and
+    /// already-tracked device allocations.
+    pub const fn with_startup_measurements(
+        free_bytes: u64,
+        total_bytes: u64,
+        tracked_bytes: u64,
+        loaded_module_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            free_bytes,
+            total_bytes,
+            tracked_bytes,
+            loaded_module_bytes,
+        }
+    }
+}
+
+/// Live pre-weight memory sample for one Spark worker rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fitq2LiveSparkSample {
+    /// Live allocatable free memory sampled after worker startup / CUDA context bind,
+    /// before expert weights load (`free_bytes <= total_bytes`).
+    pub free_bytes: u64,
+    /// Physical memory reported by this Spark rank.
+    pub total_bytes: u64,
+}
+
+/// Optional live per-rank pre-weight memory samples supplied by live runtime admission to
+/// [`solve_fitq2_memory_layout_with_live`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fitq2LiveSamples<'a> {
+    pub rtx: Option<&'a [Fitq2LiveRtxSample]>,
+    pub spark: Option<&'a [Fitq2LiveSparkSample]>,
+}
+
+/// Modeled `(cuda_context_bytes, loaded_code_bytes)` for an SM120 Qwen4 MoE FITQ 2.0
+/// coordinator rank before live sampling.
+pub fn fitq2_rtx_modeled_startup_bytes(
+    physical_bytes: u64,
+    rtx_ranks: usize,
+    rank: usize,
+) -> (u64, u64) {
+    let arch = ArchContext::coordinator(physical_bytes, None);
+    let code = loaded_code_allowance("qwen4moe", "fp8", rtx_ranks == 2, rank as u8, &arch, None);
+    (arch.context_bytes, code.bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn solve_fitq2_memory_layout(
     catalog: &Qwen4Fitq2Catalog,
@@ -1734,11 +1814,57 @@ pub fn solve_fitq2_memory_layout(
     manifest_path: &std::path::Path,
     spark_budget_fallback: Option<u64>,
 ) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
+    solve_fitq2_memory_layout_with_live(
+        catalog,
+        topology,
+        bank,
+        table,
+        staging,
+        layout,
+        manifest_path,
+        spark_budget_fallback,
+        Fitq2LiveSamples::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_fitq2_memory_layout_with_live(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    bank: &ProgramBankVerification,
+    table: &Qwen4Fitq2MemoryTable,
+    staging: &Qwen4Fitq2StagingPlan,
+    layout: &LayoutOptions,
+    manifest_path: &std::path::Path,
+    spark_budget_fallback: Option<u64>,
+    live: Fitq2LiveSamples<'_>,
+) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
     let policy = MemoryPolicy::current();
     let rtx = topology.rtx_ranks;
     let sparks = topology.spark_ranks;
     let split_cut = (rtx == 2).then_some(catalog.geometry.layers / 2);
     let owners = topology.layer_owners(None)?;
+
+    ensure!(
+        layout.rtx_bytes.len() == rtx,
+        "FITQ 2.0 layout RTX budget count ({}) != topology.rtx_ranks ({rtx})",
+        layout.rtx_bytes.len()
+    );
+    if let Some(rtx_samples) = live.rtx {
+        ensure!(
+            rtx_samples.len() == rtx,
+            "FITQ 2.0 live RTX sample count ({}) != topology.rtx_ranks ({rtx})",
+            rtx_samples.len()
+        );
+    }
+    if let Some(spark_samples) = live.spark {
+        ensure!(
+            spark_samples.len() == table.spark_ranks.len(),
+            "FITQ 2.0 live Spark sample count ({}) != active Spark rank count ({})",
+            spark_samples.len(),
+            table.spark_ranks.len()
+        );
+    }
 
     let manifest_json: serde_json::Value = serde_json::from_slice(
         &std::fs::read(manifest_path)
@@ -1847,40 +1973,96 @@ pub fn solve_fitq2_memory_layout(
         let physical = layout.rtx_bytes[rank];
         let effective_cap = policy.gpu_cap_bytes(physical);
         let arch = ArchContext::coordinator(physical, None);
-        let code_bytes = loaded_code_allowance("qwen4moe", "fp8", rtx == 2, rank as u8, &arch, None).bytes;
+        let code_allowance =
+            loaded_code_allowance("qwen4moe", "fp8", rtx == 2, rank as u8, &arch, None);
         let rtx_mem = &table.rtx_ranks[rank];
         let rank_geom = &cache_geom.ranks[rank];
+        let live_sample = live.rtx.map(|samples| samples[rank]);
 
-        let mut items = vec![
-            MemoryItem::new(
+        let mut items = Vec::new();
+        if let Some(sample) = live_sample {
+            ensure!(
+                sample.total_bytes == physical,
+                "FITQ 2.0 RTX rank {rank} live sample total ({}) != layout physical ({physical})",
+                sample.total_bytes
+            );
+            ensure!(
+                sample.free_bytes <= sample.total_bytes,
+                "FITQ 2.0 RTX rank {rank} live sample free ({}) exceeds total ({})",
+                sample.free_bytes,
+                sample.total_bytes
+            );
+            let occupied = sample.total_bytes - sample.free_bytes;
+            // `occupied` already includes our CUDA context, any loaded program modules,
+            // already-tracked startup allocations, and any external CUDA processes on this
+            // rank. Charge `occupied` once (avoiding double-charging resident startup bytes)
+            // plus only the remaining pending native code not yet loaded into VRAM.
+            let pending_code = match sample.loaded_module_bytes {
+                Some(loaded_mod) => {
+                    let module_only = loaded_mod.saturating_sub(sample.tracked_bytes);
+                    code_allowance.pending(
+                        arch.context_bytes.saturating_add(module_only),
+                        arch.context_bytes,
+                    )
+                }
+                None => code_allowance.pending(
+                    occupied.saturating_sub(sample.tracked_bytes),
+                    arch.context_bytes,
+                ),
+            };
+            items.push(MemoryItem::new(
                 Category::Runtime,
-                "CUDA context",
-                "sm_120",
-                arch.context_bytes,
-                Basis::Calibrated,
-            ),
-            MemoryItem::new(
+                "pre-weight occupied VRAM",
+                "post-program-load sample",
+                occupied,
+                Basis::Exact,
+            ));
+            if pending_code > 0 {
+                items.push(MemoryItem::new(
+                    Category::Runtime,
+                    "pending native code",
+                    "qwen4moe-fitq2",
+                    pending_code,
+                    Basis::Calibrated,
+                ));
+            }
+            items.push(MemoryItem::new(
                 Category::Runtime,
                 "GPU reserve headroom",
                 "policy",
                 gpu_reserve,
                 Basis::Calibrated,
-            ),
-            MemoryItem::new(
+            ));
+        } else {
+            items.push(MemoryItem::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                arch.context_bytes,
+                Basis::Calibrated,
+            ));
+            items.push(MemoryItem::new(
+                Category::Runtime,
+                "GPU reserve headroom",
+                "policy",
+                gpu_reserve,
+                Basis::Calibrated,
+            ));
+            items.push(MemoryItem::new(
                 Category::Runtime,
                 "loaded native code",
                 "qwen4moe-fitq2",
-                code_bytes,
+                code_allowance.bytes,
                 Basis::Calibrated,
-            ),
-            MemoryItem::new(
-                Category::Weights,
-                "FITQ2 dense core weight arena",
-                core_format.clone(),
-                rtx_mem.core.weight_arena.bytes() as u64,
-                Basis::Exact,
-            ),
-        ];
+            ));
+        }
+        items.push(MemoryItem::new(
+            Category::Weights,
+            "FITQ2 dense core weight arena",
+            core_format.clone(),
+            rtx_mem.core.weight_arena.bytes() as u64,
+            Basis::Exact,
+        ));
         if rtx_mem.exact_weight_bytes > 0 {
             items.push(MemoryItem::new(
                 Category::Weights,
@@ -2016,12 +2198,25 @@ pub fn solve_fitq2_memory_layout(
         };
         if fixed_used > effective_cap {
             fits = false;
-            hints.push(Hint {
-                what: format!(
+            let what = match live_sample {
+                Some(s) => format!(
+                    "Qwen4 MoE FITQ 2.0 RTX rank {rank} requires {fixed_used} bytes \
+                     (including {} bytes pre-weight occupied VRAM; live free {} / {} bytes) \
+                     > capacity {effective_cap} bytes",
+                    s.total_bytes - s.free_bytes,
+                    s.free_bytes,
+                    s.total_bytes,
+                ),
+                None => format!(
                     "Qwen4 MoE FITQ 2.0 RTX rank {rank} fixed weights/workspaces require {fixed_used} \
                      bytes > capacity {effective_cap} bytes"
                 ),
-                how: "Use larger RTX memory, add a second RTX GPU, or offload routed experts to 1/2/4/8 Sparks.".into(),
+            };
+            hints.push(Hint {
+                what,
+                how: "Free VRAM from other CUDA processes, use larger RTX memory, add a second \
+                      RTX GPU, or offload routed experts to 1/2/4/8 Sparks."
+                    .into(),
             });
         }
         rtx_fixed_items.push(items);
@@ -2155,6 +2350,36 @@ pub fn solve_fitq2_memory_layout(
             None => physical,
         };
         let mut items = spark_mem.memory_items();
+        let live_spark_sample = live.spark.map(|samples| samples[rank]);
+        let resident_baseline_bytes = if let Some(sample) = live_spark_sample {
+            ensure!(
+                sample.total_bytes == physical,
+                "FITQ 2.0 Spark rank {rank} live sample total ({}) != layout physical ({physical})",
+                sample.total_bytes
+            );
+            ensure!(
+                sample.free_bytes <= sample.total_bytes,
+                "FITQ 2.0 Spark rank {rank} live sample free ({}) exceeds total ({})",
+                sample.free_bytes,
+                sample.total_bytes
+            );
+            let occupied = sample.total_bytes - sample.free_bytes;
+            // Replace the modeled worker-resident estimate with the live pre-weight occupied
+            // sample so already-resident worker/context bytes are not double-charged while
+            // external processes on the Spark reduce the effective budget honestly.
+            items.retain(|item| item.group != SPARK_WORKER_PROCESS_RESIDENT_GROUP);
+            items.push(MemoryItem {
+                category: Category::Runtime,
+                group: "pre-weight occupied Spark memory".into(),
+                format: "post-context sample".into(),
+                bytes: occupied,
+                basis: Basis::Exact,
+                lifetime: ItemLifetime::ReadyResident,
+            });
+            occupied
+        } else {
+            spark_mem.process_resident_bytes
+        };
         items.push(MemoryItem::new(
             Category::Runtime,
             "Spark reserve headroom",
@@ -2163,9 +2388,11 @@ pub fn solve_fitq2_memory_layout(
             Basis::Calibrated,
         ));
         let serving_total: u64 = items.iter().map(|i| i.bytes).sum();
-        let load_peak_total = spark_mem
-            .load_peak_bytes()
-            .checked_add(spark_reserve)
+        let load_peak_total = (spark_mem.weight_arena.bytes() as u64)
+            .checked_add(spark_mem.driver_page_table_bytes)
+            .and_then(|v| v.checked_add(spark_mem.load_staging_bytes))
+            .and_then(|v| v.checked_add(resident_baseline_bytes))
+            .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark load peak overflow")?;
         let spark_staging_transient = staging
             .spark_accounting
@@ -2175,7 +2402,7 @@ pub fn solve_fitq2_memory_layout(
         let staging_peak_total = (spark_mem.weight_arena.bytes() as u64)
             .checked_add(spark_mem.driver_page_table_bytes)
             .and_then(|v| v.checked_add(spark_staging_transient))
-            .and_then(|v| v.checked_add(spark_mem.process_resident_bytes))
+            .and_then(|v| v.checked_add(resident_baseline_bytes))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark staging peak overflow")?;
         let peak_need = serving_total.max(load_peak_total).max(staging_peak_total);
@@ -3622,6 +3849,486 @@ mod tests {
                 "{label}: Inventory::per_rank_routed_bytes must match widest EP rank total"
             );
         }
+        Ok(())
+    }
+
+    /// Review #3813 Finding 2: live post-program-load free VRAM samples must cap/refuse busy
+    /// RTX (and Spark) ranks honestly WITHOUT double-charging already-resident startup bytes
+    /// on an idle GPU, across both 1x RTX and 2x RTX topologies (and under GPU_MEMORY_CAP).
+    #[test]
+    fn solve_fitq2_memory_layout_with_live_samples_enforces_free_vram_without_double_charging()
+    -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+
+        let total = 96u64 << 30;
+        let (ctx_bytes, code_bytes) = fitq2_rtx_modeled_startup_bytes(total, 1, 0);
+        let startup_resident = ctx_bytes + code_bytes;
+        assert!(ctx_bytes > 0 && code_bytes > 0);
+
+        // --- 1. Single RTX (all 40 layers local) ---
+        let topo1 = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank1 = verify_program_bank(
+            &catalog,
+            &topo1,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table1 = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo1,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging1 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo1,
+            None,
+            bank1.resolved_prefill,
+            bank1.tile_order,
+        )?;
+        let mut layout1 = make_layout_options(vec![total], 128 << 30, Some(manifest.clone()));
+        layout1.context_tokens = 32_768;
+
+        // Baseline clean offline layout.
+        let (offline_mem, offline_fits, offline_hints) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo1,
+            &bank1,
+            &table1,
+            &staging1,
+            &layout1,
+            &manifest,
+            None,
+        )?;
+        assert!(offline_fits, "baseline 96 GiB 1x RTX must fit: {offline_hints:?}");
+        let offline_used = offline_mem.devices[0].used_bytes();
+        let offline_kv = offline_mem.pool_tokens;
+        let offline_non_kv = offline_used
+            - offline_mem.devices[0]
+                .items
+                .iter()
+                .find(|i| i.group == "GQA KV record pool")
+                .unwrap()
+                .bytes;
+
+        // (b) Idle GPU (`free == total - startup_resident`): startup bytes are NOT double-charged!
+        for sample in [
+            Fitq2LiveRtxSample::from_free_total(total - startup_resident, total),
+            Fitq2LiveRtxSample::with_startup_measurements(
+                total - startup_resident,
+                total,
+                0,
+                Some(code_bytes),
+            ),
+            // Partially loaded modules (`code_bytes / 2` resident + `code_bytes / 2` pending):
+            // total startup charge still equals `startup_resident` without double-charging.
+            Fitq2LiveRtxSample::with_startup_measurements(
+                total - ctx_bytes - (code_bytes / 2),
+                total,
+                0,
+                Some(code_bytes / 2),
+            ),
+        ] {
+            let (idle_mem, idle_fits, idle_hints) = solve_fitq2_memory_layout_with_live(
+                &catalog,
+                &topo1,
+                &bank1,
+                &table1,
+                &staging1,
+                &layout1,
+                &manifest,
+                None,
+                Fitq2LiveSamples {
+                    rtx: Some(&[sample]),
+                    spark: None,
+                },
+            )?;
+            assert!(idle_fits, "idle live GPU must fit: {idle_hints:?}");
+            assert_eq!(
+                idle_mem.pool_tokens, offline_kv,
+                "idle live GPU must not shrink KV pool by double-charging startup bytes"
+            );
+            assert_eq!(
+                idle_mem.devices[0].used_bytes(),
+                offline_used,
+                "idle live GPU total used bytes must match clean offline budget"
+            );
+            assert!(
+                idle_mem.devices[0]
+                    .items
+                    .iter()
+                    .all(|i| !i.group.eq_ignore_ascii_case("other")),
+                "live layout must emit zero 'other' bytes"
+            );
+        }
+
+        // (a) Busy GPU: another CUDA process consumes VRAM so live free < needed fixed + KV.
+        // Case a1: external process leaves just enough room for weights/workspaces minus 2 GiB -> refused!
+        let external_too_big = total.saturating_sub(offline_non_kv).saturating_add(2 << 30);
+        let busy_free = total - startup_resident - external_too_big;
+        let (_busy_mem, busy_fits, busy_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo1,
+            &bank1,
+            &table1,
+            &staging1,
+            &layout1,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(busy_free, total)]),
+                spark: None,
+            },
+        )?;
+        assert!(
+            !busy_fits,
+            "busy RTX with another CUDA process occupying VRAM must be refused before mount"
+        );
+        assert!(
+            busy_hints
+                .iter()
+                .any(|h| h.what.contains("RTX rank 0") && h.what.contains("pre-weight occupied VRAM")),
+            "expected explicit occupied-VRAM refusal hint, got: {busy_hints:?}"
+        );
+
+        // Case a2: moderately busy GPU where weights fit and context fits, but external process
+        // leaves only half of the idle KV pool's bytes so KV pool shrinks strictly below the
+        // idle KV pool; and with `loaded_module_bytes = Some(0)` on a busy GPU, unloaded
+        // `code_bytes` is STILL reserved.
+        let offline_kv_bytes = offline_used - offline_non_kv;
+        let external_mod = total - offline_non_kv - (offline_kv_bytes / 2);
+        let mod_busy_free = total - ctx_bytes - external_mod;
+        let (mod_mem, mod_fits, mod_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo1,
+            &bank1,
+            &table1,
+            &staging1,
+            &layout1,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                    mod_busy_free,
+                    total,
+                    0,
+                    Some(0),
+                )]),
+                spark: None,
+            },
+        )?;
+        assert!(mod_fits, "moderately busy RTX should still fit reduced KV: {mod_hints:?}");
+        assert!(
+            mod_mem.pool_tokens < offline_kv,
+            "moderately busy RTX must shrink KV pool ({}) below idle ({offline_kv})",
+            mod_mem.pool_tokens
+        );
+        assert!(
+            mod_mem.devices[0]
+                .items
+                .iter()
+                .any(|i| i.group == "pending native code" && i.bytes == code_bytes),
+            "external CUDA allocations must not mask unloaded pending native code"
+        );
+        assert!(mod_mem.devices[0].used_bytes() <= total);
+
+        // (a3) GPU_MEMORY_CAP combines cleanly with live occupied VRAM (`logical_cap - occupied`).
+        let cap_bytes = offline_non_kv + (10 << 30);
+        let cap_policy = MemoryPolicy {
+            gpu_cap: Some(cap_bytes),
+            ..Default::default()
+        };
+        let (_, cap_busy_fits, _) = cap_policy.scoped(|| {
+            solve_fitq2_memory_layout_with_live(
+                &catalog,
+                &topo1,
+                &bank1,
+                &table1,
+                &staging1,
+                &layout1,
+                &manifest,
+                None,
+                Fitq2LiveSamples {
+                    rtx: Some(&[Fitq2LiveRtxSample::from_free_total(
+                        total - startup_resident - (12 << 30),
+                        total,
+                    )]),
+                    spark: None,
+                },
+            )
+        })?;
+        assert!(
+            !cap_busy_fits,
+            "GPU_MEMORY_CAP minus 12 GiB external process must refuse 1x RTX local layout"
+        );
+
+        // --- 2. Multi-GPU (`2x RTX`) respects per-rank live free samples ---
+        let topo2 = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank2 = verify_program_bank(
+            &catalog,
+            &topo2,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+        )?;
+        let table2 = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo2,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging2 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo2,
+            None,
+            bank2.resolved_prefill,
+            bank2.tile_order,
+        )?;
+        let mut layout2 = make_layout_options(vec![total, total], 128 << 30, Some(manifest.clone()));
+        layout2.context_tokens = 32_768;
+
+        let (ctx2_0, code2_0) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
+        let (ctx2_1, code2_1) = fitq2_rtx_modeled_startup_bytes(total, 2, 1);
+        let idle_r0 = Fitq2LiveRtxSample::from_free_total(total - ctx2_0 - code2_0, total);
+        let idle_r1 = Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1, total);
+
+        let (off2_mem, off2_fits, _) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo2,
+            &bank2,
+            &table2,
+            &staging2,
+            &layout2,
+            &manifest,
+            None,
+        )?;
+        assert!(off2_fits);
+
+        let (idle2_mem, idle2_fits, _) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo2,
+            &bank2,
+            &table2,
+            &staging2,
+            &layout2,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[idle_r0, idle_r1]),
+                spark: None,
+            },
+        )?;
+        assert!(idle2_fits);
+        assert_eq!(idle2_mem.pool_tokens, off2_mem.pool_tokens);
+
+        // GPU 0 idle, GPU 1 heavily busy (only 4 GiB free) -> MUST refuse naming RTX rank 1!
+        let busy_r1 = Fitq2LiveRtxSample::from_free_total(4 << 30, total);
+        let (_, gpu1_busy_fits, gpu1_busy_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo2,
+            &bank2,
+            &table2,
+            &staging2,
+            &layout2,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[idle_r0, busy_r1]),
+                spark: None,
+            },
+        )?;
+        assert!(!gpu1_busy_fits, "2x RTX with GPU 1 busy must refuse launch");
+        assert!(
+            gpu1_busy_hints.iter().any(|h| h.what.contains("RTX rank 1")),
+            "expected RTX rank 1 refusal hint, got: {gpu1_busy_hints:?}"
+        );
+
+        // GPU 0 idle, GPU 1 moderately busy (leaves half of rank 1's idle KV bytes) -> KV pool capped by GPU 1!
+        let off2_r1_kv = off2_mem.devices[1]
+            .items
+            .iter()
+            .find(|i| i.group == "GQA KV record pool")
+            .unwrap()
+            .bytes;
+        let off2_r1_non_kv = off2_mem.devices[1].used_bytes() - off2_r1_kv;
+        let r1_external = total - off2_r1_non_kv - (off2_r1_kv / 2);
+        let tight_r1 =
+            Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1 - r1_external, total);
+        let (tight2_mem, tight2_fits, tight2_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo2,
+            &bank2,
+            &table2,
+            &staging2,
+            &layout2,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[idle_r0, tight_r1]),
+                spark: None,
+            },
+        )?;
+        assert!(tight2_fits, "moderately busy GPU 1 should fit with smaller KV pool: {tight2_hints:?}");
+        assert!(tight2_mem.pool_tokens < off2_mem.pool_tokens);
+        assert!(tight2_mem.devices[1].used_bytes() <= total);
+
+        // --- 3. Live Spark samples (1x RTX + 2 Sparks): idle has zero double-charge, busy refuses ---
+        let topo_sp = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank_sp = verify_program_bank(
+            &catalog,
+            &topo_sp,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table_sp = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo_sp,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging_sp = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo_sp,
+            None,
+            bank_sp.resolved_prefill,
+            bank_sp.tile_order,
+        )?;
+        let spark_total = 128u64 << 30;
+        let layout_sp = make_layout_options(vec![total], spark_total, Some(manifest.clone()));
+        let (off_sp, off_sp_fits, _) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo_sp,
+            &bank_sp,
+            &table_sp,
+            &staging_sp,
+            &layout_sp,
+            &manifest,
+            Some(spark_total),
+        )?;
+        assert!(off_sp_fits);
+        let sp_proc = table_sp.spark_ranks[0].process_resident_bytes;
+        let idle_sp = [
+            Fitq2LiveSparkSample {
+                free_bytes: spark_total - sp_proc,
+                total_bytes: spark_total,
+            },
+            Fitq2LiveSparkSample {
+                free_bytes: spark_total - sp_proc,
+                total_bytes: spark_total,
+            },
+        ];
+        let (live_sp, live_sp_fits, _) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo_sp,
+            &bank_sp,
+            &table_sp,
+            &staging_sp,
+            &layout_sp,
+            &manifest,
+            Some(spark_total),
+            Fitq2LiveSamples {
+                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total - startup_resident, total)]),
+                spark: Some(&idle_sp),
+            },
+        )?;
+        assert!(live_sp_fits);
+        assert_eq!(live_sp.devices[1].used_bytes(), off_sp.devices[1].used_bytes());
+        assert_eq!(live_sp.devices[2].used_bytes(), off_sp.devices[2].used_bytes());
+
+        // Spark rank 1 busy (only 4 GiB free) -> MUST refuse!
+        let busy_sp = [
+            idle_sp[0],
+            Fitq2LiveSparkSample {
+                free_bytes: 4 << 30,
+                total_bytes: spark_total,
+            },
+        ];
+        let (_, busy_sp_fits, busy_sp_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo_sp,
+            &bank_sp,
+            &table_sp,
+            &staging_sp,
+            &layout_sp,
+            &manifest,
+            Some(spark_total),
+            Fitq2LiveSamples {
+                rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total - startup_resident, total)]),
+                spark: Some(&busy_sp),
+            },
+        )?;
+        assert!(!busy_sp_fits, "busy Spark rank 1 must refuse launch");
+        assert!(
+            busy_sp_hints.iter().any(|h| h.what.contains("Spark rank 1")),
+            "expected Spark rank 1 refusal hint, got: {busy_sp_hints:?}"
+        );
+
+        // --- 4. Invalid live samples fail closed with Err ---
+        assert!(
+            solve_fitq2_memory_layout_with_live(
+                &catalog,
+                &topo1,
+                &bank1,
+                &table1,
+                &staging1,
+                &layout1,
+                &manifest,
+                None,
+                Fitq2LiveSamples {
+                    rtx: Some(&[Fitq2LiveRtxSample::from_free_total(total + 1, total)]),
+                    spark: None,
+                },
+            )
+            .is_err(),
+            "free_bytes > total_bytes must fail closed"
+        );
+        assert!(
+            solve_fitq2_memory_layout_with_live(
+                &catalog,
+                &topo2,
+                &bank2,
+                &table2,
+                &staging2,
+                &layout2,
+                &manifest,
+                None,
+                Fitq2LiveSamples {
+                    rtx: Some(&[idle_r0]),
+                    spark: None,
+                },
+            )
+            .is_err(),
+            "mismatched RTX live sample count must fail closed"
+        );
         Ok(())
     }
 }

@@ -40,8 +40,9 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            package_root_beside, verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog,
-            Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
+            package_root_beside, solve_fitq2_memory_layout_with_live, verify_program_bank,
+            Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
+            Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         Qwen4Config,
     },
@@ -613,6 +614,107 @@ pub fn prepare_fitq2_execution_gate(
         staging,
         spark_reply,
     })
+}
+
+/// Sample post-program-load, pre-weight allocatable `(free, total)` VRAM plus measured
+/// loaded module bytes and tracked device allocations on each RTX coordinator rank.
+pub fn sample_fitq2_rtx_live_memory(
+    devices: &[crate::shared::memory::device::Device<'_>],
+    inventory: &crate::shared::inventory::RuntimeInventory,
+) -> Result<Vec<Fitq2LiveRtxSample>> {
+    ensure!(
+        inventory.gpus.len() == devices.len(),
+        "Qwen4 FITQ 2.0 runtime inventory rank count ({}) != device count ({})",
+        inventory.gpus.len(),
+        devices.len()
+    );
+    let ledger = cuteafd_ffi::memory_ledger::snapshot();
+    let mut samples = Vec::with_capacity(devices.len());
+    for (rank, &device) in devices.iter().enumerate() {
+        let (free, total) = device.run(|| device.library.cuda_allocatable_memory_info())?;
+        let tracked = ledger.total(cuteafd_ffi::memory_ledger::Space::Device, device.id) as u64;
+        samples.push(Fitq2LiveRtxSample::with_startup_measurements(
+            free as u64,
+            total as u64,
+            tracked,
+            Some(inventory.gpus[rank].module_bytes),
+        ));
+    }
+    Ok(samples)
+}
+
+/// Solve and enforce Qwen4 MoE native FITQ 2.0 live per-rank memory admission from
+/// post-program-load RTX `(free_bytes, total_bytes)` samples (and optional live Spark
+/// samples), strictly BEFORE any weight upload or KV allocation.
+pub fn admit_fitq2_live_memory(
+    args: &EngineArgs,
+    live_fitq2: &OpenedFitq2,
+    table: &Qwen4Fitq2MemoryTable,
+    rtx_samples: &[Fitq2LiveRtxSample],
+    spark_samples: Option<&[Fitq2LiveSparkSample]>,
+) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
+    ensure!(
+        rtx_samples.len() == live_fitq2.topology.rtx_ranks,
+        "Qwen4 FITQ 2.0 live RTX sample count ({}) != topology.rtx_ranks ({})",
+        rtx_samples.len(),
+        live_fitq2.topology.rtx_ranks
+    );
+    let rtx_bytes: Vec<u64> = rtx_samples.iter().map(|s| s.total_bytes).collect();
+    let spark_rank_bytes: Vec<u64> = spark_samples
+        .map(|samples| samples.iter().map(|s| s.total_bytes).collect())
+        .unwrap_or_default();
+    let host_cache_bytes = match &args.planner_host_prefix {
+        Some((prefix, _))
+            if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() =>
+        {
+            Some(0)
+        }
+        Some((prefix, _)) => match prefix.host_cache_bytes {
+            crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+            crate::shared::prefix::HostBudget::Auto => None,
+        },
+        None => Some(0),
+    };
+    let layout_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
+        rtx_bytes,
+        spark_rank_bytes,
+        prefill_rows: live_fitq2.topology.prefill_rows as u64,
+        prefill_unit_rows: Some(live_fitq2.topology.prefill_rows as u64),
+        prefill_waves: live_fitq2.topology.prefill_waves as u64,
+        decode_rows: u32::try_from(live_fitq2.topology.decode_rows)?,
+        fitq_prefill: args.fitq_prefill,
+        pool_tokens: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
+        context_tokens: args.max_context as u64,
+        concurrency: args.slots.max(1) as u64,
+        state_slots: Some(args.slots.max(1) as u64),
+        decode_graphs: args.decode_graphs,
+        qwen_kv: args.kv_format,
+        host_cache_bytes,
+        workspace_manifest: Some(args.manifest.clone()),
+        ..Default::default()
+    };
+    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_live(
+        &live_fitq2.catalog,
+        &live_fitq2.topology,
+        &live_fitq2.bank,
+        table,
+        &live_fitq2.staging,
+        &layout_opts,
+        &args.manifest,
+        None,
+        Fitq2LiveSamples {
+            rtx: Some(rtx_samples),
+            spark: spark_samples,
+        },
+    )?;
+    if !fits {
+        let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
+        anyhow::bail!(
+            "Qwen4 MoE native FITQ 2.0 admission refused launch: {}",
+            reasons.join("; ")
+        );
+    }
+    Ok(memory_layout)
 }
 
 /// Build a logical [`Checkpoint`] indexing every active `Kind::Exact` record of a native
@@ -1900,6 +2002,223 @@ mod tests {
             err.contains("FitqF32") && !err.contains("program-bank checks passed"),
             "expected pre-C5/C6 routed bank refusal, got: {err}"
         );
+        Ok(())
+    }
+
+    /// Review #3813 Finding 2: daemon-side `admit_fitq2_live_memory` and
+    /// `sample_fitq2_rtx_live_memory` incorporate post-program-load live free VRAM per rank
+    /// without double-charging already-resident startup bytes, across 1x RTX and 2x RTX.
+    #[test]
+    fn admit_fitq2_live_memory_respects_busy_rtx_idle_startup_and_multi_gpu_per_rank_samples()
+    -> Result<()> {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+            fitq2_rtx_modeled_startup_bytes, solve_fitq2_memory_layout,
+        };
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        let total = 96u64 << 30;
+
+        // --- 1. 1x RTX local ---
+        let mut args1 = make_args(
+            snap_dir.path(),
+            &manifest,
+            &[
+                "--local-experts",
+                "--max-context-tokens",
+                "32768",
+                "--pool-tokens",
+                "0",
+            ],
+        )?;
+        args1.prefill_rows = 4096;
+        let view1 = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live1 =
+            prepare_fitq2_execution_gate(&args1, &cfg, view1, MountMode::DirectMount, &[188])?;
+        let table1 = Qwen4Fitq2MemoryTable::build(
+            &live1.catalog,
+            &live1.topology,
+            None,
+            args1.fitq_prefill,
+            Some(&args1.manifest),
+            live1.spark_reply,
+        )?;
+        let (ctx1, code1) = fitq2_rtx_modeled_startup_bytes(total, 1, 0);
+        let startup1 = ctx1 + code1;
+
+        // Clean offline reference layout.
+        let clean_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
+            rtx_bytes: vec![total],
+            prefill_rows: 4096,
+            prefill_unit_rows: Some(4096),
+            prefill_waves: 1,
+            decode_rows: 64,
+            fitq_prefill: args1.fitq_prefill,
+            context_tokens: 32_768,
+            concurrency: args1.slots.max(1) as u64,
+            state_slots: Some(args1.slots.max(1) as u64),
+            decode_graphs: args1.decode_graphs,
+            qwen_kv: args1.kv_format,
+            host_cache_bytes: Some(0),
+            workspace_manifest: Some(args1.manifest.clone()),
+            ..Default::default()
+        };
+        let (clean_layout, clean_fits, _) = solve_fitq2_memory_layout(
+            &live1.catalog,
+            &live1.topology,
+            &live1.bank,
+            &table1,
+            &live1.staging,
+            &clean_opts,
+            &args1.manifest,
+            None,
+        )?;
+        assert!(clean_fits);
+
+        // (b) Idle GPU (`free == total - startup_resident`): zero double-charging of startup bytes!
+        let idle_layout = admit_fitq2_live_memory(
+            &args1,
+            &live1,
+            &table1,
+            &[Fitq2LiveRtxSample::from_free_total(total - startup1, total)],
+            None,
+        )?;
+        assert_eq!(idle_layout.pool_tokens, clean_layout.pool_tokens);
+        assert_eq!(
+            idle_layout.devices[0].used_bytes(),
+            clean_layout.devices[0].used_bytes()
+        );
+
+        // (a) Busy GPU (another CUDA process leaves only 16 GiB free): MUST refuse!
+        let busy_err = admit_fitq2_live_memory(
+            &args1,
+            &live1,
+            &table1,
+            &[Fitq2LiveRtxSample::from_free_total(16 << 30, total)],
+            None,
+        )
+        .err()
+        .context("busy 1x RTX with 16 GiB free must be refused")?;
+        assert!(
+            format!("{busy_err:#}").contains("admission refused launch")
+                && format!("{busy_err:#}").contains("RTX rank 0"),
+            "unexpected busy-RTX refusal error: {busy_err:#}"
+        );
+
+        // --- 2. 2x RTX local: GPU 0 idle, GPU 1 busy ---
+        let mut args2 = make_args(
+            snap_dir.path(),
+            &manifest,
+            &[
+                "--local-experts",
+                "--split-device",
+                "1",
+                "--max-context-tokens",
+                "32768",
+                "--pool-tokens",
+                "0",
+            ],
+        )?;
+        args2.prefill_rows = 4096;
+        let view2 = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live2 = prepare_fitq2_execution_gate(
+            &args2,
+            &cfg,
+            view2,
+            MountMode::DirectMount,
+            &[188, 188],
+        )?;
+        let table2 = Qwen4Fitq2MemoryTable::build(
+            &live2.catalog,
+            &live2.topology,
+            None,
+            args2.fitq_prefill,
+            Some(&args2.manifest),
+            live2.spark_reply,
+        )?;
+        let (ctx2_0, code2_0) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
+        let (ctx2_1, code2_1) = fitq2_rtx_modeled_startup_bytes(total, 2, 1);
+        let idle2_samples = [
+            Fitq2LiveRtxSample::from_free_total(total - ctx2_0 - code2_0, total),
+            Fitq2LiveRtxSample::from_free_total(total - ctx2_1 - code2_1, total),
+        ];
+        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None)?;
+        assert!(idle2_layout.pool_tokens >= 32_768);
+
+        // (c) GPU 0 idle, GPU 1 busy -> MUST refuse naming RTX rank 1!
+        let gpu1_busy_err = admit_fitq2_live_memory(
+            &args2,
+            &live2,
+            &table2,
+            &[
+                idle2_samples[0],
+                Fitq2LiveRtxSample::from_free_total(8 << 30, total),
+            ],
+            None,
+        )
+        .err()
+        .context("2x RTX with busy GPU 1 must be refused")?;
+        assert!(
+            format!("{gpu1_busy_err:#}").contains("RTX rank 1"),
+            "expected RTX rank 1 refusal, got: {gpu1_busy_err:#}"
+        );
+
+        // --- 3. Live `sample_fitq2_rtx_live_memory` on lifetime fixture (`2x RTX`) ---
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for gpu in [0, 1] {
+            fixture.configure_memory(&library, gpu, total as usize)?;
+        }
+        let devices = [
+            crate::shared::memory::device::Device {
+                library: &library,
+                id: 0,
+            },
+            crate::shared::memory::device::Device {
+                library: &library,
+                id: 1,
+            },
+        ];
+        let inventory = crate::shared::inventory::RuntimeInventory::measure(
+            &library,
+            &[0, 1],
+            crate::shared::inventory::InventoryPhase::PreWeight,
+            |_| Ok(()),
+        )?;
+        // Idle cards pass `sample_fitq2_rtx_live_memory` -> `admit_fitq2_live_memory`.
+        let sampled_idle = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
+        let sampled_idle_layout =
+            admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None)?;
+        assert!(sampled_idle_layout.pool_tokens >= 32_768);
+
+        // Simulate 88 GiB occupied on GPU 1 -> live sample reflects 8 GiB free and refuses!
+        let mut gpu1_occupied = devices[1].run(|| {
+            library.alloc_device_buffer((88u64 << 30) as usize, crate::shared::memory::TEST)
+        })?;
+        let sampled_busy = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
+        assert_eq!(sampled_busy[0].free_bytes, total);
+        assert_eq!(sampled_busy[1].free_bytes, 8 << 30);
+        let sampled_busy_err = admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_busy, None)
+            .err()
+            .context("sampled busy GPU 1 must refuse FITQ 2.0 admission")?;
+        assert!(
+            format!("{sampled_busy_err:#}").contains("RTX rank 1"),
+            "expected RTX rank 1 refusal from live sample, got: {sampled_busy_err:#}"
+        );
+        devices[1].run(|| library.free_device_buffer(&mut gpu1_occupied))?;
         Ok(())
     }
 }
