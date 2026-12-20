@@ -789,14 +789,14 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                 digests.insert(format!("r{rank}_gdp_b{block:02}_conv"), hex_digest(h_c));
             }
 
+            let mut h_dsa = Sha256::new();
             for (page_idx, &page) in p.pages[..used_pages].iter().enumerate() {
-                let mut h_dsa = Sha256::new();
                 let rows = page_rows(p.len, page_idx);
                 for view in dsa.page_copy_views(page as usize, rows)? {
                     self.read_hash(view, &mut h_dsa)?;
                 }
-                digests.insert(format!("r{rank}_dsa_kv_and_indexer_page{page_idx}"), hex_digest(h_dsa));
             }
+            digests.insert(format!("r{rank}_dsa_kv_and_indexer"), hex_digest(h_dsa));
             if self.adapter.shape().kv.dsa.bms_layout().is_some() {
                 let open = dsa.open.as_ref().context("BMS digest missing open pages")?;
                 // Only committed BF16 rows survive a mark. Cold staging can still contain
@@ -1554,12 +1554,14 @@ fn run_cache_exact(
     let mut prefixes = vec![
         ("exact_aligned_64", 64usize),
         ("exact_unaligned_100_partial_page", 100usize),
-        ("exact_long_sparse_2113", 2113usize),
     ];
     if harness.adapter.shape().kv.dsa.bms_layout().is_some() {
         // Decode one row to seal the restored sparse page, then read it from the next page.
         prefixes.push(("exact_bms_sparse_cross_seal", 33 * PAGE_ROWS - 1));
     }
+    // clear() evicts device entries only. Keep shared-prefix cases in increasing
+    // order so a longer host hit cannot consume part of a shorter case's suffix.
+    prefixes.push(("exact_long_sparse_2113", 2113usize));
     for (name, prefix_len) in prefixes {
         harness.cache.clear(&harness.family)?;
         let cap = prefix_len + suffix_len + PAGE_ROWS;
