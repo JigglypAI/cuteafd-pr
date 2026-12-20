@@ -373,7 +373,7 @@ impl Tables {
     }
 
     /// Each table's workspace plane and its little-endian bytes.
-    fn encoded(&self, packed_prefill: bool) -> [(&'static str, Vec<u8>); 7] {
+    pub(super) fn encoded(&self, packed_prefill: bool) -> [(&'static str, Vec<u8>); 7] {
         let i32s = |v: &[i32]| le_bytes(v, i32::to_le_bytes);
         let i64s = |v: &[i64]| le_bytes(v, i64::to_le_bytes);
         // Each packed prefill member launches as a separate sequence. Its first row

@@ -504,6 +504,27 @@ fn kda_member(core: projected_kda::Batch, rows: std::ops::Range<usize>, d: usize
     })
 }
 
+/// # Safety
+/// Segments partition the projected rows. Each member's slot table names a distinct
+/// admitted slot and its first-row offsets are rebased to zero. The stream and all
+/// buffers must remain valid through completion.
+unsafe fn launch_kda_members(kda: &ProjectedKda<'_>, weights: projected_kda::Weights, core: projected_kda::Batch,
+    segments: &[crate::shared::prefill_pipeline::UnitSegment], stream: *mut c_void) -> Result<()> {
+    ensure!(kda.layout.chunked_all_rows && segments.len() == core.sequences,
+        "Ling packed KDA needs one segment per prefill sequence");
+    for segment in segments {
+        let member = kda_member(core, segment.rows.clone(), kda.layout.width(), kda.layout.heads)?;
+        // SAFETY: the member slices cover the same rows across projections, tables and output.
+        // Slot banks stay whole. One stream orders all reuse of shared scratch and replay.
+        unsafe { kda.launch(weights, member, stream)? };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "kda_identity.rs"]
+mod kda_identity;
+
 /// The device launches of [`Local`] (the routed experts' owners are host joins).
 impl Layer<'_, '_> {
     pub fn run(&self, layer: usize, local: Local) -> Result<()> {
@@ -571,14 +592,9 @@ impl Layer<'_, '_> {
         // rank's bank (a masked row addresses none); every operand outlives the queued work.
         unsafe {
             if !segments.is_empty() {
-                ensure!(self.live.is_null() && self.k.kda.layout.chunked_all_rows
-                    && segments.len() == core.sequences, "Ling packed KDA needs one segment per prefill sequence");
-                // The active unit checked the complete partition before upload. Serialize on
-                // this rank stream so each member can reuse the full scratch and replay planes.
-                for segment in segments {
-                    let member = kda_member(core, segment.rows.clone(), d, heads)?;
-                    self.k.kda.launch(weights, member, self.stream)?;
-                }
+                ensure!(self.live.is_null(), "Ling packed KDA cannot use live decode rows");
+                // The active unit checked the complete row partition before upload.
+                launch_kda_members(&self.k.kda, weights, core, segments, self.stream)?;
             } else if self.live.is_null() { self.k.kda.launch(weights, core, self.stream)?; }
             else { self.k.kda.launch_live(weights, core, self.live, self.stream)?; }
         }
