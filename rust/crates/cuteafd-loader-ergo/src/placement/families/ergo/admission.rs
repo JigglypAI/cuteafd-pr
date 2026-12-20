@@ -8,6 +8,7 @@ use super::{
     tp2_partial_bytes, LocalPackage, ReplyRefOwners, ERGO, LANES, PAGE_ROWS,
 };
 use crate::families::ergo::{
+    cache::ErgoCacheLayout,
     core::CoreInventory,
     replies::ErgoPhases,
     weight_layout::{GlobalLayout, LayerLayout},
@@ -721,8 +722,115 @@ fn coordinator_expert_cost(
     ))
 }
 
+/// RankCache allocates one live staging bank in addition to the rings.
+/// Launch rows reuse the lane's normed plane. Seal lists and slot IDs
+/// already belong to step_layout and its ordered upload.
+fn prefix_state_components(
+    state: &crate::families::ergo::cache::ErgoStateLayout, gpu: u8, mark_slots: u64, maximum: u64,
+) -> Result<Vec<Component>, Refusal> {
+    let location = Location::coordinator(gpu);
+    let mut components = Vec::new();
+    let label = if let Some(bank) = state.staging {
+        let owner = bank.owner().map_err(|_| Refusal::Overflow("Ergo BMS staging"))?;
+        components.extend(device_buffer(
+            format!("ergo.bms.open_pages.{gpu}"), location, owner.bytes, Lifetime::RESIDENT,
+            Category::Kv, &owner.name, maximum,
+        )?);
+        "sliding and open-page"
+    } else {
+        "sliding"
+    };
+    if mark_slots > 0 {
+        let total_marks = state.mark_bytes().map_err(state_geometry_refusal)?
+            .checked_mul(mark_slots).ok_or(Refusal::Overflow("Ergo prefix marks"))?;
+        components.extend(device_buffer(
+            format!("ergo.marks.{gpu}"), location, total_marks, Lifetime::RESIDENT,
+            Category::Prefix, &format!("Ergo exact {label} marks, {mark_slots} slots"), maximum,
+        )?);
+    }
+    Ok(components)
+}
+
+/// Reconstruct the same physical pool bound and mark count used by the golden
+/// runtime. A token stride omitting headers or a mark omitting the open page
+/// must not silently change the capacity seen by the solver.
+fn check_bms_capacity(
+    cache: &ErgoCacheLayout, card_bytes: u64, pool: PoolPolicy, context: u64,
+    host: HostInput, mark_slots: u64, mark_budget_bytes: u64,
+) -> Result<(), Refusal> {
+    use cuteafd_loader_placement::placement::{prepare_pool, PoolFacts, PoolMemory};
+    let bank = cache.staging.ok_or_else(|| invalid("Ergo BMS staging absent"))?;
+    let mut facts = PoolFacts::new(pool.context(), pool.raw_requested(), PAGE_ROWS);
+    facts.memory.push(PoolMemory {
+        available_bytes: card_bytes,
+        bytes_per_unit: cache.geometry.ranks[0].persistent_unit_bytes,
+    });
+    if pool.context().maximum != context
+        || prepare_pool(facts).map_err(|e| invalid(&e.to_string()))? != pool
+    {
+        return Err(invalid("Ergo BMS pool differs from physical writer pages"));
+    }
+    let expected = cuteafd_core::prefix::mark_slots_with_host(
+        bank.slots as u64, host.prefix_entries, cache.total_mark_bytes,
+        mark_budget_bytes, host.prefix_bytes != Some(0),
+    );
+    if mark_slots != expected {
+        return Err(invalid("Ergo BMS mark count differs from the prefix budget"));
+    }
+    Ok(())
+}
+
+/// Manifest attachment checks the native table, typed operands and page
+/// geometry. Require the selected exact exports together, including SWA:
+/// the standalone BMS diagnostic export cannot form a golden package.
+fn check_bms_programs(
+    programs: &cuteafd_ffi::programs::Programs<'_>, cache: &ErgoCacheLayout,
+    unit_rows: u64, decode_rows: u32, context: u64,
+) -> anyhow::Result<()> {
+    use cuteafd_ffi::ergo::{AttentionKind, AttentionSwa, Norm, NormKind, QkvPost, SwaCommit};
+    let layout = cache.full_format.bms_layout().context("Ergo BMS format absent")?;
+    let caps = programs.capacities();
+    caps.require_context("ergo", usize::try_from(context)?)?;
+    anyhow::ensure!(caps.prefill_rows.context("missing prefill capacity")? >= usize::try_from(unit_rows)?
+        && caps.decode_rows.context("missing decode capacity")? >= decode_rows as usize,
+        "Ergo BMS golden exceeds installed program capacities");
+    let tag = layout.program_tag();
+    let [staged, packed] = cuteafd_core::bms_seal_names("ergo", layout.program_suffix());
+    let swa = cache.sliding_format;
+    for name in [
+        format!("ergo_attention_qkv_post_h64_full_{tag}"),
+        format!("ergo_attention_gqa_h64_full_{tag}"),
+        staged, packed,
+        QkvPost::program_name(64, AttentionKind::Swa, swa),
+        AttentionSwa::program_name(64, swa),
+        SwaCommit::program_name(64, swa),
+        Norm::program_name(NormKind::Pre),
+        Norm::program_name(NormKind::Post),
+        "ergo_attention_residual_gate".to_owned(),
+    ] {
+        let spec = programs.spec(&name)?;
+        anyhow::ensure!(spec.name == name && u64::from(spec.capacity_rows) >= unit_rows,
+            "{name}: missing exact Ergo golden capacity");
+    }
+    Ok(())
+}
+
 impl<'a> ProductionInput<'a> {
     pub fn prepare(self) -> Result<PreparedErgo<'a>, Refusal> {
+        self.prepare_inner(None)
+    }
+
+    /// Private TP1 golden only. Supply the rank's attached coordinator programs
+    /// and the same byte budget used by the runtime prefix mark rule.
+    pub fn prepare_bms_golden(
+        self, programs: &cuteafd_ffi::programs::Programs<'_>, mark_budget_bytes: u64,
+    ) -> Result<PreparedErgo<'a>, Refusal> {
+        self.prepare_inner(Some((programs, mark_budget_bytes)))
+    }
+
+    fn prepare_inner(
+        self, golden: Option<(&cuteafd_ffi::programs::Programs<'_>, u64)>,
+    ) -> Result<PreparedErgo<'a>, Refusal> {
         let ProductionInput {
             full_format,
             sliding_format,
@@ -812,13 +920,27 @@ impl<'a> ProductionInput<'a> {
         }
         let routed_count = cfg.layers - first_routed;
         let gpus = coordinator;
-        let cache = crate::families::ergo::cache::ErgoCacheLayout::with_formats(
-            cfg,
-            gpus,
-            full_format,
-            sliding_format,
-        )
-        .map_err(|error| invalid(&error.to_string()))?;
+        let cache = if let Some((programs, mark_budget)) = golden {
+            if gpus != 1 || decode_graphs || draft.is_some() || slots > u64::from(decode_rows)
+                || !(PAGE_ROWS..=4096).contains(&prefill.unit_rows) || prefill.unit_rows % PAGE_ROWS != 0
+                || !(1..=3).contains(&prefill.waves)
+            {
+                return Err(invalid("Ergo BMS golden requires eager TP1 without a drafter and page-aligned units"));
+            }
+            let cache = ErgoCacheLayout::for_bms_writer(
+                cfg, full_format, sliding_format,
+                usize::try_from(slots).map_err(|_| Refusal::Overflow("Ergo slots"))?, decode_rows as usize,
+            ).map_err(state_geometry_refusal)?;
+            let card = budgets.iter().find(|b| b.locations.contains(&Location::coordinator(0)))
+                .ok_or_else(|| invalid("missing Ergo TP1 coordinator budget"))?;
+            check_bms_capacity(&cache, card.logical_bytes, pool, context, host, mark_slots, mark_budget)?;
+            check_bms_programs(programs, &cache, prefill.unit_rows, decode_rows, context)
+                .map_err(anyhow_refusal)?;
+            cache
+        } else {
+            ErgoCacheLayout::with_formats(cfg, gpus, full_format, sliding_format)
+                .map_err(|error| invalid(&error.to_string()))?
+        };
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, &cache, slots)
             .map_err(state_geometry_refusal)?;
         let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache,
@@ -852,7 +974,6 @@ impl<'a> ProductionInput<'a> {
             usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Ergo decode rows"))?;
 
         let rings = state.active_bytes().map_err(state_geometry_refusal)?;
-        let marks = state.mark_bytes().map_err(state_geometry_refusal)?;
         let lane = crate::families::ergo::lane::LanePlanes::with_sliding_format(
             cfg,
             gpus,
@@ -1020,20 +1141,7 @@ impl<'a> ProductionInput<'a> {
                     maximum_pages,
                 ));
             }
-            if mark_slots > 0 {
-                let total_marks = marks
-                    .checked_mul(mark_slots)
-                    .ok_or(Refusal::Overflow("Ergo prefix marks"))?;
-                components.extend(device_buffer(
-                    format!("ergo.marks.{gpu}"),
-                    location,
-                    total_marks,
-                    Lifetime::RESIDENT,
-                    Category::Prefix,
-                    &format!("Ergo exact sliding marks, {mark_slots} slots"),
-                    maximum_pages,
-                )?);
-            }
+            components.extend(prefix_state_components(&state, gpu as u8, mark_slots, maximum_pages)?);
             components.extend(device_buffer(
                 format!("ergo.lane_planes.{gpu}"),
                 location,
@@ -2137,6 +2245,56 @@ mod tests {
     /// The omitted selection on MXFP4 experts: i8 prefill, BF16 decode, no reference.
     const MXFP4_DEFAULT_REPLIES: ErgoPhases = ErgoPhases::plain(
         crate::families::ergo::replies::PartialFormat::I8, crate::families::ergo::replies::PartialFormat::Bf16);
+
+    #[test]
+    fn bms_golden_checks_physical_pool_and_open_page_marks() -> anyhow::Result<()> {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(check_bms_golden_capacity)
+    }
+
+    fn check_bms_golden_capacity() -> anyhow::Result<()> {
+        use crate::families::ergo::cache::ErgoStateLayout;
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8I4m, I8};
+        use cuteafd_loader_placement::placement::{prepare_pool, PoolFacts, PoolMemory};
+        let cfg = ErgoConfig::from_hf(&testing::ergo_config())?;
+        let context = 262_144;
+        let card = 96 << 30;
+        let host = HostInput {
+            total: 512 << 30, available: 512 << 30, reserve: 0,
+            prefix_bytes: Some(0), prefix_entries: 4, device_sampling: true,
+        };
+        for format in [I4m, I8I4m] {
+            let cache = ErgoCacheLayout::for_bms_writer(&cfg, format, I8, 2, 64)?;
+            let state = ErgoStateLayout::new(&cfg, &cache, 2)?;
+            let mark = state.mark_bytes()?;
+            let policy = |stride| {
+                let mut facts = PoolFacts::new(serving_context(context, Some(context)), None, PAGE_ROWS);
+                facts.memory.push(PoolMemory { available_bytes: card, bytes_per_unit: stride });
+                prepare_pool(facts)
+            };
+            let pool = policy(cache.geometry.ranks[0].persistent_unit_bytes)?;
+            let check = |host, pool, marks| check_bms_capacity(&cache, card, pool, context, host, marks, 7 * mark);
+            check(host, pool, 7)?;
+            assert!(check(host, pool, 8).is_err());
+            let rows_only = policy(cfg.full_layers() as u64 * cache.record_bytes * PAGE_ROWS)?;
+            assert!(check(host, rows_only, 7).is_err());
+            let auto = HostInput { prefix_bytes: None, ..host };
+            check(auto, pool, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS)?;
+            assert!(check(auto, pool, 7).is_err());
+            for count in [0, 7] {
+                let components = prefix_state_components(&state, 0, count, pool.ceiling_units())?;
+                let allocations: Vec<_> = components.iter().filter_map(|c| match &c.kind {
+                    ComponentKind::Allocation { template, .. } => Some((template.id.as_str(), template.bytes)),
+                    _ => None,
+                }).collect();
+                let mut expected = vec![("ergo.bms.open_pages.0", 2 * (mark - state.sliding_mark_bytes()?))];
+                if count > 0 {
+                    expected.push(("ergo.marks.0", count * mark));
+                }
+                assert_eq!(allocations, expected);
+            }
+        }
+        Ok(())
+    }
 
     /// Planner owners mirror the engine's device allocations: ONE packed
     /// full-layer KV pool and ONE ring backing per rank, each Ergo device owner
