@@ -64,14 +64,14 @@ Decode and agentic-session workloads are unchanged.
   `Amazon-FMR/Ergo-dspark` drafting and compressed Spark prefill replies by
   default; full quality results are on the
   [Ergo page](docs/models/ergo.md#what-has-been-measured).
-- **Qwen4-35B-A3B:** `Qwen/Qwen4-35B-A3B-FP8` and multi-core EXL3 quants
-  (MUL1 K4 and FITQp K4 across all four core views) run on
+- **Qwen4-35B-A3B:** `Qwen/Qwen4-35B-A3B-FP8` and multi-core EXL3 MUL1 K4
+  (across all four core views) run on
   one or two RTX, alone or with Sparks for the routed experts. Without Sparks,
   it drafts with `RadixArk/Qwen4-35B-A3B-Dflash2` by default.
 - **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
-  MCG and MUL1, with its second format FITQp adding wider input rotations and
-  a 6-bit core code for `wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC` and
-  `wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC`. `EXL3_PREFILL=auto`
+  MCG and MUL1 (128-wide input rotations only; the wide-rotation
+  `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
+  retired 2026-12-20, #1033). `EXL3_PREFILL=auto`
   (default) prefills routed experts in INT8 where the expert package supports
   it (`int8` requires it, `exact` keeps 16 bits).
 - **Kimi K3.1 1.5-bit experts and Kimi K3 drafter:** official
@@ -189,11 +189,6 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
-</tr>
-<tr>
 <td width="19%" valign="top"><a href="docs/models/mimo_v2.md"><b>MiMo V2</b></a><br><sub>XiaomiMiMo/MiMo-V2.6-Flash-MOPD</sub><br><sub>mxfp4-g32</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/mimo_v2/2026-12-16-smoke-mimo-v2-6-flash-mopd-1rtx-2spark-mimo26-flash-min/card.svg"><img src="benchmarks/mimo_v2/2026-12-16-smoke-mimo-v2-6-flash-mopd-1rtx-2spark-mimo26-flash-min/card.svg" alt="XiaomiMiMo/MiMo-V2.6-Flash-MOPD on 1× RTX PRO 6000 @ gpu-powerd 425 W (425–525) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
 <td width="27%" valign="top">n/a<br><sub>—</sub></td>
@@ -217,11 +212,6 @@ concurrency point is that limit.
 <td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W"></a><br><sub>1× RTX</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–580)"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mistral_large4.md"><b>Mistral Large 4</b></a><br><sub>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</sub><br><sub>exl3-k4</sub></td>
@@ -355,6 +345,10 @@ Last Release-smoke cards for retired configurations; no new measurements. Versio
 <tr><td>wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE</td><td><a href="examples/configs/v41-flash-strided-max.config">v41-flash-strided-max</a><br><sub>2× RTX + 6× Spark</sub></td><td title="build v8.0.0-rc1; commit 17842d85fc6b86bfdc3aee4570be9bc174d0be8b; Retired from the v9 card set (TJ 2026-12-15); official DeepSeek-V4.1-Flash-1214 carries the family&#39;s v9 cards. Serving support remains.">v8.0.0</td><td><a href="benchmarks/deepseek_v41/2026-12-04-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max/card.svg"><img width="360" src="benchmarks/deepseek_v41/2026-12-04-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max/card.svg" alt="v41-flash-strided-max"></a></td></tr>
 <tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config">glmf-mc-fitq-k8-compact-min</a><br><sub>1× RTX + 2× Spark</sub></td><td title="build ea4934d9671e; commit ea4934d9671e8fb1b22f49f8bfc56db1735b8c37; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash&#39;s v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes.">v9 dev 2026-12-13</td><td><a href="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min/card.svg" alt="glmf-mc-fitq-k8-compact-min"></a></td></tr>
 <tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-fitq-max.config">glmf-mc-fitq-k8-compact-max</a><br><sub>2× RTX</sub></td><td title="build ea4934d9671e; commit ea4934d9671e8fb1b22f49f8bfc56db1735b8c37; Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash&#39;s v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes.">v9 dev 2026-12-13</td><td><a href="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max/card.svg" alt="glmf-mc-fitq-k8-compact-max"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC</td><td>glm53-flash-fitqp-k4-mc-min<br><sub>1× RTX + 2× Spark</sub></td><td title="build v9.0.0-rc2; commit 4244b62a170191457ad0b1a445f890de8662faa2; Retired 2026-12-20 (#1033, #1030, Ask #327): 4096-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history.">v9.0.0</td><td><a href="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min/card.svg" alt="glm53-flash-fitqp-k4-mc-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC</td><td>glm53-flash-fitqp-k4-mc-max<br><sub>2× RTX</sub></td><td title="build v9.0.0-rc2; commit 4244b62a170191457ad0b1a445f890de8662faa2; Retired 2026-12-20 (#1033, #1030, Ask #327): 4096-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history.">v9.0.0</td><td><a href="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max/card.svg" alt="glm53-flash-fitqp-k4-mc-max"></a></td></tr>
+<tr><td>wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC</td><td>qwen4-35b-a3b-fitqp-k4-mc-min<br><sub>1× RTX</sub></td><td title="build v9.0.0-rc2; commit 4244b62a170191457ad0b1a445f890de8662faa2; Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history.">v9.0.0</td><td><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg"><img width="360" src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg" alt="qwen4-35b-a3b-fitqp-k4-mc-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC</td><td>qwen4-35b-a3b-fitqp-k4-mc-max<br><sub>2× RTX</sub></td><td title="build v9.0.0-rc2; commit 4244b62a170191457ad0b1a445f890de8662faa2; Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history.">v9.0.0</td><td><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg"><img width="360" src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg" alt="qwen4-35b-a3b-fitqp-k4-mc-max"></a></td></tr>
 </table>
 
 <!-- results:end -->

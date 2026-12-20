@@ -28,7 +28,7 @@ STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)\.config$")
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-fitqp-k4-mc",
+                     "glm53-flash-exl3-k4-mc-mul1",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano", "flash") for size in ("min", "max")),
@@ -39,9 +39,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-1spark.config", "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  *(f"qwen4-35b-a3b-exl3-k4-mc-mul1-{size}.config" for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
-                 *(f"qwen4-35b-a3b-fitqp-k4-mc-{size}.config" for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  "qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
-                 "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
@@ -541,7 +539,12 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "deepseek-v41-mxfp4", "v41-flash-strided",
     "glm53-flash-tr3", "glm53-exl3", "glm53-exl3-k6core", "glm53-flash-exl3", "muse-spark-exl3",
     "step5-exl3-k6core", "glm53-exlr8", "glm53-flash-exlr8-k4", "glm53-nvfp4", "glm53-flash-nvfp4",
-    "step5-nvfp4", "glm53-flash-exl3-k4-mc-fitq") for size in ("min", "max")}
+    "step5-nvfp4", "glm53-flash-exl3-k4-mc-fitq",
+    "glm53-flash-fitqp-k4-mc", "qwen4-35b-a3b-fitqp-k4-mc") for size in ("min", "max")} | {
+    "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
+    "qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config",
+    "qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config",
+}
 
 
 def assert_archived_config(entry: dict) -> None:
@@ -818,12 +821,16 @@ V9_RETIREMENTS = {
     "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
     "v41-flash-strided-min", "v41-flash-strided-max",
     "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max",
+    "glm53-flash-fitqp-k4-mc-min", "glm53-flash-fitqp-k4-mc-max",
+    "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
 }
 V9_RETIRED_CELLS = {
     ("kimi_k3", "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
     ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
+    ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"),
+    ("qwen4_moe", "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC"),
 }
 # Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 POST_V7 = {
@@ -833,9 +840,7 @@ POST_V7 = {
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
     ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
     ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
-    ("qwen4_moe", QWEN4_MOE_FITQP_K4),
     ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
-    ("glm5_flash", GLMF_FITQP),
 }
 
 
@@ -1484,8 +1489,6 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
     elif name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
         expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
-    elif name.startswith("glm53-flash-fitqp-k4-mc-"):
-        expected = keys(EXAMPLES / name.replace("fitqp-k4-mc-", "exl3-k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
     elif name.startswith(("glm53-exl3-k4-mc-", "step5-exl3-k4-mc-", "muse-spark-exl3-k4-mc-")):
@@ -1505,7 +1508,6 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         ("mistral-", "Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", "mistral_large4"),
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
-        ("glm53-flash-fitqp-k4-mc-", "GLM-5.3-Flash-FITQp-K4-MC", pinned_revision(GLMF_FITQP), "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
         ("glm53-flash-", "GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "glm5_flash"),
@@ -1646,14 +1648,15 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4 current K6);
+    # #658 (FP8) + #719/#855/#869 (MUL1-K4 current K6);
+    # wide-rotation FITQp-K4 retired 2026-12-20 (#1033, #1030, Ask #327).
     # #735 retired the 4 one-time v9 rtx_vs_spark comparison pairs from the active matrix;
     # #1008 retired the MUL1 1rtx mc_views comparison row from the active matrix.
     # The FITQp-K3 cards left with their checkpoint (TJ 2026-12-18).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
     assert [row["checkpoint"] for row in rows] == [
-        QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQP_K4,
+        QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4,
     ]
     for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
         assert rows[0][column]["status"] == "current"
@@ -1711,13 +1714,7 @@ def pinned_revision(model: str) -> str:
     return revision
 
 
-@pytest.mark.parametrize("model", [QWEN4_MOE_FITQP_K4, GLMF_FITQP])
-def test_fitqp_configs_pin_one_published_commit(model: str) -> None:
-    # #875: the revision of the public upload, in place of the REPLACE-ME revision.
-    assert re.fullmatch("[0-9a-f]{40}", pinned_revision(model)), model
-
-
-@pytest.mark.parametrize("codebook", ["MUL1", "FITQp"])
+@pytest.mark.parametrize("codebook", ["MUL1"])
 @pytest.mark.parametrize("size,rtx,gpus", [("min", "1", "0"), ("max", "2", "0,1")])
 def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, size, rtx, gpus) -> None:
     # #610 milestone 1: MUL1 has no revision pin; FAMILY lets build scopes resolve
@@ -1759,8 +1756,7 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     assert keys(path) == expected
 
 
-@pytest.mark.parametrize("codebook,revision", [("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
-                                               ("FITQp", None)])
+@pytest.mark.parametrize("codebook,revision", [("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775")])
 @pytest.mark.parametrize("rtx,gpus,sparks", [("1", "0", 2), ("2", "0,1", 4)])
 def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_world(codebook, revision, rtx, gpus,
                                                                                   sparks) -> None:
@@ -2007,9 +2003,10 @@ def test_glmf_mc_comparison_keeps_compact_modes_supplementary() -> None:
     assert not any(entry["set"].get("MODEL_ID") == old_model for entry in release["entries"])
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == old_model for row in published["cells"])
-    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 and FITQp (#875) carry the family.
+    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 carries the family
+    # (wide-rotation FITQp-K4 retired 2026-12-20, #1033).
     assert not any(row["checkpoint"] == config["MODEL_ID"] for row in published["cells"])
-    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1, GLMF_FITQP}
+    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1}
     for size in ("min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glmf-mc-k8-compact-{size}")
         report = json.loads((ROOT / retired["report"] / "report.json").read_text())
@@ -2116,15 +2113,16 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 28
+    assert len(published["cells"]) == 26
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 28 rows, 47 active main cards (the Qwen4 FITQp-K3 pair left with its checkpoint, TJ 2026-12-18):
+    # 26 rows, 43 active main cards (the Qwen4 FITQp-K3 pair left with its checkpoint, TJ 2026-12-18;
+    # wide-rotation GLM-5.3-Flash-FITQp-K4-MC and Qwen4-35B-A3B-FITQp-K4-MC retired 2026-12-20, #1033):
     # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
     # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 47
+    assert active_main == 43
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]
@@ -2192,7 +2190,6 @@ def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
     ("qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
      "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
      "037120cc1c8e7da51d4e30f6d0073008990ee775"),
-    ("qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config", QWEN4_MOE_FITQP_K4, None),
 ])
 def test_qwen4_moe_k6_1rtx_1spark_comparison_configs(name: str, model_id: str, revision: str | None) -> None:
     path = EXAMPLES / name

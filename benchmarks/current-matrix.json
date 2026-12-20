@@ -110,18 +110,6 @@
       }
     },
     {
-      "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max"
-      }
-    },
-    {
       "family": "mimo_v2",
       "checkpoint": "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
       "1rtx": {
@@ -179,18 +167,6 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max"
-      }
-    },
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max"
       }
     },
     {
@@ -773,6 +749,34 @@
       "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max",
       "release": "v9 dev 2026-12-13",
       "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes."
+    },
+    {
+      "name": "glm53-flash-fitqp-k4-mc-min",
+      "config": "examples/configs/glm53-flash-fitqp-k4-mc-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-1rtx-2spark-glm53-flash-fitqp-k4-mc-min",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 4096-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
+    },
+    {
+      "name": "glm53-flash-fitqp-k4-mc-max",
+      "config": "examples/configs/glm53-flash-fitqp-k4-mc-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-17-smoke-glm-5-3-flash-fitqp-k4-mc-2rtx-glm53-flash-fitqp-k4-mc-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 4096-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
+    },
+    {
+      "name": "qwen4-35b-a3b-fitqp-k4-mc-min",
+      "config": "examples/configs/qwen4-35b-a3b-fitqp-k4-mc-min.config",
+      "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
+    },
+    {
+      "name": "qwen4-35b-a3b-fitqp-k4-mc-max",
+      "config": "examples/configs/qwen4-35b-a3b-fitqp-k4-mc-max.config",
+      "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
     }
   ],
   "supplemental": []

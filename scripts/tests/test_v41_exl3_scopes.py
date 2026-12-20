@@ -181,20 +181,20 @@ def test_release_scope_derive_and_requirements_for_v41_exl3(tmp_path, monkeypatc
 
 def test_checked_in_release_matrix_derives_v41_exl3_and_glmf_fitqp(tmp_path):
     """#868/#887: checked-in release-smoke-v7.json --scope all includes Mia V4.1 EXL3
-    packages, Spark TP2..8 counts, all 28 dense-trellis programs, and FITQp GLMF configs."""
+    packages, Spark TP2..8 counts, and all 28 dense-trellis programs. The wide-rotation
+    GLMF FITQp export entries retired on 2026-12-20 (#1033)."""
     rel = _load('v41_exl3_release_scope_checked_in', ROOT / 'scripts/build/release-scope.py')
     matrix = ROOT / 'scripts/bench/release-smoke-v7.json'
     payload = json.loads(matrix.read_text())
     export_only = {entry['name']: entry for entry in payload['export_only_entries']}
-    assert export_only['glmf-fitq-k4-export-min']['config'] == 'examples/configs/glm53-flash-fitqp-k4-mc-min.config'
-    assert export_only['glmf-fitq-k4-export-max']['config'] == 'examples/configs/glm53-flash-fitqp-k4-mc-max.config'
+    assert 'glmf-fitq-k4-export-min' not in export_only
+    assert 'glmf-fitq-k4-export-max' not in export_only
 
     derived, _ = rel.derive(ROOT, matrix, scope='all', environ={})
     experts = set(filter(None, derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')))
     counts = set(filter(None, derived['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'].split(';')))
-    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1', 'glmf:exl3-k4q4k6-fitq'} <= experts
+    assert {'v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'} <= experts
     assert {f'v41:exl3={w}' for w in range(2, 9)} <= counts
-    assert {'glmf:fitq=2', 'glmf:fitq=4', 'glmf:fitq=8'} <= counts
     assert not any(item.startswith('v41_dspark') for item in counts)
 
     reqs = {r['name']: r for r in rel.requirements(ROOT, matrix, scope='all')}

@@ -1154,19 +1154,21 @@ def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_pat
     monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def load_cfg_index_only(name, markers):
+    def load_cfg_index_only(name, markers, model_id=None):
         raw = (ROOT / 'examples/configs' / name).read_text().splitlines()
         values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line)
+        if model_id is not None:
+            values['MODEL_ID'] = model_id
         snap = tmp_path / ('hub/models--' + values['MODEL_ID'].replace('/', '--') + '/snapshots/' + values['MODEL_REVISION'])
         snap.mkdir(parents=True, exist_ok=True)
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
             {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in markers}}))
         return values
 
-    for config, markers, package in (
-            ('qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config', ('trellis', 'fitq', 'fitq_srow'), 'k4q4k6-fitq'),
-            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', ('trellis', 'mul1'), 'k45-mul1')):
-        values = load_cfg_index_only(config, markers)
+    for config, model_id, markers, package in (
+            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC', ('trellis', 'fitq', 'fitq_srow'), 'k4q4k6-fitq'),
+            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', None, ('trellis', 'mul1'), 'k45-mul1')):
+        values = load_cfg_index_only(config, markers, model_id=model_id)
         release = values['MODEL_ID']
         assert release in aot.QWEN4_MOE_RELEASES
         family, scopes = aot.config_scopes(values)
