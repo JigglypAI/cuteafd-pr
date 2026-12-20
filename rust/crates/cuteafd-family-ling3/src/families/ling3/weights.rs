@@ -12,6 +12,8 @@
 //! rank keeps the loader's share (`weights::share`): KDA heads and FFN
 //! neurons by rows, output projections by K, MLA layers whole on their owner,
 //! the embedding on rank 0 and the vocabulary head on the last rank.
+use super::plan::{Entry, Local, Op};
+use crate::shared::l2_prefetch::Range;
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES};
 use crate::shared::memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena};
 use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
@@ -119,7 +121,7 @@ pub struct NextnWeights {
 pub struct RankWeights<'a> {
     pub rank: usize,
     // Keep the backing storage alive for the views and embedding.
-    _arena: DeviceWeightArena<'a>,
+    arena: DeviceWeightArena<'a>,
     views: BTreeMap<String, Allocation<'a>>,
     /// The token table (rank 0).
     pub embedding: Option<TokenEmbedding<'a>>,
@@ -127,7 +129,69 @@ pub struct RankWeights<'a> {
 
 fn layer_prefix(layer: usize) -> String { format!("{}{layer}", weights::LAYERS) }
 
+/// Index each rank's next reads by the layer whose Spark wave can hide them.
+/// The execution plan already resolves split attention, router and head ownership.
+fn after_exchange<T>(layers: usize, entries: &[Entry],
+    mut read: impl FnMut(usize, Local, &mut Vec<T>) -> Result<()>) -> Result<Vec<Vec<T>>> {
+    let mut order: Vec<Vec<T>> = (0..layers).map(|_| Vec::new()).collect();
+    for entry in entries {
+        if let (Some(previous), Op::Local(op)) = (entry.layer.checked_sub(1), entry.op) {
+            read(entry.layer, op, &mut order[previous])?;
+        }
+    }
+    Ok(order)
+}
+
 impl<'a> RankWeights<'a> {
+    /// Native buffers in the launch order of `layers::Layer`, including the
+    /// two non-adjacent reads of the absorbed MLA projection.
+    pub(super) fn decode_read_order(&self, cfg: &Ling3Config, entries: &[Entry], device: Device<'a>) -> Result<Vec<Vec<Range>>> {
+        let owner = self.arena.allocation().device;
+        ensure!(owner.id == device.id && std::ptr::eq(owner.library, device.library),
+            "Ling prefetch stream and weight arena must share a device");
+        after_exchange(cfg.layers, entries, |layer, op, out| {
+            let mut add = |b: Buffer| out.push((b.ptr.cast_const(), b.bytes));
+            let fp8 = |w: Fp8| [w.values, w.scales];
+            match op {
+                Local::NormIn => add(self.input_norm(layer)?),
+                Local::Kda => {
+                    let w = self.kda(cfg, layer)?;
+                    w.members.into_iter().flat_map(fp8).for_each(&mut add);
+                    [w.beta, w.conv, w.a_log, w.dt_bias, w.norm].into_iter().for_each(&mut add);
+                    fp8(w.o).into_iter().for_each(add);
+                }
+                Local::Mla => {
+                    let w = self.mla(cfg, layer)?;
+                    fp8(w.qkv_a).into_iter().for_each(&mut add);
+                    add(w.q_norm);
+                    add(w.kv_norm);
+                    [w.q_b, w.uk].into_iter().flat_map(fp8).for_each(&mut add);
+                    match w.gate {
+                        GateWeights::Bf16(b) => add(b),
+                        GateWeights::Fp8(w) => fp8(w).into_iter().for_each(&mut add),
+                    }
+                    [w.uv, w.dense].into_iter().flat_map(fp8).for_each(add);
+                }
+                Local::NormPost => add(self.post_norm(layer)?),
+                Local::Router => {
+                    let w = self.router(layer)?;
+                    add(w.weight);
+                    add(w.bias);
+                }
+                Local::Shared | Local::Dense => {
+                    let w = self.ffn(cfg, layer)?;
+                    [w.gate, w.up, w.down].into_iter().flat_map(fp8).for_each(add);
+                }
+                Local::NormFinal => {
+                    add(self.final_norm()?);
+                    add(self.head()?);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
     /// Mount rank `rank`'s regions on `device`.
     pub fn load(device: Device<'a>, checkpoint: &Checkpoint, cfg: &Ling3Config, rank: usize, ranks: usize)
         -> Result<Self> {
@@ -171,7 +235,7 @@ impl<'a> RankWeights<'a> {
                 }
                 None => (None, mount(&dense)?),
             };
-            Ok(Self { rank, _arena: arena, views, embedding })
+            Ok(Self { rank, arena, views, embedding })
         })
     }
 
@@ -360,6 +424,37 @@ mod tests {
     use super::*;
 
     fn cfg() -> Ling3Config { super::super::options::tests::config() }
+
+    #[test]
+    fn prefetch_follows_the_next_layers_rank_local_reads_and_final_head() -> Result<()> {
+        use super::super::{layers::Ffn, plan::Plan};
+        use cuteafd_loader_ling3::families::ling3::cache::mla_owner;
+        let cfg = cfg();
+        for ranks in [1, 2] {
+            let plan = Plan::build(&cfg, ranks, |i| if i < cfg.first_dense { Ffn::Dense } else { Ffn::Spark })?;
+            for (rank, entries) in plan.ranks.iter().enumerate() {
+                let order = after_exchange(cfg.layers, entries, |layer, op, out| {
+                    out.push((layer, op));
+                    Ok(())
+                })?;
+                for (previous, reads) in order.iter().enumerate() {
+                    let next = previous + 1;
+                    assert!(reads.iter().all(|&(layer, _)| layer == next));
+                    let has = |op| reads.contains(&(next, op));
+                    if next == cfg.layers {
+                        assert_eq!(has(Local::NormFinal), rank == ranks - 1);
+                    } else {
+                        let owner = mla_owner(&cfg, next, ranks);
+                        assert_eq!(has(Local::Kda), owner.is_none());
+                        assert_eq!(has(Local::Mla), owner == Some(rank));
+                        assert_eq!(has(Local::Router), rank == 0 && next >= cfg.first_dense);
+                        assert_eq!(has(Local::Shared), next >= cfg.first_dense);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Release-shaped headers of every coordinator tensor (FP8 block grids, BF16 norms, routers).
     pub fn release_headers(cfg: &Ling3Config) -> Vec<(String, Vec<usize>, u64)> {

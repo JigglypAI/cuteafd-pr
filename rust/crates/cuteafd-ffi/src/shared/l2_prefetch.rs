@@ -3,7 +3,19 @@ use crate::NativeLibrary;
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
 
+type PrefetchFn = unsafe extern "C" fn(*const *const c_void, *const i64, i32, i32, i32, *mut c_void) -> i32;
+
 impl NativeLibrary {
+    fn prefetch_fn(&self) -> Result<PrefetchFn> {
+        // SAFETY: the export has the l2_prefetch.cu ABI. Callers borrow this library throughout use.
+        Ok(*unsafe { self.lib.get::<PrefetchFn>(b"cuteafd_l2_prefetch") }?)
+    }
+
+    /// Check the optional entry point before accepting a serving launch.
+    pub fn require_l2_prefetch(&self) -> Result<()> {
+        self.prefetch_fn().map(|_| ())
+    }
+
     /// The current device's L2 bytes (0 when the query fails).
     pub fn l2_cache_bytes(&self) -> Result<usize> {
         type F = unsafe extern "C" fn() -> i64;
@@ -27,8 +39,7 @@ impl NativeLibrary {
     /// Every range is live device memory on the stream's device.
     pub unsafe fn l2_prefetch(&self, ranges: &[(*const c_void, usize)], stride: usize, blocks: usize,
         stream: *mut c_void) -> Result<()> {
-        type F = unsafe extern "C" fn(*const *const c_void, *const i64, i32, i32, i32, *mut c_void) -> i32;
-        let f = *unsafe { self.lib.get::<F>(b"cuteafd_l2_prefetch") }?;
+        let f = self.prefetch_fn()?;
         let ptrs: Vec<*const c_void> = ranges.iter().map(|r| r.0).collect();
         let bytes: Vec<i64> = ranges.iter().map(|r| r.1 as i64).collect();
         let status = unsafe { f(ptrs.as_ptr(), bytes.as_ptr(), i32::try_from(ranges.len())?, i32::try_from(stride)?,

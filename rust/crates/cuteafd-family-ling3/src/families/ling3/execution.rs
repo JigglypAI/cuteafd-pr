@@ -68,6 +68,7 @@ use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState, GraphGeometry,
         LiveDecodeRequirements},
+    l2_prefetch::{L2Prefetch, L2PrefetchArgs, OTHER_DEFAULT},
     memory::{device::{copy_device_ordered, Allocation, Stream}, Tag},
     peer_split::{PeerExchange, RankDevice},
     prefill_pipeline::{FfnRoute, ReplyOrigins, Unit},
@@ -431,6 +432,8 @@ impl Terminal {
 
 /// One coordinator rank's read-only device side: weights, kernels, owners, workspaces.
 struct Rank<'a> {
+    // Borrowed device ranges, retired before their backing weights after terminal drain.
+    l2: Option<L2Prefetch>,
     stream: Rc<Stream<'a>>,
     weights: RankWeights<'a>,
     decode: Kernels<'a>,
@@ -466,10 +469,15 @@ struct Scope {
     speculative: bool,
     /// Sections launch the `*_live` twins with the step header.
     bucketed: bool,
-    kind: ExpertV2SourceKind,
+    mode: Option<VerifyMode>,
 }
 
 impl Scope {
+    // Scoring shares decode transport but is the eager control for golden comparisons.
+    fn prefetch(self) -> bool {
+        self.unit.is_none() && matches!(self.mode, Some(VerifyMode::Decode | VerifyMode::Verify))
+    }
+
     /// The scheduler has already checked page ownership. Enforce the executor's
     /// separate member limit before uploading any table or clearing fresh KDA slots.
     fn packed(unit: &Unit, tables: &Tables, members: usize) -> Result<Self> {
@@ -490,7 +498,7 @@ impl Scope {
         let rows = tables.rows();
         Ok(Self { unit: Some(unit.slot), lane: unit.slot, rows, live: rows,
             sequences: tables.batch(), batch: tables.batch(), width: tables.width,
-            speculative: false, bucketed: false, kind: ExpertV2SourceKind::Prefill })
+            speculative: false, bucketed: false, mode: None })
     }
 }
 
@@ -548,7 +556,7 @@ fn warm_steps(slots: usize, capacity: usize, drafts: usize, pool: usize, table: 
 
 impl<'a> LingExecution<'a> {
     pub fn new(cfg: &Ling3Config, resolved: &Resolved, mounts: Vec<Mount<'a>>, experts: RoutedExperts<'a>,
-        selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>)
+        selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>, prefetch: Option<&L2PrefetchArgs>)
         -> Result<Self> {
         check_launch(resolved)?;
         let count = mounts.len();
@@ -624,7 +632,16 @@ impl<'a> LingExecution<'a> {
                 }
                 Ok(())
             })?;
-            ranks.push(Rank { stream, weights, decode, live, prefill, commit, seal, seal_from, kda, mla, decode_ws, units, kda_scratch });
+            let l2 = if let Some(args) = prefetch {
+                ensure!(weights.rank == rank && resolved.devices[rank] == device.id,
+                    "Ling rank {rank} prefetch must use its own weights and stream");
+                device.run(|| {
+                    let Some(bytes) = args.budget(library, OTHER_DEFAULT)? else { return Ok(None) };
+                    let order = weights.decode_read_order(cfg, &plan.ranks[rank], device)?;
+                    L2Prefetch::new(library, bytes, &order).map(Some)
+                })?
+            } else { None };
+            ranks.push(Rank { stream, weights, l2, decode, live, prefill, commit, seal, seal_from, kda, mla, decode_ws, units, kda_scratch });
         }
         ensure!(ranks.iter().all(|rank| rank.commit.is_some()) || ranks.iter().all(|rank| rank.commit.is_none()),
             "Ling ranks disagree on the drafter's KDA replay owners");
@@ -776,7 +793,7 @@ impl<'a> LingExecution<'a> {
             unsafe { graphs.begin_warm(cycle)?; }
             self.graph_active = true;
             let scope = Scope { unit: None, lane: self.unit_scopes.len(), rows, live, sequences: live.min(slots),
-                batch: rows, width, speculative, bucketed, kind: mode.source_kind() };
+                batch: rows, width, speculative, bucketed, mode: Some(mode) };
             self.step(scope)?;
             if let Some(mtp) = &self.mtp {
                 let target = target(&self.core, self.graphs.as_ref())?;
@@ -1019,14 +1036,25 @@ impl<'a> Core<'a> {
                 // workspace outlives the wave.
                 *wave = Some(device.run(|| unsafe {
                     let (ids, weights) = l.routes()?;
-                    experts.send(layer, scope.live, scope.kind, origins.cloned(), live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
+                    let kind = scope.mode.map_or(ExpertV2SourceKind::Prefill, VerifyMode::source_kind);
+                    experts.send(layer, scope.live, kind, origins.cloned(), live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
                         live(l.delta())?, l.stream)
                 })?);
                 Ok(())
             }
             Join::SparkLand => {
-                let wave = wave.take().context("Ling Spark landing without its wave")?;
-                ensure!(wave.layer == layer && wave.rows == scope.live, "Ling wave lands on another layer or step");
+                let pending = wave.as_ref().context("Ling Spark landing without its wave")?;
+                ensure!(pending.layer == layer && pending.rows == scope.live, "Ling wave lands on another layer or step");
+                // Outside the captured sections, after both shared expert halves and before
+                // rank zero queues the wait. Keep the wave until all launches succeed.
+                if scope.prefetch() {
+                    for r in &self.ranks {
+                        if let Some(l2) = &r.l2 {
+                            r.stream.device.run(|| l2.issue(self.library, layer, r.stream.raw))?;
+                        }
+                    }
+                }
+                let wave = wave.take().context("Ling Spark wave lost before landing")?;
                 // SAFETY: the shared output and delta are this workspace's planes on the landing stream.
                 device.run(|| unsafe { experts.land(wave, live(l.shared_output())?, live(l.delta())?, l.stream) })
             }
@@ -1350,7 +1378,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         let tables = if bucketed { tables.padded(launch)? } else { tables };
         let scope = Scope { unit: None, lane: self.unit_scopes.len(), rows: launch, live: step.rows, sequences: sequences.len(),
             batch: tables.batch(),
-            width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
+            width: tables.width, speculative, bucketed, mode: Some(step.mode) };
         self.core.upload(scope, &tables, None)?;
         self.core.embed(scope, &tokens)?;
         if let Some(cycle) = cycle {
@@ -1658,6 +1686,16 @@ mod tests {
     }
 
     #[test]
+    fn only_decode_and_verify_joins_prefetch() {
+        let decode = Scope { unit: None, lane: 3, rows: 8, live: 5, sequences: 5, batch: 8,
+            width: 64, speculative: false, bucketed: true, mode: Some(VerifyMode::Decode) };
+        assert!(decode.prefetch());
+        assert!(Scope { mode: Some(VerifyMode::Verify), speculative: true, ..decode }.prefetch());
+        assert!(!Scope { mode: Some(VerifyMode::Score), bucketed: false, ..decode }.prefetch());
+        assert!(!Scope { unit: Some(0), mode: None, bucketed: false, ..decode }.prefetch());
+    }
+
+    #[test]
     fn startup_covers_live_heads_and_clamped_page_strides() {
         use VerifyMode::{Decode, Verify};
         assert_eq!(warm_steps(2, 64, 0, 32, 128), [(32, Decode, 1), (32, Decode, 2)]);
@@ -1681,7 +1719,7 @@ mod tests {
         for (width, mode, live) in warm_steps(16, 64, mtp::DRAFTS, 512, 128) {
             let rows = graphs::bucket_rows(live, &ladder);
             let scope = Scope { unit: None, lane: 3, rows, live, sequences: live.min(16), batch: rows, width,
-                speculative: mode == VerifyMode::Verify, bucketed: true, kind: mode.source_kind() };
+                speculative: mode == VerifyMode::Verify, bucketed: true, mode: Some(mode) };
             let mut count = 0;
             for chunk in plan.step.iter().filter(|c| c.section) {
                 let entries = &plan.ranks[chunk.rank][chunk.range.clone()];
@@ -1707,7 +1745,7 @@ mod tests {
         let cfg = super::super::options::tests::config();
         let plan = Plan::build(&cfg, 1, |layer| if layer < cfg.first_dense { Ffn::Dense } else { Ffn::Spark }).unwrap();
         let scope = |rows, batch, width, speculative| Scope { unit: None, lane: 0, rows, live: rows, sequences: batch, batch, width,
-            speculative, bucketed: false, kind: ExpertV2SourceKind::Decode };
+            speculative, bucketed: false, mode: Some(VerifyMode::Decode) };
         let key = |chunk: &Chunk, scope| section_key(&plan.ranks[0][chunk.range.clone()], chunk.range.start, scope);
         let sections: Vec<&Chunk> = plan.step.iter().filter(|chunk| chunk.section).collect();
         let holds = |chunk: &Chunk, local| plan.ranks[0][chunk.range.clone()].iter().any(|e| e.op == Op::Local(local));

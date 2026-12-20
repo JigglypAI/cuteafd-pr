@@ -14,6 +14,20 @@ fn parse(flags: &[&str]) -> Result<GoldenArgs, clap::Error> {
     Cmd::try_parse_from(LAUNCH.iter().chain(flags)).map(|cmd| cmd.args)
 }
 
+#[test]
+fn weight_prefetch_needs_an_explicit_identity_run() -> Result<()> {
+    assert!(identity_prefetch(&parse(&["--identity"])?)?.is_none());
+    assert!(identity_prefetch(&parse(&["--nll", "--l2-prefetch", "00"])?)?.is_none());
+    for value in ["auto", "32"] {
+        assert!(identity_prefetch(&parse(&["--nll", "--l2-prefetch", value])?).is_err());
+        assert!(identity_prefetch(&parse(&["--identity", "--l2-prefetch", value])?)?.is_some());
+    }
+    for value in ["32MiB", "bad", "17592186044416"] {
+        assert!(identity_prefetch(&parse(&["--identity", "--l2-prefetch", value])?).is_err());
+    }
+    Ok(())
+}
+
 /// Tokens only: choosing rows reads no reference logits.
 fn window(id: &str, tokens: usize, score_from: usize) -> Window {
     let tokens = (0..tokens as u32).map(|i| i * 7 + id.len() as u32).collect::<Vec<_>>();

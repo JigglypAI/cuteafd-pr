@@ -30,7 +30,7 @@ pub struct L2PrefetchArgs {
     /// L2 prefetch of the next layer's weights during a decode step's expert
     /// exchange: off, auto (3/4 of the device L2) or a budget in MiB. The
     /// default is the family's: [`GLM_DEFAULT`] for GLM 5.3, GLM 5.3 Flash,
-    /// Hy4 and Hy4-flash, [`OTHER_DEFAULT`] for MiMo, Qwen and DeepSeek V4.1.
+    /// Hy4 and Hy4-flash, [`OTHER_DEFAULT`] for MiMo, Qwen, Ling and DeepSeek V4.1.
     #[arg(long, env = "CUTEAFD_L2_PREFETCH")]
     pub l2_prefetch: Option<String>,
 }
@@ -52,17 +52,40 @@ pub struct L2Prefetch {
     plans: Vec<Vec<Range>>,
 }
 
+enum Budget {
+    Off,
+    Auto,
+    Bytes(usize),
+}
+
 impl L2PrefetchArgs {
+    fn parse(&self, default: &str) -> Result<Budget> {
+        match self.l2_prefetch.as_deref().unwrap_or(default) {
+            "off" => Ok(Budget::Off),
+            "auto" => Ok(Budget::Auto),
+            mib => {
+                let bytes = mib.parse::<usize>().ok().and_then(|n| n.checked_mul(1 << 20))
+                    .context("--l2-prefetch takes off, auto or MiB within the byte address space")?;
+                Ok(if bytes == 0 { Budget::Off } else { Budget::Bytes(bytes) })
+            }
+        }
+    }
+
+    /// Check syntax before startup while leaving auto sizing to each device.
+    pub fn enabled(&self, default: &str) -> Result<bool> {
+        Ok(!matches!(self.parse(default)?, Budget::Off))
+    }
+
     /// The budget in bytes (None: off).
     pub fn budget(&self, library: &NativeLibrary, default: &str) -> Result<Option<usize>> {
-        match self.l2_prefetch.as_deref().unwrap_or(default) {
-            "off" | "0" => Ok(None),
-            "auto" => {
+        match self.parse(default)? {
+            Budget::Off => Ok(None),
+            Budget::Auto => {
                 let l2 = library.l2_cache_bytes()?;
                 anyhow::ensure!(l2 > 0, "--l2-prefetch auto: the device reports no L2 size");
                 Ok(Some(l2 / 4 * 3))
             }
-            mib => Ok(Some(mib.parse::<usize>().context("--l2-prefetch takes off, auto or MiB")? << 20)),
+            Budget::Bytes(bytes) => Ok(Some(bytes)),
         }
     }
 }
@@ -185,6 +208,25 @@ mod tests {
 
     fn at(offset: usize) -> *const c_void {
         (0x1000_0000usize + offset) as *const c_void
+    }
+
+    #[test]
+    fn zero_mib_disables_prefetch() {
+        for value in ["off", "0", "00", "000", "0000000000000000"] {
+            let args = L2PrefetchArgs { l2_prefetch: Some(value.into()) };
+            assert!(matches!(args.parse(GLM_DEFAULT).unwrap(), Budget::Off));
+        }
+    }
+
+    #[test]
+    fn opt_in_prefetch_distinguishes_omitted_zero_and_positive_budgets() {
+        let parse = |value: Option<&str>| L2PrefetchArgs {
+            l2_prefetch: value.map(str::to_owned),
+        }.parse(OTHER_DEFAULT).unwrap();
+        assert!(matches!(parse(None), Budget::Off));
+        assert!(matches!(parse(Some("00")), Budget::Off));
+        assert!(matches!(parse(Some("auto")), Budget::Auto));
+        assert!(matches!(parse(Some("00032")), Budget::Bytes(n) if n == 32 << 20));
     }
 
     #[test]

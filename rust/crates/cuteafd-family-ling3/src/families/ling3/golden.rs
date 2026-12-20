@@ -13,6 +13,7 @@ mod identity;
 use super::{execution::LingExecution, prefix::{LingPrefix, Placement}, scheduler, serve::{self, ServeArgs}, startup};
 use crate::shared::{
     golden_scores::{load_published_reference, score_window_direct_tail},
+    l2_prefetch::{L2PrefetchArgs, OTHER_DEFAULT},
     prefix::{HostCopyEngine, PrefixArgs},
     probe::RowConsumer,
     qwen::scheduler::Backend,
@@ -36,6 +37,9 @@ const SCORE_ROWS: usize = 8;
 pub struct GoldenArgs {
     #[command(flatten)]
     pub serve: ServeArgs,
+    /// Experimental Spark exchange weight prefetch during graph identity checks (off, auto or MiB).
+    #[arg(long)]
+    pub l2_prefetch: Option<String>,
     /// The published fidelity set (`manifest.json`): its windows are every check's tokens.
     #[arg(long)]
     pub golden: PathBuf,
@@ -342,8 +346,17 @@ fn fidelity_run(args: &GoldenArgs, selected: &Selected, resolved: &super::option
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(&args)).await? }
 
+fn identity_prefetch(args: &GoldenArgs) -> Result<Option<L2PrefetchArgs>> {
+    // Explicit diagnostic only. Serving and the eager comparison keep prefetch disabled.
+    let l2 = L2PrefetchArgs { l2_prefetch: args.l2_prefetch.clone() };
+    if !l2.enabled(OTHER_DEFAULT)? { return Ok(None); }
+    ensure!(args.identity, "Ling --l2-prefetch requires --identity");
+    Ok(Some(l2))
+}
+
 fn run(args: &GoldenArgs) -> Result<()> {
     cuteafd_bench::context::set_family("ling3");
+    let prefetch = identity_prefetch(args)?;
     let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_ling3::FAMILIES)?;
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
     let (resolved, prefix) = serve::checked(&args.serve, &input, &cfg)?;
@@ -361,7 +374,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
     let mut report = Report::default();
     let mut fidelity = Vec::new();
     let request = startup::Request { args: &args.serve, input: &input, cfg: &cfg, resolved, prefix };
-    let finished = startup::with_runtime(request, |runtime| {
+    let finished = startup::with_runtime(request, prefetch.as_ref(), |runtime| {
         let mut mounted = Mounted::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
         if let Some(cases) = &selected.cases {
             if args.identity { identity::shapes(&mut mounted, cases, &mut report)?; }

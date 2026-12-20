@@ -376,6 +376,7 @@ pub(super) struct Runtime<'r, 'a> {
 
 /// Mount one checked launch and keep every backing alive through the callback.
 pub(super) fn with_runtime<T>(request: Request<'_>,
+    prefetch: Option<&crate::shared::l2_prefetch::L2PrefetchArgs>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
     let Request { args, input, cfg, mut resolved, prefix } = request;
     let checkpoint = input.checkpoint();
@@ -473,6 +474,10 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     ensure!(spark_layers.is_empty() == peers.is_empty(),
         "Ling placement resolved {} Spark layers with {} Spark peers", spark_layers.len(), peers.len());
 
+    if prefetch.is_some() {
+        ensure!(!spark_layers.is_empty(), "Ling --l2-prefetch requires a Spark exchange");
+        library.require_l2_prefetch()?;
+    }
     let unit_rows = u32::try_from(resolved.prefill.unit_rows)?;
     let config = TcpTransportConfig::default();
     let working = SparkWorkingSet { rtx_layers: rtx_layers.to_vec(), spark_layers: spark_layers.to_vec(),
@@ -586,7 +591,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         None => (None, None),
     };
     let mut execution = device0.run(|| LingExecution::new(cfg, &resolved, mounts,
-        RoutedExperts { rtx, nextn: nextn_experts, spark }, selector_owners))?;
+        RoutedExperts { rtx, nextn: nextn_experts, spark }, selector_owners, prefetch))?;
     if let Some(owner) = solved.facts.allocations.iter().find(|a|
         a.id == cuteafd_loader_ling3::families::ling3::workspace::IMAGE_UPLOAD_OWNER) {
         execution.mount_scatter(owner)?;
@@ -614,7 +619,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
 pub(super) fn serve(request: Request<'_>, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(&Resolved, usize) -> Result<()>) -> Result<()> {
     let args = request.args;
-    with_runtime(request, |runtime| {
+    with_runtime(request, None, |runtime| {
         scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, args.engine.draft_length,
             eos, runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
                 (runtime.check_usage)()?;
