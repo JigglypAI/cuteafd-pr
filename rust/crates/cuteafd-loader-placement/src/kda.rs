@@ -31,12 +31,12 @@ impl KdaRole {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KdaOperand { WIn, WFg, ConvW, ALog, DtBias, ONorm, WO }
+pub enum KdaOperand { WIn, WAux, WFg, ConvW, ALog, DtBias, ONorm, WO }
 
 impl KdaOperand {
     pub fn name(self) -> &'static str {
         match self {
-            Self::WIn => "w_in", Self::WFg => "w_fg", Self::ConvW => "conv_w", Self::ALog => "a_log",
+            Self::WIn => "w_in", Self::WAux => "w_aux", Self::WFg => "w_fg", Self::ConvW => "conv_w", Self::ALog => "a_log",
             Self::DtBias => "dt_bias", Self::ONorm => "o_norm", Self::WO => "w_o",
         }
     }
@@ -66,18 +66,25 @@ fn tensor_error(role: KdaRole, detail: impl Into<String>) -> KdaError {
 /// Retain the active heads only after checking every padded F32 word is +0.
 /// In particular, -0, a NaN and a finite nonzero tail are all rejected.
 pub fn narrow_a_log(raw: &[u8], heads: usize) -> Result<Vec<f32>, KdaError> {
+    validate_a_log(raw, heads)?;
+    Ok(raw.chunks_exact(4).take(heads).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+}
+
+/// Validate the entire source before staging a rank's live head range.
+pub fn validate_a_log(raw: &[u8], heads: usize) -> Result<(), KdaError> {
     if heads == 0 || raw.len() % 4 != 0 || raw.len() / 4 < heads {
         return Err(tensor_error(KdaRole::ALog, "expected F32 bytes with at least one entry per active head"));
     }
-    let words: Vec<u32> = raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-    if let Some(index) = words[heads..].iter().position(|word| *word != 0) {
-        return Err(tensor_error(KdaRole::ALog, format!("padding entry {} is {:#010x}, not +0.0", heads + index, words[heads + index])));
+    for (index, bytes) in raw.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(bytes.try_into().unwrap());
+        if index >= heads && word != 0 {
+            return Err(tensor_error(KdaRole::ALog, format!("padding entry {index} is {word:#010x}, not +0.0")));
+        }
+        if !f32::from_bits(word).is_finite() {
+            return Err(tensor_error(KdaRole::ALog, "live heads must be finite"));
+        }
     }
-    let live: Vec<f32> = words[..heads].iter().map(|word| f32::from_bits(*word)).collect();
-    if live.iter().any(|value| !value.is_finite()) {
-        return Err(tensor_error(KdaRole::ALog, "live heads must be finite"));
-    }
-    Ok(live)
+    Ok(())
 }
 
 impl KdaGeometry {
@@ -97,6 +104,8 @@ impl KdaGeometry {
         use KdaRole as R;
         let full = self.output_gate == KdaOutputGate::FullRank;
         match operand {
+            Op::WAux if full => vec![R::Fa, R::G, R::Beta],
+            Op::WAux => vec![R::Fa, R::Ga, R::Beta],
             Op::WIn if full => vec![R::Q, R::K, R::V, R::Fa, R::G, R::Beta],
             Op::WIn => vec![R::Q, R::K, R::V, R::Fa, R::Ga, R::Beta],
             Op::WFg if full => vec![R::Fb],
@@ -176,6 +185,7 @@ impl KdaGeometry {
             }
         }
         let shape = match operand {
+            Op::WAux => vec![self.head_dim + if full { local_d } else { self.head_dim } + self.heads / ranks, self.hidden],
             Op::WIn => vec![3 * local_d + self.head_dim + if full { local_d } else { self.head_dim } + self.heads / ranks, self.hidden],
             Op::WFg => vec![if full { 1 } else { 2 }, local_d, self.head_dim],
             Op::ConvW => vec![3 * local_d, self.conv_kernel],
@@ -206,7 +216,7 @@ impl KdaGeometry {
         })?;
         if let Some(heads) = plan.a_log {
             let (_, tensor) = tensors.first().ok_or_else(|| tensor_error(KdaRole::ALog, "A_log was not read"))?;
-            narrow_a_log(&tensor.bytes, heads)?;
+            validate_a_log(&tensor.bytes, heads)?;
         }
         let element = if plan.dtype == DType::F32 { 4 } else { 2 };
         let mut out = Vec::with_capacity(ranks);
@@ -318,7 +328,7 @@ mod tests {
         let d = g.heads * g.head_dim;
         for ranks in [1, 2] {
             for native_conv in [DType::Bf16, DType::F32] {
-                for operand in [Op::WIn, Op::WFg, Op::ConvW, Op::ALog, Op::DtBias, Op::ONorm, Op::WO] {
+                for operand in [Op::WIn, Op::WAux, Op::WFg, Op::ConvW, Op::ALog, Op::DtBias, Op::ONorm, Op::WO] {
                     let mut legacy = vec![Vec::new(); ranks];
                     let packed = g.pack(operand, ranks, |role| {
                         let shape = match role {

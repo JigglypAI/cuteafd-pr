@@ -3,7 +3,9 @@
 use super::{GlmNextAttention, GlmNextConfig, Hint, RuntimeStatus};
 use crate::families::glm5_flash::core::{self, CoreSplit};
 use anyhow::{Context, Result, ensure};
+use cuteafd_core::DType;
 use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
         DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, plan_dense_staging,
@@ -15,6 +17,7 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
+use std::collections::BTreeMap;
 
 pub fn layer_leaf(stem: &str) -> Option<(usize, &str)> {
     let (layer, leaf) = stem
@@ -61,11 +64,102 @@ fn dense_slices(
     })
 }
 
+/// Only whole-row pieces occur in native KDA exact operands.
+pub struct KdaPart {
+    pub source: ExactTensorStaging,
+    pub offset: usize,
+    pub bytes: usize,
+    pub widen: bool,
+    pub heads: Option<usize>,
+}
+
+impl KdaPart {
+    pub fn scratch(&self) -> usize {
+        if self.heads.is_some() {
+            self.source.part.byte_length as usize
+        } else if self.widen {
+            self.bytes + self.bytes / 2
+        } else {
+            self.bytes
+        }
+    }
+}
+
+pub struct KdaView {
+    pub name: String,
+    pub parts: Vec<KdaPart>,
+    pub bytes: usize,
+}
+
+fn prepare_kda(
+    cfg: &GlmNextConfig,
+    rank: usize,
+    ranks: usize,
+    exact: &mut Vec<ExactTensorStaging>,
+) -> Result<Vec<KdaView>> {
+    use KdaOperand as Op;
+    let mut remaining: BTreeMap<_, _> = exact
+        .drain(..)
+        .map(|t| (t.record_name.clone(), t))
+        .collect();
+    let geometry = core::kda_geometry(cfg);
+    let mut views = Vec::new();
+    for (layer, kind) in cfg.attention.iter().enumerate() {
+        if *kind != GlmNextAttention::Kda {
+            continue;
+        }
+        let prefix = format!("model.language_model.layers.{layer}");
+        for op in [
+            Op::WAux,
+            Op::WFg,
+            Op::ConvW,
+            Op::ALog,
+            Op::DtBias,
+            Op::ONorm,
+        ] {
+            let name = format!("{prefix}.{}", op.name());
+            let plan = geometry
+                .plan(op, ranks, |role| {
+                    let key = core::kda_name(&prefix, role);
+                    let source = remaining.get(&key).ok_or_else(|| KdaError::Source(key))?;
+                    Ok((source.dtype.clone(), source.shape.clone()))
+                })
+                .with_context(|| name.clone())?;
+            let width = if plan.dtype == DType::F32 { 4 } else { 2 };
+            let mut parts = Vec::new();
+            let mut bytes = 0;
+            for piece in &plan.ranks[rank] {
+                let source = remaining
+                    .remove(&core::kda_name(&prefix, piece.role))
+                    .context("missing KDA exact source")?;
+                ensure!(
+                    piece.window == (0..piece.cols) && piece.at * width == bytes,
+                    "{name}: noncontiguous KDA piece"
+                );
+                let input = if source.dtype == DType::F32 { 4 } else { 2 };
+                let size = piece.elements() * width;
+                parts.push(KdaPart {
+                    source,
+                    offset: piece.rows.start * piece.cols * input,
+                    bytes: size,
+                    widen: input != width,
+                    heads: plan.a_log,
+                });
+                bytes += size;
+            }
+            views.push(KdaView { name, parts, bytes });
+        }
+    }
+    exact.extend(remaining.into_values());
+    Ok(views)
+}
+
 /// Native dense owners after placement. Only ranks with local tensors need an arena.
 pub struct DenseRank<'a> {
     snapshot: &'a std::path::Path,
     projections: Vec<DenseProjectionStaging>,
     exact: Vec<ExactTensorStaging>,
+    kda: Vec<KdaView>,
     layout: WeightArenaLayout,
     peak: u64,
 }
@@ -90,6 +184,28 @@ impl<'a> DenseRank<'a> {
         ranks: usize,
         mla_owners: Option<&[u8]>,
         embedding_rank: usize,
+    ) -> Result<Option<Self>> {
+        Self::placed(view, rank, ranks, mla_owners, embedding_rank, false)
+    }
+
+    /// Substitute the native recurrent operands for their raw exact sources.
+    pub fn with_kda(
+        view: &'a CheckpointView,
+        rank: usize,
+        ranks: usize,
+        mla_owners: Option<&[u8]>,
+        embedding_rank: usize,
+    ) -> Result<Option<Self>> {
+        Self::placed(view, rank, ranks, mla_owners, embedding_rank, true)
+    }
+
+    fn placed(
+        view: &'a CheckpointView,
+        rank: usize,
+        ranks: usize,
+        mla_owners: Option<&[u8]>,
+        embedding_rank: usize,
+        pack_kda: bool,
     ) -> Result<Option<Self>> {
         ensure!(
             rank < ranks && embedding_rank < ranks,
@@ -142,6 +258,18 @@ impl<'a> DenseRank<'a> {
         if projections.is_empty() && exact.is_empty() {
             return Ok(None);
         }
+        let kda = if pack_kda {
+            prepare_kda(&cfg, rank, ranks, &mut exact)?
+        } else {
+            Vec::new()
+        };
+        let kda_peak = kda
+            .iter()
+            .flat_map(|v| &v.parts)
+            .map(KdaPart::scratch)
+            .max()
+            .unwrap_or(0);
+        let kda_bytes = kda.iter().map(|v| v.bytes as u64).sum::<u64>();
         let exact_views = exact
             .iter()
             .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
@@ -151,20 +279,22 @@ impl<'a> DenseRank<'a> {
             projections
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
-                .chain(exact_views),
+                .chain(exact_views)
+                .chain(kda.iter().map(|v| (v.name.clone(), v.bytes))),
         )?;
         let accounting = resident_accounting(&exact, &projections, &[])?;
         ensure!(
             layout.payload_bytes() as u64
-                == accounting.dense_matrix_bytes.total()? + accounting.exact_bytes,
+                == accounting.dense_matrix_bytes.total()? + accounting.exact_bytes + kda_bytes,
             "GLM Flash FITQ mount payload disagrees with inventory"
         );
         Ok(Some(Self {
             snapshot: view.snapshot(),
             projections,
             exact,
+            kda,
             layout,
-            peak: accounting.peak_transient_staging_bytes,
+            peak: accounting.peak_transient_staging_bytes.max(kda_peak as u64),
         }))
     }
 
@@ -193,6 +323,10 @@ impl<'a> DenseRank<'a> {
             cfg.attention[layer] != GlmNextAttention::Mla || usize::from(owners[layer]) == rank
         });
         Ok(projections)
+    }
+
+    pub fn kda(&self) -> &[KdaView] {
+        &self.kda
     }
 
     pub fn exact(&self) -> &[ExactTensorStaging] {
@@ -382,12 +516,15 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
             }
         }
     }
+    linears[0].shape = [2048, 256];
+    linears[1].shape = [256, 2048];
+    linears[1].sign_in = "out".into();
     generate_custom_checkpoint(
         dir,
         1,
         2,
         Some(Some(128)),
-        &[("input", 256, 0, 0)],
+        &[("input", 256, 0, 0), ("out", 2048, 0, 0)],
         &linears,
         &[
             (
@@ -407,11 +544,91 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
                 0,
             ),
             (
+                "model.language_model.layers.0.self_attn.f_a_proj.weight",
+                "BF16",
+                vec![128, 256],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.g_a_proj.weight",
+                "BF16",
+                vec![128, 256],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.b_proj.weight",
+                "BF16",
+                vec![16, 256],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.f_b_proj.weight",
+                "BF16",
+                vec![2048, 128],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.g_b_proj.weight",
+                "BF16",
+                vec![2048, 128],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_conv1d.weight",
+                "BF16",
+                vec![2048, 1, 4],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.k_conv1d.weight",
+                "BF16",
+                vec![2048, 1, 4],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.v_conv1d.weight",
+                "BF16",
+                vec![2048, 1, 4],
+                0,
+                "native",
+                0,
+            ),
+            (
                 "model.language_model.layers.0.self_attn.dt_bias",
                 "F32",
-                vec![2],
+                vec![2048],
                 0,
-                "bias",
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.A_log",
+                "F32",
+                vec![16],
+                0,
+                "native",
+                0,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.o_norm.weight",
+                "BF16",
+                vec![128],
+                0,
+                "native",
                 0,
             ),
             (
@@ -441,7 +658,7 @@ pub fn generate_dense_checkpoint(dir: &std::path::Path) -> Result<()> {
         "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
         "kv_lora_rank": 256, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
-        "linear_attn_config": {"num_heads": 2, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
+        "linear_attn_config": {"num_heads": 16, "head_dim": 128, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0}
     });
     std::fs::write(path, serde_json::to_vec(&config)?)?;
     Ok(())
@@ -498,7 +715,13 @@ mod tests {
             let a = inv.resident_accounting.as_ref().unwrap();
             a.validate()?;
             assert_eq!(a.other_bytes, 0);
-            assert_eq!(a.exact_bytes, 3 * 512 + 256 * 256 * 2 + 8);
+            assert_eq!(
+                a.exact_bytes,
+                3 * 512
+                    + 256 * 256 * 2
+                    + 2 * (2 * 128 * 256 + 16 * 256 + 2 * 2048 * 128 + 3 * 2048 * 4 + 128)
+                    + 4 * (2048 + 16)
+            );
             let first = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
                 input.checkpoint().view.as_ref().unwrap(),
                 "model.layers.0.mlp",

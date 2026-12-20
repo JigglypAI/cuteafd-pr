@@ -35,7 +35,8 @@ use cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout::joined;
 use crate::shared::peer_split::{Axis, RankDevice};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_placement::{kda::KdaGeometry, kda::KdaOutputGate, kda::KdaRole, kda::KdaOperand, kda::KdaError};
+use cuteafd_loader_glm5_flash::families::glm5_flash::core::{kda_geometry, kda_name};
+use cuteafd_loader_placement::{kda::KdaRole, kda::KdaOperand, kda::KdaError};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
@@ -1022,8 +1023,8 @@ impl<'a> GlmfLoader<'a> {
         let a = |name: &str| format!("{p}.self_attn.{name}");
         match attention {
             GlmNextAttention::Kda => {
-                let w_in: Vec<_> = Self::kda_geometry(cfg).roles(KdaOperand::WIn).into_iter()
-                    .map(|role| Self::kda_name(&p, role)).collect();
+                let w_in: Vec<_> = kda_geometry(cfg).roles(KdaOperand::WIn).into_iter()
+                    .map(|role| kda_name(&p, role)).collect();
                 let kda_layout = match self.kda_fp8 {
                     super::fp8::KdaFp8::Off => None,
                     super::fp8::KdaFp8::Channel => Some(super::fp8::Layout::Channel),
@@ -1123,23 +1124,6 @@ impl<'a> GlmfLoader<'a> {
         Ok(out)
     }
 
-    fn kda_geometry(cfg: &GlmNextConfig) -> KdaGeometry {
-        KdaGeometry { hidden: cfg.hidden, heads: cfg.kda_heads, head_dim: cfg.kda_head_dim,
-            conv_kernel: 4, output_gate: KdaOutputGate::LowRank, o_norm_dtype: DType::Bf16 }
-    }
-
-    fn kda_name(prefix: &str, role: KdaRole) -> String {
-        use KdaRole as R;
-        let name = match role {
-            R::Q => "q_proj.weight", R::K => "k_proj.weight", R::V => "v_proj.weight",
-            R::Fa => "f_a_proj.weight", R::Fb => "f_b_proj.weight", R::Ga => "g_a_proj.weight",
-            R::Gb => "g_b_proj.weight", R::G => "g_proj.weight", R::Beta => "b_proj.weight",
-            R::ConvQ => "q_conv1d.weight", R::ConvK => "k_conv1d.weight", R::ConvV => "v_conv1d.weight",
-            R::ALog => "A_log", R::DtBias => "dt_bias", R::ONorm => "o_norm.weight", R::O => "o_proj.weight",
-        };
-        format!("{prefix}.self_attn.{name}")
-    }
-
     fn kda_upload(&self, cfg: &GlmNextConfig, prefix: &str, operand: KdaOperand) -> Result<DeviceAllocation<'a>> {
         Ok(self.kda_operand(cfg, prefix, operand, 1)?.remove(0))
     }
@@ -1147,8 +1131,8 @@ impl<'a> GlmfLoader<'a> {
     /// The shared KDA plan of `operand` over `ranks`, from checkpoint headers.
     fn kda_plan(&self, cfg: &GlmNextConfig, prefix: &str, operand: KdaOperand, ranks: usize)
         -> Result<cuteafd_loader_placement::kda::KdaPlan> {
-        Ok(Self::kda_geometry(cfg).plan(operand, ranks, |role| {
-            let tensor = self.tensor(&Self::kda_name(prefix, role)).map_err(|error| KdaError::Source(error.to_string()))?;
+        Ok(kda_geometry(cfg).plan(operand, ranks, |role| {
+            let tensor = self.tensor(&kda_name(prefix, role)).map_err(|error| KdaError::Source(error.to_string()))?;
             Ok((tensor.meta.dtype.clone(), tensor.meta.shape.clone()))
         })?)
     }
@@ -1157,7 +1141,7 @@ impl<'a> GlmfLoader<'a> {
     fn kda_rects(&self, prefix: &str, pieces: &[cuteafd_loader_placement::kda::KdaPiece]) -> Result<Vec<Rect>> {
         pieces.iter().map(|piece| {
             let element = if piece.source == DType::F32 { 4 } else { 2 };
-            let name = Self::kda_name(prefix, piece.role);
+            let name = kda_name(prefix, piece.role);
             // The plan views 1-D roles as [n, 1] and conv weights as [d, kernel];
             // the checkpoint rows those views map onto are the same bytes.
             let shape = &self.tensor(&name)?.meta.shape;
@@ -1182,7 +1166,7 @@ impl<'a> GlmfLoader<'a> {
             if let Some(heads) = plan.a_log {
                 // The raw vector staged whole (padding included), checked, then this
                 // rank's active heads uploaded from the staging.
-                let name = Self::kda_name(prefix, KdaRole::ALog);
+                let name = kda_name(prefix, KdaRole::ALog);
                 let raw = self.tensor(&name)?.meta.byte_length as usize;
                 let out = self.on_rank(rank, || self.allocation(rank, &format!("{prefix}.{}", operand.name()), bytes))?;
                 let piece = &pieces[0];

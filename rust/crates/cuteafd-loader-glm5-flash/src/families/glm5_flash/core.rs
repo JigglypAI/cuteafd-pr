@@ -7,6 +7,26 @@ pub use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, format
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
+use cuteafd_core::DType;
+use cuteafd_loader_placement::kda::{KdaGeometry, KdaOutputGate, KdaRole};
+
+pub fn kda_geometry(cfg: &GlmNextConfig) -> KdaGeometry {
+    KdaGeometry { hidden: cfg.hidden, heads: cfg.kda_heads, head_dim: cfg.kda_head_dim,
+        conv_kernel: 4, output_gate: KdaOutputGate::LowRank, o_norm_dtype: DType::Bf16 }
+}
+
+pub fn kda_name(prefix: &str, role: KdaRole) -> String {
+    use KdaRole as R;
+    let name = match role {
+        R::Q => "q_proj.weight", R::K => "k_proj.weight", R::V => "v_proj.weight",
+        R::Fa => "f_a_proj.weight", R::Fb => "f_b_proj.weight", R::Ga => "g_a_proj.weight",
+        R::Gb => "g_b_proj.weight", R::G => "g_proj.weight", R::Beta => "b_proj.weight",
+        R::ConvQ => "q_conv1d.weight", R::ConvK => "k_conv1d.weight", R::ConvV => "v_conv1d.weight",
+        R::ALog => "A_log", R::DtBias => "dt_bias", R::ONorm => "o_norm.weight", R::O => "o_proj.weight",
+    };
+    format!("{prefix}.self_attn.{name}")
+}
+
 const PREFIX: &str = "model.language_model.layers.";
 
 pub const NATIVE_CORE_WIDTHS: &[usize] = &[4, 6, 8];
