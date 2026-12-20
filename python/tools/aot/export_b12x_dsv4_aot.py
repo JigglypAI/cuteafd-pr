@@ -3608,6 +3608,10 @@ def require_p3c_k3_kv():
 def build_worklist(args, props):
     """Build the deterministic manifest header and program worklist for args/props."""
     geometries = list(dict.fromkeys(name.strip() for name in args.geometry.split(",") if name.strip()))
+    if getattr(args, "ergo_bms_only", False):
+        if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
+                or args.only is not None or args.live_rows or args.context_split != "off"):
+            raise ValueError("--ergo-bms-only requires unfiltered SM120 ergo_attention without live rows")
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
     from export_b12x_p3d_k3 import FAMILIES as p3d_families, require_p3d_k3
@@ -3655,10 +3659,8 @@ def build_worklist(args, props):
         "programs": [],
     }
     if getattr(args, "ergo_bms_only", False):
-        if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
-                or args.only is not None or args.live_rows or args.context_split != "off"):
-            raise ValueError("--ergo-bms-only requires unfiltered SM120 ergo_attention without live rows")
         from export_b12x_ergo_aot import private_bms_work
+        manifest["diagnostic_schema"] = manifest.pop("schema")
         manifest["non_shipping_diagnostic"] = True
         return manifest, private_bms_work()
     work = []
@@ -4664,6 +4666,12 @@ def parse_args(argv=None):
 def main() -> None:
     setup_started = time.monotonic()
     args = parse_args()
+    if args.ergo_bms_only:
+        if (globals().get("_placement_mode") or globals().get("_catalog_only")
+                or globals().get("_selected_object_labels") is not None or globals().get("_program_records") is not None):
+            raise SystemExit("--ergo-bms-only is a standalone diagnostic export")
+        if args.output_dir.exists() and any(args.output_dir.iterdir()):
+            raise SystemExit("--ergo-bms-only requires an empty diagnostic output directory")
 
     geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
     exlr8_families = tuple(args.exlr8_family.split(",")) if args.exlr8_family else ()
@@ -4698,8 +4706,8 @@ def main() -> None:
     selected = set(args.only.split(",")) if args.only else None
     manifest, work = build_worklist(args, props)
     # Native builds and standalone comparisons need the ordered C dispatch
-    # table. Only placement workers consume the JSON manifest alone.
-    emit_table = not globals().get("_placement_mode", False)
+    # table. Placement and standalone Ergo qualification consume only the JSON.
+    emit_table = not args.ergo_bms_only and not globals().get("_placement_mode", False)
     entries, includes = [], []
     print(f"program worklist setup: {time.monotonic() - setup_started:.6f} seconds", flush=True)
     if globals().get("_catalog_only"):
@@ -4933,7 +4941,9 @@ def main() -> None:
         program_cache.report()
     if not manifest["programs"]:
         raise SystemExit("no programs selected")
-    if allow_nondet:
+    if args.ergo_bms_only:
+        (output / "dsv4_programs.ergo-bms-diagnostic.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    elif allow_nondet:
         diagnostic_manifest = {
             **manifest,
             "diagnostic_schema": manifest.get("schema", 1),

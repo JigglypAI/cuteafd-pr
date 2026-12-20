@@ -1,6 +1,6 @@
 """Ergo uses unweighted TP replies, two projection planes and exact rank widths."""
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import hashlib
 import json
 import os
@@ -99,6 +99,21 @@ def test_attention_and_exl3_worklists(monkeypatch):
         for symbol in symbols:
             setattr(mod, symbol, lambda _symbol=symbol, **kw: (_symbol, kw))
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    # Exercise the union entry point on CPU without any of the private compiler modules.
+    import export_b12x_dsv4_aot as union
+    monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
+    package = ModuleType("b12x.integration.cuteafd")
+    for symbol in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH",
+                   "MIMO_V26_PRO", "PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
+        setattr(package, symbol, None)
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    args = union.parse_args(["--output-dir", ".", "--geometry", "ergo_attention"])
+    manifest, work = union.build_worklist(args, SimpleNamespace(major=12, minor=0))
+    assert manifest["schema"] == 1 and "non_shipping_diagnostic" not in manifest
+    names = {union.program_stem(family, suffix, op) for family, suffix, op, *_ in work}
+    assert "ergo_attention_gqa_h64_full_bf16" in names
+    assert names.isdisjoint({f"ergo_{op}_{tag}" for tag in ("i4m", "i8_i4m") for op in (
+        "attention_qkv_post_h64_full", "attention_gqa_h64_full", "bms_seal_kv", "bms_seal_from_kv")})
     for sm in (120, 121):
         for cap in (2048, 4096):
             attn = {label: fn() for label, _, _, fn in programs("ergo_attention", sm, cap)}
@@ -203,16 +218,53 @@ def _attention_abi(p):
     return ptrs, [(s, "int32") for s in scalars]
 
 
+@pytest.mark.parametrize("extra,minor", [
+    (["--geometry", "ergo_attention,ergo_tp"], 0), ([], 1), (["--only", "gqa_h64_full_i4m"], 0),
+    (["--live-rows", "all"], 0), (["--context-split", "on"], 0), (["--context-split-only"], 0),
+])
+def test_private_bms_requires_exact_sm120_worklist(monkeypatch, tmp_path, extra, minor):
+    monkeypatch.syspath_prepend(str(AOT))
+    import export_b12x_dsv4_aot as union
+
+    args = union.parse_args(["--output-dir", str(tmp_path), "--geometry", "ergo_attention", "--ergo-bms-only", *extra])
+    with pytest.raises(ValueError, match="--ergo-bms-only"):
+        union.build_worklist(args, SimpleNamespace(major=12, minor=minor))
+
+
+def test_private_bms_refuses_shipping_outputs(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(AOT))
+    import export_b12x_dsv4_aot as union
+
+    monkeypatch.setattr(sys, "argv", [union.__file__, "--output-dir", str(tmp_path),
+                                      "--geometry", "ergo_attention", "--ergo-bms-only"])
+    for hook in ("_placement_mode", "_catalog_only", "_selected_object_labels", "_program_records"):
+        with monkeypatch.context() as patch:
+            patch.setattr(union, hook, True, raising=False)
+            with pytest.raises(SystemExit, match="standalone diagnostic"):
+                union.main()
+    assert not list(tmp_path.iterdir())
+    table = tmp_path / "dsv4_programs.h"
+    table.touch()
+    with pytest.raises(SystemExit, match="empty diagnostic"):
+        union.main()
+    assert list(tmp_path.iterdir()) == [table]
+
+
 def test_private_bms_exported_abi():
     path = os.environ.get("ERGO_BMS_MANIFEST")
     if not path:
         pytest.skip("set ERGO_BMS_MANIFEST to the SM120 --ergo-bms-only CPU export")
-    manifest = json.loads(Path(path).read_text())
+    path = Path(path)
+    assert path.name == "dsv4_programs.ergo-bms-diagnostic.json"
+    for shipping in ("dsv4_programs.json", "dsv4_programs.h", "PROGRAMS.json", "program-catalog.json"):
+        assert not path.with_name(shipping).exists()
+    manifest = json.loads(path.read_text())
+    assert manifest["diagnostic_schema"] == 1 and "schema" not in manifest
     assert manifest["non_shipping_diagnostic"] and manifest["capability"] == [12, 0]
     entries = {p["name"]: p for p in manifest["programs"]}
     assert len(entries) == len(manifest["programs"]) == 8
     for name, entry in entries.items():
-        obj = Path(path).with_name(name + ".o")
+        obj = path.with_name(name + ".o")
         assert hashlib.sha256(obj.read_bytes()).hexdigest() == entry["object_sha256"]
     for fmt in ("i4m", "i8:i4m"):
         tag = fmt.replace(":", "_")
