@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ergo::bms_post::Phase};
 use cuteafd_loader_ergo::{families::ergo::cache::PAGE_ROWS, families::ergo::cache::SWA_RING_STEP, families::ergo::lane::ALIGN, families::ergo::lane::LanePlanes, families::ergo::lane::STEP_HEADER_BYTES, families::ergo::lane::STEP_HEADER_PLANE, families::ergo::lane::StepTables};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::c_void,
 };
 
@@ -395,17 +395,33 @@ impl<'a> StepStorage<'a> {
         let mut commit = None;
         let mut prepared = None;
         if let Some(staging) = self.layout.staging {
-            let limit = cuteafd_core::KV_BMS_SEAL_ROWS;
-            ensure!(m.positions.iter().all(|&p| (0..limit as i64).contains(&p)),
-                "Ergo BMS needs prior-page reads");
-            ensure!(m.table_stride == self.layout.stride && m.page_table.len() == m.rows() * m.table_stride,
+            ensure!(m.table_stride == self.layout.stride && (1..=m.pool_pages).contains(&m.table_stride)
+                && m.rows().checked_mul(m.table_stride) == Some(m.page_table.len()),
                 "Ergo BMS requires one page table per query");
+            // Metadata::build replicates one table per member. Its committed
+            // prefix (or earlier units on this stream) is sealed. Only those
+            // pages may be shared, and only at the same logical position.
+            // Reserve the current page even when this step won't seal it.
+            let mut history = HashMap::new();
             let mut owners = HashSet::new();
             for (row, &first) in m.seq_first.iter().enumerate() {
-                if first as usize == row {
-                    ensure!(owners.insert(m.page_table[row * m.table_stride]),
-                        "Ergo BMS sequences share a writable page");
+                let first = usize::try_from(first)?;
+                let page = cuteafd_core::seal_page(usize::try_from(m.positions[row])?);
+                ensure!(page < m.table_stride, "Ergo BMS query past table");
+                if first != row {
+                    ensure!(first < row && page == cuteafd_core::seal_page(m.positions[first] as usize),
+                        "Ergo BMS member writes across pages");
+                    continue;
                 }
+                let table = &m.page_table[row * m.table_stride..][..=page];
+                for (logical, &id) in table[..page].iter().enumerate() {
+                    ensure!((id as usize) < m.pool_pages && !owners.contains(&id)
+                        && *history.entry(id).or_insert(logical) == logical,
+                        "Ergo BMS invalid or aliased sealed page");
+                }
+                let id = table[page];
+                ensure!((id as usize) < m.pool_pages && !history.contains_key(&id) && owners.insert(id),
+                    "Ergo BMS invalid or shared writable page");
             }
             if !m.seals.is_empty() {
                 let list = self.plane(bank, "prefill_seals")?;

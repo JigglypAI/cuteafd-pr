@@ -221,6 +221,8 @@ impl<'a> BmsAttention<'a> {
     /// # Safety
     /// Keep the rank, cache, wave and uploaded bank alive on this stream
     /// until all launches finish. The step must belong to this writer.
+    /// Its prefix must come from a committed placement or an earlier
+    /// prefill unit whose seal for this layer precedes us on this stream.
     unsafe fn launch(
         &self,
         writer: &bms_post::Batch,
@@ -2217,8 +2219,9 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             if let Some(bms) = &self.bms {
                 let rank = &self.ranks[0];
                 let step = work.bms_step.context("Ergo decode BMS metadata absent")?;
-                // Only eager, non-speculative steps reach this site. A failed
-                // layer/head skips every seal. Any error here is terminal via
+                // Decode and teacher-forced Score both commit every row
+                // (Adapter::verify). A failed layer/head skips every seal.
+                // Any error here is terminal via
                 // Adapter::submit, before the scheduler advances any length.
                 // SAFETY: all producers and the head were issued on this
                 // rank stream. Mounted owns the planes through teardown.
@@ -2523,19 +2526,26 @@ mod tests {
             let build = |seqs: &[Sequence<'_>], prefill| {
                 Metadata::build(&tables, seqs, cache.layout_ring_rows(), 2, 4, 256, prefill)
             };
-            for invalid in [
-                build(&[Sequence { rows: 65, pages: &[3, 2], ..a }], true)?,
-                build(&[a, Sequence { pages: a.pages, ..b }], true)?,
-                build(&[Sequence { start: 64, pages: &[0, 3], ..a }], true)?,
-            ] {
-                assert!(storage.upload(0, &invalid, stream.raw).is_err());
-            }
             let decode = tables.decode_bank();
-            for invalid in [
-                build(&[Sequence { start: 64, pages: &[0, 3], ..a }], false)?,
-                build(&[a, Sequence { start: 63, pages: a.pages, ..b }], false)?,
-            ] {
-                assert!(storage.upload(decode, &invalid, stream.raw).is_err());
+            let next_a = Sequence { start: 64, pages: &[3, 0], ..a };
+            let next_b = Sequence { start: 64, pages: &[3, 1], ..b };
+            let repeated = Sequence { start: 128, pages: &[3, 3, 0], ..a };
+            let crossing = build(&[Sequence { rows: 65, pages: &[3, 2], ..a }], true)?;
+            assert!(storage.upload(0, &crossing, stream.raw).is_err());
+            for (bank, prefill) in [(0, true), (decode, false)] {
+                for bad in [
+                    vec![next_a, Sequence { pages: next_a.pages, ..next_b }],
+                    vec![a, next_b],
+                    vec![next_b, a],
+                    vec![Sequence { pages: &[3, 3], ..next_a }],
+                    vec![repeated],
+                    vec![next_a, Sequence { start: 128, pages: &[2, 3, 1], ..b }],
+                ] {
+                    assert!(storage.upload(bank, &build(&bad, prefill)?, stream.raw).is_err());
+                }
+                for pages in [&[3][..], &[4, 0], &[3, 4]] {
+                    assert!(build(&[Sequence { pages, ..next_a }], prefill).is_err());
+                }
             }
             // A resumed member finishes from staging. The second member
             // seals its interior page from launch rows starting at row one.
@@ -2547,6 +2557,7 @@ mod tests {
             for (members, pairs) in [
                 ([final_page, b], vec![1i32, 3]),
                 ([Sequence { start: 62, ..a }, Sequence { start: 63, ..b }], vec![1, 0, 3, 1]),
+                ([Sequence { start: 126, ..next_a }, Sequence { start: 127, ..next_b }], vec![1, 0, 0, 1]),
             ] {
                 let metadata = build(&members, false)?;
                 let step = storage.upload(decode, &metadata, stream.raw)?.unwrap();
@@ -2585,8 +2596,15 @@ mod tests {
                 stream.drain()?;
             }
             for (prefill, members, order) in [
+                // A continues from its page-one commit above. Slot zero
+                // has been recycled, leaving one free page for each tail.
+                (false, [Sequence { start: 128, pages: &[3, 0, 2], ..a }, b], vec![0, 2]),
                 (true, [a, b], vec![0, 2]),
                 (false, [a, b], vec![0, 2]),
+                (true, [next_a, next_b], vec![0, 2]),
+                (false, [next_a, next_b], vec![0, 2]),
+                (true, [Sequence { start: 127, rows: 1, ..next_a },
+                    Sequence { rows: 64, call_end: Some(129), ..next_b }], vec![0, 5, 2, 4]),
                 (true, [final_page, interior], vec![0, 5, 2, 4]),
                 (true, [Sequence { call_end: Some(96), ..final_page }, interior], vec![0, 4, 5, 2]),
             ] {
@@ -2598,12 +2616,17 @@ mod tests {
                 if step.seals.is_none() {
                     let mut data = [0u8; 48];
                     stream.copy_d2h(&mut data, view(step.page_table, 0, 48)?)?;
-                    assert_eq!(data, [3i32,-1,-1,-1,3,-1,-1,-1,1,-1,-1,-1]
-                        .into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>().as_slice());
+                    let table = match members[0].start {
+                        128 => [3i32, 0, 2, -1, 3, 0, 2, -1, 1, -1, -1, -1],
+                        64 => [3, 0, -1, -1, 3, 0, -1, -1, 3, 1, -1, -1],
+                        _ => [3, -1, -1, -1, 3, -1, -1, -1, 1, -1, -1, -1],
+                    };
+                    assert_eq!(data, table.into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>().as_slice());
                 } else {
                     let mut data = [0u8; 16];
                     stream.copy_d2h(&mut data, view(storage.plane(bank, "prefill_seals")?, 0, 16)?)?;
-                    let pairs = if order[1] == 5 { [1i32, 1, 1, 3] } else { [1, 3, 1, 1] };
+                    let page = *members[0].pages.last().unwrap() as i32;
+                    let pairs = if order[1] == 5 { [1, 1, 1, page] } else { [1, page, 1, 1] };
                     assert_eq!(data, pairs.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>().as_slice());
                 }
                 let post = cuteafd_ffi::ergo::QkvPostBatch {

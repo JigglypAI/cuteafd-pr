@@ -1485,6 +1485,8 @@ mod tests {
                 },
                 |placement, chunk| adapter.score_device(&mut [(placement, chunk)], &pool)?.context("logits"))?;
             assert_eq!(scored, 300);
+            // Score is a committing append, including completed BMS pages.
+            assert_eq!(placement.len, 399);
             Ok(std::mem::take(&mut adapter.execution.borrow_mut().verified))
         };
         let decode = section("decode")?;
