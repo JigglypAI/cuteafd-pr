@@ -22,10 +22,16 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
 /// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
 pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize,
     mode: MediaMode) -> Result<recipe::Inventory> {
+    media_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks, mode)
+}
+
+/// Share the bundled tower policy between offline sizing and private startup qualification.
+pub fn media_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: usize, sparks: usize,
+    mode: MediaMode) -> Result<recipe::Inventory> {
     use crate::families::ling3::vision::{is_vision_tensor, LingVisionPlan, MAX_MERGED_ROWS};
-    let mut inventory = header_inventory(model.cfg(), input, model.has_mtp(), gpus, sparks)?;
+    let mut inventory = header_inventory(cfg, input, mtp, gpus, sparks)?;
     let checkpoint = input.checkpoint();
-    if mode == MediaMode::Off || (mode == MediaMode::Auto && model.cfg().vision.is_none()
+    if mode == MediaMode::Off || (mode == MediaMode::Auto && cfg.vision.is_none()
         && !checkpoint.tensors.iter().any(|t| is_vision_tensor(&t.meta.name))) {
         return Ok(inventory);
     }
@@ -51,7 +57,7 @@ pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: u
     Ok(inventory)
 }
 
-/// Text inventory shared with serve-ling3. The unqualified encoder is added only for offline sizing.
+/// Text inventory shared with serve-ling3.
 pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: usize, sparks: usize)
     -> Result<recipe::Inventory> {
     let checkpoint = input.checkpoint();

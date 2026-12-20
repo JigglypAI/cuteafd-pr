@@ -157,7 +157,7 @@ fn onboard_pin(setting: OnboardSetting, routed_layers: usize) -> p::Pin<u64> {
     }
 }
 
-/// The placement request: resolved onboarding pin, Spark wire ingress, drafter as launched, vision off.
+/// Base placement request. Only startup_inventory may add the bundled still tower.
 fn settings(
     args: &ServeArgs,
     cfg: &Ling3Config,
@@ -231,17 +231,15 @@ fn geometry(cfg: &Ling3Config, catalog: &OfficialV41Catalog) -> Result<ExpertGeo
 /// The one placement solve of a launch, and the executable placement it resolved.
 fn place(
     cfg: &Ling3Config,
-    input: &PlanInput,
+    facts: &recipe::Inventory,
     settings: &recipe::Settings,
-    ranks: usize,
-    sparks: usize,
     budgets: Vec<p::Budget>,
 ) -> Result<(p::ResolvedPlan, placement::Placement, Vec<graph_reserve::Resolved>)> {
-    let facts = plan::header_inventory(cfg, input, settings.mtp, ranks, sparks)?;
+    ensure!(settings.vision == facts.vision.is_some(), "Ling vision inventory differs from launch");
     let refused = |refusal: p::Refusal| anyhow::anyhow!("Ling placement refused: {refusal}");
-    let solved = recipe::solve(cfg, &facts, settings, budgets).map_err(refused)?;
-    let placed = recipe::execution(cfg, &facts, settings, &solved).map_err(refused)?;
-    let reserves = (0..ranks).map(|rank| recipe::graph_policy(cfg, &facts, settings, rank, placed.onboard_layers))
+    let solved = recipe::solve(cfg, facts, settings, budgets).map_err(refused)?;
+    let placed = recipe::execution(cfg, facts, settings, &solved).map_err(refused)?;
+    let reserves = (0..facts.gpus).map(|rank| recipe::graph_policy(cfg, facts, settings, rank, placed.onboard_layers))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((solved, placed, reserves))
 }
@@ -278,9 +276,8 @@ fn preload_rtx_layers<'a>(
     onboard: OnboardSetting,
     routed: &'a [usize],
     cfg: &Ling3Config,
-    input: &PlanInput,
+    facts: &recipe::Inventory,
     settings: &recipe::Settings,
-    ranks: usize,
     spark_bytes: &[u64],
     host: (u64, u64),
     headroom: u64,
@@ -296,8 +293,7 @@ fn preload_rtx_layers<'a>(
         }
         OnboardSetting::All => Ok(routed),
         OnboardSetting::Auto => {
-            let inv = plan::header_inventory(cfg, input, settings.mtp, ranks, spark_bytes.len())?;
-            if recipe::sparks_fit_all_routed(cfg, &inv, settings, spark_bytes, host, headroom) {
+            if recipe::sparks_fit_all_routed(cfg, facts, settings, spark_bytes, host, headroom) {
                 Ok(&[])
             } else {
                 Ok(routed)
@@ -378,6 +374,64 @@ pub(super) struct Runtime<'r, 'a> {
 pub(super) fn with_runtime<T>(request: Request<'_>,
     prefetch: Option<&crate::shared::l2_prefetch::L2PrefetchArgs>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
+    start(request, prefetch, Startup::Runtime(Box::new(run)))
+}
+
+/// Private pre-weight qualification only. No remote admission, readiness or serving.
+/// The coordinator native query cannot attest the Spark library or post-load usage.
+pub struct StillQualification {
+    pub plan: p::ResolvedPlan,
+    pub location: p::Location,
+    pub processor: super::media::StillProcessor,
+    pub tower: crate::shared::vision::TowerSpec,
+}
+
+enum Startup<'s, T> {
+    Runtime(Box<dyn for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T> + 's>),
+    Still { revision: &'s str, finish: fn(StillQualification) -> T },
+}
+
+/// Run in an isolated qualification process with the same devices and peers as serve.
+pub fn qualify_still(args: &ServeArgs, revision: &str) -> Result<StillQualification> {
+    let input = PlanInput::open_with_families(&args.snapshot, cuteafd_loader_ling3::FAMILIES)?;
+    let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+    let (resolved, prefix) = super::serve::checked(args, &input, &cfg)?;
+    super::scatter::check_mount(false, resolved.mtp)?;
+    start(Request { args, input: &input, cfg: &cfg, resolved, prefix }, None,
+        Startup::Still { revision, finish: std::convert::identity })
+}
+
+fn startup_inventory<T>(cfg: &Ling3Config, input: &PlanInput, ranks: usize, sparks: usize,
+    settings: &mut recipe::Settings, startup: &Startup<'_, T>) -> Result<recipe::Inventory> {
+    use cuteafd_loader_plan::plan::MediaMode;
+    let mode = match startup {
+        Startup::Runtime(_) => MediaMode::Off,
+        Startup::Still { .. } => {
+            ensure!(!settings.mtp, "Ling still qualification requires NextN off");
+            MediaMode::Auto
+        }
+    };
+    let facts = plan::media_inventory(cfg, input, settings.mtp, ranks, sparks, mode)?;
+    settings.vision = facts.vision.is_some();
+    ensure!(mode == MediaMode::Off || settings.vision, "Ling qualification requires a bundled still tower");
+    Ok(facts)
+}
+
+fn still_owners(facts: &recipe::Inventory, args: &ServeArgs, revision: &str)
+    -> Result<(p::Location, super::media::StillProcessor, crate::shared::vision::TowerSpec)> {
+    let (location, plan) = facts.vision.as_ref().context("missing Ling still plan")?;
+    let sm = match location.device {
+        p::Device::Spark(_) => 121,
+        p::Device::Coordinator(_) => 120,
+        _ => anyhow::bail!("invalid Ling tower location"),
+    };
+    plan.native_spec(&args.native_lib)?;
+    let (processor, tower) = super::media::StillProcessor::load(&args.snapshot, revision, sm, plan.max_output_rows)?;
+    Ok((*location, processor, tower))
+}
+
+fn start<T>(request: Request<'_>, prefetch: Option<&crate::shared::l2_prefetch::L2PrefetchArgs>,
+    startup: Startup<'_, T>) -> Result<T> {
     let Request { args, input, cfg, mut resolved, prefix } = request;
     let checkpoint = input.checkpoint();
     let view = checkpoint.view.as_ref().context("Ling serve needs a selected checkpoint view")?;
@@ -410,7 +464,10 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
             "the installed package lacks {} Ling programs on rank {rank}: {}", missing.len(), missing.join(", "));
     }
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-    let settings = settings(args, cfg, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?, format);
+    let prefix_owners = PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?;
+    let mut settings = settings(args, cfg, &resolved, prefix_owners, format);
+    // Automatic onboarding must see the same Spark tower charge as the final solve.
+    let facts = startup_inventory(cfg, input, ranks, peers.len(), &mut settings, &startup)?;
     let spark_bytes = if peers.is_empty() {
         Vec::new()
     } else {
@@ -420,8 +477,8 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         bytes
     };
     let routed = cfg.routed_layers();
-    let preload_layers = preload_rtx_layers(args.rtx_expert_layers, &routed, cfg, input, &settings,
-        ranks, &spark_bytes, host, prefix.host_cache_headroom_bytes)?;
+    let preload_layers = preload_rtx_layers(args.rtx_expert_layers, &routed, cfg, &facts, &settings,
+        &spark_bytes, host, prefix.host_cache_headroom_bytes)?;
     let preload_banks = (!preload_layers.is_empty()).then(|| {
         ling_rank_banks_meta(&cfg.routed_meta(), LingRoutedRole::Rtx, format, ranks, preload_layers)
     }).transpose()?;
@@ -457,22 +514,29 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         Ok(())
     })?;
 
-    let (solved, placed, reserves) = place(cfg, input, &settings, ranks, peers.len(),
+    let (solved, placed, reserves) = place(cfg, &facts, &settings,
         budgets(&inventory.gpus, &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
     let quota = settings.host_prefix.map_or(0, |(quota, _)| quota);
     let shape = scheduler::Shape::new(&resolved, quota)?;
     let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
     let layouts = rank_layouts(cfg, shape, &settings, ranks, pages)?;
-    cuteafd_bench::context::ResolvedSettings::placement(&placed)
-        .value("max-context-tokens", resolved.context)
-        .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
-    emit_unqualified_warnings(ranks, peers.len(), placed.onboard_layers, format);
-
     let rtx_layers = &routed[..placed.onboard_layers];
     let spark_layers = &routed[placed.onboard_layers..];
     ensure!(spark_layers.is_empty() == peers.is_empty(),
         "Ling placement resolved {} Spark layers with {} Spark peers", spark_layers.len(), peers.len());
+
+    let run = match startup {
+        Startup::Runtime(run) => run,
+        Startup::Still { revision, finish } => {
+            let (location, processor, tower) = still_owners(&facts, args, revision)?;
+            return Ok(finish(StillQualification { plan: solved, location, processor, tower }));
+        }
+    };
+    cuteafd_bench::context::ResolvedSettings::placement(&placed)
+        .value("max-context-tokens", resolved.context)
+        .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
+    emit_unqualified_warnings(ranks, peers.len(), placed.onboard_layers, format);
 
     if prefetch.is_some() {
         ensure!(!spark_layers.is_empty(), "Ling --l2-prefetch requires a Spark exchange");
@@ -651,6 +715,41 @@ mod tests {
     fn rtx6000(device: i32) -> cuteafd_core::RuntimeSample {
         cuteafd_core::RuntimeSample { device, total_bytes: 95 * GIB, free_bytes: 94 * GIB, context_bytes: GIB / 2,
             module_bytes: GIB / 2, sms: 188, arch: "sm_120".into(), driver: "test".into() }
+    }
+
+    #[test]
+    #[ignore = "requires CUTEAFD_LING_VISION_SNAPSHOT and CUTEAFD_VISION_LIBRARY, no GPU"]
+    fn installed_still_startup_charges_the_bundled_tower_only_for_qualification() -> Result<()> {
+        let (mut args, _) = launch(&["--split-device", "1", "--max-sequences", "16"], 6)?;
+        args.snapshot = std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?.into();
+        args.native_lib = std::env::var("CUTEAFD_VISION_LIBRARY")?.into();
+        let input = PlanInput::open_with_families(&args.snapshot, cuteafd_loader_ling3::FAMILIES)?;
+        let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+        let resolved = super::super::options::resolve_for(&args.engine, &cfg, 6, true)?;
+        let mut request = settings(&args, &cfg, &resolved, PrefixOwners { marks: 0, host: None }, LingRoutedFormat::Fp8);
+        let text = Startup::Runtime(Box::new(|_| Ok(())));
+        assert!(startup_inventory(&cfg, &input, 2, 6, &mut request, &text)?.vision.is_none());
+        assert!(!request.vision);
+        let revision = args.snapshot.file_name().and_then(|s| s.to_str()).context("snapshot revision")?;
+        let still = Startup::Still { revision, finish: std::convert::identity };
+        let facts = startup_inventory(&cfg, &input, 2, 6, &mut request, &still)?;
+        assert!(request.vision);
+        let (location, processor, tower) = still_owners(&facts, &args, revision)?;
+        assert_eq!(location.device, p::Device::Spark(0));
+        assert_eq!(processor.preparer().config().max_image_tokens, tower.native.max_tokens as usize);
+        let (solved, _, _) = place(&cfg, &facts, &request, budgets(&[rtx6000(0), rtx6000(1)],
+            &[115 * GIB; 6], (256 * GIB, 200 * GIB), 0))?;
+        let owner = |id: &str| solved.facts.allocations.iter().filter(|a| a.id == id)
+            .map(|a| (a.location, a.bytes)).collect::<Vec<_>>();
+        let (_, plan) = facts.vision.as_ref().unwrap();
+        for arena in [&plan.weights, &plan.scratch] {
+            assert_eq!(owner(arena.id()), [(location, arena.bytes() as u64)]);
+        }
+        let uploads = workspace::image_uploads(cfg.hidden, request.prefill.rows, request.prefill.waves)?;
+        assert_eq!(owner(workspace::IMAGE_UPLOAD_OWNER), [(p::Location::PINNED, uploads.capacity_bytes()? as u64)]);
+        request.mtp = true;
+        assert!(startup_inventory(&cfg, &input, 2, 6, &mut request, &still).is_err());
+        Ok(())
     }
 
     #[test]
@@ -885,7 +984,7 @@ mod tests {
             let mut request = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
             request.pool = Some(13_011_264);
-            let (plan, _, _) = place(&cfg, &input, &request, 1, 4,
+            let (plan, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, request.mtp, 1, 4)?, &request,
                 budgets(&[sample.clone()], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             assert_eq!(plan.pool_tokens, 13_011_264);
             let charge = |source: &str| plan.facts.allowances.iter().filter(|a|
@@ -944,7 +1043,7 @@ mod tests {
         let host = (256 * GIB, 200 * GIB);
         let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
             LingRoutedFormat::Exl3K45Mul1);
-        let (solved, placed, _) = place(&cfg, &input, &settings, 1, 4,
+        let (solved, placed, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp, 1, 4)?, &settings,
             budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
         let shape = scheduler::Shape::new(&resolved, 0)?;
         rank_layouts(&cfg, shape, &settings, 1, usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?)?;
@@ -981,7 +1080,7 @@ mod tests {
             let host = (256 * GIB, 200 * GIB);
             let settings = settings(&args, &cfg, &resolved, PrefixOwners::resolve(&cfg, &resolved, &prefix, host.0)?,
                 LingRoutedFormat::Exl3K45Mul1);
-            let (solved, _, _) = place(&cfg, &input, &settings, 1, 4,
+            let (solved, _, _) = place(&cfg, &plan::header_inventory(&cfg, &input, settings.mtp, 1, 4)?, &settings,
                 budgets(&[rtx6000(0)], &[115 * GIB; 4], host, prefix.host_cache_headroom_bytes))?;
             Ok((resolved, settings, solved))
         };

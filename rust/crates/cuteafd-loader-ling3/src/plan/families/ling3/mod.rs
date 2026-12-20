@@ -17,7 +17,7 @@ use cuteafd_loader_plan::{plan::family::*, plan::spec::*};
 use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits;
 
 mod placement;
-pub use placement::header_inventory;
+pub use placement::{header_inventory, media_inventory};
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
 
