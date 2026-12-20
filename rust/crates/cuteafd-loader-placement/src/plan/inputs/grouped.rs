@@ -14,6 +14,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 
+const GROUP_SCHEMA: u32 = 2;
 const BUDGET: usize = 5 * 1024 * 1024;
 const TARGETS: [[u32; 3]; 2] = [[12, 0, 170], [12, 0, 188]];
 const WORKER: &str = "all/share/PROGRAMS.spark.json";
@@ -154,8 +155,9 @@ fn inventory(
         .context("placement receipt size overflow")?;
     let mut header = decode(&raw)?;
     let obj = header.as_object_mut().context("expected receipt object")?;
+    let schema = if marker == "GROUP.json" { GROUP_SCHEMA } else { 1 };
     ensure!(
-        obj.remove("schema") == Some(json!(1))
+        obj.remove("schema") == Some(json!(schema))
             && obj.remove("required_features") == Some(json!([])),
         "unsupported {marker}"
     );
@@ -230,6 +232,7 @@ struct Job {
     name: String,
     recipe_xxh128: String,
     normalizer_xxh128: String,
+    encoder_xxh128: String,
     closure_xxh128: String,
     reads_xxh128: String,
     toolchain_xxh128: String,
@@ -261,6 +264,7 @@ fn group(
             && job.build_kind == request.build_kind,
         "wrong group request"
     );
+    hex(&job.encoder_xxh128, 32)?;
     hex(&job.recipe_xxh128, 32)?;
     hex(&job.closure_xxh128, 32)?;
     ensure!(
@@ -269,7 +273,7 @@ fn group(
         "wrong group header"
     );
     job_data["targets"] = json!(TARGETS);
-    job_data["group_schema"] = json!(1);
+    job_data["group_schema"] = json!(GROUP_SCHEMA);
     ensure!(key("job", job_data)? == *id, "wrong job key");
     let records = files.remove("RECORDS.json").context("missing records")?;
     ensure!(

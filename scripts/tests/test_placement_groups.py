@@ -279,7 +279,7 @@ def _check_reader_snapshot(reference, archives, selection, groups, snapshot):
     print("\nReader pins", identity.canonical(dict(
         batch=reference["batch"], root=str(snapshot.directory.parents[2]), selection=selection.selection_xxh128,
         set=set_id, receipt=snapshot.receipt_xxh128,
-        receipt_bytes=snapshot.receipt_bytes, views_sha256=views)).decode())
+        receipt_bytes=snapshot.receipt_bytes, max_index_bytes=records.MAX_INDEX_BYTES, views_sha256=views)).decode())
 
 
 def test_retained_pair_reuse(tmp_path):
@@ -1007,6 +1007,25 @@ spec.loader.exec_module(importlib.util.module_from_spec(spec))
         pass
 
 
+@pytest.mark.parametrize("attr", ["ZLIB_RUNTIME_VERSION", "ZLIBNG_VERSION", "COMPRESSION_LEVEL"])
+def test_encoder_changes_job_but_does_not_prevent_sealed_reads(tmp_path, pair, monkeypatch, attr):
+    _, workers = pair
+    job = next(iter(workers))
+    group = store.produce(tmp_path, job, workers.__getitem__)
+    if attr == "COMPRESSION_LEVEL":
+        monkeypatch.setattr(records, attr, 1)
+    else:
+        monkeypatch.setattr(records.zlib, attr, "different", raising=False)
+    new = _evidence_request(job.name, job.owner, *workers[job])
+    assert new == replace(job, encoder_xxh128=records.encoder_identity())
+    assert new.identity() != job.identity()
+    receipts = {job.identity(): group.receipt_xxh128}
+    assert store.plan_reuse(tmp_path, [new], receipts)["counts"]["build"] == 1
+    assert store._group(tmp_path, job, group.receipt_xxh128)[0] == group
+    with pytest.raises(ValueError, match="encoder differs"):
+        store.produce(tmp_path, job, lambda _: pytest.fail("unexpected dispatch"), verify=True)
+
+
 def test_group_schema_changes_key(pair, monkeypatch):
     job = next(iter(pair[1]))
     original = job.identity()
@@ -1075,18 +1094,19 @@ def test_group_header_and_inventory_golden_bytes(tmp_path, monkeypatch):
     # Fix the source fingerprint so only the wire format affects this vector.
     monkeypatch.setattr(store, "_implementation", lambda domain, checkout: "f" * 32)
     job = store.Job("v4", "all/programs/v4", "a" * 32, "b" * 32, "c" * 32,
-                    "d" * 32, "development", "e" * 32, "f" * 32)
+                    "d" * 32, "development", "e" * 32, "f" * 32, "0" * 32)
     target = tmp_path / job.identity()
     store._install(target, "GROUP.json", store._group_header(job),
                    {"fragments/catalog.json": b"abc", "RECORDS.json": b"{}"}, [])
     assert (target / "GROUP.json").read_bytes() == (
         b'{"cuda_initialized":false,"empty":[],"files":{"RECORDS.json":[2,"dc7048f8f8747f561349cde127705c16"],'
         b'"fragments/catalog.json":[3,"06b05ab6733a618578af5f94892f3950"]},"job":{"build_kind":"development",'
-        b'"closure_xxh128":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","labels_xxh128":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
+        b'"closure_xxh128":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+        b'"encoder_xxh128":"00000000000000000000000000000000","labels_xxh128":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
         b'"name":"all/programs/v4","normalizer_xxh128":"ffffffffffffffffffffffffffffffff","owner":"v4",'
         b'"reads_xxh128":"cccccccccccccccccccccccccccccccc","recipe_xxh128":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-        b'"toolchain_xxh128":"dddddddddddddddddddddddddddddddd"},"job_xxh128":"14ed6516f1bab5d4312554889463a50c",'
-        b'"required_features":[],"schema":1,"targets":[[12,0,170],[12,0,188]]}'
+        b'"toolchain_xxh128":"dddddddddddddddddddddddddddddddd"},"job_xxh128":"81d727faa0628cb0280026ad97c2b025",'
+        b'"required_features":[],"schema":2,"targets":[[12,0,170],[12,0,188]]}'
     ), "bump GROUP_SCHEMA before changing the group header or inventory format"
 
 

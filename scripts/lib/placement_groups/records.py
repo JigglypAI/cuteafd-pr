@@ -4,6 +4,7 @@ from __future__ import annotations
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 import json
 from os.path import commonprefix
+from pathlib import Path
 import zlib
 
 from .identity import canonical, hexdigest, key, parse, relative, xxh128
@@ -11,12 +12,23 @@ from .identity import canonical, hexdigest, key, parse, relative, xxh128
 # Envelope schema 4 contains exactly one zlib stream of the canonical schema 3
 # index. Bound decoded memory independently of the aggregate wire budget.
 MAX_INDEX_BYTES = 5 * 1024**2
+COMPRESSION_LEVEL = 6
+
+
+def encoder_identity():
+    # zlib-ng compatibility mode can report a zlib API version. Include its
+    # separate version when Python exposes it, plus the actual encoder output
+    # on this normalizer source to distinguish builds sharing a version string.
+    probe = zlib.compress(Path(__file__).read_bytes(), level=COMPRESSION_LEVEL)
+    return key("record-encoder", dict(runtime=zlib.ZLIB_RUNTIME_VERSION,
+                                      zlib_ng=getattr(zlib, "ZLIBNG_VERSION", None),
+                                      level=COMPRESSION_LEVEL, probe=xxh128(probe)))
 
 
 def envelope(index):
     if len(index) > MAX_INDEX_BYTES:
         raise ValueError("oversized placement record index")
-    data = urlsafe_b64encode(zlib.compress(index, level=6)).decode().rstrip("=")
+    data = urlsafe_b64encode(zlib.compress(index, level=COMPRESSION_LEVEL)).decode().rstrip("=")
     return canonical(dict(schema=4, zlib=data))
 
 

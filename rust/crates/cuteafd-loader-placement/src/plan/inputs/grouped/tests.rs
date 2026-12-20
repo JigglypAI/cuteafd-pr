@@ -40,6 +40,7 @@ struct ReaderPins {
     set: String,
     receipt: String,
     receipt_bytes: usize,
+    max_index_bytes: usize,
     views_sha256: BTreeMap<String, String>,
 }
 
@@ -117,6 +118,7 @@ fn archives() -> &'static [ReaderPins; 2] {
             let raw = std::env::var(format!("CUTEAFD_GROUP_TEST_B{batch}")).unwrap();
             let pins: ReaderPins = serde_json::from_str(&raw).unwrap();
             assert_eq!(pins.batch, batch);
+            assert_eq!(pins.max_index_bytes, records::MAX_INDEX_BYTES);
             // read() also compares this selection with the sealed SET.json.
             assert_eq!(pins.selection, selection);
             pins

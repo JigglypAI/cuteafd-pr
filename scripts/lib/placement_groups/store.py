@@ -18,12 +18,12 @@ import warnings
 
 from . import assembly, catalog, normalizer
 from .identity import canonical, hexdigest, key, parse, relative, xxh128
-from .records import envelope, labels, labels_xxh128, pack, source_results, unpack
+from .records import encoder_identity, envelope, labels, labels_xxh128, pack, source_results, unpack
 
 CHECKOUT = Path(__file__).resolve().parents[3]
 MODULES = Path("scripts/lib/placement_groups")
 LOCK_TIMEOUT = 2 * 60 * 60
-GROUP_SCHEMA = 1
+GROUP_SCHEMA = 2
 BUDGET = 5 * 1024**2
 TARGETS = [[12, 0, 170], [12, 0, 188]]
 
@@ -56,6 +56,7 @@ class Job:
     build_kind: str
     labels_xxh128: str
     normalizer_xxh128: str
+    encoder_xxh128: str
 
     @classmethod
     def request(cls, owner, name, recipe, closure, reads, toolchain, build_kind, labels=None, *, checkout=CHECKOUT):
@@ -71,7 +72,7 @@ class Job:
             label_id = key("package-labels", recipe_id)
         return cls(owner, name, recipe_id, key("closure", closure),
                    key("read-results", reads), key("toolchain", toolchain), build_kind, label_id,
-                   _implementation("normalizer", checkout))
+                   _implementation("normalizer", checkout), encoder_identity())
 
     def identity(self):
         if self.build_kind not in ("development", "release"):
@@ -84,7 +85,7 @@ class Job:
         if "/programs/" in self.name and catalog.local_owner(self.name) != self.owner:
             raise ValueError("program group owner differs")
         for value in (self.recipe_xxh128, self.closure_xxh128, self.reads_xxh128,
-                      self.toolchain_xxh128, self.labels_xxh128):
+                      self.toolchain_xxh128, self.labels_xxh128, self.encoder_xxh128):
             hexdigest(value)
         if "/programs/" not in self.name and self.labels_xxh128 != key("package-labels", self.recipe_xxh128):
             raise ValueError("invalid package label domain")
@@ -371,6 +372,10 @@ def produce(root, job, worker, *, verify=False, expected_receipt=None):
     identity = job.identity()
     parent = _parent(root, "placement-groups", job.owner, create=True)
     def build():
+        # Reads and replication need only the sealed producer identity. Never
+        # build or verify a rebuild with a different local compressor.
+        if job.encoder_xxh128 != encoder_identity():
+            raise ValueError("placement record encoder differs from request")
         context, records, fragments = worker(job)
         if (context.get("cuda_initialized") is not False or canonical(context.get("sms")) != b"188"
                 or canonical(context.get("capability")) != b"[12,0]"):

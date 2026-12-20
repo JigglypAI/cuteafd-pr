@@ -78,7 +78,7 @@ struct Envelope {
 
 // Match records.py. The wire budget accounts for the sealed envelope, while
 // this independent bound applies to each selected group's decoded index.
-const MAX_INDEX_BYTES: usize = 5 * 1024 * 1024;
+pub(super) const MAX_INDEX_BYTES: usize = 5 * 1024 * 1024;
 
 pub(super) fn unpack(raw: &[u8]) -> Result<Value> {
     let envelope: Envelope = serde_json::from_value(decode(raw)?)?;
