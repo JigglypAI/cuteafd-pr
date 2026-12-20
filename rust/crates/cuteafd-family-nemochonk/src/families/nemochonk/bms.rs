@@ -12,7 +12,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     nemochonk::{
         bms::{bms_writer_names, bms_writer_suffix, BMS_OPEN_POINTERS},
-        NemoChonkKvFormat, NemoChonkMqaDescriptor, NemoChonkMqaMode, NemoChonkSelectionMode,
+        NemoChonkMqaDescriptor, NemoChonkMqaMode, NemoChonkSelectionMode,
         NemoChonkSparseMqa, DECODE_ROWS, FAMILY, INDEX_TOPK, MQA_HEAD_DIM, MQA_KV_HEADS,
         PAGE_SIZE, PREFILL_ROWS,
     },
@@ -89,16 +89,12 @@ pub fn bind_target_reader<'a>(
     mode: NemoChonkMqaMode,
     live: bool,
 ) -> Result<NemoChonkSparseMqa<'a>> {
-    use cuteafd_core::GqaRowServingLayout;
     ensure!(
         std::ptr::eq(device.library, programs.library()),
         "NemoChonk BMS reader device library mismatch"
     );
-    let format = match pages.kv_layout() {
-        GqaRowServingLayout::I4m => NemoChonkKvFormat::I4m,
-        GqaRowServingLayout::I8I4m => NemoChonkKvFormat::I8I4m,
-        other => anyhow::bail!("unsupported NemoChonk BMS reader layout {other:?}"),
-    };
+    let format = super::programs::kv_format_dsa(pages.kv_layout())?;
+    ensure!(format.bms().is_some(), "expected NemoChonk BMS reader layout");
     ensure!(
         pages.kv_page_bytes() == format.page_bytes(PAGE_SIZE)?,
         "NemoChonk BMS reader page stride differs from target"

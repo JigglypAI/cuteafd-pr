@@ -797,6 +797,21 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                 }
             }
             digests.insert(format!("r{rank}_dsa_kv_and_indexer"), hex_digest(h_dsa));
+            if self.adapter.shape().kv.dsa.bms_layout().is_some() {
+                let open = dsa.open.as_ref().context("BMS digest missing open pages")?;
+                // Only committed BF16 rows survive a mark. Cold staging can still contain
+                // prior-page data where the restored slot has a canonical zero tail.
+                let mut hash = Sha256::new();
+                let live = (p.len % PAGE_ROWS) * open.layout.channels * 2;
+                if live > 0 {
+                    let slot = open.slot(p.slot)?;
+                    let stride = open.layout.layer_bytes()?;
+                    for layer in 0..open.layout.layers {
+                        self.read_hash(crate::shared::prefix::view(slot, layer * stride, live)?, &mut hash)?;
+                    }
+                }
+                digests.insert(format!("r{rank}_dsa_open"), hex_digest(hash));
+            }
         }
 
         if let Some(mtp) = mtp {
@@ -1536,11 +1551,16 @@ fn run_cache_exact(
     // Part 1: Cold vs warm exact prefix-cache restore on aligned (64), unaligned (100, partial-page
     // `copy_rows`!), AND long active sparse DSA (2113 > 2048, unaligned!) prefixes.
     let suffix_len = 8usize;
-    for &(name, prefix_len) in &[
+    let mut prefixes = vec![
         ("exact_aligned_64", 64usize),
         ("exact_unaligned_100_partial_page", 100usize),
         ("exact_long_sparse_2113", 2113usize),
-    ] {
+    ];
+    if harness.adapter.shape().kv.dsa.bms_layout().is_some() {
+        // Decode one row to seal the restored sparse page, then read it from the next page.
+        prefixes.push(("exact_bms_sparse_cross_seal", 33 * PAGE_ROWS - 1));
+    }
+    for (name, prefix_len) in prefixes {
         harness.cache.clear(&harness.family)?;
         let cap = prefix_len + suffix_len + PAGE_ROWS;
 
@@ -2757,6 +2777,57 @@ fn run(args: &GoldenArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run one layout per process. NEMOCHONK_BMS_ARGS is a JSON array of ServeArgs
+    /// flags for an installed Nano package (eager M64, MTP/vision/host cache off).
+    #[test]
+    #[ignore = "requires CUDA, Nano snapshot, native BMS union package and golden prompts"]
+    fn device_bms_cache_exact() -> Result<()> {
+        use clap::Parser;
+        use cuteafd_core::GqaRowServingLayout;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let flags: Vec<String> = serde_json::from_str(&std::env::var("NEMOCHONK_BMS_ARGS")?)?;
+        let args = Cli::try_parse_from(std::iter::once("nano".to_owned()).chain(flags))?.serve;
+        let layout = match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
+            "i4m" => GqaRowServingLayout::I4m,
+            "i8:i4m" => GqaRowServingLayout::I8I4m,
+            other => anyhow::bail!("unsupported target {other}"),
+        };
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+            &args.snapshot, args.engine.core_view,
+        )?;
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
+        let (mut resolved, prefix) = serve::checked(&args, &input, &cfg)?;
+        ensure!(
+            cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
+                && resolved.concurrency >= 2 && resolved.context >= 2200,
+            "expected text-only Nano with two cache slots and a 2200-token window"
+        );
+        // Only this ignored test changes the target after normal option resolution.
+        // All placement, memory admission and execution below use the actual BMS layout.
+        resolved.kv.dsa = layout;
+        let prompts = load_prompts(Path::new(&std::env::var("NEMOCHONK_BMS_PROMPTS")?), None)?;
+        ensure!(prompts.iter().any(|p| p.input_ids.len() >= 2200), "missing sparse golden prompt");
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&args.manifest)?)?;
+        let installed: std::collections::BTreeSet<_> = manifest["programs"].as_array()
+            .context("missing program inventory")?.iter().filter_map(|p| p["name"].as_str()).collect();
+        let missing: Vec<_> = super::super::programs::required_program_names(&cfg, &resolved)?
+            .into_iter().filter(|name| !installed.contains(name.as_str())).collect();
+        ensure!(missing.is_empty(), "incomplete {layout:?} Nano package: {}", missing.join(", "));
+        let request = startup::Request { args: &args, input: &input, cfg: &cfg, resolved, prefix };
+        startup::with_runtime(request, |runtime| {
+            let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
+            (runtime.check_usage)()?;
+            let report = run_cache_exact(&mut harness, &prompts)?;
+            ensure!(report.all_passed && report.cases.iter().any(|c| c.name == "exact_bms_sparse_cross_seal"));
+            Ok(())
+        })
+    }
 
     fn entry(id: &str, len: usize) -> PromptEntry {
         PromptEntry {

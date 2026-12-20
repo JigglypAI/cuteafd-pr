@@ -77,6 +77,8 @@ pub fn kv_format_dsa(layout: GqaRowServingLayout) -> Result<NemoChonkKvFormat> {
         GqaRowServingLayout::I8 => Ok(NemoChonkKvFormat::I8),
         GqaRowServingLayout::I8I4 => Ok(NemoChonkKvFormat::I8I4),
         GqaRowServingLayout::I4 => Ok(NemoChonkKvFormat::I4),
+        GqaRowServingLayout::I4m => Ok(NemoChonkKvFormat::I4m),
+        GqaRowServingLayout::I8I4m => Ok(NemoChonkKvFormat::I8I4m),
         other => bail!(
             "NemoChonk DSA KV format {} has no AOT writer/attention program yet",
             other.label()
@@ -160,12 +162,20 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
 
     // DSA KV write + Sparse MQA (trunk + optional distinct MTP KV format).
     let dsa_mqa = NemoChonkMqaDescriptor::new(q_heads, dsa_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
-    names.insert(NemoChonkMqaDescriptor::kv_write_program_name(
-        dsa_kv,
-        nemochonk::PAGE_SIZE,
-        NemoChonkSlotDtype::Int64,
-        false,
-    )?);
+    if let Some(layout) = dsa_kv.bms() {
+        ensure!(
+            !resolved.decode_graphs && decode_cap == nemochonk::DECODE_ROWS && resolved.mtp == 0,
+            "private NemoChonk BMS requires eager M64 target-only execution"
+        );
+        names.extend(nemochonk::bms::bms_writer_names(layout));
+    } else {
+        names.insert(NemoChonkMqaDescriptor::kv_write_program_name(
+            dsa_kv,
+            nemochonk::PAGE_SIZE,
+            NemoChonkSlotDtype::Int64,
+            false,
+        )?);
+    }
     names.insert(dsa_mqa.attention_program_name(
         NemoChonkMqaMode::Decode,
         NemoChonkSelectionMode::Sparse,
@@ -1145,6 +1155,27 @@ mod tests {
                 }
             }
             resolved.kv.dsa = GqaRowServingLayout::I8I4m;
+            resolved.decode_graphs = false;
+            resolved.decode_rows = 64;
+            assert!(required_program_names(&cfg, &resolved).is_err()); // draft enabled
+            resolved.mtp = 0;
+            for (layout, tag) in [
+                (GqaRowServingLayout::I8I4m, "i8_i4m"),
+                (GqaRowServingLayout::I4m, "i4m"),
+            ] {
+                resolved.kv.dsa = layout;
+                let names = required_program_names(&cfg, &resolved)?;
+                assert!(!names.iter().any(|n| n.starts_with("nemochonk_kv_cache_write_")));
+                for writer in ["open_pack", "seal", "seal_from"] {
+                    assert!(names.contains(&format!("nemochonk_bms_{writer}_{tag}_p64")));
+                }
+                assert!(names.contains(&format!("nemochonk_sparse_mqa_{tag}_decode_h{heads}_m64")));
+                assert!(names.contains(&format!("nemochonk_sparse_mqa_{tag}_prefill_h{heads}_m4096")));
+            }
+            resolved.decode_graphs = true;
+            assert!(required_program_names(&cfg, &resolved).is_err());
+            resolved.decode_graphs = false;
+            resolved.decode_rows = 128;
             assert!(required_program_names(&cfg, &resolved).is_err());
         }
         Ok(())
