@@ -1227,10 +1227,14 @@ mod tests {
         let mut resolved = options::resolve(&args, &cfg, true, 0)?;
         ensure!(resolved.mtp > 0);
         resolved.kv.draft = GqaPlaneKvLayout::I8;
-        check_mtp_kv(&programs, &cfg, &resolved)?;
-        let names = required_program_names(&cfg, &resolved)?;
-        let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
-        ensure!(missing.is_empty(), "missing MTP package exports: {missing:?}");
+        // When both caches use i8 the same sparse decode export serves both roles.
+        for target in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I8] {
+            resolved.kv.dsa = target;
+            check_mtp_kv(&programs, &cfg, &resolved)?;
+            let names = required_program_names(&cfg, &resolved)?;
+            let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
+            ensure!(missing.is_empty(), "missing MTP package exports: {missing:?}");
+        }
         Ok(())
     }
 

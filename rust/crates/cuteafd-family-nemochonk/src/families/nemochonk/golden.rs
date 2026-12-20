@@ -2779,6 +2779,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::GqaRowServingLayout;
 
     /// Run one layout per process. NEMOCHONK_BMS_ARGS is a JSON array of ServeArgs
     /// flags for an installed Nano package (eager M64, MTP/vision/host cache off).
@@ -2842,7 +2843,7 @@ mod tests {
     fn i8_draft_cache_exact(hosted: bool) -> Result<()> {
         with_nano_runtime(NanoMode::I8Draft { hosted }, |harness, prompts| {
             let shape = harness.adapter.shape();
-            ensure!(shape.kv.dsa == cuteafd_core::GqaRowServingLayout::Fp8);
+            ensure!(shape.kv.dsa == nano_target_layout()?, "unexpected MTP target layout");
             ensure!(shape.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8);
             ensure!(shape.mtp == SPEC_QUALIFICATION_MTP_DEPTH);
             ensure!((shape.host_prefix_bytes > 0) == hosted);
@@ -2919,20 +2920,8 @@ mod tests {
         with_nano_request(NanoMode::Target { hosted: false }, |_, _| Ok(()))
     }
 
-    fn with_nano_request(
-        mode: NanoMode,
-        run: impl FnOnce(startup::Request<'_>, &[PromptEntry]) -> Result<()>,
-    ) -> Result<()> {
-        use clap::Parser;
-        use cuteafd_core::GqaRowServingLayout;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            serve: ServeArgs,
-        }
-        let flags: Vec<String> = serde_json::from_str(&std::env::var("NEMOCHONK_BMS_ARGS")?)?;
-        let args = Cli::try_parse_from(std::iter::once("nano".to_owned()).chain(flags))?.serve;
-        let layout = match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
+    fn nano_target_layout() -> Result<GqaRowServingLayout> {
+        Ok(match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
             "bf16" => GqaRowServingLayout::Bf16,
             "fp8" => GqaRowServingLayout::Fp8,
             "i8" => GqaRowServingLayout::I8,
@@ -2941,7 +2930,22 @@ mod tests {
             "i4m" => GqaRowServingLayout::I4m,
             "i8:i4m" => GqaRowServingLayout::I8I4m,
             other => anyhow::bail!("unsupported target {other}"),
-        };
+        })
+    }
+
+    fn with_nano_request(
+        mode: NanoMode,
+        run: impl FnOnce(startup::Request<'_>, &[PromptEntry]) -> Result<()>,
+    ) -> Result<()> {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let flags: Vec<String> = serde_json::from_str(&std::env::var("NEMOCHONK_BMS_ARGS")?)?;
+        let args = Cli::try_parse_from(std::iter::once("nano".to_owned()).chain(flags))?.serve;
+        let layout = nano_target_layout()?;
         let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
             &args.snapshot, args.engine.core_view,
         )?;
@@ -2962,8 +2966,11 @@ mod tests {
                 hosted
             }
             NanoMode::I8Draft { hosted } => {
-                ensure!(layout == GqaRowServingLayout::Fp8 && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
-                    "expected FP8 target with depth-three native MTP");
+                ensure!(
+                    matches!(layout, GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8)
+                        && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
+                    "expected FP8 or i8 target with depth-three native MTP"
+                );
                 resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
                 hosted
             }
