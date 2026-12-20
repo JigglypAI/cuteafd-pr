@@ -181,7 +181,7 @@ impl GoldenArgs {
                 ensure!(
                     self.split_device.is_none() && !self.decode_graphs()
                         && self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On
-                        && !self.check_headers && self.draft.is_none() && !mul1,
+                        && self.draft.is_none() && !mul1,
                     "Ergo BMS qualification requires an eager TP1 golden without a drafter or MUL1"
                 );
                 let ordinary = ErgoKvFormats::resolve(
@@ -191,6 +191,13 @@ impl GoldenArgs {
             }
         }
         self.kv_formats()
+    }
+
+    // Require the same complete coordinator package even for CPU-only preflight.
+    fn bms_package(&self, input: &PlanInput, kv: ErgoKvFormats) -> Result<Option<BmsGolden>> {
+        kv.full.bms_layout()
+            .map(|_| BmsGolden::new(input.manifest(&self.manifest)?))
+            .transpose()
     }
 
     fn kv_formats(&self) -> Result<ErgoKvFormats> {
@@ -315,8 +322,7 @@ fn open_reference(golden_dir: &Path, window: Option<&str>, vocab: usize) -> Resu
     }
 }
 
-fn check_headers_only(args: &GoldenArgs) -> Result<()> {
-    let kv = args.kv_formats()?;
+fn check_headers_only(args: &GoldenArgs, kv: ErgoKvFormats) -> Result<()> {
     let physical = args.devices();
     let gpus = physical.len();
     ensure!(
@@ -348,7 +354,13 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
         global.stored_head_outputs(cfg.vocab_size) == cfg.vocab_size,
         "Ergo private native head requires exact stored vocabulary width"
     );
-    let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
+    let cache = if args.bms_package(&input, kv)?.is_some() {
+        let (slots, _) = golden_prefix_setup(!args.resume_at.is_empty());
+        let decode = super::serve::resolve_decode_rows(args.decode_rows, slots, gpus, unit)?;
+        ErgoCacheLayout::for_bms_writer(&cfg, kv.full, kv.sliding, slots, decode as usize)?
+    } else {
+        ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?
+    };
     let manifest = args
         .manifest
         .is_file()
@@ -1053,13 +1065,13 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             && args.resume_at.is_empty() && args.draft.is_none(),
             "Ergo MUL1 qualification requires a TP1 prefill golden without a drafter");
     }
-    if args.check_headers {
-        return check_headers_only(&args);
-    }
     let kv = args.runtime_formats(
         std::env::var("CUTEAFD_WIP_ERGO_BMS").as_deref() == Ok("ON"),
         target_prefill.is_some(),
     )?;
+    if args.check_headers {
+        return check_headers_only(&args, kv);
+    }
     let physical = args.devices();
     let gpus = physical.len();
     ensure!(
@@ -1110,8 +1122,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         }
         eprintln!("ergo-golden: qualifying TP1 MUL1 {precision:?} prefill");
     }
-    let bms_golden = kv.full.bms_layout()
-        .map(|_| BmsGolden::new(input.manifest(&args.manifest)?)).transpose()?;
+    let bms_golden = args.bms_package(&input, kv)?;
     let req = RuntimeRequest {
         bms_golden,
         target_prefill,
@@ -1242,13 +1253,17 @@ mod tests {
             assert!(args.runtime_formats(false, false).is_err());
             assert!(args.runtime_formats(true, true).is_err());
             let kv = args.runtime_formats(true, false)?;
+            let mut headers = args;
+            headers.check_headers = true;
+            assert_eq!(headers.runtime_formats(true, false)?, kv);
+            assert!(headers.runtime_formats(false, false).is_err());
+            assert!(headers.runtime_formats(true, true).is_err());
             assert_eq!(kv.full.label(), format);
             assert_eq!(kv.sliding, ErgoKvFormats::DEFAULT.sliding);
             for extra in [
                 &["--split-device", "1"][..],
                 &["--decode-graphs", "true"], &["--decode-graph-buckets", "on"],
                 &["--swa-kv-cache", "i4"], &["--draft", "/d", "--dump-taps", "/t"],
-                &["--check-headers"],
             ] {
                 assert!(parse(format, extra)?.runtime_formats(true, false).is_err(), "{extra:?}");
             }
@@ -1262,6 +1277,25 @@ mod tests {
         assert!(BmsGolden::new(std::sync::Arc::new(inventory)).is_err());
         let ordinary = parse("i8", &[])?;
         assert_eq!(ordinary.runtime_formats(true, false)?, ordinary.kv_formats()?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires private Ergo BMS coordinator manifest, MC snapshot and fidelity set"]
+    fn bms_headers_with_sealed_coordinator() -> Result<()> {
+        let snapshot = std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?;
+        let manifest = std::env::var("CUTEAFD_PROGRAM_MANIFEST")?;
+        let golden = std::env::var("CUTEAFD_GOLDEN_FIXTURES")?;
+        for format in ["i4m", "i8:i4m"] {
+            let args = Cmd::try_parse_from([
+                "ergo-golden", "--snapshot", &snapshot, "--manifest", &manifest, "--golden", &golden,
+                "--check-headers", "--decode", "--decode-graphs", "false", "--decode-graph-buckets", "off",
+                "--gqa-kv-cache", format, "--core-view", "k6-compact", "--prefill-units", "2048",
+                "--window", "all-quick", "--nll", "--decode-rows", "64",
+                "--peers", "127.0.0.1:19582,127.0.0.2:19582,127.0.0.3:19582,127.0.0.4:19582,127.0.0.5:19582,127.0.0.6:19582",
+            ])?.args;
+            run_blocking(args)?;
+        }
         Ok(())
     }
 
@@ -1296,7 +1330,17 @@ mod tests {
                 "--check-headers",
             ])?
             .args;
-            check_headers_only(&args)?;
+            let mut args = args;
+            args.gqa_kv_cache = "i4m".parse()?;
+            let kv = args.runtime_formats(true, false)?;
+            let err = check_headers_only(&args, kv).unwrap_err();
+            assert!(err.to_string().contains("complete SM120 WIP coordinator package")
+                || err.to_string().contains("incomplete Ergo BMS WIP inventory"), "{err}");
+            args.manifest = dir.path().join("absent.json");
+            assert!(check_headers_only(&args, kv).is_err());
+            args.gqa_kv_cache = "i8".parse()?;
+            args.manifest = manifest;
+            run_blocking(args)?;
         }
         Ok(())
     }

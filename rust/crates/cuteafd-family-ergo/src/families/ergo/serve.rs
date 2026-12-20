@@ -669,6 +669,29 @@ fn start(
     )
 }
 
+pub(super) fn resolve_decode_rows(
+    rows: DecodeRowsSetting,
+    max_sequences: usize,
+    gpus: usize,
+    unit: usize,
+) -> Result<u32> {
+    let decode = decode_rows::resolve(
+        &cuteafd_loader_ergo::plan::families::ergo::ERGO,
+        DecodeRowsRequest {
+            requested: rows.as_option(),
+            concurrency: max_sequences as u64,
+            decode_lanes: 1,
+            rtx_gpus: gpus,
+            draft_length: None,
+        },
+    )?;
+    ensure!(
+        decode <= cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
+        "Ergo decode row allocation outside native capacity"
+    );
+    Ok(decode)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn with_runtime<T>(
     input: &PlanInput,
@@ -725,20 +748,7 @@ pub(super) fn with_runtime<T>(
         (1..=4096).contains(&unit) && (1..=3).contains(&waves),
         "Ergo prefill shape outside admitted native lane"
     );
-    let decode = decode_rows::resolve(
-        &cuteafd_loader_ergo::plan::families::ergo::ERGO,
-        DecodeRowsRequest {
-            requested: req.decode_rows.as_option(),
-            concurrency: req.max_sequences as u64,
-            decode_lanes: 1,
-            rtx_gpus: gpus,
-            draft_length: None,
-        },
-    )?;
-    ensure!(
-        decode <= cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
-        "Ergo decode row allocation outside native capacity"
-    );
+    let decode = resolve_decode_rows(req.decode_rows, req.max_sequences, gpus, unit)?;
     // `--max-context-tokens auto` parses to 0: resolve it with the planner's rule.
     let context = usize::try_from(
         fit::requested_context(cfg.max_position as u64, req.max_context.map(|n| n as u64))
