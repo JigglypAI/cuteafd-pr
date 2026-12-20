@@ -4049,6 +4049,54 @@ mod tests {
         );
         assert!(mod_mem.devices[0].used_bytes() <= total);
 
+        // Case a2b: stale earlier module-load measurement (`loaded_module_bytes - tracked_bytes`)
+        // exceeds current `occupied` VRAM while `occupied < code_bytes` (e.g. another process freed
+        // VRAM between inventory delta and the live sample). Clamping `module_only` to `occupied`
+        // MUST keep `pending native code == code_bytes - occupied` rather than underreserving to 0.
+        assert!(code_bytes >= 8, "expected positive Qwen4 code allowance");
+        let stale_occupied = code_bytes / 4;
+        let stale_tracked = code_bytes / 8;
+        let stale_loaded_mod = code_bytes + stale_tracked;
+        assert!(stale_loaded_mod - stale_tracked > stale_occupied && stale_occupied < code_bytes);
+        let (stale_mem, stale_fits, stale_hints) = solve_fitq2_memory_layout_with_live(
+            &catalog,
+            &topo1,
+            &bank1,
+            &table1,
+            &staging1,
+            &layout1,
+            &manifest,
+            None,
+            Fitq2LiveSamples {
+                rtx: Some(&[Fitq2LiveRtxSample::with_startup_measurements(
+                    total - stale_occupied,
+                    total,
+                    stale_tracked,
+                    stale_loaded_mod,
+                )]),
+                spark: None,
+            },
+        )?;
+        assert!(stale_fits, "stale-delta regression fixture must fit: {stale_hints:?}");
+        let expected_pending = code_bytes - stale_occupied;
+        let stale_pending = stale_mem.devices[0]
+            .items
+            .iter()
+            .find(|i| i.group == "pending native code")
+            .map(|i| i.bytes)
+            .unwrap_or(0);
+        assert_eq!(
+            stale_pending, expected_pending,
+            "clamping module_only to occupied must reserve exact remaining pending native code"
+        );
+        let stale_occ_item = stale_mem.devices[0]
+            .items
+            .iter()
+            .find(|i| i.group == "pre-weight occupied VRAM")
+            .map(|i| i.bytes)
+            .unwrap_or(0);
+        assert_eq!(stale_occ_item + stale_pending, code_bytes);
+
         // (a3) GPU_MEMORY_CAP combines cleanly with live occupied VRAM (`logical_cap - occupied`).
         let cap_bytes = offline_non_kv + (10 << 30);
         let cap_policy = MemoryPolicy {
