@@ -20,6 +20,9 @@ const SOURCE: [(&str, &str); 3] = [
 
 #[derive(Debug, clap::Args)]
 pub struct GoldenArgs {
+    #[cfg(test)]
+    #[arg(skip)]
+    integer_wide_oracle: bool,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] kv_cache: cuteafd_core::MlaKvLayout,
@@ -253,6 +256,8 @@ impl GoldenArgs {
     }
 
     fn role(&self) -> super::startup::Role {
+        #[cfg(test)]
+        if self.integer_wide_oracle { return super::startup::Role::IntegerWideOracle; }
         super::startup::Role::Golden { skip_routed_experts: self.skip_routed_experts }
     }
 
@@ -274,6 +279,8 @@ impl GoldenArgs {
         let manifest: Value = serde_json::from_slice(&bytes)?;
         let partial = self.skip_routed_experts && self.last_layer.is_some();
         let comparable = !self.skip_routed_experts && self.last_layer.is_none();
+        #[cfg(test)]
+        let comparable = comparable && !self.integer_wide_oracle;
         let treatment = match (self.skip_routed_experts, self.last_layer) {
             (true, Some(last)) => format!(
                 "diagnostic partial prefix (layers 0..={last}, routed experts skipped) scored against full-model F32 reference; NLL/KL are non-comparable and never a pass/fail gate"
@@ -289,6 +296,8 @@ impl GoldenArgs {
 
     fn provenance(&self) -> Value {
         let comparable = self.nll && !self.skip_routed_experts && self.last_layer.is_none();
+        #[cfg(test)]
+        let comparable = comparable && !self.integer_wide_oracle;
         serde_json::json!({"schema": "cuteafd.kimi.run/1", "ffn_mode": self.ffn_mode().name(), "kv_cache": self.kv_cache.label(),
             "gate_up_programs": ([3072, 16896].map(|width| self.ffn_mode().gate_up_stem(width))),
             "rtx_expert_layers":self.rtx_expert_layers.to_string(), "attention_placement": self.attention_placement, "window": self.window, "last_layer": self.last_layer,
@@ -350,6 +359,13 @@ impl GoldenArgs {
     ) -> Result<()> {
         use cuteafd_loader_kimi_k3::families::kimi_k3::records::IntegerKvSetup;
         let formats = super::kv_programs::formats(self.kv_cache, None)?;
+        #[cfg(test)]
+        if self.integer_wide_oracle {
+            ensure!(formats.is_integer() && self.wide_batch && self.resolved_decode_rows()? == 128
+                && !self.skip_routed_experts && self.last_layer.is_none() && self.graphs == "on"
+                && self.peers.len() == 6 && self.device == 0 && self.split_device == Some(1),
+                "integer wide oracle requires full K3 M128 with six workers and both GPUs");
+        }
         if !formats.is_integer() { return Ok(()); }
         let gpus = 1 + usize::from(self.split_device.is_some());
         let decode_rows = match self.decode_rows.as_option() {
@@ -367,7 +383,7 @@ impl GoldenArgs {
         } else {
             false
         };
-        formats.require_qualified_setup(IntegerKvSetup {
+        self.role().check_kv(formats, IntegerKvSetup {
             is_k31: full.dsa.is_some(),
             has_split_core,
             gpus,
@@ -1135,14 +1151,29 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
 
     // 2. Batched 128-row eager (KDA + FFN run eagerly; Context replays its prewarmed 128-row graph).
     let (eager_verify, eager_follow, eager_caps, eager_replays) = run_batched(false)?;
+    let verify = compare_rows(&solo_verify, &eager_verify);
+    let follow = compare_rows(&solo_followup, &eager_follow);
+    #[cfg(test)]
+    if args.integer_wide_oracle {
+        // Persist the numerical hold point even if a later graph launch fails.
+        let out = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(root.join("integer-solo-vs-eager.json"))?;
+        serde_json::to_writer_pretty(out, &serde_json::json!({
+            "diagnostic_only": true, "provenance": provenance,
+            "verify": {"identical":verify.0,"rows":TOTAL_ROWS,"max_abs_diff":verify.2},
+            "followup": {"identical":follow.0,"rows":SEQS,"max_abs_diff":follow.2},
+        }))?;
+        ensure!(verify.0 == TOTAL_ROWS && follow.0 == SEQS,
+            "integer wide solo vs eager mismatch: verify {verify:?}, follow-up {follow:?}");
+    }
     // 3. Two batched 128-row graphed replay passes (KDA + FFN + Context all replay; 0 new captures).
     let (rep1_verify, rep1_follow, rep1_caps, rep1_replays) = run_batched(true)?;
     let (rep2_verify, rep2_follow, rep2_caps, rep2_replays) = run_batched(true)?;
 
-    let (solo_vs_eager_bit, solo_vs_eager_top1, solo_vs_eager_max, solo_vs_eager_cos) = compare_rows(&solo_verify, &eager_verify);
+    let (solo_vs_eager_bit, solo_vs_eager_top1, solo_vs_eager_max, solo_vs_eager_cos) = verify;
     let (eager_vs_rep_bit, eager_vs_rep_top1, eager_vs_rep_max, eager_vs_rep_cos) = compare_rows(&eager_verify, &rep1_verify);
     let (rep1_vs_rep2_bit, rep1_vs_rep2_top1, rep1_vs_rep2_max, rep1_vs_rep2_cos) = compare_rows(&rep1_verify, &rep2_verify);
-    let (follow_solo_vs_eager_bit, follow_solo_vs_eager_top1, follow_solo_vs_eager_max, follow_solo_vs_eager_cos) = compare_rows(&solo_followup, &eager_follow);
+    let (follow_solo_vs_eager_bit, follow_solo_vs_eager_top1, follow_solo_vs_eager_max, follow_solo_vs_eager_cos) = follow;
     let (follow_solo_vs_rep_bit, follow_solo_vs_rep_top1, follow_solo_vs_rep_max, follow_solo_vs_rep_cos) = compare_rows(&solo_followup, &rep1_follow);
     let (follow_rep1_vs_rep2_bit, follow_rep1_vs_rep2_top1, follow_rep1_vs_rep2_max, follow_rep1_vs_rep2_cos) = compare_rows(&rep1_follow, &rep2_follow);
 
@@ -1287,6 +1318,24 @@ use super::startup::{code_demand, exchange_demands};
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "sealed K3 compact, two RTX, six Spark workers and the immutable quick panel"]
+    fn k3_integer_wide_solo_vs_eager() -> Result<()> {
+        use clap::Parser;
+        use std::env::var;
+        let out = format!("{}/integer-wide", var("CUTEAFD_GOLDEN_OUT")?);
+        let crate::cli::Commands::KimiGolden(mut args) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "kimi-golden", "--snapshot", &var("CUTEAFD_GOLDEN_SNAPSHOT")?,
+            "--native-lib", &var("CUTEAFD_NATIVE_LIB")?, "--manifest", &var("CUTEAFD_PROGRAM_MANIFEST")?,
+            "--peers", &var("CUTEAFD_GOLDEN_PEERS")?, "--split-device", "1",
+            "--attention-placement", "context", "--mla-kv-cache", &var("KIMI_WIDE_KV")?,
+            "--decode-rows", "128", "--wide-batch", "--graphs", "on", "--decode-graph-buckets", "off",
+            "--nll", "--golden", &var("CUTEAFD_GOLDEN_FIXTURES")?, "--save-logits", &out,
+        ])?.command else { unreachable!() };
+        args.integer_wide_oracle = true;
+        run(args)
+    }
 
     #[test]
     fn wide_batch_requires_complete_finite_logits_and_exact_rows_on_every_path() {
@@ -2050,6 +2099,17 @@ mod tests {
             parse(&["--split-device", "1", "--mla-kv-cache", kv])?.validate_integer_kv(&k31_cp, &k31_cfg)?;
             parse(&["--split-device", "1", "--attention-placement", "context", "--mla-kv-cache", kv])?
                 .validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+
+            let mut oracle = parse(&["--split-device", "1", "--wide-batch", "--decode-rows", "128",
+                "--attention-placement", "context", "--mla-kv-cache", kv,
+                "--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4,127.0.0.1:5,127.0.0.1:6"])?;
+            assert!(oracle.validate_integer_kv(&k3_k6_cp, &k3_cfg).is_err());
+            oracle.integer_wide_oracle = true;
+            oracle.validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+            assert!(oracle.validate_integer_kv(&k3_bf16_cp, &k3_cfg).is_err());
+            assert!(oracle.validate_integer_kv(&k31_cp, &k31_cfg).is_err());
+            oracle.attention_placement = "heads".into();
+            assert!(oracle.validate_integer_kv(&k3_k6_cp, &k3_cfg).is_err());
 
             // 1. DECODE_ROWS > 64 (explicit, --wide-batch, --verify-rows 128).
             for extra in [

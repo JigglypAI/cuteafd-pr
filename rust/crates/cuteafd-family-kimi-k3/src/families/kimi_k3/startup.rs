@@ -106,9 +106,31 @@ fn stop_before_capture(enabled: bool) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role { Serve, Golden { skip_routed_experts: bool } }
+pub enum Role {
+    Serve,
+    Golden { skip_routed_experts: bool },
+    #[cfg(test)]
+    IntegerWideOracle,
+}
 
 impl Role {
+    pub(super) fn check_kv(self,
+        formats: cuteafd_loader_kimi_k3::families::kimi_k3::records::KvFormats,
+        setup: cuteafd_loader_kimi_k3::families::kimi_k3::records::IntegerKvSetup,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self == Self::IntegerWideOracle {
+            use cuteafd_loader_kimi_k3::families::kimi_k3::records::DraftKv;
+            ensure!(formats.is_integer() && formats.draft() == DraftKv::Absent
+                && !setup.is_k31 && setup.has_split_core && setup.gpus == 2
+                && setup.attention == cuteafd_loader_placement::placement::AttentionPlacement::Context
+                && setup.decode_rows == 128,
+                "integer wide oracle requires K3 compact TP2 context M128 without a drafter");
+            return Ok(());
+        }
+        formats.require_qualified_setup(setup)
+    }
+
     pub fn skip_routed_experts(self) -> bool {
         matches!(self, Self::Golden { skip_routed_experts: true })
     }
@@ -300,7 +322,14 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     core.validate_runtime_groups(full)?;
     let decode_rows = if options.decode_rows == 0 { 64 } else { options.decode_rows };
     ensure!((1..=128).contains(&decode_rows), "Kimi decode_rows outside 1..=128");
-    formats.require_qualified_setup(cuteafd_loader_kimi_k3::families::kimi_k3::records::IntegerKvSetup {
+    #[cfg(test)]
+    if options.role == Role::IntegerWideOracle {
+        ensure!(spark_ranks == 6 && options.draft.is_none() && options.slots == 16
+            && options.verify_rows == 8 && options.graphs && options.decode_graphs
+            && cfg.attention.len() == full.attention.len(),
+            "integer wide oracle requires full 16x8 graph coverage and six expert ranks");
+    }
+    options.role.check_kv(formats, cuteafd_loader_kimi_k3::families::kimi_k3::records::IntegerKvSetup {
         is_k31: full.dsa.is_some(),
         has_split_core: core.has_split_core(),
         gpus: RANKS,
