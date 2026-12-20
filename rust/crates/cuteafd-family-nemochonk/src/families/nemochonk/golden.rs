@@ -2821,18 +2821,32 @@ mod tests {
     #[test]
     #[ignore = "requires installed Nano MTP snapshot, K1 manifest and prompts, no CUDA"]
     fn nano_i8_draft_preflight() -> Result<()> {
-        with_nano_request(NanoMode::I8Draft, |_, _| Ok(()))
+        for hosted in [false, true] {
+            with_nano_request(NanoMode::I8Draft { hosted }, |_, _| Ok(()))?;
+        }
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires CUDA, Nano MTP snapshot, K1 package and golden prompts"]
     fn device_i8_draft_cache_exact() -> Result<()> {
-        with_nano_runtime(NanoMode::I8Draft, |harness, prompts| {
+        i8_draft_cache_exact(false)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Nano MTP snapshot, K1 package, host cache and golden prompts"]
+    fn host_i8_draft_cache_exact() -> Result<()> {
+        i8_draft_cache_exact(true)
+    }
+
+    fn i8_draft_cache_exact(hosted: bool) -> Result<()> {
+        with_nano_runtime(NanoMode::I8Draft { hosted }, |harness, prompts| {
             let shape = harness.adapter.shape();
             ensure!(shape.kv.dsa == cuteafd_core::GqaRowServingLayout::Fp8);
             ensure!(shape.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8);
             ensure!(shape.mtp == SPEC_QUALIFICATION_MTP_DEPTH);
-            ensure!(shape.host_prefix_bytes == 0 && harness.cache.host_config().is_none());
+            ensure!((shape.host_prefix_bytes > 0) == hosted);
+            ensure!(harness.cache.host_config().is_some() == hosted);
             let report = run_cache_exact(harness, prompts)?;
             ensure!(report.all_passed);
             for name in [
@@ -2883,7 +2897,7 @@ mod tests {
 
     enum NanoMode {
         Target { hosted: bool },
-        I8Draft,
+        I8Draft { hosted: bool },
     }
 
     fn with_nano_runtime(
@@ -2944,26 +2958,25 @@ mod tests {
         let hosted = match mode {
             NanoMode::Target { hosted } => {
                 ensure!(resolved.mtp == 0, "target-only tests require MTP off");
+                ensure!(!hosted || layout.bms_layout().is_some(), "target-only host promotion requires BMS");
                 hosted
             }
-            NanoMode::I8Draft => {
+            NanoMode::I8Draft { hosted } => {
                 ensure!(layout == GqaRowServingLayout::Fp8 && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
                     "expected FP8 target with depth-three native MTP");
                 resolved.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
-                false
+                hosted
             }
         };
-        ensure!(!hosted || layout.bms_layout().is_some(), "host promotion requires BMS");
         if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
             ensure!(resolved.kv.dsa == layout, "baseline must use its public KV option");
         } else {
             resolved.kv.dsa = layout;
-            // #990 promotion exercises the real staging budget, eviction and restore
-            // after public resolution. Keep host offload private to this ignored test.
-            if hosted {
-                prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(1 << 30);
-                resolved.host_prefix_enabled = true;
-            }
+        }
+        // Exercise staging, eviction and promotion only in the private host tests.
+        if hosted {
+            prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(1 << 30);
+            resolved.host_prefix_enabled = true;
         }
         let prompts = load_prompts(Path::new(&std::env::var("NEMOCHONK_BMS_PROMPTS")?), None)?;
         ensure!(prompts.iter().any(|p| p.input_ids.len() >= 2200), "missing sparse golden prompt");
