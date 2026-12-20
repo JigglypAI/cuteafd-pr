@@ -203,6 +203,39 @@ def _attention_abi(p):
     return ptrs, [(s, "int32") for s in scalars]
 
 
+def test_private_bms_exported_abi():
+    path = os.environ.get("ERGO_BMS_MANIFEST")
+    if not path:
+        pytest.skip("set ERGO_BMS_MANIFEST to the SM120 --ergo-bms-only CPU export")
+    manifest = json.loads(Path(path).read_text())
+    assert manifest["non_shipping_diagnostic"] and manifest["capability"] == [12, 0]
+    entries = {p["name"]: p for p in manifest["programs"]}
+    assert len(entries) == len(manifest["programs"]) == 8
+    for name, entry in entries.items():
+        obj = Path(path).with_name(name + ".o")
+        assert hashlib.sha256(obj.read_bytes()).hexdigest() == entry["object_sha256"]
+    for fmt in ("i4m", "i8:i4m"):
+        tag = fmt.replace(":", "_")
+        post = entries[f"ergo_attention_qkv_post_h64_full_{tag}"]
+        reader = entries[f"ergo_attention_gqa_h64_full_{tag}"]
+        assert post["geometry"]["kv_format"] == fmt
+        assert len(post["pointers"]) == 12 and len(reader["pointers"]) == 8
+        stride = ("staging_slot_stride", "int64")
+        assert [(s["name"], s["type"]) for s in post["scalars"]] == [
+            ("rows", "int32"), stride, ("launch_rows_stride", "int64")]
+        assert [(s["name"], s["type"]) for s in reader["scalars"]] == [
+            ("rows", "int32"), ("table_stride", "int32"), stride]
+        for suffix, source, index in (("", "staging", "source_slots"), ("_from", "launch_rows", "token_starts")):
+            seal = entries[f"ergo_bms_seal{suffix}_kv_{tag}"]
+            assert seal["geometry"]["mode"] == source
+            for key, value in seal["geometry"].items():
+                if key != "mode":
+                    assert value == post["geometry"][key] == reader["geometry"][key]
+            assert [p["name"] for p in seal["pointers"]] == [source, "kv_cache", index, "page_ids"]
+            scalars = [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("count", "int32")]
+            assert [(s["name"], s["type"]) for s in seal["scalars"]] == scalars[1 if suffix else 0:]
+
+
 def test_wire_and_rope_exported_abi():
     path=os.environ.get("ERGO_WIRE_ROPE_MANIFEST")
     if not path:
