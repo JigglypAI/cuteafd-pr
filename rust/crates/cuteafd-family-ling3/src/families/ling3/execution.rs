@@ -604,7 +604,7 @@ impl<'a> LingExecution<'a> {
             LiveDecodeRequirements::checked(Vec::new(), missing)
         })?;
         let mut ranks = Vec::with_capacity(count);
-        let phase = Phase::NATIVE_PREFILL;
+        let phase = resolved.prefill_members.phase();
         for (rank, mount) in mounts.into_iter().enumerate() {
             let Mount { programs, weights, kda, mla, stream, graph_reserve: _ } = mount;
             let device = stream.device;

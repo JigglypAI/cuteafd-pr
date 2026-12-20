@@ -63,7 +63,26 @@ pub enum Phase {
 
 impl Phase {
     /// Native execution admits only singleton units until segmented attention is qualified.
-    pub const NATIVE_PREFILL: Self = Self::Prefill { members: 1 };
+    pub const NATIVE_PREFILL: Self = PrefillMembers::SINGLE.phase();
+}
+
+/// One launch-wide choice for placement and the native wave slots. Only
+/// qualification builds can request more than the shipping singleton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillMembers(u64);
+
+impl Default for PrefillMembers {
+    fn default() -> Self { Self::SINGLE }
+}
+
+impl PrefillMembers {
+    const SINGLE: Self = Self(1);
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn qualification(members: u64) -> Self { Self(members) }
+
+    pub(crate) fn count(self) -> u64 { self.0 }
+    pub const fn phase(self) -> Phase { Phase::Prefill { members: self.0 } }
 }
 
 /// One named plane of a step workspace (each 256-byte aligned when carved).

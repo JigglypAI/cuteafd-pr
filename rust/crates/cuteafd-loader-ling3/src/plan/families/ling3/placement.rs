@@ -173,6 +173,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         _ => p::Pin::Auto,
     };
     let settings = recipe::Settings {
+        prefill_members: Default::default(),
         device_sampling: true, target_head: opts.bf16_target_head,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,

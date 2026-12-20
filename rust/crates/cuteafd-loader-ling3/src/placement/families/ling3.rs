@@ -69,6 +69,7 @@ pub struct Settings {
     pub device_sampling: bool,
     pub target_head: p::serving::BlasHead,
     pub prefill: p::PrefillShape,
+    pub prefill_members: workspace::PrefillMembers,
     pub record: cuteafd_core::MlaKvLayout,
     pub state: KdaState,
     pub onboard: p::Pin<u64>,
@@ -171,6 +172,10 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         return Err(invalid("ling3 runs on one or two coordinator GPUs with positive state slots and pool"));
     }
     cache::check_record(s.record, s.decode_rows).map_err(refusal)?;
+    let members = s.prefill_members.count();
+    if members > s.slots || (members > 1 && (s.mtp || s.vision || s.record.is_bms())) {
+        return Err(invalid("Ling packed prefill requires one slot per member and plain text without NextN or BMS"));
+    }
     let head = head_rank(gpus);
     let page_rows = cache::PAGE_ROWS;
     let rows = s.prefill.rows;
@@ -209,7 +214,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 "KDA verify replay records (DECODE_ROWS)"));
         }
         for wave in 0..s.prefill.waves {
-            owners.push((at(&format!("unit.{wave}")), step.unit_bytes(rows).map_err(refusal)?, Category::Workspace,
+            owners.push((at(&format!("unit.{wave}")), step.total(s.prefill_members.phase(), rows).map_err(refusal)?, Category::Workspace,
                 "prefill unit planes and program scratch"));
         }
         for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, mla.layers, s.slots, s.decode_rows, span)

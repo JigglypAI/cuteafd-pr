@@ -118,7 +118,7 @@ fn differences(actual: &Outcome, expected: &Outcome) -> Vec<String> {
     out
 }
 
-fn row_differences(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Vec<String> {
+pub(super) fn row_differences(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Vec<String> {
     if actual.len() != expected.len() { return vec![format!("{} logits rows, expected {}", actual.len(), expected.len())]; }
     let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let rows = actual.iter().zip(expected).enumerate().filter(|(_, (a, b))| bits(a) != bits(b)).collect::<Vec<_>>();

@@ -249,6 +249,7 @@ fn tiny_text_layouts_fit_rankwise_and_gate_mtp_on_one_gpu() {
 
 fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record: cuteafd_core::MlaKvLayout) -> recipe::Settings {
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
+        prefill_members: Default::default(),
         device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, graph_buckets: BucketsMode::Auto, host_prefix: None,
@@ -340,6 +341,36 @@ fn solve(gpus: usize, sparks: usize, s: &recipe::Settings, spark_bytes: u64) -> 
 
 fn owner(plan: &p::ResolvedPlan, id: &str) -> u64 {
     plan.facts.allocations.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} not charged")).bytes
+}
+
+#[test]
+fn packed_text_charges_every_wave_and_refuses_incompatible_owners() {
+    use crate::families::ling3::workspace::{PrefillMembers, RankStep};
+    let cfg = cfg();
+    let mut s = settings(&cfg, 2, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.mtp = false;
+    s.context = p::Context::pinned(65536);
+    let solve_pair = |s: &recipe::Settings| solve(2, 2, s, 110 * GIB);
+    let single = solve_pair(&s).unwrap();
+    s.prefill_members = PrefillMembers::qualification(2);
+    let pair = solve_pair(&s).unwrap();
+    for gpu in 0..2 {
+        let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, 2, s.state).unwrap(), ranks: 2,
+            mla: true, context: s.context.maximum, drafter: false };
+        for wave in 0..s.prefill.waves {
+            let id = format!("ling3.r{gpu}.unit.{wave}");
+            assert_eq!(owner(&single, &id), step.unit_bytes(s.prefill.rows).unwrap());
+            assert_eq!(owner(&pair, &id), step.total(s.prefill_members.phase(), s.prefill.rows).unwrap());
+            assert!(owner(&pair, &id) > owner(&single, &id));
+        }
+    }
+    for bad in [
+        recipe::Settings { mtp: true, ..s.clone() }, recipe::Settings { vision: true, ..s.clone() },
+        recipe::Settings { record: cuteafd_core::MlaKvLayout::I4m, ..s.clone() },
+        recipe::Settings { slots: 1, ..s },
+    ] {
+        assert!(solve_pair(&bad).unwrap_err().to_string().contains("Ling packed prefill"));
+    }
 }
 
 #[test]
@@ -1330,6 +1361,7 @@ fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_r
     let inv = placement::inventory(&model, &input, 1, 2, cuteafd_loader_plan::plan::MediaMode::Auto).unwrap();
     let settings = recipe::Settings {
         context: p::Context::pinned(4096), pool: Some(4096), target: None, slots: 4, marks: 8,
+        prefill_members: Default::default(),
         device_sampling: true, target_head: p::serving::BlasHead::TensorLt,
         decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
         record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),

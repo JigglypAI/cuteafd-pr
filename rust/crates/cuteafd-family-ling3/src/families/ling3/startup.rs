@@ -174,6 +174,7 @@ fn settings(
         context: p::Context::resolve(context, pinned.then_some(context)),
         pool: args.pool_tokens, target: None, slots: resolved.concurrency as u64, marks: prefix.marks,
         decode_rows: resolved.decode_rows as u64,
+        prefill_members: resolved.prefill_members,
         prefill: p::PrefillShape { rows: resolved.prefill.unit_rows, waves: resolved.prefill.waves },
         record: resolved.record, state: resolved.kda_state,
         onboard: onboard_pin(args.rtx_expert_layers, cfg.routed_layers().len()),

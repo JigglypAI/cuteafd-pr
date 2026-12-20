@@ -122,6 +122,7 @@ pub struct Resolved {
     /// Per-request context cap.
     pub context: usize,
     pub prefill: PrefillPlan,
+    pub(super) prefill_members: cuteafd_loader_ling3::families::ling3::workspace::PrefillMembers,
     pub decode_graphs: bool,
     pub buckets: DecodeGraphBuckets,
     /// Native NextN drafts per round (0: no drafter).
@@ -207,6 +208,7 @@ pub fn resolve_for(args: &Args, cfg: &Ling3Config, spark_ranks: usize, fp8_spark
         rope,
         context,
         prefill,
+        prefill_members: Default::default(),
         decode_graphs: args.decode_graphs,
         buckets: args.decode_graph_buckets,
         mtp: usize::from(args.mtp),

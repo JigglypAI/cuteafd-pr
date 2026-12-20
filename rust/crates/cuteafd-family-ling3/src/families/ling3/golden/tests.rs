@@ -192,3 +192,78 @@ fn the_run_fails_on_gated_checks_and_verdicts_only() {
 fn the_last_page_counts_committed_rows_only() {
     assert_eq!([page_rows(1000, 0), page_rows(1000, 15), page_rows(1024, 15), page_rows(1, 0)], [64, 40, 64, 1]);
 }
+
+/// Run alone with the installed coordinator kit and live Spark peers. Supply
+/// ling3-golden arguments (without argv[0]) as a JSON string array. This is a
+/// byte identity diagnostic, independent of the generated-row fidelity gate.
+#[test]
+#[ignore = "requires SM120, Spark workers, a Ling checkpoint and CUTEAFD_LING3_PACKED_ARGS"]
+fn native_packed_text_matches_singleton_heads_and_cache() -> Result<()> {
+    use crate::shared::qwen::scheduler::PrefillSeq;
+    use cuteafd_loader_ling3::families::ling3::workspace::PrefillMembers;
+
+    cuteafd_bench::context::set_family("ling3");
+    let flags: Vec<String> = serde_json::from_str(&std::env::var("CUTEAFD_LING3_PACKED_ARGS")?)?;
+    let args = Cmd::try_parse_from(std::iter::once(String::from("ling3-golden")).chain(flags))?.args;
+    ensure!(!args.check_headers, "native packed text requires hardware execution");
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_ling3::FAMILIES)?;
+    let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
+    let (mut resolved, prefix) = serve::checked(&args.serve, &input, &cfg)?;
+    ensure!(resolved.mtp == 0 && !resolved.record.is_bms() && resolved.concurrency >= 2 && resolved.context >= 65,
+        "packed text needs two slots, 65 tokens of context and no NextN or BMS");
+    assert_eq!(resolved.prefill_members, PrefillMembers::default());
+    resolved.prefill_members = PrefillMembers::qualification(2);
+    let reference = load_published_reference(&args.golden, cfg.vocab, fidelity_dataset::LING3_CONFIG,
+        fidelity_dataset::LING3_MANIFEST_SHA256, "Ling")?;
+    let mut windows = reference.windows.iter().filter(|w| w.media.is_empty() && w.tokens.len() >= 65);
+    let x = &windows.next().context("first Ling text window")?.tokens[..65];
+    let y = &windows.find(|w| w.tokens[..61] != x[..61]).context("distinct Ling text window")?.tokens[..61];
+    let request = startup::Request { args: &args.serve, input: &input, cfg: &cfg, resolved, prefix };
+    startup::with_runtime(request, None, |runtime| {
+        let adapter = runtime.adapter;
+        let mut mounted = Mounted::new(adapter, runtime.prefix, runtime.resolved.concurrency)?;
+        (runtime.check_usage)()?;
+        let limits = adapter.checked_packed_limits()?.context("packed prefill unavailable")?;
+        ensure!(limits.rows >= 63, "packed unit must hold 63 rows");
+
+        // Keep the singleton cuts identical. Member zero crosses a page
+        // boundary while member one starts cold in the other KDA slot.
+        let mut expected = Vec::new();
+        for (slot, tokens, start) in [(0, x, 63), (1, y, 0)] {
+            let mut p = mounted.open(slot, tokens.len())?;
+            if start > 0 { mounted.prefill(&mut p, &tokens[..start], 1, 0)?; }
+            let head = mounted.prefill(&mut p, &tokens[start..], 1, 1)?;
+            expected.push((head, mounted.state(&p)?));
+            mounted.close(p)?;
+        }
+
+        let mut a = mounted.open(1, x.len())?;
+        let mut b = mounted.open(0, y.len())?;
+        mounted.prefill(&mut a, &x[..63], 1, 0)?;
+        let (mut da, mut db) = (scheduler::LingDraft::default(), scheduler::LingDraft::default());
+        let mut heads = Vec::new();
+        let results = adapter.prefill_packed(&mut [
+            PrefillSeq { placement: &mut a, tokens: &x[63..], start: 63, next: None, draft: &mut da, neural: false },
+            PrefillSeq { placement: &mut b, tokens: y, start: 0, next: None, draft: &mut db, neural: false },
+        ], mounted.cache()?.0.pool(), &mut |i, logits| {
+            ensure!(i == heads.len() && logits.rows == 1, "unexpected packed head {i}");
+            heads.push(logits.to_host(adapter.library())?);
+            Ok(Ok(()))
+        })?;
+        ensure!(results.len() == 2 && heads.len() == 2, "missing packed outputs");
+        for result in results { result?; }
+        assert_eq!((a.len, b.len), (x.len(), y.len()));
+        for (i, p) in [a, b].into_iter().enumerate() {
+            let (head, state) = &expected[i];
+            let differences = identity::row_differences(&heads[i..=i], head);
+            ensure!(differences.is_empty(), "member {i} {differences:?}");
+            let actual = mounted.state(&p)?;
+            ensure!(actual.len() == state.len(), "member {i} state extent changed");
+            for (part, want) in actual.iter().zip(state) {
+                ensure!(part == want, "member {i} differs at {}", want.name);
+            }
+            mounted.close(p)?;
+        }
+        Ok(())
+    })
+}
