@@ -1,4 +1,5 @@
 //! Immutable HF dataset fetches, checksum validation and sealed compact references.
+pub mod full;
 use crate::reference::{CompactPosition, Reference, Top, Window};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
