@@ -418,6 +418,7 @@ impl Client {
         if let Some((id, _)) = &registered {
             request = request.set(probe::HEADER, id);
         }
+        let sent = std::time::SystemTime::now();
         let started = Instant::now();
         let response = match self.authorize(request).send_string(&body.to_string()) {
             Ok(response) => response,
@@ -433,6 +434,7 @@ impl Client {
             Err(error) => return Err(error).context("chat request"),
         };
         let mut chat = Chat::default();
+        let mut response_id = None;
         let (mut first, mut last, mut reasoning_end) = (None::<f64>, None::<f64>, None::<f64>);
         let mut finish_reason = None;
         let mut tool_calls: Vec<Value> = Vec::new();
@@ -466,6 +468,10 @@ impl Client {
                 bail!("stream error: {error}");
             }
             if let Some(usage) = event.get("usage").filter(|u| !u.is_null()) {
+                // The final usage chunk has the same ID as the streamed tokens,
+                // including when speculation is off. Never retain arbitrary IDs.
+                response_id = event["id"].as_str().and_then(|id| id.strip_prefix("chatcmpl-"))
+                    .and_then(|suffix| uuid::Uuid::parse_str(suffix).ok());
                 chat.usage = usage.clone();
             }
             let Some(choice) = event["choices"].get(0) else { continue };
@@ -505,6 +511,10 @@ impl Client {
         let number = |v: &Value| v.as_u64().unwrap_or(0);
         let cycles = usage["speculation"]["cycles"].as_u64().filter(|&n| n > 0);
         chat.timing = StreamTiming {
+            request_window: response_id.and_then(|id| Some(crate::report::RequestWindow {
+                request_id: format!("chatcmpl-{id}"),
+                sent_unix_us: sent.duration_since(std::time::UNIX_EPOCH).ok()?.as_micros().try_into().ok()?,
+            })),
             opening: if chat.reasoning.is_empty() { &chat.content } else { &chat.reasoning }.chars().take(120).collect(),
             tokens_per_cycle: cycles.map(|n| number(&usage["completion_tokens"]).saturating_sub(1) as f64 / n as f64),
             speculation: usage.get("speculation").filter(|v| v.is_object()).cloned(),
@@ -859,6 +869,7 @@ mod tests {
         let cold = client.chat(body, Some(ProbeSpec { cold: true, ..Default::default() })).unwrap();
         assert_eq!(cold.timing.cached_tokens, 0);
         assert_eq!(cold.timing.ttft_s, 0.25);
+        assert!(cold.timing.request_window.is_none(), "legacy probe");
         assert!(cold.probe.unwrap().cold);
         server.join().unwrap();
     }
@@ -905,6 +916,7 @@ mod tests {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let id = uuid::Uuid::new_v4();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -931,14 +943,23 @@ mod tests {
             reader.read_exact(&mut bytes).unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(request["stream"], true);
-            let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"cold\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":72,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n";
+            let event = json!({"choices":[{"delta":{"content":"cold"},"finish_reason":"stop"}]});
+            let usage = json!({"id":format!("chatcmpl-{id}"),"choices":[],
+                "usage":{"prompt_tokens":72,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}});
+            let reply = format!("data: {event}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()).unwrap();
         });
         let key = cuteafd_api::openai::auth::ApiKey::new("bench-key").unwrap();
         let client = Client::new(&base, None, Arc::new(AtomicBool::new(false))).with_api_key(Some(key));
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let before = now();
         let chat = client.chat_cold(json!({"messages":[{"role":"user","content":"prompt"}]})).unwrap();
         server.join().unwrap();
+        let timing: StreamTiming = serde_json::from_value(json!(chat.timing)).unwrap();
+        let window = timing.request_window.unwrap();
+        assert_eq!(window.request_id, format!("chatcmpl-{id}"));
+        assert!((before..=now()).contains(&window.sent_unix_us));
         assert_eq!(chat.content, "cold");
         assert_eq!(chat.timing.prompt_tokens, 72);
         assert_eq!(chat.timing.cached_tokens, 0);

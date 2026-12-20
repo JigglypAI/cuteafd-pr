@@ -230,6 +230,8 @@ pub struct LevelWindowSummary {
 /// One timed cold-prefill attempt within a window (0 = initial, 1..=N = bounded retries).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PrefillAttempt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_window: Option<crate::report::RequestWindow>,
     pub attempt: u32,
     pub prompt_tokens: u64,
     pub tok_s: f64,
@@ -324,6 +326,8 @@ pub struct Point {
 /// One cold prefill at a chosen length (after one untimed warm request there).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PrefillPoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_window: Option<crate::report::RequestWindow>,
     /// Requested prompt tokens.
     pub length: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1310,6 +1314,7 @@ fn prefill_with_policy(
                 prompt_tokens: t.prompt_tokens,
                 tok_s: t.prefill_tok_s(),
                 ttft_s: t.ttft_s,
+                request_window: t.request_window,
                 prompt_sha256: Some(prompt_sha.clone()),
                 thermal,
                 fabric,
@@ -1325,6 +1330,7 @@ fn prefill_with_policy(
         let (selected_idx, contaminated) = select_health_index(attempts.iter().map(|a| &a.window_health), policy);
         let selected = &attempts[selected_idx];
         points.push(PrefillPoint {
+            request_window: selected.request_window.clone(),
             length,
             label: (length == tail).then(|| "8K w/tail".into()),
             shape: Some(crate::prefill::shape(selected.prompt_tokens, unit)),
@@ -2659,6 +2665,10 @@ mod tests {
                         assert_eq!(body["spec"]["cold"], true);
                         seen_probes.lock().unwrap().push(chat_body["messages"][0]["content"].as_str().unwrap().to_string());
                         let chat = crate::client::Chat { timing: crate::report::StreamTiming {
+                            request_window: Some(crate::report::RequestWindow {
+                                request_id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                                sent_unix_us: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64,
+                            }),
                             prompt_tokens: count(), completion_tokens: 1, ttft_s: 0.2, ..Default::default()
                         }, ..Default::default() };
                         ("application/json", serde_json::to_string(&chat).unwrap())
@@ -2695,6 +2705,9 @@ mod tests {
         assert_eq!(pts[0].selected_attempt, Some(1));
         assert!(!pts[0].contaminated);
         assert_eq!(pts[0].prompt_sha256, pts[0].attempts[0].prompt_sha256);
+        assert!(pts[0].request_window.is_some());
+        assert_eq!(pts[0].request_window, pts[0].attempts[1].request_window);
+        assert_ne!(pts[0].request_window, pts[0].attempts[0].request_window);
         assert_eq!(pts[0].prompt_sha256, pts[0].attempts[1].prompt_sha256);
     }
 

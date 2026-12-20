@@ -994,9 +994,20 @@ pub struct PrefillShape {
     pub tail_rows: u64,
 }
 
+/// Join a client window to coordinator prefill_timing by response ID.
+/// Add the enclosing monotonic ttft_s to sent_unix_us (after converting units)
+/// for the first token. Remote probes use the serving process's client clock.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestWindow {
+    pub request_id: String,
+    pub sent_unix_us: u64,
+}
+
 /// One streamed request as the client saw it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct StreamTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_window: Option<RequestWindow>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub opening: String,
     #[serde(default)]
