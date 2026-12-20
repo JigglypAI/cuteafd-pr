@@ -39,9 +39,16 @@ fn check_interior(
     let required = match (phase, packed_max, singleton) {
         (Phase::Decode, None, None) => false,
         (Phase::Prefill, Some(widest), None) => widest > page,
-        (Phase::Prefill, None, Some(BmsSingleton { start, call_end })) => {
-            let end = start.checked_add(rows).context("BMS frontier overflow")?;
-            let seals = cuteafd_core::prefill_seals(start..end, call_end)?;
+        (Phase::Prefill, None, Some(scope)) => {
+            ensure!(
+                rows == scope.rows,
+                "BMS singleton launch has {rows} rows, expected {}", scope.rows
+            );
+            let BmsSingleton { start, rows, call_end } = scope;
+            let end = start.checked_add(rows).context("BMS singleton frontier overflow")?;
+            ensure!(end <= call_end, "BMS singleton end {end} exceeds call end {call_end}");
+            let seals = cuteafd_core::prefill_seals(start..end, call_end)
+                .context("invalid BMS singleton unit")?;
             // A resumed page seals from staging only after attention.
             start % page == 0 && !seals.before.is_empty()
         }
@@ -483,10 +490,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bms_launch_rejects_inconsistent_singleton_scope_even_with_seals() {
+        let page = cuteafd_core::KV_BMS_SEAL_ROWS;
+        let scope = BmsSingleton { start: 0, rows: page, call_end: 3 * page };
+        let launch = |rows, scope| check_interior(Phase::Prefill, rows, None, Some(scope), true);
+        // Both widths would require seals, but only one matches the planned member.
+        assert!(launch(2 * page, scope).is_err());
+        let short_call = BmsSingleton { call_end: page - 1, ..scope };
+        assert!(launch(page, short_call).unwrap_err().to_string().contains("exceeds call end"));
+        assert!(launch(page, BmsSingleton { start: usize::MAX, ..scope }).is_err());
+    }
+
+    #[test]
     fn bms_launch_requires_exact_interior_seal_presence() -> Result<()> {
         let page = cuteafd_core::KV_BMS_SEAL_ROWS;
         let check = |start, rows, call_end, present| {
-            let scope = BmsSingleton { start, call_end };
+            let scope = BmsSingleton { start, rows, call_end };
             check_interior(Phase::Prefill, rows, None, Some(scope), present)
         };
         // Equal launch widths on opposite sides of a call boundary.

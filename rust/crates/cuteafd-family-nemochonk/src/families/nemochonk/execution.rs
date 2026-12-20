@@ -3054,13 +3054,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.upload_tables(false, unit.slot, &tables)?;
         self.embed_wide(false, unit.slot, unit.slot, tokens, media)?;
         if let Some(batch) = &staged {
-            for rank in &self.ranks {
-                rank.units[unit.slot].bms_singleton.set(Some(workspace::BmsSingleton {
-                    start,
-                    call_end,
-                }));
-            }
+            // Publish the singleton scope only after every rank is ready.
             batch.upload_interior(&self.ranks, unit.slot)?;
+            let scope = workspace::BmsSingleton { start, rows, call_end };
+            for rank in &self.ranks {
+                rank.units[unit.slot].bms_singleton.set(Some(scope));
+            }
         }
         self.unit_state[unit.slot] = Some(UnitState {
             staged,

@@ -438,6 +438,7 @@ mod tests {
                 unit.reset_step_state();
                 unit.bms_singleton.set(Some(BmsSingleton {
                     start: 0,
+                    rows: 129,
                     call_end: 129,
                 }));
                 fixture.record_program_launches(&library)?;

@@ -77,6 +77,8 @@ pub fn carve(step: &RankStep<'_>, phase: Phase, rows: usize) -> Result<(Vec<(&'s
 #[derive(Clone, Copy)]
 pub(super) struct BmsSingleton {
     pub start: usize,
+    /// Row count of the single request validated by Batch::singleton.
+    pub rows: usize,
     pub call_end: usize,
 }
 
