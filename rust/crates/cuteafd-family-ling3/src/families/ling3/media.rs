@@ -13,6 +13,7 @@ pub struct StillProcessor {
     markers: SpanExpander,
     hidden: usize,
     video: [u32; 3],
+    snapshot: std::path::PathBuf,
 }
 
 impl StillProcessor {
@@ -57,6 +58,7 @@ impl StillProcessor {
             markers,
             hidden: cfg.hidden,
             video,
+            snapshot: snapshot.to_owned(),
         })
     }
 
@@ -64,11 +66,84 @@ impl StillProcessor {
         self.preparer.clone()
     }
 
-    /// Position-only qualification of one clip in a fully expanded prompt.
-    /// As in encode_ling_video_into, H/W count patches before spatial merge.
-    /// Bailing e3042e5f _expand_video_tokens wraps each temporal pair in its
-    /// own vision markers. Timestamps and wrappers are ordinary text rows.
-    pub fn video_positions(&self, tokens: &[u32], [frames, h, w]: [usize; 3]) -> Result<Positions> {
+    /// Private qualification only. The e3042e5f chat template emits one
+    /// video_start / video_pad / video_end triple. Supply one timestamp per
+    /// sampled RGB frame before temporal padding, plus original frame count and pre-merge patch H/W.
+    pub fn expand_video(
+        &self,
+        template: &[u32],
+        timestamps: &[f64],
+        shape: [usize; 3],
+        context: usize,
+    ) -> Result<(Vec<u32>, Positions)> {
+        let [pad, start, end] = self.video;
+        let at = template
+            .windows(3)
+            .position(|w| w == [start, pad, end])
+            .context("missing wrapped Ling video placeholder")?;
+        let suffix = &template[at + 3..];
+        let markers = self.markers;
+        ensure!(
+            template[..at]
+                .iter()
+                .chain(suffix)
+                .all(|&id| id < markers.vocabulary
+                    && !self.video.contains(&id)
+                    && ![markers.placeholder, markers.start, markers.end].contains(&id)),
+            "expected exactly one Ling clip without images"
+        );
+        ensure!(
+            timestamps.len() == shape[0],
+            "Ling frame count and timestamps disagree"
+        );
+        let (_, _, len) = self.video_grid(shape)?;
+        ensure!(
+            timestamps.iter().all(|&t| t.is_finite() && t >= 0.0)
+                && timestamps.windows(2).all(|pair| pair[0] <= pair[1]),
+            "invalid Ling frame timestamps"
+        );
+        let config: serde_json::Value =
+            cuteafd_loader_io::read_json_file(&self.snapshot.join("preprocessor_config.json"))?;
+        ensure!(
+            config["use_interleaved_frame_timestamp"] == true
+                && self.preparer.config().temporal == 2,
+            "expected interleaved Ling video pairs"
+        );
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(&self.snapshot)?;
+        ensure!(
+            tokenizer.added_token_ids(&[
+                "<|video_start|>",
+                "<|video_pad|>",
+                "<|video_end|>",
+                "<|vision_start|>",
+                "<|vision_end|>"
+            ]) == [start, pad, end, markers.start, markers.end],
+            "Ling video tokenizer and config disagree"
+        );
+        let mut remaining = context
+            .checked_sub(template.len() - 1)
+            .context("Ling video exceeds context")?;
+        let mut tokens = template[..at + 1].to_vec();
+        for pair in timestamps.chunks(2) {
+            // The native odd tail repeats its last frame, including its time.
+            let seconds = (pair[0] + pair[pair.len() - 1]) / 2.0;
+            ensure!(seconds.is_finite(), "Ling pair timestamp overflow");
+            let ids = tokenizer.encode_ids(&format!("<{seconds:.1} seconds>"))?;
+            remaining = remaining
+                .checked_sub(ids.len() + 2)
+                .and_then(|n| n.checked_sub(len))
+                .context("Ling video exceeds context")?;
+            tokens.extend(ids);
+            tokens.push(markers.start);
+            tokens.extend(std::iter::repeat_n(pad, len));
+            tokens.push(markers.end);
+        }
+        tokens.extend_from_slice(&template[at + 2..]);
+        let positions = self.video_positions(&tokens, shape)?;
+        Ok((tokens, positions))
+    }
+
+    fn video_grid(&self, [frames, h, w]: [usize; 3]) -> Result<(usize, usize, usize)> {
         let config = self.preparer.config();
         let (height, width, len) = config
             .token_geometry()
@@ -78,6 +153,16 @@ impl StillProcessor {
             frames > 0 && len <= config.max_image_tokens,
             "invalid Ling video extent"
         );
+        Ok((height, width, len))
+    }
+
+    /// Position-only qualification of one clip in a fully expanded prompt.
+    /// As in encode_ling_video_into, H/W count patches before spatial merge.
+    /// Bailing e3042e5f _expand_video_tokens wraps each temporal pair in its
+    /// own vision markers. Timestamps and wrappers are ordinary text rows.
+    pub fn video_positions(&self, tokens: &[u32], [frames, h, w]: [usize; 3]) -> Result<Positions> {
+        let config = self.preparer.config();
+        let (height, width, len) = self.video_grid([frames, h, w])?;
         let mut positions = Positions::default();
         let mut offset = 0;
         let pad = self.video[0];
@@ -358,16 +443,75 @@ mod tests {
         StillProcessor::bind(&fixture, prep)
     }
 
+    const VIDEO_ORACLE: [u32; 30] = [
+        157160, 27, 15, 13, 20, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909, 156909,
+        157159, 27, 17, 13, 15, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909, 156909,
+        157159, 157161,
+    ];
+
+    #[test]
+    #[ignore = "requires CUTEAFD_LING_VISION_SNAPSHOT, no GPU"]
+    fn ling_clip_expansion_matches_official_processor() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+        let (processor, _) =
+            StillProcessor::load(&root, root.file_name().unwrap().to_str().unwrap(), 120, 64)?;
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(&root)?;
+        let clip = "<|video_start|><|video_pad|><|video_end|>";
+        let template = tokenizer.encode_ids(clip)?;
+        for times in [&[0., 1., 2.][..], &[0., 1., 1.5, 2.5]] {
+            let (tokens, positions) =
+                processor.expand_video(&template, times, [times.len(), 4, 6], 30)?;
+            assert_eq!(tokens, VIDEO_ORACLE);
+            assert_eq!(positions.rows(30, 1)?, [24; 3]);
+            assert!(
+                processor
+                    .expand_video(&template, times, [times.len(), 4, 6], 29)
+                    .is_err()
+            );
+            assert!(processor.prepare(request(vec![]), tokens, 64).is_err());
+        }
+        assert!(
+            processor
+                .expand_video(&template, &[0., 1., 2.], [4, 4, 6], 64)
+                .is_err()
+        );
+        let wrapped = tokenizer.encode_ids(&format!("Before{clip}After"))?;
+        let (tokens, _) = processor.expand_video(&wrapped, &[0., 1., 2.], [3, 4, 6], 64)?;
+        let expected = [
+            tokenizer.encode_ids("Before")?,
+            VIDEO_ORACLE.to_vec(),
+            tokenizer.encode_ids("After")?,
+        ]
+        .concat();
+        assert_eq!(tokens, expected);
+        for bad in [
+            "<|video_pad|>",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+            &format!("{clip}{clip}"),
+            &format!("{clip}<|image_pad|>"),
+        ] {
+            assert!(
+                processor
+                    .expand_video(&tokenizer.encode_ids(bad)?, &[0.], [1, 4, 6], 64)
+                    .is_err()
+            );
+        }
+        for times in [&[][..], &[f64::NAN], &[-1.], &[1., 0.]] {
+            assert!(
+                processor
+                    .expand_video(&template, times, [times.len(), 4, 6], 64)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn ling_video_positions_match_interleaved_bailing_grids() -> Result<()> {
         let processor = fixture_processor()?;
         // inclusionAI/Ling-3.2-flash e3042e5f, _expand_video_tokens + tokenizer.json
         // + get_rope_index for [2,4,6] with pair timestamps 0.5 and 2.0 seconds.
-        let tokens = [
-            157160, 27, 15, 13, 20, 10118, 29, 157158, 156909, 156909, 156909, 156909, 156909,
-            156909, 157159, 27, 17, 13, 15, 10118, 29, 157158, 156909, 156909, 156909, 156909,
-            156909, 156909, 157159, 157161,
-        ];
+        let tokens = VIDEO_ORACLE;
         let axes: [[i64; 30]; 3] = [
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 19,
