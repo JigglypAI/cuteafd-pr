@@ -1,6 +1,10 @@
 //! Private Ling vision qualification. Public startup and the LM adapter
 //! remain text-only until feature injection and device admission are qualified.
-use crate::shared::{probe, qwen::scheduler::Prompt, vision::TowerSpec};
+use crate::shared::{
+    probe,
+    qwen::scheduler::Prompt,
+    vision::{TowerSpec, VitRuntime},
+};
 use anyhow::{Context, Result, ensure};
 use cuteafd_api::openai::{NativeRequest, media::MediaPreparer};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
@@ -14,6 +18,35 @@ pub struct StillProcessor {
     hidden: usize,
     video: [u32; 3],
     snapshot: std::path::PathBuf,
+}
+
+/// One sampled clip, already resized to a common canvas. RGB8 is tightly
+/// packed THWC with no temporal padding. Dimensions are pixels, not patches.
+#[derive(Clone, Copy)]
+pub struct DecodedClip<'a> {
+    pub rgb: &'a [u8],
+    pub frames_hw: [usize; 3],
+    pub timestamps: &'a [f64],
+}
+
+/// Complete private qualification result. No still cache identities.
+pub struct EncodedClip {
+    pub tokens: Vec<u32>,
+    pub positions: Positions,
+    features: Vec<u16>,
+    grid_elements: usize,
+}
+
+impl EncodedClip {
+    /// Each BF16 grid replaces exactly the indicated prompt rows, skipping
+    /// interleaved timestamp text and wrappers.
+    pub fn grids(&self) -> impl ExactSizeIterator<Item = (std::ops::Range<usize>, &[u16])> {
+        self.positions
+            .0
+            .iter()
+            .map(|g| g.start..g.end)
+            .zip(self.features.chunks_exact(self.grid_elements))
+    }
 }
 
 impl StillProcessor {
@@ -64,6 +97,62 @@ impl StillProcessor {
 
     pub fn preparer(&self) -> Arc<MediaPreparer> {
         self.preparer.clone()
+    }
+
+    /// Encode with the already admitted Ling owner. Only publish the prompt
+    /// and its projected rows after every temporal group has completed.
+    pub fn encode_video(
+        &self,
+        tower: &mut VitRuntime,
+        template: &[u32],
+        clip: DecodedClip<'_>,
+        context: usize,
+    ) -> Result<EncodedClip> {
+        self.encode_video_with(template, clip, context, |shape, output| {
+            let lut = self.preparer.config().normalization_parameters();
+            tower.encode_ling_video_into(clip.rgb, shape, &lut, output)?;
+            Ok(())
+        })
+    }
+
+    fn encode_video_with(
+        &self,
+        template: &[u32],
+        clip: DecodedClip<'_>,
+        context: usize,
+        encode: impl FnOnce([usize; 3], &mut [u16]) -> Result<()>,
+    ) -> Result<EncodedClip> {
+        let [frames, height, width] = clip.frames_hw;
+        let patch = self.preparer.config().patch as usize;
+        ensure!(
+            height % patch == 0
+                && width % patch == 0
+                && height
+                    .checked_mul(width)
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| n.checked_mul(frames))
+                    == Some(clip.rgb.len()),
+            "Ling clip requires complete tightly packed RGB8 frames"
+        );
+        let shape = [frames, height / patch, width / patch];
+        let (tokens, positions) = self.expand_video(template, clip.timestamps, shape, context)?;
+        let grid = positions.0.first().context("missing Ling video grid")?;
+        let grid_elements = (grid.end - grid.start)
+            .checked_mul(self.hidden)
+            .context("Ling video grid stride")?;
+        let elements = grid_elements
+            .checked_mul(positions.0.len())
+            .context("Ling video feature extent")?;
+        let mut features = Vec::new();
+        features.try_reserve_exact(elements)?;
+        features.resize(elements, 0);
+        encode(shape, &mut features)?;
+        Ok(EncodedClip {
+            tokens,
+            positions,
+            features,
+            grid_elements,
+        })
     }
 
     /// Private qualification only. The e3042e5f chat template emits one
@@ -458,17 +547,75 @@ mod tests {
         let tokenizer = cuteafd_loader_io::cached_tokenizer(&root)?;
         let clip = "<|video_start|><|video_pad|><|video_end|>";
         let template = tokenizer.encode_ids(clip)?;
-        for times in [&[0., 1., 2.][..], &[0., 1., 1.5, 2.5]] {
-            let (tokens, positions) =
-                processor.expand_video(&template, times, [times.len(), 4, 6], 30)?;
-            assert_eq!(tokens, VIDEO_ORACLE);
-            assert_eq!(positions.rows(30, 1)?, [24; 3]);
+        let image = fixture_image(&processor)?;
+        let rgb = image.rgb8.repeat(4);
+        let clip_input = DecodedClip {
+            rgb: &rgb,
+            frames_hw: [4, 64, 96],
+            timestamps: &[0., 1., 1.5, 2.5],
+        };
+        for bad in [
+            DecodedClip {
+                rgb: &rgb[..3 * image.rgb8.len()],
+                ..clip_input
+            },
+            DecodedClip {
+                timestamps: &[0., 1., 2.],
+                ..clip_input
+            },
+            DecodedClip {
+                frames_hw: [4, 48, 128],
+                ..clip_input
+            },
+            DecodedClip {
+                frames_hw: [4, 64, usize::MAX - 15],
+                ..clip_input
+            },
+        ] {
             assert!(
                 processor
-                    .expand_video(&template, times, [times.len(), 4, 6], 29)
+                    .encode_video_with(&template, bad, 30, |_, _| unreachable!())
                     .is_err()
             );
-            assert!(processor.prepare(request(vec![]), tokens, 64).is_err());
+        }
+        let failed = processor.encode_video_with(&template, clip_input, 30, |_, dst| {
+            dst[..6 * processor.hidden].fill(1);
+            anyhow::bail!("second grid failed")
+        });
+        assert_eq!(failed.err().unwrap().to_string(), "second grid failed");
+        for times in [&[0., 1., 2.][..], &[0., 1., 1.5, 2.5]] {
+            let input = DecodedClip {
+                rgb: &rgb[..times.len() * image.rgb8.len()],
+                frames_hw: [times.len(), 64, 96],
+                timestamps: times,
+            };
+            let result = processor.encode_video_with(&template, input, 30, |shape, dst| {
+                assert_eq!(shape, [times.len(), 4, 6]);
+                assert_eq!(dst.len(), 12 * processor.hidden);
+                Ok(())
+            })?;
+            assert_eq!(
+                result
+                    .grids()
+                    .map(|(span, grid)| (span, grid.len()))
+                    .collect::<Vec<_>>(),
+                [
+                    (8..14, 6 * processor.hidden),
+                    (22..28, 6 * processor.hidden)
+                ]
+            );
+            assert_eq!(result.tokens, VIDEO_ORACLE);
+            assert_eq!(result.positions.rows(30, 1)?, [24; 3]);
+            assert!(
+                processor
+                    .encode_video_with(&template, input, 29, |_, _| unreachable!())
+                    .is_err()
+            );
+            assert!(
+                processor
+                    .prepare(request(vec![]), result.tokens, 64)
+                    .is_err()
+            );
         }
         assert!(
             processor
@@ -547,14 +694,18 @@ mod tests {
         Ok(())
     }
 
-    fn exercise_async(processor: StillProcessor) -> Result<()> {
+    fn fixture_image(processor: &StillProcessor) -> Result<PreparedImage> {
         let prep = processor.preparer();
         let rgb = RgbImage {
             width: 95,
             height: 65,
             data: (0..95 * 65 * 3).map(|i| (i % 251) as u8).collect(),
         };
-        let image = Arc::new(prep.config().prepare_rgb(rgb, prep.encoder())?);
+        Ok(prep.config().prepare_rgb(rgb, prep.encoder())?)
+    }
+
+    fn exercise_async(processor: StillProcessor) -> Result<()> {
+        let image = Arc::new(fixture_image(&processor)?);
         let SpanExpander {
             start,
             placeholder: pad,

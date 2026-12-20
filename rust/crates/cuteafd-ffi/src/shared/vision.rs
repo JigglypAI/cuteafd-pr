@@ -407,7 +407,7 @@ pub struct NativeVision {
     _library: Arc<Library>,
     owner: *mut c_void,
     encode: Encode,
-    ling: bool,
+    ling_pair: Option<Encode>,
     ledger: Ledger,
     max_tokens: usize,
     output_width: usize,
@@ -526,9 +526,14 @@ impl NativeVision {
                 owner: std::ptr::null_mut(),
                 encode: *library.get::<Encode>(b"cuteafd_vision_encode")?,
                 ledger: *library.get::<Ledger>(b"cuteafd_vision_get_ledger")?,
+                // Older still-only libraries remain usable without the pair entry point.
+                ling_pair: if spec.abi_version == 2 && spec.reserved == LING_STILL
+                    && spec.tower.is_none() && spec.perception.is_none() {
+                    library.get::<Encode>(b"cuteafd_vision_encode_ling_pair").ok().map(|f| *f)
+                } else {
+                    None
+                },
                 _library: library,
-                ling: spec.abi_version == 2 && spec.reserved == LING_STILL
-                    && spec.tower.is_none() && spec.perception.is_none(),
                 max_tokens: spec.max_tokens as usize,
                 output_width: spec.output_width as usize,
                 patch_size: if spec.abi_version == 1 {

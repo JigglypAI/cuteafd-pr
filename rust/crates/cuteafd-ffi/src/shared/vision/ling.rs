@@ -1,4 +1,4 @@
-use super::{Encode, NativeVision, VisionError};
+use super::{NativeVision, VisionError};
 
 /// Native profile ID shared with LING_STILL in vision_qwen.cuh.
 pub const LING_STILL: u32 = 8;
@@ -14,19 +14,17 @@ impl NativeVision {
         lut: &[f32; 768],
         output: &mut [u16],
     ) -> Result<(), VisionError> {
-        if !self.ling {
-            return Err(VisionError::InvalidInput("expected a Ling vision owner"));
-        }
+        let pair = self.ling_pair.ok_or(VisionError::InvalidInput(
+            "expected a Ling vision owner with cuteafd_vision_encode_ling_pair",
+        ))?;
         let [frames, h, w] = frames_hw;
-        let (frame_bytes, grid_elements) =
-            clip_layout(frames_hw, self.max_tokens, rgb.len(), output.len())?;
-        // SAFETY: same signature as the still entry point. Resolve only for
-        // private video calls, keeping still-only libraries usable.
-        let pair = unsafe {
-            *self
-                ._library
-                .get::<Encode>(b"cuteafd_vision_encode_ling_pair")?
-        };
+        let (frame_bytes, grid_elements) = clip_layout(
+            frames_hw,
+            self.max_tokens,
+            self.output_width,
+            rgb.len(),
+            output.len(),
+        )?;
         for ((range, encode), dst) in temporal_groups(frames, frame_bytes, pair, self.encode)
             .zip(output.chunks_exact_mut(grid_elements))
         {
@@ -72,6 +70,7 @@ fn temporal_groups<T: Copy>(
 fn clip_layout(
     [frames, h, w]: [usize; 3],
     max_tokens: usize,
+    output_width: usize,
     rgb_bytes: usize,
     output_elements: usize,
 ) -> Result<(usize, usize), VisionError> {
@@ -82,7 +81,10 @@ fn clip_layout(
         return Err(invalid());
     }
     let frame_bytes = patches * 16 * 16 * 3;
-    let grid_elements = patches / 4 * 4096;
+    let grid_elements = (patches / 4)
+        .checked_mul(output_width)
+        .filter(|&n| n > 0)
+        .ok_or_else(invalid)?;
     if frame_bytes.checked_mul(frames) != Some(rgb_bytes)
         || grid_elements.checked_mul(frames.div_ceil(2)) != Some(output_elements)
     {
@@ -110,7 +112,7 @@ mod tests {
     fn ling_video_validates_full_clip_before_dispatch() {
         let bytes = 4 * 6 * 16 * 16 * 3;
         let elements = 6 * 4096;
-        let layout = |grid, input, output| clip_layout(grid, 6, input, output);
+        let layout = |grid, input, output| clip_layout(grid, 6, 4096, input, output);
         assert_eq!(
             layout([3, 4, 6], bytes * 3, elements * 2).unwrap(),
             (bytes, elements)
