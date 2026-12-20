@@ -170,7 +170,7 @@ pub fn bank_boundaries(oracle: &Oracle, reference: &str, kit: &str, world: usize
     layer: usize, stripe: usize, wide: Option<usize>, mut run: impl FnMut(usize, usize, Mode) -> Result<Vec<u8>>) -> Result<()> {
     let expected = oracle.reference(reference)?;
     let mut first = Vec::new();
-    for n in [1, 64, stripe].into_iter().chain(wide.map(|_| stripe + 1)) {
+    for n in [1, 2, 63, 64, stripe].into_iter().chain(wide.map(|_| stripe + 1)) {
         let eager = run(0, n, Mode::Eager)?;
         let graph = run(0, n, Mode::Graph)?;
         let metrics = metrics(&bf16_values(&eager), &expected[..n * HIDDEN])?;
