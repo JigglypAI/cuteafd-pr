@@ -215,19 +215,18 @@ fn writer_inputs(b: impl Fn(&str) -> Buffer) -> WriterInputs {
 
 /// Compare persistent bytes only. Rows in the seed see an open page even
 /// when the uninterrupted call would have sealed it before attention.
-#[derive(PartialEq)]
 struct State {
     banks: [Vec<u8>; 2],
     live_staging: Vec<u8>,
 }
 
 fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLayout,
-    capture: &Capture, devices: [i32;2], resume: Option<usize>) -> Result<State> {
-    capture.validate()?;
+    capture: &Capture, devices: [i32;2], rows: usize, resume: Option<usize>) -> Result<State> {
+    ensure!(rows <= capture.rows, "Kimi BMS replay exceeds capture");
     role.check_linked(programs)?;
     ensure!(devices[0] != devices[1] && role.arch==120, "private Kimi BMS harness requires separate SM120 devices");
     let sparse = capture.selected.is_some();
-    let plan = UnitPlan::new(format, capture.rows, resume)?;
+    let plan = UnitPlan::new(format, rows, resume)?;
     let tag = format.program_suffix();
     let reader = if sparse {format!("kimik31_sparse_mla_h96{tag}_m4096")}
         else {format!("kimik3_dense_mla_extend_h96{tag}_m4096")};
@@ -343,7 +342,7 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         let a=ranks[0].read(name)?;
         ensure!(a==ranks[1].read(name)?,"Kimi BMS private paired {name} differs");
         if name=="q_resid" {
-            ensure!(a==capture.q_resid,"Kimi BMS fused writer changed real FP8-KV normalized Q residual");
+            ensure!(a==capture.q_resid[..plan.rows*1536*2],"Kimi BMS fused writer changed real FP8-KV normalized Q residual");
         }
     }
     // Check whole before-sealed pages including headers against compact
@@ -380,7 +379,9 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         }
     }
     let mut live_staging = ranks[id%2].read("staging")?;
-    live_staging.truncate(plan.rows % PAGE * plan.owners[id%2].staging.channels * 2);
+    let live_bytes = plan.rows % PAGE * plan.owners[id%2].staging.channels * 2;
+    ensure!(live_bytes <= live_staging.len(), "Kimi BMS incomplete live staging");
+    live_staging.truncate(live_bytes);
     Ok(State { banks, live_staging })
 }
 
@@ -389,13 +390,12 @@ fn private_continuation_dispatches_absolute_capture_rows_on_each_owner() -> Resu
     for &format in MlaKvLayout::BMS {
         for rank in 0..2 {
             let end = (rank+1)*PAGE;
-            let start = end-1;
-            for rows in [end, end+1] {
+            for (start, rows) in [(end-PAGE+13, end-1), (end-1, end), (end-1, end+1)] {
                 let plan = UnitPlan::new(format, rows, Some(start))?;
                 let banks = 1 + usize::from(rows > end);
                 let extents = plan.extents(rank, true, 0)?;
                 let size = |key| extents.iter().find(|e| e.0 == key).unwrap().2;
-                assert_eq!(size("stage_slots"), rows * 4 * banks);
+                assert_eq!(size("stage_slots"), rows.max(PAGE) * 4 * banks);
                 assert_eq!(size("before_logical"), plan.owners[rank].commit_entries * 4 * banks);
                 let mut dispatched = Vec::new();
                 for call in &plan.calls {
@@ -403,14 +403,14 @@ fn private_continuation_dispatches_absolute_capture_rows_on_each_owner() -> Resu
                         dispatched.push(context.rows.clone());
                         if context.rows.start == start {
                             let owner = context.rank(rank)?;
-                            assert_eq!(owner.staging_slots, [0]);
+                            assert_eq!(owner.staging_slots, vec![0; end.min(rows) - start]);
                             assert_eq!(owner.before.staged.len(), usize::from(rows > end));
                             assert_eq!(owner.after.staged.len(), usize::from(rows == end));
                         }
                         Ok(())
                     })?;
                 }
-                let mut expected = vec![0..start, start..end];
+                let mut expected = vec![0..start, start..end.min(rows)];
                 if rows > end { expected.push(end..rows); }
                 assert_eq!(dispatched, expected);
             }
@@ -529,11 +529,36 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     let lib_path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CANONICAL_LIBRARY")?);
     let library=cuteafd_ffi::test_support::load_sealed_library(&lib_path)?;
     let programs=library.programs()?.with_manifest(&manifest_path)?;
+    capture.validate()?;
     for &format in MlaKvLayout::BMS {
-        let fresh = run(&programs,&role,format,&capture,[0,1],None)?;
-        for start in [PAGE-1, 2*PAGE-1].into_iter().filter(|&start| start < capture.rows) {
-            let resumed = run(&programs,&role,format,&capture,[0,1],Some(start))?;
-            ensure!(fresh == resumed, "Kimi BMS {format:?} compact or live staging bytes differ after row {start}");
+        let replay = |rows, start| run(&programs, &role, format, &capture, [0, 1], rows, start);
+        let compare = |fresh: &State, rows: usize, start: usize| -> Result<()> {
+            let resumed = replay(rows, Some(start))?;
+            for rank in 0..2 {
+                ensure!(fresh.banks[rank] == resumed.banks[rank],
+                    "Kimi BMS {format:?} compact bank {rank} differs for {start}..{rows}");
+            }
+            ensure!(fresh.live_staging == resumed.live_staging,
+                "Kimi BMS {format:?} live staging differs for {start}..{rows}");
+            Ok(())
+        };
+        let fresh = replay(capture.rows, None)?;
+        for end in [PAGE, 2 * PAGE] {
+            if end <= capture.rows {
+                compare(&fresh, capture.rows, end - 1)?;
+            }
+            // Keep the resumed page open on each parity owner. Compare all
+            // 13 inherited and 50 appended BF16 rows before a seal can
+            // discard them. Both dense and sparse captures are causal.
+            let rows = end - 1;
+            if rows <= capture.rows {
+                let start = end - PAGE + 13;
+                if rows == capture.rows {
+                    compare(&fresh, rows, start)?;
+                } else {
+                    compare(&replay(rows, None)?, rows, start)?;
+                }
+            }
         }
     }
     Ok(())
