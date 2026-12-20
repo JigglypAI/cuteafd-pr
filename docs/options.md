@@ -172,6 +172,15 @@ minus full KL delta and upper-bound differences. Agreement requires both within
 0.0001 nat and matching path diagnostics. Exit zero means the diagnostic completed.
 Agreement alone does not qualify a precision change or alter the reference.
 
+For the separate agentic replay check, use
+`scripts/bench/bench-agentic-session.py replay --require-valid-tools --recording FILE --output REPORT`
+on each live arm with the same recording, label and generation settings.
+Use `--api-key-file` for authentication. Compare the recording SHA-256 and
+per-turn request hashes across arms. This mode requires `jsonschema`, completed
+streams, at least one generated tool call per run and zero invalid calls.
+Retain each job's server settings and exit status alongside its report.
+Teacher-forced scores cannot establish replay validity.
+
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
 three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.

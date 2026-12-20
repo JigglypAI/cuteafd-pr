@@ -332,16 +332,18 @@ class Workspace:
             return f"error: {error}", None
 
 
-def validate_call(name: str, arguments: str) -> str | None:
+def validate_call(name: str, arguments: str, *, strict: bool = False) -> str | None:
     if name not in TOOL_SCHEMAS:
         return f"unknown tool {name!r}"
     try:
-        args = json.loads(arguments or "{}")
+        args = json.loads(arguments if strict else arguments or "{}")
     except json.JSONDecodeError as error:
         return f"arguments are not JSON: {error}"
     try:
         import jsonschema
     except ImportError:
+        if strict:
+            raise
         schema = TOOL_SCHEMAS[name]["parameters"]
         missing = [key for key in schema["required"] if key not in args]
         return f"arguments do not match the schema: missing {missing}" if missing else None
@@ -402,7 +404,7 @@ def stream_turn(base: str, body: dict, api_key: str | None = None, clock=time.pe
     return result
 
 
-def turn_metrics(result: dict, previous: dict | None, turn: int, wall: float) -> dict:
+def turn_metrics(result: dict, previous: dict | None, turn: int, wall: float, *, strict: bool = False) -> dict:
     usage = result.get("usage") or {}
     prompt = usage.get("prompt_tokens")
     hit = usage.get("prompt_cache_hit_tokens")
@@ -410,7 +412,8 @@ def turn_metrics(result: dict, previous: dict | None, turn: int, wall: float) ->
     first, finish = result.get("first_output_seconds"), result.get("finish_seconds")
     decode = (completion - 1) / (finish - first) if completion and first is not None and finish and finish > first else None
     prefill = prompt - hit if prompt is not None and hit is not None else None
-    problems = [problem for call in result["calls"] if (problem := validate_call(call["name"], call["arguments"]))]
+    problems = [problem for call in result["calls"]
+                if (problem := validate_call(call["name"], call["arguments"], strict=strict))]
     metrics = dict(turn=turn, prompt_tokens=prompt, hit_tokens=hit, completion_tokens=completion,
                    hit_ratio=hit / prompt if prompt and hit is not None else None, prefill_tokens=prefill,
                    ttft_s=first, prefill_tps=prefill / first if prefill and first else None, decode_tps=decode,
@@ -545,8 +548,13 @@ def replay_session(args, session: dict, repeat: int) -> dict:
         messages = with_nonce(session["messages"][: recorded["messages"]], value)
         max_tokens = args.max_tokens if args.max_tokens_from != "recording" else max(1, recorded["completion_tokens"] or 1)
         started = time.perf_counter()
-        result = stream_turn(args.base_url, request_body(args, messages, max_tokens), args.api_key)
-        metrics = turn_metrics(result, previous, turn, time.perf_counter() - started)
+        body = request_body(args, messages, max_tokens)
+        result = stream_turn(args.base_url, body, args.api_key)
+        metrics = turn_metrics(result, previous, turn, time.perf_counter() - started, strict=args.require_valid_tools)
+        if args.require_valid_tools:
+            metrics["request_sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+            metrics["complete"] = result["done"] and result["finish_reason"] == (
+                "tool_calls" if result["calls"] else "stop")
         metrics["same_tool_calls"] = metrics["tool_calls"] == recorded["tool_calls"]
         turns.append(metrics)
         previous = metrics
@@ -654,6 +662,8 @@ def main(argv: list[str] | None = None) -> int:
                            help="with --chain-tasks: start no turn after this many seconds (the session so far is kept)")
         else:
             p.add_argument("--recording", type=Path, required=True)
+            p.add_argument("--require-valid-tools", action="store_true",
+                           help="fail replay on incomplete streams, zero calls or any invalid tool JSON/schema")
             p.add_argument("--max-tokens-from", choices=["flag", "recording"], default="flag",
                            help="cap each replayed turn at --max-tokens or at its recorded completion length")
     s = sub.add_parser("summary")
@@ -687,7 +697,21 @@ def main(argv: list[str] | None = None) -> int:
     report = dict(mode=args.mode, base_url=args.base_url, model=args.model, label=args.label,
                   echo_reasoning=args.echo_reasoning, max_tokens=args.max_tokens, runs=[], started=time.time())
     if args.mode == "replay":
-        recording = json.loads(args.recording.read_text())
+        source = args.recording.read_bytes()
+        recording = json.loads(source)
+        if args.require_valid_tools:
+            try:
+                import jsonschema  # noqa: F401 - verify availability before live requests
+            except ImportError:
+                parser.error("--require-valid-tools needs jsonschema")
+            if args.repeats < 1 or min(args.concurrency) < 1:
+                parser.error("--require-valid-tools needs positive repeats and concurrency")
+            if args.extra_body and {"messages", "tools", "tool_choice", "n"} & json.loads(args.extra_body).keys():
+                parser.error("--require-valid-tools needs the recorded messages, tools and one response per turn")
+            if (recording.get("mode") != "record" or recording.get("partial") or recording.get("tools") != TOOLS
+                    or not recording.get("sessions") or not all(s.get("turns") for s in recording["sessions"])):
+                parser.error("--require-valid-tools needs a complete recording with matching tool schemas")
+            report["recording_sha256"] = hashlib.sha256(source).hexdigest()
         report["recording"] = str(args.recording)
         items = recording["sessions"]
         run_one = lambda repeat: (lambda session: replay_session(args, session, repeat))
@@ -710,6 +734,13 @@ def main(argv: list[str] | None = None) -> int:
     report["summary"] = summarize(report["runs"])
     args.output.write_text(json.dumps(report, indent=1) + "\n")
     print(render(report["summary"]))
+    if args.mode == "replay" and args.require_valid_tools:
+        for run in report["runs"]:
+            turns = [turn for session in run["sessions"] for turn in session["turns"]]
+            if (not any(t["tool_calls"] for t in turns)
+                    or any(not t["complete"] or t["invalid_tool_calls"] for t in turns)):
+                print("Tool replay failed: incomplete stream, no tool calls or invalid arguments", file=sys.stderr)
+                return 1
     return 0
 
 

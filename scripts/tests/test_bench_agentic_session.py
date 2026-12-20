@@ -109,6 +109,47 @@ def scripted_server(bench, monkeypatch, replies):
     return bodies
 
 
+def test_strict_live_replay_checks_each_run_and_needs_complete_tool_evidence(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+
+    bench = load()
+    recording = tmp_path / "record.json"
+    output = tmp_path / "result.json"
+    call = {"id": "r", "name": "read_file", "arguments": '{"path":"README.md"}'}
+    valid = {"calls": [call]}
+    scripted_server(bench, monkeypatch, [valid, {"content": "Done"}])
+    assert bench.main(["record", "--seeds", "0", "--output", str(recording)]) == 0
+    args = ["replay", "--recording", str(recording), "--output", str(output), "--require-valid-tools"]
+    scripted_server(bench, monkeypatch, [valid])
+    assert bench.main(args) == 0
+    evidence = json.loads(output.read_text())
+    assert evidence["recording_sha256"] == hashlib.sha256(recording.read_bytes()).hexdigest()
+    turns = evidence["runs"][0]["sessions"][0]["turns"]
+    assert len({t["request_sha256"] for t in turns}) == 2
+    for invalid in ["", "{", '{"path":42}']:
+        scripted_server(bench, monkeypatch, [valid, {"calls": [dict(call, arguments=invalid)]}])
+        assert bench.main(args) == 1
+    scripted_server(bench, monkeypatch, [valid, valid, {"content": "Done"}])
+    assert bench.main([*args, "--repeats", "2"]) == 1
+    scripted_server(bench, monkeypatch, [valid])
+    stream = bench.stream_turn
+    monkeypatch.setattr(bench, "stream_turn", lambda *a: dict(stream(*a), done=False))
+    assert bench.main(args) == 1
+    with pytest.raises(SystemExit):
+        bench.main([*args, "--extra-body", '{"tools":[]}'])
+    bad = json.loads(recording.read_text())
+    bad["partial"] = True
+    recording.write_text(json.dumps(bad))
+    with pytest.raises(SystemExit):
+        bench.main(args)
+    bad.pop("partial")
+    recording.write_text(json.dumps(bad))
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+    with pytest.raises(SystemExit):
+        bench.main(args)
+
+
 def test_record_then_replay_sends_identical_prompts_per_repeat(tmp_path, monkeypatch):
     bench = load()
     fix = {"path": "ledger/money.py", "old_string": "        return -quotient - (1 if remainder else 0)",
