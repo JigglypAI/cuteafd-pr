@@ -21,10 +21,16 @@ struct Buffer {
   }
   ~Buffer() { cudaFree(allocation); }
   Buffer(const Buffer&) = delete;
-  void Fill(int value) { Check(cudaMemset(data, value, bytes)); }
+  // Setup uses the default stream. Memsets and staged host copies may return
+  // before device completion, and the nonblocking test stream never waits for it.
+  void Fill(int value) {
+    Check(cudaMemset(data, value, bytes));
+    Check(cudaStreamSynchronize(nullptr));
+  }
   template<class T> void Copy(const std::vector<T>& values) {
     if (values.size()*sizeof(T) != bytes) throw std::runtime_error("test buffer size mismatch");
     Check(cudaMemcpy(data, values.data(), bytes, cudaMemcpyHostToDevice));
+    Check(cudaStreamSynchronize(nullptr));
   }
 };
 static uint16_t BFloat16(float value) {
@@ -270,8 +276,15 @@ int main() {
         Check(cudaStreamSynchronize(test_stream));
         Check(cudaMemcpy(compact.data(),local_output.data,local_output.bytes,cudaMemcpyDeviceToHost));
         for(int row=0;row<rows;++row)for(size_t col=0;col<32*512;++col)
-          if(compact[size_t(row)*32*512+col]!=actual[(size_t(row)*64+rank*32)*512+col])
+          if(compact[size_t(row)*32*512+col]!=actual[(size_t(row)*64+rank*32)*512+col]) {
+            std::cerr << "format=" << format << " width=" << rows << " begin=" << begin
+                      << " mode=" << mode << " parts=" << parts << " rank=" << rank
+                      << " row=" << row << " col=" << col << std::hex
+                      << " compact=0x" << compact[size_t(row)*32*512+col]
+                      << " full=0x" << actual[(size_t(row)*64+rank*32)*512+col]
+                      << std::dec << std::endl;
             throw std::runtime_error("compact TP2 attention disagrees with full-head output");
+          }
       }
       if(rows==6 && begin==0 && mode==0 && parts==3) {
         const int batch_parts=format?10:2;
