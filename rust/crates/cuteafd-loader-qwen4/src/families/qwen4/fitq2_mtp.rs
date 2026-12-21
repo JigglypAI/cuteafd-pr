@@ -6,7 +6,8 @@ use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide, exl3_contract::routed, exl3_storage::FITQ_Q4K6, fitq2::Kind,
+    dense_trellis::TrellisSide, exl3_contract::routed as is_routed, exl3_storage::FITQ_Q4K6,
+    fitq2::Kind,
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
@@ -37,7 +38,7 @@ impl MtpQuantized {
             if !name.starts_with("mtp.") || !matches!(record.kind, Kind::Linear { .. }) {
                 continue;
             }
-            if routed(name) {
+            if is_routed(name) {
                 ensure!(
                     name.starts_with("mtp.layers.0.mlp.experts."),
                     "{name}: unexpected MTP expert"
@@ -97,11 +98,12 @@ fn draft_experts(
     Ok((routed, routed_pair))
 }
 
-/// Resident representation of a legacy FITQ drafter's exact BF16 core.
+/// Resident representation of a bundled FITQ drafter core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MtpNativeFormat {
     Bf16,
     BlockFp8,
+    Fq6,
 }
 
 /// A whole-rank-zero native draft. No target records or model-wide conversion settings
@@ -111,6 +113,8 @@ pub struct MtpNative {
     geometry: Qwen4Config,
     checkpoint: Checkpoint,
     arena: WeightArenaLayout,
+    expert_arena: WeightArenaLayout,
+    dense: Vec<DenseProjectionStaging>,
     fp8: BTreeMap<String, [usize; 2]>,
     pub routed: RoutedLayerStaging,
     pub routed_pair: [usize; 2],
@@ -129,12 +133,20 @@ impl MtpNative {
         let cfg = Qwen4MoeFp8::geometry(&view.config()?)?;
         ensure!(cfg.mtp_layers == 1, "Qwen4 FITQ requires one MTP layer");
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+        let (dense, routed, routed_pair) = if format == MtpNativeFormat::Fq6 {
+            let draft = MtpQuantized::plan(view, &cfg, order)?;
+            (draft.dense, draft.routed, draft.routed_pair)
+        } else {
+            let (routed, pair) = draft_experts(view, &cfg, order)?;
+            (Vec::new(), routed, pair)
+        };
+        let projections = mtp_expected(&cfg);
         let mut parts = HashMap::new();
         for (name, record) in &manifest.records {
             if !name.starts_with("mtp.") || record.kind == Kind::Signs {
                 continue;
             }
-            if routed(name) {
+            if is_routed(name) {
                 ensure!(
                     name.starts_with("mtp.layers.0.mlp.experts.")
                         && matches!(record.kind, Kind::Linear { .. }),
@@ -143,9 +155,18 @@ impl MtpNative {
                 continue;
             }
             if matches!(record.kind, Kind::Linear { .. }) {
-                anyhow::bail!("{name}: cannot mix quantized projections with a BF16 MTP core");
+                ensure!(
+                    format == MtpNativeFormat::Fq6,
+                    "{name}: cannot mix quantized projections with a BF16 MTP core"
+                );
+                continue;
             }
             let stem = name.strip_suffix(".weight").unwrap_or(name);
+            ensure!(
+                format != MtpNativeFormat::Fq6
+                    || !projections.contains_key(&format!("{stem}.weight")),
+                "{name}: duplicate exact and fq6 MTP projection"
+            );
             let shape = mtp_dense_shape(&cfg, stem)
                 .with_context(|| format!("{name}: unexpected exact MTP operand"))?;
             let meta = record
@@ -197,7 +218,10 @@ impl MtpNative {
             .map(|t| (t.meta.name.as_str(), t))
             .collect();
         let mut fp8 = BTreeMap::new();
-        for (name, shape) in mtp_expected(&cfg) {
+        for (name, shape) in projections {
+            if format == MtpNativeFormat::Fq6 {
+                continue;
+            }
             ensure!(
                 by_name.contains_key(name.as_str()),
                 "{name}: missing BF16 MTP core projection"
@@ -209,16 +233,49 @@ impl MtpNative {
                 );
             }
         }
-        let arena = native_mtp_arena(&cfg, &by_name, &fp8)?;
-        let (routed, routed_pair) = draft_experts(view, &cfg, order)?;
+        let arena = native_mtp_arena(&cfg, &by_name, &fp8, &dense)?;
+        let expert_arena = routed.arena_layout("qwen4moe.rtx0.mtp.experts")?;
         Ok(Self {
             geometry: cfg,
             checkpoint,
             arena,
+            dense,
+            expert_arena,
             fp8,
             routed,
             routed_pair,
         })
+    }
+
+    pub fn dense(&self) -> &[DenseProjectionStaging] {
+        &self.dense
+    }
+    pub fn expert_arena(&self) -> &WeightArenaLayout {
+        &self.expert_arena
+    }
+
+    /// Separate immutable backings, including independent SM120 allocation tails.
+    pub fn weight_components(
+        &self,
+        maximum_pages: u64,
+    ) -> Result<Vec<cuteafd_loader_placement::placement::planner::Component>> {
+        use cuteafd_loader_placement::placement::planner::{
+            Lifetime, Location, Phase, weight_arena_components,
+        };
+        let mut components = Vec::new();
+        for layout in [&self.arena, &self.expert_arena] {
+            components.extend(weight_arena_components(
+                layout,
+                Location::coordinator(0),
+                Lifetime {
+                    first: Phase::DraftLoad,
+                    last: Phase::Growth,
+                },
+                maximum_pages,
+                cuteafd_core::memory_layout::MemoryKind::DrafterWeights,
+            )?);
+        }
+        Ok(components)
     }
 
     pub fn geometry(&self) -> &Qwen4Config {

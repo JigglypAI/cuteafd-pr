@@ -678,6 +678,11 @@ impl<'a> Qwen4Loader<'a> {
     /// in_proj_a]` and the shared-expert gate `shared.w_gate` [1, H] in BF16.
     fn compact_layer_at(&self, core: &SplitKeep, p: &str,
         attention: Qwen4Attention, ple: bool) -> Result<Qwen4Layer<'a>> {
+        self.compact_layer_with(p, attention, ple, |stem| self.split(core, stem))
+    }
+
+    fn compact_layer_with(&self, p: &str, attention: Qwen4Attention, ple: bool,
+        mut projection: impl FnMut(&str) -> Result<SplitWeights<'a>>) -> Result<Qwen4Layer<'a>> {
         let mut ops: HashMap<&'static str, Allocation<'a>> = HashMap::new();
         for (site, names) in [("attn_hyper_connection", ["attn.norm", "attn.w_di", "attn.w_up"]),
             ("mlp_hyper_connection", ["mlp.norm", "mlp.w_di", "mlp.w_up"])] {
@@ -689,7 +694,7 @@ impl<'a> Qwen4Loader<'a> {
         let mut load = |names: &[&'static str]| -> Result<()> {
             for &name in names {
                 let (_, stem) = COMPACT_PROJECTIONS.iter().find(|(short, _)| *short == name).expect("compact name");
-                split.insert(name, self.split(core, &format!("{p}.{stem}"))?);
+                split.insert(name, projection(&format!("{p}.{stem}"))?);
             }
             Ok(())
         };

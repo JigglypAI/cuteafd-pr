@@ -6,7 +6,7 @@ use cuteafd_core::memory_layout::ArenaTag;
 
 pub struct Arenas<'a> {
     target: BTreeMap<i32, DeviceWeightArena<'a>>,
-    draft: Option<DeviceWeightArena<'a>>,
+    pub(super) draft: Option<DeviceWeightArena<'a>>,
 }
 
 impl<'a> Qwen4Loader<'a> {
@@ -79,7 +79,7 @@ impl<'a> Qwen4Loader<'a> {
     }
 }
 
-fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)],
+pub(super) fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)],
     staging: &[usize], sm120: &[bool], available: &[usize]) -> Result<()> {
     ensure!(staging.len() == available.len() && sm120.len() == available.len(),
         "Qwen startup admission rank mismatch");

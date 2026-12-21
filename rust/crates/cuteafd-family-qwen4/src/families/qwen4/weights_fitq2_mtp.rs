@@ -1,5 +1,5 @@
-//! Rank-zero loading of exact BF16 MTP cores from native FITQ packages.
-//! Both representations retain the existing mixed-tier expert bank separately.
+//! Rank-zero loading of BF16, converted FP8 and native fq6 MTP cores.
+//! The draft has its own mixed-tier routed bank, independent of target onboarding.
 use super::*;
 use crate::shared::experts::rtx::dense::{DenseLoad, TRANSFORM_BYTES};
 use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
@@ -35,6 +35,53 @@ pub fn mount_load(plan: &MtpNative) -> Result<MountLoad> {
     Ok(load)
 }
 
+pub struct MountedDraft<'a> {
+    pub weights: MtpWeights<'a>,
+    pub experts: crate::shared::fitq2_staging::StagedRoutedLayer<'a>,
+}
+
+/// Mount both draft owners on the entry device. Admit both physical backings
+/// together before either is allocated. Staging phases are sequential.
+pub fn mount_draft<'a>(
+    plan: &'a MtpNative,
+    device: Device<'a>,
+    stream: *mut c_void,
+) -> Result<MountedDraft<'a>> {
+    use crate::shared::{
+        fitq2_staging::stage_routed_layer_to_device_arena, memory::weight_arena::DeviceWeightArena,
+    };
+    use cuteafd_core::memory_layout::ArenaTag;
+    device.run(|| {
+        let info = device.library.cuda_device_info(device.id)?;
+        let sm120 = info.compute_capability_major == 12
+            && info.compute_capability_minor == 0
+            && info.integrated == 0;
+        arena::admit_startup(
+            &[(0, plan.arena().clone()), (0, plan.expert_arena().clone())],
+            &[0],
+            &[sm120],
+            &[device.library.cuda_memory_info()?.0],
+        )?;
+        let weights = mount(plan, device, stream)?;
+        let bank = DeviceWeightArena::new(
+            device,
+            plan.expert_arena().clone(),
+            ArenaTag::drafter_weights("qwen4/mtp/experts"),
+        )?;
+        let experts = stage_routed_layer_to_device_arena(
+            device,
+            &plan.checkpoint().snapshot,
+            &bank,
+            &plan.routed,
+        )?;
+        ensure!(
+            experts.stats.peak_transient_bytes as u64 <= plan.routed.transient_expert_staging_bytes,
+            "MTP expert staging exceeded admission"
+        );
+        Ok(MountedDraft { weights, experts })
+    })
+}
+
 /// Mount the dense part of a planned draft on the entry device only. No target
 /// representation or global FP8 policy is changed by the draft's selection.
 pub fn mount<'a>(
@@ -57,7 +104,7 @@ pub fn mount<'a>(
     };
     device.run(|| {
         let loader = loader.open_arenas(vec![(0, plan.arena().clone())], &[(device, stream)])?;
-        let weights = if plan.fp8().is_empty() {
+        let weights = if plan.fp8().is_empty() && plan.dense().is_empty() {
             let weights = loader.mtp(cfg)?;
             weights.layer.check_single_residency(false)?;
             weights
@@ -66,21 +113,34 @@ pub fn mount<'a>(
                 trellis: BTreeMap::new(),
                 fp8: plan.fp8().clone(),
             };
-            let layer =
-                loader.compact_layer_at(&core, "mtp.layers.0", Qwen4Attention::Full, false)?;
-            layer.check_compact_residency()?;
+            let mut trellis = BTreeMap::new();
+            if !plan.dense().is_empty() {
+                let arena = loader.arenas.as_ref().and_then(|a| a.draft.as_ref()).context("missing MTP core arena")?;
+                let (staged, stats) = crate::shared::fitq2_staging::stage_dense_in_combined_arena(
+                    device, &plan.checkpoint().snapshot, arena, plan.dense())?;
+                ensure!(stats.peak_transient_bytes as u64 <= cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes(plan.dense())?,
+                    "MTP dense staging exceeded admission");
+                trellis = staged;
+            }
+            let mut projection = |stem: &str| if plan.dense().is_empty() {
+                loader.split(&core, stem)
+            } else {
+                trellis.remove(stem).map(SplitWeights::Trellis)
+                    .with_context(|| format!("missing MTP projection {stem}"))
+            };
+            let layer = loader.compact_layer_with("mtp.layers.0", Qwen4Attention::Full, false, &mut projection)?;
+            let feedback = MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?]);
+            ensure!(trellis.is_empty(), "unused MTP trellis projections");
             MtpWeights {
                 layer,
                 norm_hidden: loader.one("mtp.pre_fc_norm_hidden.weight")?,
                 norm_embed: loader.one("mtp.pre_fc_norm_embedding.weight")?,
-                feedback: MtpFeedback::Split([
-                    loader.split(&core, "mtp.fc_hidden")?,
-                    loader.split(&core, "mtp.fc_embedding")?,
-                ]),
+                feedback,
                 mixer: loader.hc("mtp.hyper_connection_mixer", false)?,
             }
         };
         loader.dense.release();
+        weights.residency(cfg.hidden)?;
         ensure!(
             weights.bytes() == plan.arena().payload_bytes(),
             "MTP mounted payload differs from admission"
@@ -105,7 +165,7 @@ mod tests {
     use std::{fs, os::unix::fs::FileExt};
 
     #[test]
-    fn fitq2_bundled_mtp_mounts_exact_and_block_fp8_without_changing_source() -> Result<()> {
+    fn fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -252,6 +312,103 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains(fc)
+        );
+
+        let projections = cuteafd_loader_qwen4::families::qwen4::core::mtp_expected(&cfg);
+        exact.retain(|t| !projections.contains_key(t.0));
+        for (name, shape) in projections {
+            linears.push(FixtureLinearSpec {
+                record_name: name,
+                layer,
+                role: "linear".into(),
+                shape: [shape[0], shape[1]],
+                code: "fq6".into(),
+                sign_in: format!("signs.{}", shape[1]),
+                shard: 0,
+            });
+        }
+        generate_sparse_checkpoint(
+            dir.path(),
+            2,
+            cfg.layers,
+            None,
+            &[
+                ("signs.2048", 2048, layer, 1),
+                ("signs.512", 512, layer, 1),
+                ("signs.4096", 4096, layer, 0),
+            ],
+            &linears,
+            &exact,
+        );
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&qwen4_moe_fitq2_config())?,
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order)?;
+        assert_eq!(plan.dense().len(), 10);
+        assert_eq!(plan.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
+        use cuteafd_loader_placement::placement::planner::{
+            ComponentKind, Lifetime, Location, Phase,
+        };
+        let components = plan.weight_components(32)?;
+        let owners = components
+            .iter()
+            .filter_map(|c| match &c.kind {
+                ComponentKind::Allocation { template, .. } => Some(template),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(owners.len(), 2);
+        for (owner, layout) in owners.into_iter().zip([plan.arena(), plan.expert_arena()]) {
+            assert_eq!(owner.location, Location::coordinator(0));
+            assert_eq!(
+                owner.lifetime,
+                Lifetime {
+                    first: Phase::DraftLoad,
+                    last: Phase::Growth
+                }
+            );
+            assert_eq!(owner.id, layout.id());
+            assert_eq!(owner.bytes, layout.bytes() as u64);
+        }
+        // The core fits alone, but the separately rounded expert owner does not.
+        fixture.configure_memory(&library, 0, plan.arena().bytes() + (2 << 20))?;
+        assert!(
+            mount_draft(&plan, device, std::ptr::null_mut())
+                .err()
+                .context("joint MTP admission should fail")?
+                .to_string()
+                .contains("startup arenas")
+        );
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        assert!(plan.arena().bytes() < fp8.arena().bytes());
+        assert_eq!(plan.expert_arena(), fp8.expert_arena());
+        let fc = plan
+            .dense()
+            .iter()
+            .find(|p| p.stem == "mtp.fc_hidden")
+            .unwrap();
+        let scales = patterned_bytes(53, "F32", fc.s_row_part.byte_length as usize);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(&fc.s_row_part.shard))?
+            .write_all_at(&scales, fc.s_row_part.byte_offset)?;
+        let draft = mount_draft(&plan, device, std::ptr::null_mut())?;
+        assert_eq!(draft.weights.residency(cfg.hidden)?, "fq6");
+        assert_eq!(draft.weights.layer.split_projections().count(), 8);
+        let MtpFeedback::Split([SplitWeights::Trellis(hidden), _]) = &draft.weights.feedback else {
+            panic!()
+        };
+        assert_eq!(&read(&hidden.payload)?[fc.tiles_bytes..], scales);
+        assert_eq!(
+            draft
+                .experts
+                .buffers
+                .values()
+                .map(|a| a.buffer.bytes)
+                .sum::<usize>(),
+            plan.expert_arena().payload_bytes()
         );
         Ok(())
     }
