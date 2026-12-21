@@ -125,6 +125,7 @@ impl MtpNative {
         view: &CheckpointView,
         format: MtpNativeFormat,
         order: ExpertTileOrder,
+        entry_device: i32,
     ) -> Result<Self> {
         use crate::{
             families::qwen4::{moe_fp8::Qwen4MoeFp8, weight_layout::native_mtp_arena},
@@ -234,7 +235,9 @@ impl MtpNative {
             }
         }
         let arena = native_mtp_arena(&cfg, &by_name, &fp8, &dense)?;
-        let expert_arena = routed.arena_layout("qwen4moe.rtx0.mtp.experts")?;
+        let expert_arena = cuteafd_loader_placement::formats::fitq2::rank_arena_layout(
+            entry_device, "fitq2", &[&routed],
+        )?;
         Ok(Self {
             geometry: cfg,
             checkpoint,

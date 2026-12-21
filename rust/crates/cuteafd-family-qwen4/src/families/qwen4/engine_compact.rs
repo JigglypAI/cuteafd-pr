@@ -180,7 +180,7 @@ impl<'a> Qwen4Engine<'a> {
     /// programs charged as each rank's pending code), then each rank's projections and exactly
     /// the admitted scratch and stage planes. A fused-core engine requires `charges` to be `None`.
     pub fn bind_compact_core(&mut self, charges: Option<CoreCharges>, programs: &[String],
-        prefill: CorePrefill) -> Result<()> {
+        draft_fp8_programs: &[String], prefill: CorePrefill) -> Result<()> {
         ensure!(self.compact.is_none(), "Qwen4 MoE compact core bound twice");
         let compact = self.weights.layers.iter().any(Qwen4Layer::compact);
         ensure!(compact == charges.is_some() && compact == self.weights.head.split()
@@ -244,7 +244,7 @@ impl<'a> Qwen4Engine<'a> {
             shapes.sort_unstable();
             shapes.dedup();
             let sizing = self.compact_row_sizing();
-            let bound = device.run(|| bind_fp8(self.gdn_banks[0].programs, &shapes, sizing, programs))?;
+            let bound = device.run(|| bind_fp8(self.gdn_banks[0].programs, &shapes, sizing, draft_fp8_programs))?;
             // Full attention never uses the GDN z plane. The draft borrows its
             // first 256 bytes on the same stream, once per phase.
             for slot in &ranks[0].slots {

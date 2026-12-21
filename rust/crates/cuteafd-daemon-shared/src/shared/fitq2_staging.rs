@@ -295,8 +295,10 @@ impl<'a> DeviceWeightArenaSink<'a> {
         Ok(())
     }
 
-    /// Verify every view has complete non-overlapping `[0..view.bytes())` coverage
-    /// and return the owned immutable views.
+    /// Verify complete non-overlapping coverage of every **retained** view and
+    /// return those immutable views. A filtered sink cannot certify the rest
+    /// of a combined arena. Its caller must fill and check the excluded views
+    /// before publishing the weight set.
     pub fn into_allocations(self) -> Result<BTreeMap<String, Allocation<'a>>> {
         for (name, alloc) in &self.views {
             let bytes = alloc.buffer.bytes;

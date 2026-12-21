@@ -83,9 +83,15 @@ pub(super) fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving
     staging: &[usize], sm120: &[bool], available: &[usize]) -> Result<()> {
     ensure!(staging.len() == available.len() && sm120.len() == available.len(),
         "Qwen startup admission rank mismatch");
+    admit_backings(layouts.iter().map(|(rank, layout)| (*rank, layout.bytes()))
+        .chain(staging.iter().copied().enumerate().filter(|(_, bytes)| *bytes > 0)), sm120, available)
+}
+
+pub(super) fn admit_backings(backings: impl Iterator<Item = (usize, usize)>,
+    sm120: &[bool], available: &[usize]) -> Result<()> {
+    ensure!(sm120.len() == available.len(), "Qwen startup admission rank mismatch");
     let mut required = vec![0usize; available.len()];
-    for (rank, bytes) in layouts.iter().map(|(rank, layout)| (*rank, layout.bytes()))
-        .chain(staging.iter().copied().enumerate().filter(|(_, bytes)| *bytes > 0)) {
+    for (rank, bytes) in backings {
         ensure!(rank < required.len(), "Qwen startup admission owner outside ranks");
         let physical = if sm120[rank] && bytes > 1 << 20 {
             bytes.div_ceil(2 << 20).checked_mul(2 << 20).context("Qwen backing extent overflow")?

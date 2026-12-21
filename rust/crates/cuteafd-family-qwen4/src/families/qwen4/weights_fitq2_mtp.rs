@@ -1,9 +1,21 @@
 //! Rank-zero loading of BF16, converted FP8 and native fq6 MTP cores.
 //! The draft has its own mixed-tier routed bank, independent of target onboarding.
+use super::super::engine::{HybridExperts, MtpExperts};
 use super::*;
 use crate::shared::experts::rtx::dense::{DenseLoad, TRANSFORM_BYTES};
+use crate::shared::experts::rtx::{
+    exl3::{Exl3Tp2Weights, fitq2::fitq2_rtx_workspace_requests},
+    pair::Whole,
+};
+use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
+use cuteafd_loader_placement::{
+    formats::fitq2::{RtxWorkspace, rank_arena_layout},
+    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+};
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
+use cuteafd_loader_qwen4::families::qwen4::fitq2::{package_name, package_root_beside};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The mount uses mapped host input windows and a reusable FP8 quantization
@@ -35,51 +47,216 @@ pub fn mount_load(plan: &MtpNative) -> Result<MountLoad> {
     Ok(load)
 }
 
-pub struct MountedDraft<'a> {
-    pub weights: MtpWeights<'a>,
-    pub experts: crate::shared::fitq2_staging::StagedRoutedLayer<'a>,
+/// The draft's pair can differ from the backbone's, even when the target
+/// routes exclusively to Sparks. Always bind the independent TP1 export.
+pub struct DraftExecution<'a> {
+    view: &'a CheckpointView,
+    plan: &'a MtpNative,
+    package: PathBuf,
+    workspace: RtxWorkspace,
 }
 
-/// Mount both draft owners on the entry device. Admit both physical backings
-/// together before either is allocated. Staging phases are sequential.
-pub fn mount_draft<'a>(
-    plan: &'a MtpNative,
-    device: Device<'a>,
-    stream: *mut c_void,
-) -> Result<MountedDraft<'a>> {
-    use crate::shared::{
-        fitq2_staging::stage_routed_layer_to_device_arena, memory::weight_arena::DeviceWeightArena,
-    };
-    use cuteafd_core::memory_layout::ArenaTag;
-    device.run(|| {
-        let info = device.library.cuda_device_info(device.id)?;
-        let sm120 = info.compute_capability_major == 12
-            && info.compute_capability_minor == 0
-            && info.integrated == 0;
-        arena::admit_startup(
-            &[(0, plan.arena().clone()), (0, plan.expert_arena().clone())],
-            &[0],
-            &[sm120],
-            &[device.library.cuda_memory_info()?.0],
-        )?;
-        let weights = mount(plan, device, stream)?;
-        let bank = DeviceWeightArena::new(
-            device,
-            plan.expert_arena().clone(),
-            ArenaTag::drafter_weights("qwen4/mtp/experts"),
-        )?;
-        let experts = stage_routed_layer_to_device_arena(
-            device,
-            &plan.checkpoint().snapshot,
-            &bank,
-            &plan.routed,
-        )?;
+impl<'a> DraftExecution<'a> {
+    pub fn plan(
+        view: &'a CheckpointView,
+        plan: &'a MtpNative,
+        manifest: &Path,
+        rows: usize,
+    ) -> Result<Self> {
         ensure!(
-            experts.stats.peak_transient_bytes as u64 <= plan.routed.transient_expert_staging_bytes,
-            "MTP expert staging exceeded admission"
+            view.snapshot() == plan.checkpoint().snapshot,
+            "MTP checkpoint binding changed"
         );
-        Ok(MountedDraft { weights, experts })
-    })
+        let package =
+            package_root_beside(manifest, &package_name(plan.routed_pair))?.join("rtx-tp1");
+        let policy = Policy::Exact;
+        let requests = fitq2_rtx_workspace_requests(
+            ExpertGeometry::QWEN4_MOE,
+            &package,
+            1,
+            rows,
+            policy,
+            plan.routed.tile_order,
+        )?;
+        Ok(Self {
+            view,
+            plan,
+            package,
+            workspace: RtxWorkspace {
+                rows,
+                policy,
+                requests,
+            },
+        })
+    }
+
+    pub fn workspace(&self) -> RtxWorkspace {
+        self.workspace
+    }
+
+    /// Only the entry owner needs these native W8A16 programs. Decode and
+    /// verification use the same capacity stage for every live row count.
+    pub fn fp8_programs(
+        &self,
+        manifest: &Path,
+        decode: usize,
+        prefill: usize,
+    ) -> Result<Vec<String>> {
+        use cuteafd_ffi::{
+            draft_projection::ProjectionOutput,
+            native_attention::{validate_decode_package_geometry, validate_package_geometry},
+        };
+        use cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES;
+        if self.plan.fp8().is_empty() {
+            return Ok(Vec::new());
+        }
+        let bank = serde_json::from_reader(std::fs::File::open(manifest)?)?;
+        let mut programs = std::collections::BTreeSet::new();
+        for &[n, k] in self.plan.fp8().values() {
+            for (name, scratch) in [
+                validate_decode_package_geometry(&bank, k, n, decode, ProjectionOutput::Bf16)?,
+                validate_package_geometry(&bank, k, n, prefill, ProjectionOutput::Bf16)?,
+            ] {
+                ensure!(
+                    scratch == FP8_SCRATCH_BYTES,
+                    "{name}: MTP FP8 scratch differs from the borrowed z plane"
+                );
+                programs.insert(name);
+            }
+        }
+        Ok(programs.into_iter().collect())
+    }
+
+    pub fn placement(
+        &self,
+        cfg: &Qwen4Config,
+        view: &CheckpointView,
+        rows: usize,
+    ) -> Result<cuteafd_loader_placement::placement::DraftExpertPlacement> {
+        use cuteafd_loader_placement::placement::{
+            DraftExpertPlacement, ExpertHome, FfnMode, LayerMode,
+        };
+        ensure!(
+            self.plan.geometry() == cfg
+                && self.view.snapshot() == view.snapshot()
+                && self.workspace.rows == rows,
+            "MTP draft does not match target geometry, snapshot or row capacity"
+        );
+        Ok(DraftExpertPlacement {
+            mode: LayerMode::Whole {
+                gpu: 0,
+                ffn: FfnMode::Owner,
+            },
+            experts: ExpertHome::RtxWhole { gpu: 0 },
+            layers: vec![cfg.layers],
+            arena_bytes: self.plan.expert_arena().bytes() as u64,
+            unit_map_fingerprints: Vec::new(),
+        })
+    }
+
+    pub fn mount(&self, device: Device<'a>, stream: *mut c_void) -> Result<MountedDraft<'a>> {
+        let plan = self.plan;
+        // Native RTX validates absolute IDs against the process inventory.
+        // A validated one-stage draft owns the first ID beyond the backbone.
+        crate::shared::experts::rtx::native::register_stage_inventory(
+            &["qwen4moe"],
+            plan.geometry().mtp_layers,
+        )?;
+        let layout = rank_arena_layout(device.id, "fitq2", &[&plan.routed])?;
+        ensure!(
+            &layout == plan.expert_arena(),
+            "MTP expert owner differs from admission"
+        );
+        let budget = self
+            .workspace
+            .requests
+            .iter()
+            .try_fold(layout.bytes(), |n, &bytes| {
+                n.checked_add(bytes).context("MTP expert budget overflow")
+            })?;
+        device.run(|| {
+            let info = device.library.cuda_device_info(device.id)?;
+            let sm120 = info.compute_capability_major == 12
+                && info.compute_capability_minor == 0
+                && info.integrated == 0;
+            arena::admit_backings(
+                [plan.arena().bytes(), layout.bytes()]
+                    .into_iter()
+                    .chain(self.workspace.requests)
+                    .map(|bytes| (0, bytes)),
+                &[sm120],
+                &[device.library.cuda_memory_info()?.0],
+            )?;
+            let weights = mount(plan, device, stream)?;
+            let experts = Exl3Tp2Weights::load_fitq2_draft(
+                device,
+                ExpertGeometry::QWEN4_MOE,
+                self.view,
+                &self.package,
+                0,
+                plan.routed.clone(),
+                self.workspace,
+                budget,
+            )?;
+            ensure!(
+                experts.layers() == [plan.geometry().layers],
+                "MTP expert stage differs from target depth"
+            );
+            Ok(MountedDraft { weights, experts })
+        })
+    }
+}
+
+pub struct MountedDraft<'a> {
+    weights: MtpWeights<'a>,
+    experts: Exl3Tp2Weights<'a>,
+}
+
+impl<'a> MountedDraft<'a> {
+    /// Attach both owners before constructing Qwen4Engine, which sizes draft KV
+    /// from model.mtp and sends the MTP step through HybridExperts::mtp.
+    pub fn install(
+        self,
+        model: &mut Qwen4Weights<'a>,
+        hybrid: &mut HybridExperts<'a>,
+        entry: Device<'a>,
+        rows: usize,
+    ) -> Result<()> {
+        use cuteafd_loader_plan::plan::family::Family;
+        use cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE;
+        ensure!(
+            model.mtp.is_none() && hybrid.mtp.is_none(),
+            "Qwen4 MTP already installed"
+        );
+        ensure!(
+            self.experts.device().id == entry.id
+                && std::ptr::eq(self.experts.device().library, entry.library)
+                && self.experts.layers() == [model.layers.len()]
+                && self.experts.max_rows() == rows,
+            "MTP rank, depth or row capacity differs from target"
+        );
+        let hidden = ExpertGeometry::QWEN4_MOE.hidden as usize;
+        let residency = self.weights.residency(hidden)?;
+        let whole = entry.run(|| {
+            Whole::with_combine(
+                entry.library,
+                entry.id,
+                Box::new(self.experts.execution()?),
+                hidden,
+                rows,
+                QWEN4_MOE.whole_expert_combine(),
+            )
+        })?;
+        hybrid.mtp = Some(MtpExperts::Whole(whole));
+        model.mtp = Some(self.weights);
+        tracing::info!(
+            residency,
+            rows,
+            device = entry.id,
+            "Qwen4 FITQ native MTP resident"
+        );
+        Ok(())
+    }
 }
 
 /// Mount the dense part of a planned draft on the entry device only. No target
@@ -166,6 +343,20 @@ mod tests {
 
     #[test]
     fn fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_QWEN4_MTP_EXEC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            ensure!(status.success(), "MTP fixture child failed");
+            return Ok(());
+        }
+        cuteafd_core::set_expert_geometry(ExpertGeometry::QWEN4_MOE)
+            .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -235,8 +426,18 @@ mod tests {
         };
         let view = build(&exact)?;
         let order = ExpertTileOrder::InputMajor;
-        let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order)?;
-        let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order)?;
+        let bank = tempfile::tempdir_in(fixture.directory())?;
+        let manifest =
+            cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank(
+                bank.path(),
+                QWEN4_FITQ2_3BPW_PAIR,
+                false,
+                false,
+                4,
+                false,
+            )?;
+        let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;
+        let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order, device.id)?;
         assert_eq!(fp8.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
         assert_eq!(fp8.routed, bf16.routed);
         assert_eq!(fp8.fp8().len(), 10);
@@ -260,7 +461,11 @@ mod tests {
             device.run(|| library.copy_d2h_quiescent(&mut bytes, a.buffer))?;
             Ok(bytes)
         };
-        let w = mount(&bf16, device, std::ptr::null_mut())?;
+        let draft = DraftExecution::plan(&view, &bf16, &manifest, 2048)?
+            .mount(device, std::ptr::null_mut())?;
+        assert_eq!(draft.experts.layers(), &[cfg.layers]);
+        let w = draft.weights;
+        drop(draft.experts);
         assert_eq!(w.residency(cfg.hidden)?, "bf16");
         let MtpFeedback::Fused([hidden_fc, _]) = &w.feedback else {
             panic!()
@@ -268,7 +473,23 @@ mod tests {
         assert_eq!(read(hidden_fc)?, source);
         let norm = read(&w.norm_hidden)?;
         drop(w);
-        let w = mount(&fp8, device, std::ptr::null_mut())?;
+        let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048)?;
+        let fp8_manifest = bank.path().join("fp8.json");
+        fs::write(
+            &fp8_manifest,
+            serde_json::to_vec(
+                &cuteafd_loader_placement::plan::testing::qwen4_moe_fp8_programs(fp8.fp8(), true),
+            )?,
+        )?;
+        let programs = execution.fp8_programs(&fp8_manifest, 64, 2048)?;
+        assert!(programs.iter().any(|p| p.ends_with("_m64")));
+        assert!(programs.iter().any(|p| p.ends_with("_m4096")));
+        assert!(!programs.iter().any(|p| p.ends_with("_m128")));
+        assert!(execution.fp8_programs(&fp8_manifest, 64, 4097).is_err());
+        let draft = execution.mount(device, std::ptr::null_mut())?;
+        assert_eq!(draft.experts.layers(), &[cfg.layers]);
+        let w = draft.weights;
+        drop(draft.experts);
         assert_eq!(w.residency(cfg.hidden)?, "block-fp8");
         assert_eq!(read(&w.norm_hidden)?, norm);
         assert!(w.layer.fp8_split() && !w.layer.has("w_in"));
@@ -308,7 +529,7 @@ mod tests {
         exact.retain(|t| t.0 != fc);
         let missing = build(&exact)?;
         assert!(
-            MtpNative::plan(&missing, MtpNativeFormat::BlockFp8, order)
+            MtpNative::plan(&missing, MtpNativeFormat::BlockFp8, order, device.id)
                 .unwrap_err()
                 .to_string()
                 .contains(fc)
@@ -345,7 +566,7 @@ mod tests {
             serde_json::to_vec(&qwen4_moe_fitq2_config())?,
         )?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order)?;
+        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
         assert_eq!(plan.dense().len(), 10);
         assert_eq!(plan.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
         use cuteafd_loader_placement::placement::planner::{
@@ -372,10 +593,19 @@ mod tests {
             assert_eq!(owner.id, layout.id());
             assert_eq!(owner.bytes, layout.bytes() as u64);
         }
+        let execution = DraftExecution::plan(&view, &plan, &manifest, 2048)?;
+        assert!(execution.fp8_programs(&manifest, 64, 2048)?.is_empty());
+        let placement = execution.placement(&cfg, &view, 2048)?;
+        assert_eq!(placement.layers, [cfg.layers]);
+        assert_eq!(placement.arena_bytes, plan.expert_arena().bytes() as u64);
+        assert!(execution.placement(&cfg, &view, 4096).is_err());
+        assert_eq!(execution.workspace().policy, Policy::Exact);
+        assert!(execution.workspace().requests.iter().all(|&n| n > 0));
         // The core fits alone, but the separately rounded expert owner does not.
         fixture.configure_memory(&library, 0, plan.arena().bytes() + (2 << 20))?;
         assert!(
-            mount_draft(&plan, device, std::ptr::null_mut())
+            execution
+                .mount(device, std::ptr::null_mut())
                 .err()
                 .context("joint MTP admission should fail")?
                 .to_string()
@@ -394,22 +624,16 @@ mod tests {
             .write(true)
             .open(dir.path().join(&fc.s_row_part.shard))?
             .write_all_at(&scales, fc.s_row_part.byte_offset)?;
-        let draft = mount_draft(&plan, device, std::ptr::null_mut())?;
+        let draft = execution.mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.weights.residency(cfg.hidden)?, "fq6");
         assert_eq!(draft.weights.layer.split_projections().count(), 8);
         let MtpFeedback::Split([SplitWeights::Trellis(hidden), _]) = &draft.weights.feedback else {
             panic!()
         };
         assert_eq!(&read(&hidden.payload)?[fc.tiles_bytes..], scales);
-        assert_eq!(
-            draft
-                .experts
-                .buffers
-                .values()
-                .map(|a| a.buffer.bytes)
-                .sum::<usize>(),
-            plan.expert_arena().payload_bytes()
-        );
+        assert_eq!(draft.experts.layers(), &[cfg.layers]);
+        assert_eq!(draft.experts.max_rows(), 2048);
+        assert_eq!(draft.experts.device().id, device.id);
         Ok(())
     }
 }

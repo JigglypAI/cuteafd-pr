@@ -2047,7 +2047,9 @@ impl Opened {
         mode: MoeStartupMode,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         if let Some(fitq2) = self.fitq2.as_deref() {
-            return self.with_fitq2_moe_engine_media(args, fitq2, media, graph_census_trial_cap, body);
+            // No public native draft until draft KV, host and program admission
+            // and lossless qualification cover the complete FITQ startup.
+            return self.with_fitq2_moe_engine_media(args, fitq2, None, media, graph_census_trial_cap, body);
         }
         use crate::shared::{
             experts::rtx::push::PushPolicy,
@@ -2667,7 +2669,7 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing)?;
         engine.bind_compact_core(exec.compact.clone(), &compact_programs,
-            args.fitq_prefill.core_prefill())?;
+            &compact_programs, args.fitq_prefill.core_prefill())?;
         engine.log_input_rotations();
         engine.admitted_host = Some(exec.host);
         // Warm host geometry reads the actual existing ring planes. Install
@@ -2899,6 +2901,7 @@ impl Opened {
         &self,
         args: &EngineArgs,
         fitq2: &fitq2_startup::OpenedFitq2,
+        draft: Option<&weights::fitq2_mtp::DraftExecution<'_>>,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
@@ -3074,7 +3077,10 @@ impl Opened {
         );
         cuteafd_bench::context::set_resolved("mtp", "0");
 
-        let attn_plan = attention_plan(args, false)?;
+        let draft_fp8_programs = draft.map(|d| d.fp8_programs(
+            &args.manifest, live_fitq2.topology.decode_rows, prefill.unit_rows as usize,
+        )).transpose()?.unwrap_or_default();
+        let attn_plan = attention_plan(args, draft.is_some())?;
         let selected = |name: &str| {
             !name.ends_with("_live") && programs::selected(Qwen4Architecture::Moe, name, args.kv_format)
         };
@@ -3106,7 +3112,9 @@ impl Opened {
             crate::shared::inventory::InventoryPhase::PreWeight,
             |id| {
                 let rank = usize::from(peer_id == Some(id));
-                let (loaded, skipped) = programs[rank].load_matching(selected)?;
+                let (loaded, skipped) = programs[rank].load_matching(|name| {
+                    selected(name) || rank == 0 && draft_fp8_programs.iter().any(|p| p == name)
+                })?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE native FITQ 2.0 programs loaded");
                 if devices.len() == 2 {
                     self.library.peer_exchange_initialize()?;
@@ -3280,6 +3288,8 @@ impl Opened {
         } else {
             Vec::new()
         };
+        let draft_rows = (prefill.unit_rows as usize).max(live_fitq2.topology.decode_rows);
+        let draft_experts = draft.map(|d| d.placement(&self.cfg, &live_fitq2.view, draft_rows)).transpose()?;
         let placement = Placement {
             pool_tokens: pool as u64,
             pool_limits: PoolLimits(Vec::new()),
@@ -3302,12 +3312,12 @@ impl Opened {
                     },
                 })
                 .collect(),
-            movables: Vec::new(),
+            movables: draft.iter().map(|_| (cuteafd_loader_placement::placement::MovableId::Drafter, 0)).collect(),
             expert_ranges: Vec::new(),
             residual: Vec::new(),
             hops,
             tp2: None,
-            draft_experts: None,
+            draft_experts,
             items: Vec::new(),
         };
         cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
@@ -3325,7 +3335,7 @@ impl Opened {
             true,
         )?;
         let started = Instant::now();
-        let mounted = fitq2_weights::mount_fitq2_core_and_exact(
+        let mut mounted = fitq2_weights::mount_fitq2_core_and_exact(
             &self.library,
             &devices,
             &core_arenas,
@@ -3350,7 +3360,7 @@ impl Opened {
         )?;
 
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
-        let hybrid = self.load_fitq2_hybrid(
+        let mut hybrid = self.load_fitq2_hybrid(
             args,
             &live_fitq2,
             &devices,
@@ -3358,6 +3368,11 @@ impl Opened {
             &rtx_preflight,
             spark_admission,
         )?;
+        if let Some(draft) = draft {
+            draft.mount(devices[0], raw_streams[0])?.install(
+                &mut mounted.model_weights, &mut hybrid, devices[0], draft_rows,
+            )?;
+        }
         let ple = match self
             .cfg
             .ple_layers
@@ -3453,6 +3468,7 @@ impl Opened {
         engine.bind_compact_core(
             Some(live_fitq2.bank.core_charges.clone()),
             &live_fitq2.bank.dense_core_programs,
+            &draft_fp8_programs,
             CorePrefill {
                 fitq: live_fitq2.bank.resolved_prefill.core,
                 mul1: Policy::Exact,
