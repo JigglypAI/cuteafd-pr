@@ -3189,12 +3189,24 @@ impl Opened {
                 (None, Vec::new(), None)
             };
 
+        let draft_rows = (prefill.unit_rows as usize).max(live_fitq2.topology.decode_rows);
+        let draft_experts = draft.map(|d| d.placement(&self.cfg, &live_fitq2.view, draft_rows)).transpose()?;
+        let draft_memory = draft.map(|d| -> Result<_> {
+            Ok(cuteafd_loader_qwen4::families::qwen4::fitq2::Fitq2DraftMemory {
+                plan: d.native(),
+                workspace: d.workspace(),
+                prefill_scratch: engine::fitq2_mtp_scratch(
+                    &programs[0], live_fitq2.topology.decode_rows, args.kv_format,
+                )?,
+            })
+        }).transpose()?;
         let memory_layout = fitq2_startup::admit_fitq2_live_memory(
             args,
             &live_fitq2,
             &table,
             &rtx_live_samples,
             spark_live_samples.as_deref(),
+            draft_memory,
         )?;
         let pool = usize::try_from(
             memory_layout
@@ -3211,6 +3223,7 @@ impl Opened {
             &live_fitq2,
             pool,
             max_context,
+            draft,
         )?;
 
         let rtx_preflight = fitq2_startup::preflight_admitted_rtx(
@@ -3288,8 +3301,6 @@ impl Opened {
         } else {
             Vec::new()
         };
-        let draft_rows = (prefill.unit_rows as usize).max(live_fitq2.topology.decode_rows);
-        let draft_experts = draft.map(|d| d.placement(&self.cfg, &live_fitq2.view, draft_rows)).transpose()?;
         let placement = Placement {
             pool_tokens: pool as u64,
             pool_limits: PoolLimits(Vec::new()),

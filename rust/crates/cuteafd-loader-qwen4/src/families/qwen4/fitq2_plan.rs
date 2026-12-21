@@ -1927,6 +1927,22 @@ pub fn fitq2_rtx_modeled_startup_bytes(
     (arch.context_bytes, code.bytes)
 }
 
+/// The combined cache geometry includes MTP KV payload. Add only its rounding
+/// and the separate MTP-prefill record and pool page maps.
+fn draft_pool_overhead(units: u64, unit_bytes: u64) -> Result<u64> {
+    use cuteafd_loader_placement::placement::planner::sm120_request_backing;
+    use crate::serving_capacity::QWEN_UNIT_PAGES;
+    if units == 0 { return Ok(0); }
+    let payload = units.checked_mul(unit_bytes).context("MTP KV size overflow")?;
+    let mut extra = sm120_request_backing(payload)? - payload;
+    for pages in [QWEN_UNIT_PAGES as u64, 1] {
+        let bytes = units.checked_mul(pages * 4).context("MTP page map overflow")?;
+        extra = extra.checked_add(sm120_request_backing(bytes.max(256))?)
+            .context("MTP KV backing overflow")?;
+    }
+    Ok(extra)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn solve_fitq2_memory_layout(
     catalog: &Qwen4Fitq2Catalog,
@@ -1963,6 +1979,34 @@ pub fn solve_fitq2_memory_layout_with_live(
     spark_budget_fallback: Option<u64>,
     live: Fitq2LiveSamples<'_>,
 ) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
+    solve_fitq2_memory_layout_with_draft(
+        catalog, topology, bank, table, staging, layout, manifest_path, spark_budget_fallback, live, None,
+    )
+}
+
+/// Physical draft inputs from the mounted package and entry rank's selected programs.
+#[derive(Clone, Copy)]
+pub struct Fitq2DraftMemory<'a> {
+    pub plan: &'a super::MtpNative,
+    pub workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
+    pub prefill_scratch: (u64, u64),
+}
+
+/// Private execution candidates supply the same immutable plan and TP1 requests they mount.
+/// Public planning still refuses native MTP until inventory and hardware qualification.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_fitq2_memory_layout_with_draft(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    bank: &ProgramBankVerification,
+    table: &Qwen4Fitq2MemoryTable,
+    staging: &Qwen4Fitq2StagingPlan,
+    layout: &LayoutOptions,
+    manifest_path: &std::path::Path,
+    spark_budget_fallback: Option<u64>,
+    live: Fitq2LiveSamples<'_>,
+    draft: Option<Fitq2DraftMemory<'_>>,
+) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
     let policy = MemoryPolicy::current();
     let rtx = topology.rtx_ranks;
     let sparks = topology.spark_ranks;
@@ -1996,36 +2040,41 @@ pub fn solve_fitq2_memory_layout_with_live(
     )
     .with_context(|| format!("parse {}", manifest_path.display()))?;
 
-    let cache_geom = if rtx == 1 {
+    let geometry = |native: bool| if rtx == 1 {
         qwen_cache_geometry_rows_for_moe_rht128(
             &catalog.geometry,
             catalog.geometry.layers,
-            false,
+            native,
             layout.qwen_kv,
             FITQ2_DECODE_ROWS,
             rtx,
             sparks,
         )
-        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 cache geometry: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 cache geometry: {e}"))
     } else if is_public_rht128_i4mr(rtx, sparks, layout.qwen_kv) {
         qwen_cache_geometry_placed_rows_bms_candidate(
             &catalog.geometry,
             &owners,
-            false,
+            native,
             layout.qwen_kv,
             FITQ2_DECODE_ROWS,
         )
-        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))
     } else {
         qwen_cache_geometry_placed_rows(
             &catalog.geometry,
             &owners,
-            false,
+            native,
             layout.qwen_kv,
             FITQ2_DECODE_ROWS,
         )
-        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))
     };
+
+    let target = geometry(false)?;
+    let combined = draft.map(|_| geometry(true)).transpose()?;
+    let cache_geom = combined.as_ref().unwrap_or(&target);
+    let draft_unit = cache_geom.ranks[0].persistent_unit_bytes - target.ranks[0].persistent_unit_bytes;
 
     let sequences = layout.resolved_state_slots(catalog.geometry.family_id());
     let entries = layout.prefix_entries(catalog.geometry.family_id());
@@ -2243,9 +2292,10 @@ pub fn solve_fitq2_memory_layout_with_live(
             Basis::Exact,
         ));
 
+        let target_rank = &target.ranks[rank];
         let active_state = sequences
-            .checked_mul(rank_geom.active_state_per_sequence_bytes)
-            .and_then(|v| v.checked_add(rank_geom.fixed_state_bytes))
+            .checked_mul(target_rank.active_state_per_sequence_bytes)
+            .and_then(|v| v.checked_add(target_rank.fixed_state_bytes))
             .context("FITQ 2.0 active sequence state overflow")?;
         if active_state > 0 {
             items.push(MemoryItem::new(
@@ -2289,7 +2339,50 @@ pub fn solve_fitq2_memory_layout_with_live(
             ));
         }
 
-        let fixed_used: u64 = items.iter().map(|i| i.bytes).sum();
+        if let Some(Fitq2DraftMemory { plan, workspace, prefill_scratch }) = draft.filter(|_| rank == 0) {
+            use crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES;
+            use cuteafd_loader_placement::placement::planner::independent_backing_slack;
+            ensure!(
+                plan.geometry() == &catalog.geometry && workspace.rows == topology.bound_rows()
+                    && workspace.policy == Policy::Exact && workspace.requests.iter().all(|&n| n > 0),
+                "FITQ 2.0 MTP admission differs from the target or TP1 workspace"
+            );
+            let rows = topology.prefill_rows as u64;
+            let step = qwen_step_workspace_requests(
+                &catalog.geometry, rows, 1, false, 0, None, prefill_scratch.0, prefill_scratch.1,
+            );
+            // The target workspace already owns all planes except the retained terminal rows.
+            let terminal = rows.checked_mul(topology.prefill_waves as u64)
+                .and_then(|n| n.checked_mul(catalog.geometry.hc_width() as u64 * 2))
+                .context("MTP terminal streams overflow")?;
+            let mut requests = step.non_table_requests();
+            let [first, second] = workspace.requests.map(|n| n as u64);
+            items.push(MemoryItem::new(Category::Workspace, "MTP prefill workspace",
+                "unit", step.non_table_bytes(), Basis::Exact));
+            let state = (rank_geom.active_state_per_sequence_bytes
+                - target_rank.active_state_per_sequence_bytes).checked_mul(sequences)
+                .context("MTP sequence state overflow")?;
+            let tails = QWEN_MTP_INDEX_TAIL_BYTES.checked_mul(sequences).context("MTP index overflow")?;
+            let stash = state.checked_sub(tails).context("MTP index tails exceed state")?;
+            let drafts = rank_geom.fixed_state_bytes - target_rank.fixed_state_bytes;
+            for (category, group, bytes) in [
+                (Category::Weights, "MTP core arena", plan.arena().bytes() as u64),
+                (Category::Weights, "MTP routed arena", plan.expert_arena().bytes() as u64),
+                (Category::Workspace, "MTP routed workspace 0", first),
+                (Category::Workspace, "MTP routed workspace 1", second),
+                (Category::Workspace, "MTP terminal streams", terminal),
+                (Category::Kv, "MTP stash", stash),
+                (Category::Kv, "MTP index tails", tails),
+                (Category::Workspace, "MTP deferred draft IDs", drafts),
+            ] {
+                items.push(MemoryItem::new(category, group, "rank zero", bytes, Basis::Exact));
+                requests.push(bytes);
+            }
+            items.push(MemoryItem::new(Category::Runtime, "MTP independent backing tails",
+                "sm_120", independent_backing_slack(requests)?, Basis::Calibrated));
+        }
+        let fixed_used = items.iter().try_fold(0u64, |sum, i| sum.checked_add(i.bytes))
+            .context("FITQ 2.0 fixed memory overflow")?;
         let per_unit = if rank_geom.persistent_unit_bytes > 0 {
             rank_geom
                 .persistent_unit_bytes
@@ -2334,7 +2427,21 @@ pub fn solve_fitq2_memory_layout_with_live(
     for rank in 0..rtx {
         if rtx_per_unit[rank] > 0 {
             let free = rtx_caps[rank].saturating_sub(rtx_fixed_totals[rank]);
-            max_units = max_units.min(free / rtx_per_unit[rank]);
+            let mut limit = free / rtx_per_unit[rank];
+            if rank == 0 && draft.is_some() {
+                // The extra MTP page maps and KV backing are independent allocations.
+                // Their physical size is monotonic but not linear in the pool size.
+                let mut lo = 0;
+                while lo < limit {
+                    let mid = lo + (limit - lo).div_ceil(2);
+                    if draft_pool_overhead(mid, draft_unit)? <= free - mid * rtx_per_unit[rank] {
+                        lo = mid;
+                    } else {
+                        limit = mid - 1;
+                    }
+                }
+            }
+            max_units = max_units.min(limit);
         }
     }
     if max_units == u64::MAX {
@@ -2403,12 +2510,19 @@ pub fn solve_fitq2_memory_layout_with_live(
         let kv_bytes = chosen_units
             .checked_mul(rtx_per_unit[rank])
             .context("FITQ 2.0 KV pool byte overflow")?;
+        let draft_bytes = if rank == 0 { chosen_units * draft_unit } else { 0 };
+        if draft_bytes > 0 {
+            items.push(MemoryItem::new(Category::Kv, "MTP KV record pool",
+                layout.qwen_kv.to_string(), draft_bytes, Basis::Exact));
+            items.push(MemoryItem::new(Category::Kv, "MTP prefill maps and KV backing tail",
+                "sm_120", draft_pool_overhead(chosen_units, draft_unit)?, Basis::Calibrated));
+        }
         if kv_bytes > 0 {
             items.push(MemoryItem::new(
                 Category::Kv,
                 "GQA KV record pool",
                 layout.qwen_kv.to_string(),
-                kv_bytes,
+                kv_bytes - draft_bytes,
                 Basis::Exact,
             ));
         }

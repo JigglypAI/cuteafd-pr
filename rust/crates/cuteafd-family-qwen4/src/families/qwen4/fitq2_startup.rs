@@ -15,7 +15,7 @@
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
 //!   `#1061` and coordinator KV-pool admission).
 
-use super::{engine, EngineArgs};
+use super::{engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
 use crate::shared::{
     experts::{
         exl3::{
@@ -58,9 +58,9 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            package_root_beside, solve_fitq2_memory_layout_with_live,
+            package_root_beside, solve_fitq2_memory_layout_with_draft,
             spark_census_workspace_bound, verify_program_bank,
-            Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
+            Fitq2DraftMemory, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
             Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         packs_prefill, Qwen4Config,
@@ -769,6 +769,7 @@ pub fn admit_fitq2_live_memory(
     table: &Qwen4Fitq2MemoryTable,
     rtx_samples: &[Fitq2LiveRtxSample],
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
+    draft: Option<Fitq2DraftMemory<'_>>,
 ) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
     ensure!(
         rtx_samples.len() == live_fitq2.topology.rtx_ranks,
@@ -810,7 +811,7 @@ pub fn admit_fitq2_live_memory(
         workspace_manifest: Some(args.manifest.clone()),
         ..Default::default()
     };
-    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_live(
+    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_draft(
         &live_fitq2.catalog,
         &live_fitq2.topology,
         &live_fitq2.bank,
@@ -823,6 +824,7 @@ pub fn admit_fitq2_live_memory(
             rtx: Some(rtx_samples),
             spark: spark_samples,
         },
+        draft,
     )?;
     if !fits {
         let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
@@ -963,6 +965,36 @@ fn fitq2_ple_table_info(checkpoint: &Checkpoint, cfg: &Qwen4Config) -> Result<Op
     Ok(Some((row_bytes, total_bytes)))
 }
 
+/// Dense trellis staging finishes before exact operands open their mapped readers.
+/// The reader releases all windows before the routed bank begins staging.
+pub(super) fn draft_load_staging(
+    plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
+) -> Result<cuteafd_loader_placement::placement::planner::Sequential> {
+    use cuteafd_loader_placement::{
+        formats::fitq2::dense_batch_peak_transient_bytes,
+        placement::planner::Sequential,
+    };
+    let reader = mount_load(plan)?;
+    let reader_bytes = reader.pinned_source.checked_add(reader.full_row_cache)
+        .and_then(|n| n.checked_add(reader.pinned_tables))
+        .context("MTP dense reader size overflow")?;
+    let members = [
+        ("dense", dense_batch_peak_transient_bytes(plan.dense())?),
+        ("reader", reader_bytes),
+        ("routed", plan.routed.transient_expert_staging_bytes),
+    ].into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
+        Allocation::buffer(
+            format!("qwen.host.fitq2.mtp.{name}"),
+            Location::HOST,
+            bytes,
+            Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad },
+            Category::Staging,
+            "staging/fitq2-draft",
+        )
+    }).collect();
+    Ok(Sequential { id: "qwen.host.fitq2.mtp".into(), members })
+}
+
 /// Sample live coordinator host memory before allocations and enforce the complete Qwen4 MoE
 /// native FITQ 2.0 host contract across all lifecycle phases.
 pub fn admit_fitq2_host_memory(
@@ -972,6 +1004,7 @@ pub fn admit_fitq2_host_memory(
     live_fitq2: &OpenedFitq2,
     pool_tokens: usize,
     max_context: usize,
+    draft: Option<&DraftExecution<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
     admit_fitq2_host_memory_with_sample(
@@ -982,6 +1015,7 @@ pub fn admit_fitq2_host_memory(
         pool_tokens,
         max_context,
         HostMemory { total, available },
+        draft,
     )
 }
 
@@ -999,6 +1033,7 @@ pub fn admit_fitq2_host_memory_with_sample(
     pool_tokens: usize,
     max_context: usize,
     memory: HostMemory,
+    draft: Option<&DraftExecution<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
@@ -1066,23 +1101,20 @@ pub fn admit_fitq2_host_memory_with_sample(
             None => (None, None, 0, true),
         };
 
+    let native = draft.is_some();
     let (bounds, mtp_upload) = UploadInputs {
         prefill_rows: topology.prefill_rows,
         waves,
         spark: remote,
-        mtp: false,
+        mtp: native,
         ple_ids,
-        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, false),
+        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, native),
     }
     .bounds_for_unit_prefill(cfg, topology.decode_rows, true)?;
-    ensure!(
-        mtp_upload.is_none(),
-        "Qwen4 MoE native FITQ 2.0 must not admit an MTP upload bound"
-    );
 
     let vocab = u64::try_from(cfg.vocab_size)?;
     let pinned_logits = pinned_logits_bytes_rows(topology.rtx_ranks, vocab, topology.decode_rows)?;
-    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, false, vocab)?;
+    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, native, vocab)?;
     let scoring_logits = scoring_logits_bytes_rows(span_rows, vocab, topology.decode_rows)?;
 
     let (prefix_quota_bytes, prefix_chunk_bytes) = match &args.planner_host_prefix {
@@ -1094,7 +1126,7 @@ pub fn admit_fitq2_host_memory_with_sample(
             let geometry = prefix_geometry_for_moe_rht128(
                 cfg,
                 cfg.layers,
-                false,
+                native,
                 args.kv_format,
                 allow_rotated_i4mr,
             )?;
@@ -1230,6 +1262,9 @@ pub fn admit_fitq2_host_memory_with_sample(
         ));
     }
 
+    if let Some(draft) = draft {
+        facts.sequential.push(draft_load_staging(draft.native())?);
+    }
     let assessment = assess(&facts, &[host_budget])?;
     if !assessment.over_budget.is_empty() {
         let details: Vec<String> = assessment
@@ -1270,7 +1305,7 @@ pub fn admit_fitq2_host_memory_with_sample(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use clap::Parser;
     use cuteafd_loader_io::formats::{
@@ -1306,6 +1341,74 @@ mod tests {
         ];
         argv.extend(extra.iter().map(|s| (*s).to_string()));
         Ok(Cli::try_parse_from(argv)?.engine)
+    }
+
+    // The target generator emits an intentionally incomplete inactive draft. Exercise
+    // admission with the separately generated native draft used by the mount test.
+    pub(crate) fn check_draft_admission(
+        draft_view: &CheckpointView,
+        plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
+    ) -> Result<()> {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::fitq2_rtx_modeled_startup_bytes;
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let bank = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true)?;
+        let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
+        args.prefill_rows = 2048;
+        args.pool_tokens = 32_768;
+        args.max_context = args.pool_tokens;
+        let cfg = plan.geometry();
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let live = prepare_fitq2_execution_gate(&args, cfg, view, MountMode::DirectMount, &[188, 188])?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
+        )?;
+        let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows())?;
+        let memory = Fitq2DraftMemory {
+            plan, workspace: draft.workspace(),
+            // The generated stage programs declare no scratch.
+            prefill_scratch: (0, 0),
+        };
+        let total = 96u64 << 30;
+        let (ctx, code) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
+        let free = total - ctx - code;
+        let solve = |available, selected| {
+            let sample = |bytes| Fitq2LiveRtxSample::with_startup_measurements(bytes, total, 0, code);
+            admit_fitq2_live_memory(&args, &live, &table, &[sample(available), sample(free)], None, selected)
+        };
+        let target = solve(free, None)?;
+        let combined = solve(free, Some(memory))?;
+        assert_eq!(combined.devices[1], target.devices[1]);
+        let entry = &combined.devices[0];
+        for (name, bytes) in [
+            ("MTP core arena", plan.arena().bytes()),
+            ("MTP routed arena", plan.expert_arena().bytes()),
+            ("MTP routed workspace 0", memory.workspace.requests[0]),
+            ("MTP routed workspace 1", memory.workspace.requests[1]),
+            ("MTP deferred draft IDs", 64 * live.topology.decode_rows * 4),
+            ("MTP KV record pool", args.pool_tokens / engine::UNIT_ROWS
+                * (engine::UNIT_PAGES * args.kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, engine::PAGE_ROWS) + 64 * 256)),
+        ] {
+            assert_eq!(entry.items.iter().filter(|i| i.group == name).map(|i| i.bytes).collect::<Vec<_>>(), [bytes as u64]);
+        }
+        let required = entry.used_bytes() - ctx - code;
+        solve(required, Some(memory))?;
+        solve(required - 1, None)?;
+        assert!(solve(required - 1, Some(memory)).is_err());
+        let mut checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        attach_ple_shards(&mut checkpoint, cfg.ple_layers[0], DType::F8E4M3, &[1024], 128);
+        let host = admit_fitq2_host_memory_with_sample(
+            &args, cfg, &checkpoint, &live, args.pool_tokens, args.max_context,
+            HostMemory { total: 256 << 30, available: 200 << 30 }, Some(&draft),
+        )?;
+        assert!(host.host.mtp_upload.is_some());
+        assert_eq!(host.host.mtp_pinned_logits, mtp_pinned_logits_bytes(true, true, cfg.vocab_size as u64)?);
+        let staging = draft_load_staging(plan)?;
+        assert_eq!(staging.members.len(), 3);
+        assert!(staging.members.iter().all(|a| a.lifetime == Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
+        assert!(staging.peak() >= plan.routed.transient_expert_staging_bytes);
+        Ok(())
     }
 
     fn spark_peers(count: usize) -> String {
@@ -2689,6 +2792,7 @@ mod tests {
                 code1,
             )],
             None,
+            None,
         )?;
         assert_eq!(idle_layout.pool_tokens, clean_layout.pool_tokens);
         assert_eq!(
@@ -2707,6 +2811,7 @@ mod tests {
                 0,
                 code1,
             )],
+            None,
             None,
         )
         .err()
@@ -2764,7 +2869,7 @@ mod tests {
                 code2_1,
             ),
         ];
-        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None)?;
+        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None, None)?;
         assert!(idle2_layout.pool_tokens >= 32_768);
 
         // (c) GPU 0 idle, GPU 1 busy -> MUST refuse naming RTX rank 1!
@@ -2776,6 +2881,7 @@ mod tests {
                 idle2_samples[0],
                 Fitq2LiveRtxSample::with_startup_measurements(8 << 30, total, 0, code2_1),
             ],
+            None,
             None,
         )
         .err()
@@ -2810,7 +2916,7 @@ mod tests {
         // Idle cards pass `sample_fitq2_rtx_live_memory` -> `admit_fitq2_live_memory`.
         let sampled_idle = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
         let sampled_idle_layout =
-            admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None)?;
+            admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None, None)?;
         assert!(sampled_idle_layout.pool_tokens >= 32_768);
 
         // Simulate 88 GiB occupied on GPU 1 -> live sample reflects 8 GiB free and refuses!
@@ -2820,7 +2926,7 @@ mod tests {
         let sampled_busy = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
         assert_eq!(sampled_busy[0].free_bytes, total);
         assert_eq!(sampled_busy[1].free_bytes, 8 << 30);
-        let sampled_busy_err = admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_busy, None)
+        let sampled_busy_err = admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_busy, None, None)
             .err()
             .context("sampled busy GPU 1 must refuse FITQ 2.0 admission")?;
         assert!(
@@ -2967,6 +3073,7 @@ mod tests {
                 pool_tokens,
                 max_context,
                 ample_host,
+                None,
             )
             .unwrap_err();
             assert!(
@@ -2984,6 +3091,7 @@ mod tests {
                 pool_tokens,
                 max_context,
                 ample_host,
+                None,
             )?;
 
             assert_eq!(admitted.pool_units, pool_pages as u64, "{label}");
@@ -3135,6 +3243,7 @@ mod tests {
                     total: ample_host.total,
                     available: exact_avail,
                 },
+                None,
             )?;
             assert_eq!(exact_ok.peak_required_bytes, admitted.peak_required_bytes, "{label}");
 
@@ -3149,6 +3258,7 @@ mod tests {
                     total: ample_host.total,
                     available: exact_avail - 1,
                 },
+                None,
             )
             .unwrap_err();
             assert!(
@@ -3179,6 +3289,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )?;
         assert!(auto_admitted.host.prefix_quota > 0);
         assert!(auto_admitted.host.prefix_chunk > 0);
@@ -3196,6 +3307,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )
         .is_err());
 
@@ -3225,6 +3337,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )
         .unwrap_err();
         assert!(format!("{bad_ple_err:#}").contains("not BF16 or E4M3"), "{bad_ple_err:#}");
@@ -3242,6 +3355,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )?;
         assert!(no_ple.host.ple.is_none());
         assert!(no_ple.mapped_placement.is_none());

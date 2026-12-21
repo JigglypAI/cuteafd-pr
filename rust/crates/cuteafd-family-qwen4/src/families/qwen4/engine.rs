@@ -1431,6 +1431,25 @@ fn workspace_scratch_programs(
     Ok((names, ple_program))
 }
 
+/// Resolve the same scratch planes as the dedicated, whole-rank MTP prefill slot.
+pub(super) fn fitq2_mtp_scratch(
+    programs: &Programs<'_>,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+) -> Result<(u64, u64)> {
+    let (names, _) = workspace_scratch_programs(
+        Qwen4Architecture::Moe, false, decode_rows, kv_format, None, true, false, StepLayers::Whole,
+    )?;
+    let scratch = |name: &str| -> Result<u64> {
+        Ok(programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0) as u64)
+    };
+    let mut general = 0;
+    for name in names {
+        general = general.max(scratch(&name)?);
+    }
+    Ok((general, scratch("qwen4moe_index_topk_m4096")?))
+}
+
 struct WorkspaceFactory<'a, 'b> {
     library: &'a NativeLibrary,
     programs: &'b Programs<'a>,

@@ -90,6 +90,10 @@ impl<'a> DraftExecution<'a> {
         })
     }
 
+    pub fn native(&self) -> &MtpNative {
+        self.plan
+    }
+
     pub fn workspace(&self) -> RtxWorkspace {
         self.workspace
     }
@@ -347,7 +351,8 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args([
-                    "fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts",
+                    "--exact",
+                    "families::qwen4::weights::fitq2_mtp::tests::fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -567,6 +572,7 @@ mod tests {
         )?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &plan)?;
         assert_eq!(plan.dense().len(), 10);
         assert_eq!(plan.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
         use cuteafd_loader_placement::placement::planner::{
