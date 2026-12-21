@@ -6247,6 +6247,14 @@ def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override
         assert _kv_flag(eserve, "--host-cache-bytes") == budget, eserve
 
 
+def test_nemochonk_refuses_spark_host_cache_placement(tmp_path):
+    rejected = _nemochonk_launch(
+        tmp_path, "PREFIX_CACHE_ENTRIES=20\nHOST_CACHE_BYTES=768MiB\nHOST_CACHE_PLACEMENT=spark\n"
+    )
+    assert rejected.returncode != 0
+    assert "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1" in rejected.stderr
+
+
 def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):
     """M4b PR 2: 2x RTX TP2 NemoChonk launches forward --device 0 --split-device 1, keep native
     MTP enabled, force alternating whole-layer DSA (layers), and refuse unsupported placement modes."""

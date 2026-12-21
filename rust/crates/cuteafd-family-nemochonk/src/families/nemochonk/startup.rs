@@ -1730,7 +1730,22 @@ pub(super) fn serve(
     initialized: impl FnOnce(&Resolved, usize, ReadyMedia) -> Result<()>,
 ) -> Result<()> {
     let args = request.args;
+    let cfg = request.cfg;
+    let core = request.input.checkpoint().core_view();
     with_runtime(request, |runtime| {
+        // Report the admitted layout once at serving readiness, outside golden runs.
+        let cell = plan::measured::ServingCell {
+            cfg,
+            core,
+            rtx: runtime.resolved.ranks(),
+            sparks: args.peers.len(),
+            concurrency: runtime.resolved.concurrency as u64,
+            decode_rows: runtime.resolved.decode_rows as u64,
+            drafted: runtime.resolved.mtp > 0,
+            vision: runtime.vision_placement.as_ref().is_some_and(EncoderPlacement::vision_on),
+            kv: runtime.resolved.kv,
+            host_prefix: runtime.adapter.shape().host_prefix_bytes > 0,
+        };
         let ready_media = ReadyMedia {
             placement: runtime.vision_placement,
             preparer: runtime.media_preparer,
@@ -1753,6 +1768,9 @@ pub(super) fn serve(
             runtime.media_cache_bytes,
             || {
                 (runtime.check_usage)()?;
+                for warning in cell.unmeasured() {
+                    warning.emit();
+                }
                 initialized(
                     runtime.resolved,
                     runtime.onboard_layers,
