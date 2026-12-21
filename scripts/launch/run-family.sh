@@ -1946,6 +1946,11 @@ if [[ -n "$(get SPARK_HOSTS)" ]]; then
     cfg[SPARK_${rank}_LANE_A]="$lane_a"
     cfg[SPARK_${rank}_LANE_B]="$lane_b"
   done <<<"$host_rows"
+  available_sparks=0
+  for rank in {0..7}; do
+    [[ -n "$(get "SPARK_${rank}_HOST")" ]] || break
+    available_sparks=$((available_sparks + 1))
+  done
 fi
 configured_ranks="$available_sparks"
 backend="$(get EXPERT_BACKEND auto)"

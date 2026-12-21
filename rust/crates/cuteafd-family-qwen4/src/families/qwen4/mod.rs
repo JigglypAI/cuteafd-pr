@@ -3140,7 +3140,7 @@ impl Opened {
         //    and preflight RTX routed + SparkAdmission::plan_fitq2 BEFORE any GPU weight mount.
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         let rtx_live_samples = fitq2_startup::sample_fitq2_rtx_live_memory(&devices, &inventory)?;
-        let (spark_live_samples, spark_avail_budgets, spark_sessions) =
+        let (spark_live_samples, spark_avail_budgets, spark_sessions, spark_witnesses) =
             if live_fitq2.topology.has_spark_layers() {
                 let peer_list: Vec<String> = args
                     .peers
@@ -3163,7 +3163,7 @@ impl Opened {
                     &peer_list,
                     std::time::Duration::from_secs(30),
                 )?;
-                let (spark_budgets, _witnesses) = preweight.budgets_with_witness(
+                let (spark_budgets, witnesses) = preweight.budgets_with_witness(
                     live_fitq2.topology.spark_ranks,
                     &[],
                     policy.spark_cap,
@@ -3192,9 +3192,9 @@ impl Opened {
                             .context("Qwen4 MoE FITQ 2.0 Spark budget overflow")
                     })
                     .collect::<Result<Vec<_>>>()?;
-                (Some(live_samples), avail, Some(preweight.sessions()))
+                (Some(live_samples), avail, Some(preweight.sessions()), witnesses)
             } else {
-                (None, Vec::new(), None)
+                (None, Vec::new(), None, Vec::new())
             };
 
         let draft_memory = draft.map(|d| -> Result<_> {
@@ -3271,6 +3271,30 @@ impl Opened {
             &reported_value,
         );
         cuteafd_bench::context::set_rtx_expert_layers(live_fitq2.topology.onboard_layers);
+        let active_spark_world = if live_fitq2.topology.has_spark_layers() {
+            live_fitq2.topology.spark_ranks
+        } else {
+            0
+        };
+        let onboard_layers = vec![(0..live_fitq2.topology.onboard_layers).collect::<Vec<_>>(); devices.len()];
+        let prefill_shape = cuteafd_loader_placement::placement::planner::PrefillShape {
+            rows: u64::try_from(live_fitq2.topology.prefill_rows)?,
+            waves: u64::try_from(live_fitq2.topology.prefill_waves)?,
+        };
+        admission::publish_allocating_reconciliation_for_family_with_witness(
+            self.cfg.family_id(),
+            args,
+            &inventory.gpus,
+            &memory_layout,
+            &policy,
+            max_context,
+            prefill_shape,
+            &onboard_layers,
+            active_spark_world,
+            spark_sessions.as_deref(),
+            &spark_witnesses,
+            None,
+        )?;
         inventory.record(
             self.cfg.family_id(),
             &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>(),

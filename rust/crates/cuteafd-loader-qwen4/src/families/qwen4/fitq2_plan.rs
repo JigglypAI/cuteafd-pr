@@ -2133,8 +2133,8 @@ pub fn solve_fitq2_memory_layout_with_draft(
     .bytes();
 
     let core_format = core_format_label(catalog);
-    let graph_key = QwenGraphShapeKey::resolve(rtx, sparks > 0);
-    let gpu_reserve = reserve::gpu(catalog.geometry.family_id());
+    let graph_key = QwenGraphShapeKey::resolve(rtx, topology.has_spark_layers());
+    let gpu_reserve_items = reserve::gpu_item(catalog.geometry.family_id());
     let tables_per_unit = (1 + FITQ2_DECODE_ROWS as u64) * 5 * 4;
 
     let mut rtx_fixed_items: Vec<Vec<MemoryItem>> = Vec::with_capacity(rtx);
@@ -2197,13 +2197,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
                     Basis::Calibrated,
                 ));
             }
-            items.push(MemoryItem::new(
-                Category::Runtime,
-                "GPU reserve headroom",
-                "policy",
-                gpu_reserve,
-                Basis::Calibrated,
-            ));
+            items.extend(gpu_reserve_items.iter().cloned());
         } else {
             items.push(MemoryItem::new(
                 Category::Runtime,
@@ -2212,13 +2206,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
                 arch.context_bytes,
                 Basis::Calibrated,
             ));
-            items.push(MemoryItem::new(
-                Category::Runtime,
-                "GPU reserve headroom",
-                "policy",
-                gpu_reserve,
-                Basis::Calibrated,
-            ));
+            items.extend(gpu_reserve_items.iter().cloned());
             items.push(MemoryItem::new(
                 Category::Runtime,
                 "loaded native code",
@@ -2332,13 +2320,18 @@ pub fn solve_fitq2_memory_layout_with_draft(
         if layout.decode_graphs {
             let reserve_graph = qwen4_moe_resolve_reserve_for_cut(graph_key, rank, split_cut)
                 .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 graph reserve: {e}"))?;
-            items.push(MemoryItem::new(
-                Category::Runtime,
-                "decode CUDA graph reserve",
-                reserve_graph.source,
-                reserve_graph.bytes,
-                Basis::Calibrated,
-            ));
+            items.push(
+                MemoryItem::new(
+                    Category::Runtime,
+                    cuteafd_loader_placement::placement::graph_reserve::source(&format!(
+                        "qwen4moe.graphs.rtx{rank}"
+                    )),
+                    reserve_graph.source,
+                    reserve_graph.bytes,
+                    Basis::Calibrated,
+                )
+                .with_lifetime(ItemLifetime::PostReadyReserve),
+            );
         }
 
         if let Some(Fitq2DraftMemory { plan, workspace, prefill_scratch }) = draft.filter(|_| rank == 0) {
@@ -2603,13 +2596,18 @@ pub fn solve_fitq2_memory_layout_with_draft(
         } else {
             spark_mem.process_resident_bytes
         };
-        items.push(MemoryItem::new(
-            Category::Runtime,
-            "Spark reserve headroom",
-            "policy",
-            spark_reserve,
-            Basis::Calibrated,
-        ));
+        if spark_reserve > 0 {
+            items.push(
+                MemoryItem::new(
+                    Category::Reserved,
+                    "SPARK_RESERVE",
+                    "",
+                    spark_reserve,
+                    Basis::Formula,
+                )
+                .with_lifetime(ItemLifetime::PostReadyReserve),
+            );
+        }
         let serving_total: u64 = items.iter().map(|i| i.bytes).sum();
         let load_peak_total = (spark_mem.weight_arena.bytes() as u64)
             .checked_add(spark_mem.driver_page_table_bytes)
