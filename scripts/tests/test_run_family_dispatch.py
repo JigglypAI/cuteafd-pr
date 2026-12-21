@@ -5557,7 +5557,7 @@ def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
     result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
         "PROFILE=transport-timing\n", extra_env={"CUTEAFD_VERBS_HOST_RING_DEPTH": "2"})
     assert result.returncode == 2, result.stderr
-    assert "require a Qwen4 MoE EXL3 checkpoint" in result.stderr
+    assert "require a Qwen4 MoE EXL3 or FITQ checkpoint" in result.stderr
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 
