@@ -1,0 +1,134 @@
+"""CPU oracle for the private Ling clip hardware test.
+
+Run scripts/build/cuteafd-dev.sh cpu -- python3 scripts/qualify/media/ling-clip.py DIR
+with a writable artifact directory mounted in the container. The dev image has
+torch but no transformers. Load the pinned vendor vision definitions and selected
+processor methods without importing the language model or loading its weights.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+from safetensors import safe_open
+from tokenizers import Tokenizer
+import torch
+from torch import nn
+from torchvision.transforms import functional as tv
+
+REV = "e3042e5f03c61d012b1574a0956bb03b16f464fc"
+ROOT = Path(os.environ["HF_HOME"]) / "hub/models--inclusionAI--Ling-3.2-flash/snapshots" / REV
+MODEL = "modeling_bailing_moe_v3_vl.py"
+IMAGE = "image_processing_bailingmm2.py"
+PROCESSOR = "processing_bailingmm2.py"
+DIGESTS = {
+    MODEL: "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d",
+    IMAGE: "8a9d98a542b8173cb5cf35922e0724cb9cc40a4094b3cae170e3c48508bdc051",
+    PROCESSOR: "97c1ace460a3178b81a9224d9a57959f89ad5a0eec7bfd9897e65ac3b4219cae",
+}
+
+
+def vendor(file, names, **env):
+    source = (ROOT / file).read_bytes()
+    if hashlib.sha256(source).hexdigest() != DIGESTS[file]:
+        raise ValueError(f"unexpected vendor code in {file}")
+    nodes = [n for n in ast.walk(ast.parse(source))
+             if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
+    if len(nodes) != len(names):
+        raise ValueError(f"missing or ambiguous vendor definitions in {file}")
+    env.update(torch=torch, nn=nn, itertools=itertools)
+    exec(compile(ast.Module(nodes, []), file, "exec"), env)
+    return SimpleNamespace(**env)
+
+
+class VisionBase(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+
+
+def load_tower(config):
+    model = vendor(MODEL, {
+        "Qwen3VLMoeVisionMLP", "Qwen3VLMoeVisionPatchEmbed", "Qwen3VLMoeVisionRotaryEmbedding",
+        "Qwen3VLMoeVisionPatchMerger", "Qwen3VLMoeVisionAttention", "Qwen3VLMoeVisionBlock",
+        "BailingMoeV3VLVisionModel", "rotate_half", "apply_rotary_pos_emb_vision",
+        "eager_attention_forward", "repeat_kv2",
+    }, PreTrainedModel=VisionBase, GradientCheckpointingLayer=nn.Module, F=nn.functional,
+        Qwen3VLMoeVisionConfig=SimpleNamespace, ACT2FN={"gelu_pytorch_tanh": nn.GELU(approximate="tanh")})
+    vision = SimpleNamespace(**config["vision_config"], _attn_implementation="eager")
+    # BailingMoeV3VLForConditionalGeneration owns the projector outside visual.
+    hidden = config["text_config"]["hidden_size"]
+    visual = model.BailingMoeV3VLVisionModel(vision)
+    projector = nn.Sequential(nn.Linear(vision.out_hidden_size, hidden), nn.GELU(), nn.Linear(hidden, hidden))
+    index = json.loads((ROOT / "model.safetensors.index.json").read_text())["weight_map"]
+    for prefix, module in [("model.visual.", visual), ("linear_proj.", projector)]:
+        files = {v for k, v in index.items() if k.startswith(prefix)}
+        weights = {}
+        for shard in files:
+            with safe_open(ROOT / shard, framework="pt") as f:
+                weights.update({k[len(prefix):]: f.get_tensor(k) for k in f.keys() if k.startswith(prefix)})
+        module.load_state_dict(weights, strict=True, assign=True)
+        module.eval()
+    return visual, projector
+
+
+@torch.inference_mode()
+def main(out):
+    torch.set_num_threads(1)
+    config = json.loads((ROOT / "config.json").read_text())
+    prep = json.loads((ROOT / "preprocessor_config.json").read_text())
+    tokenizer = Tokenizer.from_file(str(ROOT / "tokenizer.json"))
+    image = vendor(IMAGE, {"_preprocess_torch", "rescale_torchvision", "normalize_torchvision"},
+                   F=tv, ChannelDimension=SimpleNamespace(FIRST="first", LAST="last"),
+                   get_image_size=lambda x, **kwargs: x.shape[:2])
+    # Three photographs from the pinned Transformers fixtures. Only the
+    # vendor's reshape needs a padded fourth frame.
+    photos = Path("third_party/transformers/tests/fixtures/tests_samples/COCO")
+    rgb = torch.stack([
+        tv.pil_to_tensor(Image.open(photos / name).convert("RGB").resize((128, 96)))
+        for name in ("000000004016.png", "000000039769.png", "apple.jpg")
+    ]).permute(0, 2, 3, 1)
+    timestamps = [0., 1., 2.]
+    patches, grid = image._preprocess_torch(
+        SimpleNamespace(**prep), torch.cat([rgb, rgb[-1:]]), input_data_format="last",
+        do_resize=False, do_rescale=True, rescale_factor=1/255, do_normalize=True,
+        **{k: prep[k] for k in ("patch_size", "temporal_patch_size", "merge_size", "image_mean", "image_std")})
+    grid = torch.tensor([grid])
+    reference = vendor(MODEL, {"get_vision_position_ids", "get_rope_index"})
+    processor = vendor(PROCESSOR, {"_expand_video_tokens"})
+    owner = SimpleNamespace(image_processor=SimpleNamespace(**prep),
+                            _vl_config=SimpleNamespace(vision_config=SimpleNamespace(**config["vision_config"])))
+    owner.get_vision_position_ids = reference.get_vision_position_ids.__get__(owner)
+    for name in ("vision_start_token", "vision_end_token", "video_token", "video_start_token", "video_end_token"):
+        setattr(owner, name, tokenizer.id_to_token(config[name + "_id"]))
+    prompt = "Before" + owner.video_start_token + owner.video_token + owner.video_end_token + "After"
+    expanded = processor._expand_video_tokens(owner, [prompt], dict(
+        video_grid_thw=grid, video_timestamps_seconds=[[0.5, 2.0]]))[0]
+    ids = torch.tensor([tokenizer.encode(expanded, add_special_tokens=False).ids])
+    positions, delta = reference.get_rope_index(
+        owner, ids, (ids == config["video_token_id"]).long()*2, video_grid_thw=grid)
+    visual, projector = load_tower(config)
+    features = projector(visual(patches.bfloat16(), grid))
+    if not torch.isfinite(features).all() or features.dtype != torch.bfloat16:
+        raise ValueError("invalid vendor features")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "clip.rgb").write_bytes(rgb.numpy().tobytes())
+    (out / "projected.bf16").write_bytes(features.view(torch.int16).numpy().astype("<i2").tobytes())
+    (out / "clip.json").write_text(json.dumps(dict(
+        revision=REV, prompt=prompt, video_token=config["video_token_id"],
+        tokens=ids[0].tolist(), positions=positions[:, 0].T.flatten().tolist(),
+        delta=delta.item(), timestamps=timestamps, frames_hw=list(rgb.shape[:3]))))
+    print(f"Ling {REV} torch={torch.__version__} grid={grid.tolist()} features={features.shape} delta={delta.item()}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    main(parser.parse_args().output)
