@@ -646,3 +646,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mul1_tests.rs"]
+mod mul1_tests;
