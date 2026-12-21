@@ -1250,7 +1250,7 @@ impl<'a> RoutedExperts<'a> {
         }
     }
 
-    /// Static package metadata query returning exact `scratch_bytes + output_bytes`
+    /// Static package metadata query returning separate scratch and FP32 output requests
     /// for onboarded native FITQ 2.0 trunk routed layers on 1 or 2 RTX GPUs
     /// (`fitq2_rtx_workspace_requests`: enforces SM120, FP32 output, `fitq_srow_bytes == 4`,
     /// Option-C `fitq2_routed_layout`, `clamped_relu2`, and `Exl3ReductionPlan`).

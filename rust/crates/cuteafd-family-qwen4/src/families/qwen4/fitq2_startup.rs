@@ -41,7 +41,7 @@ use cuteafd_loader_io::formats::{
     mapped_table::table_reactor_workspace_bytes,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::RoutedLayerStaging,
+    formats::fitq2::{RoutedLayerStaging, RtxWorkspace},
     placement::{
         attention,
         planner::{
@@ -281,9 +281,54 @@ pub struct Fitq2RtxRoutedPreflight {
     pub rank: usize,
     pub package: PathBuf,
     pub arena_bytes: usize,
-    pub workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
+    pub workspace: RtxWorkspace,
     pub required_budget_bytes: usize,
     pub layer_ids: Vec<usize>,
+}
+
+impl Fitq2RtxRoutedPreflight {
+    pub(super) fn verify_mount(
+        &self,
+        rank: usize,
+        rows: usize,
+        policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        layers: &[usize],
+    ) -> Result<()> {
+        ensure!(
+            self.rank == rank && self.workspace.rows == rows
+                && self.workspace.policy == policy && self.layer_ids == layers,
+            "Qwen4 FITQ 2.0 RTX rank {rank} mount differs from preflight rank, rows, policy or layers"
+        );
+        Ok(())
+    }
+}
+
+/// Bind each live package to the exact two workspace requests and packed arena admitted
+/// for this rank. An equal total cannot compensate for a change in either allocation.
+pub(super) fn preflight_admitted_rtx(
+    fitq2: &OpenedFitq2,
+    table: &Qwen4Fitq2MemoryTable,
+    manifest: &Path,
+    device_ids: &[i32],
+) -> Result<Vec<Fitq2RtxRoutedPreflight>> {
+    ensure!(table.topology == fitq2.topology, "Qwen4 FITQ 2.0 RTX admission topology changed");
+    let budgets = table.rtx_ranks.iter()
+        .map(|rank| rank.routed_budget_bytes())
+        .collect::<Result<Vec<_>>>()?;
+    let plans = preflight_fitq2_rtx_routed(
+        &fitq2.view, &fitq2.catalog, &fitq2.topology, &fitq2.bank, &fitq2.staging,
+        manifest, device_ids, &budgets,
+    )?;
+    for (rank, admitted) in table.rtx_ranks.iter().enumerate() {
+        let plan = plans.get(rank);
+        ensure!(
+            admitted.partition.rank == rank
+                && admitted.routed_workspace == plan.map(|p| p.workspace)
+                && admitted.routed_arena.as_ref().map(|a| a.bytes()) == plan.map(|p| p.arena_bytes),
+            "Qwen4 FITQ 2.0 RTX rank {rank} workspace or arena differs from admission"
+        );
+    }
+    Ok(plans)
 }
 
 /// Preflight RTX routed-expert packages, single rank-wide arena layouts, and Option-C
@@ -386,7 +431,7 @@ pub fn preflight_fitq2_rtx_routed(
             rank,
             package,
             arena_bytes: arena.bytes(),
-            workspace: cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
+            workspace: RtxWorkspace {
                 rows: max_rows, policy, requests,
             },
             required_budget_bytes,
@@ -1631,6 +1676,63 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("#1053"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_rtx_table_matches_mounted_arena_and_both_workspace_requests() -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_prefill::Request;
+        let snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true,
+        )?;
+        let reply = SparkReplyFormat::Bf16;
+        for (ranks, layers, rows) in [(1, 40, 2048), (1, 8, 2048), (2, 40, 4096), (2, 8, 4096)] {
+            let sparks = if layers == 40 { 0 } else { 2 };
+            let topology = Qwen4Fitq2Topology::new(
+                ranks, sparks, layers, 40, rows, 1, 64, MountMode::DirectMount,
+            )?;
+            let bank = verify_program_bank(
+                &catalog, &topology, &manifest, Request::Auto, reply, &vec![188; ranks],
+            )?;
+            let staging = Qwen4Fitq2StagingPlan::build(
+                &view, &catalog, &topology, None, bank.resolved_prefill, bank.tile_order,
+            )?;
+            let mut table = Qwen4Fitq2MemoryTable::build(
+                &catalog, &topology, None, Request::Auto, Some(&manifest), reply,
+            )?;
+            let opened = OpenedFitq2 {
+                view: view.clone(), catalog: catalog.clone(), topology, bank, staging, spark_reply: reply,
+            };
+            let ids = &[0, 1][..ranks];
+            let plans = preflight_admitted_rtx(&opened, &table, &manifest, ids)?;
+            assert_eq!(plans.len(), ranks);
+            let local: Vec<_> = (0..layers).collect();
+            for (rank, plan) in plans.iter().enumerate() {
+                let admitted = &table.rtx_ranks[rank];
+                let [scratch, output] = plan.workspace.requests;
+                assert_eq!(output, rows * catalog.geometry.hidden * 4);
+                assert_eq!(admitted.routed_budget_bytes()?, plan.arena_bytes + scratch + output);
+                let policy = opened.bank.resolved_prefill.rtx_routed;
+                plan.verify_mount(rank, rows, policy, &local)?;
+                assert!(plan.verify_mount(rank ^ 1, rows, policy, &local).is_err());
+                assert!(plan.verify_mount(rank, rows - 1, policy, &local).is_err());
+                let wrong = if policy == Policy::Exact { Policy::Int8 } else { Policy::Exact };
+                assert!(plan.verify_mount(rank, rows, wrong, &local).is_err());
+                assert!(plan.verify_mount(rank, rows, policy, &local[1..]).is_err());
+            }
+            // Equal total, different physical requests must fail before mounting any rank.
+            let requests = &mut table.rtx_ranks[ranks - 1].routed_workspace.as_mut().unwrap().requests;
+            requests[0] += 1;
+            requests[1] -= 1;
+            assert!(preflight_admitted_rtx(&opened, &table, &manifest, ids).is_err());
+        }
         Ok(())
     }
 

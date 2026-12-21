@@ -2058,24 +2058,7 @@ pub fn solve_fitq2_memory_layout_with_live(
                 Basis::Exact,
             ));
         }
-        if let Some(arena) = &rtx_mem.routed_arena {
-            items.push(MemoryItem::new(
-                Category::Experts,
-                "FITQ2 RTX routed weight arena",
-                format!("fitq2-{}", rtx_mem.partition.layout_name),
-                arena.bytes() as u64,
-                Basis::Exact,
-            ));
-            if rtx_mem.routed_workspace_bytes > 0 {
-                items.push(MemoryItem::new(
-                    Category::Experts,
-                    "FITQ2 RTX routed workspace",
-                    format!("{:?}", rtx_mem.prefill_policy),
-                    rtx_mem.routed_workspace_bytes,
-                    Basis::Exact,
-                ));
-            }
-        }
+        rtx_mem.append_routed_items(&mut items);
         items.push(MemoryItem::new(
             Category::Workspace,
             "FITQ2 compact-core decode stages",
@@ -2922,6 +2905,15 @@ mod tests {
                             .find(|i| i.group == "FITQ2 RTX routed weight arena")
                             .unwrap();
                         assert_eq!(routed_item.bytes, routed_arena.bytes() as u64);
+                        let [scratch, output] = table.rtx_ranks[r].routed_workspace.unwrap().requests;
+                        for (name, expected) in [
+                            ("FITQ2 RTX routed scratch", scratch),
+                            ("FITQ2 RTX routed output", output),
+                        ] {
+                            let owners: Vec<_> = dev.items.iter().filter(|i| i.group == name).collect();
+                            assert_eq!(owners.len(), 1);
+                            assert_eq!(owners[0].bytes, expected as u64);
+                        }
                     }
                 }
                 for s in 0..sparks {

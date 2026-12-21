@@ -754,6 +754,9 @@ impl Opened {
         let decode_rows = fitq2.topology.decode_rows;
         let local_layers: Vec<usize> = (0..fitq2.topology.onboard_layers).collect();
         let rtx_policy = fitq2.bank.resolved_prefill.rtx_routed;
+        for (rank, plan) in rtx_preflight.iter().enumerate() {
+            plan.verify_mount(rank, rows, rtx_policy, &local_layers)?;
+        }
 
         let local = if local_layers.is_empty() {
             None

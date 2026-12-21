@@ -2101,7 +2101,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
             },
         },
     ];
-    let (solved, _, _) = recipe::solve(&cfg, &inv, &settings, budgets).unwrap();
+    let (solved, _, _) = recipe::solve(&cfg, &inv, &settings, budgets.clone()).unwrap();
     for gpu in 0..2 {
         let scratch = solved
             .facts
@@ -2129,6 +2129,45 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
     }
     assert!(solved.facts.allocations.iter().any(|a| a.id == "nemochonk.mtp.experts.scratch" && a.bytes == 50_000_000));
     assert!(solved.facts.allocations.iter().any(|a| a.id == "nemochonk.mtp.experts.output" && a.bytes == 196_608));
+
+    // Native FITQ uses the same two physical owners, with an FP32 output plane.
+    use sha2::{Digest, Sha256};
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    let fitq_dir = tempfile::tempdir().unwrap();
+    let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+        fitq_dir.path(), &flash_params_json(), &Fitq2FixtureOpts::default(),
+        &|bytes| format!("{:x}", Sha256::digest(bytes)),
+    );
+    let view = CheckpointView::select(fitq_dir.path(), CoreView::Original).unwrap();
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+    let inv = super::header_inventory(&cfg, &input, true, 2, 2).unwrap();
+    assert!(inv.routed_backend.is_exl3() && inv.mtp_expert_backend.is_exl3());
+    let mut settings = settings;
+    let output = 2752 * cfg.moe.expert_latent_dim as u64 * 4;
+    let mtp_output = 64 * cfg.moe.expert_latent_dim as u64 * 4;
+    settings.rtx_expert_workspace.as_mut().unwrap().output = output;
+    settings.mtp_expert_workspace.as_mut().unwrap().output = mtp_output;
+    let (fitq, _, _) = recipe::solve(&cfg, &inv, &settings, budgets).unwrap();
+    for (prefix, scratch, out) in [
+        ("nemochonk.r0.experts.19", 526_264_320, output),
+        ("nemochonk.r1.experts.19", 526_264_320, output),
+        ("nemochonk.mtp.experts", 50_000_000, mtp_output),
+    ] {
+        let owners: Vec<_> = fitq.facts.allocations.iter()
+            .filter(|a| a.id == format!("{prefix}.workspace")).collect();
+        assert!(owners.is_empty());
+        for (suffix, bytes) in [("scratch", scratch), ("output", out)] {
+            let id = format!("{prefix}.{suffix}");
+            let alloc = fitq.facts.allocations.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(alloc.bytes, bytes);
+            if bytes > 1 << 20 {
+                let backing = fitq.facts.allocation_granularity.iter()
+                    .flat_map(|g| &g.backings).find(|b| b.backing == id).unwrap();
+                assert_eq!(backing.requests, [bytes]);
+            }
+        }
+    }
+
 }
 
 #[test]

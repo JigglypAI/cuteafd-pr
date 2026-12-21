@@ -60,14 +60,14 @@ use cuteafd_loader_io::formats::{
     fitq2::{check_config, check_slice, A8Block, Kind, Record},
 };
 use cuteafd_loader_placement::{
-    formats::trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
+    formats::{fitq2::RtxWorkspace, trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}},
     placement::{SparkIoBytes, SparkWorkingSet},
     plan::{
         checkpoint::{CheckpointView, CoreView},
         fitq_prefill::{self, CorePrefill, Mode, Policy, Request, ROUTED_DECODE_ROWS},
     },
     serving_capacity::{
-        exl3_workspace_bytes, Exl3Epilogue, PackedWeightRegions, WeightArenaLayout,
+        exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, PackedWeightRegions, WeightArenaLayout,
     },
 };
 use serde_json::Value;
@@ -1395,8 +1395,7 @@ pub struct Qwen4Fitq2RtxRankMemory {
     pub onboard_layers: Vec<usize>,
     pub per_layer_routed_bytes: Vec<usize>,
     pub routed_arena: Option<WeightArenaLayout>,
-    pub routed_workspace_bytes: u64,
-    pub prefill_policy: Policy,
+    pub routed_workspace: Option<RtxWorkspace>,
 }
 
 impl Qwen4Fitq2RtxRankMemory {
@@ -1437,27 +1436,41 @@ impl Qwen4Fitq2RtxRankMemory {
             basis: Basis::Exact,
             lifetime: ItemLifetime::ReadyResident,
         });
-        if let Some(arena) = &self.routed_arena {
-            items.push(MemoryItem {
-                category: Category::Experts,
-                group: "FITQ2 RTX routed weight arena".into(),
-                format: format!("fitq2-{}", self.partition.layout_name),
-                bytes: arena.bytes() as u64,
-                basis: Basis::Exact,
-                lifetime: ItemLifetime::ReadyResident,
-            });
-            if self.routed_workspace_bytes > 0 {
-                items.push(MemoryItem {
-                    category: Category::Experts,
-                    group: "FITQ2 RTX routed workspace".into(),
-                    format: format!("{:?}", self.prefill_policy),
-                    bytes: self.routed_workspace_bytes,
-                    basis: Basis::Exact,
-                    lifetime: ItemLifetime::ReadyResident,
-                });
-            }
-        }
+        self.append_routed_items(&mut items);
         items
+    }
+
+    pub(super) fn append_routed_items(&self, items: &mut Vec<MemoryItem>) {
+        if let Some(arena) = &self.routed_arena {
+            items.push(MemoryItem::new(
+                Category::Experts,
+                "FITQ2 RTX routed weight arena",
+                format!("fitq2-{}", self.partition.layout_name),
+                arena.bytes() as u64,
+                Basis::Exact,
+            ));
+        }
+        if let Some(workspace) = self.routed_workspace {
+            let [scratch, output] = workspace.requests;
+            items.push(MemoryItem::new(
+                Category::Experts, "FITQ2 RTX routed scratch",
+                format!("{:?}", workspace.policy), scratch as u64, Basis::Exact,
+            ));
+            items.push(MemoryItem::new(
+                Category::Experts, "FITQ2 RTX routed output", "fp32", output as u64, Basis::Exact,
+            ));
+        }
+    }
+
+    pub fn routed_budget_bytes(&self) -> Result<usize> {
+        match (&self.routed_arena, self.routed_workspace) {
+            (None, None) => Ok(0),
+            (Some(arena), Some(workspace)) => arena.bytes()
+                .checked_add(workspace.requests[0])
+                .and_then(|bytes| bytes.checked_add(workspace.requests[1]))
+                .context("Qwen4 FITQ 2.0 RTX routed budget overflow"),
+            _ => anyhow::bail!("Qwen4 FITQ 2.0 routed arena and workspace must be admitted together"),
+        }
     }
 
     /// Arena/weight-and-workspace lower-bound estimate for this RTX coordinator rank
@@ -1729,14 +1742,13 @@ impl Qwen4Fitq2MemoryTable {
             let mut per_layer_routed_bytes = Vec::with_capacity(onboard_layers.len());
             let mut regions = Vec::with_capacity(onboard_layers.len());
             for &layer in &onboard_layers {
-                let (_, bytes) = layer_routed_arena_layout(catalog, layer, &part)?;
+                let (buffers, bytes) = layer_routed_arena_layout(catalog, layer, &part)?;
                 per_layer_routed_bytes.push(bytes);
-                let label = if topology.rtx_ranks == 1 {
-                    format!("BackboneFull {{ layer: {layer} }}.0")
-                } else {
-                    format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0")
-                };
-                regions.push((label, bytes));
+                // The mount packs all layer views into one arena. Per-layer page rounding
+                // is only for standalone layer parity and must not fund runtime workspace.
+                regions.extend(buffers.into_iter().map(|(name, _, size)| {
+                    (format!("layers.{layer}.{name}"), size)
+                }));
             }
             let routed_arena = if regions.is_empty() {
                 None
@@ -1746,24 +1758,23 @@ impl Qwen4Fitq2MemoryTable {
                     regions,
                 )?)
             };
-            let routed_workspace_bytes = if onboard_layers.is_empty() {
-                0
-            } else if let Some(root) = &rtx_layout_root {
-                let manifests = load_installed_manifests(root, &bound_caps, resolved_prefill.rtx_routed)?;
-                exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
-                    .map_err(|e| anyhow::anyhow!("RTX workspace layout: {e}"))?
+            let routed_workspace = if onboard_layers.is_empty() {
+                None
             } else {
-                let manifests = find_census_manifests(
-                    part.width,
-                    &bound_caps,
-                    resolved_prefill.rtx_routed,
-                    part.expert_count,
-                )?;
-                let base = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
-                    .map_err(|e| anyhow::anyhow!("RTX offline workspace layout: {e}"))?;
-                // RTX outputs FP32 [bound_rows, hidden] instead of BF16.
-                base.checked_add((bound_rows as u64) * (catalog.geometry.hidden as u64) * 2)
-                    .context("RTX workspace fp32 delta overflow")?
+                let policy = resolved_prefill.rtx_routed;
+                let manifests = if let Some(root) = &rtx_layout_root {
+                    load_installed_manifests(root, &bound_caps, policy)?
+                } else {
+                    find_census_manifests(part.width, &bound_caps, policy, part.expert_count)?
+                };
+                let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
+                    .map_err(|e| anyhow::anyhow!("RTX workspace layout: {e}"))?;
+                let output = exl3_rtx_output_bytes(bound_rows as u64, catalog.geometry.hidden as u64)?;
+                Some(RtxWorkspace {
+                    rows: bound_rows,
+                    policy,
+                    requests: [usize::try_from(scratch)?, usize::try_from(output)?],
+                })
             };
             rtx_ranks.push(Qwen4Fitq2RtxRankMemory {
                 partition: part,
@@ -1772,8 +1783,7 @@ impl Qwen4Fitq2MemoryTable {
                 onboard_layers,
                 per_layer_routed_bytes,
                 routed_arena,
-                routed_workspace_bytes,
-                prefill_policy: resolved_prefill.rtx_routed,
+                routed_workspace,
             });
         }
 

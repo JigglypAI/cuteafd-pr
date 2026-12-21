@@ -3205,25 +3205,8 @@ impl Opened {
             max_context,
         )?;
 
-        // Derive exact RTX routed budgets from verified table and preflight BEFORE allocation.
-        let mut rtx_routed_budgets = Vec::with_capacity(devices.len());
-        for (rank, rtx_mem) in table.rtx_ranks.iter().enumerate() {
-            let arena_bytes = rtx_mem.routed_arena.as_ref().map_or(0usize, |a| a.bytes());
-            let ws_bytes = usize::try_from(rtx_mem.routed_workspace_bytes)?;
-            let budget = arena_bytes
-                .checked_add(ws_bytes)
-                .with_context(|| format!("Qwen4 FITQ 2.0 RTX rank {rank} routed budget overflow"))?;
-            rtx_routed_budgets.push(budget);
-        }
-        let rtx_preflight = fitq2_startup::preflight_fitq2_rtx_routed(
-            &live_fitq2.view,
-            &live_fitq2.catalog,
-            &live_fitq2.topology,
-            &live_fitq2.bank,
-            &live_fitq2.staging,
-            &args.manifest,
-            &device_ids,
-            &rtx_routed_budgets,
+        let rtx_preflight = fitq2_startup::preflight_admitted_rtx(
+            &live_fitq2, &table, &args.manifest, &device_ids,
         )?;
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
             let admission = fitq2_startup::plan_fitq2_spark_admissions(

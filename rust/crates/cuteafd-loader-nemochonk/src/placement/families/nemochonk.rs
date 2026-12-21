@@ -986,7 +986,7 @@ pub fn contract(
             },
             None => workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?,
         };
-        if inv.mtp_expert_backend.is_exl3() {
+        if mtp_ws.output == 0 {
             components.extend(fixed(
                 "nemochonk.mtp.experts.workspace",
                 location,
@@ -998,8 +998,8 @@ pub fn contract(
             ));
         } else {
             for (suffix, bytes, group) in [
-                ("scratch", mtp_ws.scratch, "MTP MXFP4 routed expert scratch"),
-                ("output", mtp_ws.output, "MTP MXFP4 routed expert output"),
+                ("scratch", mtp_ws.scratch, "MTP routed expert scratch"),
+                ("output", mtp_ws.output, "MTP routed expert output"),
             ] {
                 components.extend(fixed(
                     format!("nemochonk.mtp.experts.{suffix}"),
@@ -1163,7 +1163,7 @@ pub fn contract(
                     )?,
                     &activation,
                 ));
-                if inv.routed_backend.is_exl3() {
+                if rtx_ws.output == 0 {
                     components.extend(when(
                         fixed(
                             format!("nemochonk.r{gpu}.experts.{count}.workspace"),
@@ -1180,8 +1180,8 @@ pub fn contract(
                     ));
                 } else {
                     for (suffix, bytes, group) in [
-                        ("scratch", rtx_ws.scratch, "onboarded RTX MXFP4 routed-expert scratch"),
-                        ("output", rtx_ws.output, "onboarded RTX MXFP4 routed-expert output"),
+                        ("scratch", rtx_ws.scratch, "onboarded RTX routed-expert scratch"),
+                        ("output", rtx_ws.output, "onboarded RTX routed-expert output"),
                     ] {
                         components.extend(when(
                             fixed(

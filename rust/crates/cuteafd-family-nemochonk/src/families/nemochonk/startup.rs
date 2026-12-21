@@ -1400,7 +1400,7 @@ pub(super) fn with_runtime<T>(
                                 .as_ref()
                                 .context("NemoChonk FITQ 2.0 trunk experts require CheckpointView")?;
                             let (tile_order, workspace) = trunk_fitq2_plan
-                                .context("NemoChonk FITQ 2.0 trunk Option-C tile order missing")?;
+                                .context("NemoChonk FITQ 2.0 trunk Option-C tile order and workspace plan missing")?;
                             RoutedExperts::load_trunk_fitq2(
                                 &devices,
                                 cfg,
@@ -1462,7 +1462,7 @@ pub(super) fn with_runtime<T>(
                             .as_ref()
                             .context("NemoChonk FITQ 2.0 MTP experts require CheckpointView")?;
                         let (tile_order, workspace) = mtp_fitq2_plan
-                            .context("NemoChonk FITQ 2.0 MTP Option-C tile order missing")?;
+                            .context("NemoChonk FITQ 2.0 MTP Option-C tile order and workspace plan missing")?;
                         MtpExpertsBackend::load_fitq2(
                             head_device,
                             cfg,
