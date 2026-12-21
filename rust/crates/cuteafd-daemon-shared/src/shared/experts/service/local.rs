@@ -708,12 +708,12 @@ fn run_empty_selection(
 }
 
 /// Device-resident ledger bytes: ordinary device allocations plus lent display carveout.
-fn device_bytes(snapshot: &cuteafd_ffi::memory_ledger::Snapshot, device: i32) -> usize {
+pub(super) fn device_bytes(snapshot: &cuteafd_ffi::memory_ledger::Snapshot, device: i32) -> usize {
     use cuteafd_ffi::memory_ledger::Space;
     snapshot.total(Space::Device, device) + snapshot.total(Space::Carveout, device)
 }
 
-fn retained_workspace(before_device: usize, after_device: usize, resident: u64,
+pub(super) fn retained_workspace(before_device: usize, after_device: usize, resident: u64,
     before_pinned: usize, after_pinned: usize) -> Result<(u64, u64)> {
     let retained = after_device.checked_sub(before_device)
         .context("worker device ledger decreased across expert loading")?;

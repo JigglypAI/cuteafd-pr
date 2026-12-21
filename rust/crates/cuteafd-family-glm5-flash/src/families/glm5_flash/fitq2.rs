@@ -53,18 +53,7 @@ pub fn admit_local<'a>(
 }
 
 fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
-    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let cfg = input.cfg;
-    ensure!(
-        cfg.layers == g.layers as usize
-            && cfg.hidden == g.hidden as usize
-            && cfg.experts == g.experts as usize
-            && cfg.topk == g.topk as usize
-            && cfg.moe_intermediate == g.intermediate as usize
-            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
-        "expected native GLM Flash geometry for the FITQ package"
-    );
-    Ok(())
+    crate::shared::experts::service::glmf_fitq2::validate_geometry(input.cfg)
 }
 
 fn rtx_requests(

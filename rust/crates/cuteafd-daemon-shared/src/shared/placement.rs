@@ -654,7 +654,7 @@ impl SparkAdmission {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fitq2_workspace(
+    pub(crate) fn fitq2_workspace(
         model: &ModelAdmission, geometry: ExpertGeometry, routed_tp: usize, ep_groups: usize,
         rank: usize, package: &std::path::Path,
         prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,

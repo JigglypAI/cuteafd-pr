@@ -292,6 +292,16 @@ impl<'a> WarmModules<'a> {
         }
     }
 
+    pub(super) fn warm_exl3(library: &'a NativeLibrary, directory: &std::path::Path, rows: u32,
+        exports: crate::shared::experts::exl3::execution::Exl3Exports, format: Exl3InputFormat) -> Result<Self> {
+        let modules = cuteafd_core::Exl3RowPolicy::active().capacities(rows as usize)?
+            .into_iter().map(|capacity| {
+                // SAFETY: exports were validated above; no arenas or weights are allocated.
+                unsafe { Exl3Modules::load(library, &exports.directory(directory, capacity), format) }
+            }).collect::<Result<Vec<_>>>()?;
+        Ok(Self::Exl3(Some(modules)))
+    }
+
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {
@@ -422,13 +432,8 @@ impl<'a> WarmModules<'a> {
             let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook())?;
             Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
             config.validate_exl3_residency(catalog, &directory)?;
-            let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?
-                .into_iter().map(|capacity| {
-                    // SAFETY: exports were validated above; no arenas or weights are allocated.
-                    unsafe { Exl3Modules::load(library,
-                        &exports.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
-                }).collect::<Result<Vec<_>>>()?;
-            return Ok(Self::Exl3(Some(modules)));
+            return Self::warm_exl3(library, &directory, config.capacity, exports,
+                Exl3Worker::input_format(config.model_admission.as_ref())?);
         }
         let started = std::time::Instant::now();
         let nvfp4 = catalog.nvfp4().is_some();
