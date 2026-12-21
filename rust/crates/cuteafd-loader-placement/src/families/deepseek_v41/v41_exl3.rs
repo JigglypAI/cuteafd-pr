@@ -349,7 +349,7 @@ const FITQ_UNIFORM_PAIRS: &[(usize, [usize; 2])] = {
 /// exported decoder pair with an empty second tier. The ten FITQ 2.0 pairs and
 /// flat half steps require FP32 row scales (`FitqF32`); `[2020, 2030]` and
 /// `[4, 1046]` retain both FP16 and FP32 row-scale support.
-pub(crate) fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
+pub fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
     let pair = match keys.len() {
         1 => {

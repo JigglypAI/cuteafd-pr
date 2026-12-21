@@ -45,6 +45,8 @@ use crate::placement::families::qwen4::moe_plan::{
     self, MountMode, DECODE_ROWS, PUSH_RING_STAGING_BYTES,
 };
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(any(test, feature = "test-support"))]
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K5};
 use cuteafd_core::{
     memory_layout::{
         spark_arena_driver_overhead_bytes, Basis, Category, Item as MemoryItem, ItemLifetime,
@@ -57,8 +59,7 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{
         bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
-        Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
-        FITQ_Q4K6,
+        Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q4K6,
     },
     fitq2::{check_config, check_slice, A8Block, Kind, Record},
 };
@@ -158,34 +159,8 @@ pub fn resolve_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
             by_width.into_iter().map(bits_tag).collect::<Vec<_>>().join(" + ")
         }
     );
-    let list: Vec<usize> = codes.iter().copied().collect();
-    if list.len() == 1 {
-        let single = list[0];
-        let pair = match single {
-            FITQ_FQ2 | FITQ_FQ3 => [FITQ_FQ2, FITQ_FQ3],
-            FITQ_Q3K2P5 => [FITQ_Q3K2P5, FITQ_FQ3],
-            FITQ_Q2K3P5 => [FITQ_Q2K3P5, 4],
-            4 | FITQ_Q4K6 => [4, FITQ_Q4K6],
-            FITQ_Q3K4P5 => [4, FITQ_Q3K4P5],
-            FITQ_Q3K5 => [4, FITQ_Q3K5],
-            other => bail!("flat FITQ 2.0 routed code {other} has no canonical exported pair"),
-        };
-        return Ok(pair);
-    }
-    let (a, b) = (list[0], list[1]);
-    cuteafd_ffi::FITQ_ROUTED_PAIRS
-        .iter()
-        .copied()
-        .find(|&[p0, p1]| (p0 == a && p1 == b) || (p0 == b && p1 == a))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Qwen4 MoE FITQ 2.0 routed code pair [{}, {}] ({} + {}) is not in FITQ_ROUTED_PAIRS",
-                a,
-                b,
-                bits_tag(a),
-                bits_tag(b)
-            )
-        })
+    cuteafd_loader_placement::fitq_decoder_pair(codes, Exl3Codebook::FitqF32)
+        .with_context(|| format!("Qwen4 MoE FITQ 2.0 unsupported routed code set {codes:?}"))
 }
 
 /// The routed tier with the largest 16x16 tile, which sizes the largest single trellis read.
@@ -4465,6 +4440,33 @@ mod tests {
     use super::*;
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K5P5};
     use cuteafd_loader_placement::V41Exl3Layer;
+
+    /// A flat checkpoint selects a two-tier export even though one tier is empty.
+    /// Check WIP's choice and the ordered package tag against actual placement.
+    #[test]
+    fn resolve_routed_pair_matches_native_wip_uniform_exports() -> Result<()> {
+        let output = std::process::Command::new("python3")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/lib"))
+            .args(["-B", "-c", r#"
+import json, wip_aot_scopes as wip
+tags = wip._load_fitq_aot_registry().FITQ_NATIVE_TAGS
+uniform = wip._FITQ2_UNIFORM_PAIRS
+assert set(uniform) == set(wip._FITQ2_ROUTED_MARKERS.values())
+print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()]))
+"#])
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let exports: Vec<(usize, [usize; 2], String)> = serde_json::from_slice(&output.stdout)?;
+        let markers: BTreeSet<_> = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().flatten().copied().collect();
+        assert_eq!(exports.iter().map(|row| row.0).collect::<BTreeSet<_>>(), markers);
+        for (marker, pair, tag) in exports {
+            let resolved = resolve_routed_pair(&BTreeSet::from([marker]))?;
+            assert!(resolved.contains(&marker), "flat marker {marker} absent from {resolved:?}");
+            assert_eq!(resolved, pair, "flat FITQ 2.0 marker {marker}");
+            assert_eq!(planner_package_key(resolved), format!("qwen4moe:exl3-k{tag}-fitq"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn resolve_routed_pair_covers_ask333_all_12_pairs_flat_half_steps_and_refuses_3_plus_codes() -> Result<()> {
