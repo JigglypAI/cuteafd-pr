@@ -9,6 +9,49 @@ use cuteafd_ffi::programs::{Program, Scalar};
 const KV: &str = "glmf/draft/mtp/records";
 const WORK: &str = "glmf/draft/mtp/rank-norm";
 
+// Reuse the reader/UV scratch after o_proj. The family SwiGLU stage
+// packs gate and up into a separate, export-sized scratch operand.
+struct SharedLayout {
+    plane: usize,
+    packed: usize,
+    bytes: usize,
+}
+
+impl SharedLayout {
+    fn new(rows: usize, inter: usize, packed: usize) -> Result<Self> {
+        let plane = rows
+            .checked_mul(inter)
+            .and_then(|n| n.checked_mul(2))
+            .filter(|&n| n > 0 && inter.is_multiple_of(8))
+            .context("invalid MTP shared FFN plane")?;
+        ensure!(packed / 2 >= plane, "short MTP SwiGLU scratch");
+        let bytes = plane
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(packed))
+            .context("MTP shared FFN workspace overflow")?;
+        Ok(Self {
+            plane,
+            packed,
+            bytes,
+        })
+    }
+
+    fn views(&self, buffer: Buffer) -> Result<[Buffer; 4]> {
+        Ok([
+            view(buffer, 0, self.plane)?,
+            view(buffer, self.plane, self.plane)?,
+            view(buffer, 2 * self.plane, self.plane)?,
+            view(buffer, 3 * self.plane, self.packed)?,
+        ])
+    }
+}
+
+struct SharedFfn<'a> {
+    layout: SharedLayout,
+    add: cuteafd_ffi::Bf16Add<'a>,
+    swiglu: Program<'a>,
+}
+
 struct Storage {
     kv: WeightArenaLayout,
     work: WeightArenaLayout,
@@ -259,6 +302,7 @@ pub struct MlaProjection<'w, 'a> {
     writer: Program<'a>,
     absorb: Program<'a>,
     values: Program<'a>,
+    shared: SharedFfn<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     storage: Storage,
@@ -353,7 +397,40 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         let plan = AttentionReductionPlan::new(DECODE_ROWS, None, None)?;
         let reduction = attention_plan_scratch(g, plan)?.context("missing MTP reader recipe")?;
         ensure!(reduction > 0, "empty MTP reader scratch");
-        let storage = Storage::plan(cfg, capacity, rows, scratch, usize::try_from(reduction)?)?;
+        let inter = cfg.moe_intermediate;
+        let name = format!("glmf_stage_swiglu_i{inter}_{cap}");
+        let swiglu =
+            device.run(|| programs.program(&name, &["gate", "up", "hidden", "scratch"]))?;
+        let spec = swiglu.spec();
+        let g = &spec.geometry;
+        ensure!(
+            spec.capacity_rows as usize >= rows
+                && spec.scalar_kinds == [b'i']
+                && g["max_rows"] == spec.capacity_rows
+                && g["stage"] == "swiglu"
+                && g["inter"] == inter
+                && g["swiglu_limit"].as_f64() == Some(cfg.swiglu_limit),
+            "incompatible MTP {name} geometry"
+        );
+        let packed = usize::try_from(
+            *spec
+                .scratch
+                .get("scratch")
+                .context("missing MTP SwiGLU scratch")?,
+        )?;
+        let layout = SharedLayout::new(rows, inter, packed)?;
+        let storage = Storage::plan(
+            cfg,
+            capacity,
+            rows,
+            scratch,
+            usize::try_from(reduction)?.max(layout.bytes),
+        )?;
+        let shared = SharedFfn {
+            layout,
+            add: device.library.bf16_add()?,
+            swiglu,
+        };
         let head_stage = |stage: &str, dim: &str, width: usize| -> Result<_> {
             let name = format!("glmf_stage_{stage}_{cap}");
             let program = device.run(|| programs.program(&name, &["a", "w", "out"]))?;
@@ -378,6 +455,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             plan,
             absorb,
             values,
+            shared,
             input,
             writer,
             storage,
@@ -422,6 +500,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             plan: self.plan,
             absorb: self.absorb,
             values: self.values,
+            shared: self.shared,
             input,
             writer: self.writer,
             buffers,
@@ -435,22 +514,20 @@ pub struct MlaLane<'s, 'w, 'a> {
     writer: Program<'a>,
     absorb: Program<'a>,
     values: Program<'a>,
+    shared: SharedFfn<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     buffers: Buffers<'a>,
 }
 
-/// Active attention rows and retained intermediates.
+/// Active BF16 [rows, hidden] planes for the routed branch and final combine.
 pub struct WrittenRows {
+    /// Envelope plus attention delta.
     pub residual: Buffer,
+    /// Post-attention RMSNorm, shared by both FFN branches.
     pub normalized: Buffer,
-    pub q_resid: Buffer,
-    /// BF16 [rows, heads, kv_lora_rank] for the NoPE attention reader.
-    pub query: Buffer,
-    /// BF16 [rows, heads, kv_lora_rank] attention result before UV.
-    pub latent: Buffer,
-    /// BF16 [rows, hidden] attention output before the residual add.
-    pub delta: Buffer,
+    /// Shared expert output before any routed contribution or residual add.
+    pub shared: Buffer,
 }
 
 impl MlaLane<'_, '_, '_> {
@@ -499,7 +576,7 @@ impl MlaLane<'_, '_, '_> {
             normalized.bytes,
             normalized.bytes,
         )?;
-        device.run(|| {
+        let written = device.run(|| {
             // SAFETY: initialized i64 elements have no padding. The ordered
             // uploader stages the slice before returning and uses the full
             // admitted destination. All writer operands share this stream.
@@ -568,16 +645,70 @@ impl MlaLane<'_, '_, '_> {
             self.input
                 .o
                 .local(rows, values, w.o, &self.input.scratch, delta, stream.raw)?;
-            b.history.slots.extend(slots.iter().map(|&s| s as i32));
+            // The join no longer holds live MLA inputs. Reuse its two
+            // halves for the sum and normalized FFN input, respectively.
+            let residual = normalized;
+            let normalized = delta;
+            let shared = inputs.residual;
+            let [gate, up, hidden, packed] = self.shared.layout.views(b.scratch.buffer)?;
+            // SAFETY: all three H-wide planes are disjoint. The add reads
+            // delta before RMSNorm overwrites it on this stream.
+            unsafe {
+                self.shared.add.launch(
+                    inputs.residual,
+                    delta,
+                    residual,
+                    residual.bytes / 2,
+                    stream.raw,
+                )?;
+                device.library.glm_dflash_rmsnorm(
+                    residual.ptr,
+                    w.post_norm.buffer.ptr,
+                    normalized.ptr,
+                    rows,
+                    w.hidden,
+                    w.eps,
+                    stream.raw,
+                )?;
+            }
+            let [gate_proj, up_proj, down_proj] = &self.input.shared;
+            for (program, weight, out) in
+                [(gate_proj, w.shared[0], gate), (up_proj, w.shared[1], up)]
+            {
+                program.local(
+                    rows,
+                    normalized,
+                    weight,
+                    &self.input.scratch,
+                    out,
+                    stream.raw,
+                )?;
+            }
+            // SAFETY: the four disjoint views cover the bound program capacity.
+            // The gate and up projections initialized the active rows above.
+            unsafe {
+                self.shared.swiglu.launch(
+                    &[gate.ptr, up.ptr, hidden.ptr, packed.ptr],
+                    &[count],
+                    stream.raw,
+                )?;
+            }
+            down_proj.local(
+                rows,
+                hidden,
+                w.shared[2],
+                &self.input.scratch,
+                shared,
+                stream.raw,
+            )?;
             Ok(WrittenRows {
-                delta,
-                latent,
-                query,
-                residual: inputs.residual,
+                residual,
                 normalized,
-                q_resid,
+                shared,
             })
-        })
+        })?;
+        b.history.slots.extend(slots.iter().map(|&s| s as i32));
+        Ok(written)
     }
 }
 
@@ -593,13 +724,19 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     let mut bms = cfg.clone();
     bms.kv_cache = cuteafd_core::MlaKvLayout::I4m;
     assert!(Storage::plan(&bms, page, 3, scratch, 0).is_err());
-    let plan = || Storage::plan(&cfg, 2 * page, 3, scratch, 0);
     assert!(Storage::plan(&cfg, page - 1, 3, scratch, 0).is_err());
     assert!(Storage::plan(&cfg, 2 * page, 3, scratch - 1, 0).is_err());
     assert!(Storage::plan(&cfg, (usize::MAX / 2 / page) * page, 3, scratch, 0).is_err());
     let reduction = 1 << 22;
+    let plane = 3 * cfg.moe_intermediate * 2;
+    assert!(SharedLayout::new(3, cfg.moe_intermediate, plane * 2 - 1).is_err());
+    assert!(SharedLayout::new(3, cfg.moe_intermediate, usize::MAX).is_err());
+    assert!(SharedLayout::new(usize::MAX, cfg.moe_intermediate, plane * 2).is_err());
+    let layout = SharedLayout::new(3, cfg.moe_intermediate, plane * 2)?;
+    assert_eq!(layout.bytes, plane * 5);
     let reader = Storage::plan(&cfg, 2 * page, 3, scratch, reduction)?;
     assert_eq!(reader.scratch, reduction);
+    let plan = || Storage::plan(&cfg, 2 * page, 3, scratch, layout.bytes);
     let storage = plan()?;
     let (kv, work) = (storage.kv.bytes(), storage.work.bytes());
     assert!(plan()?.bind(device, kv - 1, work).is_err());
@@ -612,7 +749,19 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     assert_eq!(b.q.buffer.bytes, 3 * cfg.q_lora_rank * 2);
     assert_eq!(
         b.scratch.buffer.bytes,
-        scratch.max(3 * cfg.heads * cfg.qk_nope_dim.max(cfg.v_head_dim) * 2)
+        scratch
+            .max(layout.bytes)
+            .max(3 * cfg.heads * cfg.qk_nope_dim.max(cfg.v_head_dim) * 2)
+    );
+    let views = layout.views(b.scratch.buffer)?;
+    assert_eq!(views.map(|v| v.bytes), [plane, plane, plane, 2 * plane]);
+    for pair in views.windows(2) {
+        assert_eq!(pair[0].ptr as usize + pair[0].bytes, pair[1].ptr as usize);
+    }
+    assert!(
+        layout
+            .views(view(b.scratch.buffer, 0, layout.bytes - 1)?)
+            .is_err()
     );
     for rows in [1, 3] {
         let [qb, query, values] = b.head_views(rows)?;

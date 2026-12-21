@@ -38,6 +38,8 @@ struct InputWeights<'w, 'a> {
     uk: &'w Allocation<'a>,
     uv: &'w Allocation<'a>,
     o: &'w CoreWeights<'a>,
+    post_norm: &'w Allocation<'a>,
+    shared: [&'w CoreWeights<'a>; 3],
 }
 
 impl<'w, 'a> InputWeights<'w, 'a> {
@@ -127,6 +129,24 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             .context("invalid MTP values width")?;
         Ok((
             Self {
+                post_norm: bf16("post_attention_layernorm.weight", cfg.hidden)?,
+                shared: [
+                    core(
+                        "mlp.shared_experts.gate_proj",
+                        cfg.moe_intermediate,
+                        cfg.hidden,
+                    )?,
+                    core(
+                        "mlp.shared_experts.up_proj",
+                        cfg.moe_intermediate,
+                        cfg.hidden,
+                    )?,
+                    core(
+                        "mlp.shared_experts.down_proj",
+                        cfg.hidden,
+                        cfg.moe_intermediate,
+                    )?,
+                ],
                 uv: bf16(
                     "w_uv",
                     values
@@ -306,6 +326,7 @@ pub struct InputProjection<'w, 'a> {
     mla: [Projection<'a>; 2],
     q_b: Projection<'a>,
     o: Projection<'a>,
+    shared: [Projection<'a>; 3],
     layout: ProjectionLayout,
 }
 
@@ -351,10 +372,15 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         let mla = [load(weights.mla[0])?, load(weights.mla[1])?];
         let q_b = load(weights.q_b)?;
         let o = load(weights.o)?;
+        let [gate, up, down] = weights.shared;
+        let shared = [load(gate)?, load(up)?, load(down)?];
         let mut layout = ProjectionLayout::new(&mla[0].program, rows)?;
         layout.merge(&ProjectionLayout::new(&mla[1].program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&q_b.program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&o.program, rows)?)?;
+        for program in &shared {
+            layout.merge(&ProjectionLayout::new(&program.program, rows)?)?;
+        }
         if let Eh::Fq6(_, projection) = &eh {
             layout.merge(&ProjectionLayout::new(&projection.program, rows)?)?;
         }
@@ -366,6 +392,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             mla,
             q_b,
             o,
+            shared,
             layout,
             workspace,
         })
@@ -391,6 +418,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             mla: self.mla,
             q_b: self.q_b,
             o: self.o,
+            shared: self.shared,
             scratch,
         })
     }
@@ -404,6 +432,7 @@ pub struct InputLane<'w, 'a> {
     mla: [Projection<'a>; 2],
     q_b: Projection<'a>,
     o: Projection<'a>,
+    shared: [Projection<'a>; 3],
     scratch: ProjectionScratch<'a>,
 }
 
@@ -609,6 +638,23 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     ));
     merged.merge(&scratch(input.q_b)?)?;
     merged.merge(&scratch(input.o)?)?;
+    assert!(std::ptr::eq(
+        input.post_norm,
+        &weights.exact[&format!(
+            "model.language_model.layers.{}.post_attention_layernorm.weight",
+            cfg.layers
+        )]
+    ));
+    for (w, leaf) in input.shared.into_iter().zip(["gate", "up", "down"]) {
+        assert!(std::ptr::eq(
+            w,
+            &weights.layers[&cfg.layers][&format!("mlp.shared_experts.{leaf}_proj")]
+        ));
+        merged.merge(&scratch(w)?)?;
+    }
+    let mut wrong = cfg.clone();
+    wrong.moe_intermediate *= 2;
+    assert!(InputWeights::new(weights, &wrong).is_err());
     if let Some(layout) = layout {
         merged.merge(&layout)?;
     }
