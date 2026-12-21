@@ -150,7 +150,8 @@ fn run_native(case: Case) -> Result<()> {
     let encoded = case
         .processor
         .encode_video(&mut tower, &case.template, clip, r.tokens.len())?;
-    r.check_prompt(&encoded.tokens, &encoded.positions)?;
+    let (tokens, positions) = encoded.prompt();
+    r.check_prompt(tokens, positions)?;
     assert_eq!(encoded.grids().len(), 2);
     let expected_rows = r
         .tokens
@@ -163,5 +164,23 @@ fn run_native(case: Case) -> Result<()> {
         assert_eq!(span.len(), 12);
         compare(actual, expected)?;
     }
+    // Keep the numerical gate above on native output. Also require byte-exact
+    // staging into the same host chunk consumed by the prefill scatter.
+    let projected: Vec<_> = encoded
+        .grids()
+        .flat_map(|(_, grid)| grid.iter().copied().flat_map(u16::to_le_bytes))
+        .collect();
+    let mut cache = cuteafd_engine::media::EmbeddingCache::new(0);
+    let (tokens, positions, media) = encoded.into_prefill(&mut cache)?;
+    r.check_prompt(&tokens, &positions)?;
+    let mut chunk = cuteafd_engine::media::MediaChunk::default();
+    media.write_chunk(0, tokens.len(), &mut chunk)?;
+    assert_eq!(chunk.features, projected);
+    assert!(
+        chunk.indices.iter().copied().eq(tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &id)| (id == r.video_token).then_some(i as u32)))
+    );
     Ok(())
 }

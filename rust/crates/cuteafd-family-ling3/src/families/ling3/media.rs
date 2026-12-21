@@ -31,13 +31,63 @@ pub struct DecodedClip<'a> {
 
 /// Complete private qualification result. No still cache identities.
 pub struct EncodedClip {
-    pub tokens: Vec<u32>,
-    pub positions: Positions,
+    tokens: Vec<u32>,
+    positions: Positions,
+    hidden: usize,
     features: Vec<u16>,
     grid_elements: usize,
 }
 
 impl EncodedClip {
+    pub fn prompt(&self) -> (&[u32], &Positions) {
+        (&self.tokens, &self.positions)
+    }
+
+    /// Stage an already projected clip for private, cold singleton prefill.
+    /// Charge each grid against the caller's ephemeral lease budget. No
+    /// lookup or retention in the still cache, even for a repeated frame.
+    pub fn into_prefill(
+        mut self,
+        cache: &mut cuteafd_engine::media::EmbeddingCache,
+    ) -> Result<(Vec<u32>, Positions, RequestMedia)> {
+        use cuteafd_engine::media::{ImageKey, MediaSpan};
+        use sha2::{Digest, Sha256};
+
+        ensure!(cache.capacity() == 0, "Ling clips require ephemeral leases");
+        let mut spans = Vec::with_capacity(self.positions.0.len());
+        let mut leases = Vec::with_capacity(self.positions.0.len());
+        for (grid, rows) in self
+            .positions
+            .0
+            .iter_mut()
+            .zip(self.features.chunks_exact(self.grid_elements))
+        {
+            // Shared visual keys identify the exact BF16 replacement and
+            // spatial coordinates. Separate temporal grids from stills.
+            let mut hash = Sha256::new();
+            hash.update(b"cuteafd.ling3.clip.grid.v1");
+            for value in [grid.start, grid.width, self.hidden] {
+                hash.update((value as u64).to_le_bytes());
+            }
+            let bytes: Vec<u8> = rows.iter().copied().flat_map(u16::to_le_bytes).collect();
+            hash.update(&bytes);
+            let key = ImageKey(hash.finalize().into()).into();
+            let _pin = cache.reserve(key, bytes.len())?;
+            leases.push(cache.complete(key, bytes.into())?);
+            grid.key = Some(key);
+            spans.push(MediaSpan {
+                key,
+                start: grid.start,
+                len: grid.end - grid.start,
+            });
+        }
+        let mut media = RequestMedia::new(spans, self.hidden, self.tokens.len())?;
+        for lease in leases {
+            media.attach(lease)?;
+        }
+        Ok((self.tokens, self.positions, media))
+    }
+
     /// Each BF16 grid replaces exactly the indicated prompt rows, skipping
     /// interleaved timestamp text and wrappers.
     pub fn grids(&self) -> impl ExactSizeIterator<Item = (std::ops::Range<usize>, &[u16])> {
@@ -151,6 +201,7 @@ impl StillProcessor {
             tokens,
             positions,
             features,
+            hidden: self.hidden,
             grid_elements,
         })
     }
@@ -530,6 +581,70 @@ mod tests {
             1,
         )?;
         StillProcessor::bind(&fixture, prep)
+    }
+
+    #[test]
+    #[ignore = "requires saved Ling vendor clip and official snapshot, CPU only"]
+    fn vendor_clip_prefill() -> Result<()> {
+        use super::super::{execution::Tables, prefix::Placement};
+        use std::{env, fs, path::PathBuf};
+        let root = PathBuf::from(env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+        let dir = PathBuf::from(env::var("CUTEAFD_LING_CLIP_ORACLE")?);
+        let r: serde_json::Value = cuteafd_loader_io::read_json_file(&dir.join("clip.json"))?;
+        let revision = r["revision"].as_str().unwrap();
+        ensure!(root.ends_with(revision));
+        let (processor, _) = StillProcessor::load(&root, revision, 120, 64)?;
+        let template = cuteafd_loader_io::cached_tokenizer(&root)?
+            .encode_ids(r["prompt"].as_str().unwrap())?;
+        let rgb = fs::read(dir.join("clip.rgb"))?;
+        let data = fs::read(dir.join("projected.bf16"))?;
+        let times: Vec<f64> = serde_json::from_value(r["timestamps"].clone())?;
+        let input = DecodedClip {
+            rgb: &rgb,
+            frames_hw: serde_json::from_value(r["frames_hw"].clone())?,
+            timestamps: &times,
+        };
+        let tokens: Vec<u32> = serde_json::from_value(r["tokens"].clone())?;
+        let positions: Vec<i64> = serde_json::from_value(r["positions"].clone())?;
+        let replay = || {
+            processor.encode_video_with(&template, input, tokens.len(), |_, dst| {
+                ensure!(data.len() == dst.len() * 2);
+                for (row, bytes) in dst.iter_mut().zip(data.chunks_exact(2)) {
+                    *row = u16::from_le_bytes([bytes[0], bytes[1]]);
+                }
+                Ok(())
+            })
+        };
+        let mut short = EmbeddingCache::new(0).with_ephemeral_limit(data.len() - 1);
+        assert!(replay()?.into_prefill(&mut short).is_err());
+        assert_eq!(short.ephemeral_bytes(), 0);
+        let mut cache = EmbeddingCache::new(0).with_ephemeral_limit(data.len());
+        let (native, coords, media) = replay()?.into_prefill(&mut cache)?;
+        assert_eq!(native, tokens);
+        assert_eq!(cache.ephemeral_bytes(), data.len());
+        let mut p = Placement {
+            pages: vec![0],
+            ..Default::default()
+        };
+        p.bind(coords, media, tokens.len(), 0)?;
+        // Split both grids. The middle unit crosses the timestamp and wrappers.
+        let mut recovered = vec![];
+        for (start, end) in [(0, 15), (15, 34), (34, tokens.len())] {
+            let unit = Tables::for_unit(&p, start, end - start)?;
+            assert_eq!(unit.positions, positions[3 * start..3 * end]);
+            let chunk = unit.image.unwrap();
+            let expected: Vec<_> = tokens[start..end]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &t)| (t == r["video_token"]).then_some(i as u32))
+                .collect();
+            assert_eq!(chunk.indices, expected);
+            recovered.extend_from_slice(&chunk.features);
+        }
+        assert_eq!(recovered, data);
+        drop(p);
+        assert_eq!(cache.ephemeral_bytes(), 0);
+        Ok(())
     }
 
     const VIDEO_ORACLE: [u32; 30] = [
