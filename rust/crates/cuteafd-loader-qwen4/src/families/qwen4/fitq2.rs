@@ -30,6 +30,9 @@
 
 #[path = "fitq2_plan.rs"]
 mod plan;
+#[path = "fitq2_mtp.rs"]
+mod mtp;
+pub use mtp::MtpQuantized;
 pub use plan::*;
 
 use super::{
