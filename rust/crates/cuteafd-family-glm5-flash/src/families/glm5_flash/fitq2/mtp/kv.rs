@@ -148,8 +148,9 @@ impl Storage {
         let query = rows
             .checked_mul(pitches[1])
             .context("MTP absorbed query overflow")?;
-        // The retired latent plane stages a single BF16 feedback row.
-        ensure!(query / 2 >= cfg.hidden, "short MTP feedback plane");
+        // Query stages one BF16 embedding per active row. The equally sized
+        // latent plane stages the retained feedback row on chained steps.
+        ensure!(pitches[1] / 2 >= cfg.hidden, "short MTP embedding plane");
         Ok(Self {
             pitches,
             query,
@@ -604,14 +605,14 @@ impl MlaLane<'_, '_, '_> {
     /// launch. Rolling back beyond its outputs requires a fresh target input.
     ///
     /// # Safety
-    /// The embedding, slot and stream requirements of [Self::launch] apply.
+    /// The token id, slot and stream requirements of [Self::launch] apply.
     /// Even an invalid slot can leave a staging copy queued. Keep the lane
     /// alive through completion on every error path.
     pub unsafe fn launch_feedback(
         &mut self,
         keep: usize,
         slot: i64,
-        embedding: Buffer,
+        token_ids: Buffer,
     ) -> Result<NextNOutput> {
         let pitch = self.input.weights.mla_sizes(1)?[0];
         let source =
@@ -630,7 +631,7 @@ impl MlaLane<'_, '_, '_> {
         })?;
         // SAFETY: target is disjoint from InputLane. Its norm consumes the
         // staged row before the next reader writes latent on this stream.
-        unsafe { self.launch(keep, &[slot], embedding, target) }
+        unsafe { self.launch(keep, &[slot], token_ids, target) }
     }
 
     /// Retain the first `keep` records from the previous step, then append
@@ -639,14 +640,18 @@ impl MlaLane<'_, '_, '_> {
     /// A partial launch error retires the suffix, preserving only the prefix.
     ///
     /// # Safety
-    /// As for [InputLane::launch]. Use one serialized stream outside capture. Keep
+    /// Supply one in-vocabulary device U32 id per slot and aligned BF16 target
+    /// rows. Keep inputs disjoint from the lane and weights, except for the
+    /// internal feedback row staged in latent. Device values are trusted
+    /// (the native gather zero-fills invalid ids). Order producers on
+    /// the bound stream. Use one serialized stream outside capture. Keep
     /// the lane and inputs alive through completion even on partial launch errors.
     /// The caller owns slot retirement and must order all readers before overwrite.
     pub unsafe fn launch(
         &mut self,
         keep: usize,
         slots: &[i64],
-        embedding: Buffer,
+        token_ids: Buffer,
         target: Buffer,
     ) -> Result<NextNOutput> {
         let stream = self.stream;
@@ -660,15 +665,35 @@ impl MlaLane<'_, '_, '_> {
             0,
             self.input.weights.logits_bytes(rows)?,
         )?;
+        let w = &self.input.weights;
+        let embedding = w.embedding_view(rows, token_ids, query)?;
         b.history.begin(keep, slots)?;
         let count = Scalar::I32(i32::try_from(rows)?);
-        // SAFETY: same inputs and stream, with lifetime guaranteed by caller.
+        // SAFETY: checked local BF16 table, active query extent and U32 ids.
+        // Input normalization consumes the gathered rows before absorption
+        // reuses query on this stream. Feedback is staged separately in latent.
+        let device = w.embedding.device;
+        device.run(|| unsafe {
+            device.library.cuda_embed_gather_bf16_async(
+                w.embedding.buffer.ptr,
+                w.head.shape[0],
+                w.hidden,
+                token_ids.ptr,
+                std::ptr::null(),
+                rows,
+                1,
+                std::ptr::null(),
+                embedding.ptr,
+                stream.raw,
+            )
+        })?;
+        // SAFETY: query and latent are disjoint from InputLane storage.
+        // External inputs remain live by the caller's contract.
         let inputs = unsafe {
             self.input
                 .launch_mla_inputs(stream, rows, embedding, target)?
         };
         let w = &self.input.weights;
-        let device = b.records.device;
         let q_resid = view(b.q.buffer, 0, inputs.q_a.bytes)?;
         let normalized = view(self.input.planes.joined.buffer, 0, inputs.residual.bytes)?;
         // Rank normalization consumes both A projections before o_proj reuses
@@ -912,7 +937,7 @@ pub(super) fn check_storage(
     let pitch = cfg.hidden * 2;
     assert!(b.latent.buffer.bytes >= pitch);
     let mut oversized = cfg.clone();
-    oversized.hidden = b.latent.buffer.bytes / 2 + 1;
+    oversized.hidden = b.pitches[1] / 2 + 1;
     assert!(Storage::plan(&oversized, 2 * page, 3, scratch, layout.bytes).is_err());
     let h = &mut b.history;
     assert!(h.feedback(0, residual, pitch).is_err());

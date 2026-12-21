@@ -16,6 +16,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::draft_projection::DraftProjections;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, programs::Programs};
+use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::EMBEDDING;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{Exl3Codebook, FITQ_Q4K6},
@@ -40,6 +41,7 @@ struct InputWeights<'w, 'a> {
     uv: &'w Allocation<'a>,
     o: &'w CoreWeights<'a>,
     post_norm: &'w Allocation<'a>,
+    embedding: &'w Allocation<'a>,
     head_norm: &'w Allocation<'a>,
     head: &'w CoreWeights<'a>,
     gate: &'w Allocation<'a>,
@@ -142,6 +144,20 @@ impl<'w, 'a> InputWeights<'w, 'a> {
                         && std::ptr::eq(a.device.library, device.library)),
             "expected whole fq6 GLM Flash target lm_head"
         );
+        // DenseRank validates the exact BF16 shape before discarding metadata.
+        // The single-rank lane cannot gather a table placed on another rank.
+        let embedding = target
+            .exact
+            .get(EMBEDDING)
+            .context("missing local MTP target embedding")?;
+        ensure!(
+            embedding.device.id == device.id
+                && std::ptr::eq(embedding.device.library, device.library)
+                && embedding.buffer.device_id == device.id
+                && !embedding.buffer.ptr.is_null()
+                && cfg.vocab_size.checked_mul(row_bytes) == Some(embedding.buffer.bytes),
+            "invalid MTP target embedding"
+        );
         let width = cfg
             .heads
             .checked_mul(cfg.qk_nope_dim)
@@ -154,6 +170,7 @@ impl<'w, 'a> InputWeights<'w, 'a> {
         Ok((
             Self {
                 head,
+                embedding,
                 head_norm: bf16("shared_head.norm.weight", cfg.hidden)?,
                 gate: bf16(
                     "mlp.gate.weight",
@@ -212,6 +229,21 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             },
             eh,
         ))
+    }
+
+    fn embedding_view(&self, rows: usize, ids: Buffer, query: Buffer) -> Result<Buffer> {
+        let device = self.embedding.device.id;
+        ensure!(
+            rows > 0
+                && ids.bytes / size_of::<u32>() >= rows
+                && ids.device_id == device
+                && !ids.ptr.is_null()
+                && ids.ptr.cast::<u32>().is_aligned()
+                && query.device_id == device
+                && !query.ptr.is_null(),
+            "invalid MTP token ids or embedding destination"
+        );
+        view(query, 0, self.mla_sizes(rows)?[0])
     }
 
     // The two BF16 destinations share a [rows, 2H] plane. The right half
@@ -757,6 +789,38 @@ pub(super) fn check_mounted_input(
     let joined = planes.joined.buffer;
     let residual = planes.residual.buffer;
     kv::check_storage(device, cfg, residual)?;
+    assert!(std::ptr::eq(input.embedding, &target.exact[EMBEDDING]));
+    assert!(!weights.exact.contains_key(EMBEDDING));
+    // Borrow mounted buffers for extent checks only. No kernel reads them.
+    let ids = view(payload, 0, 3 * size_of::<u32>())?;
+    for rows in [1, 3] {
+        let dst = input.embedding_view(rows, ids, joined)?;
+        assert_eq!(dst.ptr, joined.ptr);
+        assert_eq!(dst.bytes, rows * row);
+    }
+    assert!(
+        input
+            .embedding_view(3, view(ids, 0, ids.bytes - 1)?, joined)
+            .is_err()
+    );
+    assert!(input.embedding_view(1, view(ids, 1, 4)?, joined).is_err());
+    assert!(
+        input
+            .embedding_view(
+                1,
+                Buffer {
+                    device_id: device.id + 1,
+                    ..ids
+                },
+                joined
+            )
+            .is_err()
+    );
+    assert!(
+        input
+            .embedding_view(3, ids, view(joined, 0, 3 * row - 1)?)
+            .is_err()
+    );
     assert_eq!(
         joined.bytes,
         3 * (row + row.max(2 * (cfg.q_lora_rank + cfg.kv_lora_rank)))

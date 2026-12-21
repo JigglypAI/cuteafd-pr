@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 mod mtp;
 
-pub(crate) const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 
 pub fn layer_leaf(stem: &str) -> Option<(usize, &str)> {
     let (layer, leaf) = stem
@@ -383,6 +383,10 @@ impl<'a> DenseRank<'a> {
                     "{name}: invalid GLM Flash global tensor"
                 );
                 if name == EMBEDDING {
+                    ensure!(
+                        tensor.dtype == DType::Bf16 && tensor.shape == [cfg.vocab_size, cfg.hidden],
+                        "{name}: expected BF16 [vocab, hidden]"
+                    );
                     rank == embedding_rank
                 } else {
                     rank == 0
