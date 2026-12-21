@@ -1693,7 +1693,10 @@ mod tests {
             kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true,
         )?;
         let reply = SparkReplyFormat::Bf16;
-        for (ranks, layers, rows) in [(1, 40, 2048), (1, 8, 2048), (2, 40, 4096), (2, 8, 4096)] {
+        for (ranks, layers, rows) in [
+            (1, 40, 2048), (1, 8, 2048), (2, 40, 4096), (2, 8, 4096),
+            (1, 0, 2752), (2, 0, 2752),
+        ] {
             let sparks = if layers == 40 { 0 } else { 2 };
             let topology = Qwen4Fitq2Topology::new(
                 ranks, sparks, layers, 40, rows, 1, 64, MountMode::DirectMount,
@@ -1712,6 +1715,14 @@ mod tests {
             };
             let ids = &[0, 1][..ranks];
             let plans = preflight_admitted_rtx(&opened, &table, &manifest, ids)?;
+            if layers == 0 {
+                assert!(plans.is_empty());
+                for rank in &table.rtx_ranks {
+                    assert!(rank.routed_arena.is_none() && rank.routed_workspace.is_none());
+                    assert_eq!(rank.routed_budget_bytes()?, 0);
+                }
+                continue;
+            }
             assert_eq!(plans.len(), ranks);
             let local: Vec<_> = (0..layers).collect();
             for (rank, plan) in plans.iter().enumerate() {

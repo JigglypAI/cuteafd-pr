@@ -1765,7 +1765,19 @@ impl Qwen4Fitq2MemoryTable {
                 let manifests = if let Some(root) = &rtx_layout_root {
                     load_installed_manifests(root, &bound_caps, policy)?
                 } else {
-                    find_census_manifests(part.width, &bound_caps, policy, part.expert_count)?
+                    // The shared sum buffer is BF16 in the SM121 census and FP32 on RTX.
+                    // Its capacity can exceed the row count of the separate live token output.
+                    let mut census = find_census_manifests(
+                        part.width, &bound_caps, policy, part.expert_count,
+                    )?;
+                    for (manifest, &cap) in census.iter_mut().zip(&bound_caps) {
+                        let bytes = exl3_rtx_output_bytes(u64::from(cap), catalog.geometry.hidden as u64)?;
+                        let sum = manifest["buffers"]["output"].as_object_mut()
+                            .context("SM121 Qwen4 FITQ census missing output buffer")?;
+                        sum.insert("bytes".into(), bytes.into());
+                        sum.insert("dtype".into(), "torch.float32".into());
+                    }
+                    census
                 };
                 let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                     .map_err(|e| anyhow::anyhow!("RTX workspace layout: {e}"))?;
@@ -4053,6 +4065,37 @@ mod tests {
                 win[1].0,
                 win[1].1
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_rtx_offline_census_charges_fp32_sum_and_live_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        for (ranks, rows, request) in [
+            (1, 64, Request::Exact), (1, 2048, Request::Exact), (2, 4096, Request::Auto),
+        ] {
+            let topo = Qwen4Fitq2Topology::new(ranks, 0, 40, 40, rows, 1, 64, MountMode::DirectMount)?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &catalog, &topo, None, request, None, SparkReplyFormat::Bf16,
+            )?;
+            let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(rows)?;
+            for rank in &table.rtx_ranks {
+                let workspace = rank.routed_workspace.context("missing offline RTX workspace")?;
+                let census = find_census_manifests(
+                    rank.partition.width, &caps, workspace.policy, rank.partition.expert_count,
+                )?;
+                let bf16_scratch = exl3_workspace_bytes(&census, false, Exl3Epilogue::Sum)?;
+                let delta = rows.max(80) * catalog.geometry.hidden * 2;
+                assert_eq!(workspace.requests, [
+                    usize::try_from(bf16_scratch)? + delta, rows * catalog.geometry.hidden * 4,
+                ]);
+            }
         }
         Ok(())
     }
