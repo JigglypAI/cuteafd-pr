@@ -1829,6 +1829,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                                 tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::json!({
                                     "phase": "steady_after_first_expert_request",
                                     "worker_session_id": worker_session_id, "rank": config.rank,
+                                    "family": family, "world": config.world, "model_admission": config.model_admission,
                                     "device": worker_device_id, "allocation_id_scope": "record", "owners": views,
                                 }), "Spark expert device views (allocation IDs local to this record)");
                             }
