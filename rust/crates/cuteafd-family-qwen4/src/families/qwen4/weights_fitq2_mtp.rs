@@ -1,0 +1,278 @@
+//! Rank-zero loading of exact BF16 MTP cores from native FITQ packages.
+//! Both representations retain the existing mixed-tier expert bank separately.
+use super::*;
+use crate::shared::experts::rtx::dense::{DenseLoad, TRANSFORM_BYTES};
+use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
+use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
+use std::rc::Rc;
+
+/// Only the fused feedback program takes plain BF16 matrices. The split
+/// feedback program consumes normalized activations and uses block FP8 FCs.
+pub enum MountedMtp<'a> {
+    Bf16(MtpWeights<'a>),
+    BlockFp8(MtpWeights<'a, SplitWeights<'a>>),
+}
+
+impl MountedMtp<'_> {
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(w) => w.bytes(),
+            Self::BlockFp8(w) => {
+                w.layer.bytes()
+                    + w.fc_hidden
+                        .allocations()
+                        .into_iter()
+                        .chain(w.fc_embed.allocations())
+                        .chain([&w.norm_hidden, &w.norm_embed])
+                        .chain(&w.mixer)
+                        .map(|a| a.buffer.bytes)
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
+/// The mount uses mapped host input windows and a reusable FP8 quantization
+/// table. Block conversion writes into final arena views with no device copy
+/// of the BF16 source. Each operation drains before its window is reused.
+pub fn mount_load(plan: &MtpNative) -> Result<MountLoad> {
+    let mut load = MountLoad::default();
+    for t in &plan.checkpoint().tensors {
+        let m = &t.meta;
+        let rows = if m.shape.len() == 2 { m.shape[0] } else { 1 };
+        let width = usize::try_from(m.byte_length)? / rows;
+        let stem = m.name.strip_suffix(".weight").context("MTP operand name")?;
+        let rows = if plan.fp8().contains_key(stem) {
+            let n = rows.min((TRANSFORM_BYTES / width / 128).max(1) * 128);
+            ensure!(
+                n * width <= STEP_BYTES,
+                "MTP transform exceeds the pinned staging window"
+            );
+            let table = cuteafd_ffi::programs::fp8_load_table_bytes(n, 128)?;
+            load.pinned_tables = load.pinned_tables.max(table as u64);
+            n
+        } else {
+            rows
+        };
+        load.merge(MountLoad::read(ReadBatch::new(
+            rows, width, width, STEP_BYTES,
+        )?));
+    }
+    Ok(load)
+}
+
+/// Mount the dense part of a planned draft on the entry device only. No target
+/// representation or global FP8 policy is changed by the draft's selection.
+pub fn mount<'a>(
+    plan: &'a MtpNative,
+    device: Device<'a>,
+    stream: *mut c_void,
+) -> Result<MountedMtp<'a>> {
+    let cfg = plan.geometry();
+    let dense = Rc::new(DenseLoad::mount(device.library));
+    dense.admit_mount(mount_load(plan)?)?;
+    let loader = Qwen4Loader {
+        library: device.library,
+        checkpoint: plan.checkpoint(),
+        fp8_decode: false,
+        fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax,
+        stream,
+        dense,
+        arenas: None,
+        half: None,
+    };
+    device.run(|| {
+        let loader = loader.open_arenas(vec![(0, plan.arena().clone())], &[(device, stream)])?;
+        let weights = if plan.fp8().is_empty() {
+            let weights = loader.mtp(cfg)?;
+            weights.layer.check_single_residency(false)?;
+            MountedMtp::Bf16(weights)
+        } else {
+            let core = SplitKeep {
+                trellis: BTreeMap::new(),
+                fp8: plan.fp8().clone(),
+            };
+            let layer =
+                loader.compact_layer_at(&core, "mtp.layers.0", Qwen4Attention::Full, false)?;
+            layer.check_compact_residency()?;
+            MountedMtp::BlockFp8(MtpWeights {
+                layer,
+                norm_hidden: loader.one("mtp.pre_fc_norm_hidden.weight")?,
+                norm_embed: loader.one("mtp.pre_fc_norm_embedding.weight")?,
+                fc_hidden: loader.split(&core, "mtp.fc_hidden")?,
+                fc_embed: loader.split(&core, "mtp.fc_embedding")?,
+                mixer: loader.hc("mtp.hyper_connection_mixer", false)?,
+            })
+        };
+        loader.dense.release();
+        ensure!(
+            weights.payload_bytes() == plan.arena().payload_bytes(),
+            "MTP mounted payload differs from admission"
+        );
+        Ok(weights)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::formats::fitq2::fixture::{
+        FixtureLinearSpec, generate_sparse_checkpoint, patterned_bytes,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+        MtpNativeFormat, QWEN4_FITQ2_3BPW_PAIR, test_fixture::qwen4_moe_fitq2_config,
+    };
+    use std::{fs, os::unix::fs::FileExt};
+
+    #[test]
+    fn fitq2_bundled_mtp_mounts_exact_and_block_fp8_without_changing_source() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let mc = tempfile::tempdir_in(fixture.directory())?;
+        cuteafd_loader_qwen4::plan::testing::write_qwen4_moe_mc_snapshot(mc.path(), "mcg", 4);
+        let original = Checkpoint::open_view_for_role(
+            &CheckpointView::select(mc.path(), CoreView::Original)?,
+            "mtp",
+            |name| name.starts_with("mtp.") && !name.contains(".experts."),
+        )?;
+        let cfg = Qwen4Config::from_moe_hf(&original.config)?;
+        let layer = cfg.layers as i64;
+        let mut exact = original
+            .tensors
+            .iter()
+            .map(|t| {
+                (
+                    t.meta.name.as_str(),
+                    "BF16",
+                    t.meta.shape.clone(),
+                    layer,
+                    "mtp",
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut linears = Vec::new();
+        for expert in 0..cfg.experts {
+            for part in ["gate", "up", "down"] {
+                let mut shape = [cfg.moe_intermediate, cfg.hidden];
+                if part == "down" {
+                    shape.reverse();
+                }
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("mtp.layers.0.mlp.experts.{expert}.{part}_proj.weight"),
+                    layer,
+                    role: part.into(),
+                    shape,
+                    code: ["fq2p5", "fq3p5"][expert % 2].into(),
+                    sign_in: format!("signs.{}", shape[1]),
+                    shard: 1,
+                });
+            }
+        }
+        let build = |exact: &[(&str, &str, Vec<usize>, i64, &str, usize)]| -> Result<_> {
+            generate_sparse_checkpoint(
+                dir.path(),
+                2,
+                cfg.layers,
+                None,
+                &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1)],
+                &linears,
+                exact,
+            );
+            fs::write(
+                dir.path().join("config.json"),
+                serde_json::to_vec(&qwen4_moe_fitq2_config())?,
+            )?;
+            CheckpointView::select(dir.path(), CoreView::Original)
+        };
+        let view = build(&exact)?;
+        let order = ExpertTileOrder::InputMajor;
+        let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order)?;
+        let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order)?;
+        assert_eq!(fp8.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
+        assert_eq!(fp8.routed, bf16.routed);
+        assert_eq!(fp8.fp8().len(), 10);
+        assert!(fp8.arena().bytes() < bf16.arena().bytes());
+        assert_eq!(mount_load(&bf16)?.pinned_tables, 0);
+        assert!(mount_load(&fp8)?.pinned_tables > 0);
+        let fc = "mtp.fc_hidden.weight";
+        let mut source = Vec::new();
+        for (i, t) in bf16.checkpoint().tensors.iter().enumerate() {
+            let bytes = patterned_bytes(i as u64, "BF16", t.meta.byte_length as usize);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join(&t.shard))?
+                .write_all_at(&bytes, t.meta.byte_offset)?;
+            if t.meta.name == fc {
+                source = bytes;
+            }
+        }
+        let read = |a: &Allocation<'_>| -> Result<Vec<u8>> {
+            let mut bytes = vec![0; a.buffer.bytes];
+            device.run(|| library.copy_d2h_quiescent(&mut bytes, a.buffer))?;
+            Ok(bytes)
+        };
+        let MountedMtp::Bf16(w) = mount(&bf16, device, std::ptr::null_mut())? else {
+            panic!()
+        };
+        assert_eq!(read(&w.fc_hidden)?, source);
+        let norm = read(&w.norm_hidden)?;
+        drop(w);
+        let MountedMtp::BlockFp8(w) = mount(&fp8, device, std::ptr::null_mut())? else {
+            panic!()
+        };
+        assert_eq!(read(&w.norm_hidden)?, norm);
+        assert!(w.layer.fp8_split() && !w.layer.has("w_in"));
+        let SplitWeights::Fp8 {
+            values,
+            scales,
+            shape,
+        } = &w.fc_hidden
+        else {
+            panic!()
+        };
+        assert_eq!(*shape, [cfg.hidden, cfg.hidden]);
+        assert_eq!(values.buffer.bytes * 2, source.len());
+        assert_eq!(
+            scales.buffer.bytes,
+            cfg.hidden * cfg.hidden / (128 * 128) * 4
+        );
+        let scales = read(scales)?;
+        let q = read(values)?;
+        for i in [0, cfg.hidden * 128, q.len() - 1] {
+            let raw = f32::from_bits(
+                (u16::from_le_bytes([source[2 * i], source[2 * i + 1]]) as u32) << 16,
+            );
+            let scale = (i / cfg.hidden / 128 * (cfg.hidden / 128) + i % cfg.hidden / 128) * 4;
+            let scale = f32::from_le_bytes(scales[scale..scale + 4].try_into()?);
+            let decoded =
+                (1. + f32::from(q[i] & 7) / 8.) * 2f32.powi(i32::from(q[i] >> 3) - 7) * scale;
+            assert!(
+                (decoded - raw).abs() <= raw / 16.,
+                "FP8 readback {i}: {decoded} vs {raw}"
+            );
+        }
+        drop(w);
+        exact.retain(|t| t.0 != fc);
+        let missing = build(&exact)?;
+        assert!(
+            MtpNative::plan(&missing, MtpNativeFormat::BlockFp8, order)
+                .unwrap_err()
+                .to_string()
+                .contains(fc)
+        );
+        Ok(())
+    }
+}

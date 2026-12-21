@@ -43,7 +43,7 @@ impl<'a> Qwen4Loader<'a> {
         if device { cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint) } else { Ok(0) }
     }
 
-    fn open_arenas(&self, layouts: Vec<(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)>,
+    pub(super) fn open_arenas(&self, layouts: Vec<(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)>,
         ranks: &[(Device<'a>, *mut c_void)]) -> Result<Self> {
         ensure!(self.arenas.is_none(), "Qwen arenas already planned");
         ensure!(!ranks.is_empty() && ranks.iter().all(|(device, _)| std::ptr::eq(device.library, self.library))

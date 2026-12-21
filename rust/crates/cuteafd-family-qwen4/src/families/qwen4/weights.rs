@@ -25,6 +25,8 @@ use crate::shared::qwen::weights::WeightReader;
 
 #[path = "weights_arena.rs"]
 pub(super) mod arena;
+#[path = "weights_fitq2_mtp.rs"]
+pub mod fitq2_mtp;
 
 pub const PREFIX: &str = "model.language_model.";
 /// Rows of the shared expert's packed gate/up/gate-logit operand.
@@ -329,13 +331,13 @@ impl Qwen4Weights<'_> {
 /// decoder layer (`mtp.layers.0`, no PLE) fed by the `residual_linear_shared`
 /// feedback of the target's pre-mixer streams and the next token's embedding
 /// (shared `embed_tokens`), its own stream mixer, and the shared `lm_head`.
-pub struct MtpWeights<'a> {
+pub struct MtpWeights<'a, Fc = Allocation<'a>> {
     pub layer: Qwen4Layer<'a>,
     /// `pre_fc_norm_hidden` [4H], `pre_fc_norm_embedding` [H], `fc_hidden`, `fc_embedding` [H, H].
     pub norm_hidden: Allocation<'a>,
     pub norm_embed: Allocation<'a>,
-    pub fc_hidden: Allocation<'a>,
-    pub fc_embed: Allocation<'a>,
+    pub fc_hidden: Fc,
+    pub fc_embed: Fc,
     /// `mtp.hyper_connection_mixer`: norm, w_down, w_up. The drafts read the
     /// target's head ([`Qwen4Weights::head`]).
     pub mixer: [Allocation<'a>; 3],
@@ -579,7 +581,8 @@ impl<'a> Qwen4Loader<'a> {
         use cuteafd_loader_qwen4::{families::qwen4::weight_layout::fp8_arena_names, families::qwen4::weight_layout::fp8_weight};
         let _memory_format = cuteafd_ffi::memory_ledger::format("fp8");
         let name = format!("{stem}.weight");
-        ensure!(self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
+        let draft = stem.starts_with("mtp.") && self.checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+        ensure!(draft || self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
         let layout = fp8_weight(stem, shape);
         let extents = layout.allocation_extents()?;
         let [values_name, scales_name] = fp8_arena_names(stem);
