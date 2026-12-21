@@ -425,3 +425,97 @@ fn two_lanes_and_prefill_leave_no_counters_behind() -> Result<()> {
     }
     Ok(())
 }
+
+/// Exercise both dense sides and the inverse-RoPE quantizer with checkpoint weights. This
+/// checks the device kernels only. Generated-row fidelity still gates serving.
+#[test]
+#[ignore = "requires SM120 V4.1 A8 programs and a MUL1 K5 CUTEAFD_SNAPSHOT"]
+fn checkpoint_dense_int8_matches_decode() -> Result<()> {
+    use crate::families::deepseek_v41::v41_trellis_core as core;
+    use crate::shared::memory::{LoadStream, TEST_ARENA, weight_arena::DeviceWeightArena};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::wo_a_tables_name;
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::core_layout;
+    use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, serving_capacity::WeightArenaLayout};
+
+    const QUERY: &str = "layers.0.attn.wq_a";
+    const DOWN: &str = "layers.0.ffn.shared_experts.w2";
+    const OUT: &str = "layers.0.attn.wo_a";
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+    let path = std::env::var("CUTEAFD_NATIVE_LIBRARY").unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
+    // SAFETY: the operator's or the image's native library.
+    let library = unsafe { NativeLibrary::load(std::path::Path::new(&path))? };
+    library.cuda_set_device(0)?;
+    let programs = open_programs(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let card = Card { library: &library, device };
+
+    // The second TP2 down-projection shard runs locally, without a collective.
+    let mut requests = vec![(wo_a_tables_name(OUT), WO_A_TABLE_BYTES)];
+    let mut add = |stem: &str, split, rank, ranks| -> Result<()> {
+        let layout = core_layout(&core::projection_from_catalog(&catalog, stem, split)?, rank, ranks)?;
+        requests.extend(layout.arena_tensors(stem)?);
+        Ok(())
+    };
+    add(QUERY, CoreSplit::Whole, 0, 1)?;
+    add(DOWN, CoreSplit::Input, 1, 2)?;
+    for slice in 0..WO_A_SLICES { add(&format!("{OUT}.slice.{slice}"), CoreSplit::Whole, 0, 1)?; }
+    let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test/v41-dense", requests)?, TEST_ARENA)?;
+    let query = core::load_module_in(device, &catalog, QUERY, CoreSplit::Whole, 0, 1, Some(&arena), TEST_ARENA)?;
+    let down = core::load_module_in(device, &catalog, DOWN, CoreSplit::Input, 1, 2, Some(&arena), TEST_ARENA)?;
+    let out = core::load_grouped_wo_a_in(device, &catalog, OUT, Some(&arena), TEST_ARENA)?;
+
+    // Include a one-row tail after the 1024-row wo_a chunk. Vary the angle
+    // across rows so reusing the first chunk's frequency offset is observable.
+    const MAX: usize = 2049;
+    let freqs = card.plane(&(0..MAX * 32).flat_map(|i| {
+        let angle = (i / 32 + 7) as f32 * 10000f32.powf(-((i % 32) as f32) / 32.);
+        [angle.cos(), angle.sin()].into_iter().flat_map(f32::to_le_bytes)
+    }).collect::<Vec<_>>())?;
+    let capacity = Rows { prefill: MAX, ..Rows::of(MAX, Step::Decode, DecodePrograms::Exact) }
+        .with_prefill_precision(v41_routes::Precision::A8);
+    for (stem, plain) in [(QUERY, Some(&query)), (DOWN, Some(&down)), (OUT, None)] {
+        let owner = match plain { Some(w) => matrix(stem, w)?, None => out.matrix()? };
+        let [n, k] = plain.map_or([8192, 32768], |w| w.shape);
+        let shared = CoreScratch::new(&library, &[owner], capacity, TEST)?;
+        let projection = match plain {
+            Some(w) => CoreMatrix::new(&programs, stem, w, &shared)?,
+            None => CoreMatrix::wo_a(&programs, &out, &shared)?,
+        };
+        let input = card.rows(7, MAX, k)?;
+        let output = Allocation::new(device, (MAX + 1) * n * 2, TEST)?;
+        let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let run = |rows, step| -> Result<Vec<u8>> {
+            library.copy_h2d(output.buffer, &vec![0xff; output.buffer.bytes])?;
+            projection.begin_step(stream.raw, step);
+            // SAFETY: all planes are disjoint on device zero, and the stream drops first on error.
+            unsafe {
+                match plain {
+                    Some(w) => projection.launch(rows, input.buffer, w, output.buffer, stream.raw)?,
+                    None => projection.launch_wo_a(rows, input.buffer, freqs.buffer, &out, output.buffer, stream.raw)?,
+                }
+            }
+            // SAFETY: the stream is live and belongs to this device.
+            unsafe { library.cuda_stream_synchronize(stream.raw)?; }
+            card.counters_are_zero(&shared)?;
+            let mut bytes = card.read(output.buffer, 0, (rows + 1) * n * 2)?;
+            ensure!(bytes[rows * n * 2..].iter().all(|&b| b == 0xff), "{stem}: overrun at {rows}");
+            bytes.truncate(rows * n * 2);
+            Ok(bytes)
+        };
+        let reference = run(MAX, Step::Decode)?;
+        let decoded = values(&reference, false);
+        for rows in [1, 127, 128, 129, 1024, 1025, MAX] {
+            let first = run(rows, Step::Prefill)?;
+            ensure!(run(rows, Step::Prefill)? == first, "{stem}: A8 changed on repeat at {rows}");
+            let mut worst = 0.0f64;
+            for (row, (actual, expected)) in values(&first, false).chunks_exact(n).zip(decoded.chunks_exact(n)).enumerate() {
+                let off = distance(actual, expected);
+                ensure!(off < 0.02, "{stem}: A8 row {row}/{rows} relative L2 {off:.6}");
+                worst = worst.max(off);
+            }
+            println!("{stem} {rows} rows: worst A8 vs decode relative L2 {worst:.6}");
+        }
+        ensure!(run(MAX, Step::Decode)? == reference, "{stem}: A8 changed subsequent decode");
+    }
+    Ok(())
+}
