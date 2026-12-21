@@ -59,7 +59,9 @@ def test_exact_cache_passes_and_a_divergence_is_reported():
     # Calls: 1 turn 0, 2 its repeat, 3 turn 1, 4 turn 2.
     corrupted = [q.conversation(a, c, send=FakeServer(corrupt={2, 3})) for c in range(2)]
     problems, notes = q.compare(reference, corrupted)
-    assert any("cache-off reference" in n for n in notes)
+    assert "cache-off reference" in notes[0]
+    assert "first differing turn, same request" in notes[0]
+    assert "history differs since turn 1, different request" in notes[2]
     assert any("repeated prompt" in p for p in problems)
 
 

@@ -28,6 +28,7 @@ tail, three user turns each, thinking on, temperature 0, reasoning echoed back.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import random
@@ -142,8 +143,11 @@ def conversation(args, index: int, send=stream) -> list[dict]:
     turns = []
     for turn, text in enumerate(TURNS[: args.turns]):
         messages.append({"role": "user", "content": text})
-        reply = send(args.base_url, body(args, messages))
-        record = dict(turn=turn, reasoning=reply["reasoning"], content=reply["content"], usage=reply["usage"],
+        request = body(args, messages)
+        request_sha256 = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+        reply = send(args.base_url, request)
+        record = dict(turn=turn, request_sha256=request_sha256,
+                      reasoning=reply["reasoning"], content=reply["content"], usage=reply["usage"],
                       finish_reason=reply["finish_reason"])
         if turn == 0:
             again = send(args.base_url, body(args, messages))
@@ -163,12 +167,24 @@ def compare(reference: list[list[dict]], observed: list[list[dict]]) -> tuple[li
             problems.append(f"conversation {c}: missing or mismatched turns")
         if not got or "repeat" not in got[0]:
             problems.append(f"conversation {c}: missing repeated prompt")
+        first_difference = None
         for r, g in zip(ref, got):
             where = f"conversation {c} turn {g['turn']}"
             for key in ("reasoning", "content"):
                 if r[key] != g[key]:
                     at = next((i for i, (x, y) in enumerate(zip(r[key], g[key])) if x != y), min(len(r[key]), len(g[key])))
-                    notes.append(f"{where}: {key} differs from the cache-off reference at character {at}")
+                    # conversation() echoes both fields, so even equal-length later prompts can differ.
+                    if first_difference is None:
+                        first_difference = g["turn"]
+                    history = ("first differing turn" if first_difference == g["turn"]
+                               else f"history differs since turn {first_difference}")
+                    request = "request hash unavailable"
+                    if r.get("request_sha256") and g.get("request_sha256"):
+                        request = "same request" if r["request_sha256"] == g["request_sha256"] else "different request"
+                    usage = g["usage"] or {}
+                    notes.append(f"{where}: {key} differs from the cache-off reference at character {at} "
+                                 f"({history}, {request}, {usage.get('prefix_cache_source', '?')} hit "
+                                 f"{usage.get('prompt_cache_hit_tokens', '?')}/{usage.get('prompt_tokens', '?')})")
             if "repeat" in g:
                 for key in ("reasoning", "content"):
                     if g["repeat"][key] != g[key]:
