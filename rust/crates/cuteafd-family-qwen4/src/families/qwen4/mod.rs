@@ -3237,8 +3237,10 @@ impl Opened {
             (None, Some(drafter)) => Some(Fitq2DraftAdmission::ExternalDflash(drafter)),
             (None, None) => None,
         };
+        let mut admit_args = args.clone();
+        admit_args.max_context = usize::try_from(context.required())?;
         let memory_layout = fitq2_startup::admit_fitq2_live_memory(
-            args,
+            &admit_args,
             &live_fitq2,
             &table,
             &rtx_live_samples,
