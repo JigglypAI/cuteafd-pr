@@ -642,7 +642,7 @@ impl MlaLane<'_, '_, '_> {
     /// # Safety
     /// Supply one in-vocabulary device U32 id per slot and aligned BF16 target
     /// rows. Keep inputs disjoint from the lane and weights, except for the
-    /// internal feedback row staged in latent. Device values are trusted
+    /// internal feedback row staged in latent. Release builds trust device values
     /// (the native gather zero-fills invalid ids). Order producers on
     /// the bound stream. Use one serialized stream outside capture. Keep
     /// the lane and inputs alive through completion even on partial launch errors.
@@ -667,6 +667,21 @@ impl MlaLane<'_, '_, '_> {
         )?;
         let w = &self.input.weights;
         let embedding = w.embedding_view(rows, token_ids, query)?;
+        // This eager-only lane runs outside capture. Check active IDs on the
+        // producer stream before retiring any history or launching the gather.
+        #[cfg(debug_assertions)]
+        {
+            let mut bytes = vec![0u8; rows * size_of::<u32>()];
+            stream.copy_d2h(&mut bytes, token_ids)?;
+            let vocab = w.head.shape[0];
+            for (row, &raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let id = u32::from_ne_bytes(raw);
+                ensure!(
+                    (id as usize) < vocab,
+                    "MTP token id {id} at row {row} outside vocabulary of size {vocab}"
+                );
+            }
+        }
         b.history.begin(keep, slots)?;
         let count = Scalar::I32(i32::try_from(rows)?);
         // SAFETY: checked local BF16 table, active query extent and U32 ids.
