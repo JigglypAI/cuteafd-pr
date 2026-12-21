@@ -14,6 +14,8 @@ pub mod bms;
 pub mod drain;
 pub mod golden;
 pub mod live;
+#[cfg(test)]
+mod mul1_tests;
 pub mod native;
 pub mod weights;
 
