@@ -2228,7 +2228,8 @@ impl<'a> Qwen4Engine<'a> {
             if matches!(mtp.feedback, MtpFeedback::Split(_)) {
                 programs.spec("qwen4moe_mtp_norm")?;
             }
-            tracing::info!(device = home.id, residency, payload_bytes = mtp.bytes(), "Qwen4 MTP dense weights");
+            tracing::info!(device = home.id, residency, feedback_format = mtp.feedback.format(),
+                payload_bytes = mtp.bytes(), "Qwen4 MTP dense weights");
         }
         let ple_owner = cfg.ple_layers.first().filter(|&&index| index < owners.len()).map(|&index| owners[index]);
         if let Some(table) = &ple {

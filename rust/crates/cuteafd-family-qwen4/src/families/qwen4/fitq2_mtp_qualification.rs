@@ -79,9 +79,10 @@ fn fitq2_mtp_device() -> Result<()> {
                 "unexpected MTP residency {residency}"
             );
             println!(
-                "Qwen4 FITQ MTP snapshot={} residency={residency} routed={:?}",
+                "Qwen4 FITQ MTP snapshot={} residency={residency} routed={:?} feedback_format={}",
                 target.snapshot.display(),
-                native.routed_pair
+                native.routed_pair,
+                mtp.feedback.format()
             );
             engine.prepare_serving_workspaces()?;
             engine.configure_graph_cache()?;

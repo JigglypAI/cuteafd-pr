@@ -219,9 +219,11 @@ impl<'a> MountedDraft<'a> {
             )
         })?;
         hybrid.mtp = Some(MtpExperts::Whole(whole));
+        let feedback_format = self.weights.feedback.format();
         model.mtp = Some(self.weights);
         tracing::info!(
             residency,
+            feedback_format,
             rows,
             device = entry.id,
             "Qwen4 FITQ native MTP resident"
@@ -444,6 +446,7 @@ mod tests {
         let w = draft.weights;
         drop(draft.experts);
         assert_eq!(w.residency(cfg.hidden)?, "bf16");
+        assert_eq!(w.feedback.format(), "bf16");
         let MtpFeedback::Fused([hidden_fc, _]) = &w.feedback else {
             panic!()
         };
@@ -457,6 +460,7 @@ mod tests {
         let w = draft.weights;
         drop(draft.experts);
         assert_eq!(w.residency(cfg.hidden)?, "block-fp8");
+        assert_eq!(w.feedback.format(), "block-fp8");
         assert_eq!(read(&w.norm_hidden)?, norm);
         assert!(w.layer.fp8_split() && !w.layer.has("w_in"));
         let MtpFeedback::Split([hidden_fc, _]) = &w.feedback else {
@@ -592,6 +596,7 @@ mod tests {
             .write_all_at(&scales, fc.s_row_part.byte_offset)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.weights.residency(cfg.hidden)?, "fq6");
+        assert_eq!(draft.weights.feedback.format(), "fq6");
         assert_eq!(draft.weights.layer.split_projections().count(), 8);
         let MtpFeedback::Split([SplitWeights::Trellis(hidden), _]) = &draft.weights.feedback else {
             panic!()
@@ -632,6 +637,7 @@ mod tests {
         }
         let w = mount(&mixed, device, std::ptr::null_mut())?;
         assert_eq!(w.residency(cfg.hidden)?, "fq6");
+        assert_eq!(w.feedback.format(), "bf16");
         assert_eq!(w.split_projections().count(), 8);
         let MtpFeedback::Fused(pair) = &w.feedback else { panic!() };
         for (a, bytes) in pair.iter().zip(sources) {

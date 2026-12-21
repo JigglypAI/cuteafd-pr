@@ -359,6 +359,17 @@ pub enum MtpFeedback<'a> {
     Split([SplitWeights<'a>; 2]),
 }
 
+impl MtpFeedback<'_> {
+    /// Residency validates that both projections have the same representation.
+    pub fn format(&self) -> &'static str {
+        match self {
+            Self::Fused(_) => "bf16",
+            Self::Split([SplitWeights::Fp8 { .. }, _]) => "block-fp8",
+            Self::Split([SplitWeights::Trellis(_), _]) => "fq6",
+        }
+    }
+}
+
 impl<'a> MtpWeights<'a> {
     pub fn split_projections(&self) -> impl Iterator<Item = (&'static str, &SplitWeights<'a>)> {
         let fc: &[_] = match &self.feedback {

@@ -514,10 +514,12 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
         1e3 * commit_s / cycles as f64);
     if opened.fitq2.is_some() {
         ensure!(capture_plain_logits, "FITQ qualification needs every plain logit row");
-        let residency = engine.weights.mtp.as_ref().context("missing MTP weights")?.residency(cfg.hidden)?;
+        let mtp = engine.weights.mtp.as_ref().context("missing MTP weights")?;
+        let residency = mtp.residency(cfg.hidden)?;
+        let feedback_format = mtp.feedback.format();
         engine.drain_state()?;
         allocator.release(placement);
-        println!("Qwen4 FITQ MTP residency={residency} bitwise_rows={count} depth={depth} accepted={accepted} proposed={proposed}");
+        println!("Qwen4 FITQ MTP residency={residency} bitwise_rows={count} depth={depth} accepted={accepted} proposed={proposed} feedback_format={feedback_format}");
         return Ok(());
     }
     // Step costs by rows (speculative verifies leave the state as it was).
