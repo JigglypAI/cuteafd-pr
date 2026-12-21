@@ -775,12 +775,20 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
 // Keep the admitted Growth reservations alongside the Ready worker session.
 // They describe a different phase and must never be added to retained owners.
 // Dashboard domain order need not match Spark rank order.
-fn growth_domain<'a>(inputs: &'a Value, id: &str) -> Option<&'a Value> {
-    let mut domains = inputs["memory_dashboard_plan"]["domains"].as_array()?.iter()
-        .filter(|domain| domain["id"] == id);
-    let domain = domains.next()?;
-    (domains.next().is_none() && domain["phase"] == "Growth" && domain["items"].is_array())
-        .then_some(domain)
+fn growth_domain<'a>(inputs: &'a Value, id: &str) -> Result<&'a Value, &'static str> {
+    let domains = inputs["memory_dashboard_plan"]["domains"].as_array().ok_or("missing_domain")?;
+    let mut matches = domains.iter().filter(|domain| domain["id"] == id);
+    let domain = matches.next().ok_or("missing_domain")?;
+    if matches.next().is_some() {
+        return Err("ambiguous_domain");
+    }
+    if domain["phase"] != "Growth" {
+        return Err("non_growth_phase");
+    }
+    if !domain["items"].is_array() {
+        return Err("missing_itemization");
+    }
+    Ok(domain)
 }
 
 fn capture_with_remote_arenas(
@@ -825,9 +833,11 @@ fn capture_with_remote_arenas(
             );
             record["rank"] = rank.into();
             if stage == "ready" {
+                let domain = growth_domain(inputs, id);
                 record["provenance"]["planner"] = json!({
                     "admitted": value,
-                    "growth_domain": growth_domain(inputs, id),
+                    "growth_domain": domain.ok(),
+                    "growth_domain_unavailable_reason": domain.err(),
                 });
             }
             rows.push(record);
@@ -1697,13 +1707,30 @@ mod tests {
             if stage == "ready" {
                 assert_eq!(planner["admitted"], inputs["device.spark0"]);
                 assert_eq!(planner["growth_domain"], domains[2]);
+                assert_eq!(planner.get("growth_domain_unavailable_reason"), Some(&Value::Null));
             } else {
                 assert!(planner.is_null());
             }
         }
-        let mut ambiguous = inputs.clone();
-        ambiguous["memory_dashboard_plan"]["domains"].as_array_mut().unwrap().push(domains[2].clone());
-        assert!(growth_domain(&ambiguous, "spark0").is_none());
+        let mut other_phase = domains[2].clone();
+        other_phase["phase"] = "Load".into();
+        let mut no_items = domains[2].clone();
+        no_items.as_object_mut().unwrap().remove("items");
+        for (candidates, reason) in [
+            (json!([]), "missing_domain"),
+            (json!([other_phase, domains[2]]), "ambiguous_domain"),
+            (json!([other_phase]), "non_growth_phase"),
+            (json!([no_items]), "missing_itemization"),
+        ] {
+            let mut changed = inputs.clone();
+            changed["memory_dashboard_plan"]["domains"] = candidates;
+            let result = capture_with("ready", &changed, &BTreeMap::new(), &|_| Ok(None), &|_, _| None).unwrap();
+            let spark = result["devices"].as_array().unwrap().iter().find(|row| row["device"] == "spark0").unwrap();
+            let planner = &spark["provenance"]["planner"];
+            assert_eq!(planner["admitted"], inputs["device.spark0"]);
+            assert_eq!(planner.get("growth_domain"), Some(&Value::Null));
+            assert_eq!(planner["growth_domain_unavailable_reason"], reason);
+        }
     }
 
     /// No registered device identity means there is no physical sample to take.
