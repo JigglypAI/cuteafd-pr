@@ -1,5 +1,6 @@
 //! The single-rank FITQ2 NextN input step. The caller supplies aligned
 //! next-token embeddings and target hidden rows, both BF16.
+pub mod kv;
 use super::super::GlmNextConfig;
 use super::{Allocation, DenseWeights};
 use crate::shared::{
@@ -29,6 +30,7 @@ enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
 struct InputWeights<'w, 'a> {
     hidden: usize,
     norms: [&'w Allocation<'a>; 2],
+    rank_norms: [&'w Allocation<'a>; 2],
     eps: f32,
     input_norm: &'w Allocation<'a>,
     mla: [&'w CoreWeights<'a>; 2],
@@ -77,13 +79,13 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             }
             _ => anyhow::bail!("missing or ambiguous GLM Flash MTP eh_proj"),
         };
-        let norm = |name: &str| -> Result<_> {
+        let norm = |name: &str, width: usize| -> Result<_> {
             let weight = weights
                 .exact
-                .get(&format!("{root}.{name}.weight"))
+                .get(&format!("{root}.{name}"))
                 .with_context(|| format!("missing MTP {name}"))?;
             ensure!(
-                weight.buffer.bytes == row_bytes
+                width.checked_mul(2) == Some(weight.buffer.bytes)
                     && weight.device.id == device.id
                     && std::ptr::eq(weight.device.library, device.library),
                 "invalid MTP {name}"
@@ -112,13 +114,20 @@ impl<'w, 'a> InputWeights<'w, 'a> {
         };
         Ok((
             Self {
-                input_norm: norm("input_layernorm")?,
+                input_norm: norm("input_layernorm.weight", cfg.hidden)?,
+                rank_norms: [
+                    norm("q_a_norm", cfg.q_lora_rank)?,
+                    norm("kv_a_norm", cfg.kv_lora_rank)?,
+                ],
                 mla: [
                     core("self_attn.q_a_proj", cfg.q_lora_rank)?,
                     core("self_attn.kv_a_proj_with_mqa", cfg.kv_lora_rank)?,
                 ],
                 hidden: cfg.hidden,
-                norms: [norm("enorm")?, norm("hnorm")?],
+                norms: [
+                    norm("enorm.weight", cfg.hidden)?,
+                    norm("hnorm.weight", cfg.hidden)?,
+                ],
                 eps: cfg.rms_norm_eps as f32,
             },
             eh,
@@ -550,6 +559,13 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     let workspace = plan()?;
     let bytes = workspace.layout.bytes();
     let device = input.norms[0].device;
+    kv::check_storage(device, cfg)?;
+    for (norm, name) in input.rank_norms.into_iter().zip(["q_a_norm", "kv_a_norm"]) {
+        assert!(std::ptr::eq(
+            norm,
+            &weights.exact[&format!("model.language_model.layers.{}.{name}", cfg.layers)]
+        ));
+    }
     assert!(plan()?.allocate(device, bytes - 1).is_err());
     assert!(InputWorkspace::plan(&input, usize::MAX, &merged).is_err());
     assert!(InputWorkspace::plan(&input, 2, &merged).is_err());
