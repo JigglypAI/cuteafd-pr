@@ -782,11 +782,13 @@ pub(crate) fn generate_fixture(
                 add(2, format!("{root}.mlp.experts.{expert}.{leaf}"), tier);
             }
         }
-        add(2, format!("{root}.eh_proj"), code);
-        let eh = linears.last_mut().unwrap();
-        eh.shape = [256, 512];
-        eh.sign_in = "envelope".into();
-        signs.push(("envelope", 512, 2, 0));
+        if code != "bf16" {
+            add(2, format!("{root}.eh_proj"), code);
+            let eh = linears.last_mut().unwrap();
+            eh.shape = [256, 512];
+            eh.sign_in = "envelope".into();
+            signs.push(("envelope", 512, 2, 0));
+        }
         let kv = linears
             .iter_mut()
             .find(|p| p.record_name.ends_with(".kv_a_proj_with_mqa.weight"))
@@ -998,6 +1000,13 @@ pub(crate) fn generate_fixture(
                     shape.clone(),
                 ));
             }
+        }
+        if eh_code == Some("bf16") {
+            draft.push((
+                "model.language_model.layers.2.eh_proj.weight".into(),
+                "BF16",
+                vec![256, 512],
+            ));
         }
         for norm in [
             "enorm",

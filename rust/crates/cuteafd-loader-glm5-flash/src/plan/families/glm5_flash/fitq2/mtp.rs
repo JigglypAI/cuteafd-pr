@@ -38,6 +38,7 @@ impl<'a> DenseRank<'a> {
             ("mlp.shared_experts.up_proj.weight", [m, h]),
             ("mlp.shared_experts.down_proj.weight", [h, m]),
         ]);
+        let mut native_eh = false;
         let mut projections = Vec::new();
         let mut remaining = BTreeMap::new();
         for (name, record) in &manifest.records {
@@ -59,13 +60,22 @@ impl<'a> DenseRank<'a> {
                 continue;
             }
             if let Some(shape) = expected.remove(leaf) {
-                let plan = plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
-                ensure!(
-                    plan.marker as usize == FITQ_Q4K6 && plan.global_shape == shape,
-                    "{name}: expected fq6 {shape:?}"
-                );
-                projections.push(plan);
-                continue;
+                if leaf == "eh_proj.weight" && record.kind == Kind::Exact {
+                    ensure!(
+                        record.parts["data"].dtype == DType::Bf16 && record.shape == shape,
+                        "{name}: expected BF16 {shape:?}"
+                    );
+                    native_eh = true;
+                } else {
+                    let plan =
+                        plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
+                    ensure!(
+                        plan.marker as usize == FITQ_Q4K6 && plan.global_shape == shape,
+                        "{name}: expected fq6 {shape:?}"
+                    );
+                    projections.push(plan);
+                    continue;
+                }
             }
             ensure!(
                 record.kind == Kind::Exact,
@@ -114,7 +124,7 @@ impl<'a> DenseRank<'a> {
             );
         }
         ensure!(
-            remaining.len() == exact_leaves.len(),
+            remaining.len() == exact_leaves.len() + usize::from(native_eh),
             "unexpected GLM Flash MTP exact tensors"
         );
         let routed =

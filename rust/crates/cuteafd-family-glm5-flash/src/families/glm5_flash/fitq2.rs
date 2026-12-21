@@ -517,7 +517,7 @@ mod tests {
         let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
         let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
         assert!(DenseRank::mtp(&baseline, order).is_err());
-        for code in ["fq4", "fq6"] {
+        for code in ["fq4", "fq6", "bf16"] {
             generate_mtp_checkpoint(dir.path(), code)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
@@ -528,7 +528,7 @@ mod tests {
                 2
             );
             let plan = DenseRank::mtp(&view, order);
-            if code != "fq6" {
+            if code == "fq4" {
                 assert!(plan.err().unwrap().to_string().contains("eh_proj"));
                 continue;
             }
@@ -540,41 +540,47 @@ mod tests {
             assert!(mounted[0].head.is_some());
             assert!(weights.head.is_none());
             assert_eq!(weights.layers.len(), 1);
-            assert_eq!(weights.layers[&2].len(), 8);
-            let eh = &weights.layers[&2]["eh_proj"];
-            assert_eq!(eh.shape, [256, 512]);
-            mtp::check_mounted_input(
-                &weights,
-                &super::super::GlmNextConfig::from_hf(&view.config()?)?,
-            )?;
-            let projection = plan
-                .projections()
-                .iter()
-                .find(|p| p.stem.ends_with(".eh_proj"))
-                .unwrap();
-            let mut reference = HostArenaSink::new(
-                cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout(
-                    "eh",
-                    std::slice::from_ref(projection),
-                )?,
-            );
-            stage_dense_projections(
-                view.snapshot(),
-                std::slice::from_ref(projection),
-                &mut reference,
-            )?;
-            reference.verify_complete()?;
-            for (leaf, buf) in [
-                ("trellis", eh.payload.buffer),
-                ("suh", eh.suh.buffer),
-                ("svh", eh.svh.buffer),
-            ] {
+            let cfg = super::super::GlmNextConfig::from_hf(&view.config()?)?;
+            mtp::check_mounted_input(&weights, &cfg)?;
+            let mut reference = HostArenaSink::new(plan.layout().clone());
+            let mut dense = stage(&plan, &mut reference)?;
+            let check = |name: &str, buf: cuteafd_ffi::CuteafdDeviceBuffer| -> Result<()> {
                 let mut got = vec![0; buf.bytes];
                 library.copy_d2h_quiescent(&mut got, buf)?;
-                assert_eq!(
-                    got,
-                    reference.view_bytes(&format!("{}.{leaf}", projection.stem))?
+                assert_eq!(got, reference.view_bytes(name)?);
+                Ok(())
+            };
+            let stem = "model.language_model.layers.2.eh_proj";
+            if code == "bf16" {
+                let name = format!("{stem}.weight");
+                assert_eq!(weights.layers[&2].len(), 7);
+                let buf = weights.exact[&name].buffer;
+                assert_eq!(buf.bytes, 256 * 512 * 2);
+                check(&name, buf)?;
+                let programs = library.programs()?;
+                // The memory fixture has no AOT projection. Reject the absent
+                // program at load time, before the first draft step.
+                let err = mtp::InputProjection::load(&weights, &cfg, &programs, 3)
+                    .err()
+                    .expect("missing BF16 program accepted");
+                assert!(
+                    matches!(
+                        err.downcast_ref::<cuteafd_ffi::draft_projection::ProjectionError>(),
+                        Some(cuteafd_ffi::draft_projection::ProjectionError::Shape {
+                            k: 512,
+                            n: 256,
+                            ..
+                        })
+                    ),
+                    "{err:#}"
                 );
+            } else {
+                assert_eq!(weights.layers[&2].len(), 8);
+                let eh = &weights.layers[&2]["eh_proj"];
+                assert_eq!(eh.shape, [256, 512]);
+                check(&format!("{stem}.trellis"), eh.payload.buffer)?;
+                check(&format!("{stem}.suh"), eh.suh.buffer)?;
+                check(&format!("{stem}.svh"), eh.svh.buffer)?;
             }
             assert!(
                 weights
@@ -591,7 +597,6 @@ mod tests {
             let bank_stats = stage_routed_layer(view.snapshot(), bank, &mut host)?;
             host.verify_complete()?;
             assert_eq!(bank_stats, routed.stats);
-            let mut dense = stage(&plan, &mut HostArenaSink::new(plan.layout().clone()))?;
             dense.peak_transient_bytes =
                 dense.peak_transient_bytes.max(plan.absorptions()[0].pinned);
             assert_ne!(dense.peak_transient_bytes, bank_stats.peak_transient_bytes);

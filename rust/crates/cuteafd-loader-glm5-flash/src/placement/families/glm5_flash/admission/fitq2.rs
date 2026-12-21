@@ -703,9 +703,16 @@ mod tests {
 
     #[test]
     fn glmf_fitq2_mtp_admission() -> Result<()> {
+        for code in ["fq6", "bf16"] {
+            check_mtp_admission(code)?;
+        }
+        Ok(())
+    }
+
+    fn check_mtp_admission(code: &str) -> Result<()> {
         use crate::plan::families::glm5_flash::fitq2::generate_fixture;
         let dir = tempfile::tempdir()?;
-        generate_fixture(dir.path(), 512, 256, 0, Some("fq6"))?;
+        generate_fixture(dir.path(), 512, 256, 0, Some(code))?;
         let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let view = source.checkpoint().view.as_ref().unwrap();
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;

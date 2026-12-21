@@ -8,6 +8,7 @@ use crate::shared::{
     prefix::view,
 };
 use anyhow::{Context, Result, ensure};
+use cuteafd_ffi::draft_projection::DraftProjections;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::TrellisDType, programs::Programs};
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
@@ -15,14 +16,22 @@ use cuteafd_loader_io::formats::{
 };
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 
+enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
+    Native(&'w Allocation<'a>, N),
+    Fq6(&'w CoreWeights<'a>, T),
+}
+
 struct InputWeights<'w, 'a> {
-    eh: &'w CoreWeights<'a>,
+    hidden: usize,
     norms: [&'w Allocation<'a>; 2],
     eps: f32,
 }
 
 impl<'w, 'a> InputWeights<'w, 'a> {
-    fn new(weights: &'w DenseWeights<'a>, cfg: &GlmNextConfig) -> Result<Self> {
+    fn new(
+        weights: &'w DenseWeights<'a>,
+        cfg: &GlmNextConfig,
+    ) -> Result<(Self, Eh<'w, 'a, (), ()>)> {
         let root = format!("model.language_model.layers.{}", cfg.layers);
         ensure!(
             weights
@@ -31,35 +40,57 @@ impl<'w, 'a> InputWeights<'w, 'a> {
                 .is_some_and(|r| r.layer_prefix == format!("{root}.mlp")),
             "expected GLM Flash FITQ draft weights"
         );
-        let eh = weights
+        let packed = weights
             .layers
             .get(&cfg.layers)
-            .and_then(|layer| layer.get("eh_proj"))
-            .context("missing GLM Flash MTP eh_proj")?;
-        let pitch = cfg.hidden.checked_mul(2).context("MTP row overflow")?;
-        ensure!(
-            eh.side == TrellisSide::Output
-                && eh.bits == FITQ_Q4K6
-                && eh.codebook == Exl3Codebook::FitqF32
-                && eh.shape == [cfg.hidden, pitch],
-            "expected whole fq6 GLM Flash eh_proj"
-        );
+            .and_then(|layer| layer.get("eh_proj"));
+        let native = weights.exact.get(&format!("{root}.eh_proj.weight"));
+        let inputs = cfg.hidden.checked_mul(2).context("MTP row overflow")?;
+        let row_bytes = cfg
+            .hidden
+            .checked_mul(size_of::<u16>())
+            .context("MTP row overflow")?;
+        let (eh, device) = match (native, packed) {
+            (Some(w), None) => {
+                ensure!(
+                    inputs.checked_mul(row_bytes) == Some(w.buffer.bytes),
+                    "invalid BF16 GLM Flash eh_proj"
+                );
+                (Eh::Native(w, ()), w.device)
+            }
+            (None, Some(w)) => {
+                ensure!(
+                    w.side == TrellisSide::Output
+                        && w.bits == FITQ_Q4K6
+                        && w.codebook == Exl3Codebook::FitqF32
+                        && w.shape == [cfg.hidden, inputs],
+                    "expected whole fq6 GLM Flash eh_proj"
+                );
+                (Eh::Fq6(w, ()), w.payload.device)
+            }
+            _ => anyhow::bail!("missing or ambiguous GLM Flash MTP eh_proj"),
+        };
         let norm = |name: &str| -> Result<_> {
             let weight = weights
                 .exact
                 .get(&format!("{root}.{name}.weight"))
                 .with_context(|| format!("missing MTP {name}"))?;
             ensure!(
-                weight.buffer.bytes == pitch && weight.device.id == eh.payload.device.id,
+                weight.buffer.bytes == row_bytes
+                    && weight.device.id == device.id
+                    && std::ptr::eq(weight.device.library, device.library),
                 "invalid MTP {name}"
             );
             Ok(weight)
         };
-        Ok(Self {
+        Ok((
+            Self {
+                hidden: cfg.hidden,
+                norms: [norm("enorm")?, norm("hnorm")?],
+                eps: cfg.rms_norm_eps as f32,
+            },
             eh,
-            norms: [norm("enorm")?, norm("hnorm")?],
-            eps: cfg.rms_norm_eps as f32,
-        })
+        ))
     }
 
     // The two BF16 destinations share a [rows, 2H] plane. The right half
@@ -72,15 +103,17 @@ impl<'w, 'a> InputWeights<'w, 'a> {
         joined: Buffer,
         residual: Buffer,
     ) -> Result<(usize, Buffer)> {
-        let pitch = self.eh.shape[0]
-            .checked_mul(2)
+        // Each residual row holds H BF16 values, i.e. 2H bytes.
+        let pitch = self
+            .hidden
+            .checked_mul(size_of::<u16>())
             .context("MTP row overflow")?;
         let bytes = rows.checked_mul(pitch).context("MTP input size overflow")?;
         ensure!(
             rows > 0
                 && [embedding, target, residual, joined]
                     .iter()
-                    .all(|b| b.device_id == self.eh.payload.device.id
+                    .all(|b| b.device_id == self.norms[0].device.id
                         && b.bytes >= bytes
                         && !b.ptr.is_null())
                 && joined.bytes / 2 >= bytes,
@@ -94,8 +127,8 @@ impl<'w, 'a> InputWeights<'w, 'a> {
 /// The caller owns the draft arena independently of the target.
 pub struct InputProjection<'w, 'a> {
     weights: InputWeights<'w, 'a>,
-    projection: Projection<'a>,
-    layout: ProjectionLayout,
+    rows: usize,
+    eh: Eh<'w, 'a, (Projection<'a>, ProjectionLayout)>,
 }
 
 impl<'w, 'a> InputProjection<'w, 'a> {
@@ -105,57 +138,76 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         programs: &'a Programs<'a>,
         rows: usize,
     ) -> Result<Self> {
-        let weights = InputWeights::new(weights, cfg)?;
-        let eh = weights.eh;
-        let device = eh.payload.device;
+        let (weights, eh) = InputWeights::new(weights, cfg)?;
+        let device = weights.norms[0].device;
+        ensure!(rows > 0, "empty MTP projection capacity");
         ensure!(
             std::ptr::eq(device.library, programs.library()),
             "MTP program library mismatch"
         );
-        let projection = device.run(|| {
-            Projection::load_geometry_bits_base_only(
-                programs,
-                eh.shape[1],
-                eh.shape[0],
-                1,
-                eh.width(),
-                codebook(eh),
-                rows,
-                TrellisDType::Bf16,
-            )
-        })?;
-        let layout = ProjectionLayout::new(&projection.program, rows)?;
-        Ok(Self {
-            weights,
-            projection,
-            layout,
-        })
+        let eh = match eh {
+            Eh::Native(w, ()) => {
+                // The shared GLM Flash export uses ordered K16 accumulation and
+                // no workspace. Require its full row capacity before binding.
+                let shape = (2 * weights.hidden, weights.hidden);
+                let projection = device
+                    .run(|| Ok(DraftProjections::load_base_only(programs, &[shape], rows)?))?;
+                Eh::Native(w, projection)
+            }
+            Eh::Fq6(w, ()) => {
+                let projection = device.run(|| {
+                    Projection::load_geometry_bits_base_only(
+                        programs,
+                        w.shape[1],
+                        w.shape[0],
+                        1,
+                        w.width(),
+                        codebook(w),
+                        rows,
+                        TrellisDType::Bf16,
+                    )
+                })?;
+                let layout = ProjectionLayout::new(&projection.program, rows)?;
+                Eh::Fq6(w, (projection, layout))
+            }
+        };
+        Ok(Self { weights, rows, eh })
     }
 
-    /// Packed trellis scratch only. The caller separately supplies a BF16
-    /// [rows, 2H] join plane and [rows, H] residual (also used for norms).
+    /// Native BF16 uses no trellis scratch. The caller separately supplies
+    /// a BF16 [rows, 2H] join plane and [rows, H] residual (also used for norms).
     pub fn scratch_bytes(&self) -> Result<usize> {
-        ProjectionScratchLayout {
-            rows: self.layout.rows,
-            extents: self.layout.extents.clone(),
+        match &self.eh {
+            Eh::Native(..) => Ok(0),
+            Eh::Fq6(_, (_, layout)) => ProjectionScratchLayout {
+                rows: layout.rows,
+                extents: layout.extents.clone(),
+            }
+            .packed_bytes(),
         }
-        .packed_bytes()
     }
 
-    pub fn bind(self, backing: Allocation<'a>) -> Result<InputLane<'w, 'a>> {
-        let scratch = self
-            .layout
-            .bind_packed(self.weights.eh.payload.device, backing)?;
+    pub fn bind(self, backing: Option<Allocation<'a>>) -> Result<InputLane<'w, 'a>> {
+        let eh = match (self.eh, backing) {
+            (Eh::Native(w, projection), None) => Eh::Native(w, projection),
+            (Eh::Fq6(w, (projection, layout)), Some(backing)) => {
+                let scratch = layout.bind_packed(w.payload.device, backing)?;
+                Eh::Fq6(w, (projection, scratch))
+            }
+            _ => anyhow::bail!("MTP scratch backing differs from eh_proj format"),
+        };
         Ok(InputLane {
-            input: self,
-            scratch,
+            weights: self.weights,
+            rows: self.rows,
+            eh,
         })
     }
 }
 
 pub struct InputLane<'w, 'a> {
-    input: InputProjection<'w, 'a>,
-    scratch: ProjectionScratch<'a>,
+    weights: InputWeights<'w, 'a>,
+    rows: usize,
+    eh: Eh<'w, 'a, (Projection<'a>, ProjectionScratch<'a>)>,
 }
 
 impl InputLane<'_, '_> {
@@ -174,17 +226,17 @@ impl InputLane<'_, '_> {
         joined: Buffer,
         residual: Buffer,
     ) -> Result<()> {
-        let w = &self.input.weights;
-        let device = w.eh.payload.device;
+        let w = &self.weights;
+        let device = w.norms[0].device;
         ensure!(
             stream.device.id == device.id && std::ptr::eq(stream.device.library, device.library),
             "GLM Flash MTP stream device mismatch"
         );
         ensure!(
-            (1..=self.input.layout.rows).contains(&rows),
+            (1..=self.rows).contains(&rows),
             "MTP rows exceed projection capacity"
         );
-        let hidden = w.eh.shape[0];
+        let hidden = w.hidden;
         let (pitch, right) = w.check_planes(rows, embedding, target, joined, residual)?;
         device.run(|| {
             // MCQ _mtp_envelope order. Reuse the residual after each pitched
@@ -216,20 +268,48 @@ impl InputLane<'_, '_> {
                     )?;
                 }
             }
-            self.input
-                .projection
-                .local(rows, joined, w.eh, &self.scratch, residual, stream.raw)
+            match &self.eh {
+                Eh::Native(weight, projection) => {
+                    // SAFETY: the checked join and residual are disjoint, live
+                    // BF16 planes. Admission verified [H, 2H] row-major weights.
+                    unsafe {
+                        projection.launch_checked(
+                            joined.ptr,
+                            weight.buffer.ptr,
+                            residual,
+                            rows,
+                            2 * hidden,
+                            hidden,
+                            stream.raw,
+                        )?;
+                    }
+                    Ok(())
+                }
+                Eh::Fq6(eh, (projection, scratch)) => {
+                    projection.local(rows, joined, eh, scratch, residual, stream.raw)
+                }
+            }
         })
     }
 }
 
 #[cfg(test)]
 pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfig) -> Result<()> {
-    let input = InputWeights::new(weights, cfg)?;
-    assert!(std::ptr::eq(
-        input.eh,
-        &weights.layers[&cfg.layers]["eh_proj"]
-    ));
+    let (input, eh) = InputWeights::new(weights, cfg)?;
+    let payload = match eh {
+        Eh::Native(w, ()) => {
+            assert!(std::ptr::eq(
+                w,
+                &weights.exact
+                    [&format!("model.language_model.layers.{}.eh_proj.weight", cfg.layers)]
+            ));
+            w.buffer
+        }
+        Eh::Fq6(w, ()) => {
+            assert!(std::ptr::eq(w, &weights.layers[&cfg.layers]["eh_proj"]));
+            w.payload.buffer
+        }
+    };
     for (norm, name) in input.norms.into_iter().zip(["enorm", "hnorm"]) {
         assert!(std::ptr::eq(
             norm,
@@ -239,8 +319,7 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     // Carve three rows from the fixture device arena to check bounds only.
     // No data in the mounted projection is read or modified here.
     let row = cfg.hidden * 2;
-    let plane =
-        |first: usize, count: usize| view(input.eh.payload.buffer, first * row, count * row);
+    let plane = |first: usize, count: usize| view(payload, first * row, count * row);
     let (embedding, target, residual) = (plane(0, 3)?, plane(3, 3)?, plane(6, 3)?);
     let joined = plane(9, 6)?;
     let (pitch, right) = input.check_planes(3, embedding, target, joined, residual)?;
@@ -254,7 +333,13 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     );
     assert!(
         input
-            .check_planes(3, embedding, target, joined, plane(6, 2)?)
+            .check_planes(
+                3,
+                embedding,
+                target,
+                joined,
+                view(residual, 0, 3 * row - 1)?
+            )
             .is_err()
     );
     let mut wrong = cfg.clone();
