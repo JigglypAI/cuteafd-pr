@@ -112,6 +112,18 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     view: &CheckpointView,
     mount_mode: MountMode,
 ) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
+    validate_execution(args, cfg, view, mount_mode, None)
+}
+
+// Only the private device qualification caller supplies a draft. Resolve the
+// live row capacity and attention plan with its actual depth.
+pub(super) fn validate_execution(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    view: &CheckpointView,
+    mount_mode: MountMode,
+    draft: Option<&DraftExecution<'_>>,
+) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
         "expected Qwen4Architecture::Moe for native FITQ 2.0"
@@ -121,10 +133,15 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
         "Qwen4 MoE FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted (no MC views)",
         args.core_view.name()
     );
-    ensure!(
-        args.mtp == 0,
-        "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive; set SPECULATOR=dflash2 or off"
-    );
+    if draft.is_some() {
+        ensure!((1..engine::DECODE_ROWS).contains(&args.mtp) && args.kv_format.bms_layout().is_none(),
+            "Qwen4 FITQ MTP requires a positive draft depth below decode capacity and non-BMS KV");
+    } else {
+        ensure!(
+            args.mtp == 0,
+            "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive; set SPECULATOR=dflash2 or off"
+        );
+    }
     ensure!(
         !args.shared_only && args.expert_window.is_none(),
         "Qwen4 MoE FITQ 2.0 requires admitted resident/Spark routed experts; --shared-only and --expert-window are unsupported"
@@ -1040,8 +1057,8 @@ pub fn admit_fitq2_host_memory_with_sample(
         "admit_fitq2_host_memory requires Qwen4Architecture::Moe"
     );
     ensure!(
-        args.mtp == 0,
-        "Qwen4 MoE native FITQ 2.0 leaves stored MTP weights inactive"
+        (args.mtp > 0) == draft.is_some(),
+        "Qwen4 MoE native FITQ 2.0 requires a draft for MTP host admission"
     );
     ensure!(
         args.draft.is_none(),
@@ -1439,6 +1456,7 @@ pub(super) mod tests {
         assert!(solve(required - 1, Some(memory)).is_err());
         let mut checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
         attach_ple_shards(&mut checkpoint, cfg.ple_layers[0], DType::F8E4M3, &[1024], 128);
+        args.mtp = 3;
         let host = admit_fitq2_host_memory_with_sample(
             &args, cfg, &checkpoint, &live, args.pool_tokens, args.max_context,
             HostMemory { total: 256 << 30, available: 200 << 30 }, Some(&draft),

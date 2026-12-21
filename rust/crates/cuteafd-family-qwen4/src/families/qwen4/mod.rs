@@ -8,6 +8,8 @@ mod graph_census;
 mod head_split_pair_tests;
 #[cfg(test)]
 mod host_embedding_qualification;
+#[cfg(test)]
+mod fitq2_mtp_qualification;
 mod graph_spanning;
 pub mod engine;
 mod admission;
@@ -2935,10 +2937,6 @@ impl Opened {
             "Qwen4 MoE native FITQ 2.0 does not support --graph-census-trial-cap"
         );
         ensure!(
-            args.mtp == 0,
-            "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive"
-        );
-        ensure!(
             args.draft.is_none(),
             "Qwen4 MoE native FITQ 2.0 does not enable external DFlash2 drafting"
         );
@@ -2966,11 +2964,8 @@ impl Opened {
             PushPolicy::Required => MountMode::PushGroup,
             PushPolicy::Mount => MountMode::DirectMount,
         };
-        let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
-            args,
-            &self.cfg,
-            &fitq2.view,
-            mount_mode,
+        let (catalog, topology) = fitq2_startup::validate_execution(
+            args, &self.cfg, &fitq2.view, mount_mode, draft,
         )?;
         let mut device_ids = vec![args.device];
         if let Some(peer) = args.split_device {
@@ -3081,7 +3076,7 @@ impl Opened {
             "decode-rows",
             &live_fitq2.topology.decode_rows.to_string(),
         );
-        cuteafd_bench::context::set_resolved("mtp", "0");
+        cuteafd_bench::context::set_resolved("mtp", &args.mtp.to_string());
 
         let attn_plan = attention_plan(args, draft.is_some())?;
         let selected = |rank: usize, name: &str| {
