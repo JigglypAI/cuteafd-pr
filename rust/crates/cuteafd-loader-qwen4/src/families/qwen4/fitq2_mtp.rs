@@ -47,6 +47,10 @@ impl MtpQuantized {
                 .with_context(|| format!("{name}: unexpected or duplicate MTP projection"))?;
             let plan = plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
             ensure!(
+                plan.marker != 8,
+                "{name}: core_code=plain8 is unsupported for native Qwen4 FITQ MTP, which requires fq6"
+            );
+            ensure!(
                 plan.marker as usize == FITQ_Q4K6 && plan.global_shape == shape.as_slice(),
                 "{name}: Qwen4 FITQ MTP requires fq6 {shape:?}"
             );
@@ -136,10 +140,16 @@ mod tests {
         ];
         let dir = tempfile::tempdir()?;
         let order = ExpertTileOrder::InputMajor;
-        for legacy in [false, true] {
+        for code in ["fq6", "plain8", "BF16"] {
             let fc = "mtp.fc_hidden.weight";
             let mut exact = Vec::new();
-            if legacy {
+            if code == "plain8" {
+                linears
+                    .iter_mut()
+                    .find(|p| p.record_name == fc)
+                    .unwrap()
+                    .code = code.into();
+            } else if code == "BF16" {
                 linears.retain(|p| p.record_name != fc);
                 exact.push((
                     fc,
@@ -155,8 +165,9 @@ mod tests {
             assert!(plan_dense_staging(&view, &Default::default(), 0, 1, |_| None)?.is_empty());
             assert!(plan_routed_staging(&view, 1, 0, false, false, order)?.is_empty());
             let plan = MtpQuantized::plan(&view, &cfg, order);
-            if legacy {
-                assert!(plan.unwrap_err().to_string().contains(fc));
+            if code != "fq6" {
+                let message = plan.unwrap_err().to_string();
+                assert!(message.contains(fc) && message.contains(code), "{message}");
             } else {
                 let plan = plan?;
                 assert_eq!(plan.dense.len(), 10);
