@@ -1,7 +1,9 @@
 //! Single-rank NoPE draft records. The target's slot and record arenas are never borrowed.
+use super::super::super::engine::{DECODE_ROWS, SPARSE_TOPK};
 use super::*;
 use crate::shared::memory::weight_arena::DeviceArena;
 use cuteafd_core::PhysicalKvLayout;
+use cuteafd_core::coordinator_programs::{AttentionReductionPlan, attention_plan_scratch};
 use cuteafd_ffi::programs::{Program, Scalar};
 
 const KV: &str = "glmf/draft/mtp/records";
@@ -13,6 +15,9 @@ struct Storage {
     capacity: usize,
     records: usize,
     slots: usize,
+    indices: usize,
+    lengths: usize,
+    dense_limit: usize,
     q: usize,
     scratch: usize,
     query: usize,
@@ -20,7 +25,13 @@ struct Storage {
 }
 
 impl Storage {
-    fn plan(cfg: &GlmNextConfig, capacity: usize, rows: usize, scratch: usize) -> Result<Self> {
+    fn plan(
+        cfg: &GlmNextConfig,
+        capacity: usize,
+        rows: usize,
+        scratch: usize,
+        reduction: usize,
+    ) -> Result<Self> {
         cfg.kv_cache.format().nope()?;
         ensure!(
             !cfg.kv_cache.is_bms(),
@@ -35,9 +46,21 @@ impl Storage {
             rows > 0
                 && capacity >= rows
                 && capacity.is_multiple_of(page)
-                && i64::try_from(capacity).is_ok(),
+                && i32::try_from(capacity - 1).is_ok(),
             "invalid MTP record capacity"
         );
+        let dense_limit = cfg
+            .index_kpool
+            .checked_sub(1)
+            .and_then(|tail| cfg.index_topk.checked_add(tail))
+            .filter(|&n| cfg.index_topk > 0 && n <= SPARSE_TOPK)
+            .context("invalid MTP dense selection limit")?;
+        let lengths = rows
+            .checked_mul(size_of::<i32>())
+            .context("MTP lengths overflow")?;
+        let indices = lengths
+            .checked_mul(SPARSE_TOPK)
+            .context("MTP indices overflow")?;
         let records = (capacity / page)
             .checked_mul(cfg.records_bytes(page))
             .context("MTP KV overflow")?;
@@ -65,7 +88,9 @@ impl Storage {
         };
         let pitches = [pitch(cfg.qk_nope_dim)?, pitch(cfg.kv_lora_rank)?];
         // Rank normalization retires its scratch before Q-B writes on this stream.
-        let scratch = scratch.max(rows.checked_mul(pitches[0]).context("MTP Q-B overflow")?);
+        let scratch = scratch
+            .max(reduction)
+            .max(rows.checked_mul(pitches[0]).context("MTP Q-B overflow")?);
         let query = rows
             .checked_mul(pitches[1])
             .context("MTP absorbed query overflow")?;
@@ -80,10 +105,16 @@ impl Storage {
                     ("q_resid".into(), q),
                     ("scratch".into(), scratch),
                     ("query".into(), query),
+                    ("latent".into(), query),
+                    ("indices".into(), indices),
+                    ("lengths".into(), lengths),
                 ],
             )?,
             capacity,
             records,
+            dense_limit,
+            indices,
+            lengths,
             slots,
             q,
             scratch,
@@ -102,6 +133,10 @@ impl Storage {
             Ok(Buffers {
                 capacity: self.capacity,
                 pitches: self.pitches,
+                history: History::new(self.dense_limit, self.lengths / 4),
+                latent: arena.view("latent", self.query)?,
+                indices: arena.view("indices", self.indices)?,
+                lengths: arena.view("lengths", self.lengths)?,
                 query: arena.view("query", self.query)?,
                 records: records.view("records", self.records)?,
                 slots: arena.view("slots", self.slots)?,
@@ -118,8 +153,61 @@ struct Buffers<'a> {
     slots: Allocation<'a>,
     q: Allocation<'a>,
     scratch: Allocation<'a>,
+    history: History,
+    indices: Allocation<'a>,
+    lengths: Allocation<'a>,
+    latent: Allocation<'a>,
     query: Allocation<'a>,
     pitches: [usize; 2],
+}
+
+/// One causal sequence. Only a successfully queued launch extends the
+/// initialized prefix. Rejected suffixes can be overwritten on the same stream.
+struct History {
+    slots: Vec<i32>,
+    limit: usize,
+    indices: Vec<i32>,
+    lengths: Vec<i32>,
+}
+
+impl History {
+    fn new(limit: usize, rows: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(limit),
+            limit,
+            indices: vec![-1; rows * SPARSE_TOPK],
+            lengths: vec![0; rows],
+        }
+    }
+
+    // Mirror GlmfIndexExpand's dense branch, including the open pool and -1 padding.
+    fn prepare(&mut self, keep: usize, writes: &[i64]) -> Result<()> {
+        ensure!(
+            !writes.is_empty() && writes.len() <= self.lengths.len(),
+            "invalid MTP history row count"
+        );
+        ensure!(keep <= self.slots.len(), "uninitialized MTP prefix");
+        ensure!(
+            writes.len() <= self.limit - keep,
+            "MTP history needs DSA pool selection"
+        );
+        for (row, &slot) in writes.iter().enumerate() {
+            let slot = i32::try_from(slot)?;
+            ensure!(
+                !self.slots[..keep].contains(&slot),
+                "MTP write aliases retained prefix"
+            );
+            let indices = &mut self.indices[row * SPARSE_TOPK..][..SPARSE_TOPK];
+            indices[..keep].copy_from_slice(&self.slots[..keep]);
+            for (dst, &src) in indices[keep..].iter_mut().zip(&writes[..=row]) {
+                *dst = src as i32;
+            }
+            let count = keep + row + 1;
+            indices[count..].fill(-1);
+            self.lengths[row] = count as i32;
+        }
+        Ok(())
+    }
 }
 
 impl Buffers<'_> {
@@ -164,11 +252,13 @@ pub struct MlaProjection<'w, 'a> {
     input: InputProjection<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
+    reader: Program<'a>,
+    plan: AttentionReductionPlan,
     storage: Storage,
 }
 
 impl<'w, 'a> MlaProjection<'w, 'a> {
-    /// Bind the same fused rank norms and latent writer as core_mla_producer.
+    /// Bind the family rank norms, private record writer, absorption and decode reader.
     pub fn load(
         weights: &'w DenseWeights<'a>,
         cfg: &GlmNextConfig,
@@ -205,6 +295,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             spec.capacity_rows as usize >= rows
                 && g["max_rows"] == spec.capacity_rows
                 && spec.scalar_kinds == [b'i']
+                && g["stage"] == "rank_norm"
+                && g["index_topk"] == cfg.index_topk
+                && g["index_kpool"] == cfg.index_kpool
                 && g["q_lora_rank"] == cfg.q_lora_rank
                 && g["kv_lora_rank"] == cfg.kv_lora_rank
                 && g["norm_eps"].as_f64() == Some(cfg.rms_norm_eps)
@@ -217,7 +310,43 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
                 .get("scratch")
                 .context("missing MTP rank scratch")?,
         )?;
-        let storage = Storage::plan(cfg, capacity, rows, scratch)?;
+        let name = format!("glmf_sparse_mla_decode_{cap}");
+        let reader = device.run(|| {
+            programs.program(
+                &name,
+                &["q", "kv_cache", "indices", "lengths", "out", "scratch"],
+            )
+        })?;
+        let spec = reader.spec();
+        let g = &spec.geometry;
+        ensure!(
+            spec.capacity_rows as usize >= rows
+                && spec.scalar_kinds == [b'i', b'i']
+                && g["route"] == "decode"
+                && g["max_rows"] == spec.capacity_rows
+                && g["heads"] == cfg.heads
+                && g["topk"] == SPARSE_TOPK
+                && g["softmax_scale"].as_f64() == Some((cfg.qk_nope_dim as f64).powf(-0.5)),
+            "incompatible MTP {name} geometry"
+        );
+        // FP8 is the default export and omits the record metadata.
+        for export in [writer.spec(), reader.spec()] {
+            let geometry = &export.geometry;
+            if cfg.kv_cache != cuteafd_core::MlaKvLayout::Fp8
+                || geometry.get("kv_cache").is_some()
+                || geometry.get("record_bytes").is_some()
+            {
+                cuteafd_core::coordinator_programs::mla_record::check_mla_record_geometry(
+                    &export.name,
+                    cfg.kv_cache,
+                    geometry,
+                )?;
+            }
+        }
+        let plan = AttentionReductionPlan::new(DECODE_ROWS, None, None)?;
+        let reduction = attention_plan_scratch(g, plan)?.context("missing MTP reader recipe")?;
+        ensure!(reduction > 0, "empty MTP reader scratch");
+        let storage = Storage::plan(cfg, capacity, rows, scratch, usize::try_from(reduction)?)?;
         let name = format!("glmf_stage_absorb_{cap}");
         let absorb = device.run(|| programs.program(&name, &["a", "w", "out"]))?;
         let spec = absorb.spec();
@@ -233,6 +362,8 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             "incompatible MTP {name} geometry"
         );
         Ok(Self {
+            reader,
+            plan,
             absorb,
             input,
             writer,
@@ -248,7 +379,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         }
     }
 
-    /// Reserve the slot uploader outside capture, before any queued lane work.
+    /// Reserve the slot and history uploaders outside capture, before any queued lane work.
     pub fn bind<'s>(
         self,
         admitted: MlaBytes,
@@ -267,12 +398,15 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         // SAFETY: fresh destination on this device, no queued users. The lane
         // borrows this stream for every upload and writer launch.
         device.run(|| unsafe {
-            device
-                .library
-                .reserve_h2d_ordered(buffers.slots.buffer, stream.raw)
+            for dst in [&buffers.slots, &buffers.indices, &buffers.lengths] {
+                device.library.reserve_h2d_ordered(dst.buffer, stream.raw)?;
+            }
+            Ok(())
         })?;
         Ok(MlaLane {
             stream,
+            reader: self.reader,
+            plan: self.plan,
             absorb: self.absorb,
             input,
             writer: self.writer,
@@ -286,6 +420,8 @@ pub struct MlaLane<'s, 'w, 'a> {
     input: InputLane<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
+    reader: Program<'a>,
+    plan: AttentionReductionPlan,
     buffers: Buffers<'a>,
 }
 
@@ -296,6 +432,8 @@ pub struct WrittenRows {
     pub q_resid: Buffer,
     /// BF16 [rows, heads, kv_lora_rank] for the NoPE attention reader.
     pub query: Buffer,
+    /// BF16 [rows, heads, kv_lora_rank] attention result before UV.
+    pub latent: Buffer,
 }
 
 impl MlaLane<'_, '_, '_> {
@@ -304,7 +442,9 @@ impl MlaLane<'_, '_, '_> {
         self.buffers.records.buffer
     }
 
-    /// Write one private physical record per row. Consume the returned views before reuse.
+    /// Retain the first `keep` records from the previous step, then append
+    /// consecutive rows in logical order. Consume returned views before reuse.
+    /// A partial launch error retires the suffix, preserving only the prefix.
     ///
     /// # Safety
     /// As for [InputLane::launch]. Use one serialized stream outside capture. Keep
@@ -312,15 +452,19 @@ impl MlaLane<'_, '_, '_> {
     /// The caller owns slot retirement and must order all readers before overwrite.
     pub unsafe fn launch(
         &mut self,
+        keep: usize,
         slots: &[i64],
         embedding: Buffer,
         target: Buffer,
     ) -> Result<WrittenRows> {
         let stream = self.stream;
-        let b = &self.buffers;
+        let b = &mut self.buffers;
         b.check_slots(slots)?;
         let rows = slots.len();
         let [q_b, query] = b.query_views(rows)?;
+        let latent = view(b.latent.buffer, 0, query.bytes)?;
+        b.history.prepare(keep, slots)?;
+        b.history.slots.truncate(keep);
         let count = Scalar::I32(i32::try_from(rows)?);
         // SAFETY: same inputs and stream, with lifetime guaranteed by caller.
         let inputs = unsafe {
@@ -364,7 +508,33 @@ impl MlaLane<'_, '_, '_> {
                 self.absorb
                     .launch(&[q_b.ptr, w.uk.buffer.ptr, query.ptr], &[count], stream.raw)?;
             }
+            // SAFETY: both slices contain initialized i32s. The reserved uploads
+            // and reader follow the writer on the bound stream. The scratch
+            // plane is free after absorption and sized for this fixed recipe.
+            unsafe {
+                for (dst, src) in [
+                    (b.indices.buffer, &b.history.indices[..rows * SPARSE_TOPK]),
+                    (b.lengths.buffer, &b.history.lengths[..rows]),
+                ] {
+                    let bytes = std::slice::from_raw_parts(src.as_ptr().cast(), size_of_val(src));
+                    device.library.copy_h2d_reserved(dst, bytes, stream.raw)?;
+                }
+                self.reader.launch(
+                    &[
+                        query.ptr,
+                        b.records.buffer.ptr,
+                        b.indices.buffer.ptr,
+                        b.lengths.buffer.ptr,
+                        latent.ptr,
+                        b.scratch.buffer.ptr,
+                    ],
+                    &[count, Scalar::I32(self.plan.rows() as i32)],
+                    stream.raw,
+                )?;
+            }
+            b.history.slots.extend(slots.iter().map(|&s| s as i32));
             Ok(WrittenRows {
+                latent,
                 query,
                 residual: inputs.residual,
                 normalized,
@@ -378,24 +548,30 @@ impl MlaLane<'_, '_, '_> {
 pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<()> {
     // The reduced-width checkpoint exercises weight mounting. The family
     // writer requires the native 512-channel NoPE record.
-    assert!(Storage::plan(cfg, 128, 3, 8192).is_err());
+    assert!(Storage::plan(cfg, 128, 3, 8192, 0).is_err());
     let mut cfg = cfg.clone();
     cfg.kv_lora_rank = cuteafd_core::MLA_LATENT_DIMS;
     let page = cuteafd_core::KV_BMS_SEAL_ROWS;
     let scratch = 3 * (cfg.q_lora_rank + cfg.kv_lora_rank) * 2;
     let mut bms = cfg.clone();
     bms.kv_cache = cuteafd_core::MlaKvLayout::I4m;
-    assert!(Storage::plan(&bms, page, 3, scratch).is_err());
-    let plan = || Storage::plan(&cfg, 2 * page, 3, scratch);
-    assert!(Storage::plan(&cfg, page - 1, 3, scratch).is_err());
-    assert!(Storage::plan(&cfg, 2 * page, 3, scratch - 1).is_err());
-    assert!(Storage::plan(&cfg, (usize::MAX / 2 / page) * page, 3, scratch).is_err());
+    assert!(Storage::plan(&bms, page, 3, scratch, 0).is_err());
+    let plan = || Storage::plan(&cfg, 2 * page, 3, scratch, 0);
+    assert!(Storage::plan(&cfg, page - 1, 3, scratch, 0).is_err());
+    assert!(Storage::plan(&cfg, 2 * page, 3, scratch - 1, 0).is_err());
+    assert!(Storage::plan(&cfg, (usize::MAX / 2 / page) * page, 3, scratch, 0).is_err());
+    let reduction = 1 << 22;
+    let reader = Storage::plan(&cfg, 2 * page, 3, scratch, reduction)?;
+    assert_eq!(reader.scratch, reduction);
     let storage = plan()?;
     let (kv, work) = (storage.kv.bytes(), storage.work.bytes());
     assert!(plan()?.bind(device, kv - 1, work).is_err());
     assert!(plan()?.bind(device, kv, work - 1).is_err());
     let b = storage.bind(device, kv, work)?;
     assert_eq!(b.records.buffer.bytes, cfg.records_bytes(2 * page));
+    assert_eq!(b.indices.buffer.bytes, 3 * SPARSE_TOPK * 4);
+    assert_eq!(b.lengths.buffer.bytes, 3 * 4);
+    assert_eq!(b.latent.buffer.bytes, b.query.buffer.bytes);
     assert_eq!(b.q.buffer.bytes, 3 * cfg.q_lora_rank * 2);
     assert_eq!(
         b.scratch.buffer.bytes,
@@ -417,5 +593,30 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     for slots in [&[][..], &[-1], &[end], &[0, 1, 0], &[0, 1, 2, 3]] {
         assert!(b.check_slots(slots).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn glmf_fitq2_mtp_causal_history() -> Result<()> {
+    let mut h = History::new(2051, 3);
+    assert!(h.prepare(0, &[]).is_err());
+    assert!(h.prepare(0, &[1, 2, 3, 4]).is_err());
+    assert!(h.prepare(1, &[4]).is_err());
+    h.prepare(0, &[64, 3, 256])?;
+    assert_eq!(h.lengths, [1, 2, 3]);
+    for (row, slots) in h.indices.chunks_exact(SPARSE_TOPK).enumerate() {
+        assert_eq!(&slots[..=row], &[64, 3, 256][..=row]);
+        assert!(slots[row + 1..].iter().all(|&s| s == -1));
+    }
+    h.slots.extend([64, 3, 256]);
+    assert!(h.prepare(2, &[3]).is_err());
+    h.prepare(1, &[256])?;
+    assert_eq!(&h.indices[..3], &[64, 256, -1]);
+    h.slots.clear();
+    h.slots.extend(0..2048);
+    h.prepare(2048, &[2048, 2049, 2050])?;
+    assert_eq!(h.lengths, [2049, 2050, 2051]);
+    h.slots.push(2048);
+    assert!(h.prepare(2049, &[2049, 2050, 2051]).is_err());
     Ok(())
 }
