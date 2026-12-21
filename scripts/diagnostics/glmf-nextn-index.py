@@ -10,7 +10,39 @@ import json
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
+
+
+def producer_reference(out, x, q, iq, wk, weights, gate, norm, bias, ape):
+    # Glm5NextTextIndexer.forward/get_pooled_states, without the native packed
+    # projection. Accumulate in FP32 and round at the model's BF16 boundaries.
+    def project(rows, matrix):
+        return F.linear(rows.float(), matrix.float()).bfloat16()
+
+    def encode(rows):
+        rows = rows.float()
+        scale = rows.abs().amax(-1) / 448
+        if not (torch.isfinite(scale) & (scale > 0)).all():
+            raise ValueError("degenerate index vector")
+        return (rows / scale.unsqueeze(-1)).to(torch.float8_e4m3fn), scale
+
+    # The native ABI folds both score factors and the FP8 query scale into
+    # weights. Cover every query used by the initial and replacement batches.
+    query, qscale = encode(project(q[2048:], iq).reshape(-1, 32, 128))
+    heads = project(x[2048:], weights).float() * (32 * 128)**-0.5 * qscale
+
+    # Page 7, pools 512 and 513, then pool 513 after replacing two rows.
+    rows = torch.cat([x[1792:2056], x[2052:2054], x[2056:2058]])
+    keys = F.layer_norm(project(rows, wk).float(), (128,), norm.float(), bias.float(),
+                        eps=1e-6).bfloat16()
+    logits = project(rows, gate).reshape(-1, 4, 128).float() + ape.float()
+    probs = logits.softmax(dim=1).bfloat16()
+    pools, scales = encode((probs * keys.reshape(-1, 4, 128)).sum(dim=1))
+    for name, tensor in {"query": query, "heads": heads, "pools": pools, "scales": scales}.items():
+        if not torch.isfinite(tensor.float()).all():
+            raise ValueError(f"nonfinite reference {name}")
+        tensor.contiguous().view(torch.uint8).numpy().tofile(out / f"ref-{name}")
 
 
 def main():
@@ -50,18 +82,25 @@ def main():
     if len(ids) != 2059 or ids[2054:2056] == ids[2056:2058]:
         raise ValueError("expected distinct rollback tokens")
     x = norm(read("embed_tokens.weight")[ids], "input_layernorm.weight")
-    q = norm(torch.nn.functional.linear(x, read("layers.45.self_attn.q_a_proj.weight")),
+    q = norm(F.linear(x, read("layers.45.self_attn.q_a_proj.weight")),
              "self_attn.q_a_layernorm.weight")
     args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    iq = index("wq_b.weight")
+    wk = index("wk.weight")
+    weights = index("weights_proj.weight")
+    gate = index("index_kpool_compress_gate")
+    norm_w = index("k_norm.weight")
+    bias = index("k_norm.bias")
+    ape = index("index_kpool_compress_ape")
+    producer_reference(args.out, x, q, iq, wk, weights, gate, norm_w, bias, ape)
     for name, tensor in {
         "x": x,
         "q": q,
-        "iq": index("wq_b.weight"),
-        "ik": torch.cat([index("wk.weight"), index("weights_proj.weight"),
-                         index("index_kpool_compress_gate")]),
-        "norm": index("k_norm.weight"),
-        "bias": index("k_norm.bias"),
-        "ape": index("index_kpool_compress_ape"),
+        "iq": iq,
+        "ik": torch.cat([wk, weights, gate]),
+        "norm": norm_w,
+        "bias": bias,
+        "ape": ape,
     }.items():
         if not torch.isfinite(tensor).all():
             raise ValueError(f"nonfinite {name}")

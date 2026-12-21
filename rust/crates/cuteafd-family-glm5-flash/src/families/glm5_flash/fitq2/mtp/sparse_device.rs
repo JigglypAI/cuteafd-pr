@@ -26,6 +26,30 @@ fn scalar(bytes: &[u8], i: usize) -> f64 {
     f32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap()).into()
 }
 
+// GEMM reduction order can move BF16 values across an E4M3 midpoint.
+// Permit one adjacent code, with at least 99% exact per row or pool.
+// Order sign-magnitude codes numerically, treating both zeros alike.
+fn check_fp8(label: &str, row: usize, actual: &[u8], expected: &[u8]) -> Result<()> {
+    let ordinal = |x: u8| {
+        let magnitude = i16::from(x & 127);
+        if x >= 128 { -magnitude } else { magnitude }
+    };
+    ensure!(actual.len() == expected.len());
+    let mut changed = 0;
+    for (col, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        ensure!(
+            a & 127 != 127 && b & 127 != 127 && ordinal(a).abs_diff(ordinal(b)) <= 1,
+            "{label} {row} column {col}: E4M3 {a:#04x}, expected {b:#04x}"
+        );
+        changed += usize::from(ordinal(a) != ordinal(b));
+    }
+    ensure!(
+        changed * 100 <= actual.len(),
+        "{label} {row}: {changed} E4M3 differences"
+    );
+    Ok(())
+}
+
 // Rank complete pools independently of both the launch tables and the
 // device's chosen IDs. Equal scores prefer the earlier logical pool.
 fn oracle(count: usize, q: &[u8], weights: &[u8], cache: &[u8], slots: &[i32]) -> Vec<i32> {
@@ -76,6 +100,15 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
         root.join("config.json"),
     )?)?)?;
     ensure!(cfg.hidden == 4096 && cfg.index_topk == 2048 && cfg.index_kpool == 4);
+    let reference = |name: &str, bytes: usize| -> Result<Vec<u8>> {
+        let data = fs::read(root.join(format!("ref-{name}")))?;
+        ensure!(data.len() == bytes, "bad reference size for {name}");
+        Ok(data)
+    };
+    let ref_query = reference("query", 11 * 4096)?;
+    let ref_heads = reference("heads", 11 * HEADS * 4)?;
+    let ref_pools = reference("pools", 67 * 128)?;
+    let ref_scales = reference("scales", 67 * 4)?;
     // SAFETY: explicitly supplied coordinator DSO and its matching manifest.
     let lib = unsafe { NativeLibrary::load(env::var("CUTEAFD_NATIVE_LIB")?)? };
     lib.cuda_set_device(0)?;
@@ -187,10 +220,53 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
         let query = download(query)?;
         let weights = download(weights)?;
         let cache = download(cache.buffer)?;
+        // Compare the full preceding page and both newly completed pools.
+        // Pool 513 has two references. Until it is complete after rollback
+        // its stale contents are invisible to selection.
+        for pool in 448..514.min((keep + rows) / 4) {
+            let page = &cache[pool / 64 * 8448..];
+            let slot = pool % 64;
+            let idx = if pool == 513 && start >= 2056 {
+                66
+            } else {
+                pool - 448
+            };
+            check_fp8(
+                "pool",
+                pool,
+                &page[slot * 128..][..128],
+                &ref_pools[idx * 128..][..128],
+            )?;
+            let scale = scalar(&page[8192..], slot);
+            let want = scalar(&ref_scales, idx);
+            // One BF16 spacing at the pooled maximum before division by 448.
+            ensure!(
+                want > 0. && (scale - want).abs() <= want / 128.,
+                "pool {pool}: scale {scale}, expected {want}"
+            );
+        }
         let lengths = download(lengths.buffer)?;
         let actual = download(view(indices.buffer, 0, rows * WIDTH * 4)?)?;
         for row in 0..rows {
             let count = keep + row + 1;
+            let src = start + row - 2048;
+            check_fp8(
+                "query",
+                start + row,
+                &query[row * 4096..][..4096],
+                &ref_query[src * 4096..][..4096],
+            )?;
+            for h in 0..HEADS {
+                let weight = scalar(&weights, row * HEADS + h);
+                let want = scalar(&ref_heads, src * HEADS + h);
+                // Both the projected weight and the query maximum round to
+                // BF16 before multiplication (one spacing each).
+                ensure!(
+                    (weight - want).abs() <= want.abs() / 64.,
+                    "input {} head {h}: weight {weight}, expected {want}",
+                    start + row
+                );
+            }
             let expected = oracle(
                 count,
                 &query[row * 4096..][..4096],
