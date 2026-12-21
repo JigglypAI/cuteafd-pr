@@ -51,6 +51,23 @@ pub(super) fn device_views(executions: &[super::backend::Execution<'_, '_>],
     (!records.is_empty()).then_some(records)
 }
 
+// The coordinator retains the admission sample. Archive the later measurement
+// on its owning worker, where the card runner collects PROFILE_DIR after stop.
+// Each connection admission can trigger a new record with independent IDs.
+pub(super) fn archive_steady(directory: &std::path::Path, host: &str, rank: usize,
+    mut record: serde_json::Value, detail: &SparkRuntimeDetail) -> Result<()> {
+    use std::io::Write;
+    let host = super::super::execution::timing::safe_host(host);
+    let path = directory.join(format!("spark-census-{host}-rank{rank}.jsonl"));
+    record["host"] = host.into();
+    record["runtime_detail"] = serde_json::to_value(detail)?;
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .and_then(|mut file| file.write_all(&line))
+        .with_context(|| format!("writing Spark census to {}", path.display()))
+}
+
 pub(super) struct Census {
     start: Instant,
     samples: Vec<SparkProcessSample>,
@@ -245,6 +262,19 @@ mod tests {
         assert_eq!(full["backing"]["allocation_id"], candidates[0]["allocation_id"]);
         assert_ne!(candidates[0]["allocation_id"], candidates[1]["allocation_id"]);
         assert!(full.get("backing_candidates").is_none());
+
+        let directory = tempfile::tempdir()?;
+        let detail = SparkRuntimeDetail { process_samples: samples(), ..Default::default() };
+        for view in [full, ambiguous] {
+            archive_steady(directory.path(), "worker", 2, serde_json::json!({"owners": [view]}), &detail)?;
+        }
+        let text = std::fs::read_to_string(directory.path().join("spark-census-worker-rank2.jsonl"))?;
+        let records = text.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["owners"][0]["backing"]["allocation_id"], 0);
+        assert_eq!(records[1]["owners"][0]["backing_candidates"][1]["offset"], 8);
+        assert_eq!(records[1]["runtime_detail"]["process_samples"][6]["phase"], "steady_after_first_expert_request");
+        assert!(!text.contains(&parent.address.to_string()));
         Ok(())
     }
 

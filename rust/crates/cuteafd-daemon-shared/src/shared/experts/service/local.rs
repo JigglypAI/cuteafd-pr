@@ -1825,13 +1825,24 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             let detail = census.detail(&baseline, &retained, library.cuda_get_device()?)?;
                             tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::to_string(&detail)?,
                                 "Spark steady runtime census");
-                            if let Some(views) = super::census::device_views(&executions, &owners) {
-                                tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::json!({
-                                    "phase": "steady_after_first_expert_request",
-                                    "worker_session_id": worker_session_id, "rank": config.rank,
-                                    "family": family, "world": config.world, "model_admission": config.model_admission,
-                                    "device": worker_device_id, "allocation_id_scope": "record", "owners": views,
-                                }), "Spark expert device views (allocation IDs local to this record)");
+                            let record = serde_json::json!({
+                                "phase": "steady_after_first_expert_request",
+                                "worker_session_id": worker_session_id, "rank": config.rank,
+                                "family": family, "world": config.world, "model_admission": config.model_admission,
+                                "device": worker_device_id, "allocation_id_scope": "record",
+                                "owners": super::census::device_views(&executions, &owners),
+                            });
+                            if !record["owners"].is_null() {
+                                tracing::info!(target: "cuteafd::spark_memory", %record,
+                                    "Spark expert device views (allocation IDs local to this record)");
+                            }
+                            if let Some(directory) = std::env::var_os("CUTEAFD_PROFILE_DIR") {
+                                let host = std::env::var("CUTEAFD_PROFILE_HOST").unwrap_or_default();
+                                if let Err(error) = super::census::archive_steady(std::path::Path::new(&directory),
+                                    &host, config.rank, record, &detail) {
+                                    tracing::warn!(target: "cuteafd::spark_memory", rank = config.rank, ?error,
+                                        "failed to archive Spark steady runtime census");
+                                }
                             }
                         }
                         log_spark_memory_if_enabled(

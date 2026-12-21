@@ -230,7 +230,7 @@ impl<'a> PendingUnits<'a> {
     }
 }
 
-fn safe_host(host: &str) -> String {
+pub(in crate::shared::experts) fn safe_host(host: &str) -> String {
     let name: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
         c
     } else { '_' }).collect();

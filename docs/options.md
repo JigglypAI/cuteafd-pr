@@ -1909,6 +1909,14 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `PROFILE_SPARK`, `PROFILE_SPARK_RANKS` | unset | `nsys`, `ncu` / rank list | Profile Spark workers instead of the coordinator. |
 | `PROFILE_SPARK_NCU_*`, `PROFILE_SPARK_NSYS_GPU_METRICS` | unset | as above | Spark-side profiling. |
 
+With `PROFILE=census` and `PROFILE_DIR`, each Spark worker appends its first
+completed expert request after connection admission to
+`spark-census-HOST-rankN.jsonl`. `wip-cards` collects these files. Match
+`worker_session_id` to the coordinator's admission snapshot. The worker's
+`runtime_detail` includes steady process samples. EXL3 and FP8 `owners` list
+device views that can share storage. Count each backing allocation ID once
+within its record and leave ambiguous candidates unresolved.
+
 The memory probe publishes measured per-logical-GPU sampler context bytes in
 `PROFILE_DIR/observer-context.json`. The launcher declares that file to the
 coordinator only; startup waits at most 30 seconds for the measurement and fails
