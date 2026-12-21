@@ -4,8 +4,8 @@ mod routed;
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
-        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
-        stage_dense_projections, stage_exact_tensors, take_dense_weights,
+        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagedRoutedLayer, StagingStats,
+        stage_dense_projections, stage_exact_tensors, stage_routed_layer, take_dense_weights,
     },
     memory::{
         device::{Allocation, Device},
@@ -243,6 +243,7 @@ fn solve_split<'a>(
 /// Keys inside each layer match GlmfLayer::core. The exact map holds raw
 /// checkpoint views and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
+    pub mtp_routed: Option<StagedRoutedLayer<'a>>,
     pub head: Option<GlmfHead<'a>>,
     pub layers: BTreeMap<usize, BTreeMap<String, CoreWeights<'a>>>,
     pub exact: BTreeMap<String, Allocation<'a>>,
@@ -286,7 +287,33 @@ pub fn load_dense<'a>(
         })?;
         stats.peak_transient_bytes = stats.peak_transient_bytes.max(a.pinned);
     }
+    let routed = plan
+        .mtp_routed()
+        .map(|r| stage_routed_layer(plan.snapshot(), r, &mut sink))
+        .transpose()?;
     let mut exact = sink.into_allocations()?;
+    let mtp_routed = if let Some((r, staged)) = plan.mtp_routed().zip(routed) {
+        ensure!(
+            staged.peak_transient_bytes as u64 <= r.transient_expert_staging_bytes,
+            "MTP routed staging exceeded planned peak"
+        );
+        let mut buffers = BTreeMap::new();
+        for (name, _) in &r.arena_regions {
+            buffers.insert(
+                name.clone(),
+                exact
+                    .remove(name)
+                    .with_context(|| format!("missing MTP routed buffer {name}"))?,
+            );
+        }
+        Some(StagedRoutedLayer {
+            layer_prefix: r.layer_prefix.clone(),
+            buffers,
+            stats: staged,
+        })
+    } else {
+        None
+    };
     let weights = take_dense_weights(plan.projections(), &mut exact)?;
     ensure!(
         exact.len() == plan.exact().len() + plan.packed().len() + 2 * plan.absorptions().len()
@@ -303,6 +330,7 @@ pub fn load_dense<'a>(
     );
     let (head, layers) = bind(plan, weights, stats)?;
     Ok(DenseWeights {
+        mtp_routed,
         head: head.map(GlmfHead::K6),
         layers,
         exact,
@@ -377,6 +405,107 @@ mod tests {
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint;
     use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+
+    #[test]
+    fn glmf_fitq2_mtp_mount() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_mtp_checkpoint;
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, plan_routed_staging};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let order = ExpertTileOrder::InputMajor;
+        generate_dense_checkpoint(dir.path())?;
+        let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
+        assert!(DenseRank::mtp(&baseline, order).is_err());
+        for code in ["fq4", "fq6"] {
+            generate_mtp_checkpoint(dir.path(), code)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
+            assert_eq!(target.layout(), backbone.layout());
+            assert!(backbone.mtp_routed().is_none());
+            assert_eq!(
+                plan_routed_staging(&view, 1, 0, false, false, order)?.len(),
+                2
+            );
+            let plan = DenseRank::mtp(&view, order);
+            if code != "fq6" {
+                assert!(plan.err().unwrap().to_string().contains("eh_proj"));
+                continue;
+            }
+            let plan = plan?;
+            let bank = plan.mtp_routed().unwrap();
+            assert_eq!(bank.projections.len(), 6);
+            assert_eq!(bank.tiers.len(), 2);
+            let arena = DeviceWeightArena::new(
+                device,
+                plan.layout().clone(),
+                crate::shared::memory::TEST_ARENA,
+            )?;
+            let weights = load_dense(&plan, device, &arena)?;
+            assert!(weights.head.is_none());
+            assert_eq!(weights.layers.len(), 1);
+            assert_eq!(weights.layers[&2].len(), 8);
+            let eh = &weights.layers[&2]["eh_proj"];
+            assert_eq!(eh.shape, [256, 512]);
+            let projection = plan
+                .projections()
+                .iter()
+                .find(|p| p.stem.ends_with(".eh_proj"))
+                .unwrap();
+            let mut reference = HostArenaSink::new(
+                cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout(
+                    "eh",
+                    std::slice::from_ref(projection),
+                )?,
+            );
+            stage_dense_projections(
+                view.snapshot(),
+                std::slice::from_ref(projection),
+                &mut reference,
+            )?;
+            reference.verify_complete()?;
+            for (leaf, buf) in [
+                ("trellis", eh.payload.buffer),
+                ("suh", eh.suh.buffer),
+                ("svh", eh.svh.buffer),
+            ] {
+                let mut got = vec![0; buf.bytes];
+                library.copy_d2h_quiescent(&mut got, buf)?;
+                assert_eq!(
+                    got,
+                    reference.view_bytes(&format!("{}.{leaf}", projection.stem))?
+                );
+            }
+            assert!(
+                weights
+                    .exact
+                    .contains_key("model.language_model.layers.2.w_uk")
+            );
+            assert!(
+                weights
+                    .exact
+                    .contains_key("model.language_model.layers.2.shared_head.norm.weight")
+            );
+            let routed = weights.mtp_routed.unwrap();
+            let mut host = HostArenaSink::new(bank.arena_layout("reference")?);
+            stage_routed_layer(view.snapshot(), bank, &mut host)?;
+            host.verify_complete()?;
+            for (name, _) in &bank.arena_regions {
+                let buf = routed.buffer(name)?;
+                let mut got = vec![0; buf.bytes];
+                library.copy_d2h_quiescent(&mut got, buf)?;
+                assert_eq!(got, host.view_bytes(name)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn glmf_fitq2_dense_mount() -> Result<()> {
