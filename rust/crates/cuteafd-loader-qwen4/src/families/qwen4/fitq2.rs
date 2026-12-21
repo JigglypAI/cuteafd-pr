@@ -32,7 +32,7 @@
 mod plan;
 #[path = "fitq2_mtp.rs"]
 mod mtp;
-pub use mtp::MtpQuantized;
+pub use mtp::{MtpQuantized, MtpNative, MtpNativeFormat};
 pub use plan::*;
 
 use super::{

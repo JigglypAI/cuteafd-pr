@@ -525,7 +525,7 @@ fn mc_package(fitq_pair: Option<[usize; 2]>, bits: usize, codebook: cuteafd_load
 
 /// Exact shapes for the 29 non-routed BF16 tensors of Qwen4 MoE's single native
 /// MTP layer (`mtp.*` and `mtp.layers.0.*`). Extra layers and unknown stems return `None`.
-fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
+pub(crate) fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
     let hc = cfg.hc_width();
     let shape: Vec<usize> = match stem {
         "mtp.pre_fc_norm_hidden" | "mtp.hyper_connection_mixer.hc_norm" => vec![hc],

@@ -4,6 +4,7 @@
 use super::{Qwen4Config, resolve_routed_pair};
 use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
+use cuteafd_core::DType;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide, exl3_contract::routed, exl3_storage::FITQ_Q4K6, fitq2::Kind,
 };
@@ -14,6 +15,8 @@ use cuteafd_loader_placement::{
     },
     plan::checkpoint::CheckpointView,
 };
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, serving_capacity::WeightArenaLayout};
+use std::collections::{BTreeMap, HashMap};
 
 /// Source descriptors for the native trellis and expert stagers. Exact norms,
 /// routers and hyper-connections are separate operands.
@@ -58,31 +61,177 @@ impl MtpQuantized {
         }
         if let Some(name) = expected.keys().next() {
             anyhow::bail!(
-                "{name}: missing fq6 MTP projection (legacy BF16 drafters are unsupported)"
+                "{name}: missing fq6 MTP projection (BF16 requires a complete native core)"
             );
         }
-        let routed =
-            plan_routed_layer_staging(view, "mtp.layers.0.mlp", 1, 0, false, false, order)?;
-        ensure!(
-            routed.gated
-                && routed.experts == cfg.experts
-                && routed.hidden == cfg.hidden
-                && routed.global_intermediate == cfg.moe_intermediate,
-            "Qwen4 FITQ MTP routed geometry differs from the configured gated expert bank"
-        );
-        let routed_pair = resolve_routed_pair(
-            &routed
-                .projections
-                .iter()
-                .map(|p| p.marker as usize)
-                .collect(),
-        )?;
-        routed.verify_accounting()?;
+        let (routed, routed_pair) = draft_experts(view, cfg, order)?;
         Ok(Self {
             dense,
             routed,
             routed_pair,
         })
+    }
+}
+
+fn draft_experts(
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+    order: ExpertTileOrder,
+) -> Result<(RoutedLayerStaging, [usize; 2])> {
+    let routed = plan_routed_layer_staging(view, "mtp.layers.0.mlp", 1, 0, false, false, order)?;
+    ensure!(
+        routed.gated
+            && routed.experts == cfg.experts
+            && routed.hidden == cfg.hidden
+            && routed.global_intermediate == cfg.moe_intermediate,
+        "Qwen4 FITQ MTP routed geometry differs from the configured gated expert bank"
+    );
+    let routed_pair = resolve_routed_pair(
+        &routed
+            .projections
+            .iter()
+            .map(|p| p.marker as usize)
+            .collect(),
+    )?;
+    routed.verify_accounting()?;
+    Ok((routed, routed_pair))
+}
+
+/// Resident representation of a legacy FITQ drafter's exact BF16 core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpNativeFormat {
+    Bf16,
+    BlockFp8,
+}
+
+/// A whole-rank-zero native draft. No target records or model-wide conversion settings
+/// participate in the selection. Only the ten core matrices can be downscaled.
+#[derive(Debug)]
+pub struct MtpNative {
+    geometry: Qwen4Config,
+    checkpoint: Checkpoint,
+    arena: WeightArenaLayout,
+    fp8: BTreeMap<String, [usize; 2]>,
+    pub routed: RoutedLayerStaging,
+    pub routed_pair: [usize; 2],
+}
+
+impl MtpNative {
+    pub fn plan(
+        view: &CheckpointView,
+        format: MtpNativeFormat,
+        order: ExpertTileOrder,
+    ) -> Result<Self> {
+        use crate::{
+            families::qwen4::{moe_fp8::Qwen4MoeFp8, weight_layout::native_mtp_arena},
+            plan::families::qwen4_moe::mtp_dense_shape,
+        };
+        let cfg = Qwen4MoeFp8::geometry(&view.config()?)?;
+        ensure!(cfg.mtp_layers == 1, "Qwen4 FITQ requires one MTP layer");
+        let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+        let mut parts = HashMap::new();
+        for (name, record) in &manifest.records {
+            if !name.starts_with("mtp.") || record.kind == Kind::Signs {
+                continue;
+            }
+            if routed(name) {
+                ensure!(
+                    name.starts_with("mtp.layers.0.mlp.experts.")
+                        && matches!(record.kind, Kind::Linear { .. }),
+                    "{name}: expected FITQ routed MTP expert"
+                );
+                continue;
+            }
+            if matches!(record.kind, Kind::Linear { .. }) {
+                anyhow::bail!("{name}: cannot mix quantized projections with a BF16 MTP core");
+            }
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            let shape = mtp_dense_shape(&cfg, stem)
+                .with_context(|| format!("{name}: unexpected exact MTP operand"))?;
+            let meta = record
+                .parts
+                .get("data")
+                .context("missing FITQ exact data")?;
+            let bytes = shape
+                .iter()
+                .try_fold(2usize, |n, &d| n.checked_mul(d))
+                .context("MTP operand size overflow")?;
+            ensure!(
+                meta.dtype == DType::Bf16
+                    && record.shape == shape
+                    && meta.shape == shape
+                    && meta.byte_length == bytes as u64,
+                "{name}: expected exact BF16 {shape:?}"
+            );
+            ensure!(
+                parts
+                    .insert(meta.name.as_str(), format!("{stem}.weight"))
+                    .is_none(),
+                "{name}: duplicate MTP data"
+            );
+        }
+        // As in fitq2_exact_checkpoint, map logical names onto the original
+        // shard ranges. This scoped index contains only the draft's exact records.
+        let mut checkpoint =
+            Checkpoint::open_view_for_role(view, "mtp", |name| parts.contains_key(name))?;
+        checkpoint.weight_map.clear();
+        for t in &mut checkpoint.tensors {
+            let logical = parts
+                .get(t.meta.name.as_str())
+                .context("unexpected FITQ header")?;
+            ensure!(
+                checkpoint
+                    .weight_map
+                    .insert(logical.clone(), t.shard.clone())
+                    .is_none(),
+                "duplicate MTP operand {logical}"
+            );
+            t.meta.name.clone_from(logical);
+        }
+        checkpoint
+            .tensors
+            .sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        let by_name: HashMap<_, _> = checkpoint
+            .tensors
+            .iter()
+            .map(|t| (t.meta.name.as_str(), t))
+            .collect();
+        let mut fp8 = BTreeMap::new();
+        for (name, shape) in mtp_expected(&cfg) {
+            ensure!(
+                by_name.contains_key(name.as_str()),
+                "{name}: missing BF16 MTP core projection"
+            );
+            if format == MtpNativeFormat::BlockFp8 {
+                fp8.insert(
+                    name.trim_end_matches(".weight").to_owned(),
+                    [shape[0], shape[1]],
+                );
+            }
+        }
+        let arena = native_mtp_arena(&cfg, &by_name, &fp8)?;
+        let (routed, routed_pair) = draft_experts(view, &cfg, order)?;
+        Ok(Self {
+            geometry: cfg,
+            checkpoint,
+            arena,
+            fp8,
+            routed,
+            routed_pair,
+        })
+    }
+
+    pub fn geometry(&self) -> &Qwen4Config {
+        &self.geometry
+    }
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
+    pub fn arena(&self) -> &WeightArenaLayout {
+        &self.arena
+    }
+    pub fn fp8(&self) -> &BTreeMap<String, [usize; 2]> {
+        &self.fp8
     }
 }
 

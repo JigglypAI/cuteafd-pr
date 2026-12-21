@@ -288,6 +288,12 @@ impl Requests<'_> {
     }
 }
 
+/// FITQ exact records are addressed by logical name but stored under opaque part IDs.
+pub(super) fn native_mtp_arena(cfg: &Qwen4Config, by_name: &HashMap<&str, &CheckpointTensor>,
+    fp8: &BTreeMap<String, [usize; 2]>) -> Result<WeightArenaLayout> {
+    Requests { by_name, core: &BTreeMap::new(), fp8, half: None, tensors: Vec::new() }.mtp(cfg, false)
+}
+
 /// Precomputed per-layer and fixed coordinator tensor requests shared across
 /// attention-cut profiles for a single checkpoint, representation, and MTP choice.
 pub struct CoordinatorArenaPlan {
