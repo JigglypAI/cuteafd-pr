@@ -15,6 +15,8 @@ struct Storage {
     slots: usize,
     q: usize,
     scratch: usize,
+    query: usize,
+    pitches: [usize; 2],
 }
 
 impl Storage {
@@ -54,7 +56,22 @@ impl Storage {
             .is_some_and(|n| n <= scratch),
             "short MTP rank scratch"
         );
+        let pitch = |width: usize| {
+            cfg.heads
+                .checked_mul(width)
+                .and_then(|n| n.checked_mul(2))
+                .filter(|&n| n > 0)
+                .context("invalid MTP head width")
+        };
+        let pitches = [pitch(cfg.qk_nope_dim)?, pitch(cfg.kv_lora_rank)?];
+        // Rank normalization retires its scratch before Q-B writes on this stream.
+        let scratch = scratch.max(rows.checked_mul(pitches[0]).context("MTP Q-B overflow")?);
+        let query = rows
+            .checked_mul(pitches[1])
+            .context("MTP absorbed query overflow")?;
         Ok(Self {
+            pitches,
+            query,
             kv: WeightArenaLayout::new(KV, [("records".into(), records)])?,
             work: WeightArenaLayout::new(
                 WORK,
@@ -62,6 +79,7 @@ impl Storage {
                     ("slots".into(), slots),
                     ("q_resid".into(), q),
                     ("scratch".into(), scratch),
+                    ("query".into(), query),
                 ],
             )?,
             capacity,
@@ -83,6 +101,8 @@ impl Storage {
                 workspace_arena(device.library, self.work, ArenaTag::drafter_workspace(WORK))?;
             Ok(Buffers {
                 capacity: self.capacity,
+                pitches: self.pitches,
+                query: arena.view("query", self.query)?,
                 records: records.view("records", self.records)?,
                 slots: arena.view("slots", self.slots)?,
                 q: arena.view("q_resid", self.q)?,
@@ -98,9 +118,25 @@ struct Buffers<'a> {
     slots: Allocation<'a>,
     q: Allocation<'a>,
     scratch: Allocation<'a>,
+    query: Allocation<'a>,
+    pitches: [usize; 2],
 }
 
 impl Buffers<'_> {
+    fn query_views(&self, rows: usize) -> Result<[Buffer; 2]> {
+        let active = |buffer, pitch| {
+            view(
+                buffer,
+                0,
+                rows.checked_mul(pitch).context("MTP query size overflow")?,
+            )
+        };
+        Ok([
+            active(self.scratch.buffer, self.pitches[0])?,
+            active(self.query.buffer, self.pitches[1])?,
+        ])
+    }
+
     fn check_slots(&self, slots: &[i64]) -> Result<()> {
         ensure!(
             !slots.is_empty() && size_of_val(slots) <= self.slots.buffer.bytes,
@@ -127,6 +163,7 @@ pub struct MlaBytes {
 pub struct MlaProjection<'w, 'a> {
     input: InputProjection<'w, 'a>,
     writer: Program<'a>,
+    absorb: Program<'a>,
     storage: Storage,
 }
 
@@ -181,7 +218,22 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
                 .context("missing MTP rank scratch")?,
         )?;
         let storage = Storage::plan(cfg, capacity, rows, scratch)?;
+        let name = format!("glmf_stage_absorb_{cap}");
+        let absorb = device.run(|| programs.program(&name, &["a", "w", "out"]))?;
+        let spec = absorb.spec();
+        let g = &spec.geometry;
+        ensure!(
+            spec.capacity_rows as usize >= rows
+                && spec.scalar_kinds == [b'i']
+                && g["max_rows"] == spec.capacity_rows
+                && g["stage"] == "absorb"
+                && g["heads"] == cfg.heads
+                && g["kv_lora_rank"] == cfg.kv_lora_rank
+                && g["qk_nope_dim"] == cfg.qk_nope_dim,
+            "incompatible MTP {name} geometry"
+        );
         Ok(Self {
+            absorb,
             input,
             writer,
             storage,
@@ -196,22 +248,44 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         }
     }
 
-    pub fn bind(self, admitted: MlaBytes) -> Result<MlaLane<'w, 'a>> {
+    /// Reserve the slot uploader outside capture, before any queued lane work.
+    pub fn bind<'s>(
+        self,
+        admitted: MlaBytes,
+        stream: &'s Stream<'a>,
+    ) -> Result<MlaLane<'s, 'w, 'a>> {
         ensure!(admitted == self.bytes(), "MTP MLA admission mismatch");
         let device = self.input.weights.input_norm.device;
+        ensure!(
+            device.id == stream.device.id && std::ptr::eq(device.library, stream.device.library),
+            "MTP upload stream device mismatch"
+        );
+        let input = self.input.bind(admitted.input)?;
+        let buffers = self
+            .storage
+            .bind(device, admitted.records, admitted.writer)?;
+        // SAFETY: fresh destination on this device, no queued users. The lane
+        // borrows this stream for every upload and writer launch.
+        device.run(|| unsafe {
+            device
+                .library
+                .reserve_h2d_ordered(buffers.slots.buffer, stream.raw)
+        })?;
         Ok(MlaLane {
-            input: self.input.bind(admitted.input)?,
+            stream,
+            absorb: self.absorb,
+            input,
             writer: self.writer,
-            buffers: self
-                .storage
-                .bind(device, admitted.records, admitted.writer)?,
+            buffers,
         })
     }
 }
 
-pub struct MlaLane<'w, 'a> {
+pub struct MlaLane<'s, 'w, 'a> {
+    stream: &'s Stream<'a>,
     input: InputLane<'w, 'a>,
     writer: Program<'a>,
+    absorb: Program<'a>,
     buffers: Buffers<'a>,
 }
 
@@ -220,9 +294,11 @@ pub struct WrittenRows {
     pub residual: Buffer,
     pub normalized: Buffer,
     pub q_resid: Buffer,
+    /// BF16 [rows, heads, kv_lora_rank] for the NoPE attention reader.
+    pub query: Buffer,
 }
 
-impl MlaLane<'_, '_> {
+impl MlaLane<'_, '_, '_> {
     /// Only slots successfully written on this lane are initialized.
     pub fn records(&self) -> Buffer {
         self.buffers.records.buffer
@@ -236,14 +312,15 @@ impl MlaLane<'_, '_> {
     /// The caller owns slot retirement and must order all readers before overwrite.
     pub unsafe fn launch(
         &mut self,
-        stream: &Stream<'_>,
         slots: &[i64],
         embedding: Buffer,
         target: Buffer,
     ) -> Result<WrittenRows> {
+        let stream = self.stream;
         let b = &self.buffers;
         b.check_slots(slots)?;
         let rows = slots.len();
+        let [q_b, query] = b.query_views(rows)?;
         let count = Scalar::I32(i32::try_from(rows)?);
         // SAFETY: same inputs and stream, with lifetime guaranteed by caller.
         let inputs = unsafe {
@@ -262,7 +339,7 @@ impl MlaLane<'_, '_> {
                 let bytes = std::slice::from_raw_parts(slots.as_ptr().cast(), size_of_val(slots));
                 device
                     .library
-                    .copy_h2d_ordered(b.slots.buffer, bytes, stream.raw)?;
+                    .copy_h2d_reserved(b.slots.buffer, bytes, stream.raw)?;
                 self.writer.launch(
                     &[
                         inputs.q_a.ptr,
@@ -278,7 +355,17 @@ impl MlaLane<'_, '_> {
                     stream.raw,
                 )?;
             }
+            self.input
+                .q_b
+                .local(rows, q_resid, w.q_b, &self.input.scratch, q_b, stream.raw)?;
+            // SAFETY: Q-B consumed q_resid and wrote the full active head rows
+            // on this stream. UK and the disjoint query match the bound geometry.
+            unsafe {
+                self.absorb
+                    .launch(&[q_b.ptr, w.uk.buffer.ptr, query.ptr], &[count], stream.raw)?;
+            }
             Ok(WrittenRows {
+                query,
                 residual: inputs.residual,
                 normalized,
                 q_resid,
@@ -310,7 +397,19 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     let b = storage.bind(device, kv, work)?;
     assert_eq!(b.records.buffer.bytes, cfg.records_bytes(2 * page));
     assert_eq!(b.q.buffer.bytes, 3 * cfg.q_lora_rank * 2);
-    assert_eq!(b.scratch.buffer.bytes, scratch);
+    assert_eq!(
+        b.scratch.buffer.bytes,
+        scratch.max(3 * cfg.heads * cfg.qk_nope_dim * 2)
+    );
+    for rows in [1, 3] {
+        let [qb, query] = b.query_views(rows)?;
+        assert_eq!(qb.bytes, rows * cfg.heads * cfg.qk_nope_dim * 2);
+        assert_eq!(query.bytes, rows * cfg.heads * cfg.kv_lora_rank * 2);
+        assert!(b.q.buffer.ptr as usize + b.q.buffer.bytes <= qb.ptr as usize);
+        assert!(qb.ptr as usize + qb.bytes <= query.ptr as usize);
+    }
+    assert!(b.query_views(4).is_err());
+    assert!(b.query_views(usize::MAX).is_err());
     assert_eq!(b.slots.buffer.bytes, 3 * size_of::<i64>());
     let end = (2 * page) as i64;
     b.check_slots(&[end - 1])?;
