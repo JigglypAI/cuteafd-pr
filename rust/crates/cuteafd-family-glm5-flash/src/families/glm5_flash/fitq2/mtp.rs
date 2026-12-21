@@ -4,6 +4,8 @@ mod index;
 pub mod kv;
 mod router;
 mod selection;
+#[cfg(test)]
+mod sparse_device;
 use super::super::GlmNextConfig;
 use super::{Allocation, DenseWeights, GlmfHead};
 use crate::shared::{

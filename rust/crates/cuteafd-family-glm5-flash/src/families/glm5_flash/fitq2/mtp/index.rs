@@ -61,8 +61,28 @@ impl<'a> Producer<'a> {
         capacity: usize,
         cap: &str,
     ) -> Result<Self> {
+        Self::bind(
+            programs,
+            cfg,
+            weights.input_norm.device,
+            weights.index_heads,
+            rows,
+            capacity,
+            cap,
+        )
+    }
+
+    pub(super) fn bind(
+        programs: &'a Programs<'a>,
+        cfg: &GlmNextConfig,
+        device: Device<'a>,
+        heads: usize,
+        rows: usize,
+        capacity: usize,
+        cap: &str,
+    ) -> Result<Self> {
         let name = format!("glmf_index_producer_{cap}");
-        let program = weights.input_norm.device.run(|| {
+        let program = device.run(|| {
             programs.program(
                 &name,
                 &[
@@ -92,7 +112,7 @@ impl<'a> Producer<'a> {
                 && spec.scalar_kinds == [b'i']
                 && g["max_rows"] == spec.capacity_rows
                 && g["hidden"] == cfg.hidden
-                && g["index_heads"] == weights.index_heads
+                && g["index_heads"] == heads
                 && g["kpool"] == cfg.index_kpool
                 && cfg.index_kpool == KPOOL
                 && g["eps"].as_f64() == Some(1e-6)
@@ -111,7 +131,6 @@ impl<'a> Producer<'a> {
                 .and_then(|n| n.checked_mul(2))
                 .and_then(|n| n.checked_next_multiple_of(1024))
         };
-        let heads = weights.index_heads;
         let output = heads
             .checked_mul(DIM + size_of::<f32>())
             .context("MTP index output overflow")?;
@@ -126,10 +145,8 @@ impl<'a> Producer<'a> {
             .and_then(|q| q.checked_add(size(2 * DIM + heads)?))
             .context("MTP index scratch overflow")?;
         ensure!(scratch >= minimum, "short MTP index scratch");
-        let selection = weights
-            .input_norm
-            .device
-            .run(|| selection::Selection::load(programs, cfg, heads, rows, capacity, cap))?;
+        let selection =
+            device.run(|| selection::Selection::load(programs, cfg, heads, rows, capacity, cap))?;
         Ok(Self {
             scratch: scratch.max(selection.bytes()),
             selection,
