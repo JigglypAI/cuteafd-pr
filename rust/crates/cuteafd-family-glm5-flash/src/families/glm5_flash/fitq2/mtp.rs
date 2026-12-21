@@ -36,6 +36,8 @@ struct InputWeights<'w, 'a> {
     mla: [&'w CoreWeights<'a>; 2],
     q_b: &'w CoreWeights<'a>,
     uk: &'w Allocation<'a>,
+    uv: &'w Allocation<'a>,
+    o: &'w CoreWeights<'a>,
 }
 
 impl<'w, 'a> InputWeights<'w, 'a> {
@@ -118,8 +120,20 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             .heads
             .checked_mul(cfg.qk_nope_dim)
             .context("MTP Q-B width overflow")?;
+        let values = cfg
+            .heads
+            .checked_mul(cfg.v_head_dim)
+            .filter(|&n| n > 0)
+            .context("invalid MTP values width")?;
         Ok((
             Self {
+                uv: bf16(
+                    "w_uv",
+                    values
+                        .checked_mul(cfg.kv_lora_rank)
+                        .context("MTP UV overflow")?,
+                )?,
+                o: core("self_attn.o_proj", cfg.hidden, values)?,
                 q_b: core("self_attn.q_b_proj", width, cfg.q_lora_rank)?,
                 uk: bf16(
                     "w_uk",
@@ -291,6 +305,7 @@ pub struct InputProjection<'w, 'a> {
     eh: Eh<'w, 'a, Projection<'a>>,
     mla: [Projection<'a>; 2],
     q_b: Projection<'a>,
+    o: Projection<'a>,
     layout: ProjectionLayout,
 }
 
@@ -335,9 +350,11 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         };
         let mla = [load(weights.mla[0])?, load(weights.mla[1])?];
         let q_b = load(weights.q_b)?;
+        let o = load(weights.o)?;
         let mut layout = ProjectionLayout::new(&mla[0].program, rows)?;
         layout.merge(&ProjectionLayout::new(&mla[1].program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&q_b.program, rows)?)?;
+        layout.merge(&ProjectionLayout::new(&o.program, rows)?)?;
         if let Eh::Fq6(_, projection) = &eh {
             layout.merge(&ProjectionLayout::new(&projection.program, rows)?)?;
         }
@@ -348,6 +365,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             eh,
             mla,
             q_b,
+            o,
             layout,
             workspace,
         })
@@ -372,6 +390,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             eh: self.eh,
             mla: self.mla,
             q_b: self.q_b,
+            o: self.o,
             scratch,
         })
     }
@@ -384,6 +403,7 @@ pub struct InputLane<'w, 'a> {
     eh: Eh<'w, 'a, Projection<'a>>,
     mla: [Projection<'a>; 2],
     q_b: Projection<'a>,
+    o: Projection<'a>,
     scratch: ProjectionScratch<'a>,
 }
 
@@ -579,7 +599,16 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
         input.uk,
         &weights.exact[&format!("model.language_model.layers.{}.w_uk", cfg.layers)]
     ));
+    assert!(std::ptr::eq(
+        input.uv,
+        &weights.exact[&format!("model.language_model.layers.{}.w_uv", cfg.layers)]
+    ));
+    assert!(std::ptr::eq(
+        input.o,
+        &weights.layers[&cfg.layers]["self_attn.o_proj"]
+    ));
     merged.merge(&scratch(input.q_b)?)?;
+    merged.merge(&scratch(input.o)?)?;
     if let Some(layout) = layout {
         merged.merge(&layout)?;
     }
@@ -615,6 +644,9 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     for rows in [1, 3] {
         let [x, q, k] = input.mla_views(rows, joined)?;
         assert_eq!(x.bytes, rows * row);
+        let delta = view(joined, x.bytes, x.bytes)?;
+        assert_eq!(delta.ptr, q.ptr);
+        assert_eq!(delta.bytes, rows * row);
         assert_eq!(q.bytes, rows * cfg.q_lora_rank * 2);
         assert_eq!(k.bytes, rows * cfg.kv_lora_rank * 2);
         assert_eq!(x.ptr as usize + x.bytes, q.ptr as usize);
@@ -657,6 +689,9 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
             .is_err()
     );
     let mut wrong = cfg.clone();
+    wrong.v_head_dim *= 2;
+    assert!(InputWeights::new(weights, &wrong).is_err());
+    wrong = cfg.clone();
     wrong.hidden *= 2;
     assert!(InputWeights::new(weights, &wrong).is_err());
     Ok(())

@@ -21,7 +21,7 @@ struct Storage {
     q: usize,
     scratch: usize,
     query: usize,
-    pitches: [usize; 2],
+    pitches: [usize; 3],
 }
 
 impl Storage {
@@ -86,11 +86,16 @@ impl Storage {
                 .filter(|&n| n > 0)
                 .context("invalid MTP head width")
         };
-        let pitches = [pitch(cfg.qk_nope_dim)?, pitch(cfg.kv_lora_rank)?];
-        // Rank normalization retires its scratch before Q-B writes on this stream.
-        let scratch = scratch
-            .max(reduction)
-            .max(rows.checked_mul(pitches[0]).context("MTP Q-B overflow")?);
+        let pitches = [
+            pitch(cfg.qk_nope_dim)?,
+            pitch(cfg.kv_lora_rank)?,
+            pitch(cfg.v_head_dim)?,
+        ];
+        // Rank normalization, Q-B, the reader and UV use this plane in stream order.
+        let scratch = scratch.max(reduction).max(
+            rows.checked_mul(pitches[0].max(pitches[2]))
+                .context("MTP head plane overflow")?,
+        );
         let query = rows
             .checked_mul(pitches[1])
             .context("MTP absorbed query overflow")?;
@@ -158,7 +163,7 @@ struct Buffers<'a> {
     lengths: Allocation<'a>,
     latent: Allocation<'a>,
     query: Allocation<'a>,
-    pitches: [usize; 2],
+    pitches: [usize; 3],
 }
 
 /// One causal sequence. Only a successfully queued launch extends the
@@ -211,17 +216,18 @@ impl History {
 }
 
 impl Buffers<'_> {
-    fn query_views(&self, rows: usize) -> Result<[Buffer; 2]> {
+    fn head_views(&self, rows: usize) -> Result<[Buffer; 3]> {
         let active = |buffer, pitch| {
             view(
                 buffer,
                 0,
-                rows.checked_mul(pitch).context("MTP query size overflow")?,
+                rows.checked_mul(pitch).context("MTP head size overflow")?,
             )
         };
         Ok([
             active(self.scratch.buffer, self.pitches[0])?,
             active(self.query.buffer, self.pitches[1])?,
+            active(self.scratch.buffer, self.pitches[2])?,
         ])
     }
 
@@ -252,6 +258,7 @@ pub struct MlaProjection<'w, 'a> {
     input: InputProjection<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
+    values: Program<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     storage: Storage,
@@ -347,24 +354,30 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         let reduction = attention_plan_scratch(g, plan)?.context("missing MTP reader recipe")?;
         ensure!(reduction > 0, "empty MTP reader scratch");
         let storage = Storage::plan(cfg, capacity, rows, scratch, usize::try_from(reduction)?)?;
-        let name = format!("glmf_stage_absorb_{cap}");
-        let absorb = device.run(|| programs.program(&name, &["a", "w", "out"]))?;
-        let spec = absorb.spec();
-        let g = &spec.geometry;
-        ensure!(
-            spec.capacity_rows as usize >= rows
-                && spec.scalar_kinds == [b'i']
-                && g["max_rows"] == spec.capacity_rows
-                && g["stage"] == "absorb"
-                && g["heads"] == cfg.heads
-                && g["kv_lora_rank"] == cfg.kv_lora_rank
-                && g["qk_nope_dim"] == cfg.qk_nope_dim,
-            "incompatible MTP {name} geometry"
-        );
+        let head_stage = |stage: &str, dim: &str, width: usize| -> Result<_> {
+            let name = format!("glmf_stage_{stage}_{cap}");
+            let program = device.run(|| programs.program(&name, &["a", "w", "out"]))?;
+            let spec = program.spec();
+            let g = &spec.geometry;
+            ensure!(
+                spec.capacity_rows as usize >= rows
+                    && spec.scalar_kinds == [b'i']
+                    && g["max_rows"] == spec.capacity_rows
+                    && g["stage"] == stage
+                    && g["heads"] == cfg.heads
+                    && g["kv_lora_rank"] == cfg.kv_lora_rank
+                    && g[dim] == width,
+                "incompatible MTP {name} geometry"
+            );
+            Ok(program)
+        };
+        let absorb = head_stage("absorb", "qk_nope_dim", cfg.qk_nope_dim)?;
+        let values = head_stage("values", "v_head_dim", cfg.v_head_dim)?;
         Ok(Self {
             reader,
             plan,
             absorb,
+            values,
             input,
             writer,
             storage,
@@ -408,6 +421,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             reader: self.reader,
             plan: self.plan,
             absorb: self.absorb,
+            values: self.values,
             input,
             writer: self.writer,
             buffers,
@@ -420,12 +434,13 @@ pub struct MlaLane<'s, 'w, 'a> {
     input: InputLane<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
+    values: Program<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     buffers: Buffers<'a>,
 }
 
-/// Active rows for the residual, indexer input and Q-B projection.
+/// Active attention rows and retained intermediates.
 pub struct WrittenRows {
     pub residual: Buffer,
     pub normalized: Buffer,
@@ -434,6 +449,8 @@ pub struct WrittenRows {
     pub query: Buffer,
     /// BF16 [rows, heads, kv_lora_rank] attention result before UV.
     pub latent: Buffer,
+    /// BF16 [rows, hidden] attention output before the residual add.
+    pub delta: Buffer,
 }
 
 impl MlaLane<'_, '_, '_> {
@@ -461,7 +478,7 @@ impl MlaLane<'_, '_, '_> {
         let b = &mut self.buffers;
         b.check_slots(slots)?;
         let rows = slots.len();
-        let [q_b, query] = b.query_views(rows)?;
+        let [q_b, query, values] = b.head_views(rows)?;
         let latent = view(b.latent.buffer, 0, query.bytes)?;
         b.history.prepare(keep, slots)?;
         b.history.slots.truncate(keep);
@@ -475,6 +492,13 @@ impl MlaLane<'_, '_, '_> {
         let device = b.records.device;
         let q_resid = view(b.q.buffer, 0, inputs.q_a.bytes)?;
         let normalized = view(self.input.planes.joined.buffer, 0, inputs.residual.bytes)?;
+        // Rank normalization consumes both A projections before o_proj reuses
+        // their space. The join always holds at least two full hidden planes.
+        let delta = view(
+            self.input.planes.joined.buffer,
+            normalized.bytes,
+            normalized.bytes,
+        )?;
         device.run(|| {
             // SAFETY: initialized i64 elements have no padding. The ordered
             // uploader stages the slice before returning and uses the full
@@ -532,8 +556,21 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
+            // SAFETY: the reader has finished with scratch in stream order.
+            // UV reads the disjoint latent rows and fills the active values.
+            unsafe {
+                self.values.launch(
+                    &[latent.ptr, w.uv.buffer.ptr, values.ptr],
+                    &[count],
+                    stream.raw,
+                )?;
+            }
+            self.input
+                .o
+                .local(rows, values, w.o, &self.input.scratch, delta, stream.raw)?;
             b.history.slots.extend(slots.iter().map(|&s| s as i32));
             Ok(WrittenRows {
+                delta,
                 latent,
                 query,
                 residual: inputs.residual,
@@ -575,17 +612,19 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     assert_eq!(b.q.buffer.bytes, 3 * cfg.q_lora_rank * 2);
     assert_eq!(
         b.scratch.buffer.bytes,
-        scratch.max(3 * cfg.heads * cfg.qk_nope_dim * 2)
+        scratch.max(3 * cfg.heads * cfg.qk_nope_dim.max(cfg.v_head_dim) * 2)
     );
     for rows in [1, 3] {
-        let [qb, query] = b.query_views(rows)?;
+        let [qb, query, values] = b.head_views(rows)?;
+        assert_eq!(values.ptr, qb.ptr);
+        assert_eq!(values.bytes, rows * cfg.heads * cfg.v_head_dim * 2);
         assert_eq!(qb.bytes, rows * cfg.heads * cfg.qk_nope_dim * 2);
         assert_eq!(query.bytes, rows * cfg.heads * cfg.kv_lora_rank * 2);
         assert!(b.q.buffer.ptr as usize + b.q.buffer.bytes <= qb.ptr as usize);
         assert!(qb.ptr as usize + qb.bytes <= query.ptr as usize);
     }
-    assert!(b.query_views(4).is_err());
-    assert!(b.query_views(usize::MAX).is_err());
+    assert!(b.head_views(4).is_err());
+    assert!(b.head_views(usize::MAX).is_err());
     assert_eq!(b.slots.buffer.bytes, 3 * size_of::<i64>());
     let end = (2 * page) as i64;
     b.check_slots(&[end - 1])?;
