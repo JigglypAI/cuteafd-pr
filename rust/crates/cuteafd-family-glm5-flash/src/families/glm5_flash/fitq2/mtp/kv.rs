@@ -148,6 +148,8 @@ impl Storage {
         let query = rows
             .checked_mul(pitches[1])
             .context("MTP absorbed query overflow")?;
+        // The retired latent plane stages a single BF16 feedback row.
+        ensure!(query / 2 >= cfg.hidden, "short MTP feedback plane");
         Ok(Self {
             pitches,
             query,
@@ -219,6 +221,9 @@ struct Buffers<'a> {
 /// initialized prefix. Rejected suffixes can be overwritten on the same stream.
 struct History {
     slots: Vec<i32>,
+    // Logical start of the last successful output. Equal to slots.len()
+    // while no residual rows are live, including after a partial launch.
+    feedback_start: usize,
     limit: usize,
     indices: Vec<i32>,
     lengths: Vec<i32>,
@@ -228,10 +233,32 @@ impl History {
     fn new(limit: usize, rows: usize) -> Self {
         Self {
             slots: Vec::with_capacity(limit),
+            feedback_start: 0,
             limit,
             indices: vec![-1; rows * SPARSE_TOPK],
             lengths: vec![0; rows],
         }
+    }
+
+    fn feedback(&self, keep: usize, residual: Buffer, pitch: usize) -> Result<Buffer> {
+        ensure!(
+            self.feedback_start < keep && keep <= self.slots.len(),
+            "MTP retained prefix has no live feedback row"
+        );
+        let row = keep - self.feedback_start - 1;
+        view(
+            residual,
+            row.checked_mul(pitch)
+                .context("MTP feedback offset overflow")?,
+            pitch,
+        )
+    }
+
+    fn begin(&mut self, keep: usize, writes: &[i64]) -> Result<()> {
+        self.prepare(keep, writes)?;
+        self.slots.truncate(keep);
+        self.feedback_start = keep;
+        Ok(())
     }
 
     // Mirror GlmfIndexExpand's dense branch, including the open pool and -1 padding.
@@ -573,9 +600,42 @@ impl MlaLane<'_, '_, '_> {
         self.buffers.records.buffer
     }
 
+    /// Append one draft token using the last retained row from the preceding
+    /// launch. Rolling back beyond its outputs requires a fresh target input.
+    ///
+    /// # Safety
+    /// The embedding, slot and stream requirements of [Self::launch] apply.
+    /// Even an invalid slot can leave a staging copy queued. Keep the lane
+    /// alive through completion on every error path.
+    pub unsafe fn launch_feedback(
+        &mut self,
+        keep: usize,
+        slot: i64,
+        embedding: Buffer,
+    ) -> Result<NextNOutput> {
+        let pitch = self.input.weights.mla_sizes(1)?[0];
+        let source =
+            self.buffers
+                .history
+                .feedback(keep, self.input.planes.residual.buffer, pitch)?;
+        let target = view(self.buffers.latent.buffer, 0, pitch)?;
+        let device = self.buffers.latent.device;
+        // SAFETY: both planes belong to this lane. The preceding reader has
+        // retired latent, and the head left the pre-norm residual intact.
+        // Stage it before the embedding norm overwrites residual row zero.
+        device.run(|| unsafe {
+            device
+                .library
+                .copy_d2d_async(target, source, pitch, self.stream.raw)
+        })?;
+        // SAFETY: target is disjoint from InputLane. Its norm consumes the
+        // staged row before the next reader writes latent on this stream.
+        unsafe { self.launch(keep, &[slot], embedding, target) }
+    }
+
     /// Retain the first `keep` records from the previous step, then append
     /// consecutive rows in logical order. Consume both outputs on this stream
-    /// before lane reuse. Copy feedback out before passing it as a new input.
+    /// before lane reuse. Use [Self::launch_feedback] for chained steps.
     /// A partial launch error retires the suffix, preserving only the prefix.
     ///
     /// # Safety
@@ -600,8 +660,7 @@ impl MlaLane<'_, '_, '_> {
             0,
             self.input.weights.logits_bytes(rows)?,
         )?;
-        b.history.prepare(keep, slots)?;
-        b.history.slots.truncate(keep);
+        b.history.begin(keep, slots)?;
         let count = Scalar::I32(i32::try_from(rows)?);
         // SAFETY: same inputs and stream, with lifetime guaranteed by caller.
         let inputs = unsafe {
@@ -817,7 +876,11 @@ impl MlaLane<'_, '_, '_> {
 }
 
 #[cfg(test)]
-pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<()> {
+pub(super) fn check_storage(
+    device: Device<'_>,
+    cfg: &GlmNextConfig,
+    residual: Buffer,
+) -> Result<()> {
     // The reduced-width checkpoint exercises weight mounting. The family
     // writer requires the native 512-channel NoPE record.
     assert!(Storage::plan(cfg, 128, 3, 8192, 0).is_err());
@@ -845,7 +908,37 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
     let (kv, work) = (storage.kv.bytes(), storage.work.bytes());
     assert!(plan()?.bind(device, kv - 1, work).is_err());
     assert!(plan()?.bind(device, kv, work - 1).is_err());
-    let b = storage.bind(device, kv, work)?;
+    let mut b = storage.bind(device, kv, work)?;
+    let pitch = cfg.hidden * 2;
+    assert!(b.latent.buffer.bytes >= pitch);
+    let mut oversized = cfg.clone();
+    oversized.hidden = b.latent.buffer.bytes / 2 + 1;
+    assert!(Storage::plan(&oversized, 2 * page, 3, scratch, layout.bytes).is_err());
+    let h = &mut b.history;
+    assert!(h.feedback(0, residual, pitch).is_err());
+    h.begin(0, &[64, 3, 7])?;
+    h.slots.extend([64, 3, 7]);
+    for keep in 1..=3 {
+        let src = h.feedback(keep, residual, pitch)?;
+        assert_eq!(src.bytes, pitch);
+        assert_eq!(src.ptr as usize, residual.ptr as usize + (keep - 1) * pitch);
+    }
+    assert!(h.feedback(4, residual, pitch).is_err());
+    assert!(
+        h.feedback(3, view(residual, 0, 3 * pitch - 1)?, pitch)
+            .is_err()
+    );
+    // Invalid writes do not touch the previous output. Once a launch
+    // begins, even a partial failure leaves only KV, never stale feedback.
+    assert!(h.begin(2, &[3]).is_err());
+    h.feedback(2, residual, pitch)?;
+    h.begin(2, &[7])?;
+    assert_eq!(h.slots, [64, 3]);
+    assert!(h.feedback(2, residual, pitch).is_err());
+    assert!(h.feedback(3, residual, pitch).is_err());
+    h.slots.push(7);
+    assert_eq!(h.feedback(3, residual, pitch)?.ptr, residual.ptr);
+    assert!(h.feedback(2, residual, pitch).is_err());
     assert_eq!(b.records.buffer.bytes, cfg.records_bytes(2 * page));
     assert_eq!(b.indices.buffer.bytes, 3 * SPARSE_TOPK * 4);
     assert_eq!(b.lengths.buffer.bytes, 3 * 4);
@@ -895,7 +988,7 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
     assert!(h.prepare(0, &[]).is_err());
     assert!(h.prepare(0, &[1, 2, 3, 4]).is_err());
     assert!(h.prepare(1, &[4]).is_err());
-    h.prepare(0, &[64, 3, 256])?;
+    h.begin(0, &[64, 3, 256])?;
     assert_eq!(h.lengths, [1, 2, 3]);
     for (row, slots) in h.indices.chunks_exact(SPARSE_TOPK).enumerate() {
         assert_eq!(&slots[..=row], &[64, 3, 256][..=row]);

@@ -744,7 +744,6 @@ pub(super) fn check_mounted_input(
     let workspace = plan()?;
     let bytes = workspace.layout.bytes();
     let device = input.norms[0].device;
-    kv::check_storage(device, cfg)?;
     for (norm, name) in input.rank_norms.into_iter().zip(["q_a_norm", "kv_a_norm"]) {
         assert!(std::ptr::eq(
             norm,
@@ -757,6 +756,7 @@ pub(super) fn check_mounted_input(
     let (planes, backing) = workspace.allocate(device, bytes)?;
     let joined = planes.joined.buffer;
     let residual = planes.residual.buffer;
+    kv::check_storage(device, cfg, residual)?;
     assert_eq!(
         joined.bytes,
         3 * (row + row.max(2 * (cfg.q_lora_rank + cfg.kv_lora_rank)))
