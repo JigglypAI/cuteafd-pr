@@ -710,7 +710,7 @@ pub fn generate_mtp_checkpoint(dir: &std::path::Path, eh_code: &str) -> Result<(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn generate_fixture(
+pub(crate) fn generate_fixture(
     dir: &std::path::Path,
     latent: usize,
     vocab: usize,
@@ -787,6 +787,11 @@ fn generate_fixture(
         eh.shape = [256, 512];
         eh.sign_in = "envelope".into();
         signs.push(("envelope", 512, 2, 0));
+        let kv = linears
+            .iter_mut()
+            .find(|p| p.record_name.ends_with(".kv_a_proj_with_mqa.weight"))
+            .unwrap();
+        kv.shape = [latent, 256];
     }
     linears[3].shape = [vocab, 256];
     linears[0].shape = [2048, 256];
