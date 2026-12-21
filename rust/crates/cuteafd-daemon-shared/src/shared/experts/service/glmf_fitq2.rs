@@ -243,3 +243,100 @@ pub fn mount<'a>(
         })
     })
 }
+
+/// Run alone in a fresh process per TP rank. The memory ledger and native
+/// geometry are process-wide. No peer connections or public dispatch needed.
+#[test]
+#[ignore = "requires a local GLM Flash FITQ2 checkpoint and SM121 TP2 exports"]
+fn glmf_fitq2_spark_live_mount() -> Result<()> {
+    use cuteafd_core::{Exl3RowPolicy, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    use cuteafd_loader_plan::plan::{
+        layout::spark_rings_for_ranks,
+        spark_executions::{SparkBackend, admit_family},
+    };
+    use cuteafd_transport::worker_selection::ModelAdmission;
+    use std::env::var;
+
+    let checkpoint = var("CUTEAFD_TEST_GLMF_CHECKPOINT")?;
+    let package = var("CUTEAFD_TEST_GLMF_SPARK_PACKAGE")?;
+    let native = var("CUTEAFD_TEST_GLMF_NATIVE")?;
+    let rank: usize = var("CUTEAFD_TEST_GLMF_RANK")?.parse()?;
+    let world = SparkWorld::canonical(2)?;
+    ensure!(rank < 2, "expected a TP2 rank");
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    let view = CheckpointView::select(Path::new(&checkpoint), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    validate_geometry(&cfg)?;
+    let layers = cfg
+        .dense
+        .iter()
+        .enumerate()
+        .filter_map(|(i, dense)| (!dense).then_some(i))
+        .collect::<Vec<_>>();
+    let backend = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(geometry));
+    let executions = admit_family(
+        "glm5_flash",
+        &backend.exports(),
+        Some(backend.decode_handoff_rows(64)),
+        256,
+        2,
+    )?;
+    let model = ModelAdmission::for_clients(
+        geometry,
+        SparkEndpoint {
+            capacity: 256,
+            ingress: SparkIngress::Bf16,
+            ring_depth: None,
+            partial_reply_bytes: None,
+        },
+        spark_rings_for_ranks(2)?,
+        1,
+        executions,
+    )?;
+    let owners = model.executions.owners().count();
+    let identity = WorkerIdentity::from_view(&view, geometry, world, None)?;
+    let selection = WorkerSelection::new(identity, &layers)?
+        .with_model(model)?
+        .with_fitq_prefill(Policy::Exact);
+
+    // SAFETY: this opt-in test takes the trusted worker library from the local build.
+    let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(native, geometry)? };
+    library.cuda_set_device(0)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let available = library.cuda_allocatable_memory_info()?.0;
+    let before = snapshot();
+    let mounted = mount(
+        device,
+        &view,
+        &selection,
+        world,
+        rank,
+        Path::new(&package),
+        available,
+    )?;
+    let after = snapshot();
+    let resident = mounted.assignment.resident_bytes;
+    let (device_bytes, pinned_bytes) = local::retained_workspace(
+        local::device_bytes(&before, 0),
+        local::device_bytes(&after, 0),
+        resident,
+        before.total(Space::Pinned, -1),
+        after.total(Space::Pinned, -1),
+    )?;
+    assert_eq!(mounted.workers.len(), owners);
+    assert_eq!(device_bytes, mounted.workspace.device_bytes);
+    assert_eq!(pinned_bytes, mounted.workspace.pinned_bytes);
+    println!(
+        "{}",
+        serde_json::json!({
+            "rank": rank, "layers": layers, "owners": owners,
+            "resident_bytes": resident, "workspace_device_bytes": device_bytes,
+            "workspace_pinned_bytes": pinned_bytes, "selection": selection.digest()?,
+        })
+    );
+    Ok(())
+}
