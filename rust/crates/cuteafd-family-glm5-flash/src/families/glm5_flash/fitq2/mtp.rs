@@ -3,7 +3,7 @@
 pub mod kv;
 mod router;
 use super::super::GlmNextConfig;
-use super::{Allocation, DenseWeights};
+use super::{Allocation, DenseWeights, GlmfHead};
 use crate::shared::{
     dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook},
     memory::{
@@ -40,6 +40,8 @@ struct InputWeights<'w, 'a> {
     uv: &'w Allocation<'a>,
     o: &'w CoreWeights<'a>,
     post_norm: &'w Allocation<'a>,
+    head_norm: &'w Allocation<'a>,
+    head: &'w CoreWeights<'a>,
     gate: &'w Allocation<'a>,
     bias: &'w Allocation<'a>,
     shared: [&'w CoreWeights<'a>; 3],
@@ -48,6 +50,7 @@ struct InputWeights<'w, 'a> {
 impl<'w, 'a> InputWeights<'w, 'a> {
     fn new(
         weights: &'w DenseWeights<'a>,
+        target: &'w DenseWeights<'a>,
         cfg: &GlmNextConfig,
     ) -> Result<(Self, Eh<'w, 'a, (), ()>)> {
         let root = format!("model.language_model.layers.{}", cfg.layers);
@@ -122,6 +125,23 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             );
             Ok(w)
         };
+        // NextN owns only the final norm. The vocabulary projection
+        // lives in the lead target arena, even for a BF16 eh_proj.
+        let Some(GlmfHead::K6(head)) = &target.head else {
+            anyhow::bail!("missing GLM Flash FITQ target lm_head");
+        };
+        ensure!(
+            cfg.vocab_size > 0
+                && head.shape == [cfg.vocab_size, cfg.hidden]
+                && head.side == TrellisSide::Output
+                && head.bits == FITQ_Q4K6
+                && head.codebook == Exl3Codebook::FitqF32
+                && [&head.payload, &head.suh, &head.svh]
+                    .iter()
+                    .all(|a| a.device.id == device.id
+                        && std::ptr::eq(a.device.library, device.library)),
+            "expected whole fq6 GLM Flash target lm_head"
+        );
         let width = cfg
             .heads
             .checked_mul(cfg.qk_nope_dim)
@@ -133,6 +153,8 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             .context("invalid MTP values width")?;
         Ok((
             Self {
+                head,
+                head_norm: bf16("shared_head.norm.weight", cfg.hidden)?,
                 gate: bf16(
                     "mlp.gate.weight",
                     cfg.experts
@@ -228,11 +250,13 @@ struct InputWorkspace {
     layout: WeightArenaLayout,
     residual: usize,
     joined: usize,
+    logits: usize,
     scratch: usize,
 }
 
 struct Planes<'a> {
     joined: Allocation<'a>,
+    logits: Allocation<'a>,
     residual: Allocation<'a>,
 }
 
@@ -244,6 +268,12 @@ pub struct MlaInputs {
 }
 
 impl InputWeights<'_, '_> {
+    fn logits_bytes(&self, rows: usize) -> Result<usize> {
+        rows.checked_mul(self.head.shape[0])
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .context("MTP logits size overflow")
+    }
+
     fn mla_sizes(&self, rows: usize) -> Result<[usize; 3]> {
         let bytes = |width: usize| {
             rows.checked_mul(width)
@@ -289,15 +319,18 @@ impl InputWorkspace {
             extents: projection.extents.clone(),
         }
         .packed_bytes()?;
+        let logits = weights.logits_bytes(rows)?;
         let views = [
             ("joined".into(), joined),
             ("residual".into(), residual),
+            ("logits".into(), logits),
             ("trellis".into(), scratch),
         ];
         Ok(Self {
             layout: WeightArenaLayout::new(OWNER, views)?,
             residual,
             joined,
+            logits,
             scratch,
         })
     }
@@ -320,6 +353,7 @@ impl InputWorkspace {
         })?;
         // All views retain the single charged backing, including packed scratch.
         let planes = Planes {
+            logits: arena.view("logits", self.logits)?,
             joined: arena.view("joined", self.joined)?,
             residual: arena.view("residual", self.residual)?,
         };
@@ -338,24 +372,26 @@ pub struct InputProjection<'w, 'a> {
     q_b: Projection<'a>,
     o: Projection<'a>,
     shared: [Projection<'a>; 3],
+    head: Projection<'a>,
     layout: ProjectionLayout,
 }
 
 impl<'w, 'a> InputProjection<'w, 'a> {
     pub fn load(
         weights: &'w DenseWeights<'a>,
+        target: &'w DenseWeights<'a>,
         cfg: &GlmNextConfig,
         programs: &'a Programs<'a>,
         rows: usize,
     ) -> Result<Self> {
-        let (weights, eh) = InputWeights::new(weights, cfg)?;
+        let (weights, eh) = InputWeights::new(weights, target, cfg)?;
         let device = weights.norms[0].device;
         ensure!(rows > 0, "empty MTP projection capacity");
         ensure!(
             std::ptr::eq(device.library, programs.library()),
             "MTP program library mismatch"
         );
-        let load = |w: &CoreWeights<'_>| {
+        let project = |w: &CoreWeights<'_>, dtype| {
             device.run(|| {
                 Projection::load_geometry_bits_base_only(
                     programs,
@@ -365,10 +401,11 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                     w.width(),
                     codebook(w),
                     rows,
-                    TrellisDType::Bf16,
+                    dtype,
                 )
             })
         };
+        let load = |w: &CoreWeights<'_>| project(w, TrellisDType::Bf16);
         let eh = match eh {
             Eh::Native(w, ()) => {
                 // The shared GLM Flash export uses ordered K16 accumulation and
@@ -385,11 +422,12 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         let o = load(weights.o)?;
         let [gate, up, down] = weights.shared;
         let shared = [load(gate)?, load(up)?, load(down)?];
+        let head = project(weights.head, TrellisDType::F32)?;
         let mut layout = ProjectionLayout::new(&mla[0].program, rows)?;
         layout.merge(&ProjectionLayout::new(&mla[1].program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&q_b.program, rows)?)?;
         layout.merge(&ProjectionLayout::new(&o.program, rows)?)?;
-        for program in &shared {
+        for program in shared.iter().chain([&head]) {
             layout.merge(&ProjectionLayout::new(&program.program, rows)?)?;
         }
         if let Eh::Fq6(_, projection) = &eh {
@@ -404,6 +442,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             q_b,
             o,
             shared,
+            head,
             layout,
             workspace,
         })
@@ -430,6 +469,7 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             q_b: self.q_b,
             o: self.o,
             shared: self.shared,
+            head: self.head,
             scratch,
         })
     }
@@ -444,6 +484,7 @@ pub struct InputLane<'w, 'a> {
     q_b: Projection<'a>,
     o: Projection<'a>,
     shared: [Projection<'a>; 3],
+    head: Projection<'a>,
     scratch: ProjectionScratch<'a>,
 }
 
@@ -578,8 +619,12 @@ impl InputLane<'_, '_> {
 }
 
 #[cfg(test)]
-pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfig) -> Result<()> {
-    let (input, eh) = InputWeights::new(weights, cfg)?;
+pub(super) fn check_mounted_input(
+    weights: &DenseWeights<'_>,
+    target: &DenseWeights<'_>,
+    cfg: &GlmNextConfig,
+) -> Result<()> {
+    let (input, eh) = InputWeights::new(weights, target, cfg)?;
     let scratch = |w: &CoreWeights<'_>| -> Result<_> {
         let s = ProjectionScratchLayout::for_exact_core(
             w.shape[1],
@@ -649,6 +694,20 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     ));
     merged.merge(&scratch(input.q_b)?)?;
     merged.merge(&scratch(input.o)?)?;
+    merged.merge(&scratch(input.head)?)?;
+    assert!(matches!(&target.head, Some(GlmfHead::K6(head)) if std::ptr::eq(head, input.head)));
+    assert!(std::ptr::eq(
+        input.head_norm,
+        &weights.exact[&format!(
+            "model.language_model.layers.{}.shared_head.norm.weight",
+            cfg.layers
+        )]
+    ));
+    assert!(InputWeights::new(weights, weights, cfg).is_err());
+    let mut wrong = cfg.clone();
+    wrong.vocab_size += 1;
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
+    assert!(input.logits_bytes(usize::MAX).is_err());
     assert!(std::ptr::eq(
         input.post_norm,
         &weights.exact[&format!(
@@ -674,10 +733,10 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     }
     let mut wrong = cfg.clone();
     wrong.experts += 1;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     let mut wrong = cfg.clone();
     wrong.moe_intermediate *= 2;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     if let Some(layout) = layout {
         merged.merge(&layout)?;
     }
@@ -706,9 +765,18 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     assert_eq!(joined.ptr as usize + joined.bytes, residual.ptr as usize);
     assert_eq!(
         residual.ptr as usize + residual.bytes,
+        planes.logits.buffer.ptr as usize
+    );
+    let logits = planes.logits.buffer;
+    assert_eq!(logits.bytes, 3 * cfg.vocab_size * 4);
+    assert_eq!(
+        logits.ptr as usize + logits.bytes,
         backing.buffer.ptr as usize
     );
-    assert_eq!(bytes, joined.bytes + residual.bytes + backing.buffer.bytes);
+    assert_eq!(
+        bytes,
+        joined.bytes + residual.bytes + logits.bytes + backing.buffer.bytes
+    );
     merged.bind_packed(device, backing)?;
     for rows in [1, 3] {
         let [x, q, k] = input.mla_views(rows, joined)?;
@@ -728,22 +796,28 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     }
     let mut wrong = cfg.clone();
     wrong.heads *= 2;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     wrong.heads = usize::MAX;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     let mut wrong = cfg.clone();
     wrong.kv_lora_rank *= 2;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     // Use mounted storage only for input bounds checks, without reading it.
     let embedding = view(payload, 0, 3 * row)?;
-    let target = view(payload, 3 * row, 3 * row)?;
-    let (pitch, right) = input.check_planes(3, embedding, target, joined, residual)?;
+    let target_rows = view(payload, 3 * row, 3 * row)?;
+    let (pitch, right) = input.check_planes(3, embedding, target_rows, joined, residual)?;
     assert_eq!(pitch, row);
     assert_eq!(right.ptr as usize, joined.ptr as usize + row);
     assert_eq!(right.bytes, 5 * row);
     assert!(
         input
-            .check_planes(3, embedding, target, view(joined, 0, 5 * row)?, residual)
+            .check_planes(
+                3,
+                embedding,
+                target_rows,
+                view(joined, 0, 5 * row)?,
+                residual
+            )
             .is_err()
     );
     assert!(
@@ -751,7 +825,7 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
             .check_planes(
                 3,
                 embedding,
-                target,
+                target_rows,
                 joined,
                 view(residual, 0, 3 * row - 1)?
             )
@@ -759,9 +833,9 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
     );
     let mut wrong = cfg.clone();
     wrong.v_head_dim *= 2;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     wrong = cfg.clone();
     wrong.hidden *= 2;
-    assert!(InputWeights::new(weights, &wrong).is_err());
+    assert!(InputWeights::new(weights, target, &wrong).is_err());
     Ok(())
 }

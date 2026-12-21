@@ -536,7 +536,7 @@ mod tests {
             assert!(weights.head.is_none());
             assert_eq!(weights.layers.len(), 1);
             let cfg = super::super::GlmNextConfig::from_hf(&view.config()?)?;
-            mtp::check_mounted_input(&weights, &cfg)?;
+            mtp::check_mounted_input(&weights, &mounted[0], &cfg)?;
             let mut reference = HostArenaSink::new(plan.layout().clone());
             let mut dense = stage(&plan, &mut reference)?;
             let check = |name: &str, buf: cuteafd_ffi::CuteafdDeviceBuffer| -> Result<()> {
@@ -555,7 +555,7 @@ mod tests {
                 let programs = library.programs()?;
                 // The memory fixture has no AOT projection. Reject the absent
                 // program at load time, before the first draft step.
-                let err = mtp::InputProjection::load(&weights, &cfg, &programs, 3)
+                let err = mtp::InputProjection::load(&weights, &mounted[0], &cfg, &programs, 3)
                     .err()
                     .expect("missing BF16 program accepted");
                 assert!(

@@ -323,13 +323,14 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
     /// Bind the family rank norms, private record writer, absorption and decode reader.
     pub fn load(
         weights: &'w DenseWeights<'a>,
+        target: &'w DenseWeights<'a>,
         cfg: &GlmNextConfig,
         programs: &'a Programs<'a>,
         package: &Path,
         rows: usize,
         capacity: usize,
     ) -> Result<Self> {
-        let input = InputProjection::load(weights, cfg, programs, rows)?;
+        let input = InputProjection::load(weights, target, cfg, programs, rows)?;
         ensure!(
             cfg.kv_cache == programs.mla_record() && !cfg.kv_cache.is_bms(),
             "MTP requires matching non-BMS MLA programs"
@@ -558,6 +559,14 @@ pub struct MlaLane<'s, 'w, 'a> {
     buffers: Buffers<'a>,
 }
 
+/// Views of the active rows, valid until the next lane launch.
+pub struct NextNOutput {
+    /// BF16 [rows, hidden] before shared_head.norm, for feedback.
+    pub hidden: Buffer,
+    /// FP32 [rows, vocab] from the target's resident head.
+    pub logits: Buffer,
+}
+
 impl MlaLane<'_, '_, '_> {
     /// Only slots successfully written on this lane are initialized.
     pub fn records(&self) -> Buffer {
@@ -565,8 +574,8 @@ impl MlaLane<'_, '_, '_> {
     }
 
     /// Retain the first `keep` records from the previous step, then append
-    /// consecutive rows in logical order. Returns BF16 hidden rows before
-    /// shared_head.norm. Consume them on this stream before lane reuse.
+    /// consecutive rows in logical order. Consume both outputs on this stream
+    /// before lane reuse. Copy feedback out before passing it as a new input.
     /// A partial launch error retires the suffix, preserving only the prefix.
     ///
     /// # Safety
@@ -579,13 +588,18 @@ impl MlaLane<'_, '_, '_> {
         slots: &[i64],
         embedding: Buffer,
         target: Buffer,
-    ) -> Result<Buffer> {
+    ) -> Result<NextNOutput> {
         let stream = self.stream;
         let b = &mut self.buffers;
         b.check_slots(slots)?;
         let rows = slots.len();
         let [q_b, query, values] = b.head_views(rows)?;
         let latent = view(b.latent.buffer, 0, query.bytes)?;
+        let logits = view(
+            self.input.planes.logits.buffer,
+            0,
+            self.input.weights.logits_bytes(rows)?,
+        )?;
         b.history.prepare(keep, slots)?;
         b.history.slots.truncate(keep);
         let count = Scalar::I32(i32::try_from(rows)?);
@@ -770,7 +784,32 @@ impl MlaLane<'_, '_, '_> {
                     stream.raw,
                 )?;
             }
-            Ok(shared)
+            // Preserve the BF16 residual for feedback. The FFN sum has
+            // retired on this stream, so its plane can hold normalized rows.
+            // SAFETY: shared and normalized are disjoint active H-wide views.
+            unsafe {
+                device.library.glm_dflash_rmsnorm(
+                    shared.ptr,
+                    w.head_norm.buffer.ptr,
+                    normalized.ptr,
+                    rows,
+                    w.hidden,
+                    w.eps,
+                    stream.raw,
+                )?;
+            }
+            self.input.head.local(
+                rows,
+                normalized,
+                w.head,
+                &self.input.scratch,
+                logits,
+                stream.raw,
+            )?;
+            Ok(NextNOutput {
+                hidden: shared,
+                logits,
+            })
         })?;
         b.history.slots.extend(slots.iter().map(|&s| s as i32));
         Ok(written)
