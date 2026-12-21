@@ -772,6 +772,17 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
     capture_with_remote_arenas(stage, inputs, worker_samples, &BTreeMap::new(), sample_device, graph_charge)
 }
 
+// Keep the admitted Growth reservations alongside the Ready worker session.
+// They describe a different phase and must never be added to retained owners.
+// Dashboard domain order need not match Spark rank order.
+fn growth_domain<'a>(inputs: &'a Value, id: &str) -> Option<&'a Value> {
+    let mut domains = inputs["memory_dashboard_plan"]["domains"].as_array()?.iter()
+        .filter(|domain| domain["id"] == id);
+    let domain = domains.next()?;
+    (domains.next().is_none() && domain["phase"] == "Growth" && domain["items"].is_array())
+        .then_some(domain)
+}
+
 fn capture_with_remote_arenas(
     stage: &str,
     inputs: &Value,
@@ -813,6 +824,12 @@ fn capture_with_remote_arenas(
                 remote_arena_samples.get(&rank).copied(),
             );
             record["rank"] = rank.into();
+            if stage == "ready" {
+                record["provenance"]["planner"] = json!({
+                    "admitted": value,
+                    "growth_domain": growth_domain(inputs, id),
+                });
+            }
             rows.push(record);
         }
     }
@@ -1676,7 +1693,17 @@ mod tests {
             let spark = rows.iter().find(|row| row["device"] == "spark0").unwrap();
             assert!(spark["measured_bytes"].is_null() && spark["charged_bytes"].is_null());
             assert!(spark["unavailable_reason"].is_string());
+            let planner = &spark["provenance"]["planner"];
+            if stage == "ready" {
+                assert_eq!(planner["admitted"], inputs["device.spark0"]);
+                assert_eq!(planner["growth_domain"], domains[2]);
+            } else {
+                assert!(planner.is_null());
+            }
         }
+        let mut ambiguous = inputs.clone();
+        ambiguous["memory_dashboard_plan"]["domains"].as_array_mut().unwrap().push(domains[2].clone());
+        assert!(growth_domain(&ambiguous, "spark0").is_none());
     }
 
     /// No registered device identity means there is no physical sample to take.
