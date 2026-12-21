@@ -144,6 +144,17 @@ def core_variants(role: str, weights: str, build_kind: str = "development") -> t
     return (False, True) if build_kind == "release" and role == "spark" and weights != "nvfp4" else (False,)
 
 
+def package_core_variants(args, base, layouts, wire):
+    kind = os.environ.get("CUTEAFD_BUILD_KIND", "development") if (
+        args.role == "spark" and base.weights != "nvfp4") else "development"
+    if getattr(args, "wip_nano_reply", False):
+        if (kind != "development" or args.role != "spark" or args.geometry != "nemochonk_nano"
+                or base.weights != "mxfp4" or not wire or layouts != ["tp1"]):
+            raise ValueError("--wip-nano-reply requires a development Nano MXFP4 TP1 wire worker")
+        return (False, True)
+    return core_variants(args.role, base.weights, kind)
+
+
 def segment_replies(weights: str) -> bool:
     """Whether a row-addressed program also gets a compressed-reply producer.
     SparkInfer's reply layout refuses row-addressed MXFP8, so MXFP8 merged waves
@@ -888,6 +899,7 @@ def build(args: argparse.Namespace) -> None:
     layouts = package_layouts(base, args)
     kind = input_kind(args.role, base.weights, args.input)
     wire, nvfp4_input = kind == "wire", kind == "nvfp4"
+    variants = package_core_variants(args, base, layouts, wire)
     # Exact NVFP4 wire input (fp8_moe ``input_kind``); None keeps the legacy wire bool.
     fork_kind = "nvfp4" if nvfp4_input else None
     if args.output.exists():
@@ -905,8 +917,6 @@ def build(args: argparse.Namespace) -> None:
         compiled_widths = {}
         for layout in layouts:
             tp, g = layout_geometry(base, layout)
-            # Only Spark non-NVFP4 packages add release compressed-reply core variants;
-            # skip reading CUTEAFD_BUILD_KIND otherwise so WIP and release share one entry.
             # TP is inspection metadata; kernels, routes and scratch use slice.
             # Preserve a distinct bridge (and its TP info word) per destination.
             compile_key = (g.slice, g.kind, wire, *(("nvfp4",) if nvfp4_input else ()), tuple(capacities), g.hidden, g.experts, g.top_k,
@@ -914,9 +924,7 @@ def build(args: argparse.Namespace) -> None:
                            *activation_params(g.activation, g.weights, getattr(g, "swiglu_alpha", None),
                                               getattr(g, "swiglu_beta", None), g.swiglu_limit), ABI_VERSION,
                            _pinned_sparkinfer.REVISION, props.major, props.minor, props.multi_processor_count,
-                           tuple(core_variants(args.role, g.weights,
-                                               os.environ.get("CUTEAFD_BUILD_KIND", "development")
-                                               if args.role == "spark" and g.weights != "nvfp4" else "development")))
+                           variants)
             identity = hashlib.sha256(json.dumps(compile_key).encode()).hexdigest()[:20]
             reused = compiled_widths.get(compile_key)
             raw = args.build_dir / args.geometry / f"width{g.slice}-{identity}"
@@ -932,9 +940,7 @@ def build(args: argparse.Namespace) -> None:
             if args.role == "spark":
                 exports += [(SEGMENT_MAX_ROWS, form, True) for form in segmented_forms(g, wire, nvfp4_a4_fused())]
             exports = [(c, f, s, core) for c, f, s in exports
-                       for core in core_variants(args.role, g.weights,
-                                                 os.environ.get("CUTEAFD_BUILD_KIND", "development")
-                                                 if args.role == "spark" and g.weights != "nvfp4" else "development")]
+                       for core in variants]
             exports = [(c, f, s, core) for c, f, s, core in exports if not (s and core) or segment_replies(g.weights)]
             act_params = list(activation_params(g.activation, g.weights, getattr(g, "swiglu_alpha", None),
                                                 getattr(g, "swiglu_beta", None), g.swiglu_limit))
@@ -1083,6 +1089,7 @@ def command_line() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("build")
+    create.add_argument("--wip-nano-reply", action="store_true", help=argparse.SUPPRESS)
     create.add_argument("--role", choices=sorted(ROLE_COMPUTE), required=True)
     create.add_argument("--geometry", choices=("mimo", "mimop", "mimof", "glm", "glmf", "qwen4", "glm_nvfp4", "glmf_nvfp4",
                                                "qwen4_nvfp4", "glm_nvfp4a4", "glmf_nvfp4a4", "qwen4_nvfp4a4",

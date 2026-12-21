@@ -320,3 +320,34 @@ void _mlir_prog_seg(void** args, int32_t num_args) {
                 assert lib.cuteafd_fp8moe_launch(ctx, 128, bad, 1, None) == 1
         finally:
             lib.cuteafd_fp8moe_destroy(ctx)
+
+
+def test_nano_reply_wip_scope(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+    import export_b12x_dsv4_aot as union
+
+    package = _load_packager()
+    args = package.command_line().parse_args([
+        "build", "--role", "spark", "--geometry", "nemochonk_nano", "--layouts", "tp1",
+        "--exact-slices", "--wip-nano-reply", "--build-dir", ".", "--output", ".",
+        "--cuda-include", ".", "--cuda-libdir", ".", "--runtime", ".",
+    ])
+    worker = types.SimpleNamespace(major=12, minor=1)
+    table = union.parse_args(["--output-dir", str(tmp_path), "--capability", "121",
+                              "--geometry", "expert_reply", "--wip-nano-reply"])
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", "development")
+    layouts = package.package_layouts(_geom(), args)
+    assert package.package_core_variants(args, _geom(), layouts, True) == (False, True)
+    assert union.validated_geometries(table, worker) == ["expert_reply"]
+    with pytest.raises(ValueError, match="--wip-nano-reply"):
+        union.validated_geometries(table, types.SimpleNamespace(major=12, minor=0))
+    for change, scope, wire in [({"role": "coordinator"}, layouts, True),
+                                ({"geometry": "nemochonk_flash"}, layouts, True),
+                                ({}, ["tp2"], True), ({}, layouts, False)]:
+        with pytest.raises(ValueError, match="--wip-nano-reply"):
+            package.package_core_variants(types.SimpleNamespace(**(vars(args) | change)), _geom(), scope, wire)
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", "release")
+    with pytest.raises(ValueError, match="--wip-nano-reply"):
+        package.package_core_variants(args, _geom(), layouts, True)
+    with pytest.raises(ValueError, match="--wip-nano-reply"):
+        union.validated_geometries(table, worker)

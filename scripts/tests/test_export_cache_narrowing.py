@@ -639,6 +639,10 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         "CUTEAFD_WIP_MIMO_AOT": "ON",
         "CUTEAFD_WIP_EXPERT_FAMILIES": "glmf:fp8;mimo:fp8",
     }
+    nano = {"CUTEAFD_WIP_EXPERT_FAMILIES": "nemochonk_nano:mxfp4"}
+    normal = _eval_wip_native_key(src, "expert", nano)
+    assert normal == _eval_wip_native_key(src, "expert", {**nano, "CUTEAFD_WIP_NANO_REPLY": "OFF"})
+    assert normal != _eval_wip_native_key(src, "expert", {**nano, "CUTEAFD_WIP_NANO_REPLY": "ON"})
     ergo = {"CUTEAFD_WIP_ERGO_AOT": "ON"}
     normal = _eval_wip_native_key(src, "coordinator", ergo)
     assert normal == _eval_wip_native_key(src, "coordinator", {**ergo, "CUTEAFD_WIP_ERGO_BMS": "OFF"})

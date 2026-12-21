@@ -354,6 +354,7 @@ wip_native_key() {
       "$coordinator_aot" "$xgrammar" "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
       "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
       "$exlr8_aot" "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
+    [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'nano-reply ON\n'
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'

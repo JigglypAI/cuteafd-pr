@@ -3607,8 +3607,13 @@ def require_p3c_k3_kv():
 
 
 def validated_geometries(args, props):
-    """Check private Ergo export scope before loading the compiler dependencies."""
+    """Check private export scope before loading the compiler dependencies."""
     geometries = list(dict.fromkeys(name.strip() for name in args.geometry.split(",") if name.strip()))
+    if getattr(args, "wip_nano_reply", False):
+        if (os.environ.get("CUTEAFD_BUILD_KIND") != "development"
+                or (props.major, props.minor) != (12, 1)
+                or "expert_reply" not in geometries or args.only is not None):
+            raise ValueError("--wip-nano-reply requires the development SM121 expert reply table")
     if getattr(args, "ergo_bms_only", False):
         if (geometries != ["ergo_attention"] or (props.major, props.minor) != (12, 0)
                 or args.only is not None or args.live_rows or args.context_split != "off"):
@@ -3777,9 +3782,12 @@ def build_worklist(args, props):
                         work.append((name, f"native_h{width}_{format}", "expert_reply",
                                      {"max_rows": args.prefill_rows},
                                      lambda w=width, f=format: compile_native_reply_aot(w, f)))
+            nano_reply = getattr(args, "wip_nano_reply", False)
+            if nano_reply or os.environ.get("CUTEAFD_BUILD_KIND") == "release":
                 from b12x.integration.cuteafd.expert_reply import compile_fp8_reply_aot
                 from b12x.integration.cuteafd.fp8_moe import GEOMETRIES as FP8_GEOMETRIES
-                for width, topk in sorted({(g.hidden, g.top_k) for g in FP8_GEOMETRIES.values()}):
+                targets = [FP8_GEOMETRIES["nemochonk_nano"]] if nano_reply else FP8_GEOMETRIES.values()
+                for width, topk in sorted({(g.hidden, g.top_k) for g in targets}):
                     for format in (1, 2):
                         for segmented in (False, True):
                             suffix = f"fp8_h{width}_k{topk}_{format}" + ("_segmented" if segmented else "")
@@ -4654,6 +4662,7 @@ def parse_args(argv=None):
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
     parser.add_argument("--ergo-bms-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--wip-nano-reply", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wip-ergo-bms", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")

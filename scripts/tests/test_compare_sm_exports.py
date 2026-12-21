@@ -1724,8 +1724,8 @@ def test_routed_core_policy_is_the_packages_source_policy(tmp_path, monkeypatch,
     expected = (False, True) if build_kind == "release" and role == "spark" and weights != "nvfp4" else (False,)
     assert package.core_variants(role, weights, build_kind) == expected
     assert compare_sm.routed_core_variants(package, role, weights) == expected
-    source = Path(package.__file__).read_text()
-    assert 'for core in core_variants(args.role, g.weights,' in source
+    assert package.package_core_variants(SimpleNamespace(role=role), SimpleNamespace(weights=weights),
+                                         ["tp1"], role == "spark") == expected
     # A source comparison must follow a changed policy, not a cached candidate list.
     path = tmp_path / "package.py"
     path.write_text("def core_variants(role):\n    return (True,) if role == 'spark' else (False, True)\n")

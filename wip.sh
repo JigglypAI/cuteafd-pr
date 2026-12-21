@@ -366,6 +366,14 @@ if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
   [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
   wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
 fi
+case "${CUTEAFD_WIP_NANO_REPLY:-OFF}" in
+  OFF) ;;
+  ON)
+    [[ "$role" != coordinator && -z "$from_slot" && "${CUTEAFD_WIP_EXPERT_FAMILIES:-}" == nemochonk_nano:mxfp4 ]] ||
+      release_die "CUTEAFD_WIP_NANO_REPLY requires a fresh Nano MXFP4 expert or both build"
+    ;;
+  *) release_die "CUTEAFD_WIP_NANO_REPLY must be ON or OFF" ;;
+esac
 # Private qualification is an addition to the full coordinator table, never a slot copy.
 case "${CUTEAFD_WIP_ERGO_BMS:-OFF}" in
   OFF) ;;
@@ -523,6 +531,7 @@ wip_print_build_key_inputs() {
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   # The immutable slot identifies the pair. Toggling BMS requires a fresh
   # slot even though the Spark role can reuse its ordinary native cache.
+  [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_NANO_REPLY=ON\n'
   [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_ERGO_BMS=ON\n'
   [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
 }
@@ -2363,7 +2372,7 @@ build_expert() (
   local build_command
   # Only the SM120 coordinator exports BMS. Override any persistent
   # container setting for the SM121 expert, including in a paired build.
-  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_PMUL_AOT_DIR=${wip_pmul_spark:+/wip/pmul-native/$wip_pmul_spark}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_FITQ_SROW_BYTES=${CUTEAFD_WIP_FITQ_SROW_BYTES:-}' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_LING3_SPARK_WORLDS:+ -e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'}${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUTEAFD_PMUL_AOT_DIR=${wip_pmul_spark:+/wip/pmul-native/$wip_pmul_spark}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_FITQ_SROW_BYTES=${CUTEAFD_WIP_FITQ_SROW_BYTES:-}' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_LING3_SPARK_WORLDS:+ -e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'}${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
   local seed_root
