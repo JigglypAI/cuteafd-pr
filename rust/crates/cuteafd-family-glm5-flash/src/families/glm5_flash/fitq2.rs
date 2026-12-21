@@ -287,6 +287,8 @@ pub fn load_dense<'a>(
         })?;
         stats.peak_transient_bytes = stats.peak_transient_bytes.max(a.pinned);
     }
+    // Release the pinned MLA reader before the routed staging budget takes over.
+    drop(dense);
     let routed = plan
         .mtp_routed()
         .map(|r| stage_routed_layer(plan.snapshot(), r, &mut sink))
