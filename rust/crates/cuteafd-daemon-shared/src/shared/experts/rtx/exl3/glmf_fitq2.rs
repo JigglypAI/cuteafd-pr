@@ -4,6 +4,7 @@
 //! Builds GLM Flash `fq2+fq3` plans once and delegates manifest validation,
 //! aligned workspace sizing, residency building, and rank-wide arena mounting
 //! straight into [`super::fitq2`].
+pub mod draft;
 use super::{Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{experts::exl3::glmf_fitq2 as staging, memory::device::Device};
 use anyhow::{Result, ensure};

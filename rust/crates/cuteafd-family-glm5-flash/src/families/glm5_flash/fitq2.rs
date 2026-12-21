@@ -1,11 +1,12 @@
 //! Mount a placed native dense shard independently of serving qualification.
 use super::head::GlmfHead;
+use crate::shared::experts::rtx::exl3::glmf_fitq2::draft::DraftBank;
 pub mod mtp;
 mod routed;
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
-        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagedRoutedLayer, StagingStats,
+        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
         stage_dense_projections, stage_exact_tensors, stage_routed_layer, take_dense_weights,
     },
     memory::{
@@ -244,7 +245,7 @@ fn solve_split<'a>(
 /// Keys inside each layer match GlmfLayer::core. The exact map holds raw
 /// checkpoint views and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
-    pub mtp_routed: Option<StagedRoutedLayer<'a>>,
+    pub mtp_routed: Option<DraftBank<'a>>,
     pub head: Option<GlmfHead<'a>>,
     pub layers: BTreeMap<usize, BTreeMap<String, CoreWeights<'a>>>,
     pub exact: BTreeMap<String, Allocation<'a>>,
@@ -381,20 +382,14 @@ fn load_dense<'a>(
             r.transient_expert_staging_bytes
         );
         stats = combined_stats(stats, staged);
-        let mut buffers = BTreeMap::new();
         for (name, _) in &r.arena_regions {
-            buffers.insert(
-                name.clone(),
-                exact
-                    .remove(name)
-                    .with_context(|| format!("missing MTP routed buffer {name}"))?,
-            );
+            exact
+                .remove(name)
+                .with_context(|| format!("missing MTP routed buffer {name}"))?;
         }
-        Some(StagedRoutedLayer {
-            layer_prefix: r.layer_prefix.clone(),
-            buffers,
-            stats: staged,
-        })
+        // SAFETY: DenseRank::mtp checked every absolute NextN record. This
+        // exact plan was staged above and into_allocations verified coverage.
+        Some(unsafe { DraftBank::mounted(r, arena, staged)? })
     } else {
         None
     };
@@ -597,6 +592,20 @@ mod tests {
             let bank_stats = stage_routed_layer(view.snapshot(), bank, &mut host)?;
             host.verify_complete()?;
             assert_eq!(bank_stats, routed.stats);
+            assert_eq!(routed.layer(), cfg.layers);
+            assert_eq!(
+                routed.tiers(),
+                cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5_Q2K3P5_TIERS
+            );
+            // This generated checkpoint exercises real mounted views, but
+            // its miniature dimensions must never reach a native launch.
+            assert!(
+                routed
+                    .requests(dir.path(), 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("geometry")
+            );
             dense.peak_transient_bytes =
                 dense.peak_transient_bytes.max(plan.absorptions()[0].pinned);
             assert_ne!(dense.peak_transient_bytes, bank_stats.peak_transient_bytes);
@@ -615,8 +624,20 @@ mod tests {
             );
             // Exercise both orders so a larger second pass must raise the measured peak.
             assert_eq!(combined_stats(bank_stats, dense), weights.stats);
-            for (name, _) in &bank.arena_regions {
+            // Reconstruct the arena base from an MLA view. The routed
+            // executor must use the exact admitted offsets in that same arena.
+            let uk = "model.language_model.layers.2.w_uk";
+            let base =
+                weights.exact[uk].buffer.ptr as usize - plan.layout().view(uk).unwrap().offset();
+            drop(weights.layers);
+            drop(weights.exact);
+            for (name, bytes) in &bank.arena_regions {
                 let buf = routed.buffer(name)?;
+                assert_eq!(
+                    buf.ptr as usize,
+                    base + plan.layout().view(name).unwrap().offset()
+                );
+                assert_eq!(buf.bytes, *bytes);
                 let mut got = vec![0; buf.bytes];
                 library.copy_d2h_quiescent(&mut got, buf)?;
                 assert_eq!(got, host.view_bytes(name)?);

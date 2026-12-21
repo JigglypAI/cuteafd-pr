@@ -1,11 +1,16 @@
 //! Single-rank NoPE draft records. The target's slot and record arenas are never borrowed.
 use super::super::super::engine::{DECODE_ROWS, SPARSE_TOPK};
+use super::super::DraftBank;
 use super::router::Router;
 use super::*;
+use crate::shared::experts::rtx::{
+    ExchangeDtype, ExpertInput, FusedCombine, Routes, RtxExpertLayer, exl3::Exl3Tp2,
+};
 use crate::shared::memory::weight_arena::DeviceArena;
 use cuteafd_core::PhysicalKvLayout;
 use cuteafd_core::coordinator_programs::{AttentionReductionPlan, attention_plan_scratch};
 use cuteafd_ffi::programs::{Program, Scalar};
+use std::path::{Path, PathBuf};
 
 const KV: &str = "glmf/draft/mtp/records";
 const WORK: &str = "glmf/draft/mtp/rank-norm";
@@ -290,15 +295,19 @@ impl Buffers<'_> {
     }
 }
 
-/// Exact physical charges for three independently named backings.
+/// Physical charges for MLA, input and the separate RTX scratch and output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MlaBytes {
     pub input: usize,
     pub records: usize,
     pub writer: usize,
+    pub experts: [usize; 2],
 }
 
 pub struct MlaProjection<'w, 'a> {
+    bank: &'w DraftBank<'a>,
+    package: PathBuf,
+    requests: [usize; 2],
     input: InputProjection<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
@@ -316,6 +325,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         weights: &'w DenseWeights<'a>,
         cfg: &GlmNextConfig,
         programs: &'a Programs<'a>,
+        package: &Path,
         rows: usize,
         capacity: usize,
     ) -> Result<Self> {
@@ -327,6 +337,12 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         let cap = super::super::super::engine::decode_cap(rows);
         let name = format!("glmf_stage_rank_norm_{cap}");
         let device = input.weights.input_norm.device;
+        let bank = weights.mtp_routed.as_ref().context("missing NextN bank")?;
+        ensure!(
+            bank.device().id == device.id && std::ptr::eq(bank.device().library, device.library),
+            "NextN bank and input device differ"
+        );
+        let requests = bank.requests(package, rows)?;
         let writer = device.run(|| {
             programs.program(
                 &name,
@@ -456,6 +472,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         let absorb = head_stage("absorb", "qk_nope_dim", cfg.qk_nope_dim)?;
         let values = head_stage("values", "v_head_dim", cfg.v_head_dim)?;
         Ok(Self {
+            bank,
+            package: package.to_owned(),
+            requests,
             reader,
             plan,
             absorb,
@@ -473,6 +492,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             input: self.input.workspace_bytes(),
             records: self.storage.kv.bytes(),
             writer: self.storage.work.bytes(),
+            experts: self.requests,
         }
     }
 
@@ -488,6 +508,10 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             device.id == stream.device.id && std::ptr::eq(device.library, stream.device.library),
             "MTP upload stream device mismatch"
         );
+        let experts = self
+            .bank
+            .execution(&self.package, self.input.rows, admitted.experts)?;
+        let combine = FusedCombine::new(device.library, ExchangeDtype::Bf16)?;
         let input = self.input.bind(admitted.input)?;
         let buffers = self
             .storage
@@ -501,6 +525,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             Ok(())
         })?;
         Ok(MlaLane {
+            experts,
+            combine,
+            layer: self.bank.layer(),
             stream,
             reader: self.reader,
             plan: self.plan,
@@ -517,6 +544,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
 
 pub struct MlaLane<'s, 'w, 'a> {
     stream: &'s Stream<'a>,
+    layer: usize,
+    experts: Exl3Tp2<'a>,
+    combine: FusedCombine<'a>,
     input: InputLane<'w, 'a>,
     writer: Program<'a>,
     absorb: Program<'a>,
@@ -528,21 +558,6 @@ pub struct MlaLane<'s, 'w, 'a> {
     buffers: Buffers<'a>,
 }
 
-/// Active views for the mounted MTP expert bank and final combine.
-pub struct WrittenRows {
-    /// Envelope plus attention delta.
-    pub residual: Buffer,
-    /// Post-attention RMSNorm, shared by both FFN branches.
-    pub normalized: Buffer,
-    /// Shared expert output before any routed contribution or residual add.
-    pub shared: Buffer,
-    /// FP8 K32 rows with inline UE8M0 scales.
-    pub wire: Buffer,
-    /// Expert IDs and scaled sigmoid weights, each `[rows, topk]`.
-    pub route_ids: Buffer,
-    pub route_weights: Buffer,
-}
-
 impl MlaLane<'_, '_, '_> {
     /// Only slots successfully written on this lane are initialized.
     pub fn records(&self) -> Buffer {
@@ -550,7 +565,8 @@ impl MlaLane<'_, '_, '_> {
     }
 
     /// Retain the first `keep` records from the previous step, then append
-    /// consecutive rows in logical order. Consume returned views before reuse.
+    /// consecutive rows in logical order. Returns BF16 hidden rows before
+    /// shared_head.norm. Consume them on this stream before lane reuse.
     /// A partial launch error retires the suffix, preserving only the prefix.
     ///
     /// # Safety
@@ -563,7 +579,7 @@ impl MlaLane<'_, '_, '_> {
         slots: &[i64],
         embedding: Buffer,
         target: Buffer,
-    ) -> Result<WrittenRows> {
+    ) -> Result<Buffer> {
         let stream = self.stream;
         let b = &mut self.buffers;
         b.check_slots(slots)?;
@@ -714,19 +730,47 @@ impl MlaLane<'_, '_, '_> {
                 shared,
                 stream.raw,
             )?;
-            // The quantizer's unused MMA scale pointer borrows the retired
-            // absorbed query. No new suffix is published on a routing error.
+            // SparkInfer compile_glmf_expert_input_quant_aot uses wire_rows:
+            // scale_mma_ptr is an unused ABI slot with no scale storage.
+            // Pass the live, retired query pointer as in target scratch reuse.
             let [wire, route_ids, route_weights] =
                 self.router
                     .launch(stream, w, rows, normalized, b.scratch.buffer, query)?;
-            Ok(WrittenRows {
-                wire,
-                route_ids,
-                route_weights,
-                residual,
-                normalized,
-                shared,
-            })
+            // SAFETY: router and bank share the checked GLM geometry. The
+            // whole rank reads the FP8 K32 wire and both [rows, topk] tables
+            // on this stream. No peer waits are involved.
+            unsafe {
+                self.experts.enqueue(
+                    self.layer,
+                    rows,
+                    ExpertInput::Fp8K32(wire.ptr),
+                    Routes {
+                        ids: route_ids.ptr,
+                        weights: route_weights.ptr,
+                    },
+                    stream.raw,
+                    &mut || {},
+                )?;
+                // Match the whole RTX FFN: BF16(FP32(routed) + FP32(shared)).
+                // The normalized plane retired at quantization. Then reuse
+                // shared for the non-mHC residual sum, all three planes disjoint.
+                self.combine.partial(
+                    self.experts.output().cast(),
+                    shared.ptr.cast(),
+                    normalized.ptr,
+                    rows,
+                    w.hidden,
+                    stream.raw,
+                )?;
+                self.shared.add.launch(
+                    residual,
+                    normalized,
+                    shared,
+                    shared.bytes / 2,
+                    stream.raw,
+                )?;
+            }
+            Ok(shared)
         })?;
         b.history.slots.extend(slots.iter().map(|&s| s as i32));
         Ok(written)

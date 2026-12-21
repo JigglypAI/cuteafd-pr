@@ -55,7 +55,7 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             weights
                 .mtp_routed
                 .as_ref()
-                .is_some_and(|r| r.layer_prefix == format!("{root}.mlp")),
+                .is_some_and(|r| r.layer() == cfg.layers),
             "expected GLM Flash FITQ draft weights"
         );
         let packed = weights
