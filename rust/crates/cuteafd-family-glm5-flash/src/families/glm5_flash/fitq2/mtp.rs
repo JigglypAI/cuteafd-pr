@@ -1,5 +1,6 @@
 //! The single-rank FITQ2 NextN input step. The caller supplies aligned
 //! next-token embeddings and target hidden rows, both BF16.
+mod index;
 pub mod kv;
 mod router;
 use super::super::GlmNextConfig;
@@ -36,6 +37,8 @@ struct InputWeights<'w, 'a> {
     eps: f32,
     input_norm: &'w Allocation<'a>,
     mla: [&'w CoreWeights<'a>; 2],
+    index: [&'w Allocation<'a>; 5],
+    index_heads: usize,
     q_b: &'w CoreWeights<'a>,
     uk: &'w Allocation<'a>,
     uv: &'w Allocation<'a>,
@@ -127,6 +130,38 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             );
             Ok(w)
         };
+        // DenseRank checked the BF16 source shapes and concatenated
+        // wk | weights_proj | gate without changing dtype. Recover the head
+        // count from the mounted query since GlmNextConfig omits it.
+        let dim = index::DIM;
+        let query_head = cfg
+            .q_lora_rank
+            .checked_mul(dim)
+            .filter(|&n| n > 0)
+            .context("invalid MTP index query width")?;
+        let index_heads = weights
+            .exact
+            .get(&format!("{root}.w_iq"))
+            .map(|w| w.buffer.bytes / 2 / query_head)
+            .filter(|&n| n > 0)
+            .context("missing MTP index query")?;
+        let index = [
+            bf16("w_iq", index_heads * query_head)?,
+            bf16(
+                "w_ik",
+                (2 * dim + index_heads)
+                    .checked_mul(cfg.hidden)
+                    .context("MTP index key width overflow")?,
+            )?,
+            bf16("k_norm_w", dim)?,
+            bf16("k_norm_b", dim)?,
+            bf16(
+                "ape",
+                cfg.index_kpool
+                    .checked_mul(dim)
+                    .context("MTP index APE overflow")?,
+            )?,
+        ];
         // NextN owns only the final norm. The vocabulary projection
         // lives in the lead target arena, even for a BF16 eh_proj.
         let Some(GlmfHead::K6(head)) = &target.head else {
@@ -170,6 +205,8 @@ impl<'w, 'a> InputWeights<'w, 'a> {
         Ok((
             Self {
                 head,
+                index,
+                index_heads,
                 embedding,
                 head_norm: bf16("shared_head.norm.weight", cfg.hidden)?,
                 gate: bf16(
@@ -657,6 +694,16 @@ pub(super) fn check_mounted_input(
     cfg: &GlmNextConfig,
 ) -> Result<()> {
     let (input, eh) = InputWeights::new(weights, target, cfg)?;
+    for (allocation, name) in input
+        .index
+        .into_iter()
+        .zip(["w_iq", "w_ik", "k_norm_w", "k_norm_b", "ape"])
+    {
+        assert!(std::ptr::eq(
+            allocation,
+            &weights.exact[&format!("model.language_model.layers.{}.{name}", cfg.layers)]
+        ));
+    }
     let scratch = |w: &CoreWeights<'_>| -> Result<_> {
         let s = ProjectionScratchLayout::for_exact_core(
             w.shape[1],
@@ -788,6 +835,11 @@ pub(super) fn check_mounted_input(
     let (planes, backing) = workspace.allocate(device, bytes)?;
     let joined = planes.joined.buffer;
     let residual = planes.residual.buffer;
+    let [iq, head_weights] = index::outputs(residual, 3, input.index_heads)?;
+    assert_eq!(iq.bytes, 3 * input.index_heads * index::DIM);
+    assert_eq!(head_weights.bytes, 3 * input.index_heads * size_of::<f32>());
+    assert_eq!(head_weights.ptr as usize, iq.ptr as usize + iq.bytes);
+    assert!(index::outputs(iq, 3, input.index_heads).is_err());
     kv::check_storage(device, cfg, residual)?;
     assert!(std::ptr::eq(input.embedding, &target.exact[EMBEDDING]));
     assert!(!weights.exact.contains_key(EMBEDDING));

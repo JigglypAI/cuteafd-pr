@@ -63,6 +63,7 @@ struct Storage {
     work: WeightArenaLayout,
     capacity: usize,
     records: usize,
+    index: Option<[usize; 2]>,
     slots: usize,
     indices: usize,
     lengths: usize,
@@ -74,6 +75,14 @@ struct Storage {
 }
 
 impl Storage {
+    fn dense_limit(cfg: &GlmNextConfig) -> Result<usize> {
+        cfg.index_kpool
+            .checked_sub(1)
+            .and_then(|tail| cfg.index_topk.checked_add(tail))
+            .filter(|&n| cfg.index_topk > 0 && n <= SPARSE_TOPK)
+            .context("invalid MTP dense selection limit")
+    }
+
     fn plan(
         cfg: &GlmNextConfig,
         capacity: usize,
@@ -98,12 +107,7 @@ impl Storage {
                 && i32::try_from(capacity - 1).is_ok(),
             "invalid MTP record capacity"
         );
-        let dense_limit = cfg
-            .index_kpool
-            .checked_sub(1)
-            .and_then(|tail| cfg.index_topk.checked_add(tail))
-            .filter(|&n| cfg.index_topk > 0 && n <= SPARSE_TOPK)
-            .context("invalid MTP dense selection limit")?;
+        let dense_limit = Self::dense_limit(cfg)?;
         let lengths = rows
             .checked_mul(size_of::<i32>())
             .context("MTP lengths overflow")?;
@@ -113,8 +117,16 @@ impl Storage {
         let records = (capacity / page)
             .checked_mul(cfg.records_bytes(page))
             .context("MTP KV overflow")?;
+        let mut persistent = vec![("records".into(), records)];
+        let index = if capacity > dense_limit {
+            let [keys, pools] = index::cache_bytes(capacity)?;
+            persistent.extend([("token_keys".into(), keys), ("pool_keys".into(), pools)]);
+            Some([keys, pools])
+        } else {
+            None
+        };
         let slots = rows
-            .checked_mul(size_of::<i64>())
+            .checked_mul(size_of::<i64>() * if index.is_some() { 3 } else { 1 })
             .context("MTP slot overflow")?;
         let q = rows
             .checked_mul(cfg.q_lora_rank)
@@ -154,7 +166,8 @@ impl Storage {
         Ok(Self {
             pitches,
             query,
-            kv: WeightArenaLayout::new(KV, [("records".into(), records)])?,
+            kv: WeightArenaLayout::new(KV, persistent)?,
+            index,
             work: WeightArenaLayout::new(
                 WORK,
                 [
@@ -195,6 +208,13 @@ impl Storage {
                 indices: arena.view("indices", self.indices)?,
                 lengths: arena.view("lengths", self.lengths)?,
                 query: arena.view("query", self.query)?,
+                index: match self.index {
+                    Some([keys, pools]) => Some([
+                        records.view("token_keys", keys)?,
+                        records.view("pool_keys", pools)?,
+                    ]),
+                    None => None,
+                },
                 records: records.view("records", self.records)?,
                 slots: arena.view("slots", self.slots)?,
                 q: arena.view("q_resid", self.q)?,
@@ -207,6 +227,7 @@ impl Storage {
 struct Buffers<'a> {
     capacity: usize,
     records: Allocation<'a>,
+    index: Option<[Allocation<'a>; 2]>,
     slots: Allocation<'a>,
     q: Allocation<'a>,
     scratch: Allocation<'a>,
@@ -310,7 +331,7 @@ impl Buffers<'_> {
 
     fn check_slots(&self, slots: &[i64]) -> Result<()> {
         ensure!(
-            !slots.is_empty() && size_of_val(slots) <= self.slots.buffer.bytes,
+            !slots.is_empty() && slots.len() <= self.history.lengths.len(),
             "MTP slot table length"
         );
         for (i, &slot) in slots.iter().enumerate() {
@@ -338,6 +359,7 @@ pub struct MlaProjection<'w, 'a> {
     requests: [usize; 2],
     input: InputProjection<'w, 'a>,
     writer: Program<'a>,
+    producer: Option<index::Producer<'a>>,
     absorb: Program<'a>,
     values: Program<'a>,
     shared: SharedFfn<'a>,
@@ -467,6 +489,9 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         )?;
         let layout = SharedLayout::new(rows, inter, packed)?;
         let router = Router::load(device, programs, cfg, rows)?;
+        let producer = (capacity > Storage::dense_limit(cfg)?)
+            .then(|| index::Producer::load(programs, cfg, &input.weights, rows, cap))
+            .transpose()?;
         let storage = Storage::plan(
             cfg,
             capacity,
@@ -474,7 +499,8 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             scratch,
             usize::try_from(reduction)?
                 .max(layout.bytes)
-                .max(router.bytes),
+                .max(router.bytes)
+                .max(producer.as_ref().map_or(0, |p| p.scratch)),
         )?;
         let shared = SharedFfn {
             layout,
@@ -512,6 +538,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             router,
             input,
             writer,
+            producer,
             storage,
         })
     }
@@ -566,6 +593,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             router: self.router,
             input,
             writer: self.writer,
+            producer: self.producer,
             buffers,
         })
     }
@@ -578,6 +606,7 @@ pub struct MlaLane<'s, 'w, 'a> {
     combine: FusedCombine<'a>,
     input: InputLane<'w, 'a>,
     writer: Program<'a>,
+    producer: Option<index::Producer<'a>>,
     absorb: Program<'a>,
     values: Program<'a>,
     shared: SharedFfn<'a>,
@@ -723,7 +752,14 @@ impl MlaLane<'_, '_, '_> {
             // uploader stages the slice before returning and uses the full
             // admitted destination. All writer operands share this stream.
             unsafe {
-                let bytes = std::slice::from_raw_parts(slots.as_ptr().cast(), size_of_val(slots));
+                let upload = if let Some(producer) = &mut self.producer {
+                    let upload = &mut producer.slots[..3 * rows];
+                    index::tables(upload, keep, slots);
+                    &upload[..]
+                } else {
+                    slots
+                };
+                let bytes = std::slice::from_raw_parts(upload.as_ptr().cast(), size_of_val(upload));
                 device
                     .library
                     .copy_h2d_reserved(b.slots.buffer, bytes, stream.raw)?;
@@ -751,9 +787,45 @@ impl MlaLane<'_, '_, '_> {
                 self.absorb
                     .launch(&[q_b.ptr, w.uk.buffer.ptr, query.ptr], &[count], stream.raw)?;
             }
+            // Both normalized inputs are still live. Stage the FP8 query
+            // and FP32 head weights in latent until selection, before the
+            // reader reuses it. Only dense selection is enabled so far.
+            if let Some(producer) = &self.producer {
+                let [keys, pools] = b.index.as_ref().context("missing MTP index cache")?;
+                let bytes = size_of_val(slots);
+                let key_slots = view(b.slots.buffer, bytes, bytes)?;
+                let pool_slots = view(b.slots.buffer, 2 * bytes, bytes)?;
+                let [iq, weights] = index::outputs(latent, rows, w.index_heads)?;
+                let [w_iq, w_ik, norm, bias, ape] = w.index.map(|a| a.buffer.ptr);
+                // SAFETY: logical slots are bounded by the retained prefix
+                // plus the checked distinct writes. Every completed pool has
+                // four contiguous keys. Absorption has retired scratch.
+                unsafe {
+                    producer.program.launch(
+                        &[
+                            normalized.ptr,
+                            q_resid.ptr,
+                            key_slots.ptr,
+                            pool_slots.ptr,
+                            w_iq,
+                            w_ik,
+                            norm,
+                            bias,
+                            ape,
+                            keys.buffer.ptr,
+                            pools.buffer.ptr,
+                            iq.ptr,
+                            weights.ptr,
+                            b.scratch.buffer.ptr,
+                        ],
+                        &[count],
+                        stream.raw,
+                    )?;
+                }
+            }
             // SAFETY: both slices contain initialized i32s. The reserved uploads
             // and reader follow the writer on the bound stream. The scratch
-            // plane is free after absorption and sized for this fixed recipe.
+            // plane is free after absorption and indexing on this stream.
             unsafe {
                 for (dst, src) in [
                     (b.indices.buffer, &b.history.indices[..rows * SPARSE_TOPK]),
@@ -1012,7 +1084,20 @@ pub(super) fn check_storage(
     }
     assert!(b.head_views(4).is_err());
     assert!(b.head_views(usize::MAX).is_err());
-    assert_eq!(b.slots.buffer.bytes, 3 * size_of::<i64>());
+    assert_eq!(b.slots.buffer.bytes, 3 * size_of::<i64>() * 3);
+    let [keys, pools] = b
+        .index
+        .as_ref()
+        .expect("capacity exceeds the reduced dense limit");
+    assert_eq!(
+        [keys.buffer.bytes, pools.buffer.bytes],
+        index::cache_bytes(2 * page)?
+    );
+    assert!(
+        Storage::plan(&cfg, page, 3, scratch, layout.bytes)?
+            .index
+            .is_none()
+    );
     let end = (2 * page) as i64;
     b.check_slots(&[end - 1])?;
     b.check_slots(&[end - 1, 0, page as i64])?;
