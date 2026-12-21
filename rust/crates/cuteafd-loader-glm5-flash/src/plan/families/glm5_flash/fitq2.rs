@@ -458,9 +458,14 @@ impl<'a> DenseRank<'a> {
         )?;
         let routed = mtp_routed.as_ref();
         let accounting = resident_accounting(&exact, &projections, routed.as_slice())?;
-        let routed_payload = mtp_routed
-            .as_ref()
-            .map_or(0, |r| r.arena_bytes - r.arena_alignment_bytes);
+        let routed_payload = routed
+            .map(|r| {
+                r.arena_bytes
+                    .checked_sub(r.arena_alignment_bytes)
+                    .context("MTP routed alignment exceeds arena bytes")
+            })
+            .transpose()?
+            .unwrap_or(0);
         ensure!(
             layout.payload_bytes() as u64
                 == accounting.dense_matrix_bytes.total()?

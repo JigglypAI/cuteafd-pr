@@ -7,6 +7,7 @@ use cuteafd_loader_io::formats::{
 use cuteafd_loader_placement::formats::fitq2::{
     PhysicalPart, plan_dense_projection, plan_routed_layer_staging,
 };
+use cuteafd_loader_placement::plan::checkpoint::usize_field;
 
 impl<'a> DenseRank<'a> {
     /// Prepare the single non-mHC MLA drafter for load_dense. Explicit opt-in
@@ -16,7 +17,7 @@ impl<'a> DenseRank<'a> {
         let cfg = GlmNextConfig::from_hf(&config)?;
         let text = config.get("text_config").unwrap_or(&config);
         ensure!(
-            text["num_nextn_predict_layers"].as_u64() == Some(1),
+            usize_field(text, "num_nextn_predict_layers")? == 1,
             "GLM Flash FITQ requires one MTP layer"
         );
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
@@ -43,13 +44,13 @@ impl<'a> DenseRank<'a> {
             let Some(leaf) = name.strip_prefix(&prefix) else {
                 continue;
             };
-            if matches!(record.kind, Kind::Signs) {
-                continue;
-            }
             ensure!(
                 record.layer == cfg.layers as i64,
                 "{name}: invalid MTP layer index"
             );
+            if matches!(record.kind, Kind::Signs) {
+                continue;
+            }
             if leaf.starts_with("mlp.experts.") {
                 ensure!(
                     matches!(record.kind, Kind::Linear { .. }),
