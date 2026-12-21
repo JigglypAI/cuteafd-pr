@@ -84,10 +84,9 @@ impl Family for Qwen4Moe {
         })
     }
 
-    // MCQ keeps the two source expert stacks private to original. They are not
-    // target projections and the derived FP8 view must leave them in BF16.
+    // Match checkpoint header selection for both legacy and per-view MTP cores.
     fn fp8_native_tensor(&self, _config: &serde_json::Value, name: &str) -> bool {
-        matches!(name, "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj")
+        name.starts_with("mtp.")
     }
     fn whole_expert_combine(&self) -> cuteafd_loader_plan::plan::family::WholeExpertCombine {
         cuteafd_loader_plan::plan::family::WholeExpertCombine::RoundRoutedThenAdd

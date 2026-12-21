@@ -200,13 +200,14 @@ pub fn write_qwen4_moe_mc_fitq_snapshot(
                 Some(declared_bits),
                 Some(fitq_format),
                 None,
+                false,
             )
         },
     );
 }
 
 pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, draft_bits: Option<usize>) {
-    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits);
+    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits, false);
 }
 
 fn write_qwen4_moe_mc_snapshot_inner(
@@ -216,6 +217,7 @@ fn write_qwen4_moe_mc_snapshot_inner(
     declared_bits: Option<f64>,
     fitq_format: Option<u64>,
     draft_bits: Option<usize>,
+    quantized_mtp: bool,
 ) {
     let drafter = draft_bits.is_some();
     let mut native_draft = Vec::new();
@@ -344,6 +346,15 @@ fn write_qwen4_moe_mc_snapshot_inner(
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
+    if quantized_mtp {
+        // #1079 uses the target width for the drafter core, independent of expert bits.
+        for (name, _, shape) in &tensors {
+            if name.starts_with("mtp.") && (name.ends_with("_proj.weight")
+                || matches!(name.as_str(), "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight")) {
+                core.insert(name.clone(), shape.clone());
+            }
+        }
+    }
     write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
@@ -357,3 +368,22 @@ fn write_qwen4_moe_mc_snapshot_inner(
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
 
+
+#[test]
+fn fp8_compact_keeps_bundled_mtp_native() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    use crate::families::qwen4::{Qwen4Config, core};
+    let dir = tempfile::tempdir()?;
+    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", [4, 4], None, None, Some(4), true);
+    let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+    let checkpoint = Checkpoint::open_view(&view)?;
+    let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+    assert_eq!(core::fp8_projections(&cfg, &checkpoint)?.len(), core::expected(&cfg).len());
+    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
+        "mtp.layers.0.self_attn.indexer.index_qk_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.layers.0.mlp.experts.gate_up_proj"] {
+        assert!(checkpoint.header(name).is_some(), "{name}");
+        assert!(!checkpoint.converts_to_fp8(name), "{name}");
+    }
+    Ok(())
+}
