@@ -1407,12 +1407,14 @@ pub(super) mod tests {
         assert_eq!(live.bank.core_charges.ranks[1], target_charges.ranks[1]);
         assert_eq!(live.bank.core_charges.ranks[0].body.len(),
             target_charges.ranks[0].body.len() + plan.dense().len());
-        if !plan.split_feedback() {
+        if plan.fp8().is_empty() && plan.dense().is_empty() {
             assert!(programs.is_empty());
             assert_eq!(live.bank.core_charges, target_charges);
-        } else if plan.fp8().is_empty() {
-            assert!(programs.iter().any(|p| p.contains("mtp_fc")));
-            assert_eq!(programs.iter().any(|p| p.ends_with("_a8")), live.bank.resolved_prefill.core.dense());
+        } else if !plan.dense().is_empty() {
+            assert_eq!(programs.iter().any(|p| p.contains("mtp_fc")), plan.split_feedback());
+            if plan.split_feedback() {
+                assert_eq!(programs.iter().any(|p| p.ends_with("_a8")), live.bank.resolved_prefill.core.dense());
+            }
         } else {
             assert!(programs.iter().any(|p| p.ends_with("_m64")));
             assert!(programs.iter().any(|p| p.ends_with("_m4096")));

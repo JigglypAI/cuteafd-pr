@@ -3093,8 +3093,8 @@ impl Opened {
             })?);
         }
         for (rank, program) in programs.iter().enumerate() {
-            if rank == 0 && split_feedback {
-                program.spec("qwen4moe_mtp_norm")?;
+            if rank == 0 {
+                if split_feedback { program.spec("qwen4moe_mtp_norm")?; }
                 for name in &draft_programs { program.spec(name)?; }
             }
             program

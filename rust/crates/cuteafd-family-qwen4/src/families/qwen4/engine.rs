@@ -2221,9 +2221,11 @@ impl<'a> Qwen4Engine<'a> {
             ensure!(mtp.layer.device()? == home.id && mtp.envelope().iter().all(|(_, a)| a.device.id == home.id),
                 "Qwen MTP must stay on owner zero");
             let residency = mtp.residency(cfg.hidden)?;
-            if matches!(mtp.feedback, MtpFeedback::Split(_)) {
+            if mtp.layer.compact() {
                 ensure!(cfg.architecture == Qwen4Architecture::Moe && matches!(weights.head, Qwen4Head::Trellis(_)),
                     "split MTP requires a compact Qwen4 MoE target");
+            }
+            if matches!(mtp.feedback, MtpFeedback::Split(_)) {
                 programs.spec("qwen4moe_mtp_norm")?;
             }
             tracing::info!(device = home.id, residency, payload_bytes = mtp.bytes(), "Qwen4 MTP dense weights");

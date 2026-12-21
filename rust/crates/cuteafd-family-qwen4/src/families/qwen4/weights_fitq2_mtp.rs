@@ -277,7 +277,11 @@ pub fn mount<'a>(
                     .with_context(|| format!("missing MTP projection {stem}"))
             };
             let layer = loader.compact_layer_with("mtp.layers.0", Qwen4Attention::Full, false, &mut projection)?;
-            let feedback = MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?]);
+            let feedback = if plan.split_feedback() {
+                MtpFeedback::Split([projection("mtp.fc_hidden")?, projection("mtp.fc_embedding")?])
+            } else {
+                MtpFeedback::Fused([loader.one("mtp.fc_hidden.weight")?, loader.one("mtp.fc_embedding.weight")?])
+            };
             ensure!(trellis.is_empty(), "unused MTP trellis projections");
             MtpWeights {
                 layer,
@@ -596,6 +600,43 @@ mod tests {
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         assert_eq!(draft.experts.max_rows(), 2048);
         assert_eq!(draft.experts.device().id, device.id);
+        drop(draft);
+
+        // New encodes keep the residual feedback pair exact. The body still
+        // needs trellis scratch even when no split feedback programs exist.
+        linears.retain(|p| !p.record_name.starts_with("mtp.fc_"));
+        let names = ["mtp.fc_hidden.weight", "mtp.fc_embedding.weight"];
+        for name in names {
+            exact.push((name, "BF16", vec![cfg.hidden, cfg.hidden], layer, "mtp", 0));
+        }
+        generate_sparse_checkpoint(
+            dir.path(), 2, cfg.layers, None,
+            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
+              ("signs.4096", 4096, layer, 0)],
+            &linears, &exact,
+        );
+        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let mixed = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        assert!(!mixed.split_feedback());
+        assert_eq!(mixed.dense().len(), 8);
+        assert!(mixed.arena().payload_bytes() > plan.arena().payload_bytes());
+        crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &mixed)?;
+        let mut sources = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            let t = mixed.checkpoint().tensors.iter().find(|t| t.meta.name == name).unwrap();
+            let bytes = patterned_bytes(index as u64 + 41, "BF16", t.meta.byte_length as usize);
+            fs::OpenOptions::new().write(true).open(dir.path().join(&t.shard))?
+                .write_all_at(&bytes, t.meta.byte_offset)?;
+            sources.push(bytes);
+        }
+        let w = mount(&mixed, device, std::ptr::null_mut())?;
+        assert_eq!(w.residency(cfg.hidden)?, "fq6");
+        assert_eq!(w.split_projections().count(), 8);
+        let MtpFeedback::Fused(pair) = &w.feedback else { panic!() };
+        for (a, bytes) in pair.iter().zip(sources) {
+            assert_eq!(read(a)?, bytes);
+        }
         Ok(())
     }
 }

@@ -321,9 +321,10 @@ impl Qwen4Weights<'_> {
         // Native MTP shares the trellis head but has an independent core representation.
         if let Some(mtp) = &self.mtp {
             ensure!(matches!(self.head, Qwen4Head::Trellis(_)), "MC native MTP requires a trellis core");
-            match mtp.feedback {
-                MtpFeedback::Fused(_) => { mtp.layer.check_single_residency(false).context("the MC MTP layer")?; }
-                MtpFeedback::Split(_) => mtp.layer.check_compact_residency()?,
+            if mtp.layer.compact() {
+                mtp.layer.check_compact_residency()?;
+            } else {
+                mtp.layer.check_single_residency(false).context("the MC MTP layer")?;
             }
         }
         let fp8 = matches!(self.head, Qwen4Head::BlockFp8 { .. });
@@ -386,21 +387,25 @@ impl<'a> MtpWeights<'a> {
     }
 
     pub fn residency(&self, hidden: usize) -> Result<&'static str> {
+        if !self.layer.compact() {
+            ensure!(matches!(self.feedback, MtpFeedback::Fused(_)), "split MTP feedback requires a compact layer");
+            return Ok(if self.layer.has("w_in_fp8") { "fp8" } else { "bf16" });
+        }
+        self.layer.check_compact_residency()?;
+        let fp8 = self.layer.fp8_split();
+        for (name, weight) in self.split_projections() {
+            match weight {
+                SplitWeights::Fp8 { .. } if fp8 => (),
+                SplitWeights::Trellis(w) if !fp8 && w.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 && w.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => (),
+                _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
+            }
+        }
         match &self.feedback {
-            MtpFeedback::Fused(_) => {
-                ensure!(!self.layer.compact(), "split MTP layer requires split feedback");
-                Ok(if self.layer.has("w_in_fp8") { "fp8" } else { "bf16" })
+            MtpFeedback::Fused(pair) => {
+                ensure!(!fp8 && pair.iter().all(|a| a.buffer.bytes == hidden * hidden * 2),
+                    "expected BF16 feedback matrices for fq6 MTP");
             }
             MtpFeedback::Split(pair) => {
-                self.layer.check_compact_residency()?;
-                let fp8 = self.layer.fp8_split();
-                for (name, weight) in self.split_projections() {
-                    match weight {
-                        SplitWeights::Fp8 { .. } if fp8 => (),
-                        SplitWeights::Trellis(w) if !fp8 && w.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 && w.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => (),
-                        _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
-                    }
-                }
                 for weight in pair {
                     let shape = match weight {
                         SplitWeights::Fp8 { shape, .. } => *shape,
@@ -408,9 +413,9 @@ impl<'a> MtpWeights<'a> {
                     };
                     ensure!(shape == [hidden, hidden], "wrong MTP feedback projection shape {shape:?}");
                 }
-                Ok(if fp8 { "block-fp8" } else { "fq6" })
             }
         }
+        Ok(if fp8 { "block-fp8" } else { "fq6" })
     }
 }
 

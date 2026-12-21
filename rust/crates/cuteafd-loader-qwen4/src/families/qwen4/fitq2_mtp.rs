@@ -34,7 +34,18 @@ impl MtpQuantized {
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let mut expected = mtp_expected(cfg);
         let mut dense = Vec::with_capacity(expected.len());
+        let mut exact_feedback = 0;
         for (name, record) in &manifest.records {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            if record.kind == Kind::Exact && matches!(stem, "mtp.fc_hidden" | "mtp.fc_embedding") {
+                let shape = expected.remove(&format!("{stem}.weight"))
+                    .with_context(|| format!("{name}: duplicate MTP feedback projection"))?;
+                let data = record.parts.get("data").context("missing FITQ feedback data")?;
+                ensure!(record.shape == shape && data.shape == shape && data.dtype == DType::Bf16,
+                    "{name}: expected exact BF16 {shape:?}");
+                exact_feedback += 1;
+                continue;
+            }
             if !name.starts_with("mtp.") || !matches!(record.kind, Kind::Linear { .. }) {
                 continue;
             }
@@ -45,7 +56,6 @@ impl MtpQuantized {
                 );
                 continue;
             }
-            let stem = name.strip_suffix(".weight").unwrap_or(name);
             let shape = expected
                 .remove(&format!("{stem}.weight"))
                 .with_context(|| format!("{name}: unexpected or duplicate MTP projection"))?;
@@ -60,6 +70,7 @@ impl MtpQuantized {
             );
             dense.push(plan);
         }
+        ensure!(exact_feedback != 1, "mtp.fc_hidden.weight and mtp.fc_embedding.weight must both be BF16 or both fq6");
         if let Some(name) = expected.keys().next() {
             anyhow::bail!(
                 "{name}: missing fq6 MTP projection (BF16 requires a complete native core)"
@@ -165,7 +176,7 @@ impl MtpNative {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             ensure!(
                 format != MtpNativeFormat::Fq6
-                    || !projections.contains_key(&format!("{stem}.weight")),
+                    || !dense.iter().any(|p| p.stem == stem),
                 "{name}: duplicate exact and fq6 MTP projection"
             );
             let shape = mtp_dense_shape(&cfg, stem)
@@ -220,7 +231,7 @@ impl MtpNative {
             .collect();
         let mut fp8 = BTreeMap::new();
         for (name, shape) in projections {
-            if format == MtpNativeFormat::Fq6 {
+            if dense.iter().any(|p| p.stem == name.trim_end_matches(".weight")) {
                 continue;
             }
             ensure!(
@@ -251,7 +262,7 @@ impl MtpNative {
     }
 
     pub fn split_feedback(&self) -> bool {
-        !self.dense.is_empty() || !self.fp8.is_empty()
+        self.fp8.contains_key("mtp.fc_hidden") || self.dense.iter().any(|p| p.stem == "mtp.fc_hidden")
     }
 
     /// Bind only programs that the target does not already load. The resulting
@@ -263,12 +274,14 @@ impl MtpNative {
         sms: &[usize],
         manifest: &std::path::Path,
     ) -> Result<Vec<String>> {
-        if !self.split_feedback() {
+        if self.dense.is_empty() && self.fp8.is_empty() {
             return Ok(Vec::new());
         }
         let manifest: serde_json::Value = serde_json::from_reader(std::fs::File::open(manifest)?)?;
-        ensure!(manifest["programs"].as_array().is_some_and(|rows| rows.iter()
-            .any(|row| row["name"] == "qwen4moe_mtp_norm")), "missing qwen4moe_mtp_norm for split MTP feedback");
+        if self.split_feedback() {
+            ensure!(manifest["programs"].as_array().is_some_and(|rows| rows.iter()
+                .any(|row| row["name"] == "qwen4moe_mtp_norm")), "missing qwen4moe_mtp_norm for split MTP feedback");
+        }
         let (decode, prefill) = (topology.decode_rows, topology.prefill_rows);
         if !self.fp8.is_empty() {
             return self.fp8_programs(&manifest, decode, prefill);
