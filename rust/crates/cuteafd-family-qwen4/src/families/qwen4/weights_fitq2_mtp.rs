@@ -6,32 +6,6 @@ use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BY
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
 use std::rc::Rc;
 
-/// Only the fused feedback program takes plain BF16 matrices. The split
-/// feedback program consumes normalized activations and uses block FP8 FCs.
-pub enum MountedMtp<'a> {
-    Bf16(MtpWeights<'a>),
-    BlockFp8(MtpWeights<'a, SplitWeights<'a>>),
-}
-
-impl MountedMtp<'_> {
-    pub fn payload_bytes(&self) -> usize {
-        match self {
-            Self::Bf16(w) => w.bytes(),
-            Self::BlockFp8(w) => {
-                w.layer.bytes()
-                    + w.fc_hidden
-                        .allocations()
-                        .into_iter()
-                        .chain(w.fc_embed.allocations())
-                        .chain([&w.norm_hidden, &w.norm_embed])
-                        .chain(&w.mixer)
-                        .map(|a| a.buffer.bytes)
-                        .sum::<usize>()
-            }
-        }
-    }
-}
-
 /// The mount uses mapped host input windows and a reusable FP8 quantization
 /// table. Block conversion writes into final arena views with no device copy
 /// of the BF16 source. Each operation drains before its window is reused.
@@ -67,7 +41,7 @@ pub fn mount<'a>(
     plan: &'a MtpNative,
     device: Device<'a>,
     stream: *mut c_void,
-) -> Result<MountedMtp<'a>> {
+) -> Result<MtpWeights<'a>> {
     let cfg = plan.geometry();
     let dense = Rc::new(DenseLoad::mount(device.library));
     dense.admit_mount(mount_load(plan)?)?;
@@ -86,7 +60,7 @@ pub fn mount<'a>(
         let weights = if plan.fp8().is_empty() {
             let weights = loader.mtp(cfg)?;
             weights.layer.check_single_residency(false)?;
-            MountedMtp::Bf16(weights)
+            weights
         } else {
             let core = SplitKeep {
                 trellis: BTreeMap::new(),
@@ -95,18 +69,20 @@ pub fn mount<'a>(
             let layer =
                 loader.compact_layer_at(&core, "mtp.layers.0", Qwen4Attention::Full, false)?;
             layer.check_compact_residency()?;
-            MountedMtp::BlockFp8(MtpWeights {
+            MtpWeights {
                 layer,
                 norm_hidden: loader.one("mtp.pre_fc_norm_hidden.weight")?,
                 norm_embed: loader.one("mtp.pre_fc_norm_embedding.weight")?,
-                fc_hidden: loader.split(&core, "mtp.fc_hidden")?,
-                fc_embed: loader.split(&core, "mtp.fc_embedding")?,
+                feedback: MtpFeedback::Split([
+                    loader.split(&core, "mtp.fc_hidden")?,
+                    loader.split(&core, "mtp.fc_embedding")?,
+                ]),
                 mixer: loader.hc("mtp.hyper_connection_mixer", false)?,
-            })
+            }
         };
         loader.dense.release();
         ensure!(
-            weights.payload_bytes() == plan.arena().payload_bytes(),
+            weights.bytes() == plan.arena().payload_bytes(),
             "MTP mounted payload differs from admission"
         );
         Ok(weights)
@@ -224,22 +200,26 @@ mod tests {
             device.run(|| library.copy_d2h_quiescent(&mut bytes, a.buffer))?;
             Ok(bytes)
         };
-        let MountedMtp::Bf16(w) = mount(&bf16, device, std::ptr::null_mut())? else {
+        let w = mount(&bf16, device, std::ptr::null_mut())?;
+        assert_eq!(w.residency(cfg.hidden)?, "bf16");
+        let MtpFeedback::Fused([hidden_fc, _]) = &w.feedback else {
             panic!()
         };
-        assert_eq!(read(&w.fc_hidden)?, source);
+        assert_eq!(read(hidden_fc)?, source);
         let norm = read(&w.norm_hidden)?;
         drop(w);
-        let MountedMtp::BlockFp8(w) = mount(&fp8, device, std::ptr::null_mut())? else {
-            panic!()
-        };
+        let w = mount(&fp8, device, std::ptr::null_mut())?;
+        assert_eq!(w.residency(cfg.hidden)?, "block-fp8");
         assert_eq!(read(&w.norm_hidden)?, norm);
         assert!(w.layer.fp8_split() && !w.layer.has("w_in"));
+        let MtpFeedback::Split([hidden_fc, _]) = &w.feedback else {
+            panic!()
+        };
         let SplitWeights::Fp8 {
             values,
             scales,
             shape,
-        } = &w.fc_hidden
+        } = hidden_fc
         else {
             panic!()
         };

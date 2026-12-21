@@ -192,11 +192,7 @@ impl Qwen4Weights<'_> {
                 owner.inventory(&mut inventory, &format!("layers.{layer}.{name}"))?;
             }
             for (name, weights) in &part.core {
-                let members = match weights {
-                    super::SplitWeights::Trellis(w) => vec![("trellis", &w.payload), ("suh", &w.suh), ("svh", &w.svh)],
-                    super::SplitWeights::Fp8 { values, scales, .. } => vec![("fp8", values), ("scales", scales)],
-                };
-                for (member, owner) in members {
+                for (member, owner) in weights.members() {
                     owner.inventory(&mut inventory, &format!("layers.{layer}.{name}.{member}"))?;
                 }
             }
@@ -207,11 +203,14 @@ impl Qwen4Weights<'_> {
         }
         if let Some(mtp) = &self.mtp {
             for (name, owner) in &mtp.layer.operands { owner.inventory(&mut inventory, &format!("mtp.layer.{name}"))?; }
-            for (name, owner) in [("norm_hidden", &mtp.norm_hidden), ("norm_embed", &mtp.norm_embed),
-                ("fc_hidden", &mtp.fc_hidden), ("fc_embed", &mtp.fc_embed)] {
+            for (name, weight) in mtp.layer.split_projections() {
+                for (member, owner) in weight.members() {
+                    owner.inventory(&mut inventory, &format!("mtp.layer.{name}.{member}"))?;
+                }
+            }
+            for (name, owner) in mtp.envelope() {
                 owner.inventory(&mut inventory, &format!("mtp.{name}"))?;
             }
-            for (index, owner) in mtp.mixer.iter().enumerate() { owner.inventory(&mut inventory, &format!("mtp.mixer.{index}"))?; }
         }
         Ok(inventory.receipts)
     }
