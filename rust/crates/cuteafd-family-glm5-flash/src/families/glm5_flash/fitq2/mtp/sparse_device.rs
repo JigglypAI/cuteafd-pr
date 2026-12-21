@@ -95,6 +95,16 @@ fn oracle(count: usize, q: &[u8], weights: &[u8], cache: &[u8], slots: &[i32]) -
 #[test]
 #[ignore = "requires CUDA, native GLM Flash programs and private BF16 index inputs"]
 fn glmf_fitq2_sparse_device() -> Result<()> {
+    run_index(false)
+}
+
+#[test]
+#[ignore = "requires CUDA, native GLM Flash programs and --capture index inputs"]
+fn glmf_fitq2_paired_sparse_device() -> Result<()> {
+    run_index(true)
+}
+
+fn run_index(paired: bool) -> Result<()> {
     let root = PathBuf::from(env::var("CUTEAFD_GLMF_INDEX_INPUT")?);
     let cfg = GlmNextConfig::from_hf(&serde_json::from_slice(&fs::read(
         root.join("config.json"),
@@ -105,10 +115,15 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
         ensure!(data.len() == bytes, "bad reference size for {name}");
         Ok(data)
     };
-    let ref_query = reference("query", 11 * 4096)?;
-    let ref_heads = reference("heads", 11 * HEADS * 4)?;
-    let ref_pools = reference("pools", 67 * 128)?;
-    let ref_scales = reference("scales", 67 * 4)?;
+    // Index pools count real pairs. Shifted token positions begin at 1,
+    // while their compact cache slots begin at 0. No position-zero row.
+    let original = if paired { 2055 } else { 2056 };
+    let total = original + 3;
+    let pools = if paired { 66 } else { 67 };
+    let ref_query = reference("query", (total - 2048) * 4096)?;
+    let ref_heads = reference("heads", (total - 2048) * HEADS * 4)?;
+    let ref_pools = reference("pools", pools * 128)?;
+    let ref_scales = reference("scales", pools * 4)?;
     // SAFETY: explicitly supplied coordinator DSO and its matching manifest.
     let lib = unsafe { NativeLibrary::load(env::var("CUTEAFD_NATIVE_LIB")?)? };
     lib.cuda_set_device(0)?;
@@ -130,8 +145,8 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
         lib.copy_h2d(a.buffer, &bytes)?;
         Ok(a)
     };
-    let x = input("x", 2059 * 4096)?;
-    let q = input("q", 2059 * 1536)?;
+    let x = input("x", total * 4096)?;
+    let q = input("q", total * 1536)?;
     let iq = input("iq", 4096 * 1536)?;
     let ik = input("ik", 288 * 4096)?;
     let norm = input("norm", 128)?;
@@ -220,13 +235,12 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
         let query = download(query)?;
         let weights = download(weights)?;
         let cache = download(cache.buffer)?;
-        // Compare the full preceding page and both newly completed pools.
-        // Pool 513 has two references. Until it is complete after rollback
-        // its stale contents are invisible to selection.
+        // Compare the preceding page and newly completed pools. Only the
+        // unshifted fixture completes pool 513 before rollback as well.
         for pool in 448..514.min((keep + rows) / 4) {
             let page = &cache[pool / 64 * 8448..];
             let slot = pool % 64;
-            let idx = if pool == 513 && start >= 2056 {
+            let idx = if !paired && pool == 513 && start >= original {
                 66
             } else {
                 pool - 448
@@ -296,7 +310,23 @@ fn glmf_fitq2_sparse_device() -> Result<()> {
     for start in (0..2048).step_by(ROWS) {
         step(start, start, ROWS, false)?;
     }
-    step(2048, 2048, 8, true)?;
+    step(2048, 2048, original - 2048, true)?;
+    if paired {
+        // Rewind positions 2054 and 2055. The third replacement (position
+        // 2056) completes pool 513. Replay the original suffix over that
+        // stale pool, then check the batched rollback against single rows.
+        let keep = original - 2;
+        let mut isolated = Vec::new();
+        for i in 0..3 {
+            isolated.extend(step(keep + i, original + i, 1, true)?);
+        }
+        step(keep, keep, 2, true)?;
+        ensure!(
+            isolated == step(keep, original, 3, true)?,
+            "paired rollback batch differs"
+        );
+        return Ok(());
+    }
     // Pool 513 is row 1 of page 8. Selection alone might still return the
     // same IDs if the producer forgot to rewrite this rejected pool.
     let last_key = || download(view(cache.buffer, 8 * 8448 + 128, 128)?);
