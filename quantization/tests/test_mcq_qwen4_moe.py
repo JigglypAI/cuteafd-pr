@@ -47,7 +47,7 @@ else:
         return qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
 
     def test_fitq2_plan_and_verify_with_quantized_mtp_core_and_mixed_experts(tmp_path, monkeypatch):
-        """A FITQ 2.0 plan from the real Qwen4 adapter with 128-multiple projections: all 10 MTP core projections
+        """A FITQ 2.0 plan from the real Qwen4 adapter with 128-multiple projections: all eight MTP block projections
         serialize at fq6 in the core stack (beside MTP native tensors, sharing L{n}.in.core.k* signs), while MTP routed
         experts follow the mixed allocation in the mtp stack (sharing L{n}.in.mtp.k* signs), and verify passes."""
         from mcq import allocate, fitq2, fitq2_verify
@@ -61,8 +61,13 @@ else:
         mix = allocate.Ladder((2.5, 3.5), 3, allocate.matrices(adapter), encode.Fitq2Codec())
         plan = fitq2.Plan.from_adapter(adapter, core_code="fq6", mix=mix, min_bytes=1, max_bytes=2_000_000)
         mtp_layer = tiny.LAYERS
+        envelope = {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}
+        assert qwen4_moe.SHARED_ROLES == dict.fromkeys(envelope, adapters.MTP_ENVELOPE)
+        for name in envelope:
+            rec = plan.records[name]
+            assert (rec["kind"], rec["dtype"], rec["unit"], rec["shape"]) == (
+                "exact", "BF16", "mtp", [tiny.WIDTH, tiny.WIDTH])
         mtp_core = {
-            "mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
             "mtp.layers.0.self_attn.q_proj.weight", "mtp.layers.0.self_attn.k_proj.weight",
             "mtp.layers.0.self_attn.v_proj.weight", "mtp.layers.0.self_attn.indexer.index_qk_proj.weight",
             "mtp.layers.0.self_attn.o_proj.weight", "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
@@ -104,11 +109,19 @@ else:
                     uses = {e: 64 for e in range(tiny.EXPERTS)}
                     plan.decide({f"{name}.weight": fitq2.code_for_width(bits)
                                  for name, bits in mix.choose(unit, relative, energy, uses).items()})
+                if unit == "mtp":
+                    reads = adapter.read_plan(unit)
+                    with adapter.source.open(reads, tmp_path / "prefetch") as prefetcher:
+                        for read in reads:
+                            with prefetcher.take(read.id) as lease:
+                                sink.original(unit, lease)
                 for name in plan.order:
                     rec = plan.records[name]
                     if rec["unit"] != unit or rec["kind"] == "signs":
                         continue
                     if rec["kind"] == "exact":
+                        if unit == "mtp":
+                            continue
                         raw = rng.integers(0, 256, fitq2._nbytes(rec["dtype"], rec["shape"]), dtype=np.uint8)
                         sink.exact(unit, name, raw)
                     else:
@@ -129,6 +142,14 @@ else:
         assert report["status"] == "passed" and set(report["groups"]) == {"core", "experts", "mtp", "tables"}
         manifest = json.loads((tmp_path / "out/pkg" / fitq2.MANIFEST).read_text())
         assert {manifest["tensors"][name]["code"] for name in mtp_experts} == {"fq2p5", "fq3p5"}
+
+        index = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+        for name in envelope:
+            entry = manifest["tensors"][name]
+            shard = manifest["meta"]["shards"][entry["shard"]]
+            with safe_open(str(snap / index[name]), "pt") as file:
+                expected = journaling.tensor_bytes(file.get_tensor(name))
+            assert fitq2_verify._read_part(sink.output, shard, entry["parts"]["data"]) == bytes(expected)
 
     def test_fitq2_plan_reads_the_adapter_and_refuses_n_tails(snapshot):
         """A FITQ 2.0 plan from the real adapter: its K6 module set at fq6, the MTP experts in their own stack. The
@@ -422,11 +443,10 @@ else:
             "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"]
         assert [(m.in_features, m.out_features) for m in experts[:3]] == [(128, 128)] * 3
         assert [m.name for m in adapter.modules("head")] == ["lm_head"] and adapter.modules("embed") == []
-        # The exact keep-list: target core, lm_head, and all 10 MTP core projections are core; stacked experts
+        # The exact keep-list: target core, lm_head, and all eight MTP block projections are core; stacked experts
         # are expert / drafter; all else native.
         core = {name.removesuffix(".weight") for name in adapter.inventory if adapter.role(name) == "core"}
         mtp_core = {
-            "mtp.fc_embedding", "mtp.fc_hidden",
             *(f"mtp.layers.0.{leaf}" for leaf in (
                 "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.indexer.index_qk_proj",
                 "self_attn.o_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
@@ -452,7 +472,7 @@ else:
                      "ple.ple_embedding.ngram_embedding.shard_3.weight"):
             assert adapter.role(f"{PREFIX}layers.1.{leaf}") == "native", leaf
         assert adapter.role(f"{PREFIX}layers.3.self_attn.indexer.q_layernorm.weight") == "native"
-        # The drafter (ask #250, #1079): its 10 core projections follow core_widths, its stacked routed experts are
+        # The drafter (ask #250, #1079): its eight block projections follow core_widths, its stacked routed experts are
         # drafter tensors (packed in compact views / FITQ 2.0, kept in MC original), and norms/routers/mixers stay native.
         mtp = [name for name in adapter.inventory if name.startswith("mtp.")]
         stacked = {"mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj"}
@@ -461,19 +481,18 @@ else:
         assert all(adapter.role(name) == ("drafter" if name in stacked else
                                           "core" if name in mtp_core_weights else "native") for name in mtp)
         drafter = adapter.modules("mtp")
-        assert len(drafter) == 10 + 3 * tiny.EXPERTS
-        assert [m.name for m in drafter[:10]] == [
-            "mtp.fc_embedding", "mtp.fc_hidden",
+        assert len(drafter) == 8 + 3 * tiny.EXPERTS
+        assert [m.name for m in drafter[:8]] == [
             "mtp.layers.0.self_attn.q_proj", "mtp.layers.0.self_attn.k_proj", "mtp.layers.0.self_attn.v_proj",
             "mtp.layers.0.self_attn.indexer.index_qk_proj", "mtp.layers.0.self_attn.o_proj",
             "mtp.layers.0.mlp.shared_expert.gate_proj", "mtp.layers.0.mlp.shared_expert.up_proj",
             "mtp.layers.0.mlp.shared_expert.down_proj"]
-        assert all(not m.expert and not m.drafter and m.bits == (8, 6) for m in drafter[:10])
-        assert all(m.expert and m.drafter and m.bits == (4,) for m in drafter[10:])
-        assert [m.name for m in drafter[10:13]] == [
+        assert all(not m.expert and not m.drafter and m.bits == (8, 6) for m in drafter[:8])
+        assert all(m.expert and m.drafter and m.bits == (4,) for m in drafter[8:])
+        assert [m.name for m in drafter[8:11]] == [
             "mtp.layers.0.mlp.experts.0.gate_proj", "mtp.layers.0.mlp.experts.0.up_proj",
             "mtp.layers.0.mlp.experts.0.down_proj"]
-        assert [(m.in_features, m.out_features) for m in drafter[10:13]] == [(128, 128)] * 3
+        assert [(m.in_features, m.out_features) for m in drafter[8:11]] == [(128, 128)] * 3
         assert not any(m.drafter for m in experts)
         assert adapter.tokens("mtp") == sum(tiny.PROMPTS) - len(tiny.PROMPTS)
         assert adapter.role(PREFIX + "embed_tokens.weight") == "native"
@@ -493,7 +512,7 @@ else:
 
     def test_audit_assigns_every_tensor_and_refuses_what_the_vendor_modules_do_not_hold(snapshot, tmp_path):
         report = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
-        assert report["tensors"]["expert"] == 2 * tiny.LAYERS and report["tensors"]["core"] == 4 * 6 + 8 + 1 + 10
+        assert report["tensors"]["expert"] == 2 * tiny.LAYERS and report["tensors"]["core"] == 4 * 6 + 8 + 1 + 8
         assert report["tensors"]["drafter"] == 2 and report["drafter"] == "mtp"
         assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
         assert report["ple"]["shards"] == tiny.SHARDS and report["ple"]["scale"]["value"] == tiny.SCALE
@@ -756,7 +775,7 @@ else:
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
                                             routed)
                     assert torch.equal(ours, vendor), unit
-        # The drafter on the target's last decoder output: all 6 core taps (envelope + indexed_attention + shared
+        # The drafter on the target's last decoder output: all four core taps (indexed_attention + shared
         # expert) are recorded alongside attention/normalized/routes, and with the vendor's routed sum it is the
         # vendor MtpLayerHC forward exactly.
         drafter = _built(adapter, "mtp", tmp_path / "mtp")
@@ -767,9 +786,7 @@ else:
                 vendor = drafter.envelope(*args, **kwargs)
                 with adapter._recorder(drafter) as record:
                     seen = record(hidden, ids)
-                assert seen.keys() == {"fc_embedding", "fc_hidden", "x", "o", "attention", "normalized", "down", "routes"}
-                assert seen["fc_embedding"].shape == (1, ids.shape[1] - 1, tiny.WIDTH)
-                assert seen["fc_hidden"].shape == (1, ids.shape[1] - 1, adapter.config.hc_count, tiny.WIDTH)
+                assert seen.keys() == {"x", "o", "attention", "normalized", "down", "routes"}
                 assert seen["normalized"].shape[1] == ids.shape[1] - 1
                 mlp = drafter.block.mlp
                 flat = seen["normalized"].reshape(-1, tiny.WIDTH)
@@ -778,9 +795,12 @@ else:
                 ours = adapter._forward(drafter, hidden, ids, seen, mlp.experts(flat, chosen, weights))
                 assert ours.shape == (1, ids.shape[1] - 1, tiny.WIDTH) and torch.equal(ours, vendor)
 
-    def test_a_fed_capture_is_the_hessian_of_its_rows_for_mtp(snapshot, tmp_path):
+    @pytest.mark.parametrize("native", [True, False])
+    def test_a_fed_capture_is_the_hessian_of_its_rows_for_mtp(snapshot, tmp_path, monkeypatch, native):
         """The encoding pass feeds every MTP core Hessian during its forward; verification asks ``stages`` for rows.
-        Both produce identical Hessian bytes for all 6 taps, including 4D ``fc_hidden``."""
+        Both produce identical Hessian bytes, including the envelope only if its native rule is disabled."""
+        if not native:
+            monkeypatch.setattr(adapters, "NATIVE_ROLES", frozenset())
         source = sourcing.SnapshotSource(snapshot)
         rows = probes()
         boundaries = _boundaries(snapshot, rows, tmp_path / "pass")
@@ -799,7 +819,7 @@ else:
         fed = list(adapter.stages(drafter, fed_ctx))
         assert [name for cap in fed for name in cap.modules] == [
             m.name for m in adapter.modules("mtp") if not m.expert]
-        assert len(fed) == 6
+        assert len(fed) == (4 if native else 6)
         seen = 0
         for left, right in zip(fed, adapter.stages(drafter, rows_ctx), strict=True):
             assert left.modules.keys() == right.modules.keys()
@@ -809,7 +829,7 @@ else:
             assert calibrate.hessian_witness(calibrate.raw_hessian(left.hessian)) == \
                 calibrate.hessian_witness(calibrate.raw_hessian(acc)), list(left.modules)
             seen += 1
-        assert seen == 6
+        assert seen == len(fed)
 
     def test_without_core_widths_only_the_routed_inputs_are_recorded_and_the_boundaries_hold(snapshot, tmp_path):
         """``core_widths = []`` records no core projection inputs (nothing captures them), and the
@@ -964,7 +984,7 @@ else:
         assert f"{PREFIX}layers.0.linear_attn.in_proj_qkv.trellis" in k8 and "lm_head.trellis" in k8
         assert f"{PREFIX}layers.3.self_attn.indexer.index_qk_proj.trellis" in k8
         assert f"{PREFIX}layers.0.linear_attn.in_proj_b.weight" in k8
-        mtp_core = ("mtp.fc_embedding", "mtp.fc_hidden", "mtp.layers.0.self_attn.q_proj",
+        mtp_core = ("mtp.layers.0.self_attn.q_proj",
                     "mtp.layers.0.self_attn.k_proj", "mtp.layers.0.self_attn.v_proj",
                     "mtp.layers.0.self_attn.indexer.index_qk_proj", "mtp.layers.0.self_attn.o_proj",
                     "mtp.layers.0.mlp.shared_expert.gate_proj", "mtp.layers.0.mlp.shared_expert.up_proj",
@@ -973,7 +993,8 @@ else:
             assert stem + ".weight" in weight_map and stem + ".trellis" not in weight_map
             for view_map in (k8, k6):
                 assert stem + ".trellis" in view_map and stem + ".weight" not in view_map
-        for native_mtp in ("mtp.pre_fc_norm_embedding.weight", "mtp.layers.0.mlp.gate.weight",
+        for native_mtp in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
+                           "mtp.pre_fc_norm_embedding.weight", "mtp.layers.0.mlp.gate.weight",
                            "mtp.layers.0.mlp.shared_expert_gate.weight"):
             assert native_mtp in k8 and native_mtp in k6
         for expert in range(tiny.EXPERTS):

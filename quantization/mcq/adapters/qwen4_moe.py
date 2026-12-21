@@ -23,10 +23,10 @@ or FITQ 2.0 recipe, ``mtp`` (the MTP drafter, ask #250). Boundaries are the vend
 stream layout ``[1, T, hc_count * hidden]`` in BF16. ``head`` passes the target's last decoder
 output on to ``mtp``, which runs the vendor ``MtpLayerHC`` as its drafting step does (that output
 at positions 0..T-2 beside the embedding of tokens 1..T-1) and writes the drafter's output. The
-drafter's core projections (``fc_embedding``, ``fc_hidden``, attention, indexer ``index_qk_proj``,
-and shared expert) follow the core bitrate (``core_widths`` / ``core_code``; kept BF16 in MC
-``original``), its routed experts follow the expert allocation (``drafter=True``; kept BF16 in MC
-``original``), and norms, routers, and hyper-connection mixers stay native. A plain recipe has no
+drafter's input projections (``fc_embedding``, ``fc_hidden``) stay native BF16 (Ask #349).
+Attention, indexer ``index_qk_proj``, and shared expert follow the core bitrate (``core_widths`` /
+``core_code``). Routed experts follow the expert allocation (``drafter=True``). MC ``original`` keeps
+both groups in BF16. Norms, routers, and hyper-connection mixers stay native. A plain recipe has no
 compact view: there ``head`` also holds the whole drafter, native, and writes an empty boundary.
 """
 from __future__ import annotations
@@ -48,7 +48,7 @@ import torch.nn.functional as F
 
 from .. import calibrate, source as sourcing
 from ..fork import REPOSITORY
-from . import Module, Stored
+from . import MTP_ENVELOPE as ENVELOPE_ROLE, Module, Stored, stays_native
 from ._working_set import bf16_swiglu_bytes
 
 PREFIX = "model.language_model."
@@ -72,7 +72,8 @@ PLE_WEIGHT, PLE_SCALE = PLE_TABLE + "weight", PLE_TABLE + "weight_scale"
 # The MTP envelope's checkpoint names for the vendor ``MtpLayerHC`` leaves (5.26 has no mapping).
 MTP_ENVELOPE = {"e_proj": "fc_embedding", "h_proj": "fc_hidden", "enorm": "pre_fc_norm_embedding",
                 "hnorm": "pre_fc_norm_hidden", "hyper_connection_mixer": "hyper_connection_mixer"}
-MTP_ENVELOPE_CORE = (("fc_embedding",), ("fc_hidden",))
+ENVELOPE_PROJECTIONS = {MTP_ENVELOPE[path]: path for path in ("e_proj", "h_proj")}
+SHARED_ROLES = {MTP + leaf + ".weight": ENVELOPE_ROLE for leaf in ENVELOPE_PROJECTIONS}
 GROUP_SIZE = 16                    # experts per read unit: orchestration, not numerics
 NATIVE_UNIT_BYTES = 4 << 30        # PLE shards per native read unit, inside the 16 GiB RAM window
 CHUNK_ROWS = 2048
@@ -556,6 +557,8 @@ class Adapter:
         self.core_widths, self.expert_bits = tuple(core_widths), expert_bits
         # An MC or FITQ 2.0 recipe quantizes the drafter's core and routed experts; a plain one keeps it native.
         self.drafter = bool(self.core_widths)
+        self._envelope_taps = {leaf: path for leaf, path in ENVELOPE_PROJECTIONS.items()
+                               if not stays_native(SHARED_ROLES[MTP + leaf + ".weight"])}
         self.prompts = [ids.reshape(1, -1).to(torch.int64) for ids in prompts]
         self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head",
                      *([DRAFTER] if self.drafter else [])]
@@ -595,7 +598,7 @@ class Adapter:
         """The drafter's quantized core, grouped by shared input, in capture (and sealing) order."""
         if not self.core_widths:
             return ()
-        return (*(tuple(MTP + leaf for leaf in leaves) for leaves in MTP_ENVELOPE_CORE),
+        return (*((MTP + leaf,) for leaf in self._envelope_taps),
                 *(tuple(MTP_LAYER + leaf for leaf in leaves) for leaves in (*CORE[ATTENTION], *SHARED)))
 
     def units(self):
@@ -1003,8 +1006,8 @@ class Adapter:
                  block.mlp.gate.register_forward_pre_hook(stop)]
         if core:
             if isinstance(module, _Drafter):
-                hooks += [module.envelope.e_proj.register_forward_pre_hook(keep("fc_embedding")),
-                          module.envelope.h_proj.register_forward_pre_hook(keep("fc_hidden"))]
+                hooks += [module.envelope.get_submodule(path).register_forward_pre_hook(keep(leaf))
+                          for leaf, path in self._envelope_taps.items()]
             hooks += [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
                       block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down"))]
 
@@ -1104,9 +1107,9 @@ class Adapter:
             self._recorded(module, context, dict(mlp=context.routed_inputs()), dict(mlp=routed))
             return
         if unit == DRAFTER:
-            taps = ("fc_embedding", "fc_hidden", "x", "o", "normalized", "down")
-            captures = [{MTP + "fc_embedding": module.envelope.e_proj.weight},
-                        {MTP + "fc_hidden": module.envelope.h_proj.weight},
+            taps = (*self._envelope_taps, "x", "o", "normalized", "down")
+            captures = [*({MTP + leaf: module.envelope.get_submodule(path).weight}
+                          for leaf, path in self._envelope_taps.items()),
                         *({MTP_LAYER + leaf: block.get_submodule(leaf).weight for leaf in leaves}
                           for leaves in (*CORE[ATTENTION], *SHARED))]
         else:
@@ -1129,22 +1132,18 @@ class Adapter:
         stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input"), mlp=context.scratch("mlp"))
         keys = dict(x=("x",), o=("o",), mlp=(*routed, "down"))
         if unit == DRAFTER:
-            stores["fc_embedding"] = context.scratch("fc-embedding-input")
-            stores["fc_hidden"] = context.scratch("fc-hidden-input")
-            keys["fc_embedding"], keys["fc_hidden"] = ("fc_embedding",), ("fc_hidden",)
+            for tap in self._envelope_taps:
+                stores[tap] = context.scratch(tap.replace("_", "-") + "-input")
+                keys[tap] = (tap,)
         self._recorded(module, context, stores, keys)
 
         def rows(store, key):
             return lambda: (record[key] for _, record in store.records(key, device=device))
-        by_tap = dict(fc_embedding=(stores.get("fc_embedding"), "fc_embedding", stores.get("fc_embedding")),
-                      fc_hidden=(stores.get("fc_hidden"), "fc_hidden", stores.get("fc_hidden")),
-                      x=(stores["x"], "x", stores["x"]), o=(stores["o"], "o", stores["o"]),
-                      normalized=(stores["mlp"], "normalized", None), down=(stores["mlp"], "down", None))
-        for tap, weights in zip(taps, captures):
-            store, key, kept = by_tap[tap]
-            yield calibrate.Capture(modules=weights, rows=rows(store, key), widths=self.core_widths)
-            if kept is not None:
-                shutil.rmtree(kept.directory)
+        for tap, weights in zip(taps, captures, strict=True):
+            store = stores["mlp" if tap in ("normalized", "down") else tap]
+            yield calibrate.Capture(modules=weights, rows=rows(store, tap), widths=self.core_widths)
+            if store is not stores["mlp"]:
+                shutil.rmtree(store.directory)
 
     def expert_groups(self, unit):
         if self._index(unit) is None and unit != DRAFTER:
