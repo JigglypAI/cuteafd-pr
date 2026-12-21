@@ -1,5 +1,6 @@
 //! Mount a placed native dense shard independently of serving qualification.
 use super::head::GlmfHead;
+pub mod mtp;
 mod routed;
 use crate::shared::{
     dense_trellis::CoreWeights,
@@ -542,6 +543,10 @@ mod tests {
             assert_eq!(weights.layers[&2].len(), 8);
             let eh = &weights.layers[&2]["eh_proj"];
             assert_eq!(eh.shape, [256, 512]);
+            mtp::check_mounted_input(
+                &weights,
+                &super::super::GlmNextConfig::from_hf(&view.config()?)?,
+            )?;
             let projection = plan
                 .projections()
                 .iter()
