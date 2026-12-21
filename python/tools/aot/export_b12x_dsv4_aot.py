@@ -525,6 +525,20 @@ def nemochonk_native_fp8_work(existing=()):
     return out
 
 
+def glimmer_bf16_work():
+    """Both TP layouts use the same ordered K16 program for every lane width."""
+    from functools import partial
+    from export_b12x_dense_trellis_k6_aot import GLIMMER_SHAPES
+    # Input-sharded projections keep F32 through the sum. The exact BF16
+    # head also writes F32 for logit finishing, including in FITQ2 packages.
+    shapes = [(k, n, "f32" if side == 2 else "bf16") for _, k, n, side in GLIMMER_SHAPES]
+    shapes.extend((6656, 202048 // world, "f32") for world in (1, 2))
+    return [("draft_bf16", f"k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static",
+             "bf16_projection", {"max_rows": 128},
+             partial(compile_draft_bf16_projection, k, n, output, static=True))
+            for k, n, output in shapes]
+
+
 def ergo_only_draft_bf16_shapes():
     """Projection shapes only the Ergo dSpark drafter needs (#530)."""
     return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
@@ -4524,6 +4538,8 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
+    if not args.context_split_only and props.minor == 0 and "dense_trellis_k6" in geometries and "glimmer" in dense_families:
+        work.extend(glimmer_bf16_work())
     if "ergo_attention" in geometries and props.minor == 0:
         # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
         # it lacks, then its own shapes, after every existing object: no index moves.
