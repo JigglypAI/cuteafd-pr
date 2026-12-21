@@ -2074,7 +2074,9 @@ pub fn solve_fitq2_memory_layout_with_draft(
     let target = geometry(false)?;
     let combined = draft.map(|_| geometry(true)).transpose()?;
     let cache_geom = combined.as_ref().unwrap_or(&target);
-    let draft_unit = cache_geom.ranks[0].persistent_unit_bytes - target.ranks[0].persistent_unit_bytes;
+    let draft_unit = cache_geom.ranks[0].persistent_unit_bytes
+        .checked_sub(target.ranks[0].persistent_unit_bytes)
+        .context("FITQ 2.0 combined KV unit smaller than target unit")?;
 
     let sequences = layout.resolved_state_slots(catalog.geometry.family_id());
     let entries = layout.prefix_entries(catalog.geometry.family_id());
@@ -2359,12 +2361,16 @@ pub fn solve_fitq2_memory_layout_with_draft(
             let [first, second] = workspace.requests.map(|n| n as u64);
             items.push(MemoryItem::new(Category::Workspace, "MTP prefill workspace",
                 "unit", step.non_table_bytes(), Basis::Exact));
-            let state = (rank_geom.active_state_per_sequence_bytes
-                - target_rank.active_state_per_sequence_bytes).checked_mul(sequences)
+            let state = rank_geom.active_state_per_sequence_bytes
+                .checked_sub(target_rank.active_state_per_sequence_bytes)
+                .context("FITQ 2.0 combined per-sequence state smaller than target state")?
+                .checked_mul(sequences)
                 .context("MTP sequence state overflow")?;
             let tails = QWEN_MTP_INDEX_TAIL_BYTES.checked_mul(sequences).context("MTP index overflow")?;
             let stash = state.checked_sub(tails).context("MTP index tails exceed state")?;
-            let drafts = rank_geom.fixed_state_bytes - target_rank.fixed_state_bytes;
+            let drafts = rank_geom.fixed_state_bytes
+                .checked_sub(target_rank.fixed_state_bytes)
+                .context("FITQ 2.0 combined fixed state smaller than target state")?;
             for (category, group, bytes) in [
                 (Category::Weights, "MTP core arena", plan.arena().bytes() as u64),
                 (Category::Weights, "MTP routed arena", plan.expert_arena().bytes() as u64),
