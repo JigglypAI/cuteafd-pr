@@ -2531,6 +2531,13 @@ pub fn verify_fitq2_program_bank(
             "NemoChonk FITQ 2.0 dense program {native_name} has geometry.fitq_srow_bytes={native_srow:?}; \
              expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
         );
+        let input_spec = programs_by_name[input_name.as_str()];
+        cuteafd_ffi::dense_trellis::validate_input_k_order(&input_spec["geometry"], book, width)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "NemoChonk FITQ 2.0 dense input program {input_name} has invalid k_order for {book}: {err}"
+                )
+            })?;
         let dtype = if is_head {
             TrellisDType::F32
         } else {

@@ -3293,7 +3293,7 @@ pub mod test_fixture {
         for (shape, k, n, out_dt, is_head) in dense_shapes {
             if shape == "qwen4moe_mtp_fc" && core_code != "fq6" { continue; }
             let core_name = format!("trellis_{shape}_{core_book}");
-            let in_name = format!("trellis_input_k{k}_bf16");
+            let in_name = format!("trellis_input_k{k}_bf16_fitq2");
             let out_name = format!("trellis_output_n{n}_{out_dt}");
             let mut policy = json!({
                 "shape": shape,
@@ -3331,7 +3331,7 @@ pub mod test_fixture {
                 progs.push(json!({
                     "name": format!("dense_trellis_k6_{in_name}"),
                     "capacity_rows": 4096,
-                    "geometry": {"features": k, "input_dtype": "bf16", "max_rows": 4096},
+                    "geometry": {"features": k, "input_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"},
                     "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {},
@@ -4503,6 +4503,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("batch-invariant decode"), "{err}");
+
+        // Natural-order native_input (missing geometry.k_order == "fitq2") fails closed.
+        let bad_korder = tempfile::tempdir()?;
+        let ko_manifest = install_fitq2_program_bank(bad_korder.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;
+        let mut ko_doc: Value = serde_json::from_slice(&fs::read(&ko_manifest)?)?;
+        for prog in ko_doc["programs"].as_array_mut().unwrap() {
+            if prog["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
+                prog["geometry"].as_object_mut().unwrap().remove("k_order");
+            }
+        }
+        fs::write(&ko_manifest, serde_json::to_vec(&ko_doc)?)?;
+        let ko_err = format!(
+            "{:#}",
+            verify_program_bank(&cat, &topo1, &ko_manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])
+                .unwrap_err()
+        );
+        assert!(ko_err.contains("k_order"), "{ko_err}");
         Ok(())
     }
 

@@ -4918,6 +4918,13 @@ def main() -> None:
                     and params.get("codebook", "").startswith("fitq_")
                     and geometry.get("fitq_srow_bytes", 2) != params.get("fitq_srow_bytes", 2)):
                 raise ValueError(f"{stem}: compiled fitq_srow_bytes differs from the requested ABI")
+            if family == "dense_trellis_k6" and op == "trellis_input":
+                want_k_order = "fitq2" if params.get("fitq2_order") else None
+                got_k_order = geometry.get("k_order")
+                if got_k_order != want_k_order:
+                    raise ValueError(
+                        f"{stem}: compiled k_order {got_k_order!r} differs from requested {want_k_order!r}"
+                    )
             minimum_sms = max(minimum_sms, program_minimum_sms(stem, geometry))
             if abi is not None and program_abi != abi:
                 raise ValueError(f"{stem}: card plans disagree on their ABI")

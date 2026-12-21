@@ -4552,11 +4552,14 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let mut row_policies = Vec::new();
     let mut programs = Vec::new();
     let mut seen_programs = BTreeSet::new();
-    let mut push_program = |name: String, cap: usize, srow: Option<u64>| {
+    let mut push_program = |name: String, cap: usize, srow: Option<u64>, k_order: Option<&str>| {
         if seen_programs.insert(name.clone()) {
             let mut geom = serde_json::Map::new();
             if let Some(bytes) = srow {
                 geom.insert("fitq_srow_bytes".into(), json!(bytes));
+            }
+            if let Some(order) = k_order {
+                geom.insert("k_order".into(), json!(order));
             }
             programs.push(json!({
                 "name": name,
@@ -4570,8 +4573,13 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     };
     for &(k, n, side, width, book, is_head) in &dense_shapes {
         let out_dt = if is_head { "f32" } else { "bf16" };
+        let is_fitq = book.starts_with("fitq_");
         let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-        let native_input = format!("trellis_input_k{k}_bf16");
+        let native_input = if is_fitq {
+            format!("trellis_input_k{k}_bf16_fitq2")
+        } else {
+            format!("trellis_input_k{k}_bf16")
+        };
         let output_program = format!("trellis_output_n{n}_{out_dt}");
         row_policies.push(json!({
             "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -4588,9 +4596,15 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             format!("dense_trellis_k6_{native}"),
             4096,
             opts.dense_program_srow_bytes,
+            None,
         );
-        push_program(format!("dense_trellis_k6_{native_input}"), 4096, None);
-        push_program(format!("dense_trellis_k6_{output_program}"), 4096, None);
+        push_program(
+            format!("dense_trellis_k6_{native_input}"),
+            4096,
+            None,
+            is_fitq.then_some("fitq2"),
+        );
+        push_program(format!("dense_trellis_k6_{output_program}"), 4096, None, None);
     }
 
     let mut dense_family = serde_json::Map::new();
@@ -7229,6 +7243,22 @@ mod fitq2_native_tests {
             assert_eq!(report.rtx_tile_order, Some(expected_order));
             assert_eq!(report.mtp_tile_order, Some(expected_order));
             assert_eq!(report.spark_tile_order, Some(expected_order));
+
+            // Fail-closed: stripping k_order == "fitq2" from native_input must fail bank verification.
+            if layout_tag == "option_c_input_major" {
+                let raw_manifest = std::fs::read(&manifest).unwrap();
+                let mut bad: Value = serde_json::from_slice(&raw_manifest).unwrap();
+                for prog in bad["programs"].as_array_mut().unwrap() {
+                    if prog["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
+                        prog["geometry"].as_object_mut().unwrap().remove("k_order");
+                    }
+                }
+                let bad_path = bank_dir.path().join("PROGRAMS.bad-korder.json");
+                std::fs::write(&bad_path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+                let bad_req = Fitq2ProgramBankRequest { manifest_path: &bad_path, ..req };
+                let err = verify_fitq2_program_bank(&cfg, &cat, &bad_req).unwrap_err();
+                assert!(format!("{err:#}").contains("k_order"), "expected k_order refusal, got {err:#}");
+            }
 
             let rtx_dir = fitq2_layout_directory(
                 &manifest,

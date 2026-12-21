@@ -488,6 +488,19 @@ pub fn compact_core_plan_for_rank(
                     );
                     names.insert(req.to_owned());
                 }
+                let input_spec = programs.spec(&policy.native_input).with_context(|| {
+                    format!(
+                        "PROGRAMS.json lacks spec for NemoChonk dense input program {} for {stem}",
+                        policy.native_input
+                    )
+                })?;
+                cuteafd_ffi::dense_trellis::validate_input_k_order(&input_spec.geometry, book, width)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "NemoChonk dense input program {} has invalid k_order for {stem} ({book}): {err}",
+                            policy.native_input
+                        )
+                    })?;
                 let fused = policy.fused_program_for(dtype);
                 if let Some(f) = fused {
                     ensure!(
@@ -1697,22 +1710,26 @@ mod tests {
             let mut row_policies = Vec::new();
             let mut entries = Vec::new();
             let mut seen_entries = BTreeSet::new();
-            let mut push_prog = |name: String, cap: usize| {
+            let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
                 if seen_entries.insert(name.clone()) {
+                    let mut geom = json!({ "fitq_srow_bytes": 4 });
+                    if let Some(order) = k_order {
+                        geom["k_order"] = json!(order);
+                    }
                     entries.push(json!({
                         "name": name,
                         "capacity_rows": cap,
                         "pointers": [{"name": "a"}],
                         "scalars": [{"type": "int32"}],
                         "scratch_bytes_at_capacity": {},
-                        "geometry": { "fitq_srow_bytes": 4 },
+                        "geometry": geom,
                     }));
                 }
             };
             for &(k, n, side, is_head) in &shapes {
                 let out_dt = if is_head { "f32" } else { "bf16" };
                 let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-                let native_input = format!("trellis_input_k{k}_bf16");
+                let native_input = format!("trellis_input_k{k}_bf16_fitq2");
                 let output_program = format!("trellis_output_n{n}_{out_dt}");
                 row_policies.push(json!({
                     "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -1725,9 +1742,9 @@ mod tests {
                     "native_input": native_input,
                     "output_program": output_program,
                 }));
-                push_prog(format!("dense_trellis_k6_{native}"), 4096);
-                push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
-                push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+                push_prog(format!("dense_trellis_k6_{native}"), 4096, None);
+                push_prog(format!("dense_trellis_k6_{native_input}"), 4096, Some("fitq2"));
+                push_prog(format!("dense_trellis_k6_{output_program}"), 4096, None);
             }
             let manifest = json!({
                 "families": {
@@ -1868,6 +1885,43 @@ mod tests {
                     "{label} ({tag}): expected pre-C5/C6 fitq_srow_bytes refusal, got {err:#}"
                 );
             }
+
+            // Fail-closed refusal when FITQ native_input omits or drifts geometry.k_order != "fitq2".
+            for (tag, k_order_val) in [("k_order omitted", None), ("k_order natural", Some("natural"))] {
+                let mut bad_manifest = manifest.clone();
+                let mut bad_entries = entries.clone();
+                for entry in &mut bad_entries {
+                    if entry["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
+                        let geom = entry["geometry"].as_object_mut().unwrap();
+                        match k_order_val {
+                            Some(v) => {
+                                geom.insert("k_order".into(), json!(v));
+                            }
+                            None => {
+                                geom.remove("k_order");
+                            }
+                        }
+                    }
+                }
+                bad_manifest["programs"] = json!(bad_entries);
+                let bad_fixture = Fixture::build_for_tests()?;
+                let bad_library = bad_fixture.load()?;
+                bad_fixture.register_programs(&bad_library, &bad_entries)?;
+                let bad_programs = bad_library.programs()?.with_manifest_value(bad_manifest)?;
+                let err = compact_core_plan_for_rank(
+                    &bad_programs,
+                    &cfg,
+                    &checkpoint,
+                    &resolved,
+                    head_gpu,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("k_order"),
+                    "{label} ({tag}): expected k_order refusal, got {err:#}"
+                );
+            }
         }
         Ok(())
     }
@@ -1942,15 +1996,19 @@ mod tests {
         let mut row_policies = Vec::new();
         let mut entries = Vec::new();
         let mut seen_entries = BTreeSet::new();
-        let mut push_prog = |name: String, cap: usize| {
+        let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
             if seen_entries.insert(name.clone()) {
+                let mut geom = json!({ "fitq_srow_bytes": 4 });
+                if let Some(order) = k_order {
+                    geom["k_order"] = json!(order);
+                }
                 entries.push(json!({
                     "name": name,
                     "capacity_rows": cap,
                     "pointers": [{"name": "a"}],
                     "scalars": [{"type": "int32"}],
                     "scratch_bytes_at_capacity": {},
-                    "geometry": { "fitq_srow_bytes": 4 },
+                    "geometry": geom,
                 }));
             }
         };
@@ -1960,7 +2018,7 @@ mod tests {
         for &(k, n, side, is_head) in &shapes {
             let out_dt = if is_head { "f32" } else { "bf16" };
             let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-            let native_input = format!("trellis_input_k{k}_bf16");
+            let native_input = format!("trellis_input_k{k}_bf16_fitq2");
             let output_program = format!("trellis_output_n{n}_{out_dt}");
             let mut policy = json!({
                 "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -1973,23 +2031,23 @@ mod tests {
                 "native_input": native_input,
                 "output_program": output_program,
             });
-            push_prog(format!("dense_trellis_k6_{native}"), 4096);
-            push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
-            push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+            push_prog(format!("dense_trellis_k6_{native}"), 4096, None);
+            push_prog(format!("dense_trellis_k6_{native_input}"), 4096, Some("fitq2"));
+            push_prog(format!("dense_trellis_k6_{output_program}"), 4096, None);
 
             // Attach a fused program to one BF16 body policy and one F32 head policy (`side == 1`).
             if !is_head && fused_bf16_full.is_none() {
                 let fused = format!("{native}_fused");
                 policy["fused_program"] = json!(fused);
                 let full = format!("dense_trellis_k6_{fused}");
-                push_prog(full.clone(), 4096);
+                push_prog(full.clone(), 4096, None);
                 fused_bf16_full = Some(full);
             }
             if is_head && side == 1 && fused_f32_full.is_none() {
                 let fused = format!("{native}_fused_f32");
                 policy["fused_f32_program"] = json!(fused);
                 let full = format!("dense_trellis_k6_{fused}");
-                push_prog(full.clone(), 4096);
+                push_prog(full.clone(), 4096, None);
                 fused_f32_full = Some(full);
             }
             row_policies.push(policy);

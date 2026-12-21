@@ -505,15 +505,20 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     programs = module["programs"](families=families, input_dtype="bf16")
     policies = module["row_policies"](families)
     # FITQ only adds programs and rows: every MCG/MUL1 export and policy is unchanged.
-    assert [p[:3] for p in programs if "_fitq_" not in p[0]] == [p[:3] for p in base_programs]
+    assert [p[:3] for p in programs if "_fitq_" not in p[0] and not p[0].endswith("_fitq2")] == [p[:3] for p in base_programs]
     assert [p for p in policies if not p["codebook"].startswith("fitq")] == base_policies
     fitq = [p for p in policies if p["codebook"].startswith("fitq")]
     glmf = [item for item in module["shapes_for"](("glmf",))]
     assert len(fitq) == len(glmf) and {p["shape"] for p in fitq} == {item[0] for item in glmf}
+    by_name = {p[0]: p for p in programs}
     for policy in fitq:
         bits = policy.get("bits", 6)
         assert policy["shape"].startswith("glmf_")
         assert policy["codebook"] == {6: "fitq_q4k6", 8: "fitq_plain8"}[bits]
+        assert policy["native_input"] == f"trellis_input_k{policy['input_features']}_bf16_fitq2"
+        in_op, in_params, in_compile = by_name[policy["native_input"]][1:]
+        assert in_op == "trellis_input" and in_params["fitq2_order"] is True
+        assert in_compile() == in_params
         # No fused K8 (or live twin) program decodes FITQ.
         assert "fused_program" not in policy and "fused_f32_program" not in policy
         name = policy["native_program"]
@@ -522,6 +527,10 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
         assert params == dict(input_features=policy["input_features"], output_features=policy["output_features"],
                               bits=bits, codebook=policy["codebook"], sharded_side=policy["sharded_side"],
                               rotation_count=1, max_rows=4096, input_dtype="bf16")
+    for policy in policies:
+        if not policy["codebook"].startswith("fitq"):
+            assert policy["native_input"] == f"trellis_input_k{policy['input_features']}_bf16"
+            assert "fitq2_order" not in by_name[policy["native_input"]][2]
     assert not [p for p in programs if p[1] == "trellis_linear_fused" and "fitq" in p[2]["codebook"]]
     live = module["glmf_fused_k8_live_programs"](families=families)
     assert [p[:3] for p in live] == [p[:3] for p in without["glmf_fused_k8_live_programs"](families=families)]
@@ -546,6 +555,72 @@ def test_q4k6_is_the_only_six_bit_fitq_code(monkeypatch, families):
     # Without the older FITQ cores the tree has no FITQ core at all.
     assert not [p for p in _fitq_exporter(monkeypatch, False, q4k6=True)["row_policies"](families)
                 if p["codebook"].startswith("fitq")]
+
+
+def test_fitq2_native_input_separates_order_and_fails_closed_without_sparkinfer_support(monkeypatch):
+    """FITQ 2.0 dense cores bind `trellis_input_k{k}_bf16_fitq2` (`fitq2_order=True`) while
+    `mcg`/`mul1` sharing the same `k` keep natural `trellis_input_k{k}_bf16` (no `fitq2_order`).
+    Exporting FITQ shapes fails closed if SparkInfer's `compile_trellis_input_aot` lacks `fitq2_order`."""
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+    for families in (("glmf",), ("qwen4moe",), ("nemochonk",), ("hy4", "qwen4moe"),
+                     ("glm", "glmf", "hy4", "qwen4moe", "nemochonk")):
+        programs = module["programs"](families=families, input_dtype="bf16")
+        policies = module["row_policies"](families)
+        by_name = {p[0]: p for p in programs}
+        assert len(by_name) == len(programs)
+        fitq_ks, natural_ks = set(), set()
+        for policy in policies:
+            k = policy["input_features"]
+            if policy["codebook"].startswith("fitq_"):
+                fitq_ks.add(k)
+                expected = f"trellis_input_k{k}_bf16_fitq2"
+                assert policy["native_input"] == expected, (families, policy)
+                op, params, compile_fn = by_name[expected][1:]
+                assert op == "trellis_input" and params["fitq2_order"] is True
+                assert params["features"] == k and params["output_dtype"] == "bf16"
+                assert compile_fn() == params
+            else:
+                natural_ks.add(k)
+                expected = f"trellis_input_k{k}_bf16"
+                assert policy["native_input"] == expected, (families, policy)
+                op, params, compile_fn = by_name[expected][1:]
+                assert op == "trellis_input" and "fitq2_order" not in params
+                assert params["features"] == k and params["output_dtype"] == "bf16"
+                assert compile_fn() == params
+        assert fitq_ks and (fitq_ks & natural_ks) == fitq_ks
+
+    # Fail-closed when SparkInfer's compile_trellis_input_aot does not accept `fitq2_order`.
+    def legacy_compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096,
+                                         output_dtype="f16", groups=1, live_rows=False):
+        return dict(features=features, input_dtype=input_dtype, max_rows=max_rows,
+                    output_dtype=output_dtype, groups=groups, live_rows=live_rows)
+
+    sys.modules["b12x.integration.cuteafd.trellis_transform"].compile_trellis_input_aot = legacy_compile_trellis_input_aot
+    for family in ("glmf", "qwen4moe", "nemochonk"):
+        with pytest.raises(ValueError, match="fitq2_order"):
+            module["programs"](families=(family,), input_dtype="bf16")
+    # Non-FITQ families do not need `fitq2_order` and continue to export cleanly.
+    assert module["programs"](families=("kimik3", "glm", "hy4", "v41"), input_dtype="bf16")
+
+
+def test_pinned_sparkinfer_trellis_input_emits_k_order_fitq2():
+    """Pinned SparkInfer's `compile_trellis_input_aot` exposes `fitq2_order=False` and stamps
+    `geometry['k_order'] = 'fitq2'` iff `fitq2_order` is enabled."""
+    src = Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
+    tt = src / "b12x/integration/cuteafd/trellis_transform.py"
+    if not tt.is_file():
+        pytest.skip("pinned SparkInfer submodule not checked out")
+    text = tt.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "compile_trellis_input_aot"
+    )
+    kw_names = [a.arg for a in fn.args.kwonlyargs]
+    assert "fitq2_order" in kw_names
+    idx = kw_names.index("fitq2_order")
+    assert ast.literal_eval(fn.args.kw_defaults[idx]) is False
+    assert 'g["k_order"] = "fitq2"' in text
 
 
 @pytest.mark.parametrize("width", [2, 4])

@@ -535,8 +535,17 @@ mod tests {
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let shape_entries = |shape: &str, sk: usize, sn: usize, bits: usize, book: &str, out_dt: &str| {
             let core_name = format!("trellis_{shape}_{book}{}", if bits == 8 { "_k8" } else { "" });
-            let in_name = format!("trellis_input_k{sk}_bf16");
+            let is_fitq = book.starts_with("fitq_");
+            let in_name = if is_fitq {
+                format!("trellis_input_k{sk}_bf16_fitq2")
+            } else {
+                format!("trellis_input_k{sk}_bf16")
+            };
             let out_name = format!("trellis_output_n{sn}_{out_dt}");
+            let mut in_geom = json!({"features": sk, "input_dtype": "bf16", "max_rows": 4096});
+            if is_fitq {
+                in_geom["k_order"] = json!("fitq2");
+            }
             let mut policy = json!({
                 "shape": shape, "input_features": sk, "output_features": sn,
                 "sharded_side": 1, "bits": bits, "codebook": book,
@@ -551,7 +560,7 @@ mod tests {
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {"partial": 4096 * sk.div_ceil(1024) * sn * 4}}),
                 json!({"name": format!("dense_trellis_k6_{in_name}"), "capacity_rows": 4096,
-                    "geometry": {"features": sk, "input_dtype": "bf16", "max_rows": 4096},
+                    "geometry": in_geom,
                     "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {}}),
